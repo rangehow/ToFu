@@ -46,6 +46,19 @@
 #       bash tests/build_receipt_source_tree.test.sh
 set -uo pipefail
 
+# Strip inherited Git repository-override variables so throwaway fixture repos
+# can never redirect git init/add/commit into an external checkout (e.g. when
+# invoked from a git hook or rebase --exec where GIT_DIR/GIT_WORK_TREE are set).
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
+
+clean_git() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+        -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+        -u GIT_PREFIX -u GIT_SUPER_PREFIX git "$@"
+}
+
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 REPO_SCRIPTS="$REPO/scripts"
 # Overridable for the same reason as in tests/deploy_local_reuse_build.test.sh:
@@ -118,14 +131,14 @@ process.stdout.write(value === undefined || value === null ? "" : String(value))
 }
 
 head_of() { # project-dir
-    git -C "$1" rev-parse HEAD 2>/dev/null || true
+    clean_git -C "$1" rev-parse HEAD 2>/dev/null || true
 }
 
 commit_in() { # project-dir message [file-to-touch]
     local dir="$1" message="$2" file="${3:-labeled.txt}"
     printf '%s\n' "$message" >> "$dir/$file"
-    git -C "$dir" add -A >/dev/null 2>&1 || true
-    git -C "$dir" -c user.email=test@example.invalid -c user.name=TofuTest \
+    clean_git -C "$dir" add -A >/dev/null 2>&1 || true
+    clean_git -C "$dir" -c user.email=test@example.invalid -c user.name=TofuTest \
         -c commit.gpgsign=false commit -q -m "$message"
 }
 
@@ -148,6 +161,9 @@ new_fixture() { # name -> fixture directory
     cat > "$dir/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -u
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
 if [ -n "${STUB_CARGO_LOG:-}" ]; then
     printf 'cargo %s\n' "$*" >> "$STUB_CARGO_LOG"
 fi
@@ -161,6 +177,12 @@ for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
     chmod +x "target/release/$name"
 done
 if [ -n "${STUB_CARGO_LAND:-}" ]; then
+    top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    here="$(pwd -P)"
+    if [ "$top" != "$here" ]; then
+        printf 'stub cargo: refusing STUB_CARGO_LAND outside fixture repo (top=%s cwd=%s)\n' "$top" "$here" >&2
+        exit 98
+    fi
     printf 'a landing that arrived while cargo was compiling\n' >> landing.txt
     git add -A >/dev/null 2>&1 || true
     git -c user.email=test@example.invalid -c user.name=TofuTest \
@@ -181,9 +203,9 @@ STUB
     chmod +x "$dir/bin/rustc"
 
     printf 'source tree one\n' > "$dir/project/labeled.txt"
-    git -C "$dir/project" init -q
-    git -C "$dir/project" add -A
-    git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+    clean_git -C "$dir/project" init -q
+    clean_git -C "$dir/project" add -A
+    clean_git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
         -c commit.gpgsign=false commit -q -m "fixture base"
     install_frontend_bundle "$dir/project"
     printf '%s\n' "$dir"
@@ -314,6 +336,57 @@ assert_equals "$(receipt_field "$BUILD_RECEIPT" headAtFinish)" "$REV3" \
     "case 3: --no-build records headAtFinish"
 assert_equals "$(receipt_field "$BUILD_RECEIPT" sourceMovedDuringBuild)" "false" \
     "case 3: --no-build on a still tree says nothing moved"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 4: exported GIT_DIR/GIT_WORK_TREE pointing at an external canary repo
+# must NEVER leak commits or staging into the canary repo
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 4: external GIT_* overrides never pollute canary repo ==\n'
+CANARY4="$ROOT/canary4"
+mkdir -p "$CANARY4"
+clean_git -C "$CANARY4" init -q
+printf 'canary base\n' > "$CANARY4/canary.txt"
+clean_git -C "$CANARY4" add -A
+clean_git -C "$CANARY4" -c user.email=canary@example.invalid -c user.name=Canary \
+    -c commit.gpgsign=false commit -q -m "canary base"
+printf 'canary dirty edit\n' > "$CANARY4/dirty.txt"
+CANARY4_HEAD_BEFORE="$(clean_git -C "$CANARY4" rev-parse HEAD)"
+CANARY4_STATUS_BEFORE="$(clean_git -C "$CANARY4" status --porcelain)"
+CASE4="$(
+    GIT_DIR="$CANARY4/.git" \
+    GIT_WORK_TREE="$CANARY4" \
+    GIT_INDEX_FILE="$CANARY4/.git/index" \
+    GIT_COMMON_DIR="$CANARY4/.git" \
+    GIT_OBJECT_DIRECTORY="$CANARY4/.git/objects" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$CANARY4/.git/objects" \
+        new_fixture case4
+)"
+REV4A="$(head_of "$CASE4/project")"
+CASE4_RC=0
+(
+    export GIT_DIR="$CANARY4/.git"
+    export GIT_WORK_TREE="$CANARY4"
+    export GIT_INDEX_FILE="$CANARY4/.git/index"
+    export GIT_COMMON_DIR="$CANARY4/.git"
+    export GIT_OBJECT_DIRECTORY="$CANARY4/.git/objects"
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$CANARY4/.git/objects"
+    cd "$CASE4" || exit 1
+    PATH="$CASE4/bin:$PATH" TMPDIR="$CASE4/tmp" \
+        STUB_CARGO_LOG="$CASE4/cargo.log" \
+        STUB_CARGO_LAND="canary isolation landing" \
+        STUB_CARGO_LAND_LOG="$CASE4/landing.log" \
+        bash "$CASE4/project/scripts/build_release_binaries.sh" \
+            --project "$CASE4/project" --release-root "$CASE4/project/data/releases" >/dev/null 2>&1
+) || CASE4_RC=$?
+REV4B="$(head_of "$CASE4/project")"
+assert_equals "$CASE4_RC" "0" "case 4: builder succeeds even under exported external GIT_* vars"
+assert_not_equals "$REV4B" "$REV4A" "case 4: STUB_CARGO_LAND moved the throwaway fixture HEAD"
+assert_equals "$(clean_git -C "$CANARY4" rev-parse HEAD)" "$CANARY4_HEAD_BEFORE" \
+    "case 4: external canary HEAD is untouched"
+assert_equals "$(clean_git -C "$CANARY4" rev-list --count HEAD)" "1" \
+    "case 4: external canary gained zero commits"
+assert_equals "$(clean_git -C "$CANARY4" status --porcelain)" "$CANARY4_STATUS_BEFORE" \
+    "case 4: external canary working tree & index are untouched"
 
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"

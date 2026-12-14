@@ -254,9 +254,9 @@ Three artifacts land together, or the control does not ship:
   returns the owner to strict tokens. Do not refresh a digest to admit new raw
   values. Migrate the edited owner and remove its digest. This replaces an
   open-ended giant-file exemption with closed copies; generated CSS is excluded.
-- Budgets: `static/styles.css` ≤ 1,500,000 B, `static/settings.css` ≤
-  300,000 B (personal-computer resource budget: CSS ships to every
-  session).
+- Budgets: `static/styles.css` ≤ 1,500,000 B (minified critical CSS via
+  `esbuild` in `scripts/compose_frontend_styles.mjs`; settings styles are
+  lazy-loaded as a Vite chunk via `frontend/src/styles/settings/settings.generated.css`).
 
 ## Phase-4 token sweep (landed)
 

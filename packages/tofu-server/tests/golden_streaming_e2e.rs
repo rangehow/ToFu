@@ -929,9 +929,22 @@ impl GoldenNormalizer {
                             | "tEnd"
                             | "execStartTs"
                             | "deadlineTs"
+                            | "requestTimestampMs"
                     )
                 ) {
                     json!(GOLDEN_TIMESTAMP_MS)
+                } else if matches!(
+                    key,
+                    Some(
+                        "totalMs"
+                            | "llmMs"
+                            | "toolMs"
+                            | "unattributedMs"
+                            | "stream_elapsed_ms"
+                            | "projectionBytes"
+                    )
+                ) {
+                    json!(0)
                 } else {
                     val.clone()
                 }
@@ -2658,17 +2671,407 @@ fn canonicalize_projection(proj: &mut Value) {
     }
 }
 
+// ── Scenario 7: telemetry_usage_cost_and_interrupted_accounting ──────────────
+
+struct MeteredScriptedProvider {
+    steps: Vec<(StreamStep, Value, bool)>,
+    cursor: AtomicUsize,
+}
+
+impl ProviderPort for MeteredScriptedProvider {
+    fn stream(
+        &self,
+        _request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        let idx = self.cursor.fetch_add(1, Ordering::SeqCst);
+        let Some((step, usage, cancel_mid_stream)) = self.steps.get(idx) else {
+            return ProviderOutcome::Internal {
+                detail: format!("metered scripted provider exhausted at step {idx}"),
+            };
+        };
+        let mut full_text = String::new();
+        for chunk in &step.thinking_chunks {
+            if !chunk.is_empty() {
+                on_item(StreamItem::Thinking((*chunk).to_owned()));
+            }
+        }
+        for chunk in &step.text_chunks {
+            if !chunk.is_empty() {
+                full_text.push_str(chunk);
+                on_item(StreamItem::Text((*chunk).to_owned()));
+            }
+        }
+        if *cancel_mid_stream {
+            cancel.cancel("user_abort");
+            if usage.as_object().is_some_and(|m| !m.is_empty()) {
+                on_item(StreamItem::Usage(usage.clone()));
+            }
+            return ProviderOutcome::Cancelled {
+                partial_text: full_text,
+            };
+        }
+        for call in &step.calls {
+            on_item(StreamItem::ToolCall(call.clone()));
+        }
+        ProviderOutcome::Completed {
+            text: full_text,
+            tool_calls: step.calls.clone(),
+            finish_reason: if step.calls.is_empty() {
+                "stop".into()
+            } else {
+                "tool_calls".into()
+            },
+            usage: usage.clone(),
+            reasoning_blocks: Vec::new(),
+        }
+    }
+}
+
+fn run_scenario_7_telemetry_usage_cost_and_interrupted_accounting() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("metrics.txt"), "revenue=4200\n").unwrap();
+
+    let db = IsolatedTofuDb::start(&dir.path().join("tofudb"));
+    let client = db.client();
+    let bridge = FrontHostBridge::from_client(Arc::clone(&client));
+
+    // 7a: Completed multi-round turn on real claude-opus-4-6 with cache read/write + reasoning tokens.
+    let conv_id = "conv-golden-telemetry-usage-cost";
+    let now = now_unix_ms();
+    let pair = client
+        .command(
+            "turn.create_pair",
+            json!({
+                "conversation_id": conv_id,
+                "user_id": OWNER_ID,
+                "command_id": format!("pair-{conv_id}"),
+                "input_projection": {"content": "Check metrics.txt and summarize."},
+                "config": {"model": "claude-opus-4-6"},
+                "now": now,
+                "conversation_defaults": {
+                    "allowCreate": true,
+                    "title": conv_id,
+                    "createdAt": now,
+                    "settings": {"model": "claude-opus-4-6", "thinkingDepth": "high"},
+                },
+            })
+            .as_object(),
+            Some(&format!("pair-{conv_id}")),
+            None,
+        )
+        .unwrap();
+    let input_turn_id = pair["inputTurn"]["turnId"]
+        .as_str()
+        .or_else(|| pair["submittedTurn"]["turnId"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+    let attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    let task_id = format!("golden-stream:{attempt_id}");
+    client
+        .command(
+            "turn.attempt.bind",
+            json!({
+                "attempt_id": attempt_id,
+                "task_id": task_id,
+                "user_id": OWNER_ID,
+            })
+            .as_object(),
+            Some(&format!("bind-{attempt_id}")),
+            None,
+        )
+        .unwrap();
+    let head = read_turn_record(&client, OWNER_ID, conv_id, &turn_id).unwrap();
+    let base_revision = head["projectionRevision"].as_u64().unwrap();
+    let identity = StorageIdentity {
+        owner_user_id: OWNER_ID,
+        conversation_id: conv_id.to_owned(),
+        task_id: task_id.clone(),
+        turn_id: turn_id.clone(),
+        attempt_id: attempt_id.clone(),
+    };
+    let projection = Arc::new(
+        LiveProjection::new(base_revision, 1, String::new(), String::new(), Vec::new())
+            .with_turn_metadata(
+                Some("claude-opus-4-6".to_owned()),
+                Some("anthropic-direct".to_owned()),
+                Some("high".to_owned()),
+            ),
+    );
+    let store = StorageV2DurableStore::new(
+        Arc::clone(&client),
+        identity,
+        CheckpointArchive {
+            archive_id: format!("ckpt-{attempt_id}"),
+            created_at_ms: now,
+        },
+        projection,
+        Arc::new(TestNoopRequeue),
+    )
+    .unwrap();
+    let attempt = BootstrappedAttempt {
+        conv_id: conv_id.to_owned(),
+        input_turn_id,
+        turn_id,
+        attempt_id,
+        task_id,
+        claim: None,
+        store,
+    };
+    let initial_snapshot = bridge.get_sync_snapshot(conv_id);
+
+    let tools = ProductionToolPort::new(ws.clone(), OWNER_ID, attempt.task_id.clone(), None, None);
+    let provider = MeteredScriptedProvider {
+        steps: vec![
+            (
+                StreamStep {
+                    thinking_chunks: vec!["Inspect metrics.txt first."],
+                    text_chunks: vec!["Reading `metrics.txt` (`x^2 + y^2`)."],
+                    calls: vec![ToolCall {
+                        id: "call-telemetry-read".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "metrics.txt"}).to_string(),
+                    }],
+                },
+                json!({
+                    "input_tokens": 1_200,
+                    "output_tokens": 350,
+                    "cache_read_input_tokens": 8_000,
+                    "cache_creation_input_tokens": 500,
+                    "reasoning_tokens": 180,
+                    "stream_elapsed_ms": 1400,
+                    "_dispatch": {
+                        "model": "claude-opus-4-6",
+                        "provider_id": "anthropic-direct",
+                        "key": "prod-key",
+                        "key_tail": "abcd"
+                    }
+                }),
+                false,
+            ),
+            (
+                StreamStep {
+                    thinking_chunks: vec!["Summarize the metric concisely."],
+                    text_chunks: vec!["Revenue is 4200."],
+                    calls: Vec::new(),
+                },
+                json!({
+                    "input_tokens": 400,
+                    "output_tokens": 220,
+                    "cache_read_input_tokens": 9_700,
+                    "reasoning_tokens": 110,
+                    "stream_elapsed_ms": 900,
+                    "_dispatch": {
+                        "model": "claude-opus-4-6",
+                        "provider_id": "anthropic-direct",
+                        "key": "prod-key",
+                        "key_tail": "abcd"
+                    }
+                }),
+                false,
+            ),
+        ],
+        cursor: AtomicUsize::new(0),
+    };
+
+    let sink = RecordingSink::new();
+    let redactor = ExactValueRedactor::new([]);
+    let pause = |_: f64| {};
+    let cfg = SessionConfig {
+        task_id: attempt.task_id.clone(),
+        attempt_id: attempt.attempt_id.clone(),
+        turn_id: attempt.turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "claude-opus-4-6".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let outcome = run_with_runtime(
+        &cfg,
+        vec![Message::text(
+            Role::User,
+            "Check metrics.txt and summarize.",
+        )],
+        String::new(),
+        &Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &attempt.store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions {
+            emit_round_usage: true,
+            ..RuntimeOptions::default()
+        },
+        &CancelToken::new(),
+    );
+    assert!(outcome.terminal_committed, "telemetry scenario must settle");
+
+    let mut norm = GoldenNormalizer::new("telemetry-usage", &attempt, &ws, None);
+    let cap = capture_scenario_artifacts(&bridge, &attempt, initial_snapshot, &mut norm);
+    let turn = find_assistant_turn(&cap.settled_snapshot, "turn-telemetry-usage-assistant");
+    assert_eq!(turn["status"], "completed");
+    let proj = &turn["projection"];
+    assert_eq!(proj["model"], "claude-opus-4-6");
+    assert_eq!(proj["providerId"], "anthropic-direct");
+    assert_eq!(proj["thinkingDepth"], "high");
+    assert_eq!(proj["usage"]["rounds"], 2);
+    assert_eq!(proj["usage"]["prompt_tokens"], 19_800);
+    assert_eq!(proj["usage"]["inputTokens"], 19_800);
+    assert_eq!(proj["usage"]["completion_tokens"], 570);
+    assert_eq!(proj["usage"]["outputTokens"], 570);
+    assert_eq!(proj["usage"]["cache_read_tokens"], 17_700);
+    assert_eq!(proj["usage"]["cacheReadTokens"], 17_700);
+    assert_eq!(proj["usage"]["cache_write_tokens"], 500);
+    assert_eq!(proj["usage"]["reasoning_tokens"], 290);
+    assert_eq!(proj["usage"]["thinkingTokens"], 290);
+    assert!(
+        proj["cost"]["costCny"].as_f64().unwrap_or(0.0) > 0.0,
+        "missing costCny: {proj}"
+    );
+    assert!(
+        proj["cost"]["costUsd"].as_f64().unwrap_or(0.0) > 0.0,
+        "missing costUsd: {proj}"
+    );
+    assert!(
+        proj["cost"]["cacheSavingsCny"].as_f64().unwrap_or(0.0) > 0.0,
+        "missing cacheSavingsCny: {proj}"
+    );
+    assert_eq!(proj["apiRounds"].as_array().map(Vec::len), Some(2));
+    assert_eq!(proj["lastRoundUsage"]["round"], 2);
+    assert_eq!(proj["lastRoundUsage"]["tokensIn"], 10_100);
+    assert_eq!(proj["lastRoundUsage"]["model"], "claude-opus-4-6");
+    assert_eq!(proj["timingTrace"]["running"], false);
+    assert_eq!(proj["timingTrace"]["clockSource"], "server-monotonic");
+    assert_eq!(proj["timingTrace"]["coverage"], "full");
+
+    // 7b: Mid-stream user-interrupted thinking stream (reproducing mxmguofz97n7r4)
+    // retains honest estimated usage, cost, apiRounds, lastRoundUsage, timingTrace,
+    // and marks `usageComplete: false` + `usage.estimated: true`.
+    let abort_conv_id = "conv-golden-interrupted-usage";
+    let abort_attempt =
+        bootstrap_attempt(&client, abort_conv_id, json!({"content": "你好"}), false);
+    let abort_tools = ProductionToolPort::new(
+        ws.clone(),
+        OWNER_ID,
+        abort_attempt.task_id.clone(),
+        None,
+        None,
+    );
+    let abort_provider = MeteredScriptedProvider {
+        steps: vec![(
+            StreamStep {
+                thinking_chunks: vec![
+                    "Long reasoning chain that gets interrupted before provider usage arrives. ",
+                    "Second reasoning chunk before user clicks Stop.",
+                ],
+                text_chunks: vec!["Partial answer start"],
+                calls: Vec::new(),
+            },
+            json!({}),
+            true,
+        )],
+        cursor: AtomicUsize::new(0),
+    };
+    let abort_sink = RecordingSink::new();
+    let abort_cancel = CancelToken::new();
+    let abort_cfg = SessionConfig {
+        task_id: abort_attempt.task_id.clone(),
+        attempt_id: abort_attempt.attempt_id.clone(),
+        turn_id: abort_attempt.turn_id.clone(),
+        owner_user_id: OWNER_ID,
+        primary_model: "claude-opus-4-6".into(),
+        fallback_model: None,
+        resumed_accepted_model: None,
+        auto_turn_retry_max: 1,
+    };
+    let abort_outcome = run_with_runtime(
+        &abort_cfg,
+        vec![Message::text(Role::User, "你好")],
+        String::new(),
+        &Ports {
+            provider: &abort_provider,
+            tools: &abort_tools,
+            store: &abort_attempt.store,
+            sink: &abort_sink,
+            redactor: &redactor,
+            pause: &pause,
+        },
+        &RuntimeOptions {
+            emit_round_usage: true,
+            ..RuntimeOptions::default()
+        },
+        &abort_cancel,
+    );
+    assert!(abort_outcome.terminal_committed);
+    let abort_snapshot = bridge.get_sync_snapshot(abort_conv_id);
+    let abort_turn = find_assistant_turn(&abort_snapshot, &abort_attempt.turn_id);
+    assert_eq!(abort_turn["status"], "interrupted");
+    assert_eq!(abort_turn["projection"]["usageComplete"], false);
+    assert_eq!(abort_turn["projection"]["usage"]["estimated"], true);
+    assert!(
+        abort_turn["projection"]["usage"]["inputTokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "interrupted turn must retain non-zero input tokens: {abort_turn}"
+    );
+    assert!(
+        abort_turn["projection"]["usage"]["thinkingTokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "interrupted turn must retain non-zero thinking tokens: {abort_turn}"
+    );
+    assert!(
+        abort_turn["projection"]["cost"]["costCny"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.0,
+        "interrupted turn must retain estimated cost: {abort_turn}"
+    );
+    assert_eq!(
+        abort_turn["projection"]["apiRounds"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let mut abort_norm = GoldenNormalizer::new("interrupted-usage", &abort_attempt, &ws, None);
+    let normalized_abort_snapshot = abort_norm.normalize_value(None, &abort_snapshot);
+
+    json!({
+        "conversationId": conv_id,
+        "turnId": "turn-telemetry-usage-assistant",
+        "attemptId": "att-telemetry-usage-1",
+        "initialSnapshot": cap.initial_snapshot,
+        "liveEvents": cap.live_events,
+        "settledSnapshot": cap.settled_snapshot,
+        "settledTurnRead": cap.settled_turn_read,
+        "lazyToolResults": cap.lazy_tool_results,
+        "interruptedSnapshot": normalized_abort_snapshot,
+    })
+}
+
 // ── Master Golden E2E Test + Fixture Writer / Drift Gate ─────────────────────
 
 #[test]
 fn golden_streaming_e2e_all_scenarios_and_fixture_parity() {
-    let (s1, s2, s3, s4, s5, s6) = thread::scope(|scope| {
+    let (s1, s2, s3, s4, s5, s6, s7) = thread::scope(|scope| {
         let h1 = scope.spawn(run_scenario_1_execute_json_batch);
         let h2 = scope.spawn(run_scenario_2_execute_js_ptc_program);
         let h3 = scope.spawn(run_scenario_3_direct_readonly_and_search_tools);
         let h4 = scope.spawn(run_scenario_4_direct_mutating_command_and_edit);
         let h5 = scope.spawn(run_scenario_5_multi_round_narration_and_storage_parity);
         let h6 = scope.spawn(run_scenario_6_schema_rejection_and_legacy_initiator);
+        let h7 = scope.spawn(run_scenario_7_telemetry_usage_cost_and_interrupted_accounting);
         (
             h1.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
             h2.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
@@ -2676,6 +3079,7 @@ fn golden_streaming_e2e_all_scenarios_and_fixture_parity() {
             h4.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
             h5.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
             h6.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+            h7.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
         )
     });
     let mut scenarios = Map::new();
@@ -2685,6 +3089,10 @@ fn golden_streaming_e2e_all_scenarios_and_fixture_parity() {
     scenarios.insert("direct_mutating_command_and_edit".to_owned(), s4);
     scenarios.insert("multi_round_narration_and_storage_parity".to_owned(), s5);
     scenarios.insert("schema_rejection_and_legacy_initiator".to_owned(), s6);
+    scenarios.insert(
+        "telemetry_usage_cost_and_interrupted_accounting".to_owned(),
+        s7,
+    );
 
     let fixture = json!({
         "format": "tofu.golden-streaming-e2e/v1",

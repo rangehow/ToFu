@@ -46,6 +46,18 @@
 # publishes the release, and compiles — which is what this file exists to stop.
 set -uo pipefail
 
+# Strip inherited Git repository-override variables so throwaway fixture repos
+# can never redirect git init/add/commit into an external checkout.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
+
+clean_git() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+        -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+        -u GIT_PREFIX -u GIT_SUPER_PREFIX git "$@"
+}
+
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 REPO_SCRIPTS="$REPO/scripts"
 DEPLOY_LOCAL_SRC="${DEPLOY_LOCAL_OVERRIDE:-$REPO_SCRIPTS/deploy_local.sh}"
@@ -195,6 +207,9 @@ new_fixture() { # name -> prints the fixture directory
     cat > "$dir/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
 printf 'cargo %s\n' "$*" >> "${STUB_CARGO_LOG:-/dev/null}"
 mkdir -p target/release
 for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
@@ -324,9 +339,9 @@ STUB
         "$dir/project/scripts/smoke_server.sh"
 
     printf 'source revision one\n' > "$dir/project/labeled.txt"
-    git -C "$dir/project" init -q
-    git -C "$dir/project" add -A
-    git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+    clean_git -C "$dir/project" init -q
+    clean_git -C "$dir/project" add -A
+    clean_git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
         -c commit.gpgsign=false commit -q -m "fixture base"
 
     printf '%s\n' "$dir"
@@ -696,6 +711,42 @@ assert_contains "$DEPLOY_OUT" "Frontend bundle asserted: static/vite manifest" \
     "case 10: it reports the bundle it measured"
 assert_contains "$DEPLOY_OUT" "Done!" "case 10: it reports the refresh as finished"
 assert_contains "$DEPLOY_OUT" "source 'checkout'" "case 10: the measurement names its source"
+
+# ════════════════════════════════════════════════════════════════
+# case 11: exported GIT_DIR/GIT_WORK_TREE pointing at an external canary repo
+# must NEVER pollute the canary repo
+# ════════════════════════════════════════════════════════════════
+printf '\n== case 11: external GIT_* overrides never pollute canary repo ==\n'
+CANARY11="$ROOT/canary11"
+mkdir -p "$CANARY11"
+clean_git -C "$CANARY11" init -q
+printf 'canary base\n' > "$CANARY11/canary.txt"
+clean_git -C "$CANARY11" add -A
+clean_git -C "$CANARY11" -c user.email=canary@example.invalid -c user.name=Canary \
+    -c commit.gpgsign=false commit -q -m "canary base"
+printf 'canary dirty edit\n' > "$CANARY11/dirty.txt"
+CANARY11_HEAD_BEFORE="$(clean_git -C "$CANARY11" rev-parse HEAD)"
+CANARY11_STATUS_BEFORE="$(clean_git -C "$CANARY11" status --porcelain)"
+CASE11="$(
+    GIT_DIR="$CANARY11/.git" \
+    GIT_WORK_TREE="$CANARY11" \
+    GIT_INDEX_FILE="$CANARY11/.git/index" \
+    GIT_COMMON_DIR="$CANARY11/.git" \
+    GIT_OBJECT_DIRECTORY="$CANARY11/.git/objects" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$CANARY11/.git/objects" \
+        new_fixture case11
+)"
+assert_equals "$(clean_git -C "$CANARY11" rev-parse HEAD)" "$CANARY11_HEAD_BEFORE" \
+    "case 11: external canary HEAD is untouched"
+assert_equals "$(clean_git -C "$CANARY11" rev-list --count HEAD)" "1" \
+    "case 11: external canary gained zero commits"
+assert_equals "$(clean_git -C "$CANARY11" status --porcelain)" "$CANARY11_STATUS_BEFORE" \
+    "case 11: external canary working tree & index are untouched"
+if [ -n "$(clean_git -C "$CASE11/project" rev-parse HEAD 2>/dev/null || true)" ]; then
+    ok "case 11: throwaway fixture initialized its own git repo"
+else
+    bad "case 11: throwaway fixture failed to initialize its own git repo"
+fi
 
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"

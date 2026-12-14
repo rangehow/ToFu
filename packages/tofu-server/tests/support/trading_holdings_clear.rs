@@ -18,7 +18,6 @@ fn sqlite_recovers_bulk_clear_when_an_accepted_sale_reply_is_lost() {
 }
 
 #[test]
-#[ignore = "requires a source-matched standalone TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_retains_an_exact_bulk_clear_result() {
     execute(true);
 }

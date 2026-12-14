@@ -30,7 +30,6 @@ fn sqlite_bound_coordinator_continue() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_bound_coordinator_continue() {
     verify_attempt(false, "continue");
 }
@@ -41,7 +40,6 @@ fn sqlite_bound_coordinator_regenerate() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_bound_coordinator_regenerate() {
     verify_attempt(false, "regenerate");
 }
@@ -52,7 +50,6 @@ fn sqlite_bound_coordinator_checkpoint_resume() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_bound_coordinator_checkpoint_resume() {
     verify_attempt(false, "checkpoint_resume");
 }

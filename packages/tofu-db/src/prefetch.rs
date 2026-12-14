@@ -24,12 +24,14 @@ const MAX_PREFETCH_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 1024 * 1024;
 const PREFETCH_SUBDIRS: [&str; 2] = ["blocks", "payload-segments"];
 
-pub fn prefetch_budget_bytes() -> u64 {
-    std::env::var("TOFU_DB_PREFETCH_MAX_MIB")
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+fn parse_prefetch_budget_mib(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
         .map(|mib| mib.saturating_mul(1024 * 1024).min(MAX_PREFETCH_MAX_BYTES))
         .unwrap_or(DEFAULT_PREFETCH_MAX_BYTES)
+}
+
+pub fn prefetch_budget_bytes() -> u64 {
+    parse_prefetch_budget_mib(std::env::var("TOFU_DB_PREFETCH_MAX_MIB").ok().as_deref())
 }
 
 fn prefetch_targets(data_dir: &Path) -> Vec<PathBuf> {
@@ -62,9 +64,7 @@ fn prefetch_file(path: &Path, budget: &mut u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Spawn the detached bounded prefetch pass; returns None when disabled.
-pub fn start(data_dir: PathBuf) -> Option<thread::JoinHandle<u64>> {
-    let budget = prefetch_budget_bytes();
+fn start_with_budget(data_dir: PathBuf, budget: u64) -> Option<thread::JoinHandle<u64>> {
     if budget == 0 {
         return None;
     }
@@ -92,6 +92,11 @@ pub fn start(data_dir: PathBuf) -> Option<thread::JoinHandle<u64>> {
     }))
 }
 
+/// Spawn the detached bounded prefetch pass; returns None when disabled.
+pub fn start(data_dir: PathBuf) -> Option<thread::JoinHandle<u64>> {
+    start_with_budget(data_dir, prefetch_budget_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,20 +104,16 @@ mod tests {
 
     #[test]
     fn prefetch_reads_files_once_up_to_the_budget() {
-        let directory = std::env::temp_dir().join(format!(
-            "tofudb-prefetch-test-{}-{}",
-            std::process::id(),
-            "once"
-        ));
-        let blocks = directory.join("blocks");
-        let segments = directory.join("payload-segments");
+        let directory = tempfile::tempdir().unwrap();
+        let blocks = directory.path().join("blocks");
+        let segments = directory.path().join("payload-segments");
         fs::create_dir_all(&blocks).unwrap();
         fs::create_dir_all(&segments).unwrap();
         fs::write(blocks.join("a.blk"), vec![1_u8; 3000]).unwrap();
         fs::write(segments.join("b.pseg"), vec![2_u8; 5000]).unwrap();
 
         let mut budget = 4000_u64;
-        for path in prefetch_targets(&directory) {
+        for path in prefetch_targets(directory.path()) {
             if budget == 0 {
                 break;
             }
@@ -120,23 +121,45 @@ mod tests {
         }
         // First file consumed fully (3000), second truncated by the budget.
         assert_eq!(budget, 4000 - 3000 - 1000);
-        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
     fn prefetch_targets_skip_missing_directories() {
-        let directory = std::env::temp_dir().join(format!(
-            "tofudb-prefetch-test-{}-{}",
-            std::process::id(),
-            "missing"
-        ));
-        assert!(prefetch_targets(&directory).is_empty());
+        let directory = tempfile::tempdir().unwrap();
+        assert!(prefetch_targets(directory.path()).is_empty());
     }
 
     #[test]
     fn disabled_budget_spawns_no_thread() {
-        // The env var is process-global; serialize through direct parsing of
-        // the documented default instead of racing other tests on set_var.
-        assert_eq!(DEFAULT_PREFETCH_MAX_BYTES, 512 * 1024 * 1024);
+        let directory = tempfile::tempdir().unwrap();
+        let blocks = directory.path().join("blocks");
+        let segments = directory.path().join("payload-segments");
+        fs::create_dir_all(&blocks).unwrap();
+        fs::create_dir_all(&segments).unwrap();
+        fs::write(blocks.join("a.blk"), vec![1_u8; 3000]).unwrap();
+        fs::write(segments.join("b.pseg"), vec![2_u8; 5000]).unwrap();
+
+        assert_eq!(parse_prefetch_budget_mib(Some("0")), 0);
+        assert_eq!(parse_prefetch_budget_mib(Some(" 0 ")), 0);
+        assert_eq!(parse_prefetch_budget_mib(None), DEFAULT_PREFETCH_MAX_BYTES);
+        assert_eq!(
+            parse_prefetch_budget_mib(Some("not-a-number")),
+            DEFAULT_PREFETCH_MAX_BYTES
+        );
+        assert_eq!(parse_prefetch_budget_mib(Some("64")), 64 * 1024 * 1024);
+        assert_eq!(
+            parse_prefetch_budget_mib(Some("999999999")),
+            MAX_PREFETCH_MAX_BYTES
+        );
+
+        assert!(start_with_budget(directory.path().to_path_buf(), 0).is_none());
+
+        let bounded = start_with_budget(directory.path().to_path_buf(), 4000)
+            .expect("non-zero budget spawns prefetch worker");
+        assert_eq!(bounded.join().unwrap(), 4000);
+
+        let full = start_with_budget(directory.path().to_path_buf(), 64 * 1024)
+            .expect("generous budget spawns prefetch worker");
+        assert_eq!(full.join().unwrap(), 8000);
     }
 }

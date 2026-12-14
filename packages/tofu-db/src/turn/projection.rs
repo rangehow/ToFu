@@ -486,6 +486,7 @@ pub(super) fn materialize_projection_head(
             PROJECTION_HEAD_DOCUMENT_IDENTITY,
             crate::generated_tofudb_ir::MAX_TURN_SNAPSHOT_BYTES,
         )?;
+    database.note_projection_checkpoint_bytes(checkpoint_source_bytes);
     crate::fsync_stats::note_projection_checkpoint_bytes(checkpoint_source_bytes);
     let Value::Object(mut checkpoint) = checkpoint_value else {
         return Err(invalid_data("Turn projection checkpoint is malformed"));

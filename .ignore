@@ -21,7 +21,6 @@ frontend/src/runtime/translation-runtime.generated.js
 frontend/src/runtime/upload-runtime.generated.js
 frontend/src/i18n/generated/
 static/styles.css
-static/settings.css
 static/vite/
 
 # Ordered lazy CSS import entry generated from the settings manifest.

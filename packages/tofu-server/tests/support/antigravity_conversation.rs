@@ -20,7 +20,6 @@ fn sqlite_personal_owner_turn_reaches_antigravity_acp() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_personal_owner_turn_reaches_antigravity_acp() {
     verify(false);
 }

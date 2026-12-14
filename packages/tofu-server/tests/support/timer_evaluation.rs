@@ -502,7 +502,6 @@ fn sqlite_timer_evaluation_cancels_the_exact_queued_and_live_worker() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_timer_evaluation_cancels_the_exact_queued_and_live_worker() {
     let root = scratch("tofudb-timer-evaluation-cancel");
     let authority = start_native_authority(&root, false);
@@ -536,7 +535,6 @@ fn sqlite_timer_evaluation_requires_one_live_owned_worker_lease() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_timer_evaluation_requires_one_live_owned_worker_lease() {
     let root = scratch("tofudb-timer-evaluation");
     let authority = start_native_authority(&root, false);

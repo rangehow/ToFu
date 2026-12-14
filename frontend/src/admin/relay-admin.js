@@ -68,7 +68,8 @@ import { _applyI18n, ready as i18nReady, t } from '../i18n';
     let body = null;
     try { body = await r.json(); } catch (_) {}
     if (!r.ok) {
-      const msg = (body && (body.error || body.message)) || ('HTTP ' + r.status);
+      const msg = (body && (body.detail || body.error || body.message || body.title))
+        || ('HTTP ' + r.status);
       throw new Error(msg);
     }
     return body;

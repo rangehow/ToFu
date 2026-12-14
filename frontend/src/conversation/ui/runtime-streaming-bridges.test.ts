@@ -167,6 +167,96 @@ describe('retained runtime bridges (B1, B2)', () => {
     expect(captured.map(r => r.toolCallId)).toEqual(['js1', 'o1']);
   });
 
+  it('tool_rounds projects a pre-entry refusal envelope and keeps the exact text copyable', () => {
+    const snippet = extractSectionSlice(
+      'frontend/src/runtime/sections/ui/tool_rounds.js',
+      'function _toolRejectionDescriptor(round) {',
+      '/* Synthetic context-injection presentation lives in the typed owner. */',
+    );
+    const escapeHtml = (value: unknown) => String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+    const context = { escapeHtml, t: (key: string, fallback?: string) => fallback ?? key };
+    vm.createContext(context);
+    vm.runInContext(snippet, context);
+    const render = (context as unknown as {
+      _renderRejectedToolLine: (round: Record<string, unknown>, svg: string) => string;
+    })._renderRejectedToolLine;
+    const visibleOnly = (html: string) => html.replace(/<template[\s\S]*?<\/template>/g, '');
+
+    /* The static guards refuse with a JSON envelope whose message carries real
+     * newlines; printing it verbatim collapsed the refusal into one line with
+     * literal "\n" and left the text uncopyable. */
+    const envelope = JSON.stringify({
+      kind: 'git_guard',
+      classification: 'tree_destroying',
+      message: '[git-guard] REFUSED before execution: git checkout -- a.ts\n'
+        + 'Trigger segment 2: git checkout -- a.ts\n'
+        + 'Next: inspect git status, then restate the command with an explicit ack.',
+      diagnostics: { source: 'git_guard', segments: [] },
+      nextAction: 'inspect git status, then restate the command with an explicit ack.',
+    });
+    const html = render({
+      toolName: 'run_command',
+      toolArgs: { command: 'git checkout -- a.ts' },
+      rejection: { kind: 'refused_before_entry', reason: envelope },
+    }, '<svg></svg>');
+
+    const visible = visibleOnly(html);
+    expect(visible).toContain('ptool-refusal-chip');
+    expect(visible).toContain('git_guard');
+    expect(visible).toContain('tree_destroying');
+    expect(visible).toContain('[git-guard] REFUSED before execution');
+    expect(visible).toContain('Trigger segment 2');
+    expect(visible).toContain('<br>');
+    expect(visible).not.toContain('\\n');
+    expect(visible).not.toContain('&quot;kind&quot;');
+    expect(visible).toContain('class="ptool-refusal-copy"');
+    /* The reason the guard wrote is not duplicated below the message. */
+    expect(visible.match(/inspect git status, then restate/g) ?? []).toHaveLength(1);
+
+    /* Copy hands over the untouched envelope, not the projection. */
+    const copied = /<template class="ptool-refusal-source">([\s\S]*?)<\/template>/.exec(html)?.[1] ?? '';
+    const decoded = copied
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+    expect(decoded).toBe(envelope);
+  });
+
+  it('tool_rounds keeps a prose schema rejection readable and still names its kind', () => {
+    const snippet = extractSectionSlice(
+      'frontend/src/runtime/sections/ui/tool_rounds.js',
+      'function _toolRejectionDescriptor(round) {',
+      '/* Synthetic context-injection presentation lives in the typed owner. */',
+    );
+    const context = {
+      escapeHtml: (value: unknown) => String(value),
+      t: (key: string, fallback?: string) => fallback ?? key,
+    };
+    vm.createContext(context);
+    vm.runInContext(snippet, context);
+    const render = (context as unknown as {
+      _renderRejectedToolLine: (round: Record<string, unknown>, svg: string) => string;
+    })._renderRejectedToolLine;
+
+    const html = render({
+      toolName: 'read_file',
+      query: 'read_file',
+      rejection: { kind: 'schema_validation', reason: 'missing required parameter(s): path' },
+    }, '<svg></svg>');
+
+    expect(html).toContain('ptool-error-reason');
+    expect(html).toContain('missing required parameter');
+    expect(html).toContain('schema_validation');
+    expect(html).toContain('class="ptool-refusal-copy"');
+  });
+
   it('streaming_swarm_panel settled snapshot clears all active round statuses, not only searching (B1)', () => {
     const snippet = extractSectionSlice(
       'frontend/src/runtime/sections/ui/streaming_swarm_panel.js',

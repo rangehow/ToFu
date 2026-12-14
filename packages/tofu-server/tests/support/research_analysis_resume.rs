@@ -47,19 +47,16 @@ fn sqlite_research_analysis_rejects_a_source_from_another_scope() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_research_analysis_recovers_two_verified_sources() {
     verify(false, Case::Verified);
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_research_analysis_preserves_single_source_settlement() {
     verify(false, Case::Single);
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_research_analysis_rejects_a_source_from_another_scope() {
     verify(false, Case::WrongLanguage);
 }
@@ -75,7 +72,6 @@ fn sqlite_research_manuscript_rechecks_receipt_before_commit() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_research_manuscript_recovers_only_after_executor_exit() {
     verify(false, Case::Manuscript);
 }

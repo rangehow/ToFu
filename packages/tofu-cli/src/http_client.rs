@@ -428,6 +428,209 @@ pub fn get_raw(
     Ok((status, body_bytes))
 }
 
+struct ChunkedBodyReader<R: std::io::BufRead> {
+    inner: R,
+    remaining: usize,
+    eof: bool,
+}
+
+impl<R: std::io::BufRead> ChunkedBodyReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            eof: false,
+        }
+    }
+
+    fn read_chunk_header(&mut self) -> std::io::Result<usize> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.inner.read_line(&mut line)?;
+            if n == 0 {
+                self.eof = true;
+                return Ok(0);
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let size_hex = trimmed.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid chunk size")
+            })?;
+            if size == 0 {
+                self.eof = true;
+            }
+            return Ok(size);
+        }
+    }
+}
+
+impl<R: std::io::BufRead> Read for ChunkedBodyReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let next = self.read_chunk_header()?;
+            if next == 0 {
+                return Ok(0);
+            }
+            self.remaining = next;
+        }
+        let to_read = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..to_read])?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(0);
+        }
+        self.remaining -= n;
+        if self.remaining == 0 {
+            // Consume trailing CRLF after each chunk payload.
+            let mut crlf = [0u8; 2];
+            let _ = self.inner.read_exact(&mut crlf);
+        }
+        Ok(n)
+    }
+}
+
+/// Stream Server-Sent Events (`text/event-stream`) line-by-line over loopback HTTP/1.1
+/// with transparent `Transfer-Encoding: chunked` support and zero whole-stream buffering.
+///
+/// Calls `on_event(event_type, data)` for every complete SSE frame; returning `false`
+/// closes the stream cleanly.
+pub fn stream_sse(
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, String)],
+    connect_timeout_secs: f64,
+    mut on_event: impl FnMut(&str, &str) -> bool,
+) -> Result<(), HttpError> {
+    use std::io::{BufRead, BufReader};
+
+    let connect_dur = Duration::from_secs_f64(connect_timeout_secs.clamp(0.1, 300.0));
+    let mut stream = connect_host(host, port, connect_dur)?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(connect_dur));
+    // Streaming SSE stays open indefinitely between heartbeats.
+    let _ = stream.set_read_timeout(None);
+
+    let host_header = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: text/event-stream\r\nConnection: close\r\n"
+    );
+    for (name, value) in headers {
+        let reserved = name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("accept")
+            || name.eq_ignore_ascii_case("connection");
+        if reserved || value.contains(['\r', '\n']) {
+            continue;
+        }
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+    stream
+        .flush()
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|err| HttpError::Io(err.to_string()))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| HttpError::Protocol("SSE response missing HTTP status code".into()))?;
+
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|err| HttpError::Io(err.to_string()))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    if !(200..300).contains(&status) {
+        let mut err_body = String::new();
+        let _ = reader.read_to_string(&mut err_body);
+        return Err(HttpError::Protocol(format!(
+            "HTTP {status}: {}",
+            err_body.trim()
+        )));
+    }
+
+    let mut line_reader: Box<dyn BufRead> = if chunked {
+        Box::new(BufReader::new(ChunkedBodyReader::new(reader)))
+    } else {
+        Box::new(reader)
+    };
+
+    let mut event_name = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = line_reader
+            .read_line(&mut line)
+            .map_err(|err| HttpError::Io(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if !data_lines.is_empty() {
+                let ev = if event_name.is_empty() {
+                    "message"
+                } else {
+                    event_name.as_str()
+                };
+                let joined = data_lines.join("\n");
+                let keep_going = on_event(ev, &joined);
+                event_name.clear();
+                data_lines.clear();
+                if !keep_going {
+                    break;
+                }
+            } else {
+                event_name.clear();
+            }
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("event:") {
+            event_name = rest.trim().to_owned();
+        } else if let Some(rest) = trimmed.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

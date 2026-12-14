@@ -15,7 +15,6 @@ fn sqlite_managed_planner_proposes_without_tool_entry() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_planner_proposes_without_tool_entry() {
     verify(false);
 }

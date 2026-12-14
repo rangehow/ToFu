@@ -19,7 +19,6 @@ fn sqlite_research_owner_draft_save_has_exact_revision_cas() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_research_owner_draft_save_has_exact_revision_cas() {
     let root = scratch("tofudb-research-workspace-save");
     let authority = start_native_authority(&root, false);

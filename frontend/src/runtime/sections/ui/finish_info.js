@@ -69,10 +69,10 @@ function _quotaWindowLabel(minutes) {
 
 function _quotaUsageTokens(usage) {
   if (!usage || typeof usage !== 'object') return 0;
-  const total = Number(usage.total_tokens);
+  const total = Number(usage.total_tokens ?? usage.totalTokens);
   if (Number.isFinite(total) && total >= 0) return total;
-  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
+  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? usage.inputTokens ?? 0);
+  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? usage.outputTokens ?? 0);
   return (Number.isFinite(input) && input > 0 ? input : 0)
     + (Number.isFinite(output) && output > 0 ? output : 0);
 }
@@ -234,8 +234,10 @@ function renderFinishInfo(msg, turnId) {
   const _mid = msg.model || msg.preset || msg.effort || "";
   const _pid = msg.provider_id || msg.providerId || "";
   const u = msg.usage || {};
+  const _settledCost = msg.cost || null;
+  const _tokens = normalizeTokenUsage(u, _settledCost);
   const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : n.toString());
-  const thk = u.reasoning_tokens || u.thinking_tokens || 0;
+  const thk = _tokens.thinkingTokens ?? 0;
 
   // Model tag — auto-detect brand from model_id
   // The typed owner reads the canonical response-authoring round. It may use
@@ -386,20 +388,28 @@ function renderFinishInfo(msg, turnId) {
     }
   }
   if (u) {
-    const inp = u.prompt_tokens || u.input_tokens || 0;
-    const out = u.completion_tokens || u.output_tokens || 0;
+    const inp = _tokens.totalInputTokens ?? 0;
+    const out = _tokens.outputTokens ?? 0;
     // API rounds info
     const rounds = msg.apiRounds || [];
     const numRounds = rounds.length;
-    const _settledCost = msg.cost || null;
-    const _tokens = normalizeTokenUsage(u, _settledCost);
     const _tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
-    if (Object.values(_tokens).some(value => value !== null)) {
+    const _emptyZeroRoundPlaceholder = u.rounds === 0
+      && !('prompt_tokens' in u)
+      && !_settledCost
+      && (_tokens.totalInputTokens ?? 0) === 0
+      && (_tokens.outputTokens ?? 0) === 0
+      && (_tokens.cacheReadTokens ?? 0) === 0
+      && (_tokens.cacheWriteTokens ?? 0) === 0
+      && thk === 0;
+    if (!_emptyZeroRoundPlaceholder
+        && Object.values(_tokens).some(value => value !== null)) {
       // Equal total input/output can have radically different prices when one
       // request reuses a warm prefix and another re-bills it uncached. Keep
       // the collapsed footer honest by showing the backend's convention-safe
       // split at a glance; the rich popover remains the per-round drill-down.
-      let tokText = escapeHtml(t('finishInfo.inputSplit', {
+      const _estPrefix = (u.estimated === true || msg.usageComplete === false) ? '~' : '';
+      let tokText = _estPrefix + escapeHtml(t('finishInfo.inputSplit', {
         total: _tokenText(_tokens.totalInputTokens),
         uncached: _tokenText(_tokens.inputTokens),
         cache: _tokenText(_tokens.cacheReadTokens),
@@ -480,12 +490,15 @@ function renderFinishInfo(msg, turnId) {
         }
       }
     }
-    const cw = u.cache_write_tokens || u.cache_creation_input_tokens || 0;
-    const cr = u.cache_read_tokens || u.cache_read_input_tokens || 0;
+    const cw = _tokens.cacheWriteTokens ?? 0;
+    const cr = _tokens.cacheReadTokens ?? 0;
     // Enhanced cost display with per-round breakdown.
     // Prefer cost from the authoritative settled-turn projection. Fall back
-    // to lazy calculation while the live terminal projection is arriving.
-    const costInfo = _settledCost || calcCostCny(u, _mid, _pid);
+    // to lazy calculation while the live terminal projection is arriving or
+    // for historical turns persisted without `projection.cost`.
+    const _costModel = _realModel || _mid || msg._conversationModel || "";
+    const _costProvider = _realProvider || _pid || msg._conversationProviderId || "";
+    const costInfo = _settledCost || calcCostCny(u, _costModel, _costProvider);
     if (costInfo && costInfo.costCny > 0) {
       /* Epic-E sub-8: the popover builds LAZILY on first open — the
        * builder lives in ui/finish_info_rich.js and the feature bridge
@@ -493,7 +506,7 @@ function renderFinishInfo(msg, turnId) {
        * Stash the build context by stable Turn identity; embed nothing. */
       if (turnId) _rememberCostContext(turnId, {
         costInfo, rounds, numRounds, u, inp, out, cw, cr, thk,
-        mid: _mid, pid: _pid, taskId: msg._taskId || '',
+        mid: _costModel, pid: _costProvider, taskId: msg._taskId || '',
         toolRounds: msg.toolRounds || [],
       });
       let savingsHtml = "";

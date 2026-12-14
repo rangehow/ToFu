@@ -15,7 +15,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     TradingHoldingClearConflict, TradingHoldingClearConflictReason, TradingHoldingClearRequest,
     TradingHoldingClearResult,
 };

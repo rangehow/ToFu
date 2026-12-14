@@ -40,7 +40,7 @@ use tofu_core_rs::engine::storage_v2::{
 };
 use tofu_core_rs::engine::tools::{web, McpHostClient, ProductionToolPort, SessionRole};
 use tofu_core_rs::wire::Protocol;
-use tofu_storage_client::{StorageBackend, StorageV2Client};
+use tofu_storage_client::StorageV2Client;
 
 use crate::execution_host::compaction_worker::{
     push_compaction_event_hook, ClientCompactionStorage, LedgerStorageConfig,
@@ -691,11 +691,7 @@ impl NativeEnginePortsFactory {
                 }, "required": ["projectPath", "action"]}
             }}));
         }
-        let ledger_active = self
-            .config
-            .storage_client
-            .as_ref()
-            .is_some_and(|client| client.backend() == StorageBackend::TofuDb);
+        let ledger_active = self.config.storage_client.is_some();
         if task.context["dagNodeId"].as_str().is_some() {
             let can_write = task.context["writeScopes"]
                 .as_array()
@@ -1521,15 +1517,11 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             tools = tools.with_lifecycle_projection(&proj, &disclosed);
         }
         let config = ledger_config(task, role, frame_id);
-        // The unified context ledger (`turn.ledger.*` / `turn.frame.fold`) is
-        // owned exclusively by native TofuDB; SQLite and Postgres backends keep
-        // `ledger = None` so they never fail with `database_unsupported`.
-        let (ledger, compaction) = match self
-            .config
-            .storage_client
-            .as_ref()
-            .filter(|client| client.backend() == StorageBackend::TofuDb)
-        {
+        // The unified context ledger (`turn.ledger.*` / `turn.compaction.*` /
+        // `turn.frame.fold` / `turn.rule_board.mutate`) runs through the shared
+        // `tofu-compaction::context_ledger` engine on TofuDB, SQLite, and
+        // PostgreSQL alike.
+        let (ledger, compaction) = match self.config.storage_client.as_ref() {
             Some(client) => {
                 // One process-wide compaction pool shared across all tasks on
                 // this host; each task holds only a lightweight scoped handle
@@ -1675,10 +1667,10 @@ impl EnginePortsFactory for FnEnginePortsFactory {
 mod tests {
     use super::*;
     use crate::execution_host::ops::TaskIdentity;
-    use tofu_storage_client::ClientConfig;
+    use tofu_storage_client::{ClientConfig, StorageBackend};
 
     #[test]
-    fn sqlite_backend_never_attaches_tofudb_only_context_ledger() {
+    fn sqlite_backend_attaches_unified_context_ledger() {
         let mut cfg =
             ClientConfig::new("127.0.0.1", 1, b"0123456789abcdef0123456789abcdef", 7, None);
         cfg.backend = StorageBackend::Sqlite;
@@ -1711,8 +1703,8 @@ mod tests {
         };
         let ports = factory.ports(&task).unwrap();
         assert!(
-            ports.ledger.is_none() && ports.compaction.is_none(),
-            "SQLite storage backend must not attach the TofuDB-only context ledger"
+            ports.ledger.is_some() && ports.compaction.is_some(),
+            "SQLite storage backend must attach the unified context ledger"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

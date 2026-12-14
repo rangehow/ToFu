@@ -4,7 +4,6 @@ use super::{
     cgroup_oom_kill_count, obj, reap_children_of_previous_image, value_text, LifecycleManager,
     DEFAULT_BOOT_GRACE, DEFAULT_WEDGE_STREAK,
 };
-use crate::front_door::FrontDoorChild;
 use crate::json::{Object, ObjectExt};
 use crate::mlog;
 use crate::procfs::hostname;
@@ -65,7 +64,6 @@ impl LifecycleManager {
                 }
             }
             self.settle_departed_worker(s);
-            self.stop_front_door(s);
             if let Err(error) = self.stop_resident_services(s) {
                 Self::set_observed(
                     s,
@@ -105,7 +103,6 @@ impl LifecycleManager {
             }
             Self::remember_worker(s, &status, "");
             let execution_ready = self.recover_execution_service(s);
-            let front_door_error = self.reconcile_front_door(s);
             let probe = self.http_probe(s, pid);
             if probe.truthy("liveness") && probe.truthy("ready") {
                 let unready_since = s.state.f64_of("unreadySince");
@@ -118,11 +115,6 @@ impl LifecycleManager {
                     );
                 }
                 if !execution_ready {
-                    self.save_logged(s);
-                    return;
-                }
-                if !front_door_error.is_empty() {
-                    Self::set_observed(s, "degraded", &front_door_error);
                     self.save_logged(s);
                     return;
                 }
@@ -495,12 +487,6 @@ impl LifecycleManager {
     pub fn worker_running(&self) -> bool {
         let s = self.lock();
         self.lock_status(&s).truthy("running")
-    }
-
-    /// Whether an optional front-door child is alive (used by ownership loss retirement).
-    pub fn front_door_running(&self) -> bool {
-        let mut s = self.lock();
-        s.front_door.as_mut().is_some_and(FrontDoorChild::is_alive)
     }
 
     /// Exposed for tests.

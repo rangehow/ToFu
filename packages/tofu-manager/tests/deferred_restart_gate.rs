@@ -628,13 +628,10 @@ fn the_deferred_http_route_holds_for_engine_attempts_and_releases_when_quiet() {
         }
     });
 
-    // Point manager at the fake front door port and force instant validation refusal
-    // once manager.restart actually runs (zero cargo builds).
-    std::fs::write(
-        scratch.join(".env"),
-        format!("PORT={front_port}\nTOFU_FRONT_LISTEN=not-a-valid-listen-addr\n"),
-    )
-    .expect("write .env");
+    // Point manager at the fake front door port; once manager.restart runs, the
+    // scratch project has no built `tofu-server` binary so it refuses instantly
+    // at server preparation (zero cargo builds).
+    std::fs::write(scratch.join(".env"), format!("PORT={front_port}\n")).expect("write .env");
 
     let canonical = std::fs::canonicalize(&scratch).expect("canonicalize scratch");
     let canonical_str = canonical.to_string_lossy().into_owned();
@@ -800,7 +797,7 @@ fn the_deferred_http_route_holds_for_engine_attempts_and_releases_when_quiet() {
         std::thread::yield_now();
     };
     assert_eq!(last_restart["source"], "http-deferred");
-    assert_eq!(last_restart["stage"], "validation");
+    assert_eq!(last_restart["stage"], "server preparation");
 
     // 6. Clean shutdown of server and loopback listeners.
     server.request_shutdown();

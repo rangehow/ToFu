@@ -1571,9 +1571,6 @@ const LEDGER_TOOL_B_HIST_TOKENS: u32 = 120_000;
 /// is non-fatal for the swarm record: the agent still runs, but without a
 /// ledger frame it cannot be folded later.
 fn ledger_enter_subframe(ctx: &StorageToolContext<'_>, agent_id: &str) -> Option<u64> {
-    if ctx.client.backend() != tofu_storage_client::StorageBackend::TofuDb {
-        return None;
-    }
     let command_id = ctx.cmd_id(&format!("ledger-frame-enter-{agent_id}"));
     let payload = json!({
         "owner_user_id": ctx.owner_user_id,

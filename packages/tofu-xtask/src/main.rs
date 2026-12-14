@@ -3,7 +3,7 @@
 //! `tofu-xtask contracts [--check] [--root DIR]` renders every retained
 //! non-Python artifact from the machine-readable contracts in `contracts/`:
 //!
-//! - `contracts/api_v1.yaml` -> `packages/tofu-contracts/src/generated_api_v1.rs`
+//! - `contracts/api_v1.yaml` -> `packages/tofu-api-contracts/src/generated_api_v1.rs`
 //!   and `contracts/api_endpoint_index_v1.json`
 //! - `contracts/events_v1.json` -> `packages/tofu-contracts/src/generated_events_v1.rs`
 //!   and `frontend/src/api/event-contract.generated.ts`
@@ -153,11 +153,11 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         Output::borrowed(api_v1::CONTRACT, api_v1::render_yaml(&api_paths)?),
         Output::borrowed(
             api_v1::RUST_OUTPUT,
-            api_v1::render_rust(&api, tofu_contracts::route_registry::ROUTES)?,
+            api_v1::render_rust(&api, tofu_api_contracts::route_registry::ROUTES)?,
         ),
         Output::borrowed(
             api_v1::INDEX_OUTPUT,
-            api_v1::render_index(&api, tofu_contracts::route_registry::ROUTES)?,
+            api_v1::render_index(&api, tofu_api_contracts::route_registry::ROUTES)?,
         ),
         // Events v1
         Output::borrowed(events::RUST_OUTPUT, events::render_rust(&events)?),
@@ -282,14 +282,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
                 storage_and_replay::DELIVERY_CONTRACT,
             )?)?,
         ),
-        Output::borrowed(
-            storage_and_replay::WORKER_CONTROL_RS_OUTPUT,
-            worker_control.rust,
-        ),
-        Output::borrowed(
-            storage_and_replay::COMMIT_WATCH_H_OUTPUT,
-            worker_control.abi_header,
-        ),
+        Output::borrowed(storage_and_replay::WORKER_CONTROL_RS_OUTPUT, worker_control),
         Output::borrowed(
             storage_and_replay::INSPECTOR_RS_OUTPUT,
             storage_and_replay::render_request_inspector_projection(&read(
@@ -314,12 +307,8 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             )?)?,
         ),
         Output::borrowed(
-            policy_and_abi::CHECKPOINT_STORAGE_ABI_H_OUTPUT,
-            checkpoint_storage_abi.header,
-        ),
-        Output::borrowed(
             policy_and_abi::CHECKPOINT_STORAGE_ABI_RS_OUTPUT,
-            checkpoint_storage_abi.rust,
+            checkpoint_storage_abi,
         ),
     ];
     let rustfmt_paths = [

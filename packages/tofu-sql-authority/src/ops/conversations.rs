@@ -1294,6 +1294,7 @@ fn drop_active_conversation_rows(
 ) -> OpResult<bool> {
     mark_conversation_search_projection_dirty(session, conv_id, user_id)?;
     delete_conversation_continuations(session, conv_id, user_id)?;
+    crate::ops::turns::ledger::delete_conversation_ledger(session, conv_id, user_id)?;
     let live_rows = session.fetch_all(
         "SELECT turn_id,conversation_id,user_id,current_attempt_id \
          FROM storage_conversation_turns WHERE conversation_id=? AND user_id=? \

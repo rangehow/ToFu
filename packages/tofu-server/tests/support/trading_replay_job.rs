@@ -8,7 +8,7 @@ use super::*;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
-use tofu_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams;
+use tofu_api_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams;
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     DurableJobAvailability, TaskExecutionFailure, TaskExecutionPort,

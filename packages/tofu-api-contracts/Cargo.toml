@@ -1,0 +1,23 @@
+[package]
+name = "tofu-api-contracts"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "HTTP/OpenAPI v1 route registry, component schemas, and generated API serde types isolated from core tofu-contracts"
+publish = false
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tofu-contracts = { path = "../tofu-contracts" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+result_large_err = "allow"

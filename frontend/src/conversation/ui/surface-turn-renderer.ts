@@ -68,6 +68,7 @@ export function createSurfaceTurnRenderer(
     nodes.map(node => () => removeRenderedNode(node)),
   ));
   const { ensurePart, directKeyedChildren } = dom;
+  const adoptedFlatTurns = new WeakSet<HTMLElement>();
 
   /* Surface chrome, not content: renderers and the outline never see it. The
    * button is retained across repaint, so focus survives a toggle. Every commit
@@ -296,30 +297,31 @@ export function createSurfaceTurnRenderer(
 
     const content = ensurePart(turnNode, 'turn-content');
     design.decorate(content, 'turn-content');
-    /* Adopt nodes created by the short-lived flat Surface schema. This makes
-     * a hot asset swap converge without duplicating one Turn's content.
-     * Collapse to a single node per part: if content already owns the part
-     * (or a prior swap left more than one flat copy), keep exactly one and
-     * drop the rest, otherwise a stray flat footer would persist beside the
-     * managed one and render the telemetry strip twice. */
-    for (const part of [
-      'turn-header', 'turn-blocks-earlier', 'turn-blocks',
-      'turn-plan-decision', 'turn-branches', 'turn-actions', 'turn-footer',
-    ]) {
-      const flatNode = directPart(turnNode, part);
-      if (flatNode) {
-        const adopted = directPart(content, part);
-        if (adopted && adopted !== flatNode) {
-          removeRenderedNode(flatNode);
-        } else {
-          content.appendChild(flatNode);
+    /* Adopt nodes created by the short-lived flat Surface schema once per
+     * Turn node. This makes a hot asset swap converge without duplicating one
+     * Turn's content, while avoiding 7× child-array allocations on every
+     * subsequent streaming commit of an already-adopted Turn. */
+    if (!adoptedFlatTurns.has(turnNode)) {
+      adoptedFlatTurns.add(turnNode);
+      for (const part of [
+        'turn-header', 'turn-blocks-earlier', 'turn-blocks',
+        'turn-plan-decision', 'turn-branches', 'turn-actions', 'turn-footer',
+      ]) {
+        const flatNode = directPart(turnNode, part);
+        if (flatNode) {
+          const adopted = directPart(content, part);
+          if (adopted && adopted !== flatNode) {
+            removeRenderedNode(flatNode);
+          } else {
+            content.appendChild(flatNode);
+          }
         }
-      }
-      let surviving: HTMLElement | null = null;
-      for (const node of Array.from(content.children) as HTMLElement[]) {
-        if (node.dataset.conversationPart !== part) continue;
-        if (surviving) removeRenderedNode(node);
-        else surviving = node;
+        let surviving: HTMLElement | null = null;
+        for (const node of Array.from(content.children) as HTMLElement[]) {
+          if (node.dataset.conversationPart !== part) continue;
+          if (surviving) removeRenderedNode(node);
+          else surviving = node;
+        }
       }
     }
     const header = ensurePart(
@@ -486,6 +488,8 @@ export function createSurfaceTurnRenderer(
     turnNode._tofuTurnPlanDecision = planDecisionForTurn;
     turnNode._tofuTurnNarrationOpen = narrationOpen;
     turnNode._tofuTurnSurfaceOptions = options;
+    turnNode._tofuContextRail = contextRail;
+    turnNode._tofuBlocksLater = blocksLater;
   };
 
   return { dom, renderTurn, removeNode: removeRenderedNode };

@@ -536,13 +536,61 @@ function selectThinkingDepth(depth) {
 }
 runtimeScope.selectThinkingDepth = selectThinkingDepth;
 
-// Narrow retained adapter; remove with the remaining composer model UI migration.
-const _thinkingDepthSlider = createThinkingDepthSlider({
-  document, translate: (key) => t(key), commit: (depth) => selectThinkingDepth(depth),
+// Demand-loaded interactive slider widget; pure depth policy lives in thinking-depth-policy.ts.
+let _thinkingDepthSliderImpl = null;
+let _thinkingDepthSliderPromise = null;
+let _thinkingDepthSliderDestroyed = false;
+let _thinkingDepthSliderLastSync = null;
+function _ensureThinkingDepthSlider() {
+  if (_thinkingDepthSliderDestroyed) return Promise.resolve(null);
+  if (_thinkingDepthSliderImpl) return Promise.resolve(_thinkingDepthSliderImpl);
+  if (!_thinkingDepthSliderPromise) {
+    _thinkingDepthSliderPromise = loadLazyFeature(
+      'thinkingDepthSlider', () => import('../features/thinking-depth-slider'),
+    ).then(({ createThinkingDepthSlider }) => {
+      if (_thinkingDepthSliderDestroyed) return null;
+      _thinkingDepthSliderImpl = createThinkingDepthSlider({
+        document, translate: (key) => t(key), commit: (depth) => selectThinkingDepth(depth),
+      });
+      if (_thinkingDepthSliderLastSync) {
+        _thinkingDepthSliderImpl.sync(_thinkingDepthSliderLastSync[0], _thinkingDepthSliderLastSync[1]);
+      }
+      return _thinkingDepthSliderImpl;
+    }).catch((error) => {
+      _thinkingDepthSliderPromise = null;
+      console.warn('[ThinkingDepthSlider] lazy load failed:', error);
+      return null;
+    });
+  }
+  return _thinkingDepthSliderPromise;
+}
+if (typeof document !== 'undefined') {
+  const _wakeThinkingSlider = (event) => {
+    const target = event?.target;
+    if (target instanceof Element && target.closest('[data-thinking-depth-slider], #modelPickerTrigger, #modelDropdown')) {
+      void _ensureThinkingDepthSlider();
+    }
+  };
+  document.addEventListener('pointerdown', _wakeThinkingSlider, { capture: true, passive: true });
+  document.addEventListener('focusin', _wakeThinkingSlider, { capture: true, passive: true });
+  retainedCompositionLifecycle.add(() => {
+    document.removeEventListener('pointerdown', _wakeThinkingSlider, true);
+    document.removeEventListener('focusin', _wakeThinkingSlider, true);
+  });
+}
+retainedCompositionLifecycle.add(() => {
+  _thinkingDepthSliderDestroyed = true;
+  _thinkingDepthSliderImpl?.destroy();
 });
-retainedCompositionLifecycle.add(() => _thinkingDepthSlider.destroy());
 function _updateDepthButtons(activeDepth) {
-  _thinkingDepthSlider.sync(activeDepth, _composerReasoningOptions() ?? _isThinkingCapable(config.model));
+  const options = _composerReasoningOptions() ?? _isThinkingCapable(config.model);
+  _thinkingDepthSliderLastSync = [activeDepth, options];
+  if (_thinkingDepthSliderImpl) {
+    _thinkingDepthSliderImpl.sync(activeDepth, options);
+  } else if (typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
+    // Load asynchronously after first paint so visible slider tracks sync cleanly without taxing startup.
+    requestAnimationFrame(() => { void _ensureThinkingDepthSlider(); });
+  }
 }
 function _applySearchModeUI(mode) {
   // 'single' is a retired mode — fold legacy values into 'multi'.

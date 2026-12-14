@@ -1,4 +1,8 @@
 /** Demand-loaded owner for creative image generation and result retries. */
+import '../styles/application/02-image-toolbar.css';
+import '../styles/application/02-image-toolbar-model-options.css';
+import '../styles/application/02-image-results.css';
+import '../styles/application/02-image-batch.css';
 import '../runtime/image-generation-runtime.generated.js';
 import {
   announceFeatureDomainLoaded,

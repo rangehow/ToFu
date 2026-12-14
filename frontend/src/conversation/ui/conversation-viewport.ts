@@ -147,7 +147,11 @@ export function createConversationViewportPort(
     if (disposed || (!force && (!following || !(options.canFollowLatest?.() ?? true)))) return;
     if (!following) cancelLayout();
     following = true;
-    writeBottom();
+    // Streaming tail follow (force = false) runs directly after DOM writes in
+    // commitLatest; reading scrollHeight/clientHeight synchronously there forces
+    // a synchronous layout reflow on every token. Defer to the single post-layout
+    // frame (which runs before paint), preserving immediate pinning when forced.
+    if (force) writeBottom();
     // One deferred layout write per frame, regardless of stream burst size.
     if (cancelScheduled) return;
     const epoch = ++layoutEpoch;

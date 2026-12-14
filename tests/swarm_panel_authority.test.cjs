@@ -32,7 +32,7 @@ function runtime() {
     escapeHtml: String, t: (key, params = {}) => (/^(bgActivity\.summary|swarm\.summary|swarm\.failure|swarm\.phase\.failed)/.test(key)
       ? locale[key] || key : key).replace(/\{(\w+)\}/g, (match, name) => params[name] ?? match), renderMarkdown: String,
     _toolIcon: () => '', _toolDisplayName: String,
-    _TOOL_DISPLAY: {}, toolRoundSvg: () => '<svg></svg>',
+    _TOOL_DISPLAY: {}, explicitToolRoundDisplay: () => null, toolRoundSvg: () => '<svg></svg>',
     _swEnsureTicker: () => {}, _swDemandReconciliation: () => {},
     SWARM_RECONCILIATION_POLICY: { intervalMs: 20000, fastMs: 1000 },
 

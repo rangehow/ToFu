@@ -75,7 +75,6 @@ fn build_upstream_multipart(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

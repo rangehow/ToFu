@@ -951,7 +951,6 @@ fn latency_contest(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn netpath_record_outcome(
     state: &Value,
     ok: bool,
@@ -1768,7 +1767,6 @@ pub fn scrub_secret(text: &str, secrets: &[String]) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn describe_proxy_route(
     host: &str,
     explicit_proxy: &str,

@@ -173,7 +173,6 @@ pub(crate) fn create_handle_channel() -> (WeComHandle, mpsc::UnboundedReceiver<O
 }
 
 /// Run one WeCom WebSocket session until stopped, kicked, auth-refused, or closed.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_session(
     routes: Arc<NativeRoutes>,
     owner: i64,

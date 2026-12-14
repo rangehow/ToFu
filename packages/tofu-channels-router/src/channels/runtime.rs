@@ -277,7 +277,6 @@ pub fn validate_configure_thread(
     Ok((key, clean_note))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn apply_configure_thread(
     key: &ThreadKey,
     current: &Value,

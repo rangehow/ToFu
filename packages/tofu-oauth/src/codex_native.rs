@@ -381,7 +381,6 @@ fn meta_stamp(meta: &fs::Metadata) -> Value {
 }
 
 /// Pure publication decision for `codex_command_login.run_probe`.
-#[allow(clippy::too_many_arguments)]
 pub fn codex_native_decide_publication(
     context: &Value,
     fresh_home_issue: &str,
@@ -442,7 +441,6 @@ pub fn codex_native_decide_publication(
 }
 
 /// Pure file-based Codex login reader & validator (`packages/tofu-oauth/src`).
-#[allow(clippy::too_many_arguments)]
 pub fn codex_read_file_login(
     expected_account_id: &str,
     codex_home: Option<&str>,

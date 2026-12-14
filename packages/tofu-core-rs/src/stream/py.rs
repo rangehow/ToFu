@@ -111,48 +111,7 @@ pub fn repr(text: &str) -> Flow<String> {
 }
 
 /// `repr(float)`: the shortest round-trip digits in CPython's layout.
-pub fn float_repr(value: f64) -> String {
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0"
-        } else {
-            "0.0"
-        }
-        .into();
-    }
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').expect("{:e} has an exponent");
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let exponent: i32 = exponent.parse().expect("{:e} exponent is an integer");
-    let point = exponent + 1;
-    let body = if (-3..=16).contains(&point) {
-        let len = digits.len() as i32;
-        if point <= 0 {
-            format!("0.{}{digits}", "0".repeat((-point) as usize))
-        } else if point >= len {
-            format!("{digits}{}.0", "0".repeat((point - len) as usize))
-        } else {
-            format!(
-                "{}.{}",
-                &digits[..point as usize],
-                &digits[point as usize..]
-            )
-        }
-    } else {
-        let tail = if digits.len() > 1 {
-            format!(".{}", &digits[1..])
-        } else {
-            String::new()
-        };
-        let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{}{tail}e{sign}{:02}", &digits[..1], exponent.abs())
-    };
-    if value < 0.0 {
-        format!("-{body}")
-    } else {
-        body
-    }
-}
+pub use tofu_bytes_util::python_float_repr as float_repr;
 
 fn number_repr(number: &serde_json::Number) -> String {
     if number.is_f64() {

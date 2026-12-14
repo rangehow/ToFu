@@ -239,7 +239,6 @@ impl LicenseStore {
     /// Evaluate the owner's commercial entitlement for a deliverable export and
     /// atomically append a tamper-evident SHA-256 provenance receipt to the
     /// owner's ledger.
-    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_export_gate(
         &self,
         owner_user_id: &str,

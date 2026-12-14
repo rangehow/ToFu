@@ -124,7 +124,6 @@ fn principal_subject_id(principal: Option<&AuthContext>, owner_id: i64) -> Strin
         .unwrap_or_else(|| format!("user:{owner_id}"))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_update_working_facts(
     routes: &NativeRoutes,
     method: &Method,
@@ -596,7 +595,6 @@ pub(crate) async fn project_review_facts(
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_read_working_fact_consumers(
     routes: &NativeRoutes,
     method: &Method,

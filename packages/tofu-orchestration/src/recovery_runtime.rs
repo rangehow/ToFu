@@ -155,7 +155,6 @@ pub fn verify_reconciled_record(admission: &Value, record: &Value) -> Result<(),
 
 // ── Invocation Recovery helpers (invocation_recovery) ────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_completion_candidate(
     event: &Value,
     child_id: &Value,
@@ -325,7 +324,6 @@ pub fn validate_actor_binding(
 
 // ── Invocation Frontier helpers (invocation_frontier) ────────────────
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_actor_frontier_inputs(
     admission: &Value,
     owner: i64,
@@ -978,7 +976,6 @@ pub fn match_source_bindings(
     Ok(pairs)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_pending_observation(
     key: &str,
     kind: &str,

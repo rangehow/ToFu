@@ -475,7 +475,6 @@ pub fn sorted_json_result(summary: &Value) -> String {
 }
 
 /// Validate and build the `scheduler.task.create` payload.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_create_task(
     user_id: i64,
     task_id: &str,
@@ -948,7 +947,6 @@ pub fn watchdog_review_command_id(owner: i64, task_id: &str, occurrence: &str) -
 }
 
 /// Build the `scheduler.task.ensure` command tuple for `_ensure_keyed_task`.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_ensure_keyed_task(
     owner_user_id: i64,
     system_key: &str,
@@ -1106,7 +1104,6 @@ pub fn task_principal_spec(
 }
 
 /// Pure preflight routing & policy check for `ScheduledTaskManager._execute_task`.
-#[allow(clippy::too_many_arguments)]
 pub fn plan_task_execution(
     task_type: &str,
     task_id: &str,

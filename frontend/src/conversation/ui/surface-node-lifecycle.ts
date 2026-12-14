@@ -20,7 +20,8 @@ const PRESENTATION_REFERENCES = [
   '_tofuTurnHeaderRenderer', '_tofuTurnActionsRenderer', '_tofuTurnFooterRenderer',
   '_tofuContextBlock', '_tofuTurnContextRailRenderer', '_tofuPlanDecision',
   '_tofuPlanDecisionRenderer', '_tofuTurnVm', '_tofuTurnEntries', '_tofuTurnPlanDecision',
-  '_tofuTurnSurfaceOptions', '_tofuLane', '_tofuLaneHeaderRenderer',
+  '_tofuTurnSurfaceOptions', '_tofuContextRail', '_tofuBlocksLater',
+  '_tofuLane', '_tofuLaneHeaderRenderer',
   '_tofuQueueItem', '_tofuQueueRenderer', '_tofuQueueContext',
 ] as const satisfies ReadonlyArray<keyof ManagedNode>;
 

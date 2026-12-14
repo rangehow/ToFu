@@ -873,7 +873,6 @@ pub fn fetch_host_key(url: &str) -> String {
 
 pub type EngineSelectionPlan = Result<(Vec<String>, Vec<String>, bool, bool), (String, String)>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_engine_selection(
     query: &str,
     requested: Option<&[String]>,

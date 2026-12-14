@@ -215,7 +215,6 @@ pub fn short_hash(value: &str, length: usize) -> String {
     hex_str.chars().take(length).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn namespace_name_from_stats(
     owner_user_id: i64,
     workspace: &str,

@@ -185,7 +185,6 @@ pub(super) async fn handle_skill_source(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_skill_source_update(
     routes: &NativeRoutes,
     method: &Method,
@@ -578,7 +577,6 @@ pub(super) async fn handle_project(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_presentations(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -785,7 +783,6 @@ pub(super) async fn handle_presentations(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_project_update(
     routes: &NativeRoutes,
     method: &Method,

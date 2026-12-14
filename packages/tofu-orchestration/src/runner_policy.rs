@@ -55,7 +55,6 @@ pub fn validate_runner_config(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_model_route(
     node: &Value,
     selected_model: &str,
@@ -162,7 +161,6 @@ pub fn validate_allowed_tools(node: &Value) -> Result<Value, String> {
     Ok(Value::Array(names))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn model_switched_event(
     node_id: &Value,
     role: &str,
@@ -378,7 +376,6 @@ pub fn last_vu_user_content(messages: &[Value]) -> String {
     String::new()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_chat_terminal_events(
     iterations: i64,
     stop_reason: &str,
@@ -450,7 +447,6 @@ pub fn unavailable_failure_spec(config: &Value) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn autopilot_closeout_plan(
     task_id: &str,
     task_goal_run_id: &str,

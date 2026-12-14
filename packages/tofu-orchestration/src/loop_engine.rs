@@ -238,7 +238,6 @@ pub fn init_loop_state(
 /// Evaluate the post-verdict decision phase of one Python-path verifier-loop iteration.
 ///
 /// Mirrors `OrchestrationLoopRuntime._run_python` lines 344-697 byte-for-byte.
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_iteration(
     state_val: &Value,
     verifier_role: &str,

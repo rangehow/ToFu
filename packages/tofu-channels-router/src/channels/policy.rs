@@ -65,7 +65,6 @@ pub fn has_command_chat(channel: &str) -> Result<bool, RpcError> {
     Ok(channel_trait_bool(channel, "commandChat"))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn classify_event(
     channel: &str,
     is_private: bool,
@@ -95,7 +94,6 @@ pub fn classify_event(
     Ok(disposition)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn classify_person(
     channel: &str,
     is_private: bool,

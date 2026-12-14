@@ -16,7 +16,6 @@ fn render_path(root_display: &str, parts: &[String]) -> String {
     format!("{trimmed}/{}", parts.join("/"))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn shell_find(
     base: &str,
     root: &str,

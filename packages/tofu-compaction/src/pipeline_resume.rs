@@ -196,7 +196,6 @@ pub fn admission_decompose_measurement(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn admission_build_evidence(
     budget_decision: Option<&Value>,
     round_num: i64,
@@ -231,7 +230,6 @@ pub fn admission_build_evidence(
     Value::Object(ev)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn admission_post_summary_decision(
     compacted: bool,
     local_failure: &str,
@@ -352,7 +350,6 @@ pub fn pressure_first_change_with_prefix(before: &[Value], after: &[Value]) -> V
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pressure_accept_decision(
     total_tokens: i64,
     after: i64,
@@ -388,7 +385,6 @@ pub fn pressure_accept_decision(
     json!({"accepted": true, "payback": Value::Null})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pressure_build_evidence(
     round_num: i64,
     mandatory: bool,
@@ -420,7 +416,6 @@ pub fn pressure_build_evidence(
     Value::Object(ev)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn pressure_build_evidence_with_log(
     round_num: i64,
     mandatory: bool,

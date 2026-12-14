@@ -11,7 +11,6 @@ use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
 use tofu_orchestration::specs::MAX_RUN_INPUT_LENGTH;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -213,7 +212,6 @@ pub(super) async fn handle(
     start_response(method, &run_id, &source, &run.inspection, true, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn start_human_gate(
     routes: &NativeRoutes,
     method: &Method,

@@ -614,7 +614,6 @@ fn merge_map(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mark_user_side(
     msg: &mut Map<String, Value>,
     role: &str,

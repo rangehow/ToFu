@@ -634,7 +634,6 @@ impl Dispatch<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::routes::project_workspace) async fn write(
     routes: &NativeRoutes,
     method: &Method,

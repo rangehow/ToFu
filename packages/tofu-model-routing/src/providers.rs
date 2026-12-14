@@ -253,7 +253,6 @@ pub fn discovered_provider_id(brand: &str, base_url: &str) -> String {
     format!("byo-{brand_text}-{}", &digest[..16])
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_discovered_provider_bundle(
     provider_id: &Value,
     display_name: &Value,
@@ -1213,7 +1212,6 @@ pub fn managed_provider_url_claimed(document: &Value, provider_id: &str, bundle:
 }
 
 /// Apply one managed-provider replacement candidate build + normalize in Rust.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_managed_provider_replacement(
     document: &Value,
     provider_id: &str,

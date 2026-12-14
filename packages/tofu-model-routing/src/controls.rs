@@ -429,7 +429,6 @@ pub fn reasoning_controls(
 /// Variant of `reasoning_controls` accepting connection IDs that are currently
 /// unavailable on the host (for example, an uninstalled or outdated `local_cli`
 /// runtime) so they project as `no_route` without mutating persisted user switches.
-#[allow(clippy::too_many_arguments)]
 pub fn reasoning_controls_with_excluded(
     document: &Value,
     defaults: &ModelDefaultsTable,

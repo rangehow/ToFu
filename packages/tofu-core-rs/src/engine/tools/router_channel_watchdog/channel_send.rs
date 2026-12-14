@@ -1,0 +1,618 @@
+use serde_json::{json, Value};
+
+use crate::engine::tools::coordination_runtime::{
+    binding_key, now_unix_ms, record_get, record_put, sha256_hex, CoordinationContext,
+    COORDINATION_BINDING_NAMESPACE,
+};
+use crate::engine::types::ToolRun;
+
+use super::channel_threads::*;
+use super::*;
+
+pub(in crate::engine::tools) fn tool_channel_send(
+    cc: &CoordinationContext<'_>,
+    args: &Value,
+) -> ToolRun {
+    if let Err(refused) = cc.storage.verify_owner() {
+        return refused;
+    }
+    let require_command_chat = match channel_role_gate(cc.role, true) {
+        Ok(req) => req,
+        Err(refused) => return refused,
+    };
+    let owner = cc.storage.owner_user_id;
+    let Some(raw_thread) = channel_thread_arg(args) else {
+        return ToolRun::Finished {
+            output: "Error: channel_send requires `thread` (e.g. dx:gid:<digits> or github:<owner>/<repo>#<number>)".into(),
+            is_error: true,
+        };
+    };
+    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
+        Ok(k) => k,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let canonical = key.as_str_repr();
+    let Some(text) = args
+        .get("text")
+        .or_else(|| args.get("message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return ToolRun::Finished {
+            output: "Error: channel_send requires non-empty `text`".into(),
+            is_error: true,
+        };
+    };
+    let idempotency_key = args
+        .get("idempotency_key")
+        .or_else(|| args.get("idempotencyKey"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("call:{}", cc.storage.call_id));
+    let reply_to = args
+        .get("reply_to")
+        .or_else(|| args.get("reply_to_event_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let needs_approval = args
+        .get("needs_approval")
+        .or_else(|| args.get("require_approval"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attachments: Vec<Value> = args
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let authority = args
+        .get("authority")
+        .and_then(Value::as_str)
+        .unwrap_or("owner");
+    let review: Vec<String> = args
+        .get("review")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Load canonical account `u{owner}/account/{channel}` and thread `u{owner}/thread/{canonical}`.
+    let account_key = format!("u{owner}/account/{}", key.channel);
+    let account_row = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &account_key) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel account: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let account_val = account_row
+        .get("value")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    // L1 coordinators may send ONLY to the owner's command chat.
+    if require_command_chat
+        && !tofu_channels_router::channels::policy::is_command_chat(&canonical, Some(&account_val))
+    {
+        return ToolRun::RefusedBeforeEntry {
+            reason: format!(
+                "{:?} may only send to the owner's command chat; thread {canonical} is not the command chat",
+                cc.role
+            ),
+        };
+    }
+
+    let thread_storage_key = format!("u{owner}/thread/{canonical}");
+    let thread_row = match record_get(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &thread_storage_key,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel thread: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let thread_version = thread_row
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thread_val_opt = thread_row.get("value").filter(|v| v.is_object()).cloned();
+
+    // Enforce C7/C11 admission policies via the single shared `tofu-channels-router` authority.
+    let prepared = match tofu_channels_router::channels::outbox::dispatch(
+        "channels.outbox.prepare_enqueue",
+        &json!({
+            "thread": canonical,
+            "text": text,
+            "idempotency_key": idempotency_key,
+            "account": account_val,
+            "thread_record": thread_val_opt,
+            "authority": authority,
+            "review": review,
+            "reply_to": reply_to,
+            "needs_approval": needs_approval,
+            "attachments": attachments,
+            "require_command_chat": require_command_chat,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+
+    let command = prepared["command"].as_bool().unwrap_or(false);
+    let state = prepared["state"].as_str().unwrap_or("draft");
+    let decided_by = prepared["decided_by"].as_str().unwrap_or("");
+    let reply_external = prepared
+        .get("reply_external")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    // Deterministic `ob<24 hex>` id so `approval_code(&item_id)` is canonical 6-char hex
+    // and idempotency retries resolve the same canonical key `u{owner}/outbox/{item_id}`.
+    let item_id = format!(
+        "ob{}",
+        &sha256_hex(format!("{owner}:{canonical}:{idempotency_key}").as_bytes())[..24]
+    );
+    let outbox_key = format!("u{owner}/outbox/{item_id}");
+
+    // Idempotency replay / conflict check.
+    if let Ok(existing_row) = record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &outbox_key)
+    {
+        if existing_row.get("value").is_some_and(Value::is_object) {
+            let stored = &existing_row["value"];
+            if let Err(err) = tofu_channels_router::channels::outbox::dispatch(
+                "channels.outbox.check_idempotency",
+                &json!({
+                    "stored": stored,
+                    "text": text,
+                    "reply_to": reply_to,
+                    "attachments": attachments,
+                }),
+            ) {
+                return ToolRun::Finished {
+                    output: json!({"ok": false, "error": err.code, "detail": err.message})
+                        .to_string(),
+                    is_error: true,
+                };
+            }
+            let title = thread_val_opt
+                .as_ref()
+                .and_then(|t| t["title"].as_str())
+                .unwrap_or("");
+            let view = tofu_channels_router::channels::model::outbox_item_view(stored, title)
+                .unwrap_or_else(|_| stored.clone());
+            return ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "replayed": true,
+                    "item_id": item_id,
+                    "state": stored["state"],
+                    "approval_code": if stored["state"] == "draft" {
+                        json!(tofu_channels_router::channels::model::approval_code(&item_id))
+                    } else {
+                        Value::Null
+                    },
+                    "item": view,
+                })
+                .to_string(),
+                is_error: false,
+            };
+        }
+    }
+
+    let now_ms = now_unix_ms();
+    let mut thread_obj = thread_val_opt
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| default_channel_thread_doc(&key));
+    let queue_seq = if state == "queued" {
+        let next_seq = thread_obj
+            .get("outboxSeq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_add(1);
+        thread_obj.insert("outboxSeq".into(), json!(next_seq));
+        next_seq
+    } else {
+        // Drafts reserve queueSeq=0 so atomic `channels_approval` can promote them
+        // to `thread.outboxSeq + 1 > 0` and clean up `outbox-active/{thread}/0000...-{id}`.
+        0
+    };
+
+    let origin = json!({
+        "conversationId": cc.storage.conversation_id,
+        "taskId": cc.storage.task_id,
+        "role": cc.role.as_str(),
+    });
+    let built = match tofu_channels_router::channels::outbox::dispatch(
+        "channels.outbox.build_enqueue_record",
+        &json!({
+            "item_id": item_id,
+            "thread": canonical,
+            "text": text,
+            "idempotency_key": idempotency_key,
+            "state": state,
+            "decided_by": decided_by,
+            "command": command,
+            "origin": origin,
+            "created_at_ms": now_ms,
+            "queue_seq": queue_seq,
+            "reply_to": reply_to,
+            "reply_external": reply_external,
+            "authority": authority,
+            "attachments": attachments,
+            "account": account_val,
+        }),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let record = built["record"].clone();
+
+    // Persist thread `outboxSeq` (when advancing or creating thread doc).
+    if state == "queued" || thread_version == 0 {
+        if let Err(err) = record_put(
+            cc.storage.client,
+            owner,
+            CHANNELS_NAMESPACE,
+            &thread_storage_key,
+            Value::Object(thread_obj.clone()),
+            Some(thread_version),
+            &cc.storage.cmd_id(&format!("ch-send-thread:{item_id}")),
+        ) {
+            return ToolRun::Finished {
+                output: format!("Error updating channel thread outboxSeq: {err}"),
+                is_error: true,
+            };
+        }
+    }
+
+    // Persist canonical outbox record `u{owner}/outbox/{item_id}`.
+    if let Err(err) = record_put(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &outbox_key,
+        record.clone(),
+        Some(0),
+        &cc.storage.cmd_id(&format!("ch-send-outbox:{item_id}")),
+    ) {
+        return ToolRun::Finished {
+            output: format!("Error writing canonical channel outbox record: {err}"),
+            is_error: true,
+        };
+    }
+
+    // Persist canonical active index `u{owner}/outbox-active/{thread}/{seq:020}-{item_id}`.
+    let active_index_key = format!("u{owner}/outbox-active/{canonical}/{queue_seq:020}-{item_id}");
+    if let Err(err) = record_put(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &active_index_key,
+        json!({"itemId": item_id}),
+        Some(0),
+        &cc.storage.cmd_id(&format!("ch-send-active:{item_id}")),
+    ) {
+        return ToolRun::Finished {
+            output: format!("Error writing channel outbox-active index: {err}"),
+            is_error: true,
+        };
+    }
+
+    // Persist canonical audit index `u{owner}/audit/{channel}/{created_ms:013}-{item_id}` outside command chat.
+    if !command {
+        let audit_key = format!("u{owner}/audit/{}/{now_ms:013}-{item_id}", key.channel);
+        let _ = record_put(
+            cc.storage.client,
+            owner,
+            CHANNELS_NAMESPACE,
+            &audit_key,
+            json!({"itemId": item_id}),
+            Some(0),
+            &cc.storage.cmd_id(&format!("ch-send-audit:{item_id}")),
+        );
+    }
+
+    if state == "queued" {
+        trigger_channel_outbox_wake(cc);
+    }
+
+    let title = thread_obj
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let view = tofu_channels_router::channels::model::outbox_item_view(&record, title)
+        .unwrap_or_else(|_| record.clone());
+    let approval_code = if state == "draft" {
+        Some(tofu_channels_router::channels::model::approval_code(
+            &item_id,
+        ))
+    } else {
+        None
+    };
+
+    ToolRun::Finished {
+        output: json!({
+            "ok": true,
+            "item_id": item_id,
+            "thread": canonical,
+            "state": state,
+            "approval_code": approval_code,
+            "item": view,
+        })
+        .to_string(),
+        is_error: false,
+    }
+}
+
+pub(in crate::engine::tools) fn tool_channel_configure_thread(
+    cc: &CoordinationContext<'_>,
+    args: &Value,
+) -> ToolRun {
+    if let Err(refused) = cc.storage.verify_owner() {
+        return refused;
+    }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
+    let owner = cc.storage.owner_user_id;
+    let Some(raw_thread) = channel_thread_arg(args) else {
+        return ToolRun::Finished {
+            output: "Error: channel_configure_thread requires `thread`".into(),
+            is_error: true,
+        };
+    };
+    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
+        Ok(k) => k,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let canonical = key.as_str_repr();
+    let storage_key = format!("u{owner}/thread/{canonical}");
+
+    if let Some(mode_val) = args.get("mode").and_then(Value::as_str) {
+        if !matches!(mode_val, "off" | "watch" | "mention" | "auto") {
+            return ToolRun::Finished {
+                output: format!(
+                    "Error: invalid mode {mode_val:?}; expected one of off, watch, mention, auto"
+                ),
+                is_error: true,
+            };
+        }
+    }
+    let reply_policy_arg = args.get("reply_policy").or_else(|| args.get("replyPolicy"));
+    if let Some(rp_val) = reply_policy_arg.and_then(Value::as_str) {
+        if !matches!(rp_val, "never" | "notify" | "draft" | "auto") {
+            return ToolRun::Finished {
+                output: format!(
+                    "Error: invalid reply_policy {rp_val:?}; expected one of never, notify, draft, auto"
+                ),
+                is_error: true,
+            };
+        }
+    }
+
+    let existing = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &storage_key) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel thread: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let version = existing.get("version").and_then(Value::as_u64);
+    let mut doc = existing
+        .get("value")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| default_channel_thread_doc(&key));
+    doc.insert("key".into(), json!(canonical));
+    doc.insert("kind".into(), json!(key.kind));
+
+    if let Some(mode_v) = args.get("mode") {
+        doc.insert("mode".into(), mode_v.clone());
+    }
+    if let Some(rp_v) = reply_policy_arg {
+        doc.insert("replyPolicy".into(), rp_v.clone());
+    }
+    if let Some(auto_reply) = args.get("auto_reply").and_then(Value::as_bool) {
+        if reply_policy_arg.is_none() {
+            doc.insert(
+                "replyPolicy".into(),
+                json!(if auto_reply { "auto" } else { "draft" }),
+            );
+        }
+    }
+    if let Some(title) = args.get("title").and_then(Value::as_str) {
+        doc.insert("title".into(), json!(title));
+    }
+
+    let account_opt = record_get(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &format!("u{owner}/account/{}", key.channel),
+    )
+    .ok()
+    .and_then(|r| r.get("value").filter(|v| v.is_object()).cloned());
+    let doc_val = Value::Object(doc);
+    match record_put(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &storage_key,
+        doc_val.clone(),
+        version,
+        &cc.storage.cmd_id(&format!("ch-cfg:{canonical}")),
+    ) {
+        Ok(_) => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "thread": canonical,
+                "mode": tofu_channels_router::channels::policy::effective_mode(
+                    &key,
+                    Some(&doc_val),
+                    account_opt.as_ref(),
+                ),
+                "replyPolicy": tofu_channels_router::channels::policy::effective_reply_policy(Some(&doc_val)),
+                "thread_record": doc_val,
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(err) => ToolRun::Finished {
+            output: format!("Error configuring channel thread: {err}"),
+            is_error: true,
+        },
+    }
+}
+
+pub(in crate::engine::tools) fn tool_channel_subscription(
+    cc: &CoordinationContext<'_>,
+    args: &Value,
+    subscribe: bool,
+) -> ToolRun {
+    if let Err(refused) = cc.storage.verify_owner() {
+        return refused;
+    }
+    if let Err(refused) = channel_role_gate(cc.role, false) {
+        return refused;
+    }
+    let owner = cc.storage.owner_user_id;
+    let Some(raw_thread) = channel_thread_arg(args) else {
+        return ToolRun::Finished {
+            output: "Error: `thread` is required".into(),
+            is_error: true,
+        };
+    };
+    let key = match tofu_channels_router::channels::model::ThreadKey::parse(raw_thread) {
+        Ok(k) => k,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                is_error: true,
+            };
+        }
+    };
+    let canonical = key.as_str_repr();
+    let conversation_id = args
+        .get("conversation_id")
+        .or_else(|| args.get("conversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let proj = args.get("project_path").and_then(Value::as_str)?;
+            record_get(
+                cc.storage.client,
+                owner,
+                COORDINATION_BINDING_NAMESPACE,
+                &binding_key(owner, proj),
+            )
+            .ok()
+            .and_then(|r| r["value"]["conversationId"].as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| cc.storage.conversation_id.to_owned());
+
+    let storage_key = format!("u{owner}/thread/{canonical}");
+    let existing = match record_get(cc.storage.client, owner, CHANNELS_NAMESPACE, &storage_key) {
+        Ok(r) => r,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error reading channel thread: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let version = existing.get("version").and_then(Value::as_u64);
+    let mut doc = existing
+        .get("value")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| default_channel_thread_doc(&key));
+    doc.insert("key".into(), json!(canonical));
+    doc.insert("kind".into(), json!(key.kind));
+
+    let mut subscribers: Vec<String> = doc
+        .get("subscribers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if subscribe {
+        if !subscribers.iter().any(|s| s == &conversation_id) {
+            subscribers.push(conversation_id.clone());
+        }
+    } else {
+        subscribers.retain(|s| s != &conversation_id);
+    }
+    doc.insert("subscribers".into(), json!(subscribers));
+
+    match record_put(
+        cc.storage.client,
+        owner,
+        CHANNELS_NAMESPACE,
+        &storage_key,
+        Value::Object(doc),
+        version,
+        &cc.storage
+            .cmd_id(&format!("ch-sub:{subscribe}:{canonical}:{conversation_id}")),
+    ) {
+        Ok(_) => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "thread": canonical,
+                "conversation_id": conversation_id,
+                "subscribed": subscribe,
+                "subscribers": subscribers,
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(err) => ToolRun::Finished {
+            output: format!("Error updating channel thread subscribers: {err}"),
+            is_error: true,
+        },
+    }
+}

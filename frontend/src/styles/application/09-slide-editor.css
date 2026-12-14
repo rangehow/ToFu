@@ -1,10 +1,9 @@
-/* Slide-deck editor overlay (A8): rail + live canvas + property bar. All
- * values are design tokens; the overlay is a fixed layer above the chat. */
+/* Slide-deck editor overlay (A8): rail + live canvas + property bar (strict tokens). */
 .sled-overlay {
   position: fixed;
   inset: 0;
   z-index: 1000;
-  background: color-mix(in srgb, #000 45%, transparent);
+  background: var(--backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -15,17 +14,17 @@
   flex-direction: column;
   width: min(1180px, 100%);
   height: min(780px, 100%);
-  background: var(--bg-primary, #fff);
-  border-radius: var(--radius-md, 10px);
+  background: var(--bg-primary);
+  border-radius: var(--radius-md);
   overflow: hidden;
-  box-shadow: 0 18px 60px rgba(0,0,0,0.35);
+  box-shadow: var(--shadow-modal);
 }
 .sled-head {
   display: flex;
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--border-color, rgba(128,128,128,0.22));
+  border-bottom: 1px solid var(--border-color);
   font-size: var(--font-size-sm);
   font-weight: 700;
   color: var(--text-primary);
@@ -39,7 +38,7 @@
   margin-left: auto;
   font-size: var(--font-size-xs);
   font-weight: 600;
-  color: var(--accent, #3b82f6);
+  color: var(--accent);
   text-decoration: none;
 }
 .sled-close {
@@ -64,7 +63,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  border-right: 1px solid var(--border-color, rgba(128,128,128,0.22));
+  border-right: 1px solid var(--border-color);
 }
 .sled-rail-thumb {
   position: relative;
@@ -79,16 +78,16 @@
 .sled-rail-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .sled-rail-thumb span {
   position: absolute;
-  right: 3px;
-  bottom: 3px;
-  background: rgba(0,0,0,0.55);
-  color: #fff;
+  right: var(--space-1);
+  bottom: var(--space-1);
+  background: var(--backdrop);
+  color: var(--scrim-ink);
   font-size: 9.5px;
   border-radius: 7px;
-  padding: 0 4px;
+  padding: 0 var(--space-1);
   line-height: 15px;
 }
-.sled-rail-thumb--active { border-color: var(--accent, #3b82f6); }
+.sled-rail-thumb--active { border-color: var(--accent); }
 .sled-canvas {
   flex: 1;
   min-width: 0;
@@ -101,22 +100,22 @@
 .sled-canvas-frame {
   width: 100%;
   height: 100%;
-  border: 1px solid var(--border-color, rgba(128,128,128,0.22));
+  border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  background: #fff;
+  background: var(--artifact-canvas-bg);
 }
 .sled-side {
   flex: none;
   width: 264px;
   overflow-y: auto;
   padding: var(--space-3);
-  border-left: 1px solid var(--border-color, rgba(128,128,128,0.22));
+  border-left: 1px solid var(--border-color);
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
 }
 .sled-side-empty { padding: var(--space-2) 0; line-height: 1.6; }
 .sled-side-id {
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--font-mono);
   font-weight: 700;
   color: var(--text-primary);
   margin-bottom: var(--space-2);
@@ -131,12 +130,12 @@
 }
 .sled-label textarea,
 .sled-label input {
-  border: 1px solid var(--border-color, rgba(128,128,128,0.3));
+  border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
-  background: var(--bg-primary, transparent);
+  background: var(--bg-primary);
   color: var(--text-primary);
   font-size: var(--font-size-xs);
-  padding: 6px 8px;
+  padding: var(--space-1-5) var(--space-2);
   font-family: inherit;
 }
 .sled-row { display: flex; gap: var(--space-2); }
@@ -144,9 +143,9 @@
 .sled-side-note { line-height: 1.6; opacity: 0.85; }
 .sled-actions { display: flex; gap: var(--space-2); margin-top: var(--space-2); }
 .sled-btn {
-  padding: 5px 12px;
+  padding: var(--space-1) var(--space-3);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-color, rgba(128,128,128,0.3));
+  border: 1px solid var(--border-color);
   background: transparent;
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
@@ -154,12 +153,12 @@
   cursor: pointer;
 }
 .sled-btn--primary {
-  background: var(--accent, #3b82f6);
-  border-color: var(--accent, #3b82f6);
-  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--text-on-accent);
 }
 .sled-errors {
   margin-top: var(--space-2);
-  color: #ef4444;
+  color: var(--error-text);
   line-height: 1.5;
 }

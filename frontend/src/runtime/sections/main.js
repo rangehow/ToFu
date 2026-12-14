@@ -1269,6 +1269,7 @@ function _startBuildWatch() {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
       openCommandPalette: () => runtimeScope.openCommandPalette?.(),
       openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
+      openDiffReviewDrawer: () => runtimeScope.openDiffReviewDrawer?.(),
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
       toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),

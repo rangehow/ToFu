@@ -30,6 +30,7 @@ export function renderShortcutsHelpView(props: ShortcutsHelpViewProps): Template
         <div class="sh-title-group">
           <h2 class="sh-title">${isZh ? '键盘快捷键' : 'Keyboard Shortcuts'}</h2>
           ${uiBadgeTpl({ label: '⌘/', variant: 'neutral' })}
+          ${uiBadgeTpl({ label: '?', variant: 'neutral' })}
         </div>
         ${uiButtonTpl({
           label: isZh ? '关闭' : 'Close',

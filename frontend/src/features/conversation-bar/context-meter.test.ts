@@ -96,3 +96,39 @@ it('reports an unknown compaction count until the history listing settles', () =
     expect(compactions()).toBe('1');
   } finally { meter.destroy(); host.remove(); }
 });
+
+it('renders segmented context breakdown and live burn-rate strictly from real telemetry', () => {
+  const host = document.createElement('div'); document.body.append(host);
+  const snapshot: ContextMeterSnapshot = {
+    used: 50_000, limit: 200_000, known: true, exact: true, pctRaw: 0.25,
+    pct: 25, zone: 'ok', compactions: 0, convId: 'conv-seg', busy: true, hasHistory: false,
+    systemTokens: 10_000, cachedTokens: 20_000, historyTokens: 20_000, headroomTokens: 150_000,
+    tokensPerSec: 64.5, sessionCostUsd: 0.042,
+  };
+  const meter = createContextMeter({ host, read: () => ({ ...snapshot }), translate: (_, fallback) => fallback,
+    onCompact: vi.fn(), onHistory: vi.fn() });
+  try {
+    const track = meter.el.querySelector<HTMLElement>('.ctx-meter-track')!;
+    const burn = meter.el.querySelector<HTMLElement>('.ctx-burn-readout')!;
+    expect(track.dataset.segmented).toBe('true');
+    expect(meter.el.style.getPropertyValue('--ctx-seg-sys-w')).toBe('5.00%');
+    expect(meter.el.style.getPropertyValue('--ctx-seg-cache-w')).toBe('10.00%');
+    expect(meter.el.style.getPropertyValue('--ctx-seg-hist-w')).toBe('10.00%');
+    expect(burn.hidden).toBe(false);
+    expect(burn.textContent).toBe('64.5 tok/s · $0.04');
+
+    meter.el.click();
+    expect(document.querySelectorAll('#ctxBarPopover dd')[2]?.textContent).toBe('0');
+    expect(document.querySelector('#ctxBarPopover .ctx-seg-legend')?.textContent).toContain('Cached 20k');
+    expect(document.querySelector('#ctxBarPopover .ctx-seg-legend')?.textContent).toContain('Headroom 150k');
+
+    // When optional telemetry is absent, hide burn readout and fall back to standard fill.
+    meter.update({
+      ...snapshot,
+      systemTokens: null, cachedTokens: null, historyTokens: null,
+      tokensPerSec: null, sessionCostUsd: null,
+    });
+    expect(track.dataset.segmented).toBeUndefined();
+    expect(burn.hidden).toBe(true);
+  } finally { meter.destroy(); host.remove(); }
+});

@@ -137,7 +137,21 @@ function renderOpenFenceHtml(
 ): string {
   const label = snap.lang || 'code';
   const hasDoc = Boolean(environment.document);
-  const lineCount = snap.currentLineIndex + 1;
+  // Match marked's fences tokenizer + code renderer normalization: strip up to
+  // two trailing newlines (tokenizer captures one trailing \n, code renderer
+  // strips one trailing \n) and terminate with exactly one \n.
+  const endsWithTwoNl = snap.escapedBody.endsWith('\n\n');
+  const endsWithOneNl = !endsWithTwoNl && snap.escapedBody.endsWith('\n');
+  const normalizedBody = endsWithTwoNl
+    ? snap.escapedBody.slice(0, -1)
+    : endsWithOneNl
+      ? snap.escapedBody
+      : `${snap.escapedBody}\n`;
+  const lineCount = endsWithTwoNl
+    ? Math.max(1, snap.currentLineIndex - 1)
+    : endsWithOneNl
+      ? Math.max(1, snap.currentLineIndex)
+      : snap.currentLineIndex + 1;
   const isLong = hasDoc && lineCount > 15;
   const trimmedLineCount = snap.firstNonWsLine >= 0
     ? (snap.lastNonWsLine - snap.firstNonWsLine + 1)
@@ -154,9 +168,7 @@ function renderOpenFenceHtml(
     ? '<button class="apply-btn" data-tofu-action="openApplyModal(this)">Apply</button>'
     : '';
   const codeOpen = snap.lang ? `<code class="language-${snap.lang}">` : '<code>';
-  // Match marked.parse() fenced code output: strip trailing newlines and emit one final `\n`.
-  const codeBody = `${snap.escapedBody.replace(/\n+$/, '')}\n`;
-  return `${snap.baseHtmlPrefix}${preOpen}<div class="code-header"><span>${titleText}</span>${collapseBtn}<button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button>${applyBtn}</div>${codeOpen}${codeBody}</code></pre>\n`;
+  return `${snap.baseHtmlPrefix}${preOpen}<div class="code-header"><span>${titleText}</span>${collapseBtn}<button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button>${applyBtn}</div>${codeOpen}${normalizedBody}</code></pre>\n`;
 }
 
 export function createMarkdownRenderer(ports: MarkdownRendererPorts) {

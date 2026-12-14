@@ -3,7 +3,10 @@
 //! run outside it so new submissions and unrelated landings can proceed.
 
 use super::*;
-use crate::landing_ops_core::{mq_atomic_write, mq_build_submit_record, mq_read_doc};
+use crate::landing_ops_core::{
+    cl_dir_write_denial, cl_land_command, mq_atomic_write, mq_build_submit_record, mq_read_doc,
+    CANNOT_WRITE_TARGET_CHECKOUT,
+};
 use crate::landing_verification::mq_repair_command_id;
 use crate::radar_queue_core::{mq_fingerprint, mq_repair_accepted};
 use crate::workspace_meta::wt_main_worktree;
@@ -494,6 +497,23 @@ impl LandingQueue {
             .iter()
             .filter_map(|record| record["ageSeconds"].as_u64())
             .max();
+        let write_block = cl_dir_write_denial(&self.checkout).map(|denial| {
+            let branch = field(receipt, "branch").to_owned();
+            let tip = field(receipt, "sourceTip").to_owned();
+            json!({
+                "kind": CANNOT_WRITE_TARGET_CHECKOUT,
+                "detail": format!(
+                    "{}: no process confined by this checkout's write ruleset can merge the \
+                     queued intent, so queuing it would only look scheduled",
+                    denial.detail()
+                ),
+                "path": denial.dir.to_string_lossy(),
+                "branch": branch,
+                "tip": tip,
+                "command": cl_land_command(&branch, &self.checkout),
+                "driver": driver["state"],
+            })
+        });
         let blocked_reason = if live && durable != "blocked" {
             Value::Null
         } else if live {
@@ -503,6 +523,8 @@ impl LandingQueue {
                 "repairId": repair_id,
                 "reason": reason,
             })
+        } else if let Some(write_block) = write_block {
+            write_block
         } else {
             json!({
                 "kind": "no-driver",

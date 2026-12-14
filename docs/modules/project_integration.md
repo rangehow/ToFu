@@ -131,6 +131,47 @@ tofu-project-cli` when absent; the executable is under the workspace
 `target/release/` directory. `--into <checkout>` selects the target explicitly
 from another directory.
 
+### A landing proves it can write the target tree before it changes anything
+
+Problem. Publication changes three places in the target checkout: objects and
+refs under `.git`, the private index beside it, and the working tree. A worker's
+kernel write ruleset (Landlock in the deployed worker sandbox) grants its own
+worktree and the target checkout's `.git` common directory — everything Git needs
+for objects, refs and commits — but not the target working tree. `land` therefore
+created the merge commit and then died with `mkdir <checkout>/<dir>: Permission
+denied (os error 13)` or `open <checkout>/<file>.git-land-<pid>: Permission
+denied`, leaving `state=aborted-before-mutation`: a worker was structurally unable
+to land, and the failure named an errno instead of the boundary. Directory access
+is not the cause — the checkout, its subdirectories and `.git` belong to the same
+uid with `0775`, and `open(O_CREAT)` inside an owner-writable directory is a
+write-ruleset refusal, never a mode-bit one.
+
+Decision. Publication asks the kernel the one question landing cannot avoid — may
+this process create a regular file in each directory the planned merge touches
+(`landing_ops_core::cl_target_write_denial`, an unnamed `O_TMPFILE` open so no
+probe file is left behind) — before the merge commit, the index lock and the
+recovery record exist. A refusal is a typed report, not an errno: `status:
+refused`, `refusal: cannot-write-target-checkout`, the refused directory in
+`paths` and `blockedPath`, and the `branch`, `branchRef`, `tip`, `target`,
+`targetCheckout` and `privilegedCommand` a recovery needs — the exact
+`tofu-project-cli land <branch> --into <checkout>` for a caller whose write
+ruleset includes the checkout. The receipt states that nothing was mutated, so
+there is nothing to recover. `cl_apply_steps` repeats the same probe before it
+writes, so a race cannot turn the refusal back into a mid-flight errno. A
+submission whose queue checkout this process cannot write, and that no live
+driver would merge, reports `blockedReason.kind: cannot-write-target-checkout`
+with the same command and tip instead of looking scheduled.
+
+Alternatives considered. Widening the sandbox allow-list for the landing path:
+rejected, because the target comes from the caller's command line and the ruleset
+deliberately excludes canonical and peer checkouts (see task-owned canonical
+delivery above), so a grant derived from command text would let model-driven text
+write the developer's checkout. Landing inside the engine process: it would work
+(the engine is not sandboxed) but moves publication across the process boundary
+that owns it. Reporting the raw errno plus a hint: rejected, because the receipt
+is machine-read and a worker cannot distinguish an unwritable tree from a disk
+failure.
+
 ### The landing tool is a binary, so a stale one reinstates fixed behavior
 
 The tool that lands is the executed artifact, not the source beside it: on
@@ -391,7 +432,7 @@ neither a receipt nor a status read may stop at `queued`:
 | receipt and status | `driver.detail` | what the missing driver means for this intent |
 | submission receipt | `recordState` | the state the durable record holds (`queued`, or `blocked` on a conflict) |
 | submission receipt | `state` | `queued` only while a driver is live; `blocked` otherwise |
-| submission receipt | `blocked`, `blockedReason` | `blockedReason.kind` is `no-driver` or `source-blocked` |
+| submission receipt | `blocked`, `blockedReason` | with no live driver, `blockedReason.kind` is `cannot-write-target-checkout` when this process cannot write the queue's checkout (then `blockedReason.path`, `.branch`, `.tip` and `.command` name the boundary and the caller that can land it), and `no-driver` otherwise; a live driver reports `source-blocked` |
 | submission receipt | `pendingCount`, `strandedCount`, `oldestAgeSeconds` | the queue this intent joined, including every other stranded intent |
 
 A receipt never rewrites the intent: the durable record keeps its `queued`

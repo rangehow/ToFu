@@ -1128,9 +1128,7 @@ impl BatchVectorState {
                 self.present[slot as usize] = false;
             }
         }
-        for adj in &mut self.l0_adj {
-            *adj = None;
-        }
+        self.l0_adj.fill(None);
         self.l0_dirty.fill(false);
         self.dirty_l0_slots.clear();
         self.upper_adj.clear();
@@ -1699,7 +1697,7 @@ impl VectorIndex {
                 }
             }
 
-            let meta = meta_opt.get_or_insert_with(|| VectorIndexMeta {
+            let meta = meta_opt.get_or_insert(VectorIndexMeta {
                 dim,
                 metric: self.metric,
                 entry_point: None,

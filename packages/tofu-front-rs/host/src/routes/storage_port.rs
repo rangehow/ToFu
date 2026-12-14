@@ -165,7 +165,7 @@ pub(crate) async fn port_query_async(
         return fut.await;
     }
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.query(operation, &payload))
+    crate::spawn_blocking(move || store.query(operation, &payload))
         .await
         .map_err(|error| {
             RouteStorageError::new(
@@ -190,7 +190,7 @@ pub(crate) async fn port_command_async(
         return fut.await;
     }
     let store = Arc::clone(store);
-    tokio::task::spawn_blocking(move || store.command(operation, &payload, command_id.as_deref()))
+    crate::spawn_blocking(move || store.command(operation, &payload, command_id.as_deref()))
         .await
         .map_err(|error| {
             RouteStorageError::new(
@@ -342,7 +342,7 @@ impl RouteStore {
             return fut.await;
         }
         let store = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || store.query_many(operation, payloads))
+        crate::spawn_blocking(move || store.query_many(operation, payloads))
             .await
             .map_err(|error| {
                 RouteStorageError::new(

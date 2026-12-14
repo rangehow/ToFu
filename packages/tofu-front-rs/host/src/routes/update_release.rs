@@ -607,7 +607,7 @@ pub(crate) async fn apply_signed_release(
             let sha_clone = choice.sha256.clone();
             let comp = choice.compression;
             let archive_clone = archive_path.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 store_clone.stage_frontend_only_from_archive(
                     &manifest_clone,
                     &platform_key,
@@ -744,7 +744,7 @@ pub(crate) async fn apply_signed_release(
             let sha_clone = choice.sha256.clone();
             let comp = choice.compression;
             let archive_clone = archive_path.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 store_clone.stage_full_release_from_archive(
                     &manifest_clone,
                     &platform_key,
@@ -827,7 +827,7 @@ pub(crate) async fn apply_signed_release(
                 let s2 = store.clone();
                 let from_v = current_version.clone();
                 let to_v = target_version.clone();
-                tokio::task::spawn_blocking(move || s2.backup_tofudb_before_upgrade(&from_v, &to_v))
+                crate::spawn_blocking(move || s2.backup_tofudb_before_upgrade(&from_v, &to_v))
                     .await
                     .map_err(|e| ("Update failed".to_owned(), e.to_string()))?
                     .map_err(|e| ("Update failed".to_owned(), e.to_string()))?

@@ -169,6 +169,7 @@ fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
 }
 
 fn client_builder(proxy_url: Option<&str>) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     // The authority selected the exact route. Do not re-read proxy environment here.
     let builder = reqwest::Client::builder().no_proxy();
     match proxy_url {

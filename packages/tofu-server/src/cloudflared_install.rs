@@ -463,6 +463,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn no_redirect_client() -> reqwest::Client {
+        tofu_front_host::ensure_tls_crypto_provider();
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

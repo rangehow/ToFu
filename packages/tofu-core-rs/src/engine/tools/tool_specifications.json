@@ -1,0 +1,5442 @@
+{
+  "admit_dag": {
+    "type": "function",
+    "function": {
+      "name": "admit_dag",
+      "description": "Admit a task DAG for parallel Workers.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "specs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "max_parallel_slots": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "source_directive_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "specs"
+        ]
+      }
+    }
+  },
+  "apply_patch": {
+    "type": "function",
+    "function": {
+      "name": "apply_patch",
+      "description": "Apply a unified diff patch to files in the writable workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "patch": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "patch"
+        ]
+      }
+    }
+  },
+  "ask_human": {
+    "type": "function",
+    "function": {
+      "name": "ask_human",
+      "description": "Ask the owner a concise question or decision when owner-only input is required.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "response_type": {
+            "type": "string",
+            "enum": [
+              "free_text",
+              "choice"
+            ]
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Choice labels when response_type=choice."
+          }
+        },
+        "required": [
+          "question"
+        ]
+      }
+    }
+  },
+  "cancel_project_work": {
+    "type": "function",
+    "function": {
+      "name": "cancel_project_work",
+      "description": "Stop and cancel a running delegated Worker assignment.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "worker_conversation_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "channel_configure_thread": {
+    "type": "function",
+    "function": {
+      "name": "channel_configure_thread",
+      "description": "Set mode and reply policy on a channel thread.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "off",
+              "watch",
+              "mention",
+              "auto"
+            ]
+          },
+          "reply_policy": {
+            "type": "string",
+            "enum": [
+              "never",
+              "notify",
+              "draft",
+              "auto"
+            ]
+          }
+        },
+        "required": [
+          "thread"
+        ]
+      }
+    }
+  },
+  "channel_outbox": {
+    "type": "function",
+    "function": {
+      "name": "channel_outbox",
+      "description": "List or inspect channel outbox items.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "thread": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "channel_outbox_approve": {
+    "type": "function",
+    "function": {
+      "name": "channel_outbox_approve",
+      "description": "Approve or discard a channel outbox draft.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "discard"
+            ]
+          }
+        },
+        "required": [
+          "item_id",
+          "decision"
+        ]
+      }
+    }
+  },
+  "channel_read": {
+    "type": "function",
+    "function": {
+      "name": "channel_read",
+      "description": "Read messages from a channel thread or event_id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string"
+          },
+          "event_id": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "channel_send": {
+    "type": "function",
+    "function": {
+      "name": "channel_send",
+      "description": "Send or draft a message on a channel thread.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "reply_to": {
+            "type": "string"
+          },
+          "needs_approval": {
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "required": [
+          "thread",
+          "text"
+        ]
+      }
+    }
+  },
+  "channel_subscribe": {
+    "type": "function",
+    "function": {
+      "name": "channel_subscribe",
+      "description": "Subscribe a conversation to a channel thread.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string"
+          },
+          "conversation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread"
+        ]
+      }
+    }
+  },
+  "channel_threads": {
+    "type": "function",
+    "function": {
+      "name": "channel_threads",
+      "description": "List connected external channel accounts and threads.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "channel": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "channel_unsubscribe": {
+    "type": "function",
+    "function": {
+      "name": "channel_unsubscribe",
+      "description": "Unsubscribe a conversation from a channel thread.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "thread": {
+            "type": "string"
+          },
+          "conversation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread"
+        ]
+      }
+    }
+  },
+  "cinema_analyze_reference": {
+    "type": "function",
+    "function": {
+      "name": "cinema_analyze_reference",
+      "description": "Quantitatively analyze a reference or rendered video: auto-detect shots, camera/subject motion, anchor crest IQR, upper-frame clutter, Lab cut polarity flips, saliency jump, glitches, derived film rules JSON, and lines contact sheet.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "video_path"
+        ],
+        "properties": {
+          "video_path": {
+            "type": "string"
+          },
+          "fps": {
+            "type": "number"
+          },
+          "anchor_mode": {
+            "type": "string",
+            "enum": [
+              "convex_arc",
+              "horizon_line",
+              "focal_point"
+            ]
+          },
+          "target_y": {
+            "type": "number"
+          },
+          "rules_out": {
+            "type": "string"
+          },
+          "lines_sheet_out": {
+            "type": "string"
+          },
+          "attach_sheet": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "cinema_audio_analyze": {
+    "type": "function",
+    "function": {
+      "name": "cinema_audio_analyze",
+      "description": "Analyze an audio stem or mix in pure Rust (pick=RMS/key/BPM, strokes=onset/ring/glide/instrument, notes=YIN pitch tracker, cuts=cut-to-onset sync ms, arc=build & 10ms 5-band drop).",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "audio_path",
+          "mode"
+        ],
+        "properties": {
+          "audio_path": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "pick",
+              "strokes",
+              "notes",
+              "cuts",
+              "arc"
+            ]
+          },
+          "cut_timestamps_s": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "fps": {
+            "type": "number"
+          },
+          "title_drop_s": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "cinema_blender_render": {
+    "type": "function",
+    "function": {
+      "name": "cinema_blender_render",
+      "description": "Run headless Blender (blender -b --factory-startup --python <script>) to render deterministic 3D PNG frame sequences into output_dir.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "script_path",
+          "output_dir"
+        ],
+        "properties": {
+          "script_path": {
+            "type": "string"
+          },
+          "output_dir": {
+            "type": "string"
+          },
+          "blend_file": {
+            "type": "string"
+          },
+          "extra_args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "cinema_check_clip": {
+    "type": "function",
+    "function": {
+      "name": "cinema_check_clip",
+      "description": "Check a video clip or frame directory for 30->24 drop-frame judder (exact jump_frame_mod4), speed drift, and anchor-crest drift, writing an 8-tile annotated clip_sheet.jpg.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "clip_path"
+        ],
+        "properties": {
+          "clip_path": {
+            "type": "string"
+          },
+          "anchor_mode": {
+            "type": "string",
+            "enum": [
+              "convex_arc",
+              "horizon_line",
+              "focal_point"
+            ]
+          },
+          "target_y": {
+            "type": "number"
+          },
+          "crest_window": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "sheet_out": {
+            "type": "string"
+          },
+          "attach_sheet": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "cinema_compare_versions": {
+    "type": "function",
+    "function": {
+      "name": "cinema_compare_versions",
+      "description": "Render a stacked vertical A/B comparison MP4 (prev top vs curr bottom) with live orange/gray motion activity bars and white cut markers.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "prev_video",
+          "curr_video",
+          "out_mp4"
+        ],
+        "properties": {
+          "prev_video": {
+            "type": "string"
+          },
+          "curr_video": {
+            "type": "string"
+          },
+          "out_mp4": {
+            "type": "string"
+          },
+          "prev_label": {
+            "type": "string"
+          },
+          "curr_label": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "fps": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "cinema_cost_quote": {
+    "type": "function",
+    "function": {
+      "name": "cinema_cost_quote",
+      "description": "Compute an itemised pre-spend cost quote, retry ceiling, cheaper verified model options, and quote_hash from official media_model_facts.json before invoking paid generation.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "retry_multiplier": {
+            "type": "number"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "cinema_lock_anchor": {
+    "type": "function",
+    "function": {
+      "name": "cinema_lock_anchor",
+      "description": "Detect geometric anchor (convex_arc/horizon_line/focal_point) across candidate plates, solve subpixel framing to lock crest/horizon across cuts, write lock.json and annotated lock_sheet.jpg.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "plates",
+          "lock_json_out"
+        ],
+        "properties": {
+          "plates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "path"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "anchor_mode": {
+            "type": "string",
+            "enum": [
+              "convex_arc",
+              "horizon_line",
+              "focal_point"
+            ]
+          },
+          "canvas_w": {
+            "type": "integer"
+          },
+          "canvas_h": {
+            "type": "integer"
+          },
+          "target_x": {
+            "type": "number"
+          },
+          "target_y": {
+            "type": "number"
+          },
+          "sag_target": {
+            "type": "number"
+          },
+          "max_scale": {
+            "type": "number"
+          },
+          "hints": {
+            "type": "object"
+          },
+          "lock_json_out": {
+            "type": "string"
+          },
+          "sheet_out": {
+            "type": "string"
+          },
+          "attach_sheet": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "cinema_mux_av": {
+    "type": "function",
+    "function": {
+      "name": "cinema_mux_av",
+      "description": "Mux or replace audio (single audio_path OR narration_path + bgm_path with automatic broadcast sidechain ducking) and optional subtitles (.srt/.vtt sidecar or burned-in) onto an existing MP4 video without re-encoding video when not burning subtitles; runs fail-closed ffprobe av_qa.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "video_path",
+          "out_mp4"
+        ],
+        "properties": {
+          "video_path": {
+            "type": "string"
+          },
+          "out_mp4": {
+            "type": "string"
+          },
+          "audio_path": {
+            "type": "string"
+          },
+          "narration_path": {
+            "type": "string"
+          },
+          "bgm_path": {
+            "type": "string"
+          },
+          "bgm_gain_db": {
+            "type": "number",
+            "description": "Background music gain in dB (default -12.0)."
+          },
+          "duck_bgm_db": {
+            "type": "number",
+            "description": "Sidechain attenuation applied to BGM under voiceover in dB (default -10.0)."
+          },
+          "subtitle_path": {
+            "type": "string",
+            "description": "Optional .srt/.vtt/.ass subtitle file."
+          },
+          "burn_subtitles": {
+            "type": "boolean",
+            "description": "Burn subtitles into video frames; when false, publishes a companion .vtt sidecar beside out_mp4."
+          }
+        }
+      }
+    }
+  },
+  "cinema_prepare_first_frame": {
+    "type": "function",
+    "function": {
+      "name": "cinema_prepare_first_frame",
+      "description": "Warp a plate using lock.json into an exact target-locked first-frame PNG (optionally shift_only for wide architectural plates) and return its SHA-256 framing binding digest before calling I2V.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "plate_path",
+          "lock_json_path",
+          "plate_name",
+          "out_path"
+        ],
+        "properties": {
+          "plate_path": {
+            "type": "string"
+          },
+          "lock_json_path": {
+            "type": "string"
+          },
+          "plate_name": {
+            "type": "string"
+          },
+          "out_path": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "shift_only": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "cinema_render_cutlist": {
+    "type": "function",
+    "function": {
+      "name": "cinema_render_cutlist",
+      "description": "Render an immutable versioned motion-cutlist-v1 (still/video/frames/html_motion/procedural_vfx, crossfade/fade_black transitions, print grade, curved titles, auto sidechain-ducked narration+BGM mixing, WebVTT/burn-in subtitles, and fail-closed ffprobe av_qa) to MP4 and/or contact sheet.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cutlist_path": {
+            "type": "string"
+          },
+          "cutlist": {
+            "type": "object",
+            "description": "Cutlist spec with shots[{id, modality, source_path, frames, transition: cut|crossfade|fade_black, transition_frames}], optional audio_path OR narration_path+bgm_path (auto sidechain-ducked), bgm_gain_db, duck_bgm_db, subtitle_path, burn_subtitles."
+          },
+          "lock_json_path": {
+            "type": "string"
+          },
+          "save_version_dir": {
+            "type": "string"
+          },
+          "change_reason": {
+            "type": "string"
+          },
+          "out_mp4": {
+            "type": "string"
+          },
+          "sheet_out": {
+            "type": "string"
+          },
+          "sheet_only": {
+            "type": "boolean"
+          },
+          "crf": {
+            "type": "integer"
+          },
+          "attach_sheet": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "cinema_retime_clip": {
+    "type": "function",
+    "function": {
+      "name": "cinema_retime_clip",
+      "description": "Retime a video clip using dense optical flow (drop_frame, even_speed, or fill_gaps with forward-backward consistency mask) into numbered PNGs and self-verify even cadence.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "video_path",
+          "out_dir",
+          "mode"
+        ],
+        "properties": {
+          "video_path": {
+            "type": "string"
+          },
+          "out_dir": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "drop_frame",
+              "even_speed",
+              "fill_gaps"
+            ]
+          },
+          "first_frame": {
+            "type": "integer"
+          },
+          "count": {
+            "type": "integer"
+          },
+          "jump_frame_mod4": {
+            "type": "integer"
+          },
+          "band": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          },
+          "speed_px_per_frame": {
+            "type": "number"
+          },
+          "output_width": {
+            "type": "integer"
+          },
+          "output_height": {
+            "type": "integer"
+          },
+          "apply_grade": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "cinema_score_render": {
+    "type": "function",
+    "function": {
+      "name": "cinema_score_render",
+      "description": "Render a declarative multi-bus tempo-ramped motion-audio-v2 score (slices with attack alignment & semitone shift, loop beds, sub drone/drop, EQ, FFT reverb, 4x soft-clip, EBU R128 loudnorm) + automatic cut/arc sync verification.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "out_wav"
+        ],
+        "properties": {
+          "spec_path": {
+            "type": "string"
+          },
+          "spec": {
+            "type": "object"
+          },
+          "out_wav": {
+            "type": "string"
+          },
+          "stems_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "cinema_taste_summary": {
+    "type": "function",
+    "function": {
+      "name": "cinema_taste_summary",
+      "description": "Correlate liked vs rejected candidate ratings by modality, motion, and tags into taste_summary.json.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "ratings"
+        ],
+        "properties": {
+          "ratings": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "out_path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "consider_project_message": {
+    "type": "function",
+    "function": {
+      "name": "consider_project_message",
+      "description": "Record a decision on a project mailbox message.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "message_id": {
+            "type": "string"
+          },
+          "decision": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "deferred",
+              "conflict"
+            ]
+          },
+          "note": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "message_id",
+          "decision"
+        ]
+      }
+    }
+  },
+  "control_conversation": {
+    "type": "function",
+    "function": {
+      "name": "control_conversation",
+      "description": "Control an owned conversation (stop, abort, steer, follow_up, or status).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "stop",
+              "abort",
+              "steer",
+              "follow_up",
+              "status"
+            ]
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "action"
+        ]
+      }
+    }
+  },
+  "conversation_create": {
+    "type": "function",
+    "function": {
+      "name": "conversation_create",
+      "description": "Create a conversation and optionally start its first turn.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "initial_message": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "conversation_intervene": {
+    "type": "function",
+    "function": {
+      "name": "conversation_intervene",
+      "description": "Intervene: follow_up, steer, answer pending question, resume, or stop.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "follow_up",
+              "steer",
+              "answer",
+              "resume",
+              "stop",
+              "abort"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "guidance_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "action"
+        ]
+      }
+    }
+  },
+  "conversation_tail": {
+    "type": "function",
+    "function": {
+      "name": "conversation_tail",
+      "description": "Read recent turns, blocker, and pending questions of a conversation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "turns": {
+            "type": "integer"
+          },
+          "include_tool_details": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ]
+      }
+    }
+  },
+  "conversation_watch": {
+    "type": "function",
+    "function": {
+      "name": "conversation_watch",
+      "description": "Subscribe to conversation state transitions for event-driven wakeup.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "subscribe",
+              "list",
+              "unsubscribe"
+            ]
+          },
+          "watch_id": {
+            "type": "string"
+          },
+          "conv_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "once": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "conversations_snapshot": {
+    "type": "function",
+    "function": {
+      "name": "conversations_snapshot",
+      "description": "Batch snapshot of owned conversations (state, pending questions, state_sig).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "states": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "conv_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "active_only": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  },
+  "create_conversation": {
+    "type": "function",
+    "function": {
+      "name": "create_conversation",
+      "description": "Create a new owned conversation (optionally bound to project_path with initial_message).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "initial_message": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "create_memory": {
+    "type": "function",
+    "function": {
+      "name": "create_memory",
+      "description": "Save a durable owner memory with Mem0 deduplication, 3x graduation tracking, and optional bi-temporal supersedes_id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "global",
+              "project"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "memory_id": {
+            "type": "string"
+          },
+          "supersedes_id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "delegate_project_work": {
+    "type": "function",
+    "function": {
+      "name": "delegate_project_work",
+      "description": "Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "objective": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "acceptance_criteria": {
+            "type": "string"
+          },
+          "context": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "fast",
+              "standard"
+            ]
+          },
+          "work_class": {
+            "type": "string",
+            "enum": [
+              "bulk_free",
+              "standard_coding",
+              "deep_reasoning",
+              "independent_review",
+              "local_private"
+            ]
+          },
+          "resource_hints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "model": {
+            "type": "string"
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "opencode_acp",
+              "codex_app_server",
+              "claude_code"
+            ]
+          },
+          "use_worktree": {
+            "type": "boolean"
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "dependencies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "board_task_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "review": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reviewers"
+            ],
+            "description": "Independent review loop for this Worker's result (docs/PROJECT_COORDINATION.md, \"Review loops\"). When the Worker finishes, each reviewer is started as its own Worker with no author context; findings of a failed audit go back to this Worker as a follow_up and fresh reviewers re-audit, until every reviewer passes or an impasse is reported. Poll the returned review_loop_id.",
+            "properties": {
+              "reviewers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "role"
+                  ],
+                  "properties": {
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "correctness",
+                        "overclaim",
+                        "references",
+                        "custom"
+                      ],
+                      "description": "correctness: recompute numbers, tables and figures from sources (data audit); overclaim: claims versus evidence; references: citations and cross-references; custom: the audit named in focus."
+                    },
+                    "focus": {
+                      "type": "string",
+                      "maxLength": 2048,
+                      "description": "Extra audit instructions for this reviewer; required for custom."
+                    }
+                  }
+                }
+              },
+              "subject": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 65536,
+                "description": "What the reviewers audit: the artifact paths, the claims and their sources. Defaults to objective. Reviewers see this, the author's checkpoint and earlier findings, never the author's transcript."
+              }
+            }
+          }
+        },
+        "required": [
+          "objective"
+        ]
+      }
+    }
+  },
+  "delete_file": {
+    "type": "function",
+    "function": {
+      "name": "delete_file",
+      "description": "Delete a file inside the writable workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  },
+  "delete_memory": {
+    "type": "function",
+    "function": {
+      "name": "delete_memory",
+      "description": "Delete an owner memory by memory_id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "dispatch_project_assignment": {
+    "type": "function",
+    "function": {
+      "name": "dispatch_project_assignment",
+      "description": "Send follow-up or rework instructions to an existing Worker assignment.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assignment_id",
+          "instruction"
+        ]
+      }
+    }
+  },
+  "edit_file": {
+    "type": "function",
+    "function": {
+      "name": "edit_file",
+      "description": "Apply drift-tolerant target/replacement text edit(s) to existing workspace files (supports multi-edit atomic batches).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "replacement": {
+            "type": "string"
+          },
+          "replace_all": {
+            "type": "boolean"
+          },
+          "atomic": {
+            "type": "boolean"
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "replacement": {
+                  "type": "string"
+                },
+                "replace_all": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "edit_slides": {
+    "type": "function",
+    "function": {
+      "name": "edit_slides",
+      "description": "Edit one or several pages (<=8) of an editable slide deck (.pptx/.pptd.json or produce_slides task_id), snapshotting the previous version, applying validated edits/theme changes, and re-exporting PPTX + pptx_qa.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "instruction"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path to .pptx or .pptd.json."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "The produce_slides job id (alternative to path)."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based page number to edit (mutually exclusive with pages)."
+          },
+          "pages": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "1-based page numbers for batch edit (<=8)."
+          },
+          "instruction": {
+            "type": "string",
+            "description": "What to change on the target page(s)."
+          },
+          "lang": {
+            "type": "string",
+            "enum": [
+              "zh",
+              "en"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "string"
+          },
+          "slide": {
+            "type": "object"
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "theme_preset": {
+            "type": "string"
+          },
+          "theme_id": {
+            "type": "string"
+          },
+          "colors": {
+            "type": "object"
+          },
+          "fonts": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "edit_video": {
+    "type": "function",
+    "function": {
+      "name": "edit_video",
+      "description": "Edit one scene (rewrite, set_narration, swap_asset) or job-level subtitle style (set_subtitle_style) of a motion video job using pure-Rust revision pipelines.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "description": "The produce_video job id."
+          },
+          "job_dir": {
+            "type": "string",
+            "description": "Workspace-relative job directory (alternative to task_id)."
+          },
+          "scene": {
+            "type": "string",
+            "description": "1-based scene number ('2') or scene id ('scene-002')."
+          },
+          "instruction": {
+            "type": "string"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "rewrite",
+              "set_narration",
+              "set_subtitle_style",
+              "swap_asset"
+            ]
+          },
+          "style": {
+            "type": "object"
+          },
+          "model": {
+            "type": "string"
+          },
+          "asset_kind": {
+            "type": "string",
+            "enum": [
+              "stock",
+              "generate",
+              "t2v"
+            ]
+          },
+          "target": {
+            "type": "string"
+          },
+          "html": {
+            "type": "string"
+          },
+          "audio_path": {
+            "type": "string"
+          },
+          "asset_path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "emit_scoped_directive": {
+    "type": "function",
+    "function": {
+      "name": "emit_scoped_directive",
+      "description": "Issue a scoped directive to one project (L0).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target_project_path": {
+            "type": "string"
+          },
+          "clean_objective": {
+            "type": "string"
+          },
+          "constraints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "origin_kind": {
+            "type": "object"
+          },
+          "source_turn_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_project_path",
+          "clean_objective"
+        ]
+      }
+    }
+  },
+  "evaluate_decision_proposal": {
+    "type": "function",
+    "function": {
+      "name": "evaluate_decision_proposal",
+      "description": "Evaluate a Tier1/Tier2/Tier3 decision proposal.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "proposal": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "proposal"
+        ]
+      }
+    }
+  },
+  "finish_project_request": {
+    "type": "function",
+    "function": {
+      "name": "finish_project_request",
+      "description": "Record final Coordinator outcome (complete, blocked, or cancelled).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "blocked",
+              "cancelled"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "assignment_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "outcome",
+          "summary"
+        ]
+      }
+    }
+  },
+  "generate_audio_stem": {
+    "type": "function",
+    "function": {
+      "name": "generate_audio_stem",
+      "description": "Budget-gated solo-instrument music/stem generation (Google Lyria / OpenRouter Lyria). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "prompt",
+          "output_path",
+          "quote_hash",
+          "estimated_cost_usd"
+        ],
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "seed": {
+            "type": "integer"
+          },
+          "format": {
+            "type": "string"
+          },
+          "creator_id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "quote_hash": {
+            "type": "string"
+          },
+          "approval_token": {
+            "type": "object"
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "generate_image": {
+    "type": "function",
+    "function": {
+      "name": "generate_image",
+      "description": "Budget-gated image generation (T2I/I2I via configured provider: Volcengine Ark Seedream, Google Gemini Image, OpenAI GPT Image). Requires quote_hash from cinema_cost_quote approved via UI button (or inline approval_token).",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "prompt",
+          "output_path",
+          "quote_hash",
+          "estimated_cost_usd"
+        ],
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "string"
+          },
+          "reference_images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "creator_id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "quote_hash": {
+            "type": "string"
+          },
+          "approval_token": {
+            "type": "object"
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          },
+          "attach_result": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "generate_speech": {
+    "type": "function",
+    "function": {
+      "name": "generate_speech",
+      "description": "Budget-gated voiceover/narration TTS synthesis with SHA-256 segment caching. Accepts single text OR multi-segment segments[{id, text, voice?, speed?, pause_after_s?}]; stitches to 48kHz stereo WAV, emits synced .srt + .vtt subtitles, and returns exact timeline_cues and recommended 24/30fps frame counts so video shots lock cleanly to narration.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "output_path",
+          "quote_hash",
+          "estimated_cost_usd"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Single narration script (alternative to segments[])."
+          },
+          "segments": {
+            "type": "array",
+            "description": "Ordered scene/slide narration cues stitched with natural pauses into one master WAV + aligned SRT/VTT.",
+            "items": {
+              "type": "object",
+              "required": [
+                "text"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "voice": {
+                  "type": "string"
+                },
+                "speed": {
+                  "type": "number"
+                },
+                "instructions": {
+                  "type": "string"
+                },
+                "pause_after_s": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "output_path": {
+            "type": "string",
+            "description": "Workspace-relative WAV output path (e.g. audio/narration.wav)."
+          },
+          "srt_path": {
+            "type": "string"
+          },
+          "vtt_path": {
+            "type": "string"
+          },
+          "voice": {
+            "type": "string",
+            "description": "Voice preset (e.g. alloy, nova, shimmer, Kore, Charon)."
+          },
+          "speed": {
+            "type": "number"
+          },
+          "instructions": {
+            "type": "string",
+            "description": "Tone/pacing style instruction for expressive TTS models."
+          },
+          "pause_after_s": {
+            "type": "number",
+            "description": "Default inter-segment pause in seconds (default 0.35)."
+          },
+          "creator_id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "quote_hash": {
+            "type": "string"
+          },
+          "approval_token": {
+            "type": "object"
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "generate_video": {
+    "type": "function",
+    "function": {
+      "name": "generate_video",
+      "description": "Budget-gated video generation (I2V with locked first_frame_path or T2V via Volcengine Ark Seedance, Google Veo/Omni, OpenRouter, or OpenAI-compatible providers). Set generate_audio=true for native model audio or false (default) when mixing custom TTS narration + BGM. Requires approved quote_hash.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "prompt",
+          "output_path",
+          "quote_hash",
+          "estimated_cost_usd"
+        ],
+        "properties": {
+          "prompt": {
+            "type": "string"
+          },
+          "output_path": {
+            "type": "string"
+          },
+          "first_frame_path": {
+            "type": "string"
+          },
+          "last_frame_path": {
+            "type": "string"
+          },
+          "expected_first_frame_sha256": {
+            "type": "string"
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "ratio": {
+            "type": "string"
+          },
+          "generate_audio": {
+            "type": "boolean",
+            "description": "Enable native provider audio generation when supported (default false)."
+          },
+          "creator_id": {
+            "type": "string"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "quote_hash": {
+            "type": "string"
+          },
+          "approval_token": {
+            "type": "object"
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "budget_cap_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "get_conversation": {
+    "type": "function",
+    "function": {
+      "name": "get_conversation",
+      "description": "Read metadata and recent turns of an owned conversation.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "tail": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "conversation_id"
+        ]
+      }
+    }
+  },
+  "get_conversation_status": {
+    "type": "function",
+    "function": {
+      "name": "get_conversation_status",
+      "description": "Inspect a conversation's latest turn/attempt status and active task.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ]
+      }
+    }
+  },
+  "get_project_assignment": {
+    "type": "function",
+    "function": {
+      "name": "get_project_assignment",
+      "description": "Inspect one delegated Worker assignment, output summary, and optional git diff/commits.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "worker_conversation_id": {
+            "type": "string"
+          },
+          "include_diff": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "get_project_messages": {
+    "type": "function",
+    "function": {
+      "name": "get_project_messages",
+      "description": "Read project mailbox messages.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "direction": {
+            "type": "string",
+            "enum": [
+              "incoming",
+              "outgoing"
+            ]
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "before_id": {
+            "type": "string"
+          },
+          "unread_only": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "get_project_workers": {
+    "type": "function",
+    "function": {
+      "name": "get_project_workers",
+      "description": "List delegated project Workers and assignment status/branches.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "project",
+              "all",
+              "active"
+            ]
+          },
+          "include_completed": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "get_router_projects": {
+    "type": "function",
+    "function": {
+      "name": "get_router_projects",
+      "description": "List all Global Router registered projects, Coordinators, open tasks, and active Workers.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "include_archived": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "git_diff": {
+    "type": "function",
+    "function": {
+      "name": "git_diff",
+      "description": "Show git diff (or staged diff when staged=true).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "staged": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "git_log": {
+    "type": "function",
+    "function": {
+      "name": "git_log",
+      "description": "Show recent git commits.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      }
+    }
+  },
+  "git_status": {
+    "type": "function",
+    "function": {
+      "name": "git_status",
+      "description": "Show git status for the workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  "inspect_image": {
+    "type": "function",
+    "function": {
+      "name": "inspect_image",
+      "description": "Inspect a workspace image with optional crop [x0,y0,x1,y1], zoom, rotate_deg, coordinate grid, and horizontal anchor_y line; attaches the image directly to vision context.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "crop": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "zoom": {
+            "type": "number"
+          },
+          "rotate_deg": {
+            "type": "integer"
+          },
+          "grid": {
+            "type": "boolean"
+          },
+          "anchor_y": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "inspect_video": {
+    "type": "function",
+    "function": {
+      "name": "inspect_video",
+      "description": "Inspect a workspace video or frame directory by sampling frames into an annotated contact sheet + cadence report; attaches the contact sheet directly to vision context.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "samples": {
+            "type": "integer"
+          },
+          "fps": {
+            "type": "number"
+          },
+          "start_s": {
+            "type": "number"
+          },
+          "end_s": {
+            "type": "number"
+          },
+          "anchor_y": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "integration_checkpoint": {
+    "type": "function",
+    "function": {
+      "name": "integration_checkpoint",
+      "description": "Commit a verified checkpoint in a delegated Worker git worktree.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "integration_submit": {
+    "type": "function",
+    "function": {
+      "name": "integration_submit",
+      "description": "Save and submit a verified checkpoint of this execution into the integration landing queue.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "string",
+            "description": "What changed and how it was verified."
+          },
+          "branch": {
+            "type": "string",
+            "description": "Optional explicit branch to submit when running from the integration checkout."
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "knowledge_get": {
+    "type": "function",
+    "function": {
+      "name": "knowledge_get",
+      "description": "Fetch paginated chunks of a Knowledge Library document by document_id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "document_id": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "required": [
+          "document_id"
+        ]
+      }
+    }
+  },
+  "knowledge_list": {
+    "type": "function",
+    "function": {
+      "name": "knowledge_list",
+      "description": "List documents in the owner's Knowledge Library.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "page_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "knowledge_search": {
+    "type": "function",
+    "function": {
+      "name": "knowledge_search",
+      "description": "Search the owner's uploaded Knowledge Library documents using CJK+code BM25 ranking.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 30
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  "list_artifacts": {
+    "type": "function",
+    "function": {
+      "name": "list_artifacts",
+      "description": "List stored artifacts.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "list_conversations": {
+    "type": "function",
+    "function": {
+      "name": "list_conversations",
+      "description": "List owner conversations with titles, project paths, and status.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        }
+      }
+    }
+  },
+  "list_project_leads": {
+    "type": "function",
+    "function": {
+      "name": "list_project_leads",
+      "description": "List all bound Project Coordinators (leads) and their project paths.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  "merge_memories": {
+    "type": "function",
+    "function": {
+      "name": "merge_memories",
+      "description": "Merge multiple owner memories into one.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "memory_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "global",
+              "project"
+            ]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "memory_ids"
+        ]
+      }
+    }
+  },
+  "motion_video_check": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_check",
+      "description": "Run static composition lint, text-fidelity, and continuity gates on a scene or whole-film project_dir containing index.html.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_dir": {
+            "type": "string",
+            "description": "Scene project dir holding index.html."
+          },
+          "scene": {
+            "type": "object"
+          },
+          "path": {
+            "type": "string"
+          },
+          "storyboard": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "motion_video_concat": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_concat",
+      "description": "Assemble final.mp4 from ordered scene MP4s via lossless stream copy or real FFmpeg xfade transitions with post-probe verification.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "inputs",
+          "output"
+        ],
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ordered scene MP4 paths."
+          },
+          "output": {
+            "type": "string",
+            "description": "Output MP4 path."
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "transitions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "duration_s",
+                "ffmpeg"
+              ],
+              "properties": {
+                "duration_s": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.8
+                },
+                "ffmpeg": {
+                  "type": "string",
+                  "enum": [
+                    "",
+                    "fade",
+                    "wipeleft",
+                    "wiperight",
+                    "wipeup",
+                    "wipedown",
+                    "slideleft",
+                    "slideright",
+                    "slideup",
+                    "slidedown"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "motion_video_env_check": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_env_check",
+      "description": "Check local FFmpeg, FFprobe, HyperFrames, Chromium, Blender, and Node availability for video production.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "install": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "motion_video_mux": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_mux",
+      "description": "Mux video with a narration track (loudnorm) or a motion-audio-v1 audio_plan_path (staging licensed local BGM/SFX, ducking, attribution, and post-verification).",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "video",
+          "output"
+        ],
+        "properties": {
+          "video": {
+            "type": "string"
+          },
+          "audio": {
+            "type": "string"
+          },
+          "output": {
+            "type": "string"
+          },
+          "loudnorm": {
+            "type": "boolean"
+          },
+          "audio_plan_path": {
+            "type": "string"
+          },
+          "scenes_path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "motion_video_narrate": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_narrate",
+      "description": "Plan and synthesize per-scene TTS narration WAVs + alignment manifest from storyboard scenes.json; degrades gracefully (ok=false, degraded=true) when no TTS slot is configured.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "scenes_path",
+          "out_dir"
+        ],
+        "properties": {
+          "scenes_path": {
+            "type": "string"
+          },
+          "out_dir": {
+            "type": "string"
+          },
+          "voice": {
+            "type": "string"
+          },
+          "speed": {
+            "type": "number"
+          },
+          "alignment": {
+            "type": "string",
+            "enum": [
+              "loose",
+              "strict"
+            ]
+          },
+          "tail_pad": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  },
+  "motion_video_probe": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_probe",
+      "description": "Probe a media file (ffprobe with ffmpeg fallback) for codec, resolution, fps, duration, and audio-track presence.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative media file path."
+          }
+        }
+      }
+    }
+  },
+  "motion_video_render": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_render",
+      "description": "Render one scene or continuous whole-film composition dir to MP4 via HyperFrames after static composition and continuity gates pass.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "project_dir",
+          "output"
+        ],
+        "properties": {
+          "project_dir": {
+            "type": "string",
+            "description": "Scene project dir holding index.html."
+          },
+          "output": {
+            "type": "string",
+            "description": "Output MP4 path."
+          },
+          "quality": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "standard",
+              "high"
+            ]
+          },
+          "fps": {
+            "type": "integer",
+            "enum": [
+              24,
+              30,
+              60
+            ]
+          },
+          "timeout": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  },
+  "motion_video_storyboard_check": {
+    "type": "function",
+    "function": {
+      "name": "motion_video_storyboard_check",
+      "description": "Validate a scenes.json storyboard against its SRT transcript (or standalone storyboard JSON) for pacing, duration, contiguity, timeline contract, and shot recipes.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "srt_path": {
+            "type": "string",
+            "description": "Path to the SRT transcript (project-relative)."
+          },
+          "scenes_path": {
+            "type": "string",
+            "description": "Path to scenes.json list of {id, start, end, text, visual?}."
+          },
+          "tolerance": {
+            "type": "number",
+            "description": "Coverage tolerance in seconds (default 0.1)."
+          },
+          "path": {
+            "type": "string"
+          },
+          "storyboard": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "move_file": {
+    "type": "function",
+    "function": {
+      "name": "move_file",
+      "description": "Move or rename a file or directory inside the writable workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "source",
+          "destination"
+        ]
+      }
+    }
+  },
+  "multi_edit": {
+    "type": "function",
+    "function": {
+      "name": "multi_edit",
+      "description": "Apply multiple non-overlapping text edits atomically across workspace files.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "string"
+                },
+                "replacement": {
+                  "type": "string"
+                },
+                "replace_all": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "edits"
+        ]
+      }
+    }
+  },
+  "owner_settings": {
+    "type": "function",
+    "function": {
+      "name": "owner_settings",
+      "description": "Get or update owner default models and worker thinking depth.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "update"
+            ]
+          },
+          "worker_model": {
+            "type": "string"
+          },
+          "fast_worker_model": {
+            "type": "string"
+          },
+          "reviewer_model": {
+            "type": "string"
+          },
+          "worker_thinking_depth": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "paper_algorithm": {
+    "type": "function",
+    "function": {
+      "name": "paper_algorithm",
+      "description": "Render balanced `algorithm`/`algorithmic` pseudocode (`kind:'algorithm'`, spec:{title,label,inputs:[str],outputs:[str],steps:[{kind:'stmt|for|endfor|if|else|endif|while|endwhile|return',text,comment?}|str],complexity?}) or a pure-TikZ Key Insight callout box (`kind:'takeaway_box'`, spec:{title,body,tone?:'insight|finding|warning'}).",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "out_path",
+          "spec"
+        ],
+        "properties": {
+          "out_path": {
+            "type": "string",
+            "description": "Workspace-relative .tex path (e.g. 'paper/sections/alg_method.tex')."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "algorithm",
+              "takeaway_box"
+            ]
+          },
+          "spec": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "paper_audit": {
+    "type": "function",
+    "function": {
+      "name": "paper_audit",
+      "description": "Run the full CCF-A readiness audit across the paper project: LaTeX syntax, tabular column counts, smart numeric provenance against workspace source_files, citation key integrity vs refs.bib, required ablation arms, vector figure QA, anti-AI-slop & transition-stuffing lint, and empirical Best-Paper depth/equation/orphan-float checks.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_dir": {
+            "type": "string",
+            "description": "Workspace-relative paper directory (default 'paper')."
+          },
+          "source_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Workspace-relative results/data files for strict numeric provenance checking."
+          },
+          "bib_path": {
+            "type": "string"
+          },
+          "page_limit": {
+            "type": "integer"
+          },
+          "required_arms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    }
+  },
+  "paper_build": {
+    "type": "function",
+    "function": {
+      "name": "paper_build",
+      "description": "Compile this conversation's LaTeX paper project through the bounded build service and read the verified receipt/diagnostics. Use action='diagnostics' to read the latest retained build without recompiling.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "compile",
+              "diagnostics"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "overleaf"
+            ]
+          },
+          "project_id": {
+            "type": "string",
+            "description": "Selected 24-hex Overleaf project ID."
+          },
+          "mcp_server": {
+            "type": "string",
+            "description": "Connected Overleaf MCP server name."
+          },
+          "main_file": {
+            "type": "string",
+            "description": "Main .tex file inside the paper project."
+          },
+          "path": {
+            "type": "string",
+            "description": "Optional main .tex file or source directory, relative to project root."
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "pdflatex",
+              "xelatex",
+              "lualatex"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "paper_check": {
+    "type": "function",
+    "function": {
+      "name": "paper_check",
+      "description": "Submission-readiness gate for a LaTeX paper: source-level academic QA rules (unreferenced figures, missing graphics, undefined refs/citations, LaTeX syntax) plus PDF-level checks (fonts, image DPI, page count).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Optional main .tex file or source directory, relative to project root."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "source",
+              "pdf"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "paper_citation_audit": {
+    "type": "function",
+    "function": {
+      "name": "paper_citation_audit",
+      "description": "Audit local .bib entries and \\cite keys (duplicates, undefined citations, unused entries, bibliography status) and optionally verify bounded batches against OpenAlex with cursor pagination.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Optional main .tex file or source directory, relative to project root."
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 80,
+            "pattern": "^c1:[0-9a-f]{64}:(0|[1-9][0-9]{0,9})$"
+          },
+          "verify_remote": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "paper_cite_insert": {
+    "type": "function",
+    "function": {
+      "name": "paper_cite_insert",
+      "description": "Resolve a work's real BibTeX (by doi, openalex_id, or arxiv), deduplicate and append it to the project's .bib file, and optionally insert \\cite{key} at a unique anchor in a .tex file.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "doi": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "openalex_id": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "arxiv": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "key": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "cite_file": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "tex_file": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "anchor": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "anchor_position": {
+            "type": "string",
+            "enum": [
+              "after",
+              "before"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "paper_cite_search": {
+    "type": "function",
+    "function": {
+      "name": "paper_cite_search",
+      "description": "Search academic literature (OpenAlex) to find verified works with DOIs, venue, year, citation counts, and retraction flags before inserting citations.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 25
+          }
+        }
+      }
+    }
+  },
+  "paper_compile": {
+    "type": "function",
+    "function": {
+      "name": "paper_compile",
+      "description": "Auto-sanitize section LaTeX (bare %/_/&/Unicode/markdown), compile the local LaTeX paper project with multi-pass pdflatex/xelatex/lualatex + bibtex, report overfull boxes, undefined refs/cites, embedded fonts, and true body_pages, and auto-attach a labeled multi-page PDF contact sheet (`previews/pages_sheet.jpg`) to vision.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_dir": {
+            "type": "string",
+            "description": "Workspace-relative paper directory (default 'paper')."
+          },
+          "main_file": {
+            "type": "string",
+            "description": "Main .tex file (default 'main.tex')."
+          },
+          "engine": {
+            "type": "string",
+            "enum": [
+              "pdflatex",
+              "xelatex",
+              "lualatex"
+            ]
+          },
+          "auto_sanitize_sections": {
+            "type": "boolean"
+          },
+          "attach_sheet": {
+            "type": "boolean"
+          },
+          "preview_dpi": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  },
+  "paper_figure": {
+    "type": "function",
+    "function": {
+      "name": "paper_figure",
+      "description": "Render a pure-vector TikZ/pgfplots CCF-A figure from typed JSON `spec` (or `csv_text`), compile standalone `pdflatex`, auto-attach a 200-DPI PNG preview to vision, and return `include_snippet`. Math `$...$` works in all labels. Key spec templates: `paradigm_contrast`: {kind,prior_title,prior_steps:[{title,subtitle?,role?}],failure_callout?,ours_title,ours_steps:[{title,subtitle?,role?}],invariant_callout?}; `staged_pipeline`: {kind,stages:[{stage_name,blocks:[{title,subtitle?,role?}],edge_label?}],residual_skip?,show_legend?}; `architecture_flow`: {kind,input:{title,subtitle?,role?},branches:[{name,blocks:[...],edge_label?}],fusion_op?,output:{title,subtitle?,role?},show_legend?}; `line`: {kind,xlabel,ylabel,log_x?,reference_line?:[label,y],series:[{name,is_ours?,points:[{x,y,err?}]}]}; `bar`: {kind,categories:[str],ylabel,ymin?,show_values?,reference_line?:[label,y],series:[{name,is_ours?,values:[{y,err?}|num]}]}; also `stacked_bar`, `pareto`, `multipanel`, `heatmap`, `radar`, `qualitative_case`, `composite`.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "out_path"
+        ],
+        "properties": {
+          "out_path": {
+            "type": "string",
+            "description": "Workspace-relative .tex output path (e.g. 'paper/figures/fig_overview.tex')."
+          },
+          "spec": {
+            "type": "object",
+            "description": "Typed figure spec object with required 'kind' field."
+          },
+          "csv_text": {
+            "type": "string",
+            "description": "Alternative to spec: CSV text (`series,x,y[,err]` or `method,score[,err]`)."
+          },
+          "xlabel": {
+            "type": "string"
+          },
+          "ylabel": {
+            "type": "string"
+          },
+          "caption": {
+            "type": "string",
+            "description": "Self-contained 25-45 word analytical caption stating key takeaway and numbers."
+          },
+          "label": {
+            "type": "string",
+            "description": "LaTeX label (e.g. 'fig:overview')."
+          },
+          "wide": {
+            "type": "boolean",
+            "description": "Use full-width figure* (defaults automatically by archetype)."
+          },
+          "palette": {
+            "type": "string",
+            "enum": [
+              "editorial",
+              "okabe_ito"
+            ]
+          },
+          "compile_preview": {
+            "type": "boolean"
+          },
+          "attach_preview": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "paper_frame": {
+    "type": "function",
+    "function": {
+      "name": "paper_frame",
+      "description": "Scaffold a publication-grade CCF-A LaTeX paper project (main.tex with venue layout, pure-vector TikZ/pgfplots/booktabs palette preamble, refs.bib, sections/*.tex, figures/, tables/) and return per-section CCF-A writing blueprints. Always call this first instead of hand-writing a LaTeX preamble.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "project_dir": {
+            "type": "string",
+            "description": "Workspace-relative directory (default 'paper')."
+          },
+          "venue": {
+            "type": "string",
+            "description": "Target venue label (e.g. 'ICML 2026', 'NeurIPS 2026', 'ICLR 2026', 'ACL 2026', 'CVPR 2026', 'AAAI 2026')."
+          },
+          "title": {
+            "type": "string"
+          },
+          "authors": {
+            "type": "string"
+          },
+          "abstract": {
+            "type": "string"
+          },
+          "bib_path": {
+            "type": "string",
+            "description": "Optional workspace-relative .bib file to copy into <project_dir>/refs.bib."
+          },
+          "sections": {
+            "type": "array",
+            "description": "Optional list of section titles or {id, title} objects."
+          },
+          "palette": {
+            "type": "string",
+            "enum": [
+              "editorial",
+              "okabe_ito"
+            ]
+          },
+          "two_column": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "paper_import_arxiv": {
+    "type": "function",
+    "function": {
+      "name": "paper_import_arxiv",
+      "description": "Import an arXiv paper's TeX source archive atomically into a fresh arxiv-<id>/ directory inside the workspace without overwriting existing files and discover its main .tex file.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "arxiv"
+        ],
+        "properties": {
+          "arxiv": {
+            "type": "string",
+            "maxLength": 160,
+            "description": "arXiv ID or URL, e.g. 2301.12345 or https://arxiv.org/abs/2301.12345"
+          }
+        }
+      }
+    }
+  },
+  "paper_layout": {
+    "type": "function",
+    "function": {
+      "name": "paper_layout",
+      "description": "Report the LaTeX paper's page budget and section-to-page map from SyncTeX (or section outline + PDF page count when SyncTeX is absent). Read-only.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Optional main .tex file, relative to project root."
+          }
+        }
+      }
+    }
+  },
+  "paper_propose_edits": {
+    "type": "function",
+    "function": {
+      "name": "paper_propose_edits",
+      "description": "Propose exact-anchor .tex/.bib search/replace hunks for user review and validate every hunk against current files on disk without applying them.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "edits"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "edits": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "required": [
+                "path",
+                "search"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "search": {
+                  "type": "string"
+                },
+                "replace": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string",
+                  "maxLength": 200
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "paper_read": {
+    "type": "function",
+    "function": {
+      "name": "paper_read",
+      "description": "Read project-confined .tex, .bib, or .pdf paper files (extracting PDF text, parsing BibTeX entries, or auditing TeX sections/syntax).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tex_text": {
+            "type": "string"
+          },
+          "bib_text": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "paper_review": {
+    "type": "function",
+    "function": {
+      "name": "paper_review",
+      "description": "Assemble a rigorous peer-review dossier for a paper project (or query venues / finalize review text / classify OpenReview forms).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "focus": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "venues",
+              "finalize",
+              "classify_openreview",
+              "scaffold"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "paper_scaffold": {
+    "type": "function",
+    "function": {
+      "name": "paper_scaffold",
+      "description": "Generate a LaTeX paper skeleton proposal (main.tex + per-section stubs) as text without writing files to disk.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "sections": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "string",
+              "maxLength": 120
+            }
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "paper_table": {
+    "type": "function",
+    "function": {
+      "name": "paper_table",
+      "description": "Render a CCF-A `booktabs` + `adjustbox` ranked table (bold-best/underline-second, oracle exclusion, +/- std, colored deltas, continuous row tint) with auto-attached 200-DPI PNG preview. Exact `spec` shape: {caption,label,wide?,column_groups?:[{title,span}],columns:[{name,higher_is_better?:bool,decimals?:int}|str],rows:[{method,citation?:str,is_ours?:bool,is_oracle?:bool,rule_before?:bool,group_header?:str,cells:[num|{value,std?,delta?}|str]}]}.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "out_path",
+          "spec"
+        ],
+        "properties": {
+          "out_path": {
+            "type": "string",
+            "description": "Workspace-relative .tex output path (e.g. 'paper/tables/tab_main.tex')."
+          },
+          "spec": {
+            "type": "object",
+            "required": [
+              "caption",
+              "label",
+              "columns",
+              "rows"
+            ],
+            "properties": {
+              "caption": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "wide": {
+                "type": "boolean"
+              },
+              "column_groups": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "columns": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "rows": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "palette": {
+            "type": "string",
+            "enum": [
+              "editorial",
+              "okabe_ito"
+            ]
+          },
+          "compile_preview": {
+            "type": "boolean"
+          },
+          "attach_preview": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "patch_slides": {
+    "type": "function",
+    "function": {
+      "name": "patch_slides",
+      "description": "Deterministically edit an existing editable PPTX + .pptd.json sidecar (or task_id) in place (text, styles, bounds, charts, tables, shapes, images, add_element, delete, duplicate, notes, page add/duplicate/move/reorder/delete, and undo/redo) and re-export PPTX + pptx_qa with durable version history.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path to the .pptx (or .pptd.json) file."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "The produce_slides job id (alternative to path)."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "1-based default slide page index for element ops/notes."
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "add_element",
+                    "set_text",
+                    "set_style",
+                    "set_bounds",
+                    "set_chart",
+                    "set_table",
+                    "set_shape",
+                    "set_image",
+                    "delete",
+                    "duplicate",
+                    "swap_image",
+                    "set_notes"
+                  ]
+                },
+                "page": {
+                  "type": "integer"
+                },
+                "target": {
+                  "type": "string",
+                  "description": "elementId or role selector (not required for add_element)."
+                },
+                "field": {
+                  "type": "string"
+                },
+                "elementType": {
+                  "type": "string",
+                  "enum": [
+                    "text",
+                    "shape",
+                    "table",
+                    "chart",
+                    "image"
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                },
+                "style": {
+                  "type": "object"
+                },
+                "props": {
+                  "type": "object"
+                },
+                "bounds": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  }
+                },
+                "chart": {
+                  "type": "object"
+                },
+                "table": {
+                  "type": "object"
+                },
+                "shape": {
+                  "type": "object"
+                },
+                "image": {
+                  "type": "object"
+                },
+                "src": {
+                  "type": "string"
+                },
+                "newId": {
+                  "type": "string"
+                },
+                "dx": {
+                  "type": "number"
+                },
+                "dy": {
+                  "type": "number"
+                },
+                "notes": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "page_ops": {
+            "type": "array",
+            "description": "Deck-level page operations: add_page, duplicate_page, delete_page, move_page, reorder_pages, set_page_background.",
+            "items": {
+              "type": "object"
+            }
+          },
+          "notes": {
+            "type": "string",
+            "description": "Shortcut to update speaker notes for `page`."
+          },
+          "history_action": {
+            "type": "string",
+            "enum": [
+              "undo",
+              "redo"
+            ]
+          },
+          "restore_version": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "pd_dag_cancel_directive": {
+    "type": "function",
+    "function": {
+      "name": "pd_dag_cancel_directive",
+      "description": "Cancel an active directive's DAG subtree.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "directive_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "directive_id",
+          "reason"
+        ]
+      }
+    }
+  },
+  "pd_dag_park_redline": {
+    "type": "function",
+    "function": {
+      "name": "pd_dag_park_redline",
+      "description": "Park a DAG node on a Tier3 redline.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "decision_id",
+          "expires_at_ms"
+        ]
+      }
+    }
+  },
+  "pd_dag_resolve_redline": {
+    "type": "function",
+    "function": {
+      "name": "pd_dag_resolve_redline",
+      "description": "Resolve a parked DAG redline.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "node_id",
+          "resolution"
+        ]
+      }
+    }
+  },
+  "pd_dag_watchdog_sweep": {
+    "type": "function",
+    "function": {
+      "name": "pd_dag_watchdog_sweep",
+      "description": "Sweep DAG nodes for expired leases or redlines.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "produce_report": {
+    "type": "function",
+    "function": {
+      "name": "produce_report",
+      "description": "Generate a structured research or analysis report deliverable inside the workspace (or run a research protocol/manuscript audit when protocol/runs are supplied).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string"
+          },
+          "depth": {
+            "type": "string",
+            "enum": [
+              "brief",
+              "standard",
+              "deep"
+            ]
+          },
+          "lang": {
+            "type": "string",
+            "enum": [
+              "zh",
+              "en"
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "out_path": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "object"
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "claims": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "history": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "produce_slides": {
+    "type": "function",
+    "function": {
+      "name": "produce_slides",
+      "description": "Compose and export a fully editable native OOXML PPTX presentation + <stem>.pptd.json live-edit sidecar + automatic pptx_qa. Accepts high-level semantic slides[] (12 layouts, native charts/tables/components, speaker notes, PresentationML motion) OR raw PPTD deck{theme, pages}, OR single {page} for HTML preview.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "out_path": {
+            "type": "string",
+            "description": "Workspace-relative .pptx output path (e.g. slides/deck.pptx)."
+          },
+          "title": {
+            "type": "string"
+          },
+          "theme_preset": {
+            "type": "string",
+            "enum": [
+              "editorial_ink",
+              "midnight_tech",
+              "executive_navy",
+              "warm_studio",
+              "academic_slate",
+              "botanical_calm",
+              "minimal_swiss",
+              "obsidian_gold"
+            ]
+          },
+          "theme": {
+            "type": "object",
+            "description": "Optional theme token overrides {colors: {bg, surface, ink, muted, accent, accentSoft, border}, fonts: {heading, body, mono}}."
+          },
+          "size": {
+            "type": "string",
+            "description": "Canvas aspect or dimensions (default 16:9 / 1280x720)."
+          },
+          "slides": {
+            "type": "array",
+            "description": "High-level semantic slide specs compiled into native editable OOXML elements, charts, tables, and motion.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "layout": {
+                  "type": "string",
+                  "enum": [
+                    "cover",
+                    "section",
+                    "agenda",
+                    "kpi_grid",
+                    "two_column",
+                    "chart_insight",
+                    "table_summary",
+                    "comparison",
+                    "timeline",
+                    "process",
+                    "quote",
+                    "code_demo",
+                    "content",
+                    "closing"
+                  ]
+                },
+                "title": {
+                  "type": "string"
+                },
+                "subtitle": {
+                  "type": "string"
+                },
+                "kicker": {
+                  "type": "string"
+                },
+                "eyebrow": {
+                  "type": "string"
+                },
+                "bullets": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "metrics": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                },
+                "columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                },
+                "chart": {
+                  "type": "object",
+                  "description": "Native editable OOXML chart {chartType: bar|line|pie|doughnut|area, categories[], series[{name, values[]}]}."
+                },
+                "table": {
+                  "type": "object",
+                  "description": "Native editable OOXML table {columns[], rows[[]]}."
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                },
+                "steps": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                },
+                "quote": {
+                  "type": "string"
+                },
+                "attribution": {
+                  "type": "string"
+                },
+                "code": {
+                  "type": "string"
+                },
+                "image": {
+                  "type": "string"
+                },
+                "notes": {
+                  "type": "string",
+                  "description": "Speaker notes embedded in PPTX and reusable for narration TTS."
+                },
+                "motion": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "deck": {
+            "type": "object",
+            "description": "Raw PPTD deck object {title, size, theme, pages[]} (alternative to semantic slides[])."
+          },
+          "page": {
+            "type": "object",
+            "description": "Single page object for HTML/QA preview without writing PPTX."
+          },
+          "width": {
+            "type": "integer"
+          },
+          "height": {
+            "type": "integer"
+          },
+          "lang": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "project_memory": {
+    "type": "function",
+    "function": {
+      "name": "project_memory",
+      "description": "Manage portable, repo-native project memory in .tofu/memory/ (decisions, lessons, domain context, digests, STATE.md handoff, RULES.md standing rules, soft-delete/restore, and online compaction sync). Safe for dispatch-only Coordinators; never touches source code.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "list",
+              "read",
+              "record",
+              "update",
+              "supersede",
+              "delete",
+              "restore",
+              "state",
+              "rule",
+              "sync"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "description": "For read: memory id or 'state'|'rules'|'index'"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "decision",
+              "lesson",
+              "context",
+              "digest"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "related_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supersedes_id": {
+            "type": "string"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "superseded",
+              "disproved"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "include_inactive": {
+            "type": "boolean"
+          },
+          "pending_only": {
+            "type": "boolean"
+          },
+          "trash": {
+            "type": "boolean"
+          },
+          "objective": {
+            "type": "string"
+          },
+          "active_focus": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "open_threads": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "recent_milestones": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          },
+          "op": {
+            "type": "string",
+            "enum": [
+              "set",
+              "remove"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    }
+  },
+  "read_artifact": {
+    "type": "function",
+    "function": {
+      "name": "read_artifact",
+      "description": "Read a stored artifact by key or artifact_id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "artifact_id": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "read_file": {
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "description": "Read workspace file(s) with optional 1-based line ranges (path, paths, or reads).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reads": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  },
+  "read_files": {
+    "type": "function",
+    "function": {
+      "name": "read_files",
+      "description": "Batch-read one or more workspace files with optional per-file 1-based line ranges.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reads": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  },
+  "recall_span": {
+    "type": "function",
+    "function": {
+      "name": "recall_span",
+      "description": "Retrieve full verbatim messages from compacted ledger span [seq_start, seq_end].",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "seq_start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "seq_end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "child_frame_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "byte_offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "keyword_filter": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq_start"
+        ]
+      }
+    }
+  },
+  "repair_project": {
+    "type": "function",
+    "function": {
+      "name": "repair_project",
+      "description": "Inspect and repair project coordination bindings or prune stale git worktrees.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "prune_worktrees": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "request_user_decision": {
+    "type": "function",
+    "function": {
+      "name": "request_user_decision",
+      "description": "Record a structured owner decision item and relay it to the Global Router.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "recommendation": {
+            "type": "string"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "blocking": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "question"
+        ]
+      }
+    }
+  },
+  "resolve_decision_proposal": {
+    "type": "function",
+    "function": {
+      "name": "resolve_decision_proposal",
+      "description": "Resolve a Tier3 redline decision (L0).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": "string"
+          },
+          "chosen_option_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision_id",
+          "chosen_option_id"
+        ]
+      }
+    }
+  },
+  "resource_brief": {
+    "type": "function",
+    "function": {
+      "name": "resource_brief",
+      "description": "Inspect live owner resources across intelligence supply (free models, subscriptions, credits, local GPU, cooldowns), compute/Colab, storage, network exits, desktops/browsers, and charter grants.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "domain": {
+            "type": "string",
+            "enum": [
+              "all",
+              "supply",
+              "compute",
+              "storage",
+              "network",
+              "interaction",
+              "opportunities"
+            ]
+          },
+          "work_class": {
+            "type": "string",
+            "enum": [
+              "bulk_free",
+              "standard_coding",
+              "deep_reasoning",
+              "independent_review",
+              "local_private"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "restart_server": {
+    "type": "function",
+    "function": {
+      "name": "restart_server",
+      "description": "Request supervised Tofu server restart.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "interrupt": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      }
+    }
+  },
+  "restyle_slides": {
+    "type": "function",
+    "function": {
+      "name": "restyle_slides",
+      "description": "Instant zero-LLM deck-wide visual theme/palette/font restyle on an editable PPTX + .pptd.json sidecar (or task_id/manifest); saves a revert snapshot and re-exports PPTX + pptx_qa immediately.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path to the .pptx (or .pptd.json) file."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "The produce_slides job id (alternative to path)."
+          },
+          "theme_id": {
+            "type": "string",
+            "description": "Curated theme id alias for theme_preset."
+          },
+          "theme_preset": {
+            "type": "string",
+            "enum": [
+              "editorial_ink",
+              "midnight_tech",
+              "executive_navy",
+              "warm_studio",
+              "academic_slate",
+              "botanical_calm",
+              "minimal_swiss",
+              "obsidian_gold"
+            ]
+          },
+          "colors": {
+            "type": "object"
+          },
+          "fonts": {
+            "type": "object"
+          },
+          "theme": {
+            "type": "object"
+          },
+          "manifest": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "resume_stalled_continuation": {
+    "type": "function",
+    "function": {
+      "name": "resume_stalled_continuation",
+      "description": "Re-verify a stalled idle Coordinator/Router and wake it with an audited resume turn.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      }
+    }
+  },
+  "revert_slides": {
+    "type": "function",
+    "function": {
+      "name": "revert_slides",
+      "description": "Undo, redo, or restore a saved revision snapshot of an editable PPTX deck (from .pptd.history/ or edit snapshots) by path or task_id and re-export PPTX + pptx_qa.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path to the .pptx (or .pptd.json) file."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "The produce_slides job id (alternative to path)."
+          },
+          "history_action": {
+            "type": "string",
+            "enum": [
+              "undo",
+              "redo"
+            ],
+            "default": "undo"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Optional explicit snapshot version number to restore."
+          }
+        }
+      }
+    }
+  },
+  "revert_video": {
+    "type": "function",
+    "function": {
+      "name": "revert_video",
+      "description": "Restore one motion video scene composition to a previously captured snapshot version and re-publish the film.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "scene",
+          "version"
+        ],
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "description": "The produce_video job id."
+          },
+          "job_dir": {
+            "type": "string",
+            "description": "Workspace-relative job directory (alternative to task_id)."
+          },
+          "scene": {
+            "type": "string",
+            "description": "1-based scene number ('2') or scene id ('scene-002')."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Snapshot version to restore."
+          }
+        }
+      }
+    }
+  },
+  "review_project_work": {
+    "type": "function",
+    "function": {
+      "name": "review_project_work",
+      "description": "Inspect, rework, reject, or accept (and optionally merge/land) a Worker's worktree changes. With land=true the result carries `landed`: true only when the Worker branch actually contributed commits to the project checkout (verified with git merge-base --is-ancestor, with `landed_sha`/`branch_tip`/`base`); a branch with no commits beyond base returns ok=true with landed=false and a `reason` saying nothing was landed.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "assignment_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "inspect",
+              "accept",
+              "rework",
+              "reject"
+            ]
+          },
+          "feedback": {
+            "type": "string"
+          },
+          "land": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "assignment_id"
+        ]
+      }
+    }
+  },
+  "revoke_scoped_directive": {
+    "type": "function",
+    "function": {
+      "name": "revoke_scoped_directive",
+      "description": "Revoke a scoped directive (L0).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "directive_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "directive_id",
+          "reason"
+        ]
+      }
+    }
+  },
+  "rework_decision_memo": {
+    "type": "function",
+    "function": {
+      "name": "rework_decision_memo",
+      "description": "Overturn a Tier2 memo for rework (L0).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "memo_id": {
+            "type": "string"
+          },
+          "chosen_option_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "memo_id",
+          "chosen_option_id"
+        ]
+      }
+    }
+  },
+  "route_to_project": {
+    "type": "function",
+    "function": {
+      "name": "route_to_project",
+      "description": "Forward an owner request (verbatim owner_excerpt or standing instruction) to a project's Coordinator.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "owner_excerpt": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "source_turn_id": {
+            "type": "string"
+          },
+          "source_steer_id": {
+            "type": "string"
+          },
+          "answers_question_id": {
+            "type": "string"
+          },
+          "instruction_id": {
+            "type": "string"
+          },
+          "idempotency_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_path"
+        ]
+      }
+    }
+  },
+  "router_instruction_cancel": {
+    "type": "function",
+    "function": {
+      "name": "router_instruction_cancel",
+      "description": "Cancel, pause, or resume a standing instruction.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "instruction_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "cancel",
+              "pause",
+              "resume"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instruction_id"
+        ]
+      }
+    }
+  },
+  "router_instruction_create": {
+    "type": "function",
+    "function": {
+      "name": "router_instruction_create",
+      "description": "Create a durable owner-authorized standing routing instruction.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "source_turn_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "trigger",
+          "action"
+        ]
+      }
+    }
+  },
+  "router_instruction_list": {
+    "type": "function",
+    "function": {
+      "name": "router_instruction_list",
+      "description": "List owner standing routing instructions.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "include_cancelled": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "router_portfolio": {
+    "type": "function",
+    "function": {
+      "name": "router_portfolio",
+      "description": "List or update cross-project portfolio opportunities.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "upsert",
+              "update_state"
+            ]
+          },
+          "opportunity_id": {
+            "type": "string"
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "router_project": {
+    "type": "function",
+    "function": {
+      "name": "router_project",
+      "description": "Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "get",
+              "create",
+              "register",
+              "update_defaults",
+              "configure_router",
+              "pause",
+              "resume",
+              "archive"
+            ]
+          },
+          "project_path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "init_git": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "worker_model": {
+            "type": "string"
+          },
+          "fast_worker_model": {
+            "type": "string"
+          },
+          "reviewer_model": {
+            "type": "string"
+          },
+          "worker_thinking_depth": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    }
+  },
+  "rule_board": {
+    "type": "function",
+    "function": {
+      "name": "rule_board",
+      "description": "Set or remove pinned global sticky rules that survive compaction.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string",
+            "enum": [
+              "set",
+              "remove"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "key"
+        ]
+      }
+    }
+  },
+  "schedule_create": {
+    "type": "function",
+    "function": {
+      "name": "schedule_create",
+      "description": "Create a recurring or one-shot scheduled task (5-field cron).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "schedule": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "task_type": {
+            "type": "string",
+            "enum": [
+              "command",
+              "prompt",
+              "agent"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "max_runtime": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          },
+          "max_executions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "target_conv_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "schedule",
+          "command"
+        ]
+      }
+    }
+  },
+  "schedule_list": {
+    "type": "function",
+    "function": {
+      "name": "schedule_list",
+      "description": "List owner scheduled tasks.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "include_disabled": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          }
+        }
+      }
+    }
+  },
+  "schedule_manage": {
+    "type": "function",
+    "function": {
+      "name": "schedule_manage",
+      "description": "Manage an existing scheduled task (get, status, log, enable, disable, delete, update).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "get",
+              "status",
+              "log",
+              "enable",
+              "disable",
+              "delete",
+              "update"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "updates": {
+            "type": "object"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "required": [
+          "action"
+        ]
+      }
+    }
+  },
+  "search_memories": {
+    "type": "function",
+    "function": {
+      "name": "search_memories",
+      "description": "Hybrid search (BM25+HNSW+RRF+TemporalBoost) over durable owner memories and repo-native .tofu/memory/ project cards.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "global",
+              "project"
+            ]
+          },
+          "tag": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          }
+        }
+      }
+    }
+  },
+  "send_project_message": {
+    "type": "function",
+    "function": {
+      "name": "send_project_message",
+      "description": "Send a project mailbox message.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "reference",
+              "consult",
+              "report",
+              "question",
+              "assign",
+              "steer"
+            ]
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "reply_to": {
+            "type": "string"
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_project_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "content",
+          "idempotency_key"
+        ]
+      }
+    }
+  },
+  "slides_import": {
+    "type": "function",
+    "function": {
+      "name": "slides_import",
+      "description": "Inspect an existing .pptx presentation's template metadata, slide geometry, shapes, and text runs.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "slides_plan": {
+    "type": "function",
+    "function": {
+      "name": "slides_plan",
+      "description": "Plan an editable PPTX slide deck: normalize topic, page_count, canvas size, grounded material cards, curated WCAG theme presets, recommended narrative arc, and supported semantic layouts/charts/components.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "topic"
+        ],
+        "properties": {
+          "topic": {
+            "type": "string"
+          },
+          "page_count": {
+            "type": "integer"
+          },
+          "size": {
+            "type": "string"
+          },
+          "material": {
+            "type": "string"
+          },
+          "theme_preset": {
+            "type": "string",
+            "enum": [
+              "editorial_ink",
+              "midnight_tech",
+              "executive_navy",
+              "warm_studio",
+              "academic_slate",
+              "botanical_calm",
+              "minimal_swiss",
+              "obsidian_gold"
+            ]
+          },
+          "audience": {
+            "type": "string"
+          },
+          "tone": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "slides_qa": {
+    "type": "function",
+    "function": {
+      "name": "slides_qa",
+      "description": "Inspect an exported PPTX presentation file for slide count, XML integrity, editable sidecar manifest, review_context projection, font/layout issues, and readability.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "expected_pages": {
+            "type": "integer"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "request": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "slides_to_video": {
+    "type": "function",
+    "function": {
+      "name": "slides_to_video",
+      "description": "One-step deterministic PPTX-to-Narrated-Video engine: renders content-hashed Chromium slide frames, synthesizes per-page cached TTS voiceover (supports multi-speaker [Role]: prefixes, paid TTS when budget-approved, zero-cost local CLI TTS, or deterministic paced fallback), locks exact shot durations with Ken Burns & transitions, renders CJK+Latin vector lower-thirds & burned/WebVTT subtitles, mixes sidechain-ducked BGM at -14 LUFS, and outputs MP4 + contact sheet + .narrated.json.",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "deck_path"
+        ],
+        "properties": {
+          "deck_path": {
+            "type": "string",
+            "description": "Workspace-relative path to the editable .pptx or .pptd.json deck."
+          },
+          "out_mp4": {
+            "type": "string",
+            "description": "Optional output MP4 path (defaults beside deck)."
+          },
+          "fps": {
+            "type": "number",
+            "default": 24
+          },
+          "width": {
+            "type": "integer",
+            "default": 1280
+          },
+          "height": {
+            "type": "integer",
+            "default": 720
+          },
+          "tts_backend": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "provider",
+              "local",
+              "paced"
+            ],
+            "default": "auto"
+          },
+          "voice": {
+            "type": "string"
+          },
+          "voices": {
+            "type": "object",
+            "description": "Optional speaker-role to voice map for [Role]: prefixed notes."
+          },
+          "speed": {
+            "type": "number"
+          },
+          "bgm_path": {
+            "type": "string",
+            "description": "Optional workspace BGM audio file."
+          },
+          "bgm_preset": {
+            "type": "string",
+            "enum": [
+              "ambient_editorial",
+              "ambient_tech",
+              "ambient_warm",
+              "none"
+            ],
+            "default": "ambient_editorial"
+          },
+          "bgm_gain_db": {
+            "type": "number",
+            "default": -13.0
+          },
+          "duck_bgm_db": {
+            "type": "number",
+            "default": -12.0
+          },
+          "transition": {
+            "type": "string",
+            "enum": [
+              "crossfade",
+              "fade_black",
+              "cut"
+            ],
+            "default": "crossfade"
+          },
+          "ken_burns": {
+            "type": "boolean",
+            "default": true
+          },
+          "burn_subtitles": {
+            "type": "boolean",
+            "default": true
+          },
+          "lower_third": {
+            "type": "boolean",
+            "default": true
+          },
+          "quote_hash": {
+            "type": "string",
+            "description": "Required ONLY when tts_backend='provider' (paid API TTS)."
+          },
+          "estimated_cost_usd": {
+            "type": "number"
+          },
+          "project_dir": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "store_artifact": {
+    "type": "function",
+    "function": {
+      "name": "store_artifact",
+      "description": "Store a named text artifact in conversation storage.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "key",
+          "content"
+        ]
+      }
+    }
+  },
+  "todo_list": {
+    "type": "function",
+    "function": {
+      "name": "todo_list",
+      "description": "Read the session task checklist.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  "todo_write": {
+    "type": "function",
+    "function": {
+      "name": "todo_write",
+      "description": "Update the session task checklist items.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "done",
+                    "completed",
+                    "cancelled",
+                    "blocked"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "items"
+        ]
+      }
+    }
+  },
+  "topology_board": {
+    "type": "function",
+    "function": {
+      "name": "topology_board",
+      "description": "Read project DAG topology board.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "max_parallel_slots": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "update_memory": {
+    "type": "function",
+    "function": {
+      "name": "update_memory",
+      "description": "Update an existing owner memory by memory_id.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "memory_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "updates": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  },
+  "update_search_settings": {
+    "type": "function",
+    "function": {
+      "name": "update_search_settings",
+      "description": "SERVER-WIDE source blocklist for web_search listings, fetch_url, and browser navigation. No arguments reads the current blocklist; block_domain/unblock_domain add or remove one validated source rule.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "block_domain": {
+            "type": "string",
+            "description": "Source rule to refuse, e.g. www.example.com:8443/private."
+          },
+          "unblock_domain": {
+            "type": "string",
+            "description": "Blocked source rule to remove."
+          }
+        }
+      }
+    }
+  },
+  "update_task_progress": {
+    "type": "function",
+    "function": {
+      "name": "update_task_progress",
+      "description": "Read or update the durable Coordinator task board (`read`, `changes` patch, or `tasks` replacement).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "read": {
+            "type": "object"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "expectedBoardRevision": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "verify_dag_node": {
+    "type": "function",
+    "function": {
+      "name": "verify_dag_node",
+      "description": "Record DAG node verification and pump downstream.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "project_path": {
+            "type": "string"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "worker_conv_id": {
+            "type": "string"
+          },
+          "landed_sha": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string"
+          },
+          "error_summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "ok"
+        ]
+      }
+    }
+  },
+  "watchdog_configure_review": {
+    "type": "function",
+    "function": {
+      "name": "watchdog_configure_review",
+      "description": "Configure the Watchdog periodic review cron schedule.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "schedule": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "watchdog_message": {
+    "type": "function",
+    "function": {
+      "name": "watchdog_message",
+      "description": "Send a steer or advisory notice to a running Worker or Coordinator.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "steer",
+              "notice"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "message"
+        ]
+      }
+    }
+  },
+  "watchdog_notify_router": {
+    "type": "function",
+    "function": {
+      "name": "watchdog_notify_router",
+      "description": "Notify the Global Router about an anomaly.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "warning",
+              "critical"
+            ]
+          }
+        },
+        "required": [
+          "summary"
+        ]
+      }
+    }
+  },
+  "watchdog_resolve_signals": {
+    "type": "function",
+    "function": {
+      "name": "watchdog_resolve_signals",
+      "description": "Resolve verified watchdog fault signals by explicit signal_ids or batch filters (conversation_id, code, kind, before_iso).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "signal_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "before_iso": {
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resolution"
+        ]
+      }
+    }
+  },
+  "watchdog_schedule_recheck": {
+    "type": "function",
+    "function": {
+      "name": "watchdog_schedule_recheck",
+      "description": "Schedule a follow-up watchdog recheck.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "delay_minutes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1440
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      }
+    }
+  },
+  "watchdog_snapshot": {
+    "type": "function",
+    "function": {
+      "name": "watchdog_snapshot",
+      "description": "Capture point-in-time health snapshot of Router, Coordinators, Workers, and signals.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  },
+  "write_file": {
+    "type": "function",
+    "function": {
+      "name": "write_file",
+      "description": "Create, overwrite, or append to a file in the writable workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "append": {
+            "type": "boolean"
+          },
+          "overwrite": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ]
+      }
+    }
+  }
+}

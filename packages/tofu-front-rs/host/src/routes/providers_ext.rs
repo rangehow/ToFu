@@ -244,7 +244,7 @@ async fn decrypt_credential_secret_from_store(
     if ciphertext.is_empty() {
         return Err("credential secret reference does not exist".to_owned());
     }
-    let plaintext = tokio::task::spawn_blocking(move || {
+    let plaintext = crate::spawn_blocking(move || {
         open_bound_secret(
             &config_dir,
             &ciphertext,
@@ -1200,7 +1200,7 @@ mod tests {
     async fn probe_compiles_listed_models_and_a_credential_placeholder() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_task(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0u8; 4096];
             let _ = stream.read(&mut buffer).await;

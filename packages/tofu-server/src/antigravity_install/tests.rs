@@ -66,6 +66,7 @@ async fn fixture(
             socket.write_all(&body).await.unwrap();
         }
     });
+    tofu_front_host::ensure_tls_crypto_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

@@ -52,11 +52,10 @@ pub(super) async fn start(
         RolePlan::Chain(chain) if chain.has_branches() => (FirstEdgeBranch, 3),
         RolePlan::Chain(_) => (LinearChain, 2),
     };
-    let availability = tokio::task::spawn_blocking(move || {
-        execution.orchestration_worker_availability(owner, role)
-    })
-    .await
-    .unwrap_or(DurableJobAvailability::ProbeUnavailable);
+    let availability =
+        crate::spawn_blocking(move || execution.orchestration_worker_availability(owner, role))
+            .await
+            .unwrap_or(DurableJobAvailability::ProbeUnavailable);
     match availability {
         DurableJobAvailability::Available => {}
         DurableJobAvailability::Unsupported => return None,

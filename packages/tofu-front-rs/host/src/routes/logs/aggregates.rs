@@ -190,7 +190,7 @@ pub(super) async fn handle_digest(
     let baseline_path: PathBuf = routes.config_dir().join("log_digest_baseline.json");
     let interval_s = snapshot_interval_sec();
     let rows_for_baseline = rows.clone();
-    let (baseline_doc, baseline_refreshed) = tokio::task::spawn_blocking(move || {
+    let (baseline_doc, baseline_refreshed) = crate::spawn_blocking(move || {
         let doc: Value = std::fs::read_to_string(&baseline_path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -559,7 +559,7 @@ pub(super) async fn handle_client_relay(
     };
     let log_dir = routes.logs_dir();
     let correlation = request_id.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         client_relay::append(&log_dir, &correlation, &session, &entries)
     })
     .await;
@@ -1833,7 +1833,7 @@ async fn incident_digest(
 ) -> Value {
     let log_dir = routes.logs_dir();
     let data_dir = routes.data_dir();
-    let report = tokio::task::spawn_blocking(move || {
+    let report = crate::spawn_blocking(move || {
         diagnose_logs_native(
             &log_dir,
             &data_dir,

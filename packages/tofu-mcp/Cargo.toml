@@ -33,7 +33,7 @@ tofu-core-rs = { path = "../tofu-core-rs", optional = true }
 tofu-search-native = { path = "../tofu-search/rust", optional = true }
 tofu-storage-client = { path = "../tofu-storage-client", optional = true }
 tofu-turn-lifecycle = { path = "../tofu-turn-lifecycle", optional = true }
-rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 process-wrap = { version = "10", features = ["tokio1"] }
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "process", "io-util", "io-std", "net", "fs"] }
 tokio-util = "0.7"
@@ -47,7 +47,8 @@ base64 = { workspace = true, optional = true }
 rustix = { version = "1", features = ["fs"], optional = true }
 libc = "0.2"
 toml = "0.9"
-reqwest = { workspace = true, default-features = false, features = ["json", "stream", "http2"] }
+reqwest = { workspace = true, default-features = false, features = ["rustls-no-provider", "json", "stream", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures = "0.3"
 sse-stream = "0.2"
 

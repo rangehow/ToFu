@@ -330,7 +330,7 @@ pub async fn read_vault_secret(routes: &NativeRoutes, name: &str) -> Option<Stri
     }
     let config_dir = routes.config_dir();
     let key = name.to_owned();
-    tokio::task::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &key))
+    crate::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &key))
         .await
         .ok()
         .and_then(Result::ok)
@@ -622,7 +622,7 @@ pub async fn remember_thread_reply(
                 let config_dir = routes.config_dir();
                 let name = format!("channel.u{owner}.wechat.reply");
                 let note = format!("微信 command-chat reply context (Tofu owner {owner})");
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     let existing = crate::routes::fernet::vault_get_entry(&config_dir, &name)
                         .ok()
                         .flatten();
@@ -1902,7 +1902,7 @@ pub async fn admit_channel_turn(
     let is_human = req.is_human;
     let conv_id_owned = conversation_id.to_owned();
 
-    let mut config = tokio::task::spawn_blocking(move || {
+    let mut config = crate::spawn_blocking(move || {
         let mut cfg = stored_settings.clone();
         let has_model = cfg
             .get("model")
@@ -2085,7 +2085,7 @@ pub async fn admit_channel_turn(
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
             if let Some(port) = routes.dispatch_effects() {
-                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+                let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
             return Ok(AdmitOutcome::Started {
                 turn_id,
@@ -2168,7 +2168,7 @@ pub async fn admit_channel_turn(
                     let command_owned = req.command_id.clone();
                     let text_owned = steer_text;
                     let author_owned = author_val;
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::spawn_blocking(move || {
                         port.notify_steer(
                             owner,
                             &task_id_owned,
@@ -2218,7 +2218,7 @@ pub async fn admit_channel_turn(
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
             if let Some(port) = routes.dispatch_effects() {
-                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+                let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
             return Ok(AdmitOutcome::Started {
                 turn_id,
@@ -2270,7 +2270,7 @@ pub async fn admit_channel_turn(
                 .to_owned();
             routes.notify_conv_changed(owner, conversation_id, None, false);
             if let Some(port) = routes.dispatch_effects() {
-                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+                let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
             Ok(AdmitOutcome::Queued { queue_id })
         }
@@ -2371,7 +2371,7 @@ fn spawn_command_turn_settlement_watcher(
     if turn_id.is_empty() {
         return;
     }
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let wake_sub = routes
             .wake_broker
             .as_ref()
@@ -2537,7 +2537,7 @@ async fn append_router_observation(
     .map_err(|_| "invalid observation mailbox message".to_owned())?;
 
     let port = Arc::clone(&routes.store.0);
-    let stored = tokio::task::spawn_blocking(move || {
+    let stored = crate::spawn_blocking(move || {
         let store = RouteMailboxStore { port };
         project_mailbox_write::append(&store, &recipient, &binding, &prepared)
     })

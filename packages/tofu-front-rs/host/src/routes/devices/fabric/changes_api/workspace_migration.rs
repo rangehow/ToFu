@@ -263,10 +263,9 @@ async fn settle(
     let directory = routes.data_dir();
     let leased_placement = placement.clone();
     let bound_owner = record.owner;
-    let lease =
-        tokio::task::spawn_blocking(move || lease(&directory, bound_owner, &leased_placement))
-            .await
-            .map_err(|_| integrity_err("The workspace lease worker stopped."))??;
+    let lease = crate::spawn_blocking(move || lease(&directory, bound_owner, &leased_placement))
+        .await
+        .map_err(|_| integrity_err("The workspace lease worker stopped."))??;
     let lease = Arc::new(lease);
     #[cfg(target_os = "linux")]
     super::super::workspace_remote_write::Binding {

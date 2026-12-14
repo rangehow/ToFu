@@ -149,7 +149,7 @@ pub(super) async fn handle_project_memory_get(
         coordinator_conversation_id(routes, owner, &project_dir.to_string_lossy()).await;
 
     let dir_clone = project_dir.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         let store = ProjectMemoryStore::new(&dir_clone);
         let initialized = store.exists();
         let snap = store.snapshot(include_staleness)?;
@@ -209,7 +209,7 @@ pub(super) async fn handle_project_memory_mutate(
     let action_clone = action.clone();
     let bound_clone = bound_conv.clone();
 
-    let mutation_res = tokio::task::spawn_blocking(move || -> Result<(Value, ProjectMemorySnapshot, Option<(String, Option<String>)>), ProjectMemoryError> {
+    let mutation_res = crate::spawn_blocking(move || -> Result<(Value, ProjectMemorySnapshot, Option<(String, Option<String>)>), ProjectMemoryError> {
         let store = ProjectMemoryStore::new(&dir_clone);
         let mut rule_mirror: Option<(String, Option<String>)> = None;
         let result_val = match action_clone.as_str() {
@@ -620,7 +620,7 @@ pub(super) async fn handle_project_memory_sync(
     // Read current sync watermark so we fetch strictly O(delta) episodes/eras.
     let dir_for_wm = project_dir.clone();
     let conv_for_wm = conv_id.clone();
-    let (after_ep, after_era) = tokio::task::spawn_blocking(move || {
+    let (after_ep, after_era) = crate::spawn_blocking(move || {
         let store = ProjectMemoryStore::new(&dir_for_wm);
         let _ = store.adopt_legacy_flat_memories();
         let wm = conv_for_wm.as_deref().and_then(|cid| {
@@ -794,7 +794,7 @@ pub(super) async fn handle_project_memory_sync(
 
     let dir_clone = project_dir.clone();
     let conv_clone = conv_id.clone();
-    let sync_res = tokio::task::spawn_blocking(
+    let sync_res = crate::spawn_blocking(
         move || -> Result<(CrystallizeReport, ProjectMemorySnapshot), ProjectMemoryError> {
             let store = ProjectMemoryStore::new(&dir_clone);
             let report = if let Some(snap_in) = archive_snapshot {
@@ -941,7 +941,7 @@ pub(super) async fn handle_project_memory_export(
         Err(err) => return map_memory_error(method, path, request_id, err),
     };
     let source_label = query_param(query, "sourceLabel");
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         ProjectMemoryStore::new(&project_dir).export_bundle(source_label.as_deref())
     })
     .await;
@@ -999,7 +999,7 @@ pub(super) async fn handle_project_memory_import(
     let bound_conv =
         coordinator_conversation_id(routes, owner, &project_dir.to_string_lossy()).await;
     let dir_clone = project_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let store = ProjectMemoryStore::new(&dir_clone);
         let report = store.import_bundle(&bundle, ActorClass::Owner)?;
         let snap = store.snapshot(true)?;

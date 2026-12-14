@@ -313,7 +313,7 @@ mod tests {
         assert_eq!(client.next().await, Outgoing::Text(text("pong")));
         let waiter = {
             let client = Arc::clone(&client);
-            tokio::spawn(async move { client.next().await })
+            crate::spawn_task(async move { client.next().await })
         };
         tokio::task::yield_now().await;
         client.enqueue_prepared(text("late"), None);

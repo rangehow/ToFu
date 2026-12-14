@@ -113,10 +113,9 @@ pub(super) async fn relay(
     let mut framer =
         SseFramer::new(MAX_SSE_EVENT_BYTES).expect("the provider SSE event limit is positive");
     let (line_sender, mut lines) = mpsc::channel::<String>(64);
-    let mut transport =
-        tokio::spawn(
-            async move { stream_post_lines(&url, &headers, body, 180, line_sender).await },
-        );
+    let mut transport = crate::spawn_task(async move {
+        stream_post_lines(&url, &headers, body, 180, line_sender).await
+    });
     let mut completed = false;
     let mut terminal = None;
     let mut terminal_update = None;

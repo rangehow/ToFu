@@ -710,7 +710,7 @@ pub(crate) async fn handle(
     match route {
         ConfigSurfaceRoute::PrivateHostsList => {
             let file_path = routes.config_dir().join("private_hosts.json");
-            let hosts = tokio::task::spawn_blocking(move || {
+            let hosts = crate::spawn_blocking(move || {
                 let text = match std::fs::read_to_string(&file_path) {
                     Ok(t) => t,
                     Err(_) => return Vec::new(),
@@ -793,7 +793,7 @@ pub(crate) async fn handle(
             };
             let file_path = routes.config_dir().join("private_hosts.json");
             let now = now_seconds();
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({"version": 1, "hosts": []}),
@@ -875,7 +875,7 @@ pub(crate) async fn handle(
             };
             let file_path = routes.config_dir().join("private_hosts.json");
             let now = now_seconds();
-            let toggled = tokio::task::spawn_blocking(move || {
+            let toggled = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({"version": 1, "hosts": []}),
@@ -938,7 +938,7 @@ pub(crate) async fn handle(
                 ));
             };
             let file_path = routes.config_dir().join("private_hosts.json");
-            let deleted = tokio::task::spawn_blocking(move || {
+            let deleted = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({"version": 1, "hosts": []}),
@@ -1011,7 +1011,7 @@ pub(crate) async fn handle(
                 .filter_map(|&k| parsed.get(k).map(|v| (k, json_truthy(Some(v)))))
                 .collect();
             let file_path = routes.config_dir().join("features.json");
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = crate::spawn_blocking(move || {
                 type FeatureUpdate = (Option<Value>, (Map<String, Value>, Vec<String>));
                 update_json_file_atomic(
                     &file_path,
@@ -1122,7 +1122,7 @@ pub(crate) async fn handle(
                 }
             };
             let file_path = routes.config_dir().join("database_panel.json");
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({}),
@@ -1190,7 +1190,7 @@ pub(crate) async fn handle(
             let cooldown_sec = restart_cooldown_sec();
             let now = now_seconds();
 
-            let (records, cooldown_remaining) = tokio::task::spawn_blocking(move || {
+            let (records, cooldown_remaining) = crate::spawn_blocking(move || {
                 let (all_records, approval_last) = load_swept_approvals(&approvals_path, now);
                 let mut filtered: Vec<Value> = all_records
                     .into_iter()
@@ -1244,7 +1244,7 @@ pub(crate) async fn handle(
             }
             let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
             let now = now_seconds();
-            let found = tokio::task::spawn_blocking(move || {
+            let found = crate::spawn_blocking(move || {
                 let (records, _) = load_swept_approvals(&approvals_path, now);
                 records
                     .into_iter()
@@ -1317,7 +1317,7 @@ pub(crate) async fn handle(
             let approvals_path = routes.data_dir().join("lifecycle_approvals.json");
             let now = now_seconds();
             let ttl = approved_ttl_sec();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &approvals_path,
                     json!({"records": []}),
@@ -1435,7 +1435,7 @@ pub(crate) async fn handle(
                 ));
             }
             let data_dir = routes.data_dir();
-            let job = tokio::task::spawn_blocking(move || read_resumable_migration_job(&data_dir))
+            let job = crate::spawn_blocking(move || read_resumable_migration_job(&data_dir))
                 .await
                 .unwrap_or(None);
             Some(v4_conditional_read_response(
@@ -1494,11 +1494,10 @@ pub(crate) async fn handle(
         }
         ConfigSurfaceRoute::FeishuStatus => {
             let config_dir = routes.config_dir();
-            let Some(state) =
-                tokio::task::spawn_blocking(move || read_feishu_idle_state(&config_dir))
-                    .await
-                    .ok()
-                    .flatten()
+            let Some(state) = crate::spawn_blocking(move || read_feishu_idle_state(&config_dir))
+                .await
+                .ok()
+                .flatten()
             else {
                 return Some(v4_internal_error(
                     method,

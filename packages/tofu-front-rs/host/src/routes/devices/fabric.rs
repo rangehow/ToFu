@@ -1198,7 +1198,7 @@ pub(super) async fn discover_ssh(
     else {
         return v4_not_found(method, "SSH node is not registered", path, request_id);
     };
-    let probe = tokio::task::spawn_blocking(move || {
+    let probe = crate::spawn_blocking(move || {
         tofu_resource_fabric::adapters::ssh::discover_configured_host(host.clone())
             .map(|manifest| SshObservation::new(&host, manifest))
     })

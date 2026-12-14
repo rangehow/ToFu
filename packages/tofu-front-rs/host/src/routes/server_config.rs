@@ -783,7 +783,7 @@ async fn handle_post_server_config(
     let data_clone = data.clone();
     let pool_prep = pool_prep.clone();
     let bypass_prep = bypass_prep.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(&cfg_path, Value::Object(Map::new()), true, |current| {
             let mut existing = current.as_object().cloned().unwrap_or_default();
             let before = serde_json::to_string(&existing).unwrap_or_default();
@@ -1074,6 +1074,7 @@ async fn handle_network_proxy_test(
             (String::new(), String::new())
         }
     };
+    crate::ensure_tls_crypto_provider();
     let started = std::time::Instant::now();
     let (verdict, status, error) = match reqwest::Proxy::all(&probe_proxy_url).and_then(|proxy| {
         let proxy = if !auth_user.is_empty() || !auth_pass.is_empty() {

@@ -87,10 +87,10 @@ pub(super) async fn handle(
                 let config = routes.config_dir();
                 let execution = routes.task_execution().cloned();
                 let desktop = routes.desktop_commands.clone();
-                tokio::spawn(async move {
+                crate::spawn_task(async move {
                     // Join separately so a worker panic also releases this flight.
                     let worker_key = key.clone();
-                    let outcome = tokio::spawn(async move {
+                    let outcome = crate::spawn_task(async move {
                         run(&store, &config, &worker_key, execution, desktop).await
                     })
                     .await

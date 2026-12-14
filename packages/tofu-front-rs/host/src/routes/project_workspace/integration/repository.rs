@@ -63,7 +63,7 @@ pub(in crate::routes::project_workspace) async fn update_refs(
         );
     };
     let project_for_push = project.to_string_lossy().into_owned();
-    match tokio::task::spawn_blocking(move || {
+    match crate::spawn_blocking(move || {
         port.update_project_integration_refs(owner, &project, action)
     })
     .await
@@ -109,7 +109,7 @@ pub(in crate::routes::project_workspace) async fn prune(
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
     let project_for_push = project.to_string_lossy().into_owned();
-    match tokio::task::spawn_blocking(move || prune_integration_worktrees(&project)).await {
+    match crate::spawn_blocking(move || prune_integration_worktrees(&project)).await {
         Ok(Ok(())) => {
             routes.notify_project_integration(owner, &project_for_push);
             v4_json_response(method, StatusCode::OK, &json!({"ok":true}), request_id)

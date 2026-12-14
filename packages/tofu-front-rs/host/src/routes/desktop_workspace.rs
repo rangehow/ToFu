@@ -101,7 +101,7 @@ impl WorkspaceBridge {
             params["delegated"] = true.into();
         }
         let bridge = self.clone();
-        let mut completion = StreamCompletion(tokio::spawn(async move {
+        let mut completion = StreamCompletion(crate::spawn_task(async move {
             bridge
                 .offer(&commands, &link, STREAM_COMMAND, params, Some(writer))
                 .await

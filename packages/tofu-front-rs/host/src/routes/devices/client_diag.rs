@@ -211,8 +211,7 @@ pub(super) async fn handle_client_diag_submit(
     line.push('\n');
     let diag_path = routes.logs_dir().join("desktop_client_diag.log");
     let write_res =
-        crate::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes()))
-            .await;
+        crate::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes())).await;
 
     match write_res {
         Ok(Ok(())) => v4_json_response(

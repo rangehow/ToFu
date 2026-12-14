@@ -621,6 +621,7 @@ impl ReloadSelection {
 ///    the opt-in that would allow it. The old code returned the first candidate
 ///    on the ladder instead, which is how a wrong image became the serving one
 ///    with no record of the choice.
+///
 /// Every candidate is PROBED — the only verb a candidate manager answers is
 /// `source-fingerprint`, which means executing it — and each probe lands in one
 /// of THREE states ([`CandidateProbe`]): it answered with the generation, it

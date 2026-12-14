@@ -48,6 +48,7 @@ pub(crate) fn canonicalize_with_depth(
         borrowed_string_bytes: 0,
         container_depth: 0,
         maximum_container_depth: 0,
+        scratch: Vec::new(),
     };
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     let recognized = JsonSeed(&mut comparison)
@@ -87,11 +88,25 @@ struct Comparison<'input> {
     borrowed_string_bytes: u64,
     container_depth: usize,
     maximum_container_depth: usize,
+    scratch: Vec<u8>,
 }
 
 impl Comparison<'_> {
     fn value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), serde_json::Error> {
         serde_json::to_writer(self, value)
+    }
+
+    fn escaped_string(&mut self, value: &str) -> Result<(), serde_json::Error> {
+        self.scratch.clear();
+        serde_json::to_writer(&mut self.scratch, value)?;
+        if !self.input[self.offset..].starts_with(&self.scratch) {
+            return Err(serde_json::Error::io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON needs canonicalization",
+            )));
+        }
+        self.offset += self.scratch.len();
+        Ok(())
     }
 
     fn borrowed_string(&mut self, value: &str) -> Result<(), serde_json::Error> {
@@ -172,11 +187,9 @@ impl<'de> Visitor<'de> for JsonVisitor<'_, 'de> {
         self.0.borrowed_string(value).map_err(E::custom)
     }
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
-        // Escaped strings cause many tiny serializer writes. Encode once with
-        // serde's Vec writer, then compare one contiguous byte range. This
-        // temporary releases before the next value; ordinary strings borrow.
-        let encoded = serde_json::to_vec(value).map_err(E::custom)?;
-        self.0.write_all(&encoded).map_err(E::custom)
+        // Escaped strings cause many tiny serializer writes. Encode once into
+        // the reusable scratch Vec, then compare one contiguous byte range.
+        self.0.escaped_string(value).map_err(E::custom)
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
         self.0.write_all(b"[").map_err(serde::de::Error::custom)?;
@@ -219,7 +232,7 @@ impl<'de> Visitor<'de> for JsonVisitor<'_, 'de> {
             }
             match &key.0 {
                 Cow::Borrowed(value) => self.0.borrowed_string(value),
-                Cow::Owned(value) => self.0.value(value),
+                Cow::Owned(value) => self.0.escaped_string(value),
             }
             .map_err(serde::de::Error::custom)?;
             self.0.write_all(b":").map_err(serde::de::Error::custom)?;
@@ -330,6 +343,7 @@ mod tests {
             borrowed_string_bytes: 0,
             container_depth: 0,
             maximum_container_depth: 0,
+            scratch: Vec::new(),
         };
         let external = String::from("same");
         comparison.borrowed_string(&external).unwrap();
@@ -356,6 +370,7 @@ mod tests {
             borrowed_string_bytes: 0,
             container_depth: 0,
             maximum_container_depth: 0,
+            scratch: Vec::new(),
         };
         empty
             .borrowed_string(std::str::from_utf8(&input[1..1]).unwrap())
@@ -538,5 +553,43 @@ mod tests {
                 assert_same(&changed);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "Wave P3 release benchmark"]
+    fn bench_p3_canonical_json_escaped_markdown() {
+        use std::time::Instant;
+        // Build a ~100 KiB canonical JSON document rich in escaped markdown strings
+        let mut items = Vec::new();
+        for i in 0..400usize {
+            let md = format!(
+                "## Section {i}\n\nHere is \"quoted text\" and a path `C:\\\\Users\\\\dev\\\\file_{i}.rs`.\n```rust\nfn f_{i}() {{\n\tprintln!(\"hello \\\"world\\\" {i}\");\n}}\n```\n- item 1\n- item 2\n"
+            );
+            items.push(serde_json::json!({
+                "a_id": format!("turn-{i:04}"),
+                "b_markdown": md,
+                "c_notes": format!("Line 1\nLine 2\t\"escaped\" \\ slash {i}"),
+            }));
+        }
+        let doc = serde_json::json!({ "items": items });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(bytes.len() >= 90_000, "doc bytes={}", bytes.len());
+        let check = canonicalize_with_depth(&bytes).unwrap();
+        assert!(check.maximum_container_depth().is_some());
+
+        const ITERS: usize = 200;
+        let started = Instant::now();
+        let mut total_depth = 0usize;
+        for _ in 0..ITERS {
+            let out = canonicalize_with_depth(&bytes).unwrap();
+            total_depth += out.maximum_container_depth().unwrap();
+        }
+        std::hint::black_box(total_depth);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        println!(
+            "P3_BENCH_CANONICAL_JSON bytes={} iters={ITERS} total_ms={elapsed_ms:.3} us_per_op={:.3}",
+            bytes.len(),
+            elapsed_ms * 1_000.0 / ITERS as f64
+        );
     }
 }

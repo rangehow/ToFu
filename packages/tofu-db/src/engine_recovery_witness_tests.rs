@@ -245,3 +245,156 @@ fn a_clean_close_reopens_without_reading_the_catalog_and_restages_the_staged_pay
     }
     assert_window_reads_back(&reopened, 8);
 }
+
+#[test]
+fn witnessed_reopen_with_multi_block_segments_and_carried_wal_blocks_opens_zero_segments() {
+    const SEGMENTS: usize = 20;
+    const BLOCKS_PER_SEGMENT: usize = 128;
+    const CARRIED_BLOCKS: usize = 64;
+
+    let (vfs, mut engine) = simulated_engine();
+    let mut references = Vec::with_capacity(SEGMENTS);
+    let mut sample_catalog_blocks = Vec::with_capacity(SEGMENTS);
+    for seg_idx in 0..SEGMENTS {
+        let mut by_id: std::collections::HashMap<BlockId, Vec<u8>> =
+            std::collections::HashMap::with_capacity(BLOCKS_PER_SEGMENT);
+        for blk_idx in 0..BLOCKS_PER_SEGMENT {
+            let payload = format!("witness-multi-seg-{seg_idx:03}-blk-{blk_idx:04}").into_bytes();
+            let id = BlockId::for_payload(&payload);
+            if blk_idx == 0 {
+                sample_catalog_blocks.push((id, payload.clone()));
+            }
+            by_id.insert(id, payload);
+        }
+        let ids: Vec<BlockId> = by_id.keys().copied().collect();
+        let segment = engine
+            .blocks
+            .payload_segment_store()
+            .unwrap()
+            .create(Uuid::new_v4(), ids, |id| Ok(by_id[&id].clone()))
+            .unwrap();
+        references.push(
+            PayloadSegmentReference::new(
+                segment.metadata(),
+                segment.first_block_id(),
+                segment.last_block_id(),
+            )
+            .unwrap(),
+        );
+    }
+    engine
+        .publish_payload_manifest(PayloadManifest::new(references).unwrap(), &[])
+        .unwrap();
+    let mut carried_expected = Vec::with_capacity(CARRIED_BLOCKS);
+    for idx in 0..CARRIED_BLOCKS {
+        let payload = format!("witness-carried-wal-block-{idx:04}").into_bytes();
+        let id = BlockId::for_payload(&payload);
+        engine
+            .commit_transaction(b"witness-carried", &[payload.as_slice()])
+            .unwrap();
+        carried_expected.push((id, payload));
+    }
+    engine
+        .commit_references(b"witness-id-only", &[sample_catalog_blocks[0].0])
+        .unwrap();
+    let durable = engine.state.durable_sequence;
+    drop(engine);
+
+    crate::payload_segment::read_path_counters::take_index_work();
+    let (reopened, opens) = open_counting(&vfs);
+    let (index_reads, index_bytes, _) =
+        crate::payload_segment::read_path_counters::take_index_work();
+    assert_eq!(reopened.state().durable_sequence, durable);
+    assert_eq!(
+        index_reads, 0,
+        "witnessed reopen must open 0 multi-block payload segments (read {index_reads} indexes, {index_bytes} bytes)"
+    );
+    assert!(
+        opens <= 12,
+        "witnessed reopen opened {opens} files (expected <=12 non-segment files)"
+    );
+    for (id, expected) in &carried_expected {
+        assert!(
+            reopened.blocks.pending_payload(*id).unwrap().is_some(),
+            "carried WAL block must be restaged"
+        );
+        assert_eq!(&reopened.read_block(*id).unwrap(), expected);
+    }
+    for (id, expected) in &sample_catalog_blocks {
+        assert_eq!(&reopened.read_block(*id).unwrap(), expected);
+    }
+}
+
+#[test]
+#[ignore = "Wave P3 release benchmark"]
+fn bench_p3_witnessed_reopen_multi_block_segments() {
+    use std::time::Instant;
+    const SEGMENTS: usize = 20;
+    const BLOCKS_PER_SEGMENT: usize = 300;
+    const CARRIED_BLOCKS: usize = 200;
+
+    let (vfs, mut engine) = simulated_engine();
+    let mut references = Vec::with_capacity(SEGMENTS);
+    let mut sample_catalog_blocks = Vec::with_capacity(SEGMENTS);
+    for seg_idx in 0..SEGMENTS {
+        let mut by_id: std::collections::HashMap<BlockId, Vec<u8>> =
+            std::collections::HashMap::with_capacity(BLOCKS_PER_SEGMENT);
+        for blk_idx in 0..BLOCKS_PER_SEGMENT {
+            let payload =
+                format!("multi-seg-{seg_idx:03}-blk-{blk_idx:04}-padding-data").into_bytes();
+            let id = BlockId::for_payload(&payload);
+            if blk_idx == 0 {
+                sample_catalog_blocks.push((id, payload.clone()));
+            }
+            by_id.insert(id, payload);
+        }
+        let ids: Vec<BlockId> = by_id.keys().copied().collect();
+        let segment = engine
+            .blocks
+            .payload_segment_store()
+            .unwrap()
+            .create(Uuid::new_v4(), ids, |id| Ok(by_id[&id].clone()))
+            .unwrap();
+        references.push(
+            PayloadSegmentReference::new(
+                segment.metadata(),
+                segment.first_block_id(),
+                segment.last_block_id(),
+            )
+            .unwrap(),
+        );
+    }
+    engine
+        .publish_payload_manifest(PayloadManifest::new(references).unwrap(), &[])
+        .unwrap();
+    for idx in 0..CARRIED_BLOCKS {
+        let mut payload = vec![0x33u8; 512];
+        payload[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+        engine
+            .commit_transaction(b"bench-carried", &[payload.as_slice()])
+            .unwrap();
+    }
+    let durable = engine.state.durable_sequence;
+    drop(engine);
+
+    vfs.arm_fault(None).unwrap();
+    crate::payload_segment::read_path_counters::take_index_work();
+    let started = Instant::now();
+    let reopened = Engine::open_with_vfs(Path::new("/data"), vfs.clone()).unwrap();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let vfs_opens = vfs
+        .trace()
+        .unwrap()
+        .iter()
+        .filter(|op| **op == Operation::Open)
+        .count();
+    let (index_reads, index_bytes, _) =
+        crate::payload_segment::read_path_counters::take_index_work();
+    assert_eq!(reopened.state().durable_sequence, durable);
+    for (id, expected) in &sample_catalog_blocks {
+        assert_eq!(&reopened.read_block(*id).unwrap(), expected);
+    }
+    println!(
+        "P3_BENCH_WITNESSED_REOPEN segments={SEGMENTS} blocks_per_seg={BLOCKS_PER_SEGMENT} carried={CARRIED_BLOCKS} reopen_ms={elapsed_ms:.3} vfs_opens={vfs_opens} index_reads={index_reads} index_bytes={index_bytes}"
+    );
+}

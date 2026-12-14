@@ -5,9 +5,9 @@
 use super::{VerifiedBlobBytes, VerifiedBlobIdentity};
 use crate::block::BlockId;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 
 pub(crate) const HOT_CACHE_BUDGET_DIVISOR: usize = 64;
 // Below one page, hashing is cheaper than admitting dependency metadata.
@@ -33,17 +33,14 @@ impl Certificate {
 struct Entry {
     certificate: Arc<Certificate>,
     charge: usize,
-    access: u64,
+    referenced: AtomicBool,
 }
 #[derive(Default)]
 struct State {
-    entries: BTreeMap<BlockId, Entry>,
-    recency: BTreeMap<u64, BlockId>,
+    entries: HashMap<BlockId, Entry>,
+    clock: VecDeque<BlockId>,
     capacity: usize,
     payload_bytes: usize,
-    tick: u64,
-    lookups: u64,
-    manifest_matches: u64,
     evictions: u64,
 }
 impl State {
@@ -55,29 +52,28 @@ impl State {
         }
     }
     fn clear_records(&mut self) {
-        self.entries = BTreeMap::new();
-        self.recency = BTreeMap::new();
+        self.entries = HashMap::new();
+        self.clock = VecDeque::new();
         self.payload_bytes = 0;
     }
-    fn next_access(&mut self) -> u64 {
-        if self.tick == u64::MAX {
-            self.evictions = self.evictions.saturating_add(self.entries.len() as u64);
-            self.clear_records();
-            self.tick = 0;
-        }
-        self.tick += 1;
-        self.tick
-    }
-    fn trim(&mut self) {
-        while self.accounted() > self.capacity {
-            let Some((_, id)) = self.recency.pop_first() else {
-                break;
+    fn evict_one(&mut self) -> bool {
+        while let Some(id) = self.clock.pop_front() {
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
             };
-            if let Some(entry) = self.entries.remove(&id) {
-                self.payload_bytes -= entry.charge;
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.clock.push_back(id);
+            } else if let Some(removed) = self.entries.remove(&id) {
+                self.payload_bytes -= removed.charge;
                 self.evictions = self.evictions.saturating_add(1);
+                return true;
             }
         }
+        false
+    }
+    fn trim(&mut self) {
+        while self.accounted() > self.capacity && self.evict_one() {}
         if self.entries.is_empty() {
             self.clear_records();
         }
@@ -85,8 +81,10 @@ impl State {
 }
 #[derive(Default)]
 pub(super) struct WholeBlobCache {
-    state: Mutex<State>,
+    state: RwLock<State>,
     capacity: AtomicUsize,
+    lookups: AtomicU64,
+    manifest_matches: AtomicU64,
     reused: AtomicU64,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -104,7 +102,7 @@ pub struct WholeBlobCacheMetrics {
 }
 impl WholeBlobCache {
     pub(super) fn configure_capacity(&self, capacity: usize) {
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.state.write() {
             state.capacity = capacity;
             state.trim();
             self.capacity.store(capacity, Ordering::Relaxed);
@@ -126,20 +124,17 @@ impl WholeBlobCache {
         let _access = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_BLOB_WHOLE_PROOF_LOOKUP,
         );
-        let mut state = self.state.lock().ok()?;
-        state.lookups = state.lookups.saturating_add(1);
-        let access = state.next_access();
-        let entry = state.entries.get_mut(&id).filter(|entry| {
+        let state = self.state.read().ok()?;
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let entry = state.entries.get(&id).filter(|entry| {
             Arc::ptr_eq(&entry.certificate.manifest, manifest)
                 && entry.certificate.identity == identity
         })?;
-        let old_access = entry.access;
-        entry.access = access;
-        let certificate = Arc::clone(&entry.certificate);
-        state.recency.remove(&old_access);
-        state.recency.insert(access, id);
-        state.manifest_matches = state.manifest_matches.saturating_add(1);
-        Some(certificate)
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        self.manifest_matches.fetch_add(1, Ordering::Relaxed);
+        Some(Arc::clone(&entry.certificate))
     }
     pub(super) fn record_reuse(&self, logical: u64) {
         self.reused.fetch_add(1, Ordering::Relaxed);
@@ -157,7 +152,7 @@ impl WholeBlobCache {
             crate::fsync_stats::STAGE_BLOB_WHOLE_PROOF_STORE,
         );
         // Charge every retained encoded capacity, including repeated sources;
-        // Arc/vector/control blocks plus two bounded tree records fit ENTRY_BYTES.
+        // Arc/vector/control blocks plus index/clock records fit ENTRY_BYTES.
         let charge = sources
             .iter()
             .try_fold(manifest.capacity(), |n, source| {
@@ -174,44 +169,64 @@ impl WholeBlobCache {
         let Some(charge) = charge else {
             return;
         };
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut guard) = self.state.write() else {
             return;
         };
-        if charge > state.capacity.saturating_sub(BASE_BYTES) {
+        let state = &mut *guard;
+        let payload_budget = state.capacity.saturating_sub(BASE_BYTES);
+        if charge > payload_budget {
             return;
-        }
-        let access = state.next_access();
-        if let Some(old) = state.entries.remove(&id) {
-            state.recency.remove(&old.access);
-            state.payload_bytes -= old.charge;
         }
         let certificate = Arc::new(Certificate {
             manifest: Arc::clone(manifest),
             identity: verified.identity(),
             sources,
         });
-        state.entries.insert(
-            id,
-            Entry {
-                certificate,
-                charge,
-                access,
-            },
-        );
-        state.recency.insert(access, id);
-        state.payload_bytes += charge;
+        if let Some(existing) = state.entries.get_mut(&id) {
+            state.payload_bytes -= existing.charge;
+            existing.certificate = certificate;
+            existing.charge = charge;
+            existing.referenced.store(true, Ordering::Relaxed);
+            state.payload_bytes += charge;
+        } else {
+            while !state.entries.is_empty()
+                && state.payload_bytes.saturating_add(charge) > payload_budget
+            {
+                if !state.evict_one() {
+                    break;
+                }
+            }
+            state.entries.insert(
+                id,
+                Entry {
+                    certificate,
+                    charge,
+                    referenced: AtomicBool::new(false),
+                },
+            );
+            state.clock.push_back(id);
+            state.payload_bytes += charge;
+        }
         state.trim();
     }
     pub(super) fn metrics(&self) -> WholeBlobCacheMetrics {
-        let state = self.state.lock().ok();
+        let state = self.state.read().ok();
         WholeBlobCacheMetrics {
             available: state.is_some(),
             capacity_bytes: state.as_ref().map_or(0, |s| s.capacity),
             accounted_bytes: state.as_ref().map_or(0, |s| s.accounted()),
             entries: state.as_ref().map_or(0, |s| s.entries.len()),
-            recency_entries: state.as_ref().map_or(0, |s| s.recency.len()),
-            lookups: state.as_ref().map_or(0, |s| s.lookups),
-            manifest_matches: state.as_ref().map_or(0, |s| s.manifest_matches),
+            recency_entries: state.as_ref().map_or(0, |s| s.clock.len()),
+            lookups: if state.is_some() {
+                self.lookups.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            manifest_matches: if state.is_some() {
+                self.manifest_matches.load(Ordering::Relaxed)
+            } else {
+                0
+            },
             reused: self.reused.load(Ordering::Relaxed),
             evictions: state.as_ref().map_or(0, |s| s.evictions),
         }
@@ -220,10 +235,11 @@ impl WholeBlobCache {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ChunkBytes;
     use super::*;
     fn verified(byte: u8) -> VerifiedBlobBytes {
         VerifiedBlobBytes {
-            bytes: vec![byte; 4096],
+            bytes: ChunkBytes::Owned(vec![byte; 4096]),
             identity: VerifiedBlobIdentity {
                 tenant_id: 7,
                 owner_user_id: 11,
@@ -284,7 +300,7 @@ mod tests {
         assert_eq!(cache.metrics().entries, 0);
     }
     #[test]
-    fn whole_blob_cache_exact_manifest_identity_clock_reset_and_poison_fallback() {
+    fn whole_blob_cache_exact_manifest_identity_clock_eviction_and_poison_fallback() {
         let cache = WholeBlobCache::default();
         cache.configure_capacity(1024 * 1024);
         let manifest = Arc::new(vec![1; 100]);
@@ -305,14 +321,14 @@ mod tests {
         assert!(!proof.matches_chunk(0, &Arc::new(source.as_ref().clone())));
         assert!(!proof.matches_chunk(1, &source));
         assert!(!proof.matches_count(2));
-        cache.state.lock().unwrap().tick = u64::MAX;
+        cache.configure_capacity(0);
         assert!(cache
             .lookup(id, &manifest, verified(1).identity())
             .is_none());
         assert_eq!(cache.metrics().accounted_bytes, 0);
         assert_eq!(cache.metrics().recency_entries, 0);
         let _ = std::panic::catch_unwind(|| {
-            let _guard = cache.state.lock().unwrap();
+            let _guard = cache.state.write().unwrap();
             panic!("optional metadata poison");
         });
         assert!(cache

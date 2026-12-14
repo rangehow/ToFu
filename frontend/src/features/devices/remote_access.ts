@@ -139,10 +139,15 @@ const PROVIDERS: ReadonlyArray<{ id: TunnelProvider; labelKey:
   { id: 'custom_url', labelKey: 'devicesPage.remote.provider.custom' },
 ];
 
+export interface OpenRemoteAccessOptions {
+  openNetworkSettings?: () => void;
+}
+
 export function openRemoteAccess(
   client: DevicesClient,
   closed: () => void,
   onChanged?: () => void,
+  options?: OpenRemoteAccessOptions,
 ): () => void {
   const body = el('div', 'rh-colab rh-remote');
   const dialog = createDialog({
@@ -287,18 +292,20 @@ export function openRemoteAccess(
     }
   }
 
-  async function handleInstallCloudflared(): Promise<void> {
+  async function handleInstallCloudflared(autoStartAfter = false): Promise<void> {
     if (!client.installCloudflared) return;
     installing = true;
     error = '';
     infoNotice = t('devicesPage.remote.installingCloudflared');
     render();
+    let shouldStart = false;
     try {
       const res = await client.installCloudflared();
       if (res.status === 'installed' || res.status === 'already') {
         infoNotice = '';
         toast(t('devicesPage.remote.installedCloudflared'), { variant: 'success' });
         await load(false);
+        shouldStart = autoStartAfter && !controller.signal.aborted;
       } else {
         infoNotice = '';
         error = res.detail || t('devicesPage.remote.installFailed');
@@ -309,6 +316,9 @@ export function openRemoteAccess(
     } finally {
       installing = false;
       if (!controller.signal.aborted) render();
+    }
+    if (shouldStart) {
+      await handleStart();
     }
   }
 
@@ -346,17 +356,7 @@ export function openRemoteAccess(
     const box = el('div', 'rh-colab__step');
     if (provider === 'cloudflare_quick') {
       box.append(el('p', 'rh-colab__lead', t('devicesPage.remote.cfQuickDesc')));
-      if (!st.binaries.cloudflared.installed) {
-        const installRow = el('div', 'rh-colab__actions');
-        installRow.append(createButton({
-          label: installing ? t('devicesPage.remote.installingShort') : t('devicesPage.remote.installCloudflaredBtn'),
-          variant: 'primary',
-          size: 'sm',
-          disabled: installing || busy || !st.binaries.cloudflared.auto_install_supported,
-          onClick: () => { void handleInstallCloudflared(); },
-        }));
-        box.append(installRow);
-      } else {
+      if (st.binaries.cloudflared.installed) {
         const meta = el('div', 'rh-colab__meta-line devices-muted');
         meta.append(el('span', '', 'cloudflared:'), el('code', '', st.binaries.cloudflared.path || 'PATH'));
         box.append(meta);
@@ -489,16 +489,28 @@ export function openRemoteAccess(
     }
 
     const actions = el('div', 'rh-colab__actions');
-    const canStart = provider !== 'cloudflare_quick' || st.binaries.cloudflared.installed;
-    actions.append(createButton({
-      label: st.runtime.state === 'running'
-        ? t('devicesPage.remote.restartTunnel')
-        : t('devicesPage.remote.startTunnel'),
-      variant: 'primary',
-      size: 'sm',
-      disabled: busy || installing || !canStart,
-      onClick: () => { void handleStart(); },
-    }));
+    const needsQuickInstall = provider === 'cloudflare_quick' && !st.binaries.cloudflared.installed;
+    if (needsQuickInstall) {
+      actions.append(createButton({
+        label: installing
+          ? t('devicesPage.remote.installingShort')
+          : t('devicesPage.remote.installAndStartBtn'),
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy || installing || !st.binaries.cloudflared.auto_install_supported,
+        onClick: () => { void handleInstallCloudflared(true); },
+      }));
+    } else {
+      actions.append(createButton({
+        label: st.runtime.state === 'running'
+          ? t('devicesPage.remote.restartTunnel')
+          : t('devicesPage.remote.startTunnel'),
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy || installing,
+        onClick: () => { void handleStart(); },
+      }));
+    }
     if (st.runtime.state === 'running' || st.runtime.state === 'starting') {
       actions.append(createButton({
         label: t('devicesPage.remote.stopTunnel'),
@@ -506,6 +518,15 @@ export function openRemoteAccess(
         size: 'sm',
         disabled: busy,
         onClick: () => { void handleStop(); },
+      }));
+    }
+    if (options?.openNetworkSettings && (provider === 'cloudflare_quick' || provider === 'cloudflare_named')) {
+      actions.append(createButton({
+        label: t('devicesPage.hub.openProxySettings'),
+        variant: 'ghost',
+        size: 'sm',
+        disabled: busy || installing,
+        onClick: () => options.openNetworkSettings?.(),
       }));
     }
     actions.append(createButton({
@@ -690,7 +711,19 @@ export function openRemoteAccess(
 
   function render(): void {
     body.replaceChildren();
-    if (error) body.append(createAlert({ variant: 'error', title: error }).el);
+    if (error) {
+      body.append(createAlert({ variant: 'error', title: error }).el);
+      if (options?.openNetworkSettings) {
+        const errActions = el('div', 'rh-colab__actions');
+        errActions.append(createButton({
+          label: t('devicesPage.hub.openProxySettings'),
+          variant: 'secondary',
+          size: 'sm',
+          onClick: () => options.openNetworkSettings?.(),
+        }));
+        body.append(errActions);
+      }
+    }
     if (infoNotice) body.append(createAlert({ variant: 'info', title: infoNotice }).el);
     if (loading && !status) {
       const spin = el('div', 'devices-loading ui-row');
@@ -702,13 +735,23 @@ export function openRemoteAccess(
 
     // Security & Live Status Banner
     if (status.runtime.state === 'running' && status.runtime.public_url) {
-      const banner = el('div', 'rh-colab__connected-banner');
+      const banner = el('div', 'rh-colab__connected-banner rh-remote__live-banner');
       const copy = el('div', 'rh-colab__connected-copy');
       copy.append(
         el('strong', '', t('devicesPage.remote.liveBannerTitle')),
         el('span', 'devices-muted', t('devicesPage.remote.authProtectedNote')),
       );
-      banner.append(el('span', 'rh-colab__dot'), copy);
+      banner.append(
+        el('span', 'rh-colab__dot'),
+        copy,
+        createButton({
+          label: t('devicesPage.remote.stopTunnel'),
+          variant: 'danger',
+          size: 'sm',
+          disabled: busy,
+          onClick: () => { void handleStop(); },
+        }),
+      );
       body.append(banner);
     } else if (status.runtime.state === 'starting') {
       const spin = el('div', 'devices-loading ui-row');
@@ -718,7 +761,12 @@ export function openRemoteAccess(
       body.append(el('p', 'rh-colab__lead', t('devicesPage.remote.introLead')));
     }
 
-    // Provider selector pills
+    // When a public link is already available, surface the URL & one-scan QR
+    // card immediately at the top so daily viewing and phone scanning require zero scrolling.
+    const mobileCard = renderMobileConnect(status);
+    if (mobileCard) body.append(mobileCard);
+
+    // Provider selector pills & configuration
     const providerBar = el('div', 'rh-colab__spec-pills');
     for (const p of PROVIDERS) {
       const btn = document.createElement('button');
@@ -730,9 +778,6 @@ export function openRemoteAccess(
     }
     body.append(providerBar);
     body.append(renderProviderBody(status));
-
-    const mobileCard = renderMobileConnect(status);
-    if (mobileCard) body.append(mobileCard);
 
     const tokenList = renderTokens(status);
     if (tokenList) body.append(tokenList);

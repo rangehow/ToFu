@@ -16,7 +16,7 @@ const TAB_ALIASES: Readonly<Record<string, string>> = {
   search: 'web google brave exa tavily 搜索 联网',
   translate: 'bilingual translation language 翻译 双语',
   speech: 'voice stt tts audio whisper 语音 朗读 听写',
-  network: 'proxy http socks bypass mirror 网络 代理 镜像',
+  network: 'proxy http socks bypass mirror remote tunnel cloudflare tailscale frp mobile qr phone public 网络 代理 镜像 公网 穿透 隧道 手机 扫码 二维码',
   devices: 'node remote ssh relay desktop 设备 远程 节点',
   messaging: 'feishu wecom wechat qq github dx bot channel 消息 飞书 企微 微信 机器人',
   mcp: 'model context protocol server plugin 插件 工具服务',

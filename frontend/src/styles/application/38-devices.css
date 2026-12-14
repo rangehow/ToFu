@@ -830,6 +830,13 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
   max-width: 42rem;
   width: min(94vw, 42rem);
 }
+.rh-remote__live-banner {
+  align-items: center;
+}
+.rh-remote__live-banner > .ui-btn {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+}
 .rh-remote__qr-card {
   gap: var(--space-3);
 }

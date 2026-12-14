@@ -13,6 +13,10 @@ Entry points:
   `delete_guard.rs`, `git_guard.rs`, `git_scope.rs` — command admission.
 - `src/git_landing_engine/`, `landing_core.rs`, `landing_ops_core.rs` — landing
   preview/publication/recovery.
+- `src/delivery_manifest.rs`, `src/delivery_harness.rs` — declarative
+  `tofu.delivery.json` delivery state machine (`deliver`, `drain-delivery`,
+  `delivery-status`, `validate-delivery-manifest`), coalesced release train, and
+  structured `ResolverPacket` exception dispatch.
 - `src/file_write_journal.rs`, `file_undo_journal.rs`, `journal_core.rs` —
   project undo history (`project_sessions`).
 - `src/dispatch_core.rs`, `dispatch_repo_core.rs`, `write_lease_arbiter.rs`,

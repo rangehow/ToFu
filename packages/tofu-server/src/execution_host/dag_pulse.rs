@@ -128,7 +128,6 @@ pub(crate) fn touched_files_delta_for_pulse(pulse: &ToolStepPulse) -> u32 {
 }
 
 /// Publish one heartbeat. `Ok(false)` means no bound running node was found.
-#[allow(clippy::too_many_arguments)]
 fn heartbeat_once(
     client: &StorageV2Client,
     owner: i64,

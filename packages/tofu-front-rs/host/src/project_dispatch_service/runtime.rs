@@ -3,7 +3,6 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_dag(
     routes: &NativeRoutes,
     owner: i64,

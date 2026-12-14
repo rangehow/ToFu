@@ -209,9 +209,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
+use tofu_bytes_util::constant_time_eq;
 
 /// `cursor_key`.
 fn cursor_key(session: &Session<'_>) -> OpResult<Vec<u8>> {

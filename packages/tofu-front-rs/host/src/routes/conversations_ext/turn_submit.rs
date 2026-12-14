@@ -1891,7 +1891,6 @@ async fn find_active_steerable_attempt(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_live_steer(
     routes: &NativeRoutes,
     owner: i64,
@@ -1949,7 +1948,6 @@ async fn commit_live_steer(
     Ok(committed)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn enqueue_turn_input(
     routes: &NativeRoutes,
     method: &Method,

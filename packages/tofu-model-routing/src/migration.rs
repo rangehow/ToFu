@@ -634,7 +634,6 @@ fn make_issue(
     Value::Object(obj)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_legacy_migration(
     server_config: &Value,
     byo_providers: &[Value],

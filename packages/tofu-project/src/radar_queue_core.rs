@@ -283,7 +283,6 @@ pub fn radar_where_root(root: &str, main_root: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn radar_format_overlap(
     record_writer: &str,
     record_title: &str,

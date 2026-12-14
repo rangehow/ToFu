@@ -406,7 +406,6 @@ impl ReleaseSlotStore {
     /// Verify a downloaded platform archive, extract into private scratch space,
     /// run preflight checks, write `release-slot.json`, and atomically publish
     /// into `releases/<version>`.
-    #[allow(clippy::too_many_arguments)]
     pub fn stage_full_release_from_archive(
         &self,
         manifest: &ReleaseManifest,
@@ -494,7 +493,6 @@ impl ReleaseSlotStore {
     /// Fast-path delta frontend update: creates a new immutable slot by
     /// hardlinking unchanged binaries & contracts from `base_slot` and unpacking
     /// ONLY the verified frontend archive into `static/`.
-    #[allow(clippy::too_many_arguments)]
     pub fn stage_frontend_only_from_archive(
         &self,
         manifest: &ReleaseManifest,
@@ -1284,7 +1282,6 @@ mod tests {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn manifest_for(
         version: &str,
         full_file: &str,

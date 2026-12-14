@@ -932,7 +932,6 @@ pub fn render_project_message_block(
     format!("<project-message {attributes}>\n{body}\n</project-message>")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_submit_message(
     mailbox_key: &str,
     sender: &str,

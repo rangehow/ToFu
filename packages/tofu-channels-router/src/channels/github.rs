@@ -504,7 +504,6 @@ pub fn issue_event(issue: &Value, thread_str: &str, identity: &Value) -> Result<
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn comment_event(
     comment: &Value,
     thread_str: &str,

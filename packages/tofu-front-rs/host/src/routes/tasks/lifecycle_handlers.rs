@@ -453,7 +453,6 @@ pub(super) async fn apply_turn_projection(
     snapshot
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_conv_wire(
     routes: &NativeRoutes,
     method: &Method,
@@ -497,7 +496,6 @@ pub(super) async fn handle_conv_wire(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_by_conv(
     routes: &NativeRoutes,
     method: &Method,
@@ -878,7 +876,6 @@ async fn read_conversation_task_page(
     Value::Object(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_get_task(
     routes: &NativeRoutes,
     method: &Method,

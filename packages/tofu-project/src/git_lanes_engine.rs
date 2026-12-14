@@ -2223,7 +2223,6 @@ fn wip_contained(top: &Path, trunk: &str, wip: &str, caller_env: &HashMap<String
     !cherry.stdout_str().lines().any(|l| l.starts_with('+'))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn lanes_cleanup_merged(
     top: &str,
     lane_root_str: &str,

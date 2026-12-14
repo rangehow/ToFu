@@ -623,7 +623,6 @@ fn apply_prerendered_overlays(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_single_shot_frame(
     source: &LoadedShotSource,
     shot: &CutShot,
@@ -1060,7 +1059,6 @@ pub fn probe_av_qa(
 /// Stream a cut-list directly into FFmpeg (`libx264`, bt.709, `yuv420p`, optional multi-track
 /// sidechain-ducked audio mix, companion WebVTT / burned subtitles, and post-render `av_qa`)
 /// while evicting each shot's decoded source immediately at every cut boundary.
-#[allow(clippy::too_many_arguments)]
 pub fn render_cutlist_video(
     ffmpeg: &Path,
     cutlist: &CinemaCutList,
@@ -1078,7 +1076,6 @@ pub fn render_cutlist_video(
 /// Same as [`render_cutlist_video`] with an optional caller-supplied batch HTML rasterizer
 /// (e.g. `tofu-browser::pdf_print::capture_html_batch`) for network-isolated vector titles,
 /// lower-thirds, and CJK+Latin burned-in subtitles.
-#[allow(clippy::too_many_arguments)]
 pub fn render_cutlist_video_with_rasterizer(
     ffmpeg: &Path,
     cutlist: &CinemaCutList,
@@ -1325,7 +1322,6 @@ pub fn render_cutlist_video_with_rasterizer(
 /// Fast-path audio/subtitle muxing onto an existing MP4 without re-rendering video frames
 /// (copies video stream when `burn_subtitles` is false). Mixes `narration_path` + `bgm_path`
 /// in pure Rust with automatic broadcast sidechain ducking when both are supplied.
-#[allow(clippy::too_many_arguments)]
 pub fn mux_av_video(
     ffmpeg: &Path,
     ffprobe: Option<&Path>,
@@ -1592,7 +1588,6 @@ fn draw_motion_bar(
 }
 
 /// Render a stacked vertical A/B comparison MP4 with live motion/cut bars.
-#[allow(clippy::too_many_arguments)]
 pub fn render_ab_comparison_video(
     ffmpeg: &Path,
     prev_video: &Path,

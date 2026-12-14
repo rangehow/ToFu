@@ -145,13 +145,11 @@ function preCloseTagOffset(tail: Element, html: string, boundary: number): numbe
   if (tail.tagName !== 'PRE') return undefined;
   const code = directTagChild(tail, 'CODE');
   if (!code || !isPlainTextElement(code)) return undefined;
-  if (html.endsWith('</code></pre>\n')) {
-    const off = html.length - '</code></pre>\n'.length;
-    return off > boundary ? off : undefined;
-  }
-  if (html.endsWith('</code></pre>')) {
-    const off = html.length - '</code></pre>'.length;
-    return off > boundary ? off : undefined;
+  for (const suffix of ['\n</code></pre>\n', '</code></pre>\n', '\n</code></pre>', '</code></pre>']) {
+    if (html.endsWith(suffix)) {
+      const off = html.length - suffix.length;
+      if (off > boundary) return off;
+    }
   }
   return undefined;
 }
@@ -417,16 +415,12 @@ function patchStreamingPre(tail: Element, nextTail: Element): boolean {
   const nextText = nextCode.textContent ?? '';
   if (nextText.startsWith(prevText)) {
     appendPlainTextDelta(tailCode, nextText);
-  } else if (
-    prevText.endsWith('\n')
-    && nextText.endsWith('\n')
-    && nextText.startsWith(prevText.slice(0, -1))
-  ) {
+  } else if (prevText.endsWith('\n') && nextText.endsWith('\n')
+      && nextText.startsWith(prevText.slice(0, -1))) {
     const inserted = nextText.slice(prevText.length - 1, nextText.length - 1);
     if (inserted) {
       if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
-        const textNode = tailCode.firstChild as Text;
-        textNode.insertData(Math.max(0, textNode.data.length - 1), inserted);
+        (tailCode.firstChild as Text).insertData(prevText.length - 1, inserted);
       } else {
         setStableText(tailCode, nextText);
       }
@@ -683,22 +677,13 @@ function patchStreamingPreFromOffsets(
 ): boolean {
   if (tail.tagName !== 'PRE' || html.length <= previous.length) return false;
   const closeTag = previous.slice(prevClose);
-  if ((closeTag !== '</code></pre>' && closeTag !== '</code></pre>\n')
+  const hasTrailingNewline = closeTag === '\n</code></pre>\n' || closeTag === '\n</code></pre>';
+  if ((!hasTrailingNewline && closeTag !== '</code></pre>' && closeTag !== '</code></pre>\n')
+      || !samePrefixSlice(previous, html, prevClose)
       || !html.endsWith(closeTag)) {
     return false;
   }
-  const directAppend = samePrefixSlice(previous, html, prevClose);
-  const beforeTrailingNewline = !directAppend
-    && prevClose > 0
-    && previous.charCodeAt(prevClose - 1) === 10
-    && html.endsWith(`\n${closeTag}`)
-    && samePrefixSlice(previous, html, prevClose - 1);
-  if (!directAppend && !beforeTrailingNewline) {
-    return false;
-  }
-  const rawDelta = beforeTrailingNewline
-    ? html.slice(prevClose - 1, html.length - closeTag.length - 1)
-    : html.slice(prevClose, html.length - closeTag.length);
+  const rawDelta = html.slice(prevClose, html.length - closeTag.length);
   if (!rawDelta || rawDelta.includes('<')) return false;
   const decoded = decodeSimpleHtmlEntities(rawDelta);
   if (decoded === null) return false;
@@ -706,15 +691,13 @@ function patchStreamingPreFromOffsets(
   if (!tailCode || !isPlainTextElement(tailCode)) return false;
   if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
     const textNode = tailCode.firstChild as Text;
-    if (beforeTrailingNewline && textNode.data.endsWith('\n')) {
+    if (hasTrailingNewline && textNode.data.endsWith('\n')) {
       textNode.insertData(textNode.data.length - 1, decoded);
     } else {
       textNode.appendData(decoded);
     }
   } else {
-    tailCode.appendChild(tailCode.ownerDocument.createTextNode(
-      beforeTrailingNewline ? `${decoded}\n` : decoded,
-    ));
+    tailCode.appendChild(tailCode.ownerDocument.createTextNode(hasTrailingNewline ? `${decoded}\n` : decoded));
   }
   managedNode._tofuRenderedHtml = html;
   managedNode._tofuPreCodeCloseOffset = html.length - closeTag.length;

@@ -201,7 +201,6 @@ fn conversation_row_meta(row: &Value) -> Option<&Map<String, Value>> {
         .or_else(|| row.as_object())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_conversations(
     routes: &NativeRoutes,
     method: &Method,
@@ -792,7 +791,6 @@ fn history_entry_group(entry: &Value) -> &str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_progress_history(
     routes: &NativeRoutes,
     method: &Method,
@@ -1441,7 +1439,6 @@ async fn load_dispatch_assignment_records(
     records
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn load_progress_assignments(
     routes: &NativeRoutes,
     owner: i64,
@@ -1833,7 +1830,6 @@ async fn load_history_last_assignments(
     map
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_progress(
     routes: &NativeRoutes,
     method: &Method,
@@ -2147,7 +2143,6 @@ pub(super) async fn handle_coordination_progress(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_deliverables(
     routes: &NativeRoutes,
     method: &Method,
@@ -2259,7 +2254,6 @@ pub(super) fn dispatch_project_key(owner: i64, project: &str) -> String {
     format!("{owner}:{}", sha256_hex(project.as_bytes()))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_assignments(
     routes: &NativeRoutes,
     method: &Method,
@@ -2301,7 +2295,6 @@ pub(super) async fn handle_coordination_assignments(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_scope_changes(
     routes: &NativeRoutes,
     method: &Method,
@@ -2468,7 +2461,6 @@ pub(super) async fn handle_coordination_responsibilities_read(
     v4_conditional_read_response(method, headers, &view, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_batches(
     routes: &NativeRoutes,
     method: &Method,

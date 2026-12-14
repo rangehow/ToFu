@@ -562,7 +562,6 @@ pub fn validate_deliverables_query(
     Ok(Some((-ts, caps[2].to_owned())))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn finalize_deliverables_projection(
     conversation_id: &str,
     project_path: &str,
@@ -684,7 +683,6 @@ pub fn finalize_deliverables_projection(
     items
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn paginate_deliverables(
     conversation_id: &str,
     project_path: &str,

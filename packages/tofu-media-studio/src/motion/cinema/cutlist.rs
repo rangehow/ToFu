@@ -474,7 +474,6 @@ pub fn save_versioned_cutlist(
 /// When `shift_only` is true, scales strictly at `cover_scale` (preserving full lateral
 /// extent for wide architectural shots) while still locking the vertex to the target height.
 /// Returns a SHA-256 `framing_binding_digest` binding output pixels + framing geometry.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_first_frame(
     plate_path: &Path,
     lock_record: &PlateLockRecord,

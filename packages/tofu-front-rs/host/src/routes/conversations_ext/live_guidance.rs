@@ -11,7 +11,6 @@ use crate::routes::execution::{
 };
 use crate::routes::{v4_json_response, v4_problem};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn answer(
     routes: &NativeRoutes,
     method: &Method,

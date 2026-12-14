@@ -406,7 +406,6 @@ async fn resolve_context_token(
 
 /// Send one outbox text message via iLink `sendmessage` through `egress.rs`,
 /// returning a truthful [`SendOutcome`] (never discarding errors).
-#[allow(clippy::too_many_arguments)]
 pub async fn send_outbox_text(
     routes: &NativeRoutes,
     owner: i64,

@@ -144,7 +144,6 @@ fn validate_record_perception_request(parsed: &Map<String, Value>) -> Vec<String
     violations
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_record_perception_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -261,7 +260,6 @@ fn without_client_plan_authority(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_update_turn_v3(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -415,7 +413,6 @@ pub(super) async fn handle_update_turn_v3(
     Some(raw_v3_ok(method, &result))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_append_settled_turn_v3(
     routes: &NativeRoutes,
     conv_id: &str,

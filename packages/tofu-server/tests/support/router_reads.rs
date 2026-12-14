@@ -203,7 +203,7 @@ fn verify_projects(
     assert!(!directory.to_string().contains("private full report body"));
     let office = json_response(&get(server.address, "/api/v4/router/office"), 200);
     assert_eq!(office["data"]["contract"], "tofu.office-facts/v1");
-    assert_eq!(office["data"]["coverage"]["reports"], "unsupported");
+    assert_eq!(office["data"]["coverage"]["reports"], "complete");
     let facts = office["data"]["facts"].as_array().unwrap();
     assert!(
         facts.contains(&json!({

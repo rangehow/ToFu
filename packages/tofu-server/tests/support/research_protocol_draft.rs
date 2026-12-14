@@ -818,7 +818,7 @@ fn verify_paid_headless_tools(
     };
     let provider = Arc::new(provider);
     let physical_requests = Arc::new(AtomicU64::new(0));
-    let respond = |round: u32, held_balance: i64, include_usage: bool, metered: bool| {
+    let respond = |round: u32, held_balance: i64, include_usage: bool, _metered: bool| {
         let listener = Arc::clone(&provider);
         let seen = Arc::clone(&physical_requests);
         let client = Arc::clone(&client);
@@ -865,7 +865,9 @@ fn verify_paid_headless_tools(
                     body["stream_options"]["include_usage"].as_bool(),
                     before_send
                 ),
-                ((!anthropic && metered).then_some(true), held_balance),
+                // Wave 3A requests stream_options.include_usage on all OpenAI-compatible
+                // streams for prompt-cache accounting unless marked unsupported.
+                ((!anthropic).then_some(true), held_balance),
                 "model request did not carry both the metering option and the prior wallet hold",
             );
             if anthropic {

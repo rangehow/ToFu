@@ -71,13 +71,22 @@ pub(super) fn wait_for_resident_attempt(
         } else {
             ("resident start", start_deadline)
         };
-        assert!(
-            state["status"] != "failed"
-                && Instant::now() < deadline
-                && resident.child.try_wait().unwrap().is_none(),
-            "waiting for {phase}: attempt={state}\n{}",
-            std::fs::read_to_string(log_path).unwrap(),
-        );
+        if !(state["status"] != "failed"
+            && Instant::now() < deadline
+            && resident.child.try_wait().unwrap().is_none())
+        {
+            let turn_info = state["conversationId"]
+                .as_str()
+                .zip(state["turnId"].as_str())
+                .and_then(|(conv, turn)| {
+                    read_turn_record(client, client.owner_id(), conv, turn).ok()
+                })
+                .unwrap_or(Value::Null);
+            panic!(
+                "waiting for {phase}: attempt={state}\nturn={turn_info}\n{}",
+                std::fs::read_to_string(log_path).unwrap(),
+            );
+        }
         thread::sleep(Duration::from_millis(25));
     }
 }

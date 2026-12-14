@@ -2,19 +2,12 @@
 //!
 //! Positions are code-point indices, as in the Python oracle.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::chars::{casefold, is_alnum, is_alpha, is_digit, is_space, is_word, nfkc};
 
 const COMPLEXITY_NOTATION_CHARS: usize = 128;
-
-const STOP_WORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from", "has", "have", "he",
-    "in", "is", "it", "its", "of", "on", "or", "she", "so", "the", "to", "was", "we", "will",
-    "with", "you", "that", "this", "not", "but", "they", "what", "all", "if", "can", "had", "her",
-    "his", "how", "may", "no", "our", "out", "too", "use", "when", "where", "which", "who", "why",
-    "new", "get", "set", "one", "two", "any", "www", "http", "https", "com", "org", "html",
-];
 
 const STRUCTURED_OPERATORS: &[&str] = &[
     "site",
@@ -46,116 +39,138 @@ fn is_plain_word(c: char) -> bool {
     c != '_' && !is_cjk(c) && is_word(c)
 }
 
-/// `_WORD.finditer` spans: `[CJK]+|[^\W_CJK]+`.
-fn word_spans(text: &[char]) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index < text.len() {
-        let c = text[index];
-        let class: fn(char) -> bool = if is_cjk(c) {
-            is_cjk
-        } else if is_plain_word(c) {
-            is_plain_word
-        } else {
-            index += 1;
-            continue;
-        };
-        let start = index;
-        while index < text.len() && class(text[index]) {
-            index += 1;
-        }
-        spans.push((start, index));
-    }
-    spans
+#[inline]
+fn is_stop_word_str(word: &str) -> bool {
+    word.len() <= 5
+        && matches!(
+            word,
+            "a" | "an"
+                | "and"
+                | "are"
+                | "as"
+                | "at"
+                | "be"
+                | "by"
+                | "do"
+                | "for"
+                | "from"
+                | "has"
+                | "have"
+                | "he"
+                | "in"
+                | "is"
+                | "it"
+                | "its"
+                | "of"
+                | "on"
+                | "or"
+                | "she"
+                | "so"
+                | "the"
+                | "to"
+                | "was"
+                | "we"
+                | "will"
+                | "with"
+                | "you"
+                | "that"
+                | "this"
+                | "not"
+                | "but"
+                | "they"
+                | "what"
+                | "all"
+                | "if"
+                | "can"
+                | "had"
+                | "her"
+                | "his"
+                | "how"
+                | "may"
+                | "no"
+                | "our"
+                | "out"
+                | "too"
+                | "use"
+                | "when"
+                | "where"
+                | "which"
+                | "who"
+                | "why"
+                | "new"
+                | "get"
+                | "set"
+                | "one"
+                | "two"
+                | "any"
+                | "www"
+                | "http"
+                | "https"
+                | "com"
+                | "org"
+                | "html"
+        )
 }
 
-fn starts_with(text: &[char], at: usize, needle: &str) -> bool {
-    (at..)
-        .zip(needle.chars())
-        .all(|(index, expected)| text.get(index) == Some(&expected))
-}
-
-/// `_lexemes`: Unicode words plus bounded symbolic identifiers and notation.
-///
-/// Every lexeme is a contiguous span of the normalized text (a word, a word
-/// with its `++`/`#` suffix, or a notation expression), so spans are returned.
-fn lexemes(text: &str) -> (Vec<char>, Vec<(usize, usize)>) {
-    let text: Vec<char> = casefold(&nfkc(text)).chars().collect();
-    let spans = word_spans(&text);
-    if !text.iter().any(|&c| c == '+' || c == '#' || c == '(') {
-        return (text, spans);
-    }
-    let mut out = Vec::new();
-    let mut consumed = 0usize;
-    for (start, end) in spans {
-        if start < consumed {
-            continue;
-        }
-        let word = &text[start..end];
-        if word == ['o'] || word == ['ω'] || word == ['θ'] {
-            let mut opening = end;
-            while opening < text.len() && matches!(text[opening], ' ' | '\t') {
-                opening += 1;
-            }
-            if opening < text.len() && text[opening] == '(' {
-                let mut depth: i64 = 0;
-                let mut value = false;
-                let limit = text.len().min(opening + COMPLEXITY_NOTATION_CHARS);
-                for (index, &c) in text.iter().enumerate().take(limit).skip(opening) {
-                    if !(is_alnum(c) || "()_+-*/^!., \t".contains(c)) {
-                        break;
-                    }
-                    value = value || is_alnum(c);
-                    depth += i64::from(c == '(') - i64::from(c == ')');
-                    if depth == 0 {
-                        if value {
-                            consumed = index + 1;
-                            out.push((start, consumed));
-                        }
-                        break;
-                    }
-                }
-                if consumed > end {
-                    continue;
-                }
-            }
-        }
-        let suffix: &[char] = if starts_with(&text, end, "++") {
-            &['+', '+']
-        } else if starts_with(&text, end, "#") {
-            &['#']
-        } else {
-            &[]
-        };
-        let following = text.get(end + suffix.len()).copied();
-        let joins = !suffix.is_empty()
-            && !matches!(following, Some('+') | Some('#'))
-            && !(suffix == ['#'] && following.is_some_and(|c| is_alpha(c) || c == '_'));
-        if joins {
-            consumed = end + suffix.len();
-            out.push((start, consumed));
-        } else {
-            out.push((start, end));
-        }
-    }
-    (text, out)
-}
-
+#[inline]
 fn is_notation_operator(c: char) -> bool {
     matches!(c, '(' | ')' | '+' | '*' | '/' | '^' | '!' | ',' | '-')
 }
 
 /// `_canonical_lexeme`: spaces around notation operators are not identity.
-fn canonical_lexeme(lexeme: &[char]) -> String {
-    if !lexeme.contains(&'(') {
-        return lexeme.iter().collect();
+fn canonical_lexeme_str(lexeme: &str) -> Cow<'_, str> {
+    if !lexeme.contains('(') {
+        return Cow::Borrowed(lexeme);
     }
-    let collapsed: Vec<char> = crate::chars::collapse_whitespace(lexeme).chars().collect();
+    if lexeme.is_ascii() {
+        let bytes = lexeme.as_bytes();
+        let mut collapsed = Vec::with_capacity(bytes.len());
+        let mut pending_space = false;
+        for &b in bytes {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c | 0x1c..=0x1f) {
+                pending_space = !collapsed.is_empty();
+            } else {
+                if pending_space {
+                    collapsed.push(b' ');
+                    pending_space = false;
+                }
+                collapsed.push(b);
+            }
+        }
+        let mut out = Vec::with_capacity(collapsed.len());
+        for (index, &b) in collapsed.iter().enumerate() {
+            if b == b' ' {
+                let after_op = index > 0 && is_notation_operator(collapsed[index - 1] as char);
+                let before_op = collapsed
+                    .get(index + 1)
+                    .is_some_and(|&n| is_notation_operator(n as char));
+                if after_op || before_op {
+                    continue;
+                }
+            }
+            out.push(b);
+        }
+        return Cow::Owned(String::from_utf8(out).expect("ascii"));
+    }
+    let mut collapsed = String::with_capacity(lexeme.len());
+    let mut pending_space = false;
+    for c in lexeme.chars() {
+        if is_space(c) {
+            pending_space = !collapsed.is_empty();
+        } else {
+            if pending_space {
+                collapsed.push(' ');
+                pending_space = false;
+            }
+            collapsed.push(c);
+        }
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
     let mut out = String::with_capacity(collapsed.len());
-    for (index, &c) in collapsed.iter().enumerate() {
+    for (index, &c) in chars.iter().enumerate() {
         if c == ' ' {
-            let after_operator = index > 0 && is_notation_operator(collapsed[index - 1]);
-            let before_operator = collapsed
+            let after_operator = index > 0 && is_notation_operator(chars[index - 1]);
+            let before_operator = chars
                 .get(index + 1)
                 .is_some_and(|&n| is_notation_operator(n));
             if after_operator || before_operator {
@@ -164,60 +179,374 @@ fn canonical_lexeme(lexeme: &[char]) -> String {
         }
         out.push(c);
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Scan `[CJK]+|[^\W_CJK]+` byte spans in normalized `text`.
+fn visit_word_spans_str(text: &str, mut f: impl FnMut(usize, usize, bool)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric() {
+                let start = i;
+                i += 1;
+                while i < n {
+                    let nb = bytes[i];
+                    if nb < 0x80 {
+                        if nb.is_ascii_alphanumeric() {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch = text[i..].chars().next().expect("valid utf8");
+                        if is_plain_word(ch) {
+                            i += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                f(start, i, false);
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("valid utf8");
+        if is_cjk(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < n {
+                if bytes[i] < 0x80 {
+                    break;
+                }
+                let next = text[i..].chars().next().expect("valid utf8");
+                if is_cjk(next) {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            f(start, i, true);
+        } else if is_plain_word(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < n {
+                let nb = bytes[i];
+                if nb < 0x80 {
+                    if nb.is_ascii_alphanumeric() {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let next = text[i..].chars().next().expect("valid utf8");
+                    if is_plain_word(next) {
+                        i += next.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            f(start, i, false);
+        } else {
+            i += ch.len_utf8();
+        }
+    }
+}
+
+/// Normalize `text` with `casefold(nfkc(text))`, borrowing when already lowercase ASCII
+/// and processing pure-ASCII spans inline without invoking full Unicode NFKC on them.
+fn normalize_folded(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(text);
+        }
+        return Cow::Owned(text.to_ascii_lowercase());
+    }
+    // Mixed ASCII + Unicode: any ASCII byte followed by another ASCII byte (or EOF)
+    // has canonical combining class 0 and cannot combine under NFKC, so we lower it
+    // directly and only run `casefold(&nfkc(...))` on the minimal slice covering each
+    // non-ASCII run (plus its immediately preceding ASCII base character, if any).
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        let ascii_start = i;
+        while i < n && bytes[i] < 0x80 {
+            i += 1;
+        }
+        if i == n {
+            // Trailing pure-ASCII run up to EOF.
+            let slice = &text[ascii_start..n];
+            if !slice.bytes().any(|b| b.is_ascii_uppercase()) {
+                out.push_str(slice);
+            } else {
+                for &b in slice.as_bytes() {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            }
+            break;
+        }
+        // Keep the single ASCII byte immediately before a non-ASCII run in the NFKC
+        // chunk in case a Unicode combining mark composes with that ASCII base.
+        let safe_ascii_end = if i > ascii_start { i - 1 } else { ascii_start };
+        if safe_ascii_end > ascii_start {
+            let slice = &text[ascii_start..safe_ascii_end];
+            if !slice.bytes().any(|b| b.is_ascii_uppercase()) {
+                out.push_str(slice);
+            } else {
+                for &b in slice.as_bytes() {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
+            }
+        }
+        let non_ascii_start = safe_ascii_end;
+        while i < n && bytes[i] >= 0x80 {
+            i += 1;
+        }
+        out.push_str(&casefold(&nfkc(&text[non_ascii_start..i])));
+    }
+    Cow::Owned(out)
+}
+
+/// Stream normalized lexemes `(lexeme_slice, is_cjk, is_technical)` over `text`.
+fn visit_lexemes_str<'a>(text: &'a str, mut f: impl FnMut(&'a str, bool, bool)) {
+    let has_special = text.bytes().any(|b| matches!(b, b'+' | b'#' | b'('));
+    if !has_special {
+        visit_word_spans_str(text, |start, end, is_cjk| {
+            f(&text[start..end], is_cjk, false);
+        });
+        return;
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut consumed = 0usize;
+    visit_word_spans_str(text, |start, end, is_cjk| {
+        if start < consumed {
+            return;
+        }
+        let word = &text[start..end];
+        if word == "o" || word == "ω" || word == "θ" {
+            let mut opening = end;
+            while opening < n && matches!(bytes[opening], b' ' | b'\t') {
+                opening += 1;
+            }
+            if opening < n && bytes[opening] == b'(' {
+                let mut depth: i64 = 0;
+                let mut value = false;
+                for (char_count, (rel, c)) in text[opening..].char_indices().enumerate() {
+                    if char_count >= COMPLEXITY_NOTATION_CHARS {
+                        break;
+                    }
+                    if !(is_alnum(c) || "()_+-*/^!., \t".contains(c)) {
+                        break;
+                    }
+                    value = value || is_alnum(c);
+                    depth += i64::from(c == '(') - i64::from(c == ')');
+                    if depth == 0 {
+                        if value {
+                            consumed = opening + rel + c.len_utf8();
+                            f(&text[start..consumed], false, true);
+                        }
+                        break;
+                    }
+                }
+                if consumed > end {
+                    return;
+                }
+            }
+        }
+        let rest = &text[end..];
+        let suffix_len = if rest.starts_with("++") {
+            2
+        } else if rest.starts_with('#') {
+            1
+        } else {
+            0
+        };
+        if suffix_len > 0 {
+            let following = text[end + suffix_len..].chars().next();
+            let joins = !matches!(following, Some('+') | Some('#'))
+                && !(suffix_len == 1 && following.is_some_and(|c| is_alpha(c) || c == '_'));
+            if joins {
+                consumed = end + suffix_len;
+                f(&text[start..consumed], false, true);
+                return;
+            }
+        }
+        f(word, is_cjk, false);
+    });
+}
+
+#[inline]
+fn emit_word_tokens(word: &str, is_cjk_word: bool, f: &mut impl FnMut(&str)) {
+    if is_cjk_word {
+        let mut iter = word.char_indices();
+        let Some((mut prev_start, _)) = iter.next() else {
+            return;
+        };
+        let mut count = 1usize;
+        let mut second_start = 0usize;
+        for (idx, c) in iter {
+            count += 1;
+            if count == 2 {
+                second_start = idx;
+            }
+            let end = idx + c.len_utf8();
+            f(&word[prev_start..end]);
+            prev_start = idx;
+        }
+        if count == 1 {
+            f(word);
+        } else if count == 2 {
+            f(&word[..second_start]);
+            f(&word[second_start..]);
+        }
+    } else if !is_stop_word_str(word) {
+        if word.is_ascii() {
+            if word.len() > 1 || (word.len() == 1 && word.as_bytes()[0].is_ascii_digit()) {
+                f(word);
+            }
+        } else {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                if chars.next().is_some() || is_digit(first) {
+                    f(word);
+                }
+            }
+        }
+    }
+}
+
+/// Stream lexical tokens (`tokenize` output) without allocating a `Vec<String>` or
+/// per-token heap strings.
+pub fn visit_tokens(text: &str, mut f: impl FnMut(&str)) {
+    // Pure ASCII fast path without technical notation symbols: single linear byte pass
+    // using a stack buffer so zero heap allocations occur for typical English text.
+    if text.is_ascii() && !text.bytes().any(|b| matches!(b, b'+' | b'#' | b'(')) {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut i = 0usize;
+        let mut stack_buf = [0u8; 64];
+        let mut spill = String::new();
+        while i < n {
+            if !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut has_upper = bytes[i].is_ascii_uppercase();
+            i += 1;
+            while i < n && bytes[i].is_ascii_alphanumeric() {
+                has_upper |= bytes[i].is_ascii_uppercase();
+                i += 1;
+            }
+            let len = i - start;
+            if len == 1 && !bytes[start].is_ascii_digit() {
+                continue;
+            }
+            let tok: &str = if !has_upper {
+                &text[start..i]
+            } else if len <= stack_buf.len() {
+                for (dst, &src) in stack_buf[..len].iter_mut().zip(&bytes[start..i]) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&stack_buf[..len]).expect("ascii")
+            } else {
+                spill.clear();
+                spill.reserve(len);
+                for &src in &bytes[start..i] {
+                    spill.push(src.to_ascii_lowercase() as char);
+                }
+                spill.as_str()
+            };
+            if !is_stop_word_str(tok) {
+                f(tok);
+            }
+        }
+        return;
+    }
+
+    let folded = normalize_folded(text);
+    visit_lexemes_str(&folded, |unit, is_cjk_word, technical| {
+        if technical {
+            let canon = canonical_lexeme_str(unit);
+            f(&canon);
+            visit_word_spans_str(unit, |s, e, cjk| {
+                emit_word_tokens(&unit[s..e], cjk, &mut f);
+            });
+        } else {
+            emit_word_tokens(unit, is_cjk_word, &mut f);
+        }
+    });
 }
 
 /// `matching_text`: boundary-preserving subject matching text.
 pub fn matching_text(text: &str) -> String {
-    let (text, spans) = lexemes(text);
-    spans
-        .iter()
-        .map(|&(start, end)| canonical_lexeme(&text[start..end]))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let folded = normalize_folded(text);
+    let mut out = String::with_capacity(folded.len());
+    visit_lexemes_str(&folded, |unit, _is_cjk, technical| {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if technical {
+            out.push_str(&canonical_lexeme_str(unit));
+        } else {
+            out.push_str(unit);
+        }
+    });
+    out
+}
+
+/// Fused single-pass computation of `(unique_tokens_set, matching_text)` sharing one
+/// normalization and lexeme scan.
+pub(crate) fn tokenize_and_matching_text(text: &str) -> (HashSet<String>, String) {
+    let folded = normalize_folded(text);
+    let mut terms: HashSet<String> = HashSet::new();
+    let mut matched = String::with_capacity(folded.len());
+    visit_lexemes_str(&folded, |unit, is_cjk_word, technical| {
+        if !matched.is_empty() {
+            matched.push(' ');
+        }
+        if technical {
+            let canon = canonical_lexeme_str(unit);
+            matched.push_str(&canon);
+            if !terms.contains(canon.as_ref()) {
+                terms.insert(canon.into_owned());
+            }
+            visit_word_spans_str(unit, |s, e, cjk| {
+                emit_word_tokens(&unit[s..e], cjk, &mut |tok| {
+                    if !terms.contains(tok) {
+                        terms.insert(tok.to_owned());
+                    }
+                });
+            });
+        } else {
+            matched.push_str(unit);
+            emit_word_tokens(unit, is_cjk_word, &mut |tok| {
+                if !terms.contains(tok) {
+                    terms.insert(tok.to_owned());
+                }
+            });
+        }
+    });
+    (terms, matched)
 }
 
 fn is_cjk_run(word: &[char]) -> bool {
     !word.is_empty() && word.iter().all(|&c| is_cjk(c))
 }
 
-fn is_stop_word(word: &[char]) -> bool {
-    word.len() <= 5
-        && STOP_WORDS
-            .iter()
-            .any(|stop| stop.len() == word.len() && stop.chars().zip(word).all(|(a, &b)| a == b))
-}
-
-fn push_word(tokens: &mut Vec<String>, word: &[char]) {
-    if is_cjk_run(word) {
-        for pair in word.windows(2) {
-            tokens.push(pair.iter().collect());
-        }
-        if word.len() <= 2 {
-            tokens.extend(word.iter().map(|c| c.to_string()));
-        }
-    } else if !is_stop_word(word) && (word.len() > 1 || word.iter().all(|&c| is_digit(c))) {
-        tokens.push(word.iter().collect());
-    }
-}
-
 /// `tokenize`: Unicode words and contiguous CJK bigrams.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    let (text, spans) = lexemes(text);
-    for (start, end) in spans {
-        let unit = &text[start..end];
-        let technical =
-            unit.contains(&'(') || unit.ends_with(&['+', '+']) || unit.ends_with(&['#']);
-        if technical {
-            tokens.push(canonical_lexeme(unit));
-            for (start, end) in word_spans(unit) {
-                push_word(&mut tokens, &unit[start..end]);
-            }
-        } else {
-            push_word(&mut tokens, unit);
-        }
-    }
+    visit_tokens(text, |tok| tokens.push(tok.to_owned()));
     tokens
 }
 

@@ -239,7 +239,7 @@ pub(super) async fn handle_sync_snapshot(
             request_id,
         ));
     }
-    let Some(obj) = stored.as_object() else {
+    let Value::Object(mut obj) = stored else {
         return Some(native_storage_error_response(
             method,
             &RouteStorageError::new(
@@ -313,11 +313,10 @@ pub(super) async fn handle_sync_snapshot(
         ));
     };
 
-    let mut turns = obj
-        .get("turns")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut turns = match obj.remove("turns") {
+        Some(Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
     for turn in &mut turns {
         #[cfg(unix)]
         if let Some(principal) = principal {
@@ -401,31 +400,24 @@ pub(super) async fn handle_sync_snapshot(
     }
     env.insert(
         "attempts".to_owned(),
-        Value::Array(
-            obj.get("attempts")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        ),
+        Value::Array(match obj.remove("attempts") {
+            Some(Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        }),
     );
     env.insert(
         "queueItems".to_owned(),
-        Value::Array(
-            obj.get("queueItems")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-        ),
+        Value::Array(match obj.remove("queueItems") {
+            Some(Value::Array(arr)) => arr,
+            _ => Vec::new(),
+        }),
     );
     env.insert("pushWithheld".to_owned(), Value::Bool(false));
-    if let Some(Value::Object(phase)) = obj.get("activeAttemptPhase") {
-        env.insert(
-            "activeAttemptPhase".to_owned(),
-            Value::Object(phase.clone()),
-        );
+    if let Some(Value::Object(phase)) = obj.remove("activeAttemptPhase") {
+        env.insert("activeAttemptPhase".to_owned(), Value::Object(phase));
     }
-    if let Some(Value::Object(window)) = obj.get("turnWindow") {
-        env.insert("turnWindow".to_owned(), Value::Object(window.clone()));
+    if let Some(Value::Object(window)) = obj.remove("turnWindow") {
+        env.insert("turnWindow".to_owned(), Value::Object(window));
     }
     if include_artifact_hint {
         if let Some(Value::Bool(has_art)) = obj.get("hasArtifacts") {

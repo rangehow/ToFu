@@ -57,8 +57,10 @@ pub fn websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(WEBSOCKET_MAX_MESSAGE_BYTES))
 }
 
-pub fn ping_frame() -> Arc<str> {
-    Arc::from(json!({"channel": "system", "type": "ping"}).to_string())
+pub const PING_FRAME: &str = r#"{"channel":"system","type":"ping"}"#;
+
+pub fn ping_frame() -> &'static str {
+    PING_FRAME
 }
 
 pub type AbortTask = Box<dyn Fn(&str) + Send + Sync>;
@@ -101,19 +103,39 @@ pub async fn serve_socket<S>(
     let handle = SocketHandle::new(id, Arc::clone(&client));
     let mut ping_at = Instant::now() + timing.ping_after_idle;
     let mut receive_by = Instant::now() + timing.receive_idle;
-    let end = loop {
+    let end = 'outer: loop {
         tokio::select! {
             outgoing = client.next() => match outgoing {
                 Outgoing::Text(text) => {
-                    if socket.send(Message::text(text.as_ref())).await.is_err() {
+                    if socket.feed(Message::text(text.as_ref())).await.is_err() {
+                        break End::Gone;
+                    }
+                    let mut closed = false;
+                    while let Some(more) = client.try_next() {
+                        match more {
+                            Outgoing::Text(next_text) => {
+                                if socket.feed(Message::text(next_text.as_ref())).await.is_err() {
+                                    break 'outer End::Gone;
+                                }
+                            }
+                            Outgoing::Closed => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if socket.flush().await.is_err() {
                         break End::Gone;
                     }
                     ping_at = Instant::now() + timing.ping_after_idle;
+                    if closed {
+                        break End::Release;
+                    }
                 }
                 Outgoing::Closed => break End::Release,
             },
             _ = sleep_until(ping_at) => {
-                if socket.send(Message::text(ping_frame().as_ref())).await.is_err() {
+                if socket.send(Message::text(ping_frame())).await.is_err() {
                     break End::Gone;
                 }
                 ping_at = Instant::now() + timing.ping_after_idle;

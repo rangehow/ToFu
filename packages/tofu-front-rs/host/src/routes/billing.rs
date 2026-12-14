@@ -918,6 +918,12 @@ async fn tenant_user_exists(
     Ok(raw.as_object().is_some_and(|o| !o.is_empty()))
 }
 
+async fn billing_enabled_async(data_dir: std::path::PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || billing_enabled(&data_dir))
+        .await
+        .unwrap_or(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_redeem(
     routes: &NativeRoutes,
@@ -929,7 +935,7 @@ async fn handle_redeem(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    if !billing_enabled(&routes.data_dir()) {
+    if !billing_enabled_async(routes.data_dir()).await {
         return billing_disabled_response(method, path, request_id);
     }
     let user_id = match resolve_target_user(method, path, query, principal, request_id) {
@@ -1053,7 +1059,7 @@ async fn handle_deposit(
     if let Err(resp) = require_admin(method, path, principal, request_id) {
         return *resp;
     }
-    if !billing_enabled(&routes.data_dir()) {
+    if !billing_enabled_async(routes.data_dir()).await {
         return billing_disabled_response(method, path, request_id);
     }
     let parsed = match parse_json_body(
@@ -1137,7 +1143,7 @@ async fn handle_debit(
     if let Err(resp) = require_admin(method, path, principal, request_id) {
         return *resp;
     }
-    if !billing_enabled(&routes.data_dir()) {
+    if !billing_enabled_async(routes.data_dir()).await {
         return billing_disabled_response(method, path, request_id);
     }
     let parsed = match parse_json_body(
@@ -1231,7 +1237,7 @@ async fn handle_mint_codes(
     if let Err(resp) = require_admin(method, path, principal, request_id) {
         return *resp;
     }
-    if !billing_enabled(&routes.data_dir()) {
+    if !billing_enabled_async(routes.data_dir()).await {
         return billing_disabled_response(method, path, request_id);
     }
     let parsed = match parse_json_body(
@@ -1357,7 +1363,7 @@ async fn handle_put_pricing(
     if let Err(resp) = require_admin(method, path, principal, request_id) {
         return *resp;
     }
-    if !billing_enabled(&routes.data_dir()) {
+    if !billing_enabled_async(routes.data_dir()).await {
         return billing_disabled_response(method, path, request_id);
     }
     let parsed = match parse_json_body(body, headers, false, false, Some(&["default_margin"])) {
@@ -1475,9 +1481,16 @@ async fn handle_get_pricing(
     request_id: &str,
 ) -> Response<BoxBody> {
     let data_dir = routes.data_dir();
-    let enabled = billing_enabled(&data_dir);
-    let default_margin = read_default_margin(&data_dir);
-    let pdata = pricing::load_pricing_data(routes).await;
+    let ((enabled, default_margin), pdata) = tokio::join!(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                (billing_enabled(&data_dir), read_default_margin(&data_dir))
+            })
+            .await
+            .unwrap_or((true, 0.0))
+        },
+        pricing::load_pricing_data(routes),
+    );
     let usd_to_cny = pdata
         .get("usdToCny")
         .cloned()
@@ -1499,13 +1512,17 @@ async fn handle_get_pricing(
 
 // ── Payment webhooks & checkout (Stripe + Alipay RSA2) ───────────────
 
-fn read_payments_settings(routes: &NativeRoutes) -> Map<String, Value> {
-    let p = routes.config_dir().join("payments.json");
-    std::fs::read_to_string(&p)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+async fn read_payments_settings_async(config_dir: std::path::PathBuf) -> Map<String, Value> {
+    tokio::task::spawn_blocking(move || {
+        let p = config_dir.join("payments.json");
+        std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn stable_payment_id(prefix: &str, parts: &[&str]) -> String {
@@ -1755,7 +1772,7 @@ async fn handle_stripe_webhook(
     body: &[u8],
     request_id: &str,
 ) -> Response<BoxBody> {
-    let settings = read_payments_settings(routes);
+    let settings = read_payments_settings_async(routes.config_dir()).await;
     let secret = settings
         .get("stripe")
         .and_then(Value::as_object)
@@ -2011,7 +2028,7 @@ async fn handle_alipay_webhook(
         }
         form.insert(key, v.into_owned());
     }
-    let settings = read_payments_settings(routes);
+    let settings = read_payments_settings_async(routes.config_dir()).await;
     let Some(ali) = settings.get("alipay").and_then(Value::as_object) else {
         return plain_text_response(method, StatusCode::BAD_REQUEST, "fail");
     };
@@ -2113,7 +2130,7 @@ async fn handle_checkout(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if !billing_enabled(&routes.data_dir()) {
+    if !billing_enabled_async(routes.data_dir()).await {
         return Some(billing_disabled_response(method, path, request_id));
     }
     let user_id = match resolve_target_user(method, path, query, principal, request_id) {
@@ -2178,7 +2195,7 @@ async fn handle_checkout(
         Ok(v) => v,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    let settings = read_payments_settings(routes);
+    let settings = read_payments_settings_async(routes.config_dir()).await;
 
     if provider == "alipay" {
         let ali = settings.get("alipay").and_then(Value::as_object);

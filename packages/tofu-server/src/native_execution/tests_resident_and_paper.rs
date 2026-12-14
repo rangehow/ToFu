@@ -773,11 +773,14 @@ async fn local_paper_build_route_compiles_and_retains_through_tofudb() {
 
 #[test]
 fn postgres_backend_wires_native_execution_availability_without_returning_unsupported() {
-    use crate::execution_host::{EventSink, SessionLauncher, SessionReport, TaskControl};
+    use crate::execution_host::{
+        EventSink, SessionLauncher, SessionReport, StartRequest, TaskControl,
+    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::Duration;
     use tofu_core_rs::engine::resident::{CommandControlServer, ControlHandler, ControlRequest};
+    use tofu_front_host::routes::execution::{DurableJobAvailability, DurableOrchestrationRole};
     use tofu_storage_client::{ClientConfig, StorageBackend, StorageV2Client};
 
     struct NoopLauncher;

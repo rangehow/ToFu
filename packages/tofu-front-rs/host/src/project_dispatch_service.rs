@@ -1438,7 +1438,7 @@ enum FollowerStep {
         batch_effects: Arc<StdMutex<Vec<TransitionEffects>>>,
         ack: tokio::sync::oneshot::Sender<bool>,
     },
-    Committed(DispatchSnapshot),
+    Committed(Box<DispatchSnapshot>),
     Failed(DispatchError),
     RetryQueue,
 }
@@ -1495,8 +1495,7 @@ impl LeaderGuard {
         let mut map = project_queues().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(queue) = map.get_mut(&self.key) {
             queue.accepting_followers = false;
-            self.followers
-                .extend(queue.current_batch_followers.drain(..));
+            self.followers.append(&mut queue.current_batch_followers);
         }
     }
 
@@ -1504,7 +1503,7 @@ impl LeaderGuard {
         for follower in self.followers.drain(..) {
             let _ = follower
                 .step_tx
-                .send(FollowerStep::Committed(snapshot.clone()));
+                .send(FollowerStep::Committed(Box::new(snapshot.clone())));
         }
     }
 
@@ -1526,7 +1525,7 @@ impl Drop for LeaderGuard {
             let mut orphaned = std::mem::take(&mut self.followers);
             if let Some(queue) = map.get_mut(&self.key) {
                 queue.accepting_followers = false;
-                orphaned.extend(queue.current_batch_followers.drain(..));
+                orphaned.append(&mut queue.current_batch_followers);
                 handoff_next_turn(queue);
                 if !queue.active
                     && queue.waiters.is_empty()
@@ -1785,7 +1784,7 @@ where
                             FollowerStep::Committed(committed_snapshot) => {
                                 let (outcome, effects) = last_outcome
                                     .expect("coalesced follower applied transition before commit");
-                                return Ok((outcome, committed_snapshot, effects));
+                                return Ok((outcome, *committed_snapshot, effects));
                             }
                             FollowerStep::Failed(err) => return Err(err),
                             FollowerStep::RetryQueue => continue 'outer,
@@ -1840,14 +1839,16 @@ where
                 return Err(leader_result.err().expect("checked error"));
             }
 
-            let mut next = Arc::try_unwrap(working)
-                .ok()
-                .expect("all followers acknowledged Apply")
+            let Ok(working_mutex) = Arc::try_unwrap(working) else {
+                unreachable!("all followers acknowledged Apply");
+            };
+            let mut next = working_mutex
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner());
-            let collected_effects = Arc::try_unwrap(batch_effects)
-                .ok()
-                .expect("all followers released batch_effects")
+            let Ok(effects_mutex) = Arc::try_unwrap(batch_effects) else {
+                unreachable!("all followers released batch_effects");
+            };
+            let collected_effects = effects_mutex
                 .into_inner()
                 .unwrap_or_else(|e| e.into_inner());
 

@@ -1025,7 +1025,7 @@ impl LandingQueue {
                 };
                 // After reconcile, if stop was signalled, finish current work
                 // and exit. Otherwise, sleep idle if no progress and continue.
-                if stopped(stopping) {
+                if stopping.load(Ordering::Acquire) {
                     // Finished the current reconcile cycle; exit the loop.
                     break;
                 }

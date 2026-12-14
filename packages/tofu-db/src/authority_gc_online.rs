@@ -563,6 +563,7 @@ pub struct OnlineGarbageCollector {
     catalog_expedite_floor: usize,
     metrics: Arc<RwLock<OnlineGarbageCollectionMetrics>>,
     expedite: Arc<AtomicBool>,
+    driver_thread: Arc<Mutex<Option<std::thread::Thread>>>,
     previous: PreviousEpoch,
     suspects_parity: usize,
     next_epoch_not_before: Instant,
@@ -589,6 +590,7 @@ pub struct OnlineGarbageCollector {
 pub struct OnlineGarbageCollectionHandle {
     metrics: Arc<RwLock<OnlineGarbageCollectionMetrics>>,
     expedite: Arc<AtomicBool>,
+    driver_thread: Arc<Mutex<Option<std::thread::Thread>>>,
 }
 
 impl OnlineGarbageCollectionHandle {
@@ -601,6 +603,15 @@ impl OnlineGarbageCollectionHandle {
 
     pub fn request_expedited_epoch(&self) {
         self.expedite.store(true, Ordering::Release);
+        if let Ok(guard) = self.driver_thread.lock() {
+            if let Some(driver) = guard.as_ref() {
+                driver.unpark();
+            }
+        }
+    }
+
+    pub(crate) fn has_expedite_request(&self) -> bool {
+        self.expedite.load(Ordering::Acquire)
     }
 }
 
@@ -622,6 +633,7 @@ impl OnlineGarbageCollector {
             catalog_expedite_floor: (MAX_PAYLOAD_SEGMENTS * 90).div_ceil(100),
             metrics: Arc::new(RwLock::new(OnlineGarbageCollectionMetrics::default())),
             expedite: Arc::new(AtomicBool::new(false)),
+            driver_thread: Arc::new(Mutex::new(None)),
             previous: PreviousEpoch {
                 suspects: None,
                 unlinked_loose: Vec::new(),
@@ -649,6 +661,7 @@ impl OnlineGarbageCollector {
         OnlineGarbageCollectionHandle {
             metrics: Arc::clone(&self.metrics),
             expedite: Arc::clone(&self.expedite),
+            driver_thread: Arc::clone(&self.driver_thread),
         }
     }
 
@@ -656,6 +669,43 @@ impl OnlineGarbageCollector {
     /// driver notices; it never waits for physical work.
     pub fn request_expedited_epoch(&self) {
         self.expedite.store(true, Ordering::Release);
+        if let Ok(guard) = self.driver_thread.lock() {
+            if let Some(driver) = guard.as_ref() {
+                driver.unpark();
+            }
+        }
+    }
+
+    pub(crate) fn has_expedite_request(&self) -> bool {
+        self.expedite.load(Ordering::Acquire)
+    }
+
+    /// Earliest instant the hard pacing floors (`min_epoch_interval` and
+    /// 50% duty cycle) allow the next epoch to begin.
+    fn pacing_floor(&self) -> Option<Instant> {
+        let mut floor: Option<Instant> = None;
+        if let Some(started) = self.last_epoch_started {
+            let min_due = started + self.min_epoch_interval;
+            floor = Some(floor.map_or(min_due, |f| f.max(min_due)));
+        }
+        if let Some(ended) = self.last_epoch_ended {
+            let duty_due = ended + self.last_epoch_duration;
+            floor = Some(floor.map_or(duty_due, |f| f.max(duty_due)));
+        }
+        floor
+    }
+
+    /// Exact next instant an epoch may start given current pressure / expedite
+    /// state, so the driver sleeps directly to `next_due` instead of polling.
+    fn next_due(&self, volume_pressure: bool) -> Instant {
+        let floor = self.pacing_floor();
+        if volume_pressure || self.has_expedite_request() {
+            floor.unwrap_or_else(Instant::now)
+        } else {
+            floor.map_or(self.next_epoch_not_before, |f| {
+                self.next_epoch_not_before.max(f)
+            })
+        }
     }
 
     /// Whether the driver should start an epoch now. Volume pressure is
@@ -2398,6 +2448,7 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
         watch: Option<Arc<crate::scheduler::SystemTaskWatch>>,
     ) -> io::Result<Self> {
         let handle = collector.handle();
+        let driver_slot = Arc::clone(&collector.driver_thread);
         let mut catalog_blocks = {
             let mut guard = database
                 .lock()
@@ -2459,9 +2510,9 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                             collector.note_held(held);
                             reported_held = held;
                         }
-                        if held {
-                            let started = Instant::now();
-                            if started >= held_builds_due {
+                        let now = Instant::now();
+                        let mut next_due = if held {
+                            if now >= held_builds_due {
                                 build_read_path(
                                     &mut catalog_blocks,
                                     &database,
@@ -2469,77 +2520,96 @@ impl<D: OnlineGcDatabase> OnlineGarbageCollectionDriver<D> {
                                     pause_packed_filter_build,
                                 );
                                 let ended = Instant::now();
-                                held_builds_due = (started + collector.min_epoch_interval)
-                                    .max(ended + ended.saturating_duration_since(started));
+                                held_builds_due = (now + collector.min_epoch_interval)
+                                    .max(ended + ended.saturating_duration_since(now));
                             }
-                        } else if collector.should_run_now({
-                            // Runtime sensing replaces the launch snapshot:
-                            // a volume filling on day three expedites
-                            // epochs exactly like launch pressure did,
-                            // judged by the same writable-minimum bound.
-                            // A failed observation keeps the last verdict.
-                            if let Some(path) = &probe_path {
-                                if let Ok(free) = fs2::available_space(path) {
-                                    let pressure = free
-                                        < crate::resource_probe::MIN_WRITABLE_VOLUME_FREE_BYTES;
-                                    if pressure != reported_pressure {
-                                        collector.note_volume_pressure(pressure);
-                                        reported_pressure = pressure;
+                            held_builds_due
+                        } else {
+                            let floor = collector.pacing_floor();
+                            let expedited = collector.has_expedite_request();
+                            let timer_due = now >= collector.next_epoch_not_before;
+                            let floor_passed = floor.is_none_or(|f| now >= f);
+                            if floor_passed && (reported_pressure || expedited || timer_due) {
+                                // Probe volume free space only on write-side/expedite wake,
+                                // active pressure, or reached epoch deadline — never 4 Hz
+                                // while idle.
+                                if let Some(path) = &probe_path {
+                                    if let Ok(free) = fs2::available_space(path) {
+                                        let pressure = free
+                                            < crate::resource_probe::MIN_WRITABLE_VOLUME_FREE_BYTES;
+                                        if pressure != reported_pressure {
+                                            collector.note_volume_pressure(pressure);
+                                            reported_pressure = pressure;
+                                        }
+                                    }
+                                }
+                                if collector.should_run_now(reported_pressure)
+                                    && !watch
+                                        .as_ref()
+                                        .is_some_and(|watch| watch.begin_epoch(&stop))
+                                {
+                                    // A disable published once the epoch has begun
+                                    // stops it at its next stop check, like the
+                                    // driver's stop.
+                                    let epoch_stop: &AtomicBool = watch
+                                        .as_deref()
+                                        .map_or(&*stop, crate::scheduler::SystemTaskWatch::interrupt);
+                                    // Built before the capture, so even an epoch whose
+                                    // capture then defers under foreground contention
+                                    // leaves the read path built.
+                                    build_read_path(
+                                        &mut catalog_blocks,
+                                        &database,
+                                        &stop,
+                                        pause_packed_filter_build,
+                                    );
+                                    // Epoch errors are already accounted as deferred;
+                                    // the driver stays alive and retries on cadence.
+                                    let outcome = collector.run_epoch(&database, epoch_stop);
+                                    refresh_resource_budgets(
+                                        &database,
+                                        &probe_path,
+                                        &mut applied_resource_budget,
+                                    );
+                                    if !stop.load(Ordering::Acquire)
+                                        && epoch_stop.load(Ordering::Acquire)
+                                        && !matches!(
+                                            outcome,
+                                            Ok(OnlineGarbageCollectionOutcome::EpochComplete)
+                                        )
+                                    {
+                                        crate::engine_log::info(
+                                            "online_gc",
+                                            &format!(
+                                                "epoch=paused reason=scheduler-task system_key={}",
+                                                crate::generated_storage_v2::ONLINE_GC_SCHEDULER_SYSTEM_KEY,
+                                            ),
+                                        );
                                     }
                                 }
                             }
-                            reported_pressure
-                        }) && !watch
-                            .as_ref()
-                            .is_some_and(|watch| watch.begin_epoch(&stop))
-                        {
-                            // A disable published once the epoch has begun
-                            // stops it at its next stop check, like the
-                            // driver's stop.
-                            let epoch_stop: &AtomicBool = watch
-                                .as_deref()
-                                .map_or(&*stop, crate::scheduler::SystemTaskWatch::interrupt);
-                            // Built before the capture, so even an epoch whose
-                            // capture then defers under foreground contention
-                            // leaves the read path built.
-                            build_read_path(
-                                &mut catalog_blocks,
-                                &database,
-                                &stop,
-                                pause_packed_filter_build,
-                            );
-                            // Epoch errors are already accounted as deferred;
-                            // the driver stays alive and retries on cadence.
-                            let outcome = collector.run_epoch(&database, epoch_stop);
-                            refresh_resource_budgets(
-                                &database,
-                                &probe_path,
-                                &mut applied_resource_budget,
-                            );
-                            if !stop.load(Ordering::Acquire)
-                                && epoch_stop.load(Ordering::Acquire)
-                                && !matches!(
-                                    outcome,
-                                    Ok(OnlineGarbageCollectionOutcome::EpochComplete)
-                                )
-                            {
-                                crate::engine_log::info(
-                                    "online_gc",
-                                    &format!(
-                                        "epoch=paused reason=scheduler-task system_key={}",
-                                        crate::generated_storage_v2::ONLINE_GC_SCHEDULER_SYSTEM_KEY,
-                                    ),
-                                );
-                            }
-                        }
+                            collector.next_due(reported_pressure)
+                        };
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        std::thread::park_timeout(DRIVER_POLL_INTERVAL);
+                        if watch.as_ref().is_some_and(|w| w.is_unread()) {
+                            next_due = next_due.min(Instant::now() + DRIVER_POLL_INTERVAL);
+                        }
+                        let wait = next_due.saturating_duration_since(Instant::now());
+                        if !wait.is_zero() {
+                            std::thread::park_timeout(wait);
+                        }
                     }
                     // `_stopped_signal` marks the observer stopped on drop.
                 }
             })?;
+        if let Ok(mut slot) = driver_slot.lock() {
+            *slot = Some(thread.thread().clone());
+        }
+        if handle.has_expedite_request() {
+            thread.thread().unpark();
+        }
         if let Some(watch) = &watch {
             watch.set_driver(thread.thread().clone());
         }

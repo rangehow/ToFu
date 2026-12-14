@@ -337,21 +337,6 @@ fn with_content(message: &Value, content: Value) -> Value {
     Value::Object(copy)
 }
 
-fn marked_text(message: &Value, text: &str, marker: &Value) -> Value {
-    with_content(
-        message,
-        json!([{"type": "text", "text": text, "cache_control": marker}]),
-    )
-}
-
-fn marked_last(message: &Value, blocks: &[Value], marker: &Value) -> Value {
-    let mut blocks = blocks.to_vec();
-    if let Some(Value::Object(last)) = blocks.last_mut() {
-        last.insert("cache_control".to_owned(), marker.clone());
-    }
-    with_content(message, Value::Array(blocks))
-}
-
 /// `add_cache_breakpoints` with the default `drop` mid-anchor layout.
 pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &str) {
     let model = body
@@ -365,12 +350,15 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         == Some(true)
     {
         // The four-layer compiler placed message/system breakpoints already.
-        // Still mark the final tool schema with the stable cache_control when
-        // the route honors cache markers so tools stay cached independently;
-        // `cap_anthropic_cache_controls` drops the tool marker first only if
-        // total blocks exceed Anthropic's 4-block ceiling (since system covers
-        // tools + system in Anthropic's prefix order).
-        if honors_cache_markers(&model, route.inference_profile, protocol) {
+        // Still mark the final tool schema with the stable cache_control ONLY
+        // on the Anthropic Messages protocol (OpenAI-compatible gateways reject
+        // `cache_control` inside `tools[].function`); `cap_anthropic_cache_controls`
+        // drops the tool marker first only if total blocks exceed Anthropic's
+        // 4-block ceiling (since system covers tools + system in Anthropic's
+        // prefix order).
+        if protocol == "anthropic"
+            && honors_cache_markers(&model, route.inference_profile, protocol)
+        {
             let stable = if route.extended_cache_ttl && is_claude(&model) {
                 json!({"type": "ephemeral", "ttl": "1h"})
             } else {
@@ -405,12 +393,12 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         json!({"type": "ephemeral"})
     };
     let tail = json!({"type": "ephemeral"});
-    let mut messages: Vec<Value> = match body.get("messages") {
-        Some(Value::Array(messages)) => messages.clone(),
+    let mut messages: Vec<Value> = match body.get_mut("messages") {
+        Some(Value::Array(messages)) => std::mem::take(messages),
         _ => Vec::new(),
     };
-    let mut tools: Option<Vec<Value>> = match body.get("tools") {
-        Some(Value::Array(tools)) => Some(tools.clone()),
+    let mut tools: Option<Vec<Value>> = match body.get_mut("tools") {
+        Some(Value::Array(tools)) => Some(std::mem::take(tools)),
         _ => None,
     };
 
@@ -466,7 +454,7 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         }
     }
 
-    let has_tools = tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    let has_tools = !skip_tool_marking && tools.as_ref().is_some_and(|tools| !tools.is_empty());
     let mut reserve = 0;
     if has_tools {
         reserve += 1;
@@ -481,43 +469,48 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
         if role(slot) != "system" || bp >= system_budget {
             continue;
         }
-        let message = slot.clone();
-        match message.get("content") {
-            Some(Value::String(text)) if !py_blank(text) => {
-                *slot = marked_text(&message, text, &stable);
-                bp += 1;
-            }
-            Some(Value::Array(blocks)) if !blocks.is_empty() => {
-                let text_indexes: Vec<usize> = blocks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("text"))
-                    .map(|(i, _)| i)
-                    .collect();
-                let slots = system_budget - bp;
-                let chosen = &text_indexes[text_indexes.len().saturating_sub(slots)..];
-                if !chosen.is_empty() {
-                    let mut blocks = blocks.clone();
-                    for &i in chosen {
-                        if let Value::Object(block) = &mut blocks[i] {
-                            block.insert("cache_control".to_owned(), stable.clone());
-                        }
-                    }
-                    *slot = with_content(&message, Value::Array(blocks));
-                    bp += chosen.len();
+        if let Value::Object(map) = slot {
+            match map.get_mut("content") {
+                Some(Value::String(text)) if !py_blank(text) => {
+                    let text = std::mem::take(text);
+                    map.insert(
+                        "content".to_owned(),
+                        json!([{"type": "text", "text": text, "cache_control": stable.clone()}]),
+                    );
+                    bp += 1;
                 }
+                Some(Value::Array(blocks)) if !blocks.is_empty() => {
+                    let text_indexes: Vec<usize> = blocks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let slots = system_budget - bp;
+                    let chosen = &text_indexes[text_indexes.len().saturating_sub(slots)..];
+                    if !chosen.is_empty() {
+                        for &i in chosen {
+                            if let Value::Object(block) = &mut blocks[i] {
+                                block.insert("cache_control".to_owned(), stable.clone());
+                            }
+                        }
+                        bp += chosen.len();
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
-    if let Some(tools) = tools.as_mut().filter(|tools| !tools.is_empty()) {
-        if bp < MAX_CACHE_BP {
-            let last = tools.last_mut().expect("non-empty");
-            if let Some(Value::Object(function)) = last.get_mut("function") {
-                if !function.is_empty() {
-                    function.insert("cache_control".to_owned(), stable.clone());
-                    bp += 1;
+    if !skip_tool_marking {
+        if let Some(tools) = tools.as_mut().filter(|tools| !tools.is_empty()) {
+            if bp < MAX_CACHE_BP {
+                let last = tools.last_mut().expect("non-empty");
+                if let Some(Value::Object(function)) = last.get_mut("function") {
+                    if !function.is_empty() {
+                        function.insert("cache_control".to_owned(), stable.clone());
+                        bp += 1;
+                    }
                 }
             }
         }
@@ -534,32 +527,43 @@ pub fn add_cache_breakpoints(body: &mut Msg, route: &RouteSpec<'_>, protocol: &s
             if index == 0 {
                 break;
             }
-            let message = messages[index].clone();
-            if role(&message) == "system" {
+            if role(&messages[index]) == "system" {
                 break;
             }
-            if is_prefill_converted(&message) || (skip_tool_marking && role(&message) == "tool") {
+            if is_prefill_converted(&messages[index])
+                || (skip_tool_marking && role(&messages[index]) == "tool")
+            {
                 continue;
             }
-            match message.get("content") {
-                Some(Value::String(text)) if !text.is_empty() => {
-                    messages[index] = marked_text(&message, text, &tail);
-                    break;
+            if let Value::Object(map) = &mut messages[index] {
+                match map.get_mut("content") {
+                    Some(Value::String(text)) if !text.is_empty() => {
+                        let text = std::mem::take(text);
+                        map.insert(
+                            "content".to_owned(),
+                            json!([{"type": "text", "text": text, "cache_control": tail.clone()}]),
+                        );
+                        break;
+                    }
+                    Some(Value::Array(blocks)) if blocks.last().is_some_and(Value::is_object) => {
+                        if let Some(Value::Object(last)) = blocks.last_mut() {
+                            last.insert("cache_control".to_owned(), tail.clone());
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
-                Some(Value::Array(blocks)) if blocks.last().is_some_and(Value::is_object) => {
-                    messages[index] = marked_last(&message, blocks, &tail);
-                    break;
-                }
-                _ => {}
             }
         }
     }
 
-    if body.contains_key("messages") {
-        body.insert("messages".to_owned(), Value::Array(messages));
+    if let Some(Value::Array(slot)) = body.get_mut("messages") {
+        *slot = messages;
     }
     if let Some(tools) = tools {
-        body.insert("tools".to_owned(), Value::Array(tools));
+        if let Some(Value::Array(slot)) = body.get_mut("tools") {
+            *slot = tools;
+        }
     }
 }
 

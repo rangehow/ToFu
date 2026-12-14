@@ -1933,19 +1933,11 @@ fn execute_conversation_attempt(
             .unwrap_or(0);
         let surface_profile =
             super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
-        let mut deferred_deliverables = if (session_role
-            == super::super::tools::SessionRole::Unspecified
-            && !has_project_workspace)
-            || matches!(
+        let mut deferred_deliverables =
+            super::super::tools::surface::deferred_deliverable_tool_specs_for(
                 session_role,
-                super::super::tools::SessionRole::GlobalRouterL0
-                    | super::super::tools::SessionRole::AttendedCoordinator
-                    | super::super::tools::SessionRole::ProjectCoordinatorL1
-            ) {
-            super::super::tools::surface::deferred_deliverable_tool_specs(session_role)
-        } else {
-            Vec::new()
-        };
+                !worker_read_only,
+            );
         deferred_deliverables.extend(
             super::super::tools::surface::deferred_rich_response_tool_specs(
                 surface_profile,
@@ -2232,7 +2224,8 @@ fn execute_conversation_attempt(
             super::super::tools::swarm_archive::specification()["function"]["parameters"].clone(),
         );
     }
-    tools.native_swarm = swarm;
+    tools.native_swarm = swarm
+        .map(|port| port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone()));
     #[cfg(target_os = "linux")]
     {
         tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
@@ -2514,6 +2507,7 @@ fn execute_conversation_attempt(
         ledger: None,
         require_action_on_open_work,
         omit_trace_history: true,
+        hooks: Vec::new(),
     };
 
     let pause_cancel = cancel.clone();
@@ -2984,14 +2978,56 @@ fn execute_conversation_attempt(
                                         if configured_window.is_some() {
                                             return None;
                                         }
-                                        let [target] = provider.routes.get(&model)?.as_slice()
-                                        else {
-                                            return None;
+                                        let tenant = ctx
+                                            .client
+                                            .tenant_id()
+                                            .map(|id| id.to_string())
+                                            .unwrap_or_default();
+                                        let config_dir = if ctx.data_root.join("config").is_dir() {
+                                            ctx.data_root.join("config")
+                                        } else {
+                                            ctx.data_root.clone()
                                         };
+                                        let resolver = StorageProviderResolver::for_storage_client(
+                                            Arc::clone(&ctx.client),
+                                            config_dir,
+                                        )
+                                        .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
+                                        let scheduled_targets = resolver
+                                            .resolve_cheap_compaction_routes_vs_main(
+                                                ctx.owner_user_id,
+                                                &tenant,
+                                                Some(&model),
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .map(|(_, routes)| {
+                                                routes
+                                                    .into_iter()
+                                                    .map(|route| {
+                                                        let cap = route
+                                                            .max_output_tokens
+                                                            .unwrap_or(2048)
+                                                            .min(2048);
+                                                        WireEndpointTarget::from_resolved(
+                                                            route, cap,
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .filter(|targets| !targets.is_empty())
+                                            .or_else(|| {
+                                                let [target] =
+                                                    provider.routes.get(&model)?.as_slice()
+                                                else {
+                                                    return None;
+                                                };
+                                                Some(vec![target.clone()])
+                                            })?;
                                         Some(ResilientStreamingProvider {
                                             routes: HashMap::from([(
                                                 model.clone(),
-                                                vec![target.clone()],
+                                                scheduled_targets,
                                             )]),
                                             transport: Arc::clone(&provider.transport),
                                             retry: RetryBackoffConfig {
@@ -3002,7 +3038,11 @@ fn execute_conversation_attempt(
                                             temperature: None,
                                             tools: None,
                                             reasoning: None,
-                                            lineage: provider.lineage.clone(),
+                                            lineage: if provider.lineage.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("{}:compaction", provider.lineage)
+                                            },
                                             working_dir: provider.working_dir.clone(),
                                             trace_id: format!(
                                                 "{}-scheduled-compaction",

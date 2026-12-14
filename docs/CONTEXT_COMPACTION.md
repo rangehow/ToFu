@@ -22,7 +22,7 @@ view.
 with four layers: system prompt, append-only archive (eras/episodes), an
 anchored rule board, and the live stream (L1 skeletons plus the L0 verbatim
 tail). The pure foundation now lives in
-`packages/tofu-db/src/turn/{span_ledger,l1_skeleton,reconcile_watermarks,context_compiler}.rs`;
+`packages/tofu-compaction/src/context_ledger/{span_ledger,l1_skeleton,reconcile_watermarks,context_compiler}.rs`;
 `packages/tofu-core-rs/src/engine/seal_codec.rs` owns archive prompt assembly,
 strict validation and deterministic fallback. The L1 dehydrator keeps UTF-8
 boundaries, legal JSON arguments, diagnostic windows and the exact
@@ -269,7 +269,7 @@ compiled view).
 #### Complete L1 lineage tombstoning, `max_bytes` slice guard & backfill recovery (2026-12-13)
 
 **Problem:** Three gaps weakened L1 superseding and epoch hygiene:
-1. `packages/tofu-db/src/turn/l1_skeleton.rs` omitted `"max_bytes"` / `"maxBytes"` from `SLICE_KEYS`, allowing bounded byte-preview reads to tombstone full-file reads; `derive_lineage_key` also returned `LineageKey::None` for VCS/status polling tools (`git_status`, `git_diff`, `todo_list`, `topology_board`, `get_project_workers`, `get_conversation_status`, `get_agent_result`, `poll`) and did not align `edit_file` / `write_file` onto `file:{path}`, leaving pre-edit reads un-tombstoned.
+1. `packages/tofu-compaction/src/context_ledger/l1_skeleton.rs` omitted `"max_bytes"` / `"maxBytes"` from `SLICE_KEYS`, allowing bounded byte-preview reads to tombstone full-file reads; `derive_lineage_key` also returned `LineageKey::None` for VCS/status polling tools (`git_status`, `git_diff`, `todo_list`, `topology_board`, `get_project_workers`, `get_conversation_status`, `get_agent_result`, `poll`) and did not align `edit_file` / `write_file` onto `file:{path}`, leaving pre-edit reads un-tombstoned.
 2. During empty-ledger bootstrap backfill from canonical history in `packages/tofu-core-rs/src/engine/session.rs`, `ledger_span` only checked current-attempt tool records, emitting empty `tool_name` (and omitting `tool_arguments_json`) for historical `Role::Tool` spans.
 3. Fresh-unchanged `read_file` deduplication requires exact invalidation whenever compaction removes prior file bodies from the active prompt context.
 

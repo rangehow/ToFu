@@ -465,7 +465,6 @@ pub fn slice_abstract_beats(source_text: &str, max_scenes: usize, lang: &str) ->
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn bound_and_timeline_abstract_beats(
     beats: &[Value],
     max_scenes: usize,

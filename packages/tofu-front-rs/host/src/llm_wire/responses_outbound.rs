@@ -1161,7 +1161,6 @@ fn encode_programmatic_output(content: &Value, max_bytes: Option<usize>) -> (Str
     (dumps_py_default(&envelope), consumed, truncated)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn responses_out_messages_to_input(
     messages: &[Value],
     reverse: &mut Map<String, Value>,

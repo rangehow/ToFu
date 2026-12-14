@@ -167,7 +167,6 @@ fn insert_both(ours: &[Vec<u8>], theirs: &[Vec<u8>]) -> Vec<Vec<u8>> {
     out
 }
 
-#[allow(clippy::type_complexity)]
 fn merge_hunk(
     ours: &[Vec<u8>],
     base: &[Vec<u8>],

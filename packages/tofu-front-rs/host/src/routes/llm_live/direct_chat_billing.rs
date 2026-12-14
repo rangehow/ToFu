@@ -30,7 +30,6 @@ impl PreparedAdmission {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     routes: &NativeRoutes,
     auth: &AuthContext,

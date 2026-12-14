@@ -1634,7 +1634,6 @@ impl ConversationSse {
         sse_stream_response(rx, disconnect, "tofu.conversation-sync.events/v1")
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_multiplexed_batch(
         self: Arc<Self>,
         streams: Vec<StreamSubscriptionSpec>,
@@ -1864,7 +1863,6 @@ impl ConversationSse {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_multiplexed_stream_with_initial(
         self: Arc<Self>,
         index: usize,
@@ -1960,7 +1958,6 @@ impl ConversationSse {
         subscription.close("generator_closed");
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_change_frames(
         &self,
         conversation_id: &str,
@@ -2182,7 +2179,6 @@ impl ConversationSse {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn read_changes_page(
         &self,
         conversation_id: &str,

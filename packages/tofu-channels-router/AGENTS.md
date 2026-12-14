@@ -9,10 +9,13 @@ proactive work, watchdog, office facts).
 
 Entry points:
 
-- `src/channels/` — channel models, protocol, outbox and adapters.
+- `src/channels/` — channel models, protocol, adapters, and decomposed
+  `src/channels/outbox/` (7 modules: `mod`, `admission`, `part_planning`,
+  `parts_and_chunks`, `lifecycle`, `delivery_notices`, `reconcile`).
 - `src/router/` — router home, decisions, forwarding, relay, owner ops,
   watchdog, proactive, scoped directives and decision gate.
-- `src/rpc.rs` — JSON-lines RPC surface.
+- `src/lib.rs` — pure-Rust library entry consumed in-process by `tofu-core-rs`
+  and `tofu-front-host`.
 
 ## Boundaries
 

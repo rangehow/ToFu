@@ -684,7 +684,6 @@ pub fn render_sections(sections: &[QaSection], all_sections_count: usize) -> Str
     parts.join("\n\n")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_qa_messages(
     question: &str,
     paper_text: &str,
@@ -1185,7 +1184,6 @@ pub const PAPER_TRANSLATION_MAX_OUTPUT_BYTES: usize = 4_000_000;
 
 /// Validate a `start_deepen` request against the stored report and compute
 /// policy telemetry, cache isolation flag, and dedup key.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_deepen_start_request(
     paper_hash: &str,
     lang: &str,
@@ -1293,7 +1291,6 @@ pub fn build_deepen_cache_meta(
 }
 
 /// Build `meta`, `fields`, and `request_policy` for `_new_deepen_task`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_deepen_task_fields(
     task_id: &str,
     phash: &str,
@@ -1459,7 +1456,6 @@ the translation — no preamble, no commentary."
 
 /// Validate a translated chunk against non-empty and cumulative char/byte caps
 /// (`translate_engine:139-170`).
-#[allow(clippy::too_many_arguments)]
 pub fn validate_translated_chunk_bounds(
     piece: Option<&str>,
     chunk_index: usize,

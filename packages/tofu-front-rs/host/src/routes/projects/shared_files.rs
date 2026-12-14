@@ -13,7 +13,6 @@ use tofu_project::error::ProjectError;
 const PAGE_ENTRIES: usize = 16;
 const MAX_PAGE_BYTES: usize = 65_536;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

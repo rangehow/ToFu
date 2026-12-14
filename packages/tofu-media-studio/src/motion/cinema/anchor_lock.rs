@@ -402,7 +402,6 @@ fn detect_focal_point(lab: &super::image_ops::LabF32, hint: &AnchorHint) -> Dete
 
 /// Solve scale & offset `(screen = scale * plate + offset)` placing the anchor vertex
 /// at `(target_x * canvas_w, target_y * canvas_h)` while guaranteeing full canvas cover.
-#[allow(clippy::too_many_arguments)]
 pub fn solve_framing(
     anchor: &DetectedAnchor,
     plate_w: usize,
@@ -474,7 +473,6 @@ pub fn screen_arc_y(
 
 /// Batch-lock plates, write `lock.json`, and render an annotated contact sheet
 /// (`yellow` = detected anchor curve, `magenta` = vertex, `cyan` = target line).
-#[allow(clippy::too_many_arguments)]
 pub fn lock_plates_batch(
     plates: &[(String, std::path::PathBuf)],
     mode: AnchorMode,

@@ -6,17 +6,7 @@ use super::*;
 
 pub(super) const SCHEDULED_COMPACTION_NAMESPACE: &str = "conversation.working_view_compaction.v1";
 
-pub(super) fn sha256_hex_bytes(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
+pub(super) use tofu_bytes_util::sha256_hex as sha256_hex_bytes;
 
 pub(super) fn delete_receipt_command_id(kind: &str, identities: &[&str]) -> String {
     let joined = identities.join("\0");

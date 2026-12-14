@@ -48,7 +48,7 @@ and Node gates, docs gates, and the TypeScript SDK, executing every affected
 track concurrently across available cores.
 
 For automated agent live verification and zero-friction local shipping, use
-`make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship.rs`):
+`make verify-live` and `make ship` (owned by `packages/tofu-xtask/src/ship/`):
 
 - **Problem**: Agents repeatedly shelved post-restart testing because local
   deploys compiled all 4 runtime binaries unconditionally, `make deploy-frontend`

@@ -659,7 +659,7 @@
     },
     "TOFU_DESKTOP_DIST_DIR": {
       "description": "",
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "status": "legacy"
     },
     "TOFU_ENGINE_SOURCE_ROOT": {
@@ -1464,7 +1464,7 @@
     },
     "TOFU_UPDATE_REPO": {
       "description": "GitHub owner/repo whose release tags are the update check for the official remote and for non-git installs (which also download its release tarballs); default rangehow/ToFu. Set explicitly, a git checkout keeps this tags check whatever its upstream remote is. Read at import for the GitHub API URLs.",
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "status": "documented"
     },
     "TOFU_USAGE_CACHE_CAPACITY": {
@@ -1524,7 +1524,7 @@
     },
     "_TOFU_RUNTIME_HOST": {
       "description": "",
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "status": "legacy"
     },
     "_TOFU_RUNTIME_PORT": {

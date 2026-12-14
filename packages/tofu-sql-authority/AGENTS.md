@@ -17,10 +17,14 @@ ignore it.
 
 ## Implementation rules
 
-- Domain handlers live under `src/ops/` (one module/directory per storage
-  domain). Register every operation with its exact catalog kind, receipt policy,
-  and timeout from `contracts/storage_operations_v1.json` (enforced by
-  `catalog_tests`).
+- Domain handlers live under `src/ops/` (`src/ops/AGENTS.md`, one
+  module/directory per storage domain). Register every operation with its exact
+  catalog kind, receipt policy, and timeout from
+  `contracts/storage_operations_v1.json` (enforced by `catalog_tests`).
+- Maintenance & deep-clean compaction live in `src/maintenance.rs`,
+  `src/maintenance_inspect.rs`, and the decomposed `src/maintenance_deep_clean/`
+  subtree (8 modules: `mod`, `analyze`, `compact`, `compaction_archives`,
+  `conversations`, `legacy_mirrors`, `sqlite_ops`, `transport_and_events`).
 - Operations owned end-to-end by native TofuDB are declared in
   `ops::NATIVE_ONLY_OPERATIONS` with their owning doc (`catalog_tests` holds
   both sides exact); the unified context ledger (`turn.ledger.*`,

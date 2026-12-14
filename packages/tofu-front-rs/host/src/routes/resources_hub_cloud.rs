@@ -516,7 +516,6 @@ fn cloud_err_response(
 }
 
 /// `GET` / `HEAD` `/api/v4/resources/hub/items/{item_id}/files?path=&q=&limit=`
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_files_list(
     routes: &NativeRoutes,
     method: &Method,
@@ -699,7 +698,6 @@ pub(super) async fn handle_files_list(
 }
 
 /// `POST /api/v4/resources/hub/items/{item_id}/files/read`
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_files_read(
     routes: &NativeRoutes,
     method: &Method,
@@ -867,7 +865,6 @@ pub(super) async fn handle_files_read(
 }
 
 /// `POST /api/v4/resources/hub/items/{item_id}/files/write`
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_files_write(
     routes: &NativeRoutes,
     method: &Method,

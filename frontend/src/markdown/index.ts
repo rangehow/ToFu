@@ -154,7 +154,9 @@ function renderOpenFenceHtml(
     ? '<button class="apply-btn" data-tofu-action="openApplyModal(this)">Apply</button>'
     : '';
   const codeOpen = snap.lang ? `<code class="language-${snap.lang}">` : '<code>';
-  return `${snap.baseHtmlPrefix}${preOpen}<div class="code-header"><span>${titleText}</span>${collapseBtn}<button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button>${applyBtn}</div>${codeOpen}${snap.escapedBody}</code></pre>\n`;
+  // Match marked.parse() fenced code output: strip trailing newlines and emit one final `\n`.
+  const codeBody = `${snap.escapedBody.replace(/\n+$/, '')}\n`;
+  return `${snap.baseHtmlPrefix}${preOpen}<div class="code-header"><span>${titleText}</span>${collapseBtn}<button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button>${applyBtn}</div>${codeOpen}${codeBody}</code></pre>\n`;
 }
 
 export function createMarkdownRenderer(ports: MarkdownRendererPorts) {

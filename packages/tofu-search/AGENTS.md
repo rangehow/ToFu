@@ -7,8 +7,9 @@ lexical matching, passages, dedup, BM25, URL keys, source authority, citation
 parsing, HTML extraction, fetch/readability, safety guard, hybrid fusion,
 evidence coverage and the stdio MCP search server.
 
-Entry points: the modules in `src/lib.rs`; binaries are `tofu-search-cli` and
-`tofu-search-mcp`.
+Entry points: the modules in `rust/src/lib.rs` (including decomposed
+`rust/src/http_fetch/` and `rust/src/html/`); binaries are `tofu-search-cli`
+and `tofu-search-mcp`. See [`rust/AGENTS.md`](rust/AGENTS.md).
 
 ## Boundaries
 

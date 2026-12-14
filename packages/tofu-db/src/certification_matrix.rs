@@ -202,12 +202,6 @@ fn prepared_simulated_vfs() -> io::Result<Arc<DeterministicVfs>> {
     Ok(vfs)
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-fn initialize_fault_fixture(vfs: &Arc<DeterministicVfs>) -> io::Result<Engine> {
-    initialize_fault_fixture_with_key(vfs, None)
-}
-
 fn initialize_fault_fixture_with_key(
     vfs: &Arc<DeterministicVfs>,
     key: Option<AtRestKey>,

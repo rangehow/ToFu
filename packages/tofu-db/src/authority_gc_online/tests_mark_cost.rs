@@ -1352,7 +1352,7 @@ fn batched_marks_equal_per_page_marks_on_random_authorities() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "opt-in differential soak over 400 random authorities; run explicitly with --ignored"]
 fn batched_marks_equal_per_page_marks_on_400_random_authorities() {
     assert_batched_marks_equal_per_page_marks(0..400);
 }
@@ -1415,7 +1415,7 @@ fn process_io() -> BTreeMap<String, u64> {
 /// window retired into indexed history as production's rotations do, so live
 /// pages are history-resident and the routing grows run by run.
 #[test]
-#[ignore]
+#[ignore = "opt-in mark-cost benchmark fixture builder; set TOFU_DB_MARK_BENCH_DIR"]
 fn build_mark_bench_store() {
     let Some(directory) = std::env::var_os("TOFU_DB_MARK_BENCH_DIR") else {
         return;
@@ -1501,7 +1501,7 @@ fn build_mark_bench_store() {
 /// keep (`inserted_bytes`); the digest is BLAKE3 over the sorted distinct
 /// marked block ids.
 #[test]
-#[ignore]
+#[ignore = "opt-in mark-cost benchmark measurement; set TOFU_DB_MARK_BENCH_DIR"]
 fn measure_mark_arm() {
     let Some(directory) = std::env::var_os("TOFU_DB_MARK_BENCH_DIR") else {
         return;

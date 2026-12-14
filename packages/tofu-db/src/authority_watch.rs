@@ -549,7 +549,7 @@ struct SharedState {
     base: Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Probe {
     Free,
     Busy,
@@ -574,12 +574,16 @@ impl SharedState {
         self.base.elapsed().as_millis() as u64
     }
 
-    fn contended_milliseconds(&self) -> u64 {
+    fn contended_milliseconds_at(&self, now_millis: u64) -> u64 {
         let started = self.contention_started_millis.load(Ordering::Acquire);
         if started == 0 {
             return 0;
         }
-        self.elapsed_millis().saturating_sub(started)
+        now_millis.saturating_sub(started)
+    }
+
+    fn contended_milliseconds(&self) -> u64 {
+        self.contended_milliseconds_at(self.elapsed_millis())
     }
 }
 
@@ -643,6 +647,85 @@ pub struct AuthorityContentionWatch {
     done: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     observer: AuthorityContentionObserver,
+    #[cfg(test)]
+    probe_gate: Option<Arc<ProbeGate>>,
+}
+
+#[cfg(test)]
+struct ProbeGate {
+    state: Mutex<ProbeGateState>,
+    cvar: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ProbeGateState {
+    requested: u64,
+    completed: u64,
+    last: Option<(Probe, u64)>,
+    closed: bool,
+}
+
+#[cfg(test)]
+impl ProbeGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ProbeGateState::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait_for_request(&self, stop: &AtomicBool) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self
+            .cvar
+            .wait_while(guard, |state| {
+                !state.closed && !stop.load(Ordering::Acquire) && state.requested == state.completed
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !guard.closed && !stop.load(Ordering::Acquire)
+    }
+
+    fn publish(&self, probe: Probe, started: u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.completed += 1;
+        guard.last = Some((probe, started));
+        self.cvar.notify_all();
+    }
+
+    fn step(&self) -> (Probe, u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.requested += 1;
+        let target = guard.requested;
+        self.cvar.notify_all();
+        let guard = self
+            .cvar
+            .wait_while(guard, |state| !state.closed && state.completed < target)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            guard.completed, target,
+            "watch thread closed before completing probe"
+        );
+        guard.last.expect("completed probe must publish result")
+    }
+
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        self.cvar.notify_all();
+    }
 }
 
 struct WatchExitSignal(Arc<(Mutex<bool>, Condvar)>);
@@ -660,6 +743,39 @@ impl AuthorityContentionWatch {
         database: &Arc<Mutex<AuthorityDatabase>>,
         foreground_admissions: Arc<AtomicU64>,
     ) -> io::Result<Self> {
+        Self::start_inner(
+            database,
+            foreground_admissions,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn start_gated(
+        database: &Arc<Mutex<AuthorityDatabase>>,
+        foreground_admissions: Arc<AtomicU64>,
+    ) -> io::Result<Self> {
+        Self::start_inner(
+            database,
+            foreground_admissions,
+            Some(Arc::new(ProbeGate::new())),
+        )
+    }
+
+    #[cfg(test)]
+    fn step_probe(&self) -> (Probe, u64) {
+        self.probe_gate
+            .as_ref()
+            .expect("step_probe requires start_gated")
+            .step()
+    }
+
+    fn start_inner(
+        database: &Arc<Mutex<AuthorityDatabase>>,
+        foreground_admissions: Arc<AtomicU64>,
+        #[cfg(test)] probe_gate: Option<Arc<ProbeGate>>,
+    ) -> io::Result<Self> {
         let shared = Arc::new(SharedState {
             contention_started_millis: AtomicU64::new(0),
             base: Instant::now(),
@@ -676,10 +792,18 @@ impl AuthorityContentionWatch {
                 let stopped = Arc::clone(&stopped);
                 let done = Arc::clone(&done);
                 let database = Arc::clone(database);
+                #[cfg(test)]
+                let probe_gate = probe_gate.clone();
                 move || {
                     let _exit_signal = WatchExitSignal(done);
                     let mut previous_progress = foreground_admissions.load(Ordering::Relaxed);
                     loop {
+                        #[cfg(test)]
+                        if let Some(gate) = probe_gate.as_ref() {
+                            if !gate.wait_for_request(&stop) {
+                                break;
+                            }
+                        }
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -698,6 +822,14 @@ impl AuthorityContentionWatch {
                             progress != previous_progress,
                         );
                         previous_progress = progress;
+                        #[cfg(test)]
+                        if let Some(gate) = probe_gate.as_ref() {
+                            gate.publish(
+                                probe,
+                                shared.contention_started_millis.load(Ordering::Acquire),
+                            );
+                            continue;
+                        }
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -711,6 +843,8 @@ impl AuthorityContentionWatch {
             done,
             thread: Mutex::new(Some(thread)),
             observer: AuthorityContentionObserver { shared, stopped },
+            #[cfg(test)]
+            probe_gate,
         })
     }
 
@@ -720,6 +854,10 @@ impl AuthorityContentionWatch {
 
     pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Some(gate) = self.probe_gate.as_ref() {
+            gate.close();
+        }
         if let Ok(guard) = self.thread.lock() {
             if let Some(thread) = guard.as_ref() {
                 thread.thread().unpark();
@@ -1104,73 +1242,91 @@ mod tests {
 
     #[test]
     fn contention_window_accumulates_until_cleared() {
-        let shared = Arc::new(SharedState {
+        let shared = SharedState {
             contention_started_millis: AtomicU64::new(0),
             base: Instant::now(),
-        });
-        let now = shared.elapsed_millis();
-        let _ = shared.contention_started_millis.compare_exchange(
-            0,
-            now.max(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
+        };
+        assert_eq!(shared.contended_milliseconds_at(100), 0);
+
+        // First Busy probe starts the window at its timestamp; subsequent
+        // Busy probes without progress preserve the original start.
+        shared.record_probe(100, Probe::Busy, false);
+        assert_eq!(shared.contended_milliseconds_at(100), 0);
+        assert_eq!(shared.contended_milliseconds_at(145), 45);
+        shared.record_probe(145, Probe::Busy, false);
+        assert_eq!(shared.contended_milliseconds_at(260), 160);
+
+        // Reaching AUTHORITY_WEDGE_THRESHOLD marks the observer wedged.
+        let threshold_ms = AUTHORITY_WEDGE_THRESHOLD.as_millis() as u64;
+        assert_eq!(
+            shared.contended_milliseconds_at(100 + threshold_ms),
+            threshold_ms
         );
-        // Millisecond-floor truncation shaves up to 2 ms off the window;
-        // assert well inside the slept interval.
-        std::thread::sleep(Duration::from_millis(15));
-        let observed = shared.contended_milliseconds();
-        assert!(observed >= 5, "observed={observed}");
-        shared.contention_started_millis.store(0, Ordering::Release);
-        assert_eq!(shared.contended_milliseconds(), 0);
+
+        // A Free probe clears the accumulated window back to zero.
+        shared.record_probe(100 + threshold_ms + 50, Probe::Free, false);
+        assert_eq!(shared.contended_milliseconds_at(100 + threshold_ms + 50), 0);
+
+        // Synthetic observer validates the wedge threshold boundary directly.
+        let below = AuthorityContentionObserver::for_test(0);
+        assert!(!below.wedged());
+        let at_wedge = AuthorityContentionObserver::for_test(threshold_ms + 500);
+        assert!(at_wedge.wedged());
     }
 
     #[test]
     fn watch_thread_tracks_a_held_mutex() {
-        // A raw Mutex<()> exercises the same try_lock protocol shape; the
-        // production type is Mutex<AuthorityDatabase>, unconstructible
-        // here without an engine fixture.
-        let raw: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
-        let shared = Arc::new(SharedState {
-            contention_started_millis: AtomicU64::new(0),
-            base: Instant::now(),
-        });
-        let stop = Arc::new(AtomicBool::new(false));
-        let probe = {
-            let shared = Arc::clone(&shared);
-            let stop = Arc::clone(&stop);
-            let raw = Arc::clone(&raw);
-            std::thread::spawn(move || loop {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                match raw.try_lock() {
-                    Ok(guard) => {
-                        drop(guard);
-                        shared.contention_started_millis.store(0, Ordering::Release);
-                    }
-                    Err(_) => {
-                        let now = shared.elapsed_millis();
-                        let _ = shared.contention_started_millis.compare_exchange(
-                            0,
-                            now.max(1),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            })
-        };
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(shared.contended_milliseconds(), 0);
-        let held = raw.lock().unwrap();
-        std::thread::sleep(Duration::from_millis(40));
-        let observed = shared.contended_milliseconds();
-        assert!(observed >= 20, "observed={observed}");
+        let directory = tempfile::tempdir().unwrap();
+        let database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let progress = database.foreground_admissions();
+        let guarded = Arc::new(Mutex::new(database));
+        let watch = AuthorityContentionWatch::start_gated(&guarded, Arc::clone(&progress)).unwrap();
+        let observer = watch.observer();
+        observer.require_healthy().unwrap();
+
+        // 1. Free authority reports zero contention.
+        assert_eq!(watch.step_probe(), (Probe::Free, 0));
+        assert_eq!(observer.contended_milliseconds(), 0);
+        assert!(!observer.wedged());
+
+        // 2. Holding the real authority mutex starts a continuous contention window.
+        let held = guarded.lock().unwrap();
+        let (probe, started) = watch.step_probe();
+        assert_eq!(probe, Probe::Busy);
+        assert!(
+            started > 0,
+            "busy probe without foreground progress must record a contention start"
+        );
+
+        // 3. Advancing foreground admissions while held proves handoff and resets contention.
+        held.note_foreground_admission();
+        assert_eq!(
+            watch.step_probe(),
+            (Probe::Busy, 0),
+            "foreground admission progress must clear contention even if next probe is busy"
+        );
+
+        // 4. Holding without further progress restarts contention.
+        let (probe, restarted) = watch.step_probe();
+        assert_eq!(probe, Probe::Busy);
+        assert!(
+            restarted > 0,
+            "stalled holder without progress must re-open contention window"
+        );
+
+        // 5. Releasing the mutex clears contention on the next probe.
         drop(held);
-        std::thread::sleep(Duration::from_millis(30));
-        assert_eq!(shared.contended_milliseconds(), 0);
-        stop.store(true, Ordering::Release);
-        probe.join().unwrap();
+        assert_eq!(watch.step_probe(), (Probe::Free, 0));
+        assert_eq!(observer.contended_milliseconds(), 0);
+
+        watch.stop_and_join().unwrap();
+        let stopped_err = observer
+            .require_healthy()
+            .expect_err("stopped watch must report unhealthy");
+        assert_eq!(stopped_err.kind(), io::ErrorKind::Other);
+        assert!(
+            stopped_err.to_string().contains("stopped unexpectedly"),
+            "{stopped_err}"
+        );
     }
 }

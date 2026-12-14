@@ -321,11 +321,23 @@ fn strip_line_suffix(token: &str) -> &str {
     result
 }
 
+/// Known gitignored build-output trees under tracked `ROOTS` that documentation
+/// legitimately names (`AGENTS.md`: "`static/vite` is gitignored build output,
+/// so a checkout can be complete and still have no servable UI").
+const GITIGNORED_BUILD_OUTPUTS: &[&str] = &["static/vite"];
+
 fn exists(tracked: &BTreeSet<String>, path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    if GITIGNORED_BUILD_OUTPUTS
+        .iter()
+        .any(|dir| trimmed == *dir || trimmed.starts_with(&format!("{dir}/")))
+    {
+        return true;
+    }
     if tracked.contains(path) {
         return true;
     }
-    let prefix = format!("{}/", path.trim_end_matches('/'));
+    let prefix = format!("{trimmed}/");
     tracked.iter().any(|file| file.starts_with(&prefix))
 }
 

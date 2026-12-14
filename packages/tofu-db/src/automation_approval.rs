@@ -284,11 +284,21 @@ mod tests {
         for proof in [Value::Null, json!({"requestId":"forged"})] {
             let mut updated = current.clone();
             updated["steps"]["write"]["approval"] = proof;
-            assert!(validate_progress(&current, &updated).is_err());
+            let error = validate_progress(&current, &updated).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "worker cannot change approval or effect identity"
+            );
         }
         let mut extra = current.clone();
         extra["steps"]["extra"] = json!({"approval":{"requestId":"forged"}});
-        assert!(validate_progress(&current, &extra).is_err());
+        let error = validate_progress(&current, &extra).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "worker cannot add or remove frozen steps"
+        );
     }
 
     #[test]
@@ -298,18 +308,44 @@ mod tests {
         current["steps"]["write"]["status"] = json!("dispatching");
         let mut recovered = current.clone();
         recovered["steps"]["write"]["status"] = json!("reconciliation_required");
-        assert!(validate_progress(&current, &recovered).is_ok());
-        for (field, value) in [
-            ("arguments", json!({"snapshotId":"other"})),
-            ("effectKey", json!("other")),
-            ("approval", Value::Null),
-            ("status", json!("pending")),
-            ("status", json!("waiting_permission")),
-            ("status", json!("skipped")),
+        validate_progress(&current, &recovered).unwrap();
+        for (field, value, expected_message) in [
+            (
+                "arguments",
+                json!({"snapshotId":"other"}),
+                "approved arguments changed",
+            ),
+            (
+                "effectKey",
+                json!("other"),
+                "worker cannot change approval or effect identity",
+            ),
+            (
+                "approval",
+                Value::Null,
+                "worker cannot change approval or effect identity",
+            ),
+            (
+                "status",
+                json!("pending"),
+                "external intent cannot become dispatchable again",
+            ),
+            (
+                "status",
+                json!("waiting_permission"),
+                "external intent cannot become dispatchable again",
+            ),
+            (
+                "status",
+                json!("skipped"),
+                "external intent cannot become dispatchable again",
+            ),
         ] {
             let mut changed = recovered.clone();
             changed["steps"]["write"][field] = value;
-            assert!(validate_progress(&current, &changed).is_err());
+            let error = validate_progress(&current, &changed).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{field}");
+            assert_eq!(error.to_string(), expected_message, "{field}");
         }
     }
 }

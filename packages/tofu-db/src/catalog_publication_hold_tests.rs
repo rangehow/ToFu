@@ -254,7 +254,7 @@ fn spawn_filter_build(
 /// at 11:07:37.9, right after the table).
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore]
+#[ignore = "opt-in catalog publication hold benchmark; set TOFU_DB_CATALOG_HOLD_BENCH_DIR"]
 fn catalog_publication_hold_measurement() {
     let Some(root) = std::env::var_os("TOFU_DB_CATALOG_HOLD_BENCH_DIR") else {
         return;

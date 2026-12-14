@@ -796,6 +796,347 @@ pub fn tool_knowledge_list(
     }
 }
 
+pub fn tool_orchestration_status(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let tenant_id = ctx
+        .client
+        .tenant_id()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    if let Some(run_id) = args
+        .get("run_id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "tenant_id": tenant_id,
+            "run_id": run_id,
+        });
+        return match ctx
+            .client
+            .query("orchestration.run.get", payload.as_object(), None, None)
+        {
+            Ok(val) => ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "found": !val.is_null(),
+                    "run_id": run_id,
+                    "run": val,
+                })
+                .to_string(),
+                is_error: false,
+            },
+            Err(err) => storage_err_run("orchestration_status", err),
+        };
+    }
+    if let Some(orch_id) = args
+        .get("orchestration_id")
+        .or_else(|| args.get("definition_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "tenant_id": tenant_id,
+            "orchestration_id": orch_id,
+        });
+        return match ctx.client.query(
+            "orchestration.definition.get",
+            payload.as_object(),
+            None,
+            None,
+        ) {
+            Ok(val) => ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "found": !val.is_null(),
+                    "orchestration_id": orch_id,
+                    "definition": val,
+                })
+                .to_string(),
+                is_error: false,
+            },
+            Err(err) => storage_err_run("orchestration_status", err),
+        };
+    }
+    if args.get("definition").is_some()
+        || (args.get("nodes").is_some() && args.get("edges").is_some())
+    {
+        let defn = args.get("definition").unwrap_or(args);
+        let inspected = tofu_orchestration::validation::inspect_definition(defn, true);
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "definition_inspection",
+                "inspection": inspected,
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    let owner_payload = json!({
+        "user_id": ctx.owner_user_id,
+        "tenant_id": tenant_id,
+    });
+    let definitions = match ctx.client.query(
+        "orchestration.definition.list",
+        owner_payload.as_object(),
+        None,
+        None,
+    ) {
+        Ok(val) => val,
+        Err(err) => return storage_err_run("orchestration_status", err),
+    };
+    let runs = match ctx.client.query(
+        "orchestration.run.list",
+        owner_payload.as_object(),
+        None,
+        None,
+    ) {
+        Ok(val) => val,
+        Err(err) if err.code == "database_unsupported" => Value::Array(Vec::new()),
+        Err(err) => return storage_err_run("orchestration_status", err),
+    };
+    ToolRun::Finished {
+        output: json!({
+            "ok": true,
+            "definitions": definitions,
+            "runs": runs,
+        })
+        .to_string(),
+        is_error: false,
+    }
+}
+
+pub fn tool_orchestration_run(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let tenant_id = ctx
+        .client
+        .tenant_id()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let orch_id = args
+        .get("orchestration_id")
+        .or_else(|| args.get("definition_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let loaded_row = if args.get("definition").is_none() && args.get("nodes").is_none() {
+        if let Some(ref def_id) = orch_id {
+            let payload = json!({
+                "user_id": ctx.owner_user_id,
+                "tenant_id": tenant_id,
+                "orchestration_id": def_id,
+            });
+            match ctx.client.query(
+                "orchestration.definition.get",
+                payload.as_object(),
+                None,
+                None,
+            ) {
+                Ok(Value::Object(row)) => Some(row),
+                Ok(_) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: orchestration definition {def_id:?} was not found"),
+                        is_error: true,
+                    };
+                }
+                Err(err) => return storage_err_run("orchestration_run", err),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let defn = loaded_row
+        .as_ref()
+        .and_then(|row| row.get("definition"))
+        .or_else(|| args.get("definition"))
+        .unwrap_or(args);
+    let (prepared, verdict) = tofu_orchestration::validation::prepare_definition(defn, true);
+    let valid = verdict
+        .get("ok")
+        .or_else(|| verdict.get("valid"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let plan = prepared
+        .as_ref()
+        .map(tofu_orchestration::graph::compile_plan);
+    let layout = prepared
+        .as_ref()
+        .map(tofu_orchestration::graph::project_definition_layout);
+    if !valid || prepared.is_none() {
+        let errors = verdict.get("errors").cloned().unwrap_or_else(|| json!([]));
+        return ToolRun::Finished {
+            output: format!(
+                "OrchestrationValidationError: orchestration definition is invalid: {errors}"
+            ),
+            is_error: true,
+        };
+    }
+
+    let prepared_defn = prepared.as_ref().unwrap();
+    let initial_phase = tofu_orchestration::validation::initial_phase_for_flow(prepared_defn);
+    let first_role = tofu_orchestration::validation::first_executed_role(prepared_defn);
+    let chat_projection = tofu_orchestration::validation::chat_projection_for_flow(prepared_defn);
+    let save_def = args.get("save").and_then(Value::as_bool).unwrap_or(false);
+    let mut saved_def_id = orch_id.clone();
+    if save_def && loaded_row.is_none() {
+        let def_id = saved_def_id
+            .clone()
+            .unwrap_or_else(|| format!("orch_{}", &ctx.cmd_id("orch-def")[..16]));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let create_payload = json!({
+            "user_id": ctx.owner_user_id,
+            "tenant_id": tenant_id,
+            "orchestration_id": def_id,
+            "definition": prepared_defn,
+            "now_ms": now_ms,
+        });
+        let cmd_id = ctx.cmd_id("orch-def-create");
+        if let Err(err) = ctx.client.command(
+            "orchestration.definition.create",
+            create_payload.as_object(),
+            Some(&cmd_id),
+            None,
+        ) {
+            return storage_err_run("orchestration_run", err);
+        }
+        saved_def_id = Some(def_id);
+    }
+
+    let run_id = args
+        .get("run_id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("run_{}", &ctx.cmd_id("orch-run")[..20]));
+    let adapter_state =
+        tofu_orchestration::runner_policy::adapter_init_state(&run_id, false, chat_projection);
+
+    if args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "run_prepared",
+                "dry_run": true,
+                "persisted": false,
+                "run_id": run_id,
+                "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| prepared_defn.get("name").and_then(Value::as_str))
+        .unwrap_or("");
+    let input = args.get("input").and_then(Value::as_str).unwrap_or("");
+    let run_payload = json!({
+        "user_id": ctx.owner_user_id,
+        "tenant_id": tenant_id,
+        "run_id": run_id,
+        "orch_id": saved_def_id.as_deref().unwrap_or(""),
+        "name": name,
+        "definition": prepared_defn,
+        "input": input,
+        "created_by": "agent_tool",
+    });
+    let cmd_id = ctx.cmd_id("orch-run-create");
+    match ctx.client.command(
+        "orchestration.run.create",
+        run_payload.as_object(),
+        Some(&cmd_id),
+        None,
+    ) {
+        Ok(run) => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "run_prepared",
+                "persisted": true,
+                "run_id": run_id,
+                "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+                "run": run,
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(err) if err.code == "database_unsupported" => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "run_prepared",
+                "persisted": false,
+                "run_id": run_id,
+                "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+                "note": "Validated and compiled plan; durable run creation requires an execution-enabled storage session.",
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(err) => storage_err_run("orchestration_run", err),
+    }
+}
+
 pub fn tool_update_memory(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -3432,8 +3773,9 @@ pub fn tool_update_search_settings(
 }
 
 /// Persist a validated & chunked knowledge document produced by `knowledge_upsert`
-/// into owner-scoped storage (`knowledge.document.create`) so `knowledge_search`
-/// and `knowledge_get` can query it immediately.
+/// into owner-scoped storage (`knowledge.document.create` for new docs or CAS
+/// `knowledge.document.replace` when updating an existing document) so
+/// `knowledge_search` and `knowledge_get` can query it immediately.
 pub fn persist_knowledge_document_upsert(
     ctx: &StorageToolContext<'_>,
     prepared: &Value,
@@ -3463,7 +3805,23 @@ pub fn persist_knowledge_document_upsert(
             .get("search_text")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(content);
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(&json!({
+                    "text": format!("{name} {section} {content}")
+                }))
+                .ok()
+                .and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| content.to_owned())
+            });
         storage_chunks.push(json!({
             "ordinal": idx,
             "section": section,
@@ -3473,35 +3831,75 @@ pub fn persist_knowledge_document_upsert(
             "assets": [],
         }));
     }
-    let stored_name = format!("{doc_id}.txt");
-    let payload = json!({
+
+    let lookup = json!({
         "user_id": ctx.owner_user_id,
         "document_id": doc_id,
-        "document": {
-            "id": doc_id,
-            "sha256": sha256,
-            "name": name,
-            "stored_name": stored_name,
-            "kind": kind,
-            "size_bytes": size_bytes,
-            "method": "knowledge_upsert",
-            "warnings_json": "[]",
-            "text_chars": text_chars,
-            "chunk_count": storage_chunks.len(),
-            "pages": 0,
-            "scope": scope,
-            "media_metadata_json": "{}",
-            "created_at": now_s,
-            "updated_at": now_s,
-            "chunks": storage_chunks,
-            "assets": [],
-        }
     });
-    let cmd_id = ctx.cmd_id("knowledge-upsert");
-    ctx.client.command(
-        "knowledge.document.create",
-        payload.as_object(),
-        Some(&cmd_id),
-        None,
-    )
+    let existing = match ctx
+        .client
+        .query("knowledge.document.get", lookup.as_object(), None, None)
+    {
+        Ok(Value::Object(map)) => Some(map),
+        Ok(_) => None,
+        Err(err) => return Err(err),
+    };
+
+    let created_at = existing
+        .as_ref()
+        .and_then(|m| m.get("created_at").and_then(Value::as_f64))
+        .unwrap_or(now_s);
+    let stored_name = format!("{doc_id}.txt");
+    let document = json!({
+        "id": doc_id,
+        "sha256": sha256,
+        "name": name,
+        "stored_name": stored_name,
+        "kind": kind,
+        "size_bytes": size_bytes,
+        "method": "knowledge_upsert",
+        "warnings_json": "[]",
+        "text_chars": text_chars,
+        "chunk_count": storage_chunks.len(),
+        "pages": 0,
+        "scope": scope,
+        "media_metadata_json": "{}",
+        "created_at": created_at,
+        "updated_at": now_s,
+        "chunks": storage_chunks,
+        "assets": [],
+    });
+
+    if let Some(existing_map) = existing {
+        let expected_updated_at = existing_map
+            .get("updated_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(created_at);
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "document_id": doc_id,
+            "expected_updated_at": expected_updated_at,
+            "document": document,
+        });
+        let cmd_id = ctx.cmd_id("knowledge-replace");
+        ctx.client.command(
+            "knowledge.document.replace",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
+    } else {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "document_id": doc_id,
+            "document": document,
+        });
+        let cmd_id = ctx.cmd_id("knowledge-upsert");
+        ctx.client.command(
+            "knowledge.document.create",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
+    }
 }

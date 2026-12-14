@@ -7,7 +7,6 @@ use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,13 +38,15 @@ pub(crate) fn now_seconds() -> f64 {
 }
 
 /// Cryptographically secure random lowercase hex string (`2 * byte_len` chars)
-/// sourced directly from the OS CSPRNG (`/dev/urandom`).
+/// sourced directly from the process-cached OS CSPRNG (`ring::rand::SystemRandom`),
+/// avoiding per-call `/dev/urandom` open/read/close syscalls.
 pub(crate) fn random_hex(byte_len: usize) -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    static RNG: OnceLock<SystemRandom> = OnceLock::new();
     let mut bytes = vec![0u8; byte_len];
-    let mut file = std::fs::File::open("/dev/urandom")
-        .map_err(|error| format!("CSPRNG unavailable: {error}"))?;
-    file.read_exact(&mut bytes)
-        .map_err(|error| format!("CSPRNG read failed: {error}"))?;
+    RNG.get_or_init(SystemRandom::new)
+        .fill(&mut bytes)
+        .map_err(|_| "CSPRNG read failed".to_owned())?;
     Ok(hex::encode(bytes))
 }
 

@@ -20,11 +20,13 @@ use crate::auth::AuthContext;
 use crate::routes::oauth_accounts::TURN_USAGE_BATCH_SIZE;
 use crate::routes::{
     civil_from_unix_secs, local_now, local_utc_offset_seconds, pricing, query_param,
-    require_owner_id, unix_secs_from_civil, v4_bad_request, v4_conditional_read_response,
-    v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes, RouteStorageError,
+    require_owner_id, sha256_hex, unix_secs_from_civil, v4_bad_request,
+    v4_conditional_read_response, v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes,
+    RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -33,47 +35,108 @@ use tofu_oauth::account_usage::MAX_CONVERSATIONS;
 const PAYROLL_CONTRACT: &str = "tofu.office-payroll/v1";
 const PERSONAL_DEPARTMENT_KEY: &str = "__personal__";
 
+/// Durable exact-invalidation daily cost & payroll projection namespace shared
+/// by `/api/v4/router/office/payroll` and `/api/v4/daily-report/calendar/*`
+/// across TofuDB, SQLite, and PostgreSQL (`record.get` / `record.put` / `record.list`).
+pub(in crate::routes) const PAYROLL_DAY_PROJECTION_NAMESPACE: &str =
+    "office.payroll.day_projection.v1";
+
+/// Existing storage protocol document limit (`MAX_LEGACY_DOCUMENT_BYTES` in
+/// `contracts/tofudb_ir_v1.json`: 8 MiB).
+const MAX_PERSISTED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
+const PROJECTION_SCHEMA_VERSION: u32 = 1;
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RevisionStamp {
-    rev: u64,
-    updated_at: i64,
-    usd_to_cny_bits: u64,
+pub(in crate::routes) struct RevisionStamp {
+    pub(in crate::routes) rev: u64,
+    pub(in crate::routes) updated_at: i64,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ModelTotals {
-    cost_cny: f64,
-    cost_usd: f64,
-    tokens: i64,
-    rounds: i64,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(in crate::routes) struct ModelTotals {
+    #[serde(rename = "cc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cost_cny: f64,
+    #[serde(rename = "cu", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cost_usd: f64,
+    #[serde(rename = "tk", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) tokens: i64,
+    #[serde(rename = "ar", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) rounds: i64,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ConvDayTotals {
-    cost_cny: f64,
-    cost_usd: f64,
-    cache_savings_cny: f64,
-    cache_savings_usd: f64,
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    thinking_tokens: i64,
-    turns: i64,
-    api_rounds: i64,
-    models: BTreeMap<String, ModelTotals>,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(in crate::routes) struct ConvDayTotals {
+    #[serde(rename = "cc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cost_cny: f64,
+    #[serde(rename = "cu", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cost_usd: f64,
+    #[serde(rename = "sc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cache_savings_cny: f64,
+    #[serde(rename = "su", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cache_savings_usd: f64,
+    #[serde(rename = "in", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) input_tokens: i64,
+    #[serde(rename = "out", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) output_tokens: i64,
+    #[serde(rename = "cr", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) cache_read_tokens: i64,
+    #[serde(rename = "cw", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) cache_write_tokens: i64,
+    #[serde(rename = "cw1", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) cache_write_1h_tokens: i64,
+    #[serde(rename = "th", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) thinking_tokens: i64,
+    #[serde(rename = "tu", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) turns: i64,
+    #[serde(rename = "ar", default, skip_serializing_if = "is_zero_i64")]
+    pub(in crate::routes) api_rounds: i64,
+    #[serde(rename = "ic", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) input_cost_cny: f64,
+    #[serde(rename = "oc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) output_cost_cny: f64,
+    #[serde(rename = "crc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cache_read_cost_cny: f64,
+    #[serde(rename = "cwc", default, skip_serializing_if = "is_zero_f64")]
+    pub(in crate::routes) cache_write_cost_cny: f64,
+    #[serde(rename = "fb", default, skip_serializing_if = "is_false")]
+    pub(in crate::routes) used_fallback_rates: bool,
+    #[serde(rename = "m", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::routes) models: BTreeMap<String, ModelTotals>,
 }
 
 impl ConvDayTotals {
-    fn total_tokens(&self) -> i64 {
+    pub(in crate::routes) fn total_tokens(&self) -> i64 {
         self.input_tokens
             .saturating_add(self.output_tokens)
             .saturating_add(self.cache_read_tokens)
             .saturating_add(self.cache_write_tokens)
     }
 
-    fn is_empty(&self) -> bool {
-        self.turns == 0 && self.api_rounds == 0 && self.total_tokens() == 0 && self.cost_cny <= 0.0
+    pub(in crate::routes) fn component_cost_cny(&self) -> f64 {
+        self.input_cost_cny
+            + self.output_cost_cny
+            + self.cache_read_cost_cny
+            + self.cache_write_cost_cny
+    }
+
+    pub(in crate::routes) fn is_empty(&self) -> bool {
+        self.turns == 0
+            && self.api_rounds == 0
+            && self.total_tokens() == 0
+            && self.cost_cny <= 0.0
+            && self.component_cost_cny() <= 0.0
     }
 
     fn primary_model(&self) -> String {
@@ -90,11 +153,182 @@ impl ConvDayTotals {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(in crate::routes) struct PersistedConvEntry {
+    pub(in crate::routes) r: u64,
+    pub(in crate::routes) u: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::routes) t: Option<ConvDayTotals>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(in crate::routes) struct PersistedDayProjection {
+    pub(in crate::routes) v: u32,
+    #[serde(rename = "ownerId")]
+    pub(in crate::routes) owner_id: i64,
+    pub(in crate::routes) date: String,
+    #[serde(rename = "dayStartMs")]
+    pub(in crate::routes) day_start_ms: i64,
+    #[serde(rename = "dayEndMs")]
+    pub(in crate::routes) day_end_ms: i64,
+    #[serde(rename = "pricingHash")]
+    pub(in crate::routes) pricing_hash: String,
+    #[serde(default)]
+    pub(in crate::routes) entries: BTreeMap<String, PersistedConvEntry>,
+}
+
+impl PersistedDayProjection {
+    pub(in crate::routes) fn matches_scope(
+        &self,
+        owner_id: i64,
+        date: &str,
+        day_start_ms: i64,
+        day_end_ms: i64,
+        pricing_hash: &str,
+    ) -> bool {
+        self.v == PROJECTION_SCHEMA_VERSION
+            && self.owner_id == owner_id
+            && self.date == date
+            && self.day_start_ms == day_start_ms
+            && self.day_end_ms == day_end_ms
+            && self.pricing_hash == pricing_hash
+    }
+}
+
+pub(in crate::routes) fn day_projection_key(owner_id: i64, date_str: &str) -> String {
+    format!("{owner_id}:{date_str}")
+}
+
+/// Fetch one persisted daily projection record and its storage version (`0` if absent).
+/// Returns `None` only when storage itself returned an error so callers can
+/// degrade gracefully without attempting blind writes.
+pub(in crate::routes) async fn load_persisted_day_projection(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    date_str: &str,
+) -> Option<(i64, Option<PersistedDayProjection>)> {
+    let key = day_projection_key(owner_id, date_str);
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAYROLL_DAY_PROJECTION_NAMESPACE.to_owned()),
+    );
+    payload.insert("key".to_owned(), Value::String(key));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    match routes.query("record.get", payload).await {
+        Ok(Value::Null) => Some((0, None)),
+        Ok(Value::Object(row)) => {
+            let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+            let parsed = row
+                .get("value")
+                .and_then(|v| serde_json::from_value::<PersistedDayProjection>(v.clone()).ok());
+            Some((version, parsed))
+        }
+        Ok(_) => Some((0, None)),
+        Err(_) => None,
+    }
+}
+
+/// Load all persisted daily projections for `(owner_id, year, month)` in one
+/// `record.list` prefix query. Returns `(day_num -> (version, Option<PersistedDayProjection>))`.
+pub(in crate::routes) async fn list_month_day_projections(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    year: i32,
+    month: u32,
+) -> Option<BTreeMap<u32, (i64, Option<PersistedDayProjection>)>> {
+    let prefix = format!("{owner_id}:{year:04}-{month:02}-");
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAYROLL_DAY_PROJECTION_NAMESPACE.to_owned()),
+    );
+    payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+    payload.insert("limit".to_owned(), Value::from(64));
+    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let raw = routes.query("record.list", payload).await.ok()?;
+    let rows = match raw {
+        Value::Array(items) => items,
+        Value::Null => return Some(BTreeMap::new()),
+        _ => return Some(BTreeMap::new()),
+    };
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let Some(key) = row.get("key").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(day_str) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(day) = day_str.parse::<u32>() else {
+            continue;
+        };
+        if !(1..=31).contains(&day) {
+            continue;
+        }
+        let version = row.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let parsed = row
+            .get("value")
+            .and_then(|v| serde_json::from_value::<PersistedDayProjection>(v.clone()).ok());
+        out.insert(day, (version, parsed));
+    }
+    Some(out)
+}
+
+/// Persist a validated daily projection via `record.put` with CAS `expected_version`.
+/// Skips silently if encoded JSON exceeds `MAX_LEGACY_DOCUMENT_BYTES` (8 MiB)
+/// and ignores `database_conflict` cleanly since the next read reconciles stamps.
+pub(in crate::routes) async fn save_persisted_day_projection(
+    routes: &NativeRoutes,
+    doc: &PersistedDayProjection,
+    expected_version: i64,
+) -> Option<i64> {
+    let encoded_bytes = serde_json::to_vec(doc).ok()?;
+    if encoded_bytes.len() > MAX_PERSISTED_PROJECTION_BYTES {
+        return None;
+    }
+    let value = serde_json::to_value(doc).ok()?;
+    let key = day_projection_key(doc.owner_id, &doc.date);
+    let digest = &sha256_hex(&encoded_bytes)[..16];
+    let cmd_id = format!("payroll-proj:{key}:{expected_version}:{digest}");
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAYROLL_DAY_PROJECTION_NAMESPACE.to_owned()),
+    );
+    put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert("user_id".to_owned(), Value::from(doc.owner_id));
+    put_payload.insert("value".to_owned(), value);
+    put_payload.insert("expected_version".to_owned(), Value::from(expected_version));
+    match routes
+        .command("record.put", put_payload, Some(cmd_id))
+        .await
+    {
+        Ok(stored) => stored
+            .get("version")
+            .and_then(Value::as_i64)
+            .or(Some(expected_version + 1)),
+        Err(_) => None,
+    }
+}
+
+#[derive(Default)]
+struct DayCacheState {
+    pricing_hash: String,
+    day_start_ms: i64,
+    day_end_ms: i64,
+    hydrated: bool,
+    had_persisted_record: bool,
+    persisted_version: Option<i64>,
+    entries: HashMap<String, (RevisionStamp, ConvDayTotals)>,
+}
+
 #[derive(Default)]
 struct OwnerPayrollState {
     /// Cached per-conversation daily totals for the active local date and the
     /// most recently inspected historical date (if different).
-    by_date: HashMap<String, HashMap<String, (RevisionStamp, ConvDayTotals)>>,
+    by_date: HashMap<String, DayCacheState>,
 }
 
 /// Instance-scoped exact-invalidation cache + per-owner single-flight gate for
@@ -200,35 +434,48 @@ fn cache_hit_rate(input_tokens: i64, cache_read_tokens: i64, cache_write_tokens:
     }
 }
 
-fn extract_revision_stamp(row: &Value, usd_to_cny: f64) -> Option<RevisionStamp> {
+pub(in crate::routes) fn extract_revision_stamp(row: &Value) -> Option<RevisionStamp> {
     let meta = row.get("metadata").and_then(Value::as_object);
     let rev = row
         .get("rev")
         .or_else(|| row.get("revision"))
         .or_else(|| meta.and_then(|m| m.get("rev").or_else(|| m.get("revision"))))
-        .and_then(Value::as_u64)
-        .filter(|&r| r > 0)?;
+        .and_then(Value::as_u64)?;
     let updated_at = row
         .get("updatedAt")
         .or_else(|| row.get("updated_at"))
         .or_else(|| meta.and_then(|m| m.get("updatedAt").or_else(|| m.get("updated_at"))))
         .and_then(Value::as_i64)
         .filter(|&ts| ts > 0)?;
-    Some(RevisionStamp {
-        rev,
-        updated_at,
-        usd_to_cny_bits: usd_to_cny.to_bits(),
-    })
+    Some(RevisionStamp { rev, updated_at })
 }
 
-fn row_is_provably_empty(row: &Value) -> bool {
+pub(in crate::routes) fn row_is_provably_empty(row: &Value) -> bool {
     let meta = row.get("metadata").and_then(Value::as_object);
     let count = row
-        .get("msgCount")
+        .get("msg_count")
+        .or_else(|| row.get("msgCount"))
         .or_else(|| row.get("message_count"))
-        .or_else(|| meta.and_then(|m| m.get("msgCount").or_else(|| m.get("message_count"))))
+        .or_else(|| {
+            meta.and_then(|m| {
+                m.get("msg_count")
+                    .or_else(|| m.get("msgCount"))
+                    .or_else(|| m.get("message_count"))
+            })
+        })
         .and_then(Value::as_u64);
     count == Some(0)
+}
+
+pub(in crate::routes) fn resolve_legacy_preset_model(raw: &str) -> &str {
+    match raw {
+        "qwen" | "low" => "qwen3.5-plus",
+        "gemini" | "gemini_flash" => "gemini-3-flash-preview",
+        "minimax" => "MiniMax-M2.7",
+        "doubao" => "Doubao-Seed-2.0-pro",
+        "opus" | "medium" | "high" | "xhigh" | "max" => "aws.claude-opus-4.7",
+        other => other,
+    }
 }
 
 fn non_empty_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
@@ -275,16 +522,27 @@ fn json_i64(val: Option<&Value>) -> i64 {
     }
 }
 
-fn add_priced_cost(totals: &mut ConvDayTotals, model: &str, cost_obj: &Map<String, Value>) {
-    let cost_cny = json_f64(cost_obj.get("costCny")).max(0.0);
-    let cost_usd = json_f64(cost_obj.get("costUsd")).max(0.0);
-    let cache_savings_cny = json_f64(cost_obj.get("cacheSavingsCny")).max(0.0);
-    let cache_savings_usd = json_f64(cost_obj.get("cacheSavingsUsd")).max(0.0);
-    let inp = json_i64(cost_obj.get("inputTokens"));
-    let out = json_i64(cost_obj.get("outputTokens"));
-    let cw = json_i64(cost_obj.get("cacheWriteTokens"));
-    let cr = json_i64(cost_obj.get("cacheReadTokens"));
-    let think = json_i64(cost_obj.get("thinkingTokens"));
+pub(in crate::routes) fn add_priced_cost_struct(
+    totals: &mut ConvDayTotals,
+    model: &str,
+    c: &pricing::ComputedCost,
+) {
+    let cost_cny = c.cost_cny.max(0.0);
+    let cost_usd = c.cost_usd.max(0.0);
+    let cache_savings_cny = c.cache_savings_cny.max(0.0);
+    let cache_savings_usd = c.cache_savings_usd.max(0.0);
+    let inp = c.input_tokens.max(0);
+    let out = c.output_tokens.max(0);
+    let cw = c.cache_write_tokens.max(0);
+    let cw1 = c.cache_write_1h_tokens.max(0);
+    let cr = c.cache_read_tokens.max(0);
+    let think = c.thinking_tokens.max(0);
+
+    let in_cny = c.input_cost_cny.max(0.0);
+    let out_cny = c.output_cost_cny.max(0.0);
+    let cr_cny = c.cache_read_cost_cny.max(0.0);
+    let cw_cny = c.cache_write_cost_cny.max(0.0);
+    let comp = in_cny + out_cny + cr_cny + cw_cny;
 
     totals.cost_cny += cost_cny;
     totals.cost_usd += cost_usd;
@@ -293,9 +551,21 @@ fn add_priced_cost(totals: &mut ConvDayTotals, model: &str, cost_obj: &Map<Strin
     totals.input_tokens = totals.input_tokens.saturating_add(inp);
     totals.output_tokens = totals.output_tokens.saturating_add(out);
     totals.cache_write_tokens = totals.cache_write_tokens.saturating_add(cw);
+    totals.cache_write_1h_tokens = totals.cache_write_1h_tokens.saturating_add(cw1);
     totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(cr);
     totals.thinking_tokens = totals.thinking_tokens.saturating_add(think);
     totals.api_rounds = totals.api_rounds.saturating_add(1);
+    if comp > 0.0 {
+        totals.input_cost_cny += in_cny;
+        totals.output_cost_cny += out_cny;
+        totals.cache_read_cost_cny += cr_cny;
+        totals.cache_write_cost_cny += cw_cny;
+    } else if cost_cny > 0.0 {
+        totals.input_cost_cny += cost_cny;
+    }
+    if c.pricing_source == "default_estimate" {
+        totals.used_fallback_rates = true;
+    }
 
     let model_key = if model.is_empty() { "unknown" } else { model };
     let entry = totals.models.entry(model_key.to_owned()).or_default();
@@ -309,7 +579,7 @@ fn add_priced_cost(totals: &mut ConvDayTotals, model: &str, cost_obj: &Map<Strin
     entry.rounds = entry.rounds.saturating_add(1);
 }
 
-fn add_fallback_recorded_cost(
+pub(in crate::routes) fn add_fallback_recorded_cost(
     totals: &mut ConvDayTotals,
     model: &str,
     recorded: &Map<String, Value>,
@@ -332,6 +602,12 @@ fn add_fallback_recorded_cost(
     }
     let cache_savings_cny = json_f64(recorded.get("cacheSavingsCny")).max(0.0);
     let cache_savings_usd = json_f64(recorded.get("cacheSavingsUsd")).max(0.0);
+    let in_cny = json_f64(recorded.get("inputCostCny")).max(0.0);
+    let out_cny = json_f64(recorded.get("outputCostCny")).max(0.0);
+    let cr_cny = json_f64(recorded.get("cacheReadCostCny")).max(0.0);
+    let cw_cny = json_f64(recorded.get("cacheWriteCostCny")).max(0.0);
+    let comp = in_cny + out_cny + cr_cny + cw_cny;
+
     totals.cost_cny += cost_cny;
     totals.cost_usd += cost_usd;
     totals.cache_savings_cny += cache_savings_cny;
@@ -342,6 +618,14 @@ fn add_fallback_recorded_cost(
     totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(cr);
     totals.thinking_tokens = totals.thinking_tokens.saturating_add(think);
     totals.api_rounds = totals.api_rounds.saturating_add(1);
+    if comp > 0.0 {
+        totals.input_cost_cny += in_cny;
+        totals.output_cost_cny += out_cny;
+        totals.cache_read_cost_cny += cr_cny;
+        totals.cache_write_cost_cny += cw_cny;
+    } else if cost_cny > 0.0 {
+        totals.input_cost_cny += cost_cny;
+    }
 
     let model_key = if model.is_empty() { "unknown" } else { model };
     let entry = totals.models.entry(model_key.to_owned()).or_default();
@@ -360,6 +644,7 @@ fn add_fallback_recorded_cost(
 /// without double-counting turns that carry per-round `apiRounds` receipts.
 fn compile_turns_day_cost(
     turns: &[Value],
+    conv_fallback_model: &str,
     pricing_data: &Map<String, Value>,
     usd_to_cny: f64,
 ) -> ConvDayTotals {
@@ -368,7 +653,9 @@ fn compile_turns_day_cost(
         let Some(turn_obj) = turn.as_object() else {
             continue;
         };
-        let turn_model = non_empty_str(turn_obj, &["model", "preset"]).unwrap_or("");
+        let turn_model = resolve_legacy_preset_model(
+            non_empty_str(turn_obj, &["model", "preset"]).unwrap_or(conv_fallback_model),
+        );
         let turn_provider = non_empty_str(turn_obj, &["providerId", "provider_id"]);
         let mut turn_counted = false;
 
@@ -377,16 +664,20 @@ fn compile_turns_day_cost(
                 let Some(round_obj) = round.as_object() else {
                     continue;
                 };
-                let model = non_empty_str(round_obj, &["model"]).unwrap_or(turn_model);
+                let model = resolve_legacy_preset_model(
+                    non_empty_str(round_obj, &["model"]).unwrap_or(turn_model),
+                );
                 let provider =
                     non_empty_str(round_obj, &["providerId", "provider_id"]).or(turn_provider);
                 let priced = round_obj
                     .get("usage")
                     .and_then(Value::as_object)
                     .filter(|u| !u.is_empty())
-                    .and_then(|usage| pricing::compute_cost(usage, model, provider, pricing_data));
-                if let Some(Value::Object(cost_obj)) = priced {
-                    add_priced_cost(&mut totals, model, &cost_obj);
+                    .and_then(|usage| {
+                        pricing::compute_cost_struct(usage, model, provider, pricing_data)
+                    });
+                if let Some(cost) = priced {
+                    add_priced_cost_struct(&mut totals, model, &cost);
                     turn_counted = true;
                 } else if let Some(recorded) = round_obj.get("cost").and_then(Value::as_object) {
                     if add_fallback_recorded_cost(&mut totals, model, recorded, usd_to_cny) {
@@ -402,10 +693,10 @@ fn compile_turns_day_cost(
                 .and_then(Value::as_object)
                 .filter(|u| !u.is_empty())
             {
-                if let Some(Value::Object(cost_obj)) =
-                    pricing::compute_cost(usage, turn_model, turn_provider, pricing_data)
+                if let Some(cost) =
+                    pricing::compute_cost_struct(usage, turn_model, turn_provider, pricing_data)
                 {
-                    add_priced_cost(&mut totals, turn_model, &cost_obj);
+                    add_priced_cost_struct(&mut totals, turn_model, &cost);
                     turn_counted = true;
                 }
             }
@@ -679,20 +970,6 @@ async fn read_office_payroll(
     let day_start_ms = local_midnight_ms(y, m, d);
     let day_end_ms = local_midnight_ms(ny, nm, nd);
 
-    let (pricing_data, bindings) = tokio::join!(
-        pricing::load_pricing_data(routes),
-        load_binding_directory(routes, owner_id),
-    );
-    let bindings = bindings?;
-    let usd_to_cny = pricing_data
-        .get("usdToCny")
-        .and_then(Value::as_f64)
-        .filter(|&v| v > 0.0 && v.is_finite())
-        .unwrap_or(pricing::DEFAULT_USD_CNY_RATE);
-
-    let gate = routes.office_payroll_cache.owner_gate(owner_id);
-    let mut cache = gate.lock().await;
-
     let list_payload = Map::from_iter([
         ("user_id".to_owned(), json!(owner_id)),
         ("updated_at_gte".to_owned(), json!(day_start_ms)),
@@ -701,11 +978,46 @@ async fn read_office_payroll(
         ("include_messages".to_owned(), json!(false)),
         (
             "settings_keys".to_owned(),
-            json!(["projectPath", "projectPaths", "coordinatorId", "folderId"]),
+            json!([
+                "projectPath",
+                "projectPaths",
+                "coordinatorId",
+                "folderId",
+                "model",
+                "preset"
+            ]),
         ),
         ("limit".to_owned(), json!(MAX_CONVERSATIONS)),
     ]);
-    let list_result = routes.query("conversation.list", list_payload).await?;
+
+    let gate = routes.office_payroll_cache.owner_gate(owner_id);
+    let mut cache = gate.lock().await;
+    let need_hydrate = cache
+        .by_date
+        .get(date_str)
+        .is_none_or(|state| !state.hydrated);
+
+    let (pricing_data, bindings_res, list_res, persisted_res) = tokio::join!(
+        pricing::load_pricing_data(routes),
+        load_binding_directory(routes, owner_id),
+        routes.query("conversation.list", list_payload),
+        async {
+            if need_hydrate {
+                load_persisted_day_projection(routes, owner_id, date_str).await
+            } else {
+                None
+            }
+        },
+    );
+    let bindings = bindings_res?;
+    let list_result = list_res?;
+    let usd_to_cny = pricing_data
+        .get("usdToCny")
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0 && v.is_finite())
+        .unwrap_or(pricing::DEFAULT_USD_CNY_RATE);
+    let pricing_hash = pricing::pricing_config_hash(&pricing_data);
+
     let rows = match &list_result {
         Value::Array(rows) => rows.as_slice(),
         Value::Object(obj) => obj
@@ -724,25 +1036,77 @@ async fn read_office_payroll(
         .retain(|key, _| key == today_str || key == date_str);
     let date_cache = cache.by_date.entry(date_str.to_owned()).or_default();
 
+    // Hydrate in-memory date cache from durable record on cold in-memory date miss.
+    if need_hydrate {
+        date_cache.entries.clear();
+        date_cache.pricing_hash = pricing_hash.clone();
+        date_cache.day_start_ms = day_start_ms;
+        date_cache.day_end_ms = day_end_ms;
+        date_cache.had_persisted_record = false;
+        date_cache.persisted_version = None;
+        if let Some((ver, maybe_doc)) = persisted_res {
+            date_cache.persisted_version = Some(ver);
+            if let Some(doc) = maybe_doc {
+                if doc.matches_scope(owner_id, date_str, day_start_ms, day_end_ms, &pricing_hash) {
+                    date_cache.had_persisted_record = true;
+                    for (conv_id, entry) in doc.entries {
+                        let stamp = RevisionStamp {
+                            rev: entry.r,
+                            updated_at: entry.u,
+                        };
+                        date_cache
+                            .entries
+                            .insert(conv_id, (stamp, entry.t.unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        date_cache.hydrated = true;
+    } else if date_cache.pricing_hash != pricing_hash
+        || date_cache.day_start_ms != day_start_ms
+        || date_cache.day_end_ms != day_end_ms
+    {
+        date_cache.entries.clear();
+        date_cache.pricing_hash = pricing_hash.clone();
+        date_cache.day_start_ms = day_start_ms;
+        date_cache.day_end_ms = day_end_ms;
+        date_cache.had_persisted_record = false;
+    }
+
     let mut live_ids = HashSet::with_capacity(rows.len());
     let mut resolved: Vec<(ConvAttribution, ConvDayTotals)> = Vec::new();
-    let mut misses: Vec<(ConvAttribution, Option<RevisionStamp>, Map<String, Value>)> = Vec::new();
+    let mut misses: Vec<(
+        ConvAttribution,
+        Option<RevisionStamp>,
+        String,
+        Map<String, Value>,
+    )> = Vec::new();
+    let mut any_entry_changed = false;
 
     for row in rows {
         let Some(attr) = attribute_conversation(row, &bindings) else {
             continue;
         };
         live_ids.insert(attr.conv_id.clone());
-        let stamp = extract_revision_stamp(row, usd_to_cny);
+        let stamp = extract_revision_stamp(row);
 
         if row_is_provably_empty(row) {
             if let Some(stamp) = stamp {
-                date_cache.insert(attr.conv_id.clone(), (stamp, ConvDayTotals::default()));
+                let already_cached = date_cache
+                    .entries
+                    .get(&attr.conv_id)
+                    .is_some_and(|(s, t)| *s == stamp && t.is_empty());
+                if !already_cached {
+                    date_cache
+                        .entries
+                        .insert(attr.conv_id.clone(), (stamp, ConvDayTotals::default()));
+                    any_entry_changed = true;
+                }
             }
             continue;
         }
         if let Some(stamp) = stamp {
-            if let Some((cached_stamp, cached_totals)) = date_cache.get(&attr.conv_id) {
+            if let Some((cached_stamp, cached_totals)) = date_cache.entries.get(&attr.conv_id) {
                 if *cached_stamp == stamp {
                     if !cached_totals.is_empty() {
                         resolved.push((attr, cached_totals.clone()));
@@ -752,6 +1116,15 @@ async fn read_office_payroll(
             }
         }
 
+        let settings = row
+            .get("metadata")
+            .and_then(|m| m.get("settings"))
+            .or_else(|| row.get("settings"))
+            .and_then(Value::as_object);
+        let fallback_model = settings
+            .and_then(|s| non_empty_str(s, &["model", "preset"]))
+            .unwrap_or("")
+            .to_owned();
         let req = Map::from_iter([
             ("user_id".to_owned(), json!(owner_id)),
             ("conv_id".to_owned(), json!(attr.conv_id)),
@@ -759,26 +1132,40 @@ async fn read_office_payroll(
             ("timestamp_lt".to_owned(), json!(day_end_ms)),
             ("title_fallback_characters".to_owned(), json!(0)),
         ]);
-        misses.push((attr, stamp, req));
+        misses.push((attr, stamp, fallback_model, req));
     }
 
-    date_cache.retain(|id, _| live_ids.contains(id));
+    let before_prune = date_cache.entries.len();
+    date_cache.entries.retain(|id, _| live_ids.contains(id));
+    let any_pruned = date_cache.entries.len() != before_prune;
+    let any_miss = !misses.is_empty();
 
     let mut partial = false;
     for chunk in misses.chunks(TURN_USAGE_BATCH_SIZE) {
         let payloads: Vec<Map<String, Value>> =
-            chunk.iter().map(|(_, _, req)| req.clone()).collect();
+            chunk.iter().map(|(_, _, _, req)| req.clone()).collect();
         match routes.query_many("conversation.turn_usage", payloads).await {
             Ok(projections) => {
-                for ((attr, stamp, _), projection) in chunk.iter().zip(projections) {
+                for ((attr, stamp, fallback_model, _), projection) in chunk.iter().zip(projections)
+                {
+                    let proj_settings = projection
+                        .pointer("/metadata/settings")
+                        .and_then(Value::as_object);
+                    let conv_model = proj_settings
+                        .and_then(|s| non_empty_str(s, &["model", "preset"]))
+                        .unwrap_or(fallback_model.as_str());
                     let turns = projection
                         .get("turns")
                         .and_then(Value::as_array)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    let totals = compile_turns_day_cost(turns, &pricing_data, usd_to_cny);
+                    let totals =
+                        compile_turns_day_cost(turns, conv_model, &pricing_data, usd_to_cny);
                     if let Some(stamp) = stamp {
-                        date_cache.insert(attr.conv_id.clone(), (*stamp, totals.clone()));
+                        date_cache
+                            .entries
+                            .insert(attr.conv_id.clone(), (*stamp, totals.clone()));
+                        any_entry_changed = true;
                     }
                     if !totals.is_empty() {
                         resolved.push((
@@ -804,6 +1191,42 @@ async fn read_office_payroll(
                 break;
             }
             Err(err) => return Err(err),
+        }
+    }
+
+    // Persist exact-invalidation daily projection to durable storage when complete
+    // and anything changed or no durable projection existed yet.
+    if !partial && (any_miss || any_entry_changed || any_pruned || !date_cache.had_persisted_record)
+    {
+        if let Some(expected_ver) = date_cache.persisted_version {
+            let entries: BTreeMap<String, PersistedConvEntry> = date_cache
+                .entries
+                .iter()
+                .map(|(cid, (stamp, totals))| {
+                    let t = (!totals.is_empty()).then(|| totals.clone());
+                    (
+                        cid.clone(),
+                        PersistedConvEntry {
+                            r: stamp.rev,
+                            u: stamp.updated_at,
+                            t,
+                        },
+                    )
+                })
+                .collect();
+            let doc = PersistedDayProjection {
+                v: PROJECTION_SCHEMA_VERSION,
+                owner_id,
+                date: date_str.to_owned(),
+                day_start_ms,
+                day_end_ms,
+                pricing_hash,
+                entries,
+            };
+            if let Some(new_ver) = save_persisted_day_projection(routes, &doc, expected_ver).await {
+                date_cache.persisted_version = Some(new_ver);
+                date_cache.had_persisted_record = true;
+            }
         }
     }
 
@@ -1056,7 +1479,7 @@ mod tests {
                 }
             }),
         ];
-        let totals = compile_turns_day_cost(&turns, &pricing, 7.0);
+        let totals = compile_turns_day_cost(&turns, "", &pricing, 7.0);
         assert_eq!(totals.turns, 2);
         assert_eq!(totals.api_rounds, 3);
         assert_eq!(totals.input_tokens, 1_003_000);
@@ -1113,5 +1536,279 @@ mod tests {
         assert_eq!(personal.dept_kind, "personal");
         assert_eq!(personal.dept_key, PERSONAL_DEPARTMENT_KEY);
         assert!(personal.coordinator_id.is_none());
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn bench_p2_office_payroll_500_convs() {
+        use crate::routes::ApiStoragePort;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        struct BenchPayrollStore {
+            records: Mutex<HashMap<(String, String), (i64, Value)>>,
+            turn_usage_items: AtomicUsize,
+            rpc_round_trips: AtomicUsize,
+            bumped_rev: Mutex<u64>,
+            convs: Vec<Value>,
+        }
+
+        impl BenchPayrollStore {
+            fn new() -> Arc<Self> {
+                let mut convs = Vec::with_capacity(500);
+                let base_ts = local_midnight_ms(2026, 12, 13) + 3_600_000;
+                for i in 0..500usize {
+                    // 150 empty (msg_count == 0), 150 rev == 0, 200 rev >= 1
+                    let (msg_count, rev) = if i < 150 {
+                        (0u64, 1u64)
+                    } else if i < 300 {
+                        (4u64, 0u64)
+                    } else {
+                        (6u64, 5u64)
+                    };
+                    let settings = if i % 4 == 0 {
+                        json!({"projectPath": "/workspace/tofu"})
+                    } else if i % 4 == 1 {
+                        json!({"coordinatorId": "lead-tofu", "projectPath": "/workspace/tofu"})
+                    } else {
+                        json!({})
+                    };
+                    convs.push(json!({
+                        "id": format!("conv-{i:04}"),
+                        "title": format!("Task {i}"),
+                        "rev": rev,
+                        "updated_at": base_ts + (i as i64) * 1000,
+                        "msg_count": msg_count,
+                        "settings": settings,
+                    }));
+                }
+                Arc::new(Self {
+                    records: Mutex::new(HashMap::new()),
+                    turn_usage_items: AtomicUsize::new(0),
+                    rpc_round_trips: AtomicUsize::new(0),
+                    bumped_rev: Mutex::new(5),
+                    convs,
+                })
+            }
+
+            fn reset_counts(&self) {
+                self.turn_usage_items.store(0, Ordering::SeqCst);
+                self.rpc_round_trips.store(0, Ordering::SeqCst);
+            }
+        }
+
+        impl ApiStoragePort for BenchPayrollStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                self.rpc_round_trips.fetch_add(1, Ordering::SeqCst);
+                match operation {
+                    "record.get" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        let guard = self.records.lock().unwrap();
+                        if let Some((ver, val)) = guard.get(&(ns.to_owned(), key.to_owned())) {
+                            Ok(json!({ "key": key, "version": ver, "value": val }))
+                        } else {
+                            Ok(Value::Null)
+                        }
+                    }
+                    "record.list" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if ns == "project.coordination.binding.v1" {
+                            return Ok(json!([{
+                                "key": "1:proj-tofu",
+                                "version": 1,
+                                "value": {
+                                    "user_id": 1,
+                                    "projectPath": "/workspace/tofu",
+                                    "conversationId": "lead-tofu"
+                                }
+                            }]));
+                        }
+                        let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                        let guard = self.records.lock().unwrap();
+                        let rows: Vec<Value> = guard
+                            .iter()
+                            .filter(|((n, k), _)| n == ns && k.starts_with(prefix))
+                            .map(|((_, k), (ver, val))| json!({"key": k, "version": ver, "value": val}))
+                            .collect();
+                        Ok(Value::Array(rows))
+                    }
+                    "conversation.list" => {
+                        let bumped = *self.bumped_rev.lock().unwrap();
+                        let mut items = self.convs.clone();
+                        if bumped != 5 {
+                            if let Some(obj) = items[350].as_object_mut() {
+                                obj.insert("rev".to_owned(), json!(bumped));
+                                obj.insert(
+                                    "updated_at".to_owned(),
+                                    json!(
+                                        local_midnight_ms(2026, 12, 13) + 9_000_000 + bumped as i64
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(json!({ "items": items }))
+                    }
+                    "conversation.turn_usage" => {
+                        self.turn_usage_items.fetch_add(1, Ordering::SeqCst);
+                        let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                        let idx: usize = cid
+                            .strip_prefix("conv-")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        if idx < 150 {
+                            return Ok(json!({ "turns": [] }));
+                        }
+                        let model = match idx % 4 {
+                            0 => "claude-sonnet-4-5",
+                            1 => "gpt-5.5",
+                            2 => "qwen3.5-plus",
+                            _ => "deepseek-v4-flash",
+                        };
+                        let turns: Vec<Value> = (0..3)
+                            .map(|_| {
+                                json!({
+                                    "model": model,
+                                    "apiRounds": [
+                                        {
+                                            "model": model,
+                                            "usage": {
+                                                "input_tokens": 12_000,
+                                                "output_tokens": 2_000,
+                                                "cache_read_input_tokens": 80_000,
+                                                "cache_creation_input_tokens": 4_000
+                                            }
+                                        },
+                                        {
+                                            "model": model,
+                                            "usage": {
+                                                "input_tokens": 18_000,
+                                                "output_tokens": 3_500,
+                                                "cache_read_input_tokens": 90_000
+                                            }
+                                        }
+                                    ]
+                                })
+                            })
+                            .collect();
+                        Ok(json!({ "turns": turns }))
+                    }
+                    _ => Ok(Value::Null),
+                }
+            }
+
+            fn query_many(
+                &self,
+                operation: &str,
+                payloads: Vec<Map<String, Value>>,
+            ) -> Result<Vec<Value>, RouteStorageError> {
+                self.rpc_round_trips.fetch_add(1, Ordering::SeqCst);
+                let mut out = Vec::with_capacity(payloads.len());
+                for p in &payloads {
+                    // Do not double-count rpc_round_trips inside batch
+                    let before = self.rpc_round_trips.load(Ordering::SeqCst);
+                    out.push(self.query(operation, p)?);
+                    self.rpc_round_trips.store(before, Ordering::SeqCst);
+                }
+                Ok(out)
+            }
+
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.rpc_round_trips.fetch_add(1, Ordering::SeqCst);
+                if operation == "record.put" {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let expected = payload
+                        .get("expected_version")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    let mut guard = self.records.lock().unwrap();
+                    let cur = guard
+                        .get(&(ns.clone(), key.clone()))
+                        .map(|(v, _)| *v)
+                        .unwrap_or(0);
+                    if expected != cur {
+                        return Err(RouteStorageError::new(
+                            "database_conflict",
+                            "version conflict",
+                            false,
+                            None,
+                            None,
+                        ));
+                    }
+                    let next = cur + 1;
+                    guard.insert((ns, key), (next, val));
+                    return Ok(json!({ "version": next }));
+                }
+                Ok(Value::Null)
+            }
+        }
+
+        let store = BenchPayrollStore::new();
+        let routes_1 = NativeRoutes::with_store(store.clone());
+
+        // Phase 1: Cold fresh store
+        store.reset_counts();
+        let t0 = Instant::now();
+        let res1 = read_office_payroll(&routes_1, 1, 2026, 12, 13, "2026-12-13", "2026-12-13")
+            .await
+            .unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cold_tu = store.turn_usage_items.load(Ordering::SeqCst);
+        let cold_rpcs = store.rpc_round_trips.load(Ordering::SeqCst);
+        assert_eq!(res1["company"]["activeConversations"], 350);
+
+        // Phase 2: Cold AFTER RESTART (new NativeRoutes with empty in-memory cache, same durable store)
+        let routes_2 = NativeRoutes::with_store(store.clone());
+        store.reset_counts();
+        let t1 = Instant::now();
+        let res2 = read_office_payroll(&routes_2, 1, 2026, 12, 13, "2026-12-13", "2026-12-13")
+            .await
+            .unwrap();
+        let restart_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let restart_tu = store.turn_usage_items.load(Ordering::SeqCst);
+        let restart_rpcs = store.rpc_round_trips.load(Ordering::SeqCst);
+        assert_eq!(res2["company"]["activeConversations"], 350);
+
+        // Phase 3: Single conversation changed (bump conv-0350 rev) on routes_2
+        *store.bumped_rev.lock().unwrap() = 6;
+        store.reset_counts();
+        let t2 = Instant::now();
+        let res3 = read_office_payroll(&routes_2, 1, 2026, 12, 13, "2026-12-13", "2026-12-13")
+            .await
+            .unwrap();
+        let single_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let single_tu = store.turn_usage_items.load(Ordering::SeqCst);
+        let single_rpcs = store.rpc_round_trips.load(Ordering::SeqCst);
+        assert_eq!(res3["company"]["activeConversations"], 350);
+
+        println!(
+            "BENCH_P2_PAYROLL cold_fresh: turn_usage={} rpcs={} wall_ms={:.3} | cold_after_restart: turn_usage={} rpcs={} wall_ms={:.3} | single_conv_change: turn_usage={} rpcs={} wall_ms={:.3}",
+            cold_tu, cold_rpcs, cold_ms, restart_tu, restart_rpcs, restart_ms, single_tu, single_rpcs, single_ms
+        );
     }
 }

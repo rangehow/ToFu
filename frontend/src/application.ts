@@ -381,7 +381,9 @@ setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation
  * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
 setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
 setRuntimeService('_loadMobilePanelsRuntime', () => import('./runtime/mobile-panels-runtime.generated.js'));
-setRuntimeService('_loadSwarmRuntime', () => import('./runtime/swarm-runtime.generated.js'));
+setRuntimeService('_loadSwarmRuntime', () => import('./features/swarm-runtime'));
+setRuntimeService('_loadToolRoundsRuntime', () => import('./features/tool-rounds-runtime'));
+setRuntimeService('_loadBackgroundActivityRuntime', () => import('./runtime/background-activity-runtime.generated.js'));
 setRuntimeService('_loadPresenceRuntime', () => import('./runtime/presence-runtime.generated.js'));
 /* Deliverable Studio / Cinema Director controller: lazy-loaded on demand so
  * ordinary chat startup pays zero bytes for multimedia studio interactions. */
@@ -659,6 +661,8 @@ const mountDevicesPill = (): void => {
 const preloadIdleFeatures = (): void => {
   preloadBackground();
   mountDevicesPill();
+  const ensureBg = getRuntimeService('ensureBackgroundActivityRuntime');
+  if (typeof ensureBg === 'function') void (ensureBg as () => Promise<unknown>)();
 };
 const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
   world: 'openWorld',

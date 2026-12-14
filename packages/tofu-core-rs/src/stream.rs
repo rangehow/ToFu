@@ -327,6 +327,17 @@ impl StreamParser {
         &self.accumulator.thinking
     }
 
+    /// Any provider-reported usage already observed mid-stream (e.g. Anthropic
+    /// `message_start` input/cache counts or Gemini `usageMetadata`).
+    pub fn partial_usage(&self) -> Option<Value> {
+        self.accumulator
+            .usage
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .map(Value::Object)
+    }
+
     /// Observe trailing HTTP-200 bytes arriving after `FeedResult::Done` solely
     /// to preserve billing integrity without buffering raw SSE bodies.
     pub(crate) fn feed_trailing(&mut self, chunk: &[u8]) {
@@ -690,9 +701,9 @@ fn append_function_str(slot: &mut Map<String, Value>, field: &str, delta: &str) 
     if let Some(function) = slot.get_mut("function").and_then(Value::as_object_mut) {
         if let Some(Value::String(existing)) = function.get_mut(field) {
             existing.push_str(delta);
-        } else {
-            function.insert(field.into(), Value::String(delta.to_owned()));
+            return;
         }
+        function.insert(field.into(), Value::String(delta.to_owned()));
     }
 }
 
@@ -1134,7 +1145,7 @@ impl Accumulator {
             self.malformed += 1;
             return Ok(());
         };
-        let incoming_id: &str = match call.get("id") {
+        let incoming_id = match call.get("id") {
             None | Some(Value::Null) => "",
             Some(Value::String(id)) if py::char_len(id) > MAX_TOOL_CALL_ID_CHARS => {
                 self.malformed += 1;
@@ -1159,7 +1170,7 @@ impl Accumulator {
         if caller.is_some_and(|c| !c.is_null() && !c.is_object()) {
             self.malformed += 1;
         }
-        let name: &str = match function.get("name") {
+        let name = match function.get("name") {
             None | Some(Value::Null) => "",
             Some(Value::String(name)) => name.as_str(),
             Some(_) => {
@@ -1254,6 +1265,7 @@ impl Accumulator {
                 self.tc_index_map.insert(upstream, idx);
             }
             self.tool_calls.insert(idx, new_slot(incoming_id, ""));
+            self.tool_arg_states.remove(&idx);
             self.recheck_all_tool_slots = true;
             slot_id_before.clear();
         } else if !incoming_id.is_empty() {
@@ -1313,6 +1325,7 @@ impl Accumulator {
                     fresh.insert("caller".into(), caller.clone());
                 }
                 self.tool_calls.insert(idx, fresh);
+                self.tool_arg_states.remove(&idx);
                 self.recheck_all_tool_slots = true;
             }
         }
@@ -1462,10 +1475,11 @@ impl Accumulator {
         if !self.redacted_thinking.is_empty() {
             message.insert("redacted_thinking".into(), json!(self.redacted_thinking));
         }
-        if tool_calls.is_empty() {
+        let has_tool_calls = !tool_calls.is_empty();
+        if !has_tool_calls {
             message.insert("content".into(), json!(self.content));
         } else {
-            message.insert("tool_calls".into(), Value::Array(tool_calls.clone()));
+            message.insert("tool_calls".into(), Value::Array(tool_calls));
             if !self.content.is_empty() {
                 message.insert("content".into(), json!(self.content));
             }
@@ -1478,12 +1492,12 @@ impl Accumulator {
         let empty_response = self.saw_finish_reason
             && finish == Some("stop")
             && py::strip(&self.content).is_empty()
-            && tool_calls.is_empty();
+            && !has_tool_calls;
         let gateway_limit = self.saw_finish_reason
-            && tool_calls.is_empty()
+            && !has_tool_calls
             && is_gateway_limit_response(&self.content, finish);
         let tool_payload_missing = matches!(finish, Some("tool_calls" | "tool_use"))
-            && tool_calls.is_empty()
+            && !has_tool_calls
             && self.chunk_count > 0;
         let state = if self.malformed > 0 {
             "malformed_stream"

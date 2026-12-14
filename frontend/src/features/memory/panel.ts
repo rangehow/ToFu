@@ -1,3 +1,4 @@
+import '../../styles/application/14-memory-shell.css';
 import '../../styles/application/14-memory-panel.css';
 import { featureRegistry } from '../../feature-registry';
 import { escapeHtmlText as escape } from '../../html-safety';

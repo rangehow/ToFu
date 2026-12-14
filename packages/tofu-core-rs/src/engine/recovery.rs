@@ -2659,7 +2659,9 @@ mod tests {
         };
 
         // Happy path
-        assert!(validate_accepted_successor_lineage(target, &succ, &src_retired, &turn_ok).is_ok());
+        let lineage = validate_accepted_successor_lineage(target, &succ, &src_retired, &turn_ok)
+            .expect("valid retired source and matching successor must pass lineage validation");
+        assert_eq!(lineage.source_attempt_id, "att-1");
 
         // Active source refused
         let mut src_running = src_retired.clone();

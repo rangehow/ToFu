@@ -234,6 +234,387 @@ fn bench_ptc_edit_and_af_unix_vs_tcp() {
 }
 
 #[test]
+fn bench_stream_large_tool_call() {
+    use tofu_core_rs::stream::{FeedResult, IncrementalDelta, StreamOutcome, StreamParser};
+    use tofu_core_rs::wire::Protocol;
+
+    // Build a 100 KB write_file tool-call argument payload split across 3,000 SSE chunks.
+    let mut file_body = String::with_capacity(100 * 1024);
+    let line = "pub fn generated_item_alpha_beta_gamma(x: u64) -> u64 { x.wrapping_mul(31).wrapping_add(7) }\n";
+    while file_body.len() < 100 * 1024 {
+        file_body.push_str(line);
+    }
+    let full_args = json!({
+        "path": "src/generated_large_module.rs",
+        "content": file_body,
+    })
+    .to_string();
+
+    let n_chunks = 3_000usize;
+    let bytes = full_args.as_bytes();
+    let mut slices: Vec<&str> = Vec::with_capacity(n_chunks);
+    let mut start = 0usize;
+    for i in 0..n_chunks {
+        let mut end = if i + 1 == n_chunks {
+            bytes.len()
+        } else {
+            ((i + 1) * bytes.len()) / n_chunks
+        };
+        while end < bytes.len() && !full_args.is_char_boundary(end) {
+            end += 1;
+        }
+        if start < end {
+            slices.push(&full_args[start..end]);
+            start = end;
+        }
+    }
+
+    // Pre-build OpenAI Chat SSE chunks.
+    let mut openai_chunks: Vec<Vec<u8>> = Vec::with_capacity(slices.len() + 2);
+    openai_chunks.push(
+        format!(
+            "data: {}\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_write_large_0",
+                            "type": "function",
+                            "function": {"name": "write_file", "arguments": ""}
+                        }]
+                    }
+                }]
+            })
+        )
+        .into_bytes(),
+    );
+    for piece in &slices {
+        openai_chunks.push(
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": {"arguments": *piece}
+                            }]
+                        }
+                    }]
+                })
+            )
+            .into_bytes(),
+        );
+    }
+    openai_chunks.push(
+        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+            .to_vec(),
+    );
+
+    // Pre-build Anthropic SSE chunks.
+    let mut anthropic_chunks: Vec<Vec<u8>> = Vec::with_capacity(slices.len() + 5);
+    anthropic_chunks.push(
+        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bench_1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n".to_vec(),
+    );
+    anthropic_chunks.push(
+        b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bench_0\",\"name\":\"write_file\",\"input\":{}}}\n\n".to_vec(),
+    );
+    for piece in &slices {
+        anthropic_chunks.push(
+            format!(
+                "event: content_block_delta\ndata: {}\n\n",
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": *piece}
+                })
+            )
+            .into_bytes(),
+        );
+    }
+    anthropic_chunks.push(
+        b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            .to_vec(),
+    );
+    anthropic_chunks.push(
+        b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2500}}\n\n".to_vec(),
+    );
+    anthropic_chunks.push(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_vec());
+
+    let t_openai = Instant::now();
+    let mut openai_deltas = 0usize;
+    let mut parser = StreamParser::new(Protocol::OpenAi, "gpt-5", Some(8192), "trace-bench-oa");
+    for chunk in &openai_chunks {
+        let res = parser
+            .feed(chunk, &mut |d| {
+                if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                    openai_deltas += 1;
+                }
+            })
+            .unwrap();
+        if matches!(res, FeedResult::Done) {
+            break;
+        }
+    }
+    let oa_out = parser
+        .finish(&mut |d| {
+            if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                openai_deltas += 1;
+            }
+        })
+        .unwrap();
+    let openai_ms = t_openai.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(openai_deltas, 1);
+    match oa_out {
+        StreamOutcome::Finished(done) => {
+            assert_eq!(done.state, "provider_finished");
+            let args = done.message["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap();
+            assert_eq!(args.len(), full_args.len());
+        }
+        other => panic!("unexpected openai outcome: {other:?}"),
+    }
+
+    let t_anthropic = Instant::now();
+    let mut anthropic_deltas = 0usize;
+    let mut parser = StreamParser::new(
+        Protocol::Anthropic,
+        "claude-sonnet-4-5",
+        Some(8192),
+        "trace-bench-an",
+    );
+    for chunk in &anthropic_chunks {
+        let res = parser
+            .feed(chunk, &mut |d| {
+                if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                    anthropic_deltas += 1;
+                }
+            })
+            .unwrap();
+        if matches!(res, FeedResult::Done) {
+            break;
+        }
+    }
+    let an_out = parser
+        .finish(&mut |d| {
+            if matches!(d, IncrementalDelta::ToolCall { .. }) {
+                anthropic_deltas += 1;
+            }
+        })
+        .unwrap();
+    let anthropic_ms = t_anthropic.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(anthropic_deltas, 1);
+    match an_out {
+        StreamOutcome::Finished(done) => {
+            assert_eq!(done.state, "provider_finished");
+            let args = done.message["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap();
+            assert_eq!(args.len(), full_args.len());
+        }
+        other => panic!("unexpected anthropic outcome: {other:?}"),
+    }
+
+    let report = json!({
+        "suite": "tofu-core-rs",
+        "bench": "stream_large_tool_call",
+        "payload_bytes": full_args.len(),
+        "chunks": slices.len(),
+        "openai_ms": (openai_ms * 100.0).round() / 100.0,
+        "anthropic_ms": (anthropic_ms * 100.0).round() / 100.0,
+    });
+    println!("TOFU_BENCH_JSON:{report}");
+}
+
+#[test]
+fn bench_live_projection_long_turn() {
+    use tofu_core_rs::engine::serve::LiveProjection;
+    use tofu_core_rs::engine::storage_v2::{StorageIdentity, StorageProjection};
+
+    let identity = StorageIdentity {
+        owner_user_id: 7,
+        conversation_id: "conv-bench-proj".into(),
+        turn_id: "turn-bench-proj".into(),
+        attempt_id: "att-bench-proj".into(),
+        task_id: "task-bench-proj".into(),
+    };
+    let payload_10kb = "x".repeat(10 * 1024);
+    let n_rounds = 100usize;
+    let n_deltas = 1_000usize;
+
+    let mut events = Vec::with_capacity(n_rounds * 3 + n_deltas + 2);
+    for r in 0..n_rounds {
+        let round_num = (r + 1) as i64;
+        let call_id = format!("call_{r:04}");
+        events.push(json!({
+            "type": "tool_start",
+            "roundNum": round_num,
+            "llmRound": round_num,
+            "toolCallId": call_id,
+            "toolName": "read_files",
+            "query": format!("src/mod_{r}.rs"),
+            "toolArgs": {"path": format!("src/mod_{r}.rs")},
+            "tStart": 1_700_000_000_000i64 + round_num * 10,
+            "status": "searching",
+        }));
+        events.push(json!({
+            "type": "tool_progress",
+            "roundNum": round_num,
+            "toolCallId": call_id,
+            "status": "running",
+            "execStartTs": 1_700_000_000_005i64 + round_num * 10,
+        }));
+        events.push(json!({
+            "type": "tool_complete",
+            "roundNum": round_num,
+            "llmRound": round_num,
+            "toolCallId": call_id,
+            "toolName": "read_files",
+            "toolContent": payload_10kb,
+            "tEnd": 1_700_000_000_009i64 + round_num * 10,
+            "status": "done",
+        }));
+    }
+    let delta_event = json!({
+        "type": "delta",
+        "content": "token_piece ",
+    });
+
+    let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new());
+    let t_tools = Instant::now();
+    for ev in &events {
+        let prepared = proj.prepare(&identity, ev, None).unwrap();
+        assert_eq!(prepared.status, "running");
+    }
+    let tools_ms = t_tools.elapsed().as_secs_f64() * 1_000.0;
+
+    let t_deltas = Instant::now();
+    for _ in 0..n_deltas {
+        let prepared = proj.prepare(&identity, &delta_event, None).unwrap();
+        assert_eq!(prepared.status, "running");
+    }
+    let reset_ev = json!({"type": "retry_reset"});
+    let _ = proj.prepare(&identity, &reset_ev, None).unwrap();
+    let deltas_ms = t_deltas.elapsed().as_secs_f64() * 1_000.0;
+
+    let report = json!({
+        "suite": "tofu-core-rs",
+        "bench": "live_projection_long_turn",
+        "tool_rounds": n_rounds,
+        "text_deltas": n_deltas,
+        "tools_ms": (tools_ms * 100.0).round() / 100.0,
+        "deltas_ms": (deltas_ms * 100.0).round() / 100.0,
+        "total_ms": ((tools_ms + deltas_ms) * 100.0).round() / 100.0,
+    });
+    println!("TOFU_BENCH_JSON:{report}");
+}
+
+#[test]
+fn bench_canonical_build_body_long_history() {
+    use tofu_core_rs::canonical::{build_body, BodySpec};
+
+    let tool_result_10kb = "line: value=1234567890 status=ok module=core_runtime\n".repeat(200);
+    let mut messages: Vec<Value> = Vec::with_capacity(200);
+    messages.push(json!({"role": "system", "content": "You are a helpful coding assistant."}));
+    messages
+        .push(json!({"role": "user", "content": "Analyze the repository and inspect modules."}));
+    for i in 0..99usize {
+        let cid = format!("call_hist_{i:04}");
+        messages.push(json!({
+            "role": "assistant",
+            "content": format!("Inspecting module {i}."),
+            "tool_calls": [{
+                "id": cid,
+                "type": "function",
+                "function": {
+                    "name": "read_files",
+                    "arguments": format!("{{\"path\":\"src/mod_{i}.rs\",\"start\":1,\"end\":200}}")
+                }
+            }],
+            "_isMeta": false,
+        }));
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": cid,
+            "content": tool_result_10kb,
+        }));
+    }
+    assert_eq!(messages.len(), 200);
+
+    let spec = BodySpec {
+        model: "gpt-5",
+        max_tokens: 4096,
+        temperature: Some(0.2),
+        tools: None,
+        inference_profile: None,
+        reasoning: None,
+    };
+
+    let n_runs = 20usize;
+    let mut run_ns = Vec::with_capacity(n_runs);
+    for _ in 0..n_runs {
+        let t0 = Instant::now();
+        let body = build_body(&messages, &spec).unwrap();
+        run_ns.push(t0.elapsed().as_nanos());
+        assert_eq!(body["messages"].as_array().unwrap().len(), 200);
+    }
+    run_ns.sort_unstable();
+    let total_ms: f64 = run_ns.iter().sum::<u128>() as f64 / 1_000_000.0;
+
+    let report = json!({
+        "suite": "tofu-core-rs",
+        "bench": "canonical_build_body_long_history",
+        "messages": messages.len(),
+        "runs": n_runs,
+        "p50_us": (percentile_us(&run_ns, 0.50) * 100.0).round() / 100.0,
+        "p99_us": (percentile_us(&run_ns, 0.99) * 100.0).round() / 100.0,
+        "total_ms": (total_ms * 100.0).round() / 100.0,
+    });
+    println!("TOFU_BENCH_JSON:{report}");
+}
+
+#[test]
+fn bench_control_rpc_roundtrip() {
+    use tofu_core_rs::engine::resident::{
+        ActiveTurnRegistry, CommandControlClient, CommandControlServer, ResidentControlHandler,
+    };
+
+    let registry = ActiveTurnRegistry::new();
+    let handler = ResidentControlHandler::new(Arc::clone(&registry));
+    let server = CommandControlServer::start("svc-bench-ctrl", handler, Some(registry)).unwrap();
+    let ep = server.endpoint().clone();
+
+    // Warmup.
+    let warm = CommandControlClient::call(&ep, "health", "", 7, json!({}), None).unwrap();
+    assert_eq!(warm["state"], "ready");
+
+    let n_rpcs = 500usize;
+    let mut rpc_ns = Vec::with_capacity(n_rpcs);
+    let t_total = Instant::now();
+    for _ in 0..n_rpcs {
+        let t0 = Instant::now();
+        let reply = CommandControlClient::call(&ep, "health", "", 7, json!({}), None).unwrap();
+        rpc_ns.push(t0.elapsed().as_nanos());
+        assert_eq!(reply["state"], "ready");
+    }
+    let total_ms = t_total.elapsed().as_secs_f64() * 1_000.0;
+    rpc_ns.sort_unstable();
+    server.close();
+
+    let report = json!({
+        "suite": "tofu-core-rs",
+        "bench": "control_rpc_roundtrip",
+        "rpcs": n_rpcs,
+        "p50_us": (percentile_us(&rpc_ns, 0.50) * 100.0).round() / 100.0,
+        "p99_us": (percentile_us(&rpc_ns, 0.99) * 100.0).round() / 100.0,
+        "total_ms": (total_ms * 100.0).round() / 100.0,
+    });
+    println!("TOFU_BENCH_JSON:{report}");
+}
+
+#[test]
 fn bench_r2a_streaming_tool_args_and_run_command() {
     use std::collections::BTreeMap;
     use tofu_core_rs::engine::cancel::CancelToken;

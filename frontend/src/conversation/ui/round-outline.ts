@@ -67,6 +67,16 @@ export class RoundOutline {
   private readonly programBatches = new Map<string, ProgramBatchControls>();
   private readonly programMembers = new Map<string, ProgramBatchControls>();
   private readonly beforeBlocks = new Map<string, HTMLElement[]>();
+  private readonly completedBlocks = new WeakMap<HTMLElement, {
+    block: ConversationBlockViewModel;
+    state: ActionActivityState;
+    batched: boolean;
+    label: string;
+    firstChild: ChildNode | null;
+    childCount: number;
+  }>();
+  private lastUpdateTurn?: ConversationTurnViewModel;
+  private lastUpdateBlocks?: ReadonlyArray<GroupedTurnEntry>;
 
   constructor(private readonly container: HTMLElement, translate?: RoundOutlineTranslator,
     private reveal?: (blockId: string) => void) {
@@ -81,6 +91,8 @@ export class RoundOutline {
     this.actions.clear(); this.processEdges.clear(); this.rounds.clear();
     this.programBatches.clear(); this.programMembers.clear();
     this.beforeBlocks.clear();
+    this.lastUpdateTurn = undefined;
+    this.lastUpdateBlocks = undefined;
   }
 
   private evidenceDisclosure(node: HTMLElement): HTMLDetailsElement | null {
@@ -92,6 +104,9 @@ export class RoundOutline {
   }
 
   update(turn: ConversationTurnViewModel, blocks: ReadonlyArray<GroupedTurnEntry>): void {
+    if (this.lastUpdateTurn === turn && this.lastUpdateBlocks === blocks) return;
+    this.lastUpdateTurn = turn;
+    this.lastUpdateBlocks = blocks;
     const next = new Map<string, MountedAction>();
     this.processEdges.clear();
     if (turn.role === 'assistant') {
@@ -116,14 +131,14 @@ export class RoundOutline {
   private updateRounds(turn: ConversationTurnViewModel, mounted: ReadonlyArray<GroupedTurnEntry>): void {
     this.beforeBlocks.clear();
     const mountedIds = new Set(mounted.map(block => block.blockId));
-    const byId = new Map(turn.blocks.map(block => [block.blockId, block]));
     const sections = selectRoundOutline(turn).filter(section => section.toolCount > 8);
     const retained = new Set(sections.map(section => section.id));
     for (const [id, controls] of this.rounds) {
       if (!retained.has(id)) { controls.header.remove(); this.rounds.delete(id); }
     }
+    const byId = sections.length > 0 ? new Map(turn.blocks.map(block => [block.blockId, block])) : null;
     for (const section of sections) {
-      const tools = section.blockIds.map(id => byId.get(id)!).filter(toolBlockOwnsSummary);
+      const tools = section.blockIds.map(id => byId!.get(id)!).filter(toolBlockOwnsSummary);
       let controls = this.rounds.get(section.id);
       if (!controls) { controls = this.createControls(section); this.rounds.set(section.id, controls); }
       controls.section = section; controls.blocks = tools;
@@ -313,6 +328,18 @@ export class RoundOutline {
     const item = this.actions.get(block.blockId);
     if (!item) return;
     const batched = this.programMembers.has(block.blockId);
+    const nextStateText = item.state === 'returned' ? '' : this.translate(`roundOutline.${item.state}`, 1);
+    const prev = this.completedBlocks.get(node);
+    if (item.initialized && !(item.revealed && batched)
+        && prev
+        && prev.block === block
+        && prev.state === item.state
+        && prev.batched === batched
+        && prev.label === nextStateText
+        && prev.firstChild === node.firstChild
+        && prev.childCount === node.childNodes.length) {
+      return;
+    }
     if (!item.initialized) {
       // A program batch head summarizes its members, so none opens here; a
       // program card's presenter still reveals its own failure.
@@ -339,12 +366,20 @@ export class RoundOutline {
     const prior = summary?.querySelector<HTMLElement>('.conversation-action-state');
     if (!summary || item.state === 'returned' || summary.querySelector(
       '.ptool-badge:not([hidden]), .ptool-cmd-status, .ptc-status, .hg-badge, .sw-status-pill, .conversation-tool-card__chip:not([hidden])')) {
-      prior?.remove(); return;
+      prior?.remove();
+      this.completedBlocks.set(node, {
+        block,
+        state: item.state,
+        batched,
+        label: nextStateText,
+        firstChild: node.firstChild,
+        childCount: node.childNodes.length,
+      });
+      return;
     }
     const state = prior ?? node.ownerDocument.createElement('span');
     if (!prior) state.className = 'conversation-action-state';
     if (state.dataset.state !== item.state) state.dataset.state = item.state;
-    const nextStateText = this.translate(`roundOutline.${item.state}`, 1);
     if (state.textContent !== nextStateText) state.textContent = nextStateText;
     if (item.state === 'active') {
       if (state.getAttribute('role') !== 'status') state.setAttribute('role', 'status');
@@ -352,5 +387,13 @@ export class RoundOutline {
       state.removeAttribute('role');
     }
     if (!prior) summary.append(state);
+    this.completedBlocks.set(node, {
+      block,
+      state: item.state,
+      batched,
+      label: nextStateText,
+      firstChild: node.firstChild,
+      childCount: node.childNodes.length,
+    });
   }
 }

@@ -14,6 +14,10 @@
  * ./presentation-assets. Styles: 10-project-{modal-shell,workspace,roots,
  * recent}.css; Tofu overrides in 12-tofu-theme-project-controls.css.
  */
+import '../../styles/application/10-project-modal-shell.css';
+import '../../styles/application/10-project-roots.css';
+import '../../styles/application/10-project-workspace.css';
+import '../../styles/application/10-project-recent.css';
 import { createButton } from '../../ui';
 import { folderIcon } from './folder-icons';
 import type { FolderIconName } from './folder-icons';

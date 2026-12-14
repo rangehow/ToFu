@@ -739,7 +739,15 @@ mod tests {
             assert!(sink.published.lock().unwrap().is_empty());
             assert_eq!(settlement.settled(), None);
             assert_eq!(settlement.retained_event_json(), Some(retained.as_str()));
-            assert!(settlement.propose(done("length")).is_err());
+            let duplicate = settlement.propose(done("length")).unwrap_err();
+            assert_eq!(
+                duplicate,
+                TerminalRefused {
+                    held: TerminalKind::Done,
+                    refused: TerminalKind::Done,
+                    committed: false,
+                }
+            );
             assert_eq!(settlement.commit(&store, &sink), Ok(TerminalKind::Done));
             let calls = store.settle_calls.lock().unwrap();
             assert_eq!(calls.len(), 2);
@@ -852,7 +860,10 @@ mod tests {
         let sink = CheckingSink::new(&store);
         let mut settlement = TurnSettlement::new();
         settlement.propose(done("stop")).unwrap();
-        assert!(settlement.commit(&store, &sink).is_err());
+        assert_eq!(
+            settlement.commit(&store, &sink),
+            Err(CommitError::Store(timeout()))
+        );
         assert_eq!(
             settlement.queue_drain(&drain("completed")),
             QueueDrain::NoSuccessor

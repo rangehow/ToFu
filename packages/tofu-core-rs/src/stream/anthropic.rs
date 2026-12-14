@@ -24,7 +24,8 @@ pub(crate) struct AnthropicTranslator {
     block_stopped: HashSet<i64>,
     validated_input_blocks: HashSet<i64>,
     initial_complete_input: HashSet<i64>,
-    input_json: Vec<(i64, String)>,
+    input_json: HashMap<i64, String>,
+    input_json_order: Vec<i64>,
     usage_raw: Map<String, Value>,
     pub response_id: Option<String>,
     pub model_refusal: Option<Value>,
@@ -269,23 +270,30 @@ impl AnthropicTranslator {
     }
 
     fn input_json(&self, index: i64) -> &str {
-        self.input_json
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map_or("", |(_, raw)| raw.as_str())
+        self.input_json.get(&index).map_or("", String::as_str)
     }
 
     fn set_input_json(&mut self, index: i64, raw: String) {
-        match self.input_json.iter_mut().find(|(i, _)| *i == index) {
-            Some(slot) => slot.1 = raw,
-            None => self.input_json.push((index, raw)),
+        match self.input_json.entry(index) {
+            Entry::Occupied(mut slot) => {
+                *slot.get_mut() = raw;
+            }
+            Entry::Vacant(slot) => {
+                self.input_json_order.push(index);
+                slot.insert(raw);
+            }
         }
     }
 
     fn append_input_json(&mut self, index: i64, delta: &str) {
-        match self.input_json.iter_mut().find(|(i, _)| *i == index) {
-            Some(slot) => slot.1.push_str(delta),
-            None => self.input_json.push((index, delta.to_owned())),
+        match self.input_json.entry(index) {
+            Entry::Occupied(mut slot) => {
+                slot.get_mut().push_str(delta);
+            }
+            Entry::Vacant(slot) => {
+                self.input_json_order.push(index);
+                slot.insert(delta.to_owned());
+            }
         }
     }
 
@@ -372,8 +380,14 @@ impl AnthropicTranslator {
             }
             "message_delta" => self.message_delta(event),
             "message_stop" => {
-                for (index, raw) in &self.input_json {
-                    if raw.is_empty() || self.validated_input_blocks.contains(index) {
+                for &index in &self.input_json_order {
+                    if self.validated_input_blocks.contains(&index) {
+                        continue;
+                    }
+                    let Some(raw) = self.input_json.get(&index) else {
+                        continue;
+                    };
+                    if raw.is_empty() {
                         continue;
                     }
                     match parse_tool_input(raw)? {
@@ -613,7 +627,7 @@ impl AnthropicTranslator {
             "input_json_delta" => Some("partial_json"),
             _ => None,
         };
-        let mut value: &str = "";
+        let mut value = "";
         if let Some(field) = field {
             match delta.get(field) {
                 None | Some(Value::Null) => {}
@@ -625,7 +639,11 @@ impl AnthropicTranslator {
                 }
             }
         }
-        let block_type = self.block_types.get(&index).map(String::as_str).unwrap_or("");
+        let block_type = self
+            .block_types
+            .get(&index)
+            .map(String::as_str)
+            .unwrap_or("");
         let expected: Option<&[&str]> = match dtype {
             "text_delta" => Some(&["text"]),
             "thinking_delta" | "signature_delta" => Some(&["thinking"]),
@@ -645,6 +663,7 @@ impl AnthropicTranslator {
                 "input_json_delta followed an already-complete initial input",
             ));
         }
+        let is_tool_use = block_type == "tool_use";
         match dtype {
             "text_delta" => {
                 if value.is_empty() {
@@ -668,7 +687,6 @@ impl AnthropicTranslator {
                 }
             }
             "input_json_delta" => {
-                let is_tool_use = block_type == "tool_use";
                 self.append_input_json(index, value);
                 if !is_tool_use {
                     return Ok(Vec::new());

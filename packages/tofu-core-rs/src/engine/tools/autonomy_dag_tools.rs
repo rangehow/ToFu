@@ -1411,3 +1411,407 @@ pub(super) fn tool_pd_dag_mutation(
         is_error: true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::coordination_runtime::{binding_key, record_put};
+    use super::*;
+    use crate::engine::tools::StorageToolContext;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+
+    static AD_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    const AD_SECRET: &[u8] = b"autonomy-dag-unit-secret-0123456789abc";
+
+    struct AutonomyDb {
+        root: PathBuf,
+        project_dir: PathBuf,
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner_id: u64,
+    }
+
+    impl AutonomyDb {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = AD_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-autonomy-dag-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            let project_dir = root.join("project");
+            std::fs::create_dir_all(&project_dir).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut AD_SECRET.to_vec()).unwrap();
+            let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                project_dir,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner_id,
+            }
+        }
+
+        fn client(&self) -> Arc<tofu_storage_client::StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    AD_SECRET,
+                    self.owner_id,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for AutonomyDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn role_gates_owner_isolation_and_argument_validation_fail_closed() {
+        let db = AutonomyDb::start("gates", 7);
+        let client = db.client();
+        let proj = normalize_project_path(&db.project_dir.to_string_lossy());
+
+        // Owner mismatch refuses before entry across all autonomy/DAG tools.
+        let wrong_owner = StorageToolContext {
+            client: &client,
+            owner_user_id: 99,
+            conversation_id: "conv-ad",
+            task_id: "t-ad",
+            turn_id: "turn-ad",
+            call_id: "c-wrong",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc_wrong = CoordinationContext {
+            storage: &wrong_owner,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::GlobalRouterL0,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+        for run in [
+            tool_emit_scoped_directive(&cc_wrong, &json!({})),
+            tool_revoke_scoped_directive(&cc_wrong, &json!({})),
+            tool_evaluate_decision_proposal(&cc_wrong, &json!({})),
+            tool_resolve_decision_proposal(&cc_wrong, &json!({})),
+            tool_rework_decision_memo(&cc_wrong, &json!({})),
+            tool_admit_dag(&cc_wrong, &json!({})),
+            tool_verify_dag_node(&cc_wrong, &json!({})),
+            tool_topology_board(&cc_wrong, &json!({})),
+            tool_pd_dag_mutation(&cc_wrong, "pd_dag_watchdog_sweep", &json!({})),
+        ] {
+            match run {
+                ToolRun::RefusedBeforeEntry { reason } => {
+                    assert!(reason.contains("owner_scope_mismatch"), "{reason}");
+                }
+                other => panic!("expected owner refusal, got: {other:?}"),
+            }
+        }
+
+        // L1 coordinator cannot call L0-only directive/resolve tools; L2 worker cannot call DAG tools.
+        let storage_ok = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-ad",
+            task_id: "t-ad",
+            turn_id: "turn-ad",
+            call_id: "c-role",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc_l1 = CoordinationContext {
+            storage: &storage_ok,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+        let ToolRun::RefusedBeforeEntry { reason } = tool_emit_scoped_directive(
+            &cc_l1,
+            &json!({"target_project_path": proj, "clean_objective": "x"}),
+        ) else {
+            panic!("L1 must be refused emit_scoped_directive");
+        };
+        assert!(reason.contains("requires GlobalRouterL0"), "{reason}");
+
+        let ToolRun::RefusedBeforeEntry { reason } =
+            tool_resolve_decision_proposal(&cc_l1, &json!({}))
+        else {
+            panic!("L1 must be refused resolve_decision_proposal");
+        };
+        assert!(reason.contains("requires GlobalRouterL0"), "{reason}");
+
+        let cc_l2 = CoordinationContext {
+            storage: &storage_ok,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::TaskWorkerL2,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+        let ToolRun::RefusedBeforeEntry { reason } = tool_admit_dag(&cc_l2, &json!({"specs": []}))
+        else {
+            panic!("L2 worker must be refused admit_dag");
+        };
+        assert!(reason.contains("not permitted"), "{reason}");
+
+        // Argument validation on L0/L1 roles.
+        let cc_l0 = CoordinationContext {
+            storage: &storage_ok,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::GlobalRouterL0,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_emit_scoped_directive(&cc_l0, &json!({}))
+        else {
+            panic!("missing project_path must error");
+        };
+        assert!(
+            output.contains("requires `target_project_path`"),
+            "{output}"
+        );
+
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_emit_scoped_directive(&cc_l0, &json!({"target_project_path": proj}))
+        else {
+            panic!("missing objective must error");
+        };
+        assert!(output.contains("requires `clean_objective`"), "{output}");
+
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_admit_dag(&cc_l1, &json!({}))
+        else {
+            panic!("missing specs must error");
+        };
+        assert!(output.contains("requires a non-empty `specs`"), "{output}");
+
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_pd_dag_mutation(&cc_l1, "pd_dag_nonexistent_op", &json!({}))
+        else {
+            panic!("unknown mutation op must error");
+        };
+        assert!(output.contains("unknown DAG mutation tool"), "{output}");
+    }
+
+    #[test]
+    fn scoped_directive_emit_revoke_and_dag_admit_board_sweep_roundtrip() {
+        let db = AutonomyDb::start("roundtrip", 7);
+        let client = db.client();
+        let proj = normalize_project_path(&db.project_dir.to_string_lossy());
+
+        // Bind the project so `emit_scoped_directive` accepts it as a bound target.
+        let bind_key = binding_key(7, &proj);
+        record_put(
+            &client,
+            7,
+            COORDINATION_BINDING_NAMESPACE,
+            &bind_key,
+            json!({"owner": 7, "projectPath": proj, "conversationId": "conv-lead-1"}),
+            None,
+            "bind-ad-test",
+        )
+        .unwrap();
+
+        let storage_emit = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-router",
+            task_id: "t-router",
+            turn_id: "turn-router",
+            call_id: "c-emit-1",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc_l0 = CoordinationContext {
+            storage: &storage_emit,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::GlobalRouterL0,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+
+        let ToolRun::Finished {
+            output: emit_out,
+            is_error: false,
+        } = tool_emit_scoped_directive(
+            &cc_l0,
+            &json!({
+                "target_project_path": proj,
+                "clean_objective": "Deliver unit test hardening",
+                "constraints": ["Zero sleeps"]
+            }),
+        )
+        else {
+            panic!("emit_scoped_directive on bound project must succeed");
+        };
+        let emitted: Value = serde_json::from_str(&emit_out).unwrap();
+        assert_eq!(emitted["ok"], json!(true));
+        let directive_id = emitted["directive_id"].as_str().unwrap().to_owned();
+
+        // Admit a 2-node DAG (B depends on A), inspect topology board, and run watchdog sweep.
+        let storage_dag = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-lead-1",
+            task_id: "t-lead-1",
+            turn_id: "turn-lead-1",
+            call_id: "c-dag-1",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc_l1 = CoordinationContext {
+            storage: &storage_dag,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::ProjectCoordinatorL1,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+
+        let ToolRun::Finished {
+            output: dag_out,
+            is_error: false,
+        } = tool_admit_dag(
+            &cc_l1,
+            &json!({
+                "source_directive_id": directive_id,
+                "specs": [
+                    {
+                        "nodeId": "n-build",
+                        "title": "Build core",
+                        "promptSpec": "Build core workspace crates cleanly",
+                        "dependsOn": [],
+                        "readScopes": ["src/core"],
+                        "writeScopes": ["src/core"],
+                        "acceptanceChecks": ["cargo check"]
+                    },
+                    {
+                        "nodeId": "n-test",
+                        "title": "Run tests",
+                        "promptSpec": "Run core unit test suite",
+                        "dependsOn": ["n-build"],
+                        "readScopes": ["src/core"],
+                        "writeScopes": ["tests"],
+                        "acceptanceChecks": ["cargo test"]
+                    }
+                ]
+            }),
+        )
+        else {
+            panic!("admit_dag must succeed");
+        };
+        let dag_val: Value = serde_json::from_str(&dag_out).unwrap();
+        assert_eq!(dag_val["ok"], json!(true));
+        assert_eq!(dag_val["dag_revision"], 1);
+
+        let ToolRun::Finished {
+            output: board_out,
+            is_error: false,
+        } = tool_topology_board(&cc_l1, &json!({}))
+        else {
+            panic!("topology_board must succeed");
+        };
+        let board_val: Value = serde_json::from_str(&board_out).unwrap();
+        assert_eq!(board_val["ok"], json!(true));
+        assert_eq!(board_val["dag_revision"], 1);
+
+        let ToolRun::Finished {
+            output: sweep_out,
+            is_error: false,
+        } = tool_pd_dag_mutation(&cc_l1, "pd_dag_watchdog_sweep", &json!({}))
+        else {
+            panic!("pd_dag_watchdog_sweep must succeed");
+        };
+        assert!(sweep_out.contains("\"ok\":true"), "{sweep_out}");
+
+        // Revoke the directive cleanly via L0.
+        let storage_rev = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-router",
+            task_id: "t-router",
+            turn_id: "turn-router",
+            call_id: "c-revoke-1",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        let cc_l0_rev = CoordinationContext {
+            storage: &storage_rev,
+            workspace: &db.project_dir,
+            data_root: Some(&db.root),
+            role: SessionRole::GlobalRouterL0,
+            registry: None,
+            human_gates: None,
+            bound_project_path: Some(&proj),
+            channel_outbox_wake: None,
+        };
+        let ToolRun::Finished {
+            output: rev_out,
+            is_error: false,
+        } = tool_revoke_scoped_directive(
+            &cc_l0_rev,
+            &json!({"directive_id": directive_id, "project_path": proj, "reason": "completed"}),
+        )
+        else {
+            panic!("revoke_scoped_directive must succeed");
+        };
+        assert!(rev_out.contains("\"ok\":true"), "{rev_out}");
+    }
+}

@@ -1,100 +1,186 @@
-/** Compose page-scoped endpoint facades. No browser global, request or timer runs during construction. */
+/** Compose page-scoped endpoint facades. No browser global, request or timer runs during construction.
+ * Boot-critical domains stay synchronous; non-boot async domains load lazily on first method call
+ * and replace their own slot on the registry for zero-overhead subsequent calls. */
 import type { ApiTransport } from '../transport';
+import type { EndpointPorts } from './contracts';
 import { createEndpointPorts } from './ports';
 import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
 import { createPaperFoldersEndpoints } from './paper-folders';
-import { createOrchestrationsEndpoints } from './orchestrations';
-import { createToolsEndpoints } from './tools';
-import { createKnowledgeEndpoints } from './knowledge';
-import { createProfileEndpoints } from './profile';
-import { createUserContextEndpoints } from './user-context';
-import { createTimerEndpoints } from './timer';
-import { createSchedulerEndpoints } from './scheduler';
-import { createTasksEndpoints } from './tasks';
-import { createCompactionsEndpoints } from './compactions';
 import { createConversationsEndpoints } from './conversations';
-import { createTextEndpoints } from './text';
 import { createTranslateEndpoints } from './translate';
 import { createChatEndpoints } from './chat';
-import { createLogsEndpoints } from './logs';
-import { createSwarmEndpoints } from './swarm';
 import { createActivityEndpoints } from './activity';
-import { createDesktopEndpoints } from './desktop';
 import { createHealthEndpoints } from './health';
 import { createPricingEndpoints } from './pricing';
 import { createClientErrorEndpoints } from './client-error';
 import { createClientCrashEndpoints } from './client-crash';
 import { createNetworkEndpoints } from './network';
 import { createServerConfigEndpoints } from './server-config';
-import { createCostExperimentsEndpoints } from './cost-experiments';
 import { createFeaturesEndpoints } from './features';
 import { createProvidersEndpoints } from './providers';
-import { createLocalServeEndpoints } from './local-serve';
-import { createModelRoutingEndpoints } from './model-routing';
-import { createDispatchEndpoints } from './dispatch';
-import { createBrowserEndpoints } from './browser';
-import { createAuthSourcesEndpoints } from './auth-sources';
-import { createPrivateHostsEndpoints } from './private-hosts';
-import { createSitePacksEndpoints } from './site-packs';
-import { createCredentialsEndpoints } from './credentials';
-import { createProjectEndpoints } from './project';
-import { createMotionEndpoints } from './motion';
-import { createImagesEndpoints } from './images';
-import { createPdfEndpoints } from './pdf';
-import { createDocEndpoints } from './doc';
-import { createMediaEndpoints } from './media';
-import { createAudioEndpoints } from './audio';
-import { createVideosEndpoints } from './videos';
+import { createTasksEndpoints } from './tasks';
 import { createArtifactsEndpoints } from './artifacts';
+import { createMotionEndpoints } from './motion';
+
+function createLazyAsyncDomain<T extends object>(
+  owner: Record<string, unknown>,
+  ports: EndpointPorts,
+  key: string,
+  load: () => Promise<(ports: EndpointPorts) => T>,
+): T {
+  let loaded: T | null = null;
+  let loading: Promise<T> | null = null;
+  const ensure = (): Promise<T> => {
+    if (loaded) return Promise.resolve(loaded);
+    if (!loading) {
+      loading = load().then((factory) => {
+        const instance = factory(ports);
+        loaded = instance;
+        owner[key] = instance;
+        return instance;
+      }).catch((error: unknown) => {
+        loading = null;
+        throw error;
+      });
+    }
+    return loading;
+  };
+  return new Proxy({} as T, {
+    get(_target, prop) {
+      if (prop === 'then') return undefined;
+      if (loaded) return (loaded as Record<PropertyKey, unknown>)[prop];
+      return (...args: unknown[]) => ensure().then((instance) => {
+        const member = (instance as Record<PropertyKey, unknown>)[prop];
+        if (typeof member !== 'function') {
+          throw new TypeError(`Api.${key}.${String(prop)} is not a function`);
+        }
+        return (member as (...a: unknown[]) => unknown).apply(instance, args);
+      });
+    },
+  });
+}
+
 export function createEndpointRegistry(transport: ApiTransport, readLanguage: () => string) {
   const ports = createEndpointPorts(transport, readLanguage);
-  return { _ports: ports, request: ports.request, get: ports.get, post: ports.post, put: ports.put, patch: ports.patch, del: ports.del, stream: ports.stream, ApiError: transport.ApiError, _resolve: transport.resolvePath, pageRequestId: transport.pageRequestId,
+  const registry: Record<string, unknown> = {
+    _ports: ports,
+    request: ports.request,
+    get: ports.get,
+    post: ports.post,
+    put: ports.put,
+    patch: ports.patch,
+    del: ports.del,
+    stream: ports.stream,
+    ApiError: transport.ApiError,
+    _resolve: transport.resolvePath,
+    pageRequestId: transport.pageRequestId,
     folders: createFoldersEndpoints(ports),
     users: createUsersEndpoints(ports),
     paperFolders: createPaperFoldersEndpoints(ports),
-    orchestrations: createOrchestrationsEndpoints(ports),
-    tools: createToolsEndpoints(ports),
-    knowledge: createKnowledgeEndpoints(ports),
-    profile: createProfileEndpoints(ports),
-    userContext: createUserContextEndpoints(ports),
-    timer: createTimerEndpoints(ports),
-    scheduler: createSchedulerEndpoints(ports),
     tasks: createTasksEndpoints(ports),
-    compactions: createCompactionsEndpoints(ports),
     conversations: createConversationsEndpoints(ports),
-    text: createTextEndpoints(ports),
     translate: createTranslateEndpoints(ports),
     chat: createChatEndpoints(ports),
-    logs: createLogsEndpoints(ports),
-    swarm: createSwarmEndpoints(ports),
     activity: createActivityEndpoints(ports),
-    desktop: createDesktopEndpoints(ports),
     health: createHealthEndpoints(ports),
     pricing: createPricingEndpoints(ports),
     clientError: createClientErrorEndpoints(ports),
     clientCrash: createClientCrashEndpoints(ports),
     network: createNetworkEndpoints(ports),
     serverConfig: createServerConfigEndpoints(ports),
-    costExperiments: createCostExperimentsEndpoints(ports),
     features: createFeaturesEndpoints(ports),
     providers: createProvidersEndpoints(ports),
-    localServe: createLocalServeEndpoints(ports),
-    modelRouting: createModelRoutingEndpoints(ports),
-    dispatch: createDispatchEndpoints(ports),
-    browser: createBrowserEndpoints(ports),
-    authSources: createAuthSourcesEndpoints(ports),
-    privateHosts: createPrivateHostsEndpoints(ports),
-    sitePacks: createSitePacksEndpoints(ports),
-    credentials: createCredentialsEndpoints(ports),
-    project: createProjectEndpoints(ports),
-    motion: createMotionEndpoints(ports),
-    images: createImagesEndpoints(ports),
-    pdf: createPdfEndpoints(ports),
-    doc: createDocEndpoints(ports),
-    media: createMediaEndpoints(ports),
-    audio: createAudioEndpoints(ports),
-    videos: createVideosEndpoints(ports),
     artifacts: createArtifactsEndpoints(ports),
+    motion: createMotionEndpoints(ports),
+  };
+
+  registry.orchestrations = createLazyAsyncDomain(registry, ports, 'orchestrations', () => import('./orchestrations').then(m => m.createOrchestrationsEndpoints));
+  registry.tools = createLazyAsyncDomain(registry, ports, 'tools', () => import('./tools').then(m => m.createToolsEndpoints));
+  registry.knowledge = createLazyAsyncDomain(registry, ports, 'knowledge', () => import('./knowledge').then(m => m.createKnowledgeEndpoints));
+  registry.profile = createLazyAsyncDomain(registry, ports, 'profile', () => import('./profile').then(m => m.createProfileEndpoints));
+  registry.userContext = createLazyAsyncDomain(registry, ports, 'userContext', () => import('./user-context').then(m => m.createUserContextEndpoints));
+  registry.timer = createLazyAsyncDomain(registry, ports, 'timer', () => import('./timer').then(m => m.createTimerEndpoints));
+  registry.scheduler = createLazyAsyncDomain(registry, ports, 'scheduler', () => import('./scheduler').then(m => m.createSchedulerEndpoints));
+  registry.compactions = createLazyAsyncDomain(registry, ports, 'compactions', () => import('./compactions').then(m => m.createCompactionsEndpoints));
+  registry.text = createLazyAsyncDomain(registry, ports, 'text', () => import('./text').then(m => m.createTextEndpoints));
+  registry.logs = createLazyAsyncDomain(registry, ports, 'logs', () => import('./logs').then(m => m.createLogsEndpoints));
+  registry.swarm = createLazyAsyncDomain(registry, ports, 'swarm', () => import('./swarm').then(m => m.createSwarmEndpoints));
+  registry.desktop = createLazyAsyncDomain(registry, ports, 'desktop', () => import('./desktop').then(m => m.createDesktopEndpoints));
+  registry.costExperiments = createLazyAsyncDomain(registry, ports, 'costExperiments', () => import('./cost-experiments').then(m => m.createCostExperimentsEndpoints));
+  registry.localServe = createLazyAsyncDomain(registry, ports, 'localServe', () => import('./local-serve').then(m => m.createLocalServeEndpoints));
+  registry.modelRouting = createLazyAsyncDomain(registry, ports, 'modelRouting', () => import('./model-routing').then(m => m.createModelRoutingEndpoints));
+  registry.dispatch = createLazyAsyncDomain(registry, ports, 'dispatch', () => import('./dispatch').then(m => m.createDispatchEndpoints));
+  registry.browser = createLazyAsyncDomain(registry, ports, 'browser', () => import('./browser').then(m => m.createBrowserEndpoints));
+  registry.authSources = createLazyAsyncDomain(registry, ports, 'authSources', () => import('./auth-sources').then(m => m.createAuthSourcesEndpoints));
+  registry.privateHosts = createLazyAsyncDomain(registry, ports, 'privateHosts', () => import('./private-hosts').then(m => m.createPrivateHostsEndpoints));
+  registry.sitePacks = createLazyAsyncDomain(registry, ports, 'sitePacks', () => import('./site-packs').then(m => m.createSitePacksEndpoints));
+  registry.credentials = createLazyAsyncDomain(registry, ports, 'credentials', () => import('./credentials').then(m => m.createCredentialsEndpoints));
+  registry.project = createLazyAsyncDomain(registry, ports, 'project', () => import('./project').then(m => m.createProjectEndpoints));
+  registry.images = createLazyAsyncDomain(registry, ports, 'images', () => import('./images').then(m => m.createImagesEndpoints));
+  registry.pdf = createLazyAsyncDomain(registry, ports, 'pdf', () => import('./pdf').then(m => m.createPdfEndpoints));
+  registry.doc = createLazyAsyncDomain(registry, ports, 'doc', () => import('./doc').then(m => m.createDocEndpoints));
+  registry.media = createLazyAsyncDomain(registry, ports, 'media', () => import('./media').then(m => m.createMediaEndpoints));
+  registry.audio = createLazyAsyncDomain(registry, ports, 'audio', () => import('./audio').then(m => m.createAudioEndpoints));
+  registry.videos = createLazyAsyncDomain(registry, ports, 'videos', () => import('./videos').then(m => m.createVideosEndpoints));
+
+  return registry as {
+    _ports: EndpointPorts;
+    request: EndpointPorts['request'];
+    get: EndpointPorts['get'];
+    post: EndpointPorts['post'];
+    put: EndpointPorts['put'];
+    patch: EndpointPorts['patch'];
+    del: EndpointPorts['del'];
+    stream: EndpointPorts['stream'];
+    ApiError: ApiTransport['ApiError'];
+    _resolve: ApiTransport['resolvePath'];
+    pageRequestId: ApiTransport['pageRequestId'];
+    folders: ReturnType<typeof createFoldersEndpoints>;
+    users: ReturnType<typeof createUsersEndpoints>;
+    paperFolders: ReturnType<typeof createPaperFoldersEndpoints>;
+    tasks: ReturnType<typeof createTasksEndpoints>;
+    conversations: ReturnType<typeof createConversationsEndpoints>;
+    translate: ReturnType<typeof createTranslateEndpoints>;
+    chat: ReturnType<typeof createChatEndpoints>;
+    activity: ReturnType<typeof createActivityEndpoints>;
+    health: ReturnType<typeof createHealthEndpoints>;
+    pricing: ReturnType<typeof createPricingEndpoints>;
+    clientError: ReturnType<typeof createClientErrorEndpoints>;
+    clientCrash: ReturnType<typeof createClientCrashEndpoints>;
+    network: ReturnType<typeof createNetworkEndpoints>;
+    serverConfig: ReturnType<typeof createServerConfigEndpoints>;
+    features: ReturnType<typeof createFeaturesEndpoints>;
+    providers: ReturnType<typeof createProvidersEndpoints>;
+    artifacts: ReturnType<typeof createArtifactsEndpoints>;
+    motion: ReturnType<typeof createMotionEndpoints>;
+    orchestrations: ReturnType<typeof import('./orchestrations').createOrchestrationsEndpoints>;
+    tools: ReturnType<typeof import('./tools').createToolsEndpoints>;
+    knowledge: ReturnType<typeof import('./knowledge').createKnowledgeEndpoints>;
+    profile: ReturnType<typeof import('./profile').createProfileEndpoints>;
+    userContext: ReturnType<typeof import('./user-context').createUserContextEndpoints>;
+    timer: ReturnType<typeof import('./timer').createTimerEndpoints>;
+    scheduler: ReturnType<typeof import('./scheduler').createSchedulerEndpoints>;
+    compactions: ReturnType<typeof import('./compactions').createCompactionsEndpoints>;
+    text: ReturnType<typeof import('./text').createTextEndpoints>;
+    logs: ReturnType<typeof import('./logs').createLogsEndpoints>;
+    swarm: ReturnType<typeof import('./swarm').createSwarmEndpoints>;
+    desktop: ReturnType<typeof import('./desktop').createDesktopEndpoints>;
+    costExperiments: ReturnType<typeof import('./cost-experiments').createCostExperimentsEndpoints>;
+    localServe: ReturnType<typeof import('./local-serve').createLocalServeEndpoints>;
+    modelRouting: ReturnType<typeof import('./model-routing').createModelRoutingEndpoints>;
+    dispatch: ReturnType<typeof import('./dispatch').createDispatchEndpoints>;
+    browser: ReturnType<typeof import('./browser').createBrowserEndpoints>;
+    authSources: ReturnType<typeof import('./auth-sources').createAuthSourcesEndpoints>;
+    privateHosts: ReturnType<typeof import('./private-hosts').createPrivateHostsEndpoints>;
+    sitePacks: ReturnType<typeof import('./site-packs').createSitePacksEndpoints>;
+    credentials: ReturnType<typeof import('./credentials').createCredentialsEndpoints>;
+    project: ReturnType<typeof import('./project').createProjectEndpoints>;
+    images: ReturnType<typeof import('./images').createImagesEndpoints>;
+    pdf: ReturnType<typeof import('./pdf').createPdfEndpoints>;
+    doc: ReturnType<typeof import('./doc').createDocEndpoints>;
+    media: ReturnType<typeof import('./media').createMediaEndpoints>;
+    audio: ReturnType<typeof import('./audio').createAudioEndpoints>;
+    videos: ReturnType<typeof import('./videos').createVideosEndpoints>;
   };
 }

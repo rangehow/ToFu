@@ -3,6 +3,9 @@
 //!
 //! Zero `unsafe`, zero new crates.
 
+use rustix::fd::OwnedFd;
+use rustix::fs::{fstat, open, openat, statat, AtFlags, Mode, OFlags};
+use rustix::io::Errno;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -135,9 +138,12 @@ fn format_mib(bytes: u64) -> String {
     }
 }
 
+fn ancestor_slices(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(idx, _)| &path[..idx])
+}
+
 pub fn ancestors(path: &str) -> Vec<String> {
-    let parts: Vec<&str> = path.split('/').collect();
-    (1..parts.len()).map(|i| parts[..i].join("/")).collect()
+    ancestor_slices(path).map(str::to_owned).collect()
 }
 
 pub fn outermost(paths: &[String]) -> Vec<String> {
@@ -155,7 +161,7 @@ pub fn outermost(paths: &[String]) -> Vec<String> {
     });
     let mut kept: HashSet<String> = HashSet::new();
     for path in unique {
-        if !ancestors(&path).iter().any(|a| kept.contains(a)) {
+        if !ancestor_slices(&path).any(|a| kept.contains(a)) {
             kept.insert(path);
         }
     }
@@ -272,9 +278,9 @@ pub fn plan_content(
     project_manifests: &HashSet<String>,
 ) -> Value {
     let tracked_files: HashSet<&str> = tracked.iter().map(String::as_str).collect();
-    let mut occupied: HashSet<String> = HashSet::new();
+    let mut occupied: HashSet<&str> = HashSet::new();
     for path in tracked {
-        for anc in ancestors(path) {
+        for anc in ancestor_slices(path) {
             occupied.insert(anc);
         }
     }
@@ -299,26 +305,25 @@ pub fn plan_content(
     }
 
     for &path in &files {
-        let parts: Vec<&str> = path.split('/').collect();
-        let env_dir = if parts.len() > 1 && *parts.last().unwrap_or(&"") == "pyvenv.cfg" {
-            Some(parts[..parts.len() - 1].join("/"))
-        } else if parts.len() > 2 {
-            parts[1..parts.len() - 1]
-                .iter()
-                .position(|&p| p == "conda-meta")
-                .map(|idx| parts[..idx + 1].join("/"))
+        let env_dir: Option<&str> = if let Some(parent) = path.strip_suffix("/pyvenv.cfg") {
+            (!parent.is_empty()).then_some(parent)
+        } else if let Some(pos) = path.find("/conda-meta/") {
+            (pos > 0).then_some(&path[..pos])
         } else {
             None
         };
         if let Some(env) = env_dir {
-            if eligible(&env) && !shared.contains_key(&env) {
-                shared.insert(env, Value::String("virtual environment".to_owned()));
+            if eligible(env) && !shared.contains_key(env) {
+                shared.insert(
+                    env.to_owned(),
+                    Value::String("virtual environment".to_owned()),
+                );
             }
         }
     }
 
     let is_covered = |shared_map: &Map<String, Value>, path: &str| -> bool {
-        shared_map.contains_key(path) || ancestors(path).iter().any(|a| shared_map.contains_key(a))
+        shared_map.contains_key(path) || ancestor_slices(path).any(|a| shared_map.contains_key(a))
     };
 
     if nested_projects == Some("shared") {
@@ -342,21 +347,20 @@ pub fn plan_content(
         .filter(|p| !is_covered(&shared, p))
         .collect();
 
-    let mut totals: HashMap<String, usize> = HashMap::new();
-    let mut sources: HashMap<String, usize> = HashMap::new();
+    let mut totals: HashMap<&str, usize> = HashMap::new();
+    let mut sources: HashMap<&str, usize> = HashMap::new();
+    let mut dir_set: HashSet<&str> = HashSet::new();
     for &path in &remaining {
         let parent = path.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        *totals.entry(parent.to_owned()).or_insert(0) += 1;
+        *totals.entry(parent).or_insert(0) += 1;
         if source_file(path) {
-            *sources.entry(parent.to_owned()).or_insert(0) += 1;
+            *sources.entry(parent).or_insert(0) += 1;
+        }
+        for anc in ancestor_slices(path) {
+            dir_set.insert(anc);
         }
     }
-    let mut directories: Vec<String> = remaining
-        .iter()
-        .flat_map(|p| ancestors(p))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let mut directories: Vec<&str> = dir_set.into_iter().collect();
     directories.sort_by(|a, b| {
         b.matches('/')
             .count()
@@ -364,54 +368,159 @@ pub fn plan_content(
             .then_with(|| a.cmp(b))
     });
     for directory in directories {
-        let total = totals.get(&directory).copied().unwrap_or(0);
-        let source = sources.get(&directory).copied().unwrap_or(0);
-        if eligible(&directory) && total >= bulk_directory_files && 2 * source < total {
+        let total = totals.get(directory).copied().unwrap_or(0);
+        let source = sources.get(directory).copied().unwrap_or(0);
+        if eligible(directory) && total >= bulk_directory_files && 2 * source < total {
             shared.insert(
-                directory,
+                directory.to_owned(),
                 Value::String(format!("{} data files", format_u64_commas(total as u64))),
             );
             continue;
         }
         let parent = directory.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        *totals.entry(parent.to_owned()).or_insert(0) += total;
-        *sources.entry(parent.to_owned()).or_insert(0) += source;
+        *totals.entry(parent).or_insert(0) += total;
+        *sources.entry(parent).or_insert(0) += source;
     }
 
     let root_p = Path::new(root);
-    let mut skipped: Vec<String> = Vec::new();
-    let mut versioned: Vec<String> = Vec::new();
-    let mut versioned_bytes: u64 = 0;
+    let uncovered: Vec<&str> = remaining
+        .into_iter()
+        .filter(|path| !is_covered(&shared, path))
+        .collect();
 
-    for &path in &remaining {
-        if is_covered(&shared, path) {
-            continue;
-        }
+    enum FileOutcome<'a> {
+        Missing,
+        Skipped(&'a str),
+        SharedLarge(&'a str, u64),
+        Versioned(&'a str, u64),
+    }
+
+    fn inspect_file_fallback<'a>(
+        root_p: &Path,
+        large_file_bytes: u64,
+        path: &'a str,
+    ) -> FileOutcome<'a> {
         let target = root_p.join(path);
         let info = match fs::symlink_metadata(&target) {
             Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                skipped.push(path.to_owned());
-                continue;
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return FileOutcome::Missing,
+            Err(_) => return FileOutcome::Skipped(path),
         };
         let mode = info.mode();
         let is_lnk = (mode & 0o170000) == 0o120000;
         let is_reg = (mode & 0o170000) == 0o100000;
         if is_lnk {
-            versioned.push(path.to_owned());
-            versioned_bytes += info.size();
+            FileOutcome::Versioned(path, info.size())
         } else if !is_reg || File::open(&target).is_err() {
-            skipped.push(path.to_owned());
+            FileOutcome::Skipped(path)
         } else if info.size() >= large_file_bytes && anchored_pattern(path).is_some() {
-            shared.insert(path.to_owned(), Value::String(format_mib(info.size())));
+            FileOutcome::SharedLarge(path, info.size())
         } else {
-            versioned.push(path.to_owned());
-            versioned_bytes += info.size();
+            FileOutcome::Versioned(path, info.size())
         }
     }
-    skipped.retain(|p| anchored_pattern(p).is_some());
+
+    fn inspect_at<'a>(
+        dir_fd: &OwnedFd,
+        rel: &str,
+        large_file_bytes: u64,
+        full_path: &'a str,
+    ) -> FileOutcome<'a> {
+        // Combine readability check and stat into one `openat(O_NOFOLLOW | O_NONBLOCK)`
+        // + `fstat(fd)`, avoiding a second full-path walk/FUSE lookup for every regular file.
+        match openat(
+            dir_fd,
+            rel,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let Ok(st) = fstat(&fd) else {
+                    return FileOutcome::Skipped(full_path);
+                };
+                let is_reg = (st.st_mode & 0o170000) == 0o100000;
+                if !is_reg {
+                    FileOutcome::Skipped(full_path)
+                } else {
+                    let size = u64::try_from(st.st_size).unwrap_or(0);
+                    if size >= large_file_bytes && anchored_pattern(full_path).is_some() {
+                        FileOutcome::SharedLarge(full_path, size)
+                    } else {
+                        FileOutcome::Versioned(full_path, size)
+                    }
+                }
+            }
+            Err(Errno::NOENT) => FileOutcome::Missing,
+            Err(Errno::LOOP) => match statat(dir_fd, rel, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) if (st.st_mode & 0o170000) == 0o120000 => {
+                    FileOutcome::Versioned(full_path, u64::try_from(st.st_size).unwrap_or(0))
+                }
+                Ok(_) => FileOutcome::Skipped(full_path),
+                Err(Errno::NOENT) => FileOutcome::Missing,
+                Err(_) => FileOutcome::Skipped(full_path),
+            },
+            Err(_) => FileOutcome::Skipped(full_path),
+        }
+    }
+
+    let root_fd = open(
+        root_p,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok();
+    let mut last_dir: Option<(&str, OwnedFd)> = None;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut versioned: Vec<String> = Vec::with_capacity(uncovered.len());
+    let mut versioned_bytes: u64 = 0;
+
+    for path in uncovered {
+        let outcome = if let Some(ref rfd) = root_fd {
+            if let Some((parent, base)) = path.rsplit_once('/') {
+                if !parent.is_empty() && !base.is_empty() && base != "." && base != ".." {
+                    let cached_hit = last_dir
+                        .as_ref()
+                        .is_some_and(|(cached_parent, _)| *cached_parent == parent);
+                    if !cached_hit {
+                        last_dir = openat(
+                            rfd,
+                            parent,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .ok()
+                        .map(|fd| (parent, fd));
+                    }
+                    if let Some((_, ref dfd)) = last_dir {
+                        inspect_at(dfd, base, large_file_bytes, path)
+                    } else {
+                        inspect_at(rfd, path, large_file_bytes, path)
+                    }
+                } else {
+                    inspect_at(rfd, path, large_file_bytes, path)
+                }
+            } else {
+                inspect_at(rfd, path, large_file_bytes, path)
+            }
+        } else {
+            inspect_file_fallback(root_p, large_file_bytes, path)
+        };
+        match outcome {
+            FileOutcome::Missing => {}
+            FileOutcome::Skipped(p) => {
+                if anchored_pattern(p).is_some() {
+                    skipped.push(p.to_owned());
+                }
+            }
+            FileOutcome::SharedLarge(p, size) => {
+                shared.insert(p.to_owned(), Value::String(format_mib(size)));
+            }
+            FileOutcome::Versioned(p, size) => {
+                versioned.push(p.to_owned());
+                versioned_bytes += size;
+            }
+        }
+    }
 
     json!({
         "shared": shared,
@@ -632,7 +741,7 @@ pub fn hidden_candidates(
                 && !runtime_path(path, artifact_prefix, forbidden_parts, forbidden_roots)
                 && anchored_pattern(path).is_some()
                 && !known.contains(path)
-                && !ancestors(path).iter().any(|a| known.contains(a))
+                && !ancestor_slices(path).any(|a| known.contains(a))
         })
         .collect()
 }

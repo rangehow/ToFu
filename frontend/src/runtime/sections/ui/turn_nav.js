@@ -82,40 +82,74 @@ async function openConversationAtQuestion(conversationId, question) {
 }
 runtimeScope.openConversationAtQuestion = openConversationAtQuestion;
 
+let _turnNavigationModule = null;
+let _turnNavigationPromise = null;
+let _turnNavigationLatestConv = null;
+
+function _mountTurnNavigationWithModule(mod, nav) {
+  _turnNavigation?.destroy();
+  _turnNavigationHost = nav;
+  _turnNavigation = nav ? mod.createTurnNavigation({
+    host: nav,
+    translate: (key, params) => t(key, params),
+    scrollToTurn,
+    directoryKey: (id) => runtimeScope.ConversationTurnStore.roundDirectoryKey(id),
+    directory: async (id, offset, limit, anchor) => {
+      const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
+      if (!active || active.id !== id) throw new Error('Conversation changed');
+      return runtimeScope.ConversationTurnStore.loadConversationRoundDirectory(active, 'main', offset, limit, anchor);
+    },
+    hydrateRound: async (id, entry) => {
+      const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
+      if (!active || active.id !== id) throw new Error('Conversation changed');
+      await runtimeScope.ConversationTurnStore.hydrateConversationRound(active, 'main', entry);
+    },
+    loadEarlier: async (conversationId, beforeOrdinal) => {
+      const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
+      if (!conv || conv.id !== conversationId) return;
+      await runtimeScope.ConversationTurnStore.loadConversationTurnPage(conv, 'main', beforeOrdinal, 64);
+    },
+  }) : null;
+}
+
 function buildTurnNav(conv) {
   const nav = document.getElementById('turnNav');
   const conversationId = conv?._localOnly ? '' : conv?.id || '';
   if (conversationId !== _turnNavigationConvId || nav !== _turnNavigationHost) _turnJumpEpoch++;
   _turnNavigationConvId = conversationId;
-  if (nav !== _turnNavigationHost) {
+  _turnNavigationLatestConv = conv;
+  if (!nav) {
     _turnNavigation?.destroy();
-    _turnNavigationHost = nav;
-    _turnNavigation = nav ? createTurnNavigation({
-      host: nav,
-      translate: (key, params) => t(key, params),
-      scrollToTurn,
-      directoryKey: (id) => runtimeScope.ConversationTurnStore.roundDirectoryKey(id),
-      directory: async (id, offset, limit, anchor) => {
-        const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
-        if (!active || active.id !== id) throw new Error('Conversation changed');
-        return runtimeScope.ConversationTurnStore.loadConversationRoundDirectory(active, 'main', offset, limit, anchor);
-      },
-      hydrateRound: async (id, entry) => {
-        const active = typeof getActiveConv === 'function' ? getActiveConv() : null;
-        if (!active || active.id !== id) throw new Error('Conversation changed');
-        await runtimeScope.ConversationTurnStore.hydrateConversationRound(active, 'main', entry);
-      },
-
-      loadEarlier: async (conversationId, beforeOrdinal) => {
-        const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
-        if (!conv || conv.id !== conversationId) return;
-        await runtimeScope.ConversationTurnStore.loadConversationTurnPage(conv, 'main', beforeOrdinal, 64);
-      },
-    }) : null;
+    _turnNavigation = null;
+    _turnNavigationHost = null;
+    return;
   }
   const state = conversationId
     ? runtimeScope.ConversationTurnStore?.readRuntimeState?.(conversationId)
     : null;
+  if (!_turnNavigationModule) {
+    const hasTurns = Boolean(conversationId && ((state?.laneOrder?.main?.length || 0) > 0 || (conv?._serverTurnCount || 0) > 0));
+    if (!hasTurns) {
+      nav.dataset.empty = 'true';
+      return;
+    }
+    if (!_turnNavigationPromise) {
+      _turnNavigationPromise = loadLazyFeature(
+        'turnNavigation', () => import('../features/conversation-bar/turn-navigation'),
+      ).then((mod) => {
+        _turnNavigationModule = mod;
+        buildTurnNav(_turnNavigationLatestConv);
+        return mod;
+      }).catch((error) => {
+        _turnNavigationPromise = null;
+        throw error;
+      });
+    }
+    return;
+  }
+  if (nav !== _turnNavigationHost) {
+    _mountTurnNavigationWithModule(_turnNavigationModule, nav);
+  }
   _turnNavigation?.update(conversationId, state || null);
 }
 

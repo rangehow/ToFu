@@ -619,7 +619,7 @@ function _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) {
       /* Tool names alone are evidence only when no per-call record exists. */
       if (timelineCalls.length === 0 && omittedToolCalls === 0 && a.tools && a.tools.length > 0) {
         const toolHTML = a.tools.slice(-6).map(name => {
-          const td = _TOOL_DISPLAY[name];
+          const td = explicitToolRoundDisplay(name);
           const label = td ? (td.label || name) : name;
           return `<span class="sw-a-tool-tag" title="${escapeHtml(name)}">${toolRoundSvg({ toolName: name })}${escapeHtml(label)}</span>`;
         }).join("");

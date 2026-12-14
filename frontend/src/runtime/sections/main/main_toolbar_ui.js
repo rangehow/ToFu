@@ -414,7 +414,7 @@ const _modelPickerStartup = createModelPickerStartup({
         if (!routingDocument) throw new Error('Model routing unavailable');
         _modelPickerLastRouting = routingDocument;
         // Accepted routing is a wake hint; the audio API owns callability.
-        void audioCapabilities.routingAccepted(routingResponse.revision ?? routingDocument.revision);
+        runtimeScope._audioCapabilitiesRoutingAccepted?.(routingResponse.revision ?? routingDocument.revision);
         _reasoningControls = Array.isArray(routingResponse?.reasoning_controls)
           ? routingResponse.reasoning_controls : undefined;
         const v2Models = _modelRoutingDropdownModels(
@@ -838,8 +838,9 @@ function _applyFlowUI(flowVal) {
 }
 
 function _reconcileActiveFlowCatalog(custom) {
-  if (typeof reconcileOrchestrationFlowSelection !== 'function') return false;
-  const next = reconcileOrchestrationFlowSelection(activeFlow, custom, true);
+  const picker = _loadedOrchestrationFlowPicker;
+  if (!picker || typeof picker.reconcileOrchestrationFlowSelection !== 'function') return false;
+  const next = picker.reconcileOrchestrationFlowSelection(activeFlow, custom, true);
   if (next === activeFlow) return false;
   _applyFlowUI(next);
   const conv = typeof getActiveConv === 'function' ? getActiveConv() : null;
@@ -857,10 +858,15 @@ function _reconcileActiveFlowCatalog(custom) {
 }
 
 function _flowDisplayName(flowVal) {
-  return typeof orchestrationFlowPickerDisplayName === 'function'
-    ? orchestrationFlowPickerDisplayName(
-      flowVal, _flowCatalogSnapshot(), t)
-    : String(flowVal || '');
+  const picker = _loadedOrchestrationFlowPicker;
+  if (picker && typeof picker.orchestrationFlowPickerDisplayName === 'function') {
+    return picker.orchestrationFlowPickerDisplayName(
+      flowVal, _flowCatalogSnapshot(), t);
+  }
+  if (flowVal) {
+    void _ensureOrchestrationFlowPicker().then(() => _syncActiveFlowLabel()).catch(() => {});
+  }
+  return String(flowVal || '');
 }
 
 function _syncActiveFlowLabel() {
@@ -980,7 +986,8 @@ function openOrchestrationFromAgentMode() {
 
 function _renderFlowMenu(custom) {
   const list = document.getElementById("flowMenuList");
-  if (!list || typeof projectOrchestrationFlowPickerItems !== 'function') {
+  const picker = _loadedOrchestrationFlowPicker;
+  if (!list || !picker || typeof picker.projectOrchestrationFlowPickerItems !== 'function') {
     return false;
   }
   const focused = list.contains(document.activeElement)
@@ -988,22 +995,22 @@ function _renderFlowMenu(custom) {
   const catalog = typeof _orchestrationFlowCatalog !== 'undefined'
     ? _orchestrationFlowCatalog : null;
   let catalogNoticeVisible = false;
-  if (typeof renderOrchestrationFlowCatalogNotice === 'function') {
-    catalogNoticeVisible = renderOrchestrationFlowCatalogNotice(
+  if (typeof picker.renderOrchestrationFlowCatalogNotice === 'function') {
+    catalogNoticeVisible = picker.renderOrchestrationFlowCatalogNotice(
       document.getElementById('flowMenuStatus'), catalog, t);
   }
-  const items = projectOrchestrationFlowPickerItems(custom, t, {
+  const items = picker.projectOrchestrationFlowPickerItems(custom, t, {
     includeNone: false, includeBuiltins: false,
   });
   list.innerHTML = items.length ? items.map(it => {
     const sel = it.flow === activeFlow;
     const on = sel ? 'true' : 'false';
-    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
+    return `<button type="button" class="flow-menu-item${sel ? ' selected' : ''}" role="radio" aria-checked="${on}" aria-selected="${on}" data-flow="${escapeHtml(it.flow)}"><span class="flow-menu-icon">${picker.orchestrationFlowPickerIcon(it.flow)}</span><span class="flow-menu-text"><span class="flow-menu-name">${escapeHtml(it.name)}</span><span class="flow-menu-desc">${escapeHtml(it.desc)}</span></span><span class="flow-menu-check">✓</span></button>`;
   }).join('') : (catalogNoticeVisible ? ''
     : `<div class="agent-workflow-empty">${escapeHtml(t('toolbar.noSavedWorkflows'))}</div>`);
-  if (typeof wireOrchestrationFlowPicker === 'function') {
+  if (typeof picker.wireOrchestrationFlowPicker === 'function') {
     const focusTrigger = () => document.getElementById('agentModeToggle')?.focus();
-    wireOrchestrationFlowPicker(list, {
+    picker.wireOrchestrationFlowPicker(list, {
       onSelect(flow) { setActiveFlow(flow); focusTrigger(); },
       onEscape() { if (_closeAgentModeMenu()) focusTrigger(); },
     });
@@ -1021,9 +1028,9 @@ function _renderFlowMenu(custom) {
 async function _populateFlowMenu() {
   const list = document.getElementById("flowMenuList");
   if (!list) return;
-  // One shared catalogue owns custom-workflow transport, projection,
-  // freshness and failure fallback for desktop and mobile.
   const owner = ++_flowMenuRenderGeneration;
+  await _ensureOrchestrationFlowPicker();
+  if (owner !== _flowMenuRenderGeneration) return false;
   const catalog = typeof _orchestrationFlowCatalog !== 'undefined'
       && _orchestrationFlowCatalog ? _orchestrationFlowCatalog : null;
   const request = catalog ? catalog.load() : Promise.resolve([]);

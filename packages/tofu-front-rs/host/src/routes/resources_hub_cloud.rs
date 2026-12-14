@@ -1357,9 +1357,14 @@ pub(super) async fn collect_knowledge_item(
     payload.insert("sort".to_owned(), Value::String("updated_desc".into()));
     let raw = routes.query("knowledge.catalog", payload).await.ok()?;
     let obj = raw.as_object()?;
-    let total_docs = obj
-        .get("total")
+    let total_docs = raw
+        .pointer("/totals/documents")
         .and_then(Value::as_u64)
+        .or_else(|| {
+            raw.pointer("/pagination/total_items")
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| obj.get("total").and_then(Value::as_u64))
         .or_else(|| {
             obj.get("documents")
                 .and_then(Value::as_array)

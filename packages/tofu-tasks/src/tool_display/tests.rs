@@ -628,6 +628,39 @@ fn browser_tool_family_covers_every_action_and_tab_title_truncation() {
         "Close tab"
     );
     assert_eq!(
+        format_tool_start("browser_close", &json!({"tab_id": 5})).query,
+        "Close tab"
+    );
+    let exec_res = format_tool_result(
+        "browser_execute_js",
+        &json!({"tab_id": 2, "expression": "document.title"}),
+        &json!({"ok": true, "value": "Dashboard", "page": {"tab_id": 2, "title": "Admin Dashboard", "url": "https://app.example/"}}).to_string(),
+        false,
+    );
+    assert_eq!(
+        exec_res.query_override.as_deref(),
+        Some("Execute JS in \"Admin Dashboard\"")
+    );
+    assert_eq!(
+        exec_res
+            .results
+            .as_ref()
+            .and_then(|r| r.first())
+            .and_then(|v| v["tabTitle"].as_str()),
+        Some("Admin Dashboard")
+    );
+    let snap_res = format_tool_result(
+        "browser_snapshot",
+        &json!({"tab_id": 2}),
+        &json!({"url": "https://app.example/", "title": "Settings", "text": ""}).to_string(),
+        false,
+    );
+    assert_eq!(
+        snap_res.query_override.as_deref(),
+        Some("Snapshot \"Settings\"")
+    );
+    assert!(snap_res.results.is_none());
+    assert_eq!(
         format_tool_start(
             "browser_navigate",
             &json!({"url": "https://x.test", "newTab": true})

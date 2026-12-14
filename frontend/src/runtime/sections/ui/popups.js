@@ -11,25 +11,76 @@
 
 // Temporary composition bridge; delete when composer orchestration migrates.
 let _selectionPopup = null;
+let _selectionPopupModule = null;
+let _selectionPopupLoading = null;
+let _selectionPopupTriggerAttached = false;
 let _pendingReplyQuotes = [];
 
+function _loadSelectionPopupModule() {
+  if (_selectionPopupModule) return Promise.resolve(_selectionPopupModule);
+  if (!_selectionPopupLoading) {
+    _selectionPopupLoading = loadLazyFeature(
+      'selectionPopup', () => import('../selection-popup'),
+    ).then((mod) => {
+      _selectionPopupModule = mod;
+      return mod;
+    }).catch((error) => {
+      _selectionPopupLoading = null;
+      throw error;
+    });
+  }
+  return _selectionPopupLoading;
+}
+
+function _mountSelectionPopupNow() {
+  if (_selectionPopup) return Promise.resolve(_selectionPopup);
+  return _loadSelectionPopupModule().then((mod) => {
+    if (_selectionPopup) return _selectionPopup;
+    _selectionPopup = mod.createSelectionPopup({
+      t,
+      conversationId: () => getActiveConv()?.id || null,
+      quote: ({ text }) => {
+        _addReplyQuote(text);
+        document.getElementById('userInput')?.focus();
+      },
+      branch: ({ conversationId, turnId, text }) => {
+        if (getActiveConv()?.id !== conversationId) return Promise.resolve(false);
+        const title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 40).join('');
+        return promptNewBranch(turnId, title, text);
+      },
+    });
+    if (typeof retainedCompositionLifecycle !== 'undefined') {
+      retainedCompositionLifecycle.add(_selectionPopup.destroy);
+    }
+    return _selectionPopup;
+  }).catch(() => null);
+}
+
 function _initSelectionPopup() {
-  _selectionPopup?.destroy();
-  _selectionPopup = createSelectionPopup({
-    t,
-    conversationId: () => getActiveConv()?.id || null,
-    quote: ({ text }) => {
-      _addReplyQuote(text);
-      document.getElementById('userInput')?.focus();
-    },
-    branch: ({ conversationId, turnId, text }) => {
-      if (getActiveConv()?.id !== conversationId) return Promise.resolve(false);
-      const title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 40).join('');
-      return promptNewBranch(turnId, title, text);
-    },
-  });
+  if (_selectionPopupTriggerAttached || typeof document === 'undefined') return;
+  _selectionPopupTriggerAttached = true;
+  const onSelectCandidate = () => {
+    if (_selectionPopup) return;
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
+    const anchor = sel.anchorNode;
+    const host = anchor?.nodeType === 1 ? anchor : anchor?.parentElement;
+    if (!host?.closest?.('.chat-container')) return;
+    void _mountSelectionPopupNow().then(() => {
+      // Re-dispatch mouseup so the freshly mounted popup immediately shows for this selection.
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+  };
+  document.addEventListener('mouseup', onSelectCandidate, { passive: true });
+  document.addEventListener('touchend', onSelectCandidate, { passive: true });
+  document.addEventListener('keyup', onSelectCandidate, { passive: true });
   if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(_selectionPopup.destroy);
+    retainedCompositionLifecycle.add(() => {
+      document.removeEventListener('mouseup', onSelectCandidate);
+      document.removeEventListener('touchend', onSelectCandidate);
+      document.removeEventListener('keyup', onSelectCandidate);
+      _selectionPopupTriggerAttached = false;
+    });
   }
 }
 
@@ -51,7 +102,19 @@ function _renderReplyQuoteChips() {
     container.className = 'reply-quote-container';
     inputActions.parentElement.insertBefore(container, inputActions);
   }
-  renderReplyQuotePreviews(container, _pendingReplyQuotes, t, _removeReplyQuote);
+  if (!_pendingReplyQuotes.length && !_selectionPopupModule) {
+    container.textContent = '';
+    return;
+  }
+  if (_selectionPopupModule) {
+    _selectionPopupModule.renderReplyQuotePreviews(container, _pendingReplyQuotes, t, _removeReplyQuote);
+    return;
+  }
+  void _loadSelectionPopupModule().then((mod) => {
+    if (container.isConnected) {
+      mod.renderReplyQuotePreviews(container, _pendingReplyQuotes, t, _removeReplyQuote);
+    }
+  }).catch(() => {});
 }
 
 window.addEventListener('tofu:language-change', _renderReplyQuoteChips);

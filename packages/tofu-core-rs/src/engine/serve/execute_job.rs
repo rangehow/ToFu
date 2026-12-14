@@ -1846,8 +1846,7 @@ fn execute_conversation_attempt(
         attempt["operation"].as_str(),
         Some("regenerate" | "answer_guidance")
     );
-    let ledger_will_be_active = ctx.client.backend() == StorageBackend::TofuDb
-        && ledger_operation_eligible
+    let ledger_will_be_active = ledger_operation_eligible
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()
@@ -2436,8 +2435,7 @@ fn execute_conversation_attempt(
 
     // The ledger is an append-only transcript: it cannot rewind to an edited
     // submitted Turn or clobber checkpoint-adopted guidance/tool rounds.
-    let ledger_eligible = ctx.client.backend() == StorageBackend::TofuDb
-        && ledger_operation_eligible
+    let ledger_eligible = ledger_operation_eligible
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()

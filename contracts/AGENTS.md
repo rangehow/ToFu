@@ -17,7 +17,7 @@ Authority by surface:
 
 - **HTTP surface (`contracts/api_v1.yaml`)**: generated OpenAPI 3.1 document.
   Never edit it; edit `contracts/api_v1.paths.yaml` (paths/operations) and
-  `packages/tofu-contracts/src/openapi_components.rs` (components) instead.
+  `packages/tofu-api-contracts/src/openapi_components.rs` (components) instead.
   OpenAPI paths use `{parameter}`; route rules use `<parameter>` in
   `route_registry.rs`. Generated `OPERATIONS` is the runtime registration table
   consumed by authz and the debug dispatch fence.
@@ -25,10 +25,10 @@ Authority by surface:
   parameters, request/response documents and descriptions. It contains only a
   component marker; `make contracts` renders the full `api_v1.yaml` by injecting
   the Rust component registry.
-- **OpenAPI components (`packages/tofu-contracts/src/openapi_components.rs`)**:
+- **OpenAPI components (`packages/tofu-api-contracts/src/openapi_components.rs`)**:
   hand-authored single source for every schema, response, parameter and
   security scheme. `tofu-xtask contracts` renders them into `api_v1.yaml`.
-- **Route registration (`packages/tofu-contracts/src/route_registry.rs`)**:
+- **Route registration (`packages/tofu-api-contracts/src/route_registry.rs`)**:
   hand-authored single source for method, rule, transport, scopes, owner and
   handler. `tofu-xtask contracts` generates `OPERATIONS` and
   `contracts/api_endpoint_index_v1.json` from it; `api_v1.yaml` is checked
@@ -66,8 +66,8 @@ Authority by surface:
 
 | Canonical contract(s) | Generated consumer(s) |
 |---|---|
-| `contracts/api_v1.paths.yaml` + `packages/tofu-contracts/src/openapi_components.rs` | `contracts/api_v1.yaml` |
-| `packages/tofu-contracts/src/route_registry.rs` + `contracts/api_v1.paths.yaml` | `packages/tofu-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
+| `contracts/api_v1.paths.yaml` + `packages/tofu-api-contracts/src/openapi_components.rs` | `contracts/api_v1.yaml` |
+| `packages/tofu-api-contracts/src/route_registry.rs` + `contracts/api_v1.paths.yaml` | `packages/tofu-api-contracts/src/generated_api_v1.rs`, `contracts/api_endpoint_index_v1.json` |
 | `contracts/events_v1.json` | `packages/tofu-contracts/src/generated_events_v1.rs`, `frontend/src/api/event-contract.generated.ts` |
 | `contracts/events_v1.json` + `contracts/conversation_sync_v3.yaml` | `contracts/fixtures/events/*.json` (71), `contracts/fixtures/push/*.json` (37), `contracts/fixtures/sync_v3/*.json` (9) |
 | `contracts/storage_operations_v1.json` | `packages/tofu-contracts/src/generated_storage_operations.rs` |
@@ -89,11 +89,11 @@ Authority by surface:
 | `contracts/paper_build_v1.schema.json` + `contracts/project_file_receipts_v1.schema.json` | `frontend/src/api/paper-build.generated.ts`, `contracts/generated/paper_build_v1.json`, `contracts/generated/file_receipts_v1.json` |
 | `contracts/model_context_v1.schema.json` | `packages/tofu-db/src/generated_model_context_projection.rs` |
 | `contracts/task_event_delivery_v1.json` | `packages/tofu-db/src/generated_task_event_delivery.rs` |
-| `contracts/worker_control_v1.json` + `contracts/conversation_control_v1.json` | `packages/tofu-db/src/generated_worker_control.rs`, `contracts/native_commit_watch_abi_v1.h` |
+| `contracts/worker_control_v1.json` + `contracts/conversation_control_v1.json` | `packages/tofu-db/src/generated_worker_control.rs` |
 | `contracts/request_inspector_projection_v1.json` | `packages/tofu-db/src/generated_request_inspector_projection.rs` |
 | `contracts/native_checkpoint_control_v1.schema.json` | `packages/tofu-db/src/generated_checkpoint_transport.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json` |
 | `contracts/tool_result_surfaces_v1.json` | `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts` |
-| `contracts/native_checkpoint_storage_abi_v1.json` | `contracts/native_checkpoint_storage_abi_v1.h`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs` |
+| `contracts/native_checkpoint_storage_abi_v1.json` | `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs` |
 
 Frontend-only contract scripts in `package.json` (`npm run generate:i18n`,
 `npm run generate:note-presentation`, `npm run generate:rich-response`,

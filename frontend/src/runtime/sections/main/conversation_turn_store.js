@@ -454,7 +454,7 @@ async function _editNativeTurn(conv, turnId) {
       || projection.pdfTexts?.length || projection.attachments?.length,
   );
   if (typeof openTurnInlineEditor === 'function') {
-    const session = openTurnInlineEditor({
+    const session = await openTurnInlineEditor({
       conversationId: conv.id,
       turnId,
       text: currentText,

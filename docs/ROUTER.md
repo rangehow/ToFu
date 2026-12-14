@@ -428,6 +428,77 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     the authenticated owner boundary provides traceability and loop safety without UX friction);
     polling conversation status on a timer loop (rejected: wastes storage/CPU and violates
     Standing Principle 5's no-tuning-hyperparameters rule).
+- **Online API performance wave: durable exact-invalidation daily payroll/cost projection, N+1 router/project storm elimination, zero-clone sync projection, compiled pricing, single-pass v4 envelopes, and scoped task wakes** (2026-12-14):
+  - *Problem*: Six online API hot paths suffered avoidable latency and allocation storms:
+    (1) **Cold payroll/cost rescans and scanner bugs**: `conversation.list` emits snake_case
+    `"msg_count"`, causing `row_is_provably_empty` (`msgCount`/`message_count`) to scan empty
+    conversations across `office_payroll.rs`, `daily_report.rs`, and `oauth_accounts/usage.rs`;
+    `extract_revision_stamp` filtered out `rev == 0`, making `rev == 0` rows uncacheable; and
+    `OfficePayrollCache` lived purely in RAM, forcing full N-conversation `conversation.turn_usage`
+    scans on every cold start and duplicating work with `daily_report::compute_month_cost_overview`.
+    (2) **Serial N+1 storage RPC storms**: `read_project_dispatch_assignments_for_office`,
+    `read_office_facts`, `GET /api/v4/router/projects`, `projects/coordination_read.rs`, and
+    `projects/history_and_continuity.rs` issued sequential per-project and per-assignment
+    `project.dispatch.get`, `conversation.get`, `record.get`, `turn.get`, and `turn.attempt.get`
+    round trips.
+    (3) **Multi-MB `serde_json::Value` deep clones on `/sync` & `/turns/history`**:
+    `sync_projection.rs`, `history_page.rs`, `snapshot_projection.rs`, `tofu-core-utils/src/turn_projection.rs`,
+    and `tofu-conversation-sync/src/tool_results.rs` deep-cloned `toolRounds`, `segments`,
+    `turns`, and tool outputs 7–9× per snapshot read.
+    (4) **Per-round pricing JSON re-parsing**: `pricing::build_rate_card` rebuilt the static JSON
+    tree on every call, and `compute_cost` re-parsed tier/peak JSON arrays and called
+    `normalize_usage` three times per API round while allocating a 20-key `Value::Object`.
+    (5) **Double-pass sorted JSON + ETag and gzip copy**: `v4_conditional_read_response` and
+    `handle_list_conversations` walked and sorted the JSON AST twice when `If-None-Match` was
+    absent, allocated per-object sort `Vec`s, and copied gzip `Bytes` back into `Vec<u8>`.
+    (6) **Hidden full-transcript fetch, blocking I/O, and broadcast wakes**:
+    `synthesize_daily_report` fetched full transcripts (`include_messages` unset), `random_hex`
+    opened `/dev/urandom` per call, `with_wake_broker` woke every active task SSE stream on any
+    commit, several async handlers ran blocking `std::fs` directly on Tokio workers, and
+    `push/socket.rs` flushed one WebSocket frame per syscall.
+  - *Decision*:
+    (1) Checked `"msg_count"` first in `row_is_provably_empty` and allowed `rev == 0` in
+    `extract_revision_stamp`; introduced one shared durable exact-invalidation projection in
+    `office.payroll.day_projection.v1` keyed by `{owner_id}:{YYYY-MM-DD}` via storage-portable
+    `record.get` / `record.put` / `record.list` (TofuDB + SQLite + Postgres parity, zero schema
+    migration), storing compact `(r, u, t?)` per-conversation witnesses validated against
+    `(owner_id, dayStartMs, dayEndMs, pricingHash)` and shared by both
+    `packages/tofu-front-rs/host/src/routes/router/office_payroll.rs` and
+    `packages/tofu-front-rs/host/src/routes/daily_report.rs`.
+    (2) Replaced serial loops with batched `query_many` and concurrent `tokio::join!` /
+    `futures_util::future::join_all` across `packages/tofu-front-rs/host/src/routes/router.rs`,
+    `packages/tofu-front-rs/host/src/routes/projects/coordination_read.rs`, and
+    `packages/tofu-front-rs/host/src/routes/projects/history_and_continuity.rs`.
+    (3) Added zero-clone `*_in_place` projection passes in `packages/tofu-core-utils/src/turn_projection.rs`
+    and `packages/tofu-conversation-sync/src/tool_results.rs`, consumed owned `Value` payloads in
+    `sync_projection.rs` and `history_page.rs`, and eliminated `toolRounds`/`segments` clones in
+    `normalize_public_turn`.
+    (4) Compiled `PRICING_TABLES_JSON` once into `OnceLock<CompiledPricingTable>`, cached
+    `build_rate_card()` in `OnceLock<Value>`, deduplicated `normalize_usage` to once per call,
+    and exposed zero-alloc `compute_cost_struct` in `packages/tofu-front-rs/host/src/routes/pricing.rs`.
+    (5) Changed `json_bytes_response` to `impl Into<Bytes>` (zero-copy gzip), reused one scratch
+    stack across object sorts, and added single-pass sorted JSON + ETag encoding when
+    `If-None-Match` is absent in `packages/tofu-front-rs/host/src/routes/envelopes.rs` and
+    `packages/tofu-front-rs/host/src/routes/conversations/read_list.rs` (preserving the hash-only
+    `304` fast path when `If-None-Match` is present).
+    (6) Bounded `synthesize_daily_report`'s `conversation.list` to metadata-only day window,
+    switched `wire_helpers::random_hex` to cached `ring::rand::SystemRandom`, indexed task stream
+    notifiers by `(owner_id, conv_id)` in `packages/tofu-front-rs/host/src/routes/mod.rs` +
+    `packages/tofu-front-rs/host/src/routes/tasks/stream_and_replay.rs`, offloaded blocking
+    `std::fs` calls in `usage.rs`, `billing.rs`, `daily_report.rs`, and `router.rs` to
+    `tokio::task::spawn_blocking`, and made `push/socket.rs` use static `PING_FRAME` + batched
+    `socket.feed(...)` with a single `socket.flush().await`.
+  - *Alternatives considered*: Adding TTL-based payroll/report caches or fixed concurrency/batch
+    caps (rejected: violates Standing Principles 3 and 5 — exact invalidation via `(rev, updated_at,
+    pricingHash)` and unbounded parallel/batched reads stay strictly consistent without magic
+    knobs); adding new SQL/TofuDB tables for daily payroll (rejected: `record.*` namespace gives
+    immediate TofuDB/SQLite/Postgres parity with zero migration risk).
+  - *Measured `--release` before/after (`cargo test --release --locked --offline -p tofu-front-host --lib bench_p2_ -- --ignored --nocapture --test-threads=1`)*:
+    - Office Payroll (500 convs: 150 `msg_count:0`, 150 `rev:0`, 200 `rev:5`): cold fresh `500 -> 350` `turn_usage` (`62.08 ms -> 26.38 ms`, `2.35×`); cold after restart `500 -> 0` `turn_usage` (`63.21 ms -> 11.11 ms`, `5.69×`); single changed conv `151 -> 1` `turn_usage` (`31.31 ms -> 15.00 ms`, `2.09×`).
+    - Router N+1 (15 projects × 32 assignments, 0.5 ms simulated RTT): `read_office_facts` `561 -> 82` RPCs (`841.97 ms -> 15.37 ms`, `54.78×`); `GET /api/v4/router/projects` `166 -> 92` RPCs (`247.70 ms -> 7.19 ms`, `34.44×`).
+    - Snapshot projection + `normalize_public_turn` (100 turns, 8.89 MB JSON): median `35.10 ms -> 17.14 ms` (`2.05×`), mean `35.98 ms -> 17.16 ms` (`2.10×`).
+    - Pricing engine: `compute_cost × 10,000` `137.63 ms -> 52.36 ms` (`2.63×`); `build_rate_card × 500` `638.11 ms -> 2.38 ms` (`267.8×`).
+    - v4 envelopes (500 convs, 50 iters, identical ETag): `v4_cond_plain` `33.48 ms -> 25.90 ms` (`1.29×`); `v4_cond_gz` `45.19 ms -> 38.99 ms` (`1.16×`); `list_plain` `337.33 ms -> 216.86 ms` (`1.56×`); `list_gz` `436.93 ms -> 193.39 ms` (`2.26×`).
 
 ## Verification
 

@@ -22,7 +22,6 @@ mod state;
 
 use crate::datapaths;
 use crate::envpolicy::{self, Env};
-use crate::front_door::FrontDoorChild;
 use crate::json::{read_object, Object, ObjectExt};
 use crate::mlog;
 use crate::procfs;
@@ -208,7 +207,6 @@ pub struct Inner {
     last_persisted_structural: Option<String>,
     project_env: Env,
     worker_process: Option<Child>,
-    front_door: Option<FrontDoorChild>,
     replacement_inputs: Option<Prepared>,
     trace_requested_at: Option<f64>,
     last_monitor_error: String,
@@ -224,7 +222,6 @@ pub struct LifecycleManager {
     pub logs_dir: PathBuf,
     pub state_path: PathBuf,
     pub worker_log: PathBuf,
-    pub front_door_log: PathBuf,
     pub storage: ResidentService,
     pub execution: ResidentService,
     server_env_keys: BTreeSet<String>,
@@ -277,7 +274,6 @@ impl LifecycleManager {
             logs_dir: runtime_base.join("logs"),
             state_path: runtime_base.join("data").join(MANAGER_STATE_FILE),
             worker_log: runtime_base.join("logs/server-console.log"),
-            front_door_log: runtime_base.join("logs/front-door.log"),
             storage: ResidentService::new(Kind::Storage, &project),
             execution: ResidentService::new(Kind::Execution, &project)
                 .with_source_root(source_root.clone()),
@@ -296,7 +292,6 @@ impl LifecycleManager {
                 last_persisted_structural: None,
                 project_env: Env::new(),
                 worker_process: None,
-                front_door: None,
                 replacement_inputs: None,
                 trace_requested_at: None,
                 last_monitor_error: String::new(),

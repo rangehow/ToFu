@@ -715,6 +715,7 @@ export function createConversationSurfaceEngine(
     if (!viewModel) return;
     mountedTurnIds = [];
     laneTurnContainers = new Map<string, HTMLElement>();
+    const preWriteViewportTop = options.scrollViewport?.scrollTop ?? 0;
     const anchor = scrollAnchor?.capture(root);
 
     const focused = root.ownerDocument.activeElement as HTMLElement | null;
@@ -789,7 +790,12 @@ export function createConversationSurfaceEngine(
       }
     }
 
-    lastViewportTop = options.scrollViewport?.scrollTop ?? 0;
+    // Avoid a post-write forced layout read on the streaming tail-follow hot path:
+    // scrollAnchor.restore() defers tail pinning to after layout, so scrollTop has
+    // not changed synchronously during commitLatest.
+    lastViewportTop = (scrollAnchor?.following || anchor === undefined)
+      ? preWriteViewportTop
+      : (options.scrollViewport?.scrollTop ?? 0);
     options.onCommit?.(mountedTurnIds);
   };
   // Every render path commits here: one reader-state snapshot per commit
@@ -1106,9 +1112,37 @@ export function createConversationSurfaceEngine(
       if (scrollAnchor?.following) clearBlockWindows();
       latestViewModel = viewModel;
       commit();
-      if (prepared.retainedTails.length && refillRetainedTails(prepared.retainedTails)) commit();
+      const refilled = prepared.retainedTails.length > 0 && refillRetainedTails(prepared.retainedTails);
+      if (refilled) commit();
       if (reset && previous) scrollAnchor?.followLatest?.(root);
-      scheduleResidency(null, false);
+      let skipResidency = false;
+      if (!reset && previous && !refilled && scrollAnchor?.following) {
+        const sameTurnCounts = viewModel.mainLane.turns.length === previous.mainLane.turns.length
+          && viewModel.orphanLanes.length === previous.orphanLanes.length
+          && viewModel.orphanLanes.every((lane, idx) =>
+            lane.laneId === previous.orphanLanes[idx]?.laneId
+            && lane.turns.length === previous.orphanLanes[idx]?.turns.length);
+        if (sameTurnCounts) {
+          let needsResidency = false;
+          for (const [laneId, lane] of lanesById) {
+            const win = laneWindows.get(laneId);
+            if (!win) continue;
+            const cap = laneCaps.get(laneId);
+            if (cap !== undefined && (win.end - win.start) > cap) {
+              needsResidency = true;
+              break;
+            }
+            const opening = lane.history;
+            if (win.start === 0 && opening?.hasMore && opening.nextBeforeOrdinal !== null
+                && !historyFlights.has(laneId) && !lane.turns.some(turn => turn.role === 'user')) {
+              needsResidency = true;
+              break;
+            }
+          }
+          skipResidency = !needsResidency;
+        }
+      }
+      if (!skipResidency) scheduleResidency(null, false);
     },
     showEarlier() { return moveWindow('earlier', 'main'); },
     showLater() { return moveWindow('later', 'main'); },

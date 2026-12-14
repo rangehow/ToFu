@@ -4,7 +4,12 @@ import '../styles/application/07-settings-providers-onboarding.css';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import './settings/tools-inventory.css';
 import './settings/settings-comfort.css';
-import { setRuntimeService } from '../runtime/app-runtime.js';
+import { getRuntimeService, setRuntimeService } from '../runtime/app-runtime.js';
+import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
+import { createChannelsEndpoints } from '../api/endpoint-registry/channels';
+import { createDatabasePanelEndpoints } from '../api/endpoint-registry/database-panel';
+import { createMcpEndpoints } from '../api/endpoint-registry/mcp';
+import { createOauthEndpoints } from '../api/endpoint-registry/oauth';
 import { featureRegistry } from '../feature-registry';
 import { modelPricePresentation } from './settings/model-price-localization';
 
@@ -58,6 +63,12 @@ import './settings/tools-inventory';
 import './settings/knowledge-tab';
 import { installSettingsTabFilter } from './settings/tab-filter';
 import '../runtime/settings-presenters.generated.js';
+
+const settingsApiRoot = getRuntimeService('Api');
+attachLazyEndpoints(settingsApiRoot, 'oauth', createOauthEndpoints);
+attachLazyEndpoints(settingsApiRoot, 'channels', createChannelsEndpoints);
+attachLazyEndpoints(settingsApiRoot, 'mcp', createMcpEndpoints);
+attachLazyEndpoints(settingsApiRoot, 'databasePanel', createDatabasePanelEndpoints);
 
 installSettingsTabFilter(document);
 

@@ -27,7 +27,6 @@ pub mod envpolicy;
 pub mod execution_plan;
 pub mod fingerprint;
 pub mod flock;
-pub mod front_door;
 pub mod http;
 pub mod json;
 pub mod lead_audit;

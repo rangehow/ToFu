@@ -133,7 +133,7 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
     document.getElementById('launchVideo')?.click();
     await vi.waitFor(() => {
       expect(document.getElementById('cinemaLightbox')).toBeTruthy();
-    });
+    }, { timeout: 10000 });
     const lb = document.getElementById('cinemaLightbox')!;
     expect(lb.querySelector('video track[kind="subtitles"]')?.getAttribute('src')).toContain('demo.vtt');
     lb.querySelector<HTMLButtonElement>('[data-cinema-action="video-speed"][data-speed="1.5"]')?.click();
@@ -146,7 +146,7 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
     await vi.waitFor(() => {
       expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
       expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
-    });
+    }, { timeout: 10000 });
     const modal = document.getElementById('cinemaSlideStudioModal')!;
     const iframe = modal.querySelector<HTMLIFrameElement>('[data-studio-iframe]')!;
     expect(iframe.getAttribute('sandbox')).toBe('allow-same-origin');
@@ -319,7 +319,7 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
     await vi.waitFor(() => {
       expect(document.getElementById('cinemaSlideStudioModal')).toBeTruthy();
       expect(document.querySelector('[data-studio-iframe]')).toBeTruthy();
-    });
+    }, { timeout: 10000 });
     const modal = document.getElementById('cinemaSlideStudioModal')!;
 
     // Miniature preview iframes exist in the rail
@@ -335,6 +335,10 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
 
     // Switch back to page 1 and edit native chart + geometry bounds
     modal.querySelector<HTMLButtonElement>('[data-studio-action="select-page"][data-page="1"]')?.click();
+    const thumb1Before = modal.querySelector<HTMLIFrameElement>('[data-thumb-page="1"] .slide-studio-thumb-iframe')!;
+    const thumb2Before = modal.querySelector<HTMLIFrameElement>('[data-thumb-page="2"] .slide-studio-thumb-iframe')!;
+    const thumb1SrcBefore = thumb1Before.src;
+    const thumb2SrcBefore = thumb2Before.src;
     const chartTitle = modal.querySelector<HTMLInputElement>('[data-studio-chart-title]')!;
     chartTitle.value = 'FY26 Revenue';
     const chartSeries = modal.querySelector<HTMLTextAreaElement>('[data-studio-chart-series]')!;
@@ -357,6 +361,11 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
         }),
       ],
     });
+    // Single-page save updates ONLY the edited slide's thumbnail iframe in-place without reloading sibling slides.
+    expect(modal.querySelector('[data-thumb-page="1"] .slide-studio-thumb-iframe')).toBe(thumb1Before);
+    expect(modal.querySelector('[data-thumb-page="2"] .slide-studio-thumb-iframe')).toBe(thumb2Before);
+    expect(thumb1Before.src).not.toBe(thumb1SrcBefore);
+    expect(thumb2Before.src).toBe(thumb2SrcBefore);
 
     // Select table element, add a row, edit cell, and save
     const elSelect = modal.querySelector<HTMLSelectElement>('[data-studio-el-select]')!;

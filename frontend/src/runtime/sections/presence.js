@@ -213,9 +213,13 @@
     read: function (path, signal) { return Api.project.routerWorkerModel(path, signal); },
     write: function (path, model) { return Api.project.setRouterWorkerModel(path, model); },
     catalog: {
-      models: function () { return (typeof _registeredModels !== 'undefined' && _registeredModels) || []; },
+      models: function () {
+        var list = runtimeScope._registeredModels;
+        return list || [];
+      },
       visible: function (model) {
-        if (typeof _hiddenModels !== 'undefined' && _hiddenModels.has(model.model_id)) return false;
+        var hidden = runtimeScope._hiddenModels;
+        if (hidden && typeof hidden.has === 'function' && hidden.has(model.model_id)) return false;
         return typeof runtimeScope.isChatModel !== 'function' || runtimeScope.isChatModel(model);
       },
       compare: function (left, right) {
@@ -333,7 +337,7 @@
   function openRouterConversation(id) { if (typeof loadConversation === 'function') loadConversation(id); }
   function activeRouterConversationId() {
     return String((typeof getActiveConv === 'function' && getActiveConv()?.id)
-      || (typeof activeConvId !== 'undefined' ? activeConvId : '') || '');
+      || runtimeScope.activeConvId || '');
   }
   function notifyRouterError(message) { if (typeof showToast === 'function') showToast(message, 'error'); }
   // A new router identity changes which rows the list hides; the list render refreshes presence.

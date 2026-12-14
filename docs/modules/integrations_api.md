@@ -17,7 +17,7 @@ interfaces and explicit compatibility adapters. The API constitution is
 | Authentication boundary | `packages/tofu-front-rs/host/src/routes/` |
 | Request parsing | packages/tofu-front-rs/host/src/routes/mod.rs and focused ingress modules |
 | Success/error envelopes | packages/tofu-front-rs/host/src/routes/envelopes.rs, lib/error_envelope/ |
-| OpenAPI metadata | `packages/tofu-contracts/src/route_registry.rs` and `packages/tofu-xtask/src/api_v1.rs` |
+| OpenAPI metadata | `packages/tofu-api-contracts/src/route_registry.rs` and `packages/tofu-xtask/src/api_v1.rs` |
 | Generic task HTTP lifecycle | `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-front-rs/host/src/routes/` |
 | Push/SSE delivery | push/event owners and [`../EVENTS.md`](../contracts/EVENTS.md) |
 | OpenAI adapter | `packages/tofu-front-rs/host/src/routes/`, compat translator |

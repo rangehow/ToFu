@@ -4,13 +4,10 @@ use super::super::trading_market_coverage::visit_shared_archive;
 use super::{performance, NativeRoutes, ReadError};
 use serde_json::{json, Number, Value};
 use std::collections::BTreeMap;
-use tofu_contracts::{
-    generated_api_v1::{
-        TradingReplayBenchmark, TradingReplayBenchmarkDay, TradingReplayBenchmarkSource,
-    },
-    trading_market_coverage,
-    trading_replay_read::EquityObservation,
+use tofu_api_contracts::generated_api_v1::{
+    TradingReplayBenchmark, TradingReplayBenchmarkDay, TradingReplayBenchmarkSource,
 };
+use tofu_contracts::{trading_market_coverage, trading_replay_read::EquityObservation};
 
 pub(super) const DEFAULT_INDEX: &str = "1.000300";
 

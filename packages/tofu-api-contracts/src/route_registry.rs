@@ -1,5 +1,5 @@
 //! Hand-authored route registration table, organized by API domain under
-//! `packages/tofu-contracts/src/route_registry/`.
+//! `packages/tofu-api-contracts/src/route_registry/`.
 //!
 //! This is the single source for the generated `OPERATIONS` table and the
 //! endpoint index; `contracts/api_v1.yaml` keeps the OpenAPI schemas and is

@@ -229,6 +229,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             payload,
             slot,
         } => {
+            use crate::turn::ledger_ops::TofuDbLedgerOpExt as _;
             let request = crate::turn::ledger_ops::parse(
                 operation,
                 payload,

@@ -30,13 +30,15 @@ use crate::routes::{
     NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
+use futures_util::future::join_all;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::OnceLock;
 
-mod office_payroll;
+pub(in crate::routes) mod office_payroll;
 mod office_reports;
 pub(super) use office_payroll::OfficePayrollCache;
 pub(super) use office_reports::OfficeReports;
@@ -438,23 +440,19 @@ pub(super) async fn read_coordination_binding(
     resolve_coordination_binding_row(routes, owner_id, norm, &row).await
 }
 
-async fn resolve_coordination_binding_row(
-    routes: &NativeRoutes,
+struct ParsedBindingRow {
+    project_path: String,
+    conversation_id: String,
+    revision: i64,
+}
+
+fn parse_coordination_binding_row(
     owner_id: i64,
     norm: String,
     row: &Value,
-) -> Result<CoordinationBinding, BindingError> {
+) -> Result<Option<ParsedBindingRow>, BindingError> {
     if row.is_null() {
-        return Ok(CoordinationBinding {
-            project_path: norm,
-            conversation_id: String::new(),
-            revision: 0,
-            availability: "unbound",
-            worker_model: String::new(),
-            fast_worker_model: String::new(),
-            reviewer_model: String::new(),
-            worker_thinking_depth: String::new(),
-        });
+        return Ok(None);
     }
     let Some(row_obj) = row.as_object() else {
         return Err(BindingError::Storage(RouteStorageError::new(
@@ -488,8 +486,21 @@ async fn resolve_coordination_binding_row(
     }
     let revision = row_obj.get("version").and_then(Value::as_i64).unwrap_or(0);
     let conv_id = stored_conv.unwrap().to_owned();
+    Ok(Some(ParsedBindingRow {
+        project_path: norm,
+        conversation_id: conv_id,
+        revision,
+    }))
+}
+
+fn finalize_coordination_binding(parsed: ParsedBindingRow, conv: &Value) -> CoordinationBinding {
+    let ParsedBindingRow {
+        project_path: norm,
+        conversation_id: conv_id,
+        revision,
+    } = parsed;
     if conv_id.is_empty() {
-        return Ok(CoordinationBinding {
+        return CoordinationBinding {
             project_path: norm,
             conversation_id: String::new(),
             revision,
@@ -498,17 +509,8 @@ async fn resolve_coordination_binding_row(
             fast_worker_model: String::new(),
             reviewer_model: String::new(),
             worker_thinking_depth: String::new(),
-        });
+        };
     }
-
-    let mut conv_payload = Map::new();
-    conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
-    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
-    let conv = routes
-        .query("conversation.get", conv_payload)
-        .await
-        .map_err(BindingError::Storage)?;
     let settings_opt = conv
         .as_object()
         .and_then(|c| c.get("metadata"))
@@ -522,7 +524,7 @@ async fn resolve_coordination_binding_row(
             && !json_truthy(s.get("readOnly"))
     });
     if !available {
-        return Ok(CoordinationBinding {
+        return CoordinationBinding {
             project_path: norm,
             conversation_id: conv_id,
             revision,
@@ -531,7 +533,7 @@ async fn resolve_coordination_binding_row(
             fast_worker_model: String::new(),
             reviewer_model: String::new(),
             worker_thinking_depth: String::new(),
-        });
+        };
     }
     let settings = settings_opt.unwrap();
     let get_str = |k: &str| {
@@ -541,7 +543,7 @@ async fn resolve_coordination_binding_row(
             .unwrap_or("")
             .to_owned()
     };
-    Ok(CoordinationBinding {
+    CoordinationBinding {
         project_path: norm,
         conversation_id: conv_id,
         revision,
@@ -550,7 +552,112 @@ async fn resolve_coordination_binding_row(
         fast_worker_model: get_str("fastWorkerModel"),
         reviewer_model: get_str("reviewerModel"),
         worker_thinking_depth: get_str("workerThinkingDepth"),
-    })
+    }
+}
+
+async fn resolve_coordination_binding_row(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    norm: String,
+    row: &Value,
+) -> Result<CoordinationBinding, BindingError> {
+    let Some(parsed) = parse_coordination_binding_row(owner_id, norm.clone(), row)? else {
+        return Ok(CoordinationBinding {
+            project_path: norm,
+            conversation_id: String::new(),
+            revision: 0,
+            availability: "unbound",
+            worker_model: String::new(),
+            fast_worker_model: String::new(),
+            reviewer_model: String::new(),
+            worker_thinking_depth: String::new(),
+        });
+    };
+    if parsed.conversation_id.is_empty() {
+        return Ok(finalize_coordination_binding(parsed, &Value::Null));
+    }
+
+    let mut conv_payload = Map::new();
+    conv_payload.insert(
+        "conv_id".to_owned(),
+        Value::String(parsed.conversation_id.clone()),
+    );
+    conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+    let conv = routes
+        .query("conversation.get", conv_payload)
+        .await
+        .map_err(BindingError::Storage)?;
+    Ok(finalize_coordination_binding(parsed, &conv))
+}
+
+/// Resolve a batch of validated coordination binding rows using a single
+/// pipelined `conversation.get` round trip.
+async fn resolve_coordination_binding_rows_batch(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    items: Vec<(String, &Value)>,
+) -> Vec<Result<CoordinationBinding, BindingError>> {
+    enum Pending {
+        Ready(Result<CoordinationBinding, BindingError>),
+        NeedConv(ParsedBindingRow),
+    }
+    let mut pending = Vec::with_capacity(items.len());
+    let mut conv_payloads = Vec::new();
+    for (norm, row) in items {
+        match parse_coordination_binding_row(owner_id, norm.clone(), row) {
+            Ok(None) => pending.push(Pending::Ready(Ok(CoordinationBinding {
+                project_path: norm,
+                conversation_id: String::new(),
+                revision: 0,
+                availability: "unbound",
+                worker_model: String::new(),
+                fast_worker_model: String::new(),
+                reviewer_model: String::new(),
+                worker_thinking_depth: String::new(),
+            }))),
+            Ok(Some(parsed)) if parsed.conversation_id.is_empty() => {
+                pending.push(Pending::Ready(Ok(finalize_coordination_binding(
+                    parsed,
+                    &Value::Null,
+                ))));
+            }
+            Ok(Some(parsed)) => {
+                let mut conv_payload = Map::new();
+                conv_payload.insert(
+                    "conv_id".to_owned(),
+                    Value::String(parsed.conversation_id.clone()),
+                );
+                conv_payload.insert("user_id".to_owned(), Value::from(owner_id));
+                conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+                conv_payloads.push(conv_payload);
+                pending.push(Pending::NeedConv(parsed));
+            }
+            Err(err) => pending.push(Pending::Ready(Err(err))),
+        }
+    }
+    let conv_res = if conv_payloads.is_empty() {
+        Ok(Vec::new())
+    } else {
+        routes.query_many("conversation.get", conv_payloads).await
+    };
+    let mut conv_iter = match conv_res {
+        Ok(convs) => Ok(convs.into_iter()),
+        Err(err) => Err(err),
+    };
+    pending
+        .into_iter()
+        .map(|slot| match slot {
+            Pending::Ready(res) => res,
+            Pending::NeedConv(parsed) => match &mut conv_iter {
+                Ok(iter) => {
+                    let conv = iter.next().unwrap_or(Value::Null);
+                    Ok(finalize_coordination_binding(parsed, &conv))
+                }
+                Err(err) => Err(BindingError::Storage(err.clone())),
+            },
+        })
+        .collect()
 }
 
 pub(crate) async fn global_router_conversation_id(
@@ -1758,8 +1865,9 @@ pub(crate) async fn allows_project_follow_up(
     if binding.availability != "available" || binding.conversation_id != conversation {
         return false;
     }
-    let Ok(grant) =
-        read_approvals_doc(routes).and_then(|doc| project_delegation_grant(&doc, owner))
+    let Ok(grant) = read_approvals_doc_async(routes)
+        .await
+        .and_then(|doc| project_delegation_grant(&doc, owner))
     else {
         return false;
     };
@@ -1775,8 +1883,8 @@ pub(crate) async fn allows_project_follow_up(
             .is_some_and(|scopes| scopes.iter().any(|scope| scope == "project_lifecycle"))
 }
 
-fn read_approvals_doc(routes: &NativeRoutes) -> Result<Map<String, Value>, String> {
-    let path = routes.data_dir().join("lifecycle_approvals.json");
+fn read_approvals_doc_in(data_dir: &Path) -> Result<Map<String, Value>, String> {
+    let path = data_dir.join("lifecycle_approvals.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1809,6 +1917,13 @@ fn read_approvals_doc(routes: &NativeRoutes) -> Result<Map<String, Value>, Strin
         }
     }
     Ok(doc)
+}
+
+async fn read_approvals_doc_async(routes: &NativeRoutes) -> Result<Map<String, Value>, String> {
+    let data_dir = routes.data_dir();
+    tokio::task::spawn_blocking(move || read_approvals_doc_in(&data_dir))
+        .await
+        .unwrap_or_else(|_| Err("The approval store could not be read; nothing ran".to_owned()))
 }
 
 fn project_delegation_grant(
@@ -1875,15 +1990,18 @@ fn process_boot_id() -> &'static str {
     crate::process_boot_id()
 }
 
+fn read_manager_state_in(data_dir: &Path) -> Value {
+    std::fs::read_to_string(data_dir.join("server-manager-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null)
+}
+
 /// Project the persisted manager restart outcome for a `restarting` action.
 /// The manager's state file is the sole authority for restart settlement; the
 /// current process generation proves a completed handover.
-fn observed_delegated_action(routes: &NativeRoutes, record: &Map<String, Value>) -> Value {
+fn observed_delegated_action_from_state(state: &Value, record: &Map<String, Value>) -> Value {
     let accepted = record.get("acceptedAt").cloned().unwrap_or(Value::Null);
-    let state = std::fs::read_to_string(routes.data_dir().join("server-manager-state.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .unwrap_or(Value::Null);
     let mut outcome = state.get("lastRestart").cloned().unwrap_or(Value::Null);
     if let (Some(obj), Some(ready)) = (outcome.as_object_mut(), state.get("workerReadyLoggedAt")) {
         obj.insert("workerReadyLoggedAt".to_owned(), ready.clone());
@@ -2006,16 +2124,19 @@ fn observed_restart_outcome(
     Value::Null
 }
 
-/// Apply an observed restart settlement to a stored action record.
-fn settle_observed_action(
-    routes: &NativeRoutes,
+/// Apply an observed restart settlement to a stored action record using a
+/// preloaded `server-manager-state.json` snapshot.
+fn settle_observed_action_with_state(
+    manager_state: Option<&Value>,
     record: &Map<String, Value>,
 ) -> Map<String, Value> {
     let mut out = record.clone();
     if !action_needs_boot_identity(record) {
         return out;
     }
-    if let Value::Object(observed) = observed_delegated_action(routes, record) {
+    let null_state = Value::Null;
+    let state = manager_state.unwrap_or(&null_state);
+    if let Value::Object(observed) = observed_delegated_action_from_state(state, record) {
         if let Some(status) = observed.get("status").cloned() {
             out.insert("status".to_owned(), status);
         }
@@ -2028,6 +2149,25 @@ fn settle_observed_action(
         }
     }
     out
+}
+
+async fn settle_owner_delegated_actions(
+    routes: &NativeRoutes,
+    records: Vec<Map<String, Value>>,
+) -> Vec<Map<String, Value>> {
+    let needs_state = records.iter().any(action_needs_boot_identity);
+    let state = if needs_state {
+        let data_dir = routes.data_dir();
+        tokio::task::spawn_blocking(move || read_manager_state_in(&data_dir))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    records
+        .iter()
+        .map(|rec| settle_observed_action_with_state(state.as_ref(), rec))
+        .collect()
 }
 
 fn requested_at_f64(record: &Map<String, Value>) -> f64 {
@@ -2068,8 +2208,35 @@ async fn handle_owner_delegation(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let doc = match read_approvals_doc(routes) {
-        Ok(d) => d,
+    let data_dir = routes.data_dir();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let doc = read_approvals_doc_in(&data_dir)?;
+        let raw_actions: Vec<Map<String, Value>> = doc
+            .get("delegatedActions")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_object)
+                    .filter(|obj| obj.get("owner").and_then(is_strict_int) == Some(owner_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let manager_state = raw_actions
+            .iter()
+            .any(action_needs_boot_identity)
+            .then(|| read_manager_state_in(&data_dir));
+        let actions: Vec<Map<String, Value>> = raw_actions
+            .iter()
+            .map(|obj| settle_observed_action_with_state(manager_state.as_ref(), obj))
+            .collect();
+        Ok::<(Map<String, Value>, Vec<Map<String, Value>>), String>((doc, actions))
+    })
+    .await
+    .unwrap_or_else(|_| Err("The approval store could not be read; nothing ran".to_owned()));
+    let (doc, mut actions) = match loaded {
+        Ok(pair) => pair,
         Err(detail) => {
             return Some(v4_problem_with_code(
                 method,
@@ -2094,19 +2261,6 @@ async fn handle_owner_delegation(
             ));
         }
     };
-
-    let mut actions: Vec<Map<String, Value>> = Vec::new();
-    if let Some(raw_actions) = doc.get("delegatedActions").and_then(Value::as_array) {
-        for item in raw_actions {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            if obj.get("owner").and_then(is_strict_int) != Some(owner_id) {
-                continue;
-            }
-            actions.push(settle_observed_action(routes, obj));
-        }
-    }
     actions.sort_by(|a, b| {
         requested_at_f64(b)
             .partial_cmp(&requested_at_f64(a))
@@ -2203,7 +2357,7 @@ async fn handle_watchdog_ensure(
                 .and_then(|r| r.get("enabled"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            write_watchdog_heartbeat(routes, owner_id, &final_sched, final_enabled);
+            write_watchdog_heartbeat_async(routes, owner_id, &final_sched, final_enabled).await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2450,16 +2604,19 @@ async fn handle_owner_delegation_post(
             ));
         }
     };
-    let mut actions: Vec<Map<String, Value>> = Vec::new();
-    if let Some(raw_actions) = final_doc.get("delegatedActions").and_then(Value::as_array) {
-        for item in raw_actions {
-            if let Some(obj) = item.as_object() {
-                if obj.get("owner").and_then(is_strict_int) == Some(owner_id) {
-                    actions.push(settle_observed_action(routes, obj));
-                }
-            }
-        }
-    }
+    let raw_owner_actions: Vec<Map<String, Value>> = final_doc
+        .get("delegatedActions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|obj| obj.get("owner").and_then(is_strict_int) == Some(owner_id))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut actions = settle_owner_delegated_actions(routes, raw_owner_actions).await;
     actions.sort_by(|a, b| {
         requested_at_f64(b)
             .partial_cmp(&requested_at_f64(a))
@@ -2563,8 +2720,77 @@ async fn handle_owner_delegation_history(
         }
     };
 
-    let doc = match read_approvals_doc(routes) {
-        Ok(d) => d,
+    let data_dir = routes.data_dir();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let doc = read_approvals_doc_in(&data_dir)?;
+        let mut by_id: HashMap<String, Map<String, Value>> = HashMap::new();
+        let mut unnamed: Vec<Map<String, Value>> = Vec::new();
+        let history_path = data_dir.join("lifecycle_approvals.delegated-history.jsonl");
+        match std::fs::read_to_string(&history_path) {
+            Ok(text) => {
+                for (idx, raw_line) in text.lines().enumerate() {
+                    let line = raw_line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else {
+                        return Err(format!(
+                            "Delegated action history line {} is unreadable",
+                            idx + 1
+                        ));
+                    };
+                    if rec.get("owner").and_then(is_strict_int) != Some(owner_id) {
+                        continue;
+                    }
+                    if let Some(id) = rec
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        by_id.insert(id.to_owned(), rec);
+                    } else {
+                        unnamed.push(rec);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err("The approval store could not be read; nothing ran".to_owned());
+            }
+        }
+
+        if let Some(raw_actions) = doc.get("delegatedActions").and_then(Value::as_array) {
+            for item in raw_actions {
+                let Some(rec) = item.as_object() else {
+                    continue;
+                };
+                if rec.get("owner").and_then(is_strict_int) != Some(owner_id) {
+                    continue;
+                }
+                if let Some(id) = rec
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    by_id.insert(id.to_owned(), rec.clone());
+                } else {
+                    unnamed.push(rec.clone());
+                }
+            }
+        }
+
+        let all_records: Vec<Map<String, Value>> = by_id.into_values().chain(unnamed).collect();
+        let manager_state = all_records
+            .iter()
+            .any(action_needs_boot_identity)
+            .then(|| read_manager_state_in(&data_dir));
+        Ok::<(Vec<Map<String, Value>>, Option<Value>), String>((all_records, manager_state))
+    })
+    .await
+    .unwrap_or_else(|_| Err("The approval store could not be read; nothing ran".to_owned()));
+
+    let (all_records, manager_state) = match loaded {
+        Ok(pair) => pair,
         Err(detail) => {
             return Some(v4_problem_with_code(
                 method,
@@ -2577,77 +2803,8 @@ async fn handle_owner_delegation_history(
         }
     };
 
-    let mut by_id: HashMap<String, Map<String, Value>> = HashMap::new();
-    let mut unnamed: Vec<Map<String, Value>> = Vec::new();
-    let history_path = routes
-        .data_dir()
-        .join("lifecycle_approvals.delegated-history.jsonl");
-    match std::fs::read_to_string(&history_path) {
-        Ok(text) => {
-            for (idx, raw_line) in text.lines().enumerate() {
-                let line = raw_line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let Ok(Value::Object(rec)) = serde_json::from_str::<Value>(line) else {
-                    return Some(v4_problem_with_code(
-                        method,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "storage_unavailable",
-                        &format!("Delegated action history line {} is unreadable", idx + 1),
-                        path,
-                        request_id,
-                    ));
-                };
-                if rec.get("owner").and_then(is_strict_int) != Some(owner_id) {
-                    continue;
-                }
-                if let Some(id) = rec
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    by_id.insert(id.to_owned(), rec);
-                } else {
-                    unnamed.push(rec);
-                }
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            return Some(v4_problem_with_code(
-                method,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "storage_unavailable",
-                "The approval store could not be read; nothing ran",
-                path,
-                request_id,
-            ));
-        }
-    }
-
-    if let Some(raw_actions) = doc.get("delegatedActions").and_then(Value::as_array) {
-        for item in raw_actions {
-            let Some(rec) = item.as_object() else {
-                continue;
-            };
-            if rec.get("owner").and_then(is_strict_int) != Some(owner_id) {
-                continue;
-            }
-            if let Some(id) = rec
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                by_id.insert(id.to_owned(), rec.clone());
-            } else {
-                unnamed.push(rec.clone());
-            }
-        }
-    }
-
     let mut pre_status: Vec<Map<String, Value>> = Vec::new();
-    for rec in by_id.into_values().chain(unnamed) {
+    for rec in all_records {
         if let Some(req_id) = requester_filter {
             let matches_req = rec
                 .get("requester")
@@ -2669,7 +2826,10 @@ async fn handle_owner_delegation_history(
                 continue;
             }
         }
-        pre_status.push(settle_observed_action(routes, &rec));
+        pre_status.push(settle_observed_action_with_state(
+            manager_state.as_ref(),
+            &rec,
+        ));
     }
 
     let mut actions: Vec<Map<String, Value>> = pre_status
@@ -2738,11 +2898,16 @@ async fn read_watchdog_state_value(
     Ok(Value::Object(data))
 }
 
-fn write_watchdog_heartbeat(routes: &NativeRoutes, owner_id: i64, schedule: &str, enabled: bool) {
+fn write_watchdog_heartbeat_in_dir(
+    logs_dir: std::path::PathBuf,
+    owner_id: i64,
+    schedule: String,
+    enabled: bool,
+) {
     let now_local = local_now();
     let now_secs = (now_millis() as f64) / 1000.0;
     let stale_after = if enabled {
-        crate::routes::scheduler::next_cron_run(schedule, now_local).map(|due| {
+        crate::routes::scheduler::next_cron_run(&schedule, now_local).map(|due| {
             (unix_secs_from_civil(&due) + DUE_CLAIM_INTERVAL_SECONDS + REVIEW_MAX_RUNTIME_S) as f64
         })
     } else {
@@ -2756,7 +2921,6 @@ fn write_watchdog_heartbeat(routes: &NativeRoutes, owner_id: i64, schedule: &str
         "enabled": enabled,
         "staleAfter": stale_after,
     });
-    let logs_dir = routes.logs_dir();
     let _ = std::fs::create_dir_all(&logs_dir);
     let target = logs_dir.join(format!("watchdog-heartbeat-{owner_id}.json"));
     let suffix = random_hex(6).unwrap_or_else(|_| format!("{}", now_millis()));
@@ -2766,6 +2930,20 @@ fn write_watchdog_heartbeat(routes: &NativeRoutes, owner_id: i64, schedule: &str
             let _ = std::fs::remove_file(&tmp);
         }
     }
+}
+
+async fn write_watchdog_heartbeat_async(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    schedule: &str,
+    enabled: bool,
+) {
+    let logs_dir = routes.logs_dir();
+    let schedule = schedule.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        write_watchdog_heartbeat_in_dir(logs_dir, owner_id, schedule, enabled);
+    })
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2936,7 +3114,7 @@ async fn handle_watchdog_review(
                 .and_then(|r| r.get("enabled"))
                 .and_then(Value::as_bool)
                 .unwrap_or(enabled);
-            write_watchdog_heartbeat(routes, owner_id, &final_sched, final_enabled);
+            write_watchdog_heartbeat_async(routes, owner_id, &final_sched, final_enabled).await;
             v4_json_response(method, StatusCode::OK, &state, request_id)
         }
         Err(err) => v4_storage_problem(method, &err, path, request_id, false),
@@ -3294,7 +3472,7 @@ async fn project_execution_health(
     owner: i64,
     conversation: &str,
 ) -> Option<Value> {
-    use tofu_contracts::generated_api_v1::{ConversationSyncV3TurnStatus, TypedErrorEnvelopeKind};
+    use tofu_api_contracts::generated_api_v1::{ConversationSyncV3TurnStatus, TypedErrorEnvelopeKind};
 
     let identity = Map::from_iter([
         ("user_id".to_owned(), json!(owner)),
@@ -3305,38 +3483,59 @@ async fn project_execution_health(
         .await
         .ok()?;
     let has_more = page["has_more"].as_bool()?;
-    for row in page["records"].as_array()? {
-        let turn_id = row["turn_id"].as_str()?;
-        let attempt_id = row["attempt_id"].as_str()?;
+    let records = page["records"].as_array()?;
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(records.len());
+    let mut payloads: Vec<Map<String, Value>> = Vec::with_capacity(records.len());
+    let mut had_malformed = false;
+    for row in records {
+        let Some(turn_id) = row["turn_id"].as_str() else {
+            had_malformed = true;
+            break;
+        };
+        let Some(attempt_id) = row["attempt_id"].as_str() else {
+            had_malformed = true;
+            break;
+        };
         let mut request = identity.clone();
         request.insert("turn_id".to_owned(), json!(turn_id));
         request.insert("include_projection".to_owned(), json!(false));
-        let turn = routes.query("turn.get", request).await.ok()?;
-        if turn["turnId"].as_str() != Some(turn_id)
-            || turn["conversationId"].as_str() != Some(conversation)
-        {
-            return None;
-        }
-        if turn["laneId"].as_str()? != "main"
-            || turn["currentAttemptId"].as_str() != Some(attempt_id)
-        {
-            continue;
-        }
-        let status =
-            serde_json::from_value::<ConversationSyncV3TurnStatus>(turn["status"].clone()).ok()?;
-        let cause =
-            serde_json::from_value::<TypedErrorEnvelopeKind>(turn["settlement"]["cause"].clone())
-                .ok();
-        let authority_withdrawn = matches!(
-            cause,
-            Some(
-                TypedErrorEnvelopeKind::DispatchAuthorityLost
-                    | TypedErrorEnvelopeKind::DispatchGrantRevoked
+        pairs.push((turn_id, attempt_id));
+        payloads.push(request);
+    }
+    if !payloads.is_empty() {
+        let turns = routes.query_many("turn.get", payloads).await.ok()?;
+        for ((turn_id, attempt_id), turn) in pairs.into_iter().zip(turns) {
+            if turn["turnId"].as_str() != Some(turn_id)
+                || turn["conversationId"].as_str() != Some(conversation)
+            {
+                return None;
+            }
+            if turn["laneId"].as_str()? != "main"
+                || turn["currentAttemptId"].as_str() != Some(attempt_id)
+            {
+                continue;
+            }
+            let status =
+                serde_json::from_value::<ConversationSyncV3TurnStatus>(turn["status"].clone())
+                    .ok()?;
+            let cause = serde_json::from_value::<TypedErrorEnvelopeKind>(
+                turn["settlement"]["cause"].clone(),
             )
-        );
-        return Some(json!({
-            "state":"observed","turnId":turn_id,"status":status,"authorityWithdrawn":authority_withdrawn,
-        }));
+            .ok();
+            let authority_withdrawn = matches!(
+                cause,
+                Some(
+                    TypedErrorEnvelopeKind::DispatchAuthorityLost
+                        | TypedErrorEnvelopeKind::DispatchGrantRevoked
+                )
+            );
+            return Some(json!({
+                "state":"observed","turnId":turn_id,"status":status,"authorityWithdrawn":authority_withdrawn,
+            }));
+        }
+    }
+    if had_malformed {
+        return None;
     }
     (!has_more).then(|| json!({"state":"no_bound_attempt"}))
 }
@@ -3432,76 +3631,123 @@ async fn handle_router_projects(
     let home = router_home_location(routes, owner_id);
     let watchdog = watchdog_location(routes, owner_id);
     let visible = &rows[..rows.len().min(PAGE_ROWS)];
-    let mut projects = Vec::new();
+    let mut visible_items: Vec<(String, &Value)> = Vec::new();
     for row in visible {
         let proj_path = row["value"]["projectPath"]
             .as_str()
             .expect("validated binding path");
         let norm = normalize_project_path(proj_path);
         if norm != home && norm != watchdog {
-            let binding = match read_coordination_binding(routes, owner_id, &norm).await {
-                Ok(binding) => binding,
-                Err(BindingError::Storage(error)) => {
-                    return Some(v4_storage_problem(method, &error, path, request_id, false))
-                }
-                Err(BindingError::BadRequest(error)) => {
-                    return Some(v4_bad_request(method, &error, path, request_id))
-                }
-            };
-            let follow_up =
-                crate::project_dispatch_service::office_project_follow_up(routes, owner_id, &norm)
-                    .await;
-            let mut project = json!({
-                "projectPath": binding.project_path,
-                "coordinatorConversationId": binding.conversation_id,
-                "bindingRevision": binding.revision,
-                "availability": binding.availability,
-            });
-            if binding.availability == "available" {
-                project["executionHealth"] =
-                    project_execution_health(routes, owner_id, &binding.conversation_id)
-                        .await
-                        .unwrap_or_else(|| json!({"state":"unknown"}));
-                match super::projects::coordinator_report_summary(routes, owner_id, &binding).await
-                {
-                    Ok(report) => project["lastReport"] = report,
-                    Err(_) => {
-                        project["activityError"] = json!("The Coordinator report could not be read")
-                    }
-                }
-                match super::projects::coordinator_progress_summary(routes, owner_id, &binding)
-                    .await
-                {
-                    Ok(Some(summary)) => project
-                        .as_object_mut()
-                        .expect("project object")
-                        .extend(summary),
-                    Ok(None) => {}
-                    Err(_) => {
-                        project["activityError"] =
-                            json!("The Coordinator progress could not be read")
-                    }
-                }
-                match super::project_workspace::read_router_worker_summary(routes, auth, &binding)
-                    .await
-                {
-                    Ok(summary) => project
-                        .as_object_mut()
-                        .expect("project object")
-                        .extend(summary),
-                    Err(_) => {
-                        project["activityError"] =
-                            json!("The Coordinator Worker history could not be read")
-                    }
-                }
-            }
-            match follow_up {
-                Ok(state) => project["followUpState"] = state,
-                Err(error) => project["activityError"] = json!(error.message()),
-            }
-            projects.push(project);
+            visible_items.push((norm, row));
         }
     }
+    let resolved_bindings =
+        resolve_coordination_binding_rows_batch(routes, owner_id, visible_items).await;
+    let mut bindings = Vec::with_capacity(resolved_bindings.len());
+    for res in resolved_bindings {
+        match res {
+            Ok(binding) => bindings.push(binding),
+            Err(BindingError::Storage(error)) => {
+                return Some(v4_storage_problem(method, &error, path, request_id, false))
+            }
+            Err(BindingError::BadRequest(error)) => {
+                return Some(v4_bad_request(method, &error, path, request_id))
+            }
+        }
+    }
+    let projects: Vec<Value> = join_all(bindings.into_iter().map(|binding| async move {
+        let norm = binding.project_path.clone();
+        let is_available = binding.availability == "available";
+        let (follow_up, health_opt, report_opt, progress_opt, worker_opt) = tokio::join!(
+            crate::project_dispatch_service::office_project_follow_up(routes, owner_id, &norm),
+            async {
+                if is_available {
+                    Some(
+                        project_execution_health(routes, owner_id, &binding.conversation_id)
+                            .await
+                            .unwrap_or_else(|| json!({"state":"unknown"})),
+                    )
+                } else {
+                    None
+                }
+            },
+            async {
+                if is_available {
+                    Some(
+                        super::projects::coordinator_report_summary(routes, owner_id, &binding)
+                            .await,
+                    )
+                } else {
+                    None
+                }
+            },
+            async {
+                if is_available {
+                    Some(
+                        super::projects::coordinator_progress_summary(routes, owner_id, &binding)
+                            .await,
+                    )
+                } else {
+                    None
+                }
+            },
+            async {
+                if is_available {
+                    Some(
+                        super::project_workspace::read_router_worker_summary(
+                            routes, auth, &binding,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
+        );
+        let mut project = json!({
+            "projectPath": binding.project_path,
+            "coordinatorConversationId": binding.conversation_id,
+            "bindingRevision": binding.revision,
+            "availability": binding.availability,
+        });
+        if is_available {
+            if let Some(health) = health_opt {
+                project["executionHealth"] = health;
+            }
+            match report_opt.expect("available report summary") {
+                Ok(report) => project["lastReport"] = report,
+                Err(_) => {
+                    project["activityError"] = json!("The Coordinator report could not be read")
+                }
+            }
+            match progress_opt.expect("available progress summary") {
+                Ok(Some(summary)) => project
+                    .as_object_mut()
+                    .expect("project object")
+                    .extend(summary),
+                Ok(None) => {}
+                Err(_) => {
+                    project["activityError"] = json!("The Coordinator progress could not be read")
+                }
+            }
+            match worker_opt.expect("available worker summary") {
+                Ok(summary) => project
+                    .as_object_mut()
+                    .expect("project object")
+                    .extend(summary),
+                Err(_) => {
+                    project["activityError"] =
+                        json!("The Coordinator Worker history could not be read")
+                }
+            }
+        }
+        match follow_up {
+            Ok(state) => project["followUpState"] = state,
+            Err(error) => project["activityError"] = json!(error.message()),
+        }
+        project
+    }))
+    .await;
 
     let next_cursor: Value = if rows.len() > PAGE_ROWS {
         rows[PAGE_ROWS - 1]
@@ -4251,7 +4497,7 @@ async fn ensure_default_watchdog_review_task(
             Some(format!("scheduler.ensure:{WATCHDOG_SYSTEM_KEY}:{suffix}")),
         )
         .await?;
-    write_watchdog_heartbeat(routes, owner_id, WATCHDOG_DEFAULT_SCHEDULE, true);
+    write_watchdog_heartbeat_async(routes, owner_id, WATCHDOG_DEFAULT_SCHEDULE, true).await;
     Ok(())
 }
 
@@ -4542,33 +4788,38 @@ async fn read_project_dispatch_assignments_for_office(
             Value::Null => Vec::new(),
             _ => return Ok(Vec::new()),
         };
-        let mut rows = Vec::new();
-        for entry in entries {
-            let Some(aid) = entry
-                .get("value")
-                .and_then(|v| v.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let mut get_p = Map::new();
-            get_p.insert("user_id".to_owned(), Value::from(owner_id));
-            get_p.insert("project_path".to_owned(), Value::String(project.to_owned()));
-            get_p.insert(
-                "collection".to_owned(),
-                Value::String("assignments".to_owned()),
-            );
-            get_p.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
-            let doc = routes.query("project.dispatch.get", get_p).await?;
-            if let Some(rec) = doc
-                .get("value")
-                .and_then(|v| v.get("record"))
-                .filter(|v| v.is_object())
-            {
-                rows.push(rec.clone());
-            }
+        let payloads: Vec<Map<String, Value>> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let aid = entry
+                    .get("value")
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                let mut get_p = Map::new();
+                get_p.insert("user_id".to_owned(), Value::from(owner_id));
+                get_p.insert("project_path".to_owned(), Value::String(project.to_owned()));
+                get_p.insert(
+                    "collection".to_owned(),
+                    Value::String("assignments".to_owned()),
+                );
+                get_p.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
+                Some(get_p)
+            })
+            .collect();
+        if payloads.is_empty() {
+            return Ok(Vec::new());
         }
+        let docs = routes.query_many("project.dispatch.get", payloads).await?;
+        let rows: Vec<Value> = docs
+            .into_iter()
+            .filter_map(|doc| {
+                doc.get("value")
+                    .and_then(|v| v.get("record"))
+                    .filter(|v| v.is_object())
+                    .cloned()
+            })
+            .collect();
         return Ok(rows);
     }
 
@@ -4634,10 +4885,40 @@ async fn read_office_facts(
     let mut watchdog_conv_id = String::new();
     let mut placements: Map<String, Value> = Map::new();
 
-    let mut after_key = String::new();
-    loop {
-        let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
-        for row in rows.iter().take(PAGE_ROWS) {
+    // Run the 5 independent owner-wide reads concurrently with the per-project
+    // binding resolution + progress/report/assignment fan-out.
+    let mut busy_q = Map::new();
+    busy_q.insert("user_id".to_owned(), Value::from(owner_id));
+    busy_q.insert(
+        "task_kinds".to_owned(),
+        json!(["conversation-attempt", "conversation-plan"]),
+    );
+    let q_prefix = format!("{owner_id}:");
+    let owner_prefix = format!("{owner_id}:");
+
+    let projects_fut = async {
+        let mut all_rows: Vec<Value> = Vec::new();
+        let mut after_key = String::new();
+        loop {
+            let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
+            let has_more = rows.len() > PAGE_ROWS;
+            let next_after = if has_more {
+                rows[PAGE_ROWS - 1]["key"]
+                    .as_str()
+                    .expect("validated binding key")
+                    .to_owned()
+            } else {
+                String::new()
+            };
+            all_rows.extend(rows.into_iter().take(PAGE_ROWS));
+            if !has_more {
+                break;
+            }
+            after_key = next_after;
+        }
+        let mut wd_conv = String::new();
+        let mut project_rows: Vec<(String, &Value)> = Vec::new();
+        for row in &all_rows {
             let project = row["value"]["projectPath"]
                 .as_str()
                 .expect("validated binding path");
@@ -4647,33 +4928,33 @@ async fn read_office_facts(
                     .as_str()
                     .filter(|s| !s.is_empty())
                 {
-                    watchdog_conv_id = conv_id.to_owned();
-                    coordinator_convs.insert(conv_id.to_owned());
+                    wd_conv = conv_id.to_owned();
                 }
                 continue;
             }
-            let binding =
-                match resolve_coordination_binding_row(routes, owner_id, project, row).await {
-                    Ok(binding) if binding.availability == "available" => binding,
-                    Ok(binding) => {
-                        if !binding.conversation_id.is_empty() {
-                            coordinator_convs.insert(binding.conversation_id);
-                        }
-                        continue;
+            project_rows.push((project, row));
+        }
+        let resolved_bindings =
+            resolve_coordination_binding_rows_batch(routes, owner_id, project_rows).await;
+        let mut available_bindings = Vec::new();
+        let mut unavailable_convs = Vec::new();
+        let mut had_binding_err = false;
+        for res in resolved_bindings {
+            match res {
+                Ok(binding) if binding.availability == "available" => {
+                    available_bindings.push(binding);
+                }
+                Ok(binding) => {
+                    if !binding.conversation_id.is_empty() {
+                        unavailable_convs.push(binding.conversation_id);
                     }
-                    Err(_) => {
-                        reports.coverage = "unavailable";
-                        boards.coverage = "unavailable";
-                        documents.coverage = "unavailable";
-                        continue;
-                    }
-                };
-            coordinator_convs.insert(binding.conversation_id.clone());
-            let lead = json!({
-                "conversationId": binding.conversation_id,
-                "projectPath": binding.project_path,
-            });
-            leads_by_conv.insert(binding.conversation_id.clone(), lead.clone());
+                }
+                Err(_) => {
+                    had_binding_err = true;
+                }
+            }
+        }
+        let project_results = join_all(available_bindings.into_iter().map(|binding| async move {
             let (head_res, report_res, assignments_res) = tokio::join!(
                 super::projects::read_progress_head(
                     routes,
@@ -4686,149 +4967,171 @@ async fn read_office_facts(
                 read_project_dispatch_assignments_for_office(
                     routes,
                     owner_id,
-                    &binding.project_path
+                    &binding.project_path,
                 ),
             );
-            match head_res {
-                Ok(Some(head)) => {
-                    let revision = head
-                        .get("board")
-                        .and_then(|board| board["revision"].as_u64());
-                    if let Some(revision) = revision.filter(|revision| *revision > 0) {
-                        let wire = json!({"lead": lead, "revision": revision});
-                        if let Some(key) = boards.record("office_facts.board_fact", &wire) {
-                            board_bindings.insert(key, binding.revision);
-                        }
-                    } else {
-                        boards.coverage = "unavailable";
+            (binding, head_res, report_res, assignments_res)
+        }))
+        .await;
+        Ok::<_, RouteStorageError>((wd_conv, unavailable_convs, had_binding_err, project_results))
+    };
+
+    let (projects_res, worker_rows_res, busy_jobs_res, questions_res, live_sigs, contract_sigs) = tokio::join!(
+        projects_fut,
+        list_namespace_records(routes, owner_id, WORKER_ASSIGNMENT_NAMESPACE, ""),
+        routes.query("worker_job.active.list", busy_q),
+        list_namespace_records(routes, owner_id, QUESTIONS_NAMESPACE, &q_prefix),
+        list_namespace_records(routes, owner_id, WATCHDOG_SIGNALS_NAMESPACE, "sig:"),
+        list_namespace_records(
+            routes,
+            owner_id,
+            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
+            &owner_prefix,
+        ),
+    );
+    let (wd_conv, unavailable_convs, had_binding_err, project_results) = projects_res?;
+    if !wd_conv.is_empty() {
+        watchdog_conv_id = wd_conv.clone();
+        coordinator_convs.insert(wd_conv);
+    }
+    for conv_id in unavailable_convs {
+        coordinator_convs.insert(conv_id);
+    }
+    if had_binding_err {
+        reports.coverage = "unavailable";
+        boards.coverage = "unavailable";
+        documents.coverage = "unavailable";
+    }
+    for (binding, head_res, report_res, assignments_res) in project_results {
+        coordinator_convs.insert(binding.conversation_id.clone());
+        let lead = json!({
+            "conversationId": binding.conversation_id,
+            "projectPath": binding.project_path,
+        });
+        leads_by_conv.insert(binding.conversation_id.clone(), lead.clone());
+        match head_res {
+            Ok(Some(head)) => {
+                let revision = head
+                    .get("board")
+                    .and_then(|board| board["revision"].as_u64());
+                if let Some(revision) = revision.filter(|revision| *revision > 0) {
+                    let wire = json!({"lead": lead, "revision": revision});
+                    if let Some(key) = boards.record("office_facts.board_fact", &wire) {
+                        board_bindings.insert(key, binding.revision);
                     }
+                } else {
+                    boards.coverage = "unavailable";
                 }
-                Ok(None) => {}
-                Err(_) => boards.coverage = "unavailable",
             }
-            match report_res {
-                Ok(report) if !report["latest"].is_null() => {
-                    let mut pointer = report["latest"].clone();
-                    pointer["unread"] = report["unread"].clone();
-                    reports.record(
-                        "office_facts.report_fact",
-                        &json!({"lead": lead, "pointer": pointer}),
-                    );
-                }
-                Ok(_) => {}
-                Err(_) => reports.coverage = "unavailable",
+            Ok(None) => {}
+            Err(_) => boards.coverage = "unavailable",
+        }
+        match report_res {
+            Ok(report) if !report["latest"].is_null() => {
+                let mut pointer = report["latest"].clone();
+                pointer["unread"] = report["unread"].clone();
+                reports.record(
+                    "office_facts.report_fact",
+                    &json!({"lead": lead, "pointer": pointer}),
+                );
             }
-            match assignments_res {
-                Ok(assignments) => {
-                    for asgn in assignments {
-                        let aid = asgn.get("id").and_then(Value::as_str).unwrap_or("");
-                        if aid.is_empty() {
-                            continue;
-                        }
-                        let req = &asgn["request"];
-                        let grant = &asgn["grant"];
-                        if grant.get("owner").and_then(is_strict_int) != Some(owner_id)
-                            || req.get("coordinatorId").and_then(Value::as_str)
-                                != Some(binding.conversation_id.as_str())
+            Ok(_) => {}
+            Err(_) => reports.coverage = "unavailable",
+        }
+        match assignments_res {
+            Ok(assignments) => {
+                for asgn in assignments {
+                    let aid = asgn.get("id").and_then(Value::as_str).unwrap_or("");
+                    if aid.is_empty() {
+                        continue;
+                    }
+                    let req = &asgn["request"];
+                    let grant = &asgn["grant"];
+                    if grant.get("owner").and_then(is_strict_int) != Some(owner_id)
+                        || req.get("coordinatorId").and_then(Value::as_str)
+                            != Some(binding.conversation_id.as_str())
+                    {
+                        continue;
+                    }
+                    let recipient = req.get("recipientId").and_then(Value::as_str).unwrap_or("");
+                    if let Some(attempt_id) = asgn
+                        .pointer("/execution/attemptId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        placements.insert(
+                            format!("conversation-attempt:{attempt_id}"),
+                            json!({
+                                "projectPath": binding.project_path,
+                                "coordinatorId": binding.conversation_id,
+                                "assignmentId": aid,
+                            }),
+                        );
+                    }
+                    let turn_id = asgn.pointer("/execution/turnId").and_then(Value::as_str);
+                    let review = asgn.get("review").and_then(Value::as_object);
+                    if let Some(rev_obj) = review {
+                        if rev_obj.get("decision").and_then(Value::as_str) == Some("accept")
+                            && !recipient.is_empty()
                         {
-                            continue;
-                        }
-                        let recipient =
-                            req.get("recipientId").and_then(Value::as_str).unwrap_or("");
-                        if let Some(attempt_id) = asgn
-                            .pointer("/execution/attemptId")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            placements.insert(
-                                format!("conversation-attempt:{attempt_id}"),
-                                json!({
-                                    "projectPath": binding.project_path,
-                                    "coordinatorId": binding.conversation_id,
-                                    "assignmentId": aid,
-                                }),
+                            let rev = rev_obj
+                                .get("resultRevision")
+                                .and_then(is_strict_int)
+                                .or_else(|| grant.get("revision").and_then(is_strict_int))
+                                .unwrap_or(1);
+                            let mut doc_in = Map::new();
+                            doc_in.insert("assignmentId".to_owned(), json!(aid));
+                            doc_in.insert("conversationId".to_owned(), json!(recipient));
+                            doc_in.insert("projectPath".to_owned(), json!(binding.project_path));
+                            doc_in
+                                .insert("coordinatorId".to_owned(), json!(binding.conversation_id));
+                            doc_in.insert("revision".to_owned(), json!(rev));
+                            if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+                                doc_in.insert("turnId".to_owned(), json!(tid));
+                            }
+                            documents.record(
+                                "office_facts.document_fact",
+                                &json!({ "result": Value::Object(doc_in) }),
                             );
                         }
-                        let turn_id = asgn.pointer("/execution/turnId").and_then(Value::as_str);
-                        let review = asgn.get("review").and_then(Value::as_object);
-                        if let Some(rev_obj) = review {
-                            if rev_obj.get("decision").and_then(Value::as_str) == Some("accept")
-                                && !recipient.is_empty()
-                            {
-                                let rev = rev_obj
-                                    .get("resultRevision")
-                                    .and_then(is_strict_int)
-                                    .or_else(|| grant.get("revision").and_then(is_strict_int))
-                                    .unwrap_or(1);
-                                let mut doc_in = Map::new();
-                                doc_in.insert("assignmentId".to_owned(), json!(aid));
-                                doc_in.insert("conversationId".to_owned(), json!(recipient));
-                                doc_in
-                                    .insert("projectPath".to_owned(), json!(binding.project_path));
-                                doc_in.insert(
-                                    "coordinatorId".to_owned(),
-                                    json!(binding.conversation_id),
-                                );
-                                doc_in.insert("revision".to_owned(), json!(rev));
-                                if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
-                                    doc_in.insert("turnId".to_owned(), json!(tid));
-                                }
-                                documents.record(
-                                    "office_facts.document_fact",
-                                    &json!({ "result": Value::Object(doc_in) }),
-                                );
+                    } else if !asgn["execution"].is_null()
+                        && !recipient.is_empty()
+                        && grant.get("revoked") != Some(&Value::Bool(true))
+                    {
+                        let status = asgn
+                            .pointer("/execution/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if status == "completed" {
+                            let rev = asgn
+                                .pointer("/execution/resultRevision")
+                                .and_then(is_strict_int)
+                                .or_else(|| grant.get("revision").and_then(is_strict_int))
+                                .unwrap_or(1);
+                            let mut res_in = Map::new();
+                            res_in.insert("assignmentId".to_owned(), json!(aid));
+                            res_in.insert("conversationId".to_owned(), json!(recipient));
+                            res_in.insert("projectPath".to_owned(), json!(binding.project_path));
+                            res_in
+                                .insert("coordinatorId".to_owned(), json!(binding.conversation_id));
+                            res_in.insert("revision".to_owned(), json!(rev));
+                            if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
+                                res_in.insert("turnId".to_owned(), json!(tid));
                             }
-                        } else if !asgn["execution"].is_null()
-                            && !recipient.is_empty()
-                            && grant.get("revoked") != Some(&Value::Bool(true))
-                        {
-                            let status = asgn
-                                .pointer("/execution/status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if status == "completed" {
-                                let rev = asgn
-                                    .pointer("/execution/resultRevision")
-                                    .and_then(is_strict_int)
-                                    .or_else(|| grant.get("revision").and_then(is_strict_int))
-                                    .unwrap_or(1);
-                                let mut res_in = Map::new();
-                                res_in.insert("assignmentId".to_owned(), json!(aid));
-                                res_in.insert("conversationId".to_owned(), json!(recipient));
-                                res_in
-                                    .insert("projectPath".to_owned(), json!(binding.project_path));
-                                res_in.insert(
-                                    "coordinatorId".to_owned(),
-                                    json!(binding.conversation_id),
-                                );
-                                res_in.insert("revision".to_owned(), json!(rev));
-                                if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
-                                    res_in.insert("turnId".to_owned(), json!(tid));
-                                }
-                                reports.record(
-                                    "office_facts.result_fact",
-                                    &json!({ "result": Value::Object(res_in) }),
-                                );
-                            }
+                            reports.record(
+                                "office_facts.result_fact",
+                                &json!({ "result": Value::Object(res_in) }),
+                            );
                         }
                     }
                 }
-                Err(_) => documents.coverage = "unavailable",
             }
+            Err(_) => documents.coverage = "unavailable",
         }
-        if rows.len() <= PAGE_ROWS {
-            break;
-        }
-        after_key = rows[PAGE_ROWS - 1]["key"]
-            .as_str()
-            .expect("validated binding key")
-            .to_owned();
     }
 
     // Also include published/completed worker assignments from `project.worker.assignment.v1`.
-    if let Ok(worker_rows) =
-        list_namespace_records(routes, owner_id, WORKER_ASSIGNMENT_NAMESPACE, "").await
-    {
+    if let Ok(worker_rows) = worker_rows_res {
         for row in worker_rows {
             let Some(val) = row.get("value").and_then(Value::as_object) else {
                 continue;
@@ -4908,13 +5211,7 @@ async fn read_office_facts(
     }
 
     // 1. Live busy jobs via `worker_job.active.list`.
-    let mut busy_q = Map::new();
-    busy_q.insert("user_id".to_owned(), Value::from(owner_id));
-    busy_q.insert(
-        "task_kinds".to_owned(),
-        json!(["conversation-attempt", "conversation-plan"]),
-    );
-    match routes.query("worker_job.active.list", busy_q).await {
+    match busy_jobs_res {
         Ok(Value::Array(jobs)) => {
             let mut running = Map::new();
             for job in jobs {
@@ -4970,8 +5267,7 @@ async fn read_office_facts(
     }
 
     // 2. Open owner decisions/questions via `router.proactive.questions.v1`.
-    let q_prefix = format!("{owner_id}:");
-    match list_namespace_records(routes, owner_id, QUESTIONS_NAMESPACE, &q_prefix).await {
+    match questions_res {
         Ok(rows) => {
             for row in rows {
                 let Some(val) = row.get("value").and_then(Value::as_object) else {
@@ -5050,16 +5346,6 @@ async fn read_office_facts(
     }
 
     // 3. Open Watchdog signals via `watchdog.signals.v1` and `router.watchdog.open.v1`.
-    let owner_prefix = format!("{owner_id}:");
-    let (live_sigs, contract_sigs) = tokio::join!(
-        list_namespace_records(routes, owner_id, WATCHDOG_SIGNALS_NAMESPACE, "sig:"),
-        list_namespace_records(
-            routes,
-            owner_id,
-            WATCHDOG_OPEN_SIGNALS_NAMESPACE,
-            &owner_prefix,
-        ),
-    );
     let mut alarm_inputs: Vec<Value> = Vec::new();
     let mut seen_signal_ids = std::collections::HashSet::new();
     match live_sigs {
@@ -5179,5 +5465,305 @@ mod tests {
         assert!(!is_valid_since_str("-1"));
         assert!(!is_valid_since_str("12."));
         assert!(!is_valid_since_str(".5"));
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn bench_p2_router_office_facts_and_projects() {
+        use crate::routes::storage_port::StorageFuture;
+        use crate::routes::ApiStoragePort;
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        const RTT_US: u64 = 500;
+        const NUM_PROJECTS: usize = 15;
+        const NUM_ASSIGNMENTS: usize = 32;
+
+        struct BenchRouterStore {
+            rpc_round_trips: AtomicUsize,
+            total_ops: AtomicUsize,
+            bindings: Vec<Value>,
+        }
+
+        impl BenchRouterStore {
+            fn new() -> Arc<Self> {
+                let mut bindings = Vec::with_capacity(NUM_PROJECTS);
+                for p in 0..NUM_PROJECTS {
+                    let path = format!("/workspace/proj-{p:02}");
+                    let key = format!("1:{}", sha256_hex(path.as_bytes()));
+                    bindings.push(json!({
+                        "key": key,
+                        "version": 3,
+                        "value": {
+                            "user_id": 1,
+                            "projectPath": path,
+                            "conversationId": format!("lead-{p:02}")
+                        }
+                    }));
+                }
+                bindings.sort_by(|a, b| {
+                    a["key"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b["key"].as_str().unwrap_or(""))
+                });
+                Arc::new(Self {
+                    rpc_round_trips: AtomicUsize::new(0),
+                    total_ops: AtomicUsize::new(0),
+                    bindings,
+                })
+            }
+
+            fn reset(&self) {
+                self.rpc_round_trips.store(0, Ordering::SeqCst);
+                self.total_ops.store(0, Ordering::SeqCst);
+            }
+
+            fn eval(&self, operation: &str, payload: &Map<String, Value>) -> Value {
+                self.total_ops.fetch_add(1, Ordering::SeqCst);
+                match operation {
+                    "record.list" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if ns == COORDINATION_BINDING_NAMESPACE {
+                            let after = payload
+                                .get("after_key")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let rows: Vec<Value> = self
+                                .bindings
+                                .iter()
+                                .filter(|r| r["key"].as_str().unwrap_or("") > after)
+                                .cloned()
+                                .collect();
+                            return Value::Array(rows);
+                        }
+                        Value::Array(Vec::new())
+                    }
+                    "record.get" => {
+                        let ns = payload
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                        if ns == COORDINATION_BINDING_NAMESPACE {
+                            return self
+                                .bindings
+                                .iter()
+                                .find(|r| r["key"].as_str() == Some(key))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                        }
+                        Value::Null
+                    }
+                    "conversation.get" => {
+                        let cid = payload.get("conv_id").and_then(Value::as_str).unwrap_or("");
+                        if let Some(num) = cid.strip_prefix("lead-") {
+                            let path = format!("/workspace/proj-{num}");
+                            return json!({
+                                "metadata": {
+                                    "id": cid,
+                                    "settings": { "projectPath": path }
+                                }
+                            });
+                        }
+                        Value::Null
+                    }
+                    "project.dispatch.get" => {
+                        let col = payload
+                            .get("collection")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let proj = payload
+                            .get("project_path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let num = proj.rsplit('-').next().unwrap_or("00");
+                        if col == "head" {
+                            return json!({
+                                "value": {
+                                    "format": "tofu.project-dispatch.storage/v2",
+                                    "owner": 1,
+                                    "projectPath": proj,
+                                    "state": {
+                                        "format": DISPATCH_CUTOVER_FORMAT,
+                                        "phase": "ready"
+                                    }
+                                }
+                            });
+                        }
+                        if col == "assignments" {
+                            let id_hash = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                            return json!({
+                                "value": {
+                                    "record": {
+                                        "id": format!("asgn-{id_hash}"),
+                                        "grant": { "owner": 1, "revision": 1 },
+                                        "request": {
+                                            "coordinatorId": format!("lead-{num}"),
+                                            "recipientId": format!("worker-{num}")
+                                        },
+                                        "execution": {
+                                            "attemptId": format!("att-{num}"),
+                                            "turnId": format!("turn-{num}"),
+                                            "status": "completed",
+                                            "resultRevision": 1
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Value::Null
+                    }
+                    "project.dispatch.list" => {
+                        let proj = payload
+                            .get("project_path")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let prefix = payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                        if prefix == "assignments:order:" {
+                            let entries: Vec<Value> = (0..NUM_ASSIGNMENTS)
+                                .map(|i| {
+                                    json!({
+                                        "key": format!("assignments:order:{i:06}"),
+                                        "value": { "id": format!("a-{proj}-{i:03}") }
+                                    })
+                                })
+                                .collect();
+                            return Value::Array(entries);
+                        }
+                        Value::Array(Vec::new())
+                    }
+                    "turn.timing_trace.list" => {
+                        let cid = payload
+                            .get("conversation_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let records: Vec<Value> = (0..5)
+                            .map(|i| {
+                                json!({
+                                    "turn_id": format!("t-{cid}-{i}"),
+                                    "attempt_id": format!("att-{cid}-{i}")
+                                })
+                            })
+                            .collect();
+                        json!({ "has_more": false, "records": records })
+                    }
+                    "turn.get" => {
+                        let cid = payload
+                            .get("conversation_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let tid = payload.get("turn_id").and_then(Value::as_str).unwrap_or("");
+                        let is_match = tid.ends_with("-3");
+                        json!({
+                            "turnId": tid,
+                            "conversationId": cid,
+                            "laneId": if is_match { "main" } else { "side" },
+                            "currentAttemptId": format!("att-{}", tid.strip_prefix("t-").unwrap_or("")),
+                            "status": "completed",
+                            "settlement": {}
+                        })
+                    }
+                    "worker_job.active.list" => Value::Array(Vec::new()),
+                    _ => Value::Null,
+                }
+            }
+        }
+
+        impl ApiStoragePort for BenchRouterStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                self.rpc_round_trips.fetch_add(1, Ordering::SeqCst);
+                Ok(self.eval(operation, payload))
+            }
+
+            fn query_async<'a>(
+                &'a self,
+                operation: &'a str,
+                payload: &'a Map<String, Value>,
+            ) -> Option<StorageFuture<'a, Value>> {
+                Some(Box::pin(async move {
+                    self.rpc_round_trips.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_micros(RTT_US)).await;
+                    Ok(self.eval(operation, payload))
+                }))
+            }
+
+            fn query_many_async<'a>(
+                &'a self,
+                operation: &'a str,
+                payloads: &'a [Map<String, Value>],
+            ) -> Option<StorageFuture<'a, Vec<Value>>> {
+                Some(Box::pin(async move {
+                    self.rpc_round_trips.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_micros(RTT_US)).await;
+                    Ok(payloads.iter().map(|p| self.eval(operation, p)).collect())
+                }))
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let store = BenchRouterStore::new();
+        let routes = NativeRoutes::with_store(store.clone());
+
+        // 1. read_office_facts (15 projects x 32 assignments)
+        store.reset();
+        let t0 = Instant::now();
+        let facts = read_office_facts(&routes, 1).await.unwrap();
+        let facts_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let facts_rpcs = store.rpc_round_trips.load(Ordering::SeqCst);
+        let facts_ops = store.total_ops.load(Ordering::SeqCst);
+        assert_eq!(facts.coordinator_convs.len(), NUM_PROJECTS);
+
+        // 2. GET /api/v4/router/projects (15 projects)
+        let auth = AuthContext {
+            key_id: "bench".to_owned(),
+            name: "bench".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        };
+        store.reset();
+        let t1 = Instant::now();
+        let resp = handle_router_projects(
+            &routes,
+            &Method::GET,
+            "/api/v4/router/projects",
+            None,
+            &HeaderMap::new(),
+            Some(&auth),
+            "bench-req",
+        )
+        .await
+        .expect("router projects response");
+        let projects_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let projects_rpcs = store.rpc_round_trips.load(Ordering::SeqCst);
+        let projects_ops = store.total_ops.load(Ordering::SeqCst);
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        println!(
+            "BENCH_P2_ROUTER read_office_facts(15x32, rtt=0.5ms): rpcs={} ops={} wall_ms={:.3} | router_projects(15, rtt=0.5ms): rpcs={} ops={} wall_ms={:.3}",
+            facts_rpcs, facts_ops, facts_ms, projects_rpcs, projects_ops, projects_ms
+        );
     }
 }

@@ -315,38 +315,34 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
   }
   tabsEl.style.display = '';
 
-  // Compute counts per folder + uncategorized
+  // Single linear pass: compute per-folder counts, uncategorized count,
+  // latest activity time, and active streaming flags together.
   const folderIds = new Set(safeFolders.map(f => f.id));
   const countMap = {};
+  const lastActiveMap = {};
+  const streamingFolderIds = new Set();
   let uncategorizedCount = 0;
   // Router chats open from the main coordinator's card, never as rows; a count must match the rows.
   const routerIds = new Set(runtimeScope.routerConversationIds?.() || []);
   for (const c of safeConvs) {
-    if (routerIds.has(c.id)) continue;
-    if (c.folderId && folderIds.has(c.folderId)) {
-      countMap[c.folderId] = (countMap[c.folderId] || 0) + 1;
-    } else {
-      uncategorizedCount++;
-    }
-  }
-
-  // Compute latest activity time per folder for sorting
-  const lastActiveMap = {};
-  for (const c of safeConvs) {
-    if (c.folderId && folderIds.has(c.folderId)) {
-      const ts = c.updatedAt || c.createdAt || 0;
-      if (!lastActiveMap[c.folderId] || ts > lastActiveMap[c.folderId]) {
-        lastActiveMap[c.folderId] = ts;
+    const fid = c.folderId;
+    const inKnownFolder = Boolean(fid && folderIds.has(fid));
+    if (!routerIds.has(c.id)) {
+      if (inKnownFolder) {
+        countMap[fid] = (countMap[fid] || 0) + 1;
+      } else {
+        uncategorizedCount++;
       }
     }
-  }
-
-  // Detect which folders have actively streaming/generating conversations
-  const streamingFolderIds = new Set();
-  for (const c of safeConvs) {
-    if (!c.folderId || !folderIds.has(c.folderId)) continue;
-    const isStreaming = convIsBusy(c) || c._translating || c._memoryPrefetching;
-    if (isStreaming) streamingFolderIds.add(c.folderId);
+    if (inKnownFolder) {
+      const ts = c.updatedAt || c.createdAt || 0;
+      if (!lastActiveMap[fid] || ts > lastActiveMap[fid]) {
+        lastActiveMap[fid] = ts;
+      }
+      if (!streamingFolderIds.has(fid) && (convIsBusy(c) || c._translating || c._memoryPrefetching)) {
+        streamingFolderIds.add(fid);
+      }
+    }
   }
 
   /* Reflect the persisted collapsed/expanded choice on the sidebar every
@@ -357,8 +353,9 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
 
   // Split hash: content hash (folders/counts/names) vs active-tab hash
   // When only the active tab changes, skip full DOM rebuild and just swap .active class
+  const _joinPaths = (val) => (Array.isArray(val) ? val.join('\u001f') : (val ? String(val) : ''));
   const streamKey = [...streamingFolderIds].sort().join(',');
-  const structHash = `U${uncategorizedCount}|${safeFolders.map(f=>`${f.id}|${f.name}|${f.color||''}|${JSON.stringify(f.projectPaths || f.projectPath || [])}|${JSON.stringify(f.readOnlyPaths || [])}|${lastActiveMap[f.id]||0}|${countMap[f.id]||0}`).join(',')}`;
+  const structHash = `U${uncategorizedCount}|${safeFolders.map(f=>`${f.id}|${f.name}|${f.color||''}|${_joinPaths(f.projectPaths || f.projectPath)}|${_joinPaths(f.readOnlyPaths)}|${lastActiveMap[f.id]||0}|${countMap[f.id]||0}`).join(',')}`;
   const contentHash = `${structHash}|S${streamKey}`;
   const fullHash = `${activeFolderId||''}|${contentHash}`;
   if (fullHash === _lastFolderTabsHash) return;
@@ -464,13 +461,17 @@ function _renderFolderTabsInner(tabsEl, folders, activeFolderId, allConvs) {
  * ═══════════════════════════════════════════════════════════════════ */
 const _CONV_WINDOW_PAGE = 50;          // rows rendered per page
 const _CONV_WINDOW_PREFETCH_PX = 600;  // append the next page this far before the sentinel is reached
-let _convVirtual = { observer: null, sentinel: null };
+let _convVirtual = { observer: null, sentinel: null, loadMoreObserver: null };
 
-/** Disconnect any active windowing observer and drop the sentinel ref. */
+/** Disconnect any active windowing/load-more observers and drop the sentinel ref. */
 function _teardownConvVirtual() {
   if (_convVirtual.observer) {
     try { _convVirtual.observer.disconnect(); } catch (_e) { /* ignore */ }
     _convVirtual.observer = null;
+  }
+  if (_convVirtual.loadMoreObserver) {
+    try { _convVirtual.loadMoreObserver.disconnect(); } catch (_e) { /* ignore */ }
+    _convVirtual.loadMoreObserver = null;
   }
   _convVirtual.sentinel = null;
 }
@@ -669,11 +670,17 @@ function _appendLoadMoreAffordance(listEl) {
    * click). The window sentinel pages IN-MEMORY rows; this pages the SERVER
    * once the in-memory rows run out. */
   if (typeof IntersectionObserver === 'function') {
+    if (_convVirtual.loadMoreObserver) {
+      try { _convVirtual.loadMoreObserver.disconnect(); } catch (_e) { /* ignore */ }
+      _convVirtual.loadMoreObserver = null;
+    }
     const obs = new IntersectionObserver((entries) => {
       if (!entries.some(e => e.isIntersecting)) return;
       obs.disconnect();
+      if (_convVirtual.loadMoreObserver === obs) _convVirtual.loadMoreObserver = null;
       loadMoreGlobalConvs();
     }, { root: listEl, rootMargin: '0px 0px 200px 0px' });
+    _convVirtual.loadMoreObserver = obs;
     obs.observe(btn);
   }
 }

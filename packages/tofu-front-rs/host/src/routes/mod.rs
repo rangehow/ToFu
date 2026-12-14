@@ -153,14 +153,15 @@ use storage_port::{RouteStore, StorageV2ApiPort};
 
 pub(crate) use dispatcher::RouteRequest;
 pub(crate) use envelopes::{
-    encode_v4_envelope_bytes, if_none_match_matches, json_bytes_response, native_error_response,
-    native_storage_error_response, optional_bool, optional_int, optional_list_str, optional_str,
-    parse_json_body, raw_json_response, require_owner_id, require_principal, require_str,
-    sort_json_value, sorted_json_sha256_hex, tenant_id_str, v4_bad_request,
-    v4_conditional_read_response, v4_conflict, v4_envelope_json, v4_forbidden, v4_internal_error,
-    v4_json_response, v4_json_response_with_headers, v4_native_runtime_unavailable, v4_not_found,
-    v4_payload_too_large, v4_problem, v4_problem_with_code, v4_problem_with_headers,
-    v4_service_unavailable, v4_status_problem, v4_storage_problem, v4_unauthorized,
+    encode_v4_envelope_and_utf8_sha256, encode_v4_envelope_bytes, if_none_match_matches,
+    json_bytes_response, native_error_response, native_storage_error_response, optional_bool,
+    optional_int, optional_list_str, optional_str, parse_json_body, raw_json_response,
+    require_owner_id, require_principal, require_str, sort_json_value, sorted_json_sha256_hex,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_json_response_with_headers,
+    v4_native_runtime_unavailable, v4_not_found, v4_payload_too_large, v4_problem,
+    v4_problem_with_code, v4_problem_with_headers, v4_service_unavailable, v4_status_problem,
+    v4_storage_problem, v4_unauthorized,
 };
 pub(crate) use wire_helpers::{
     attachment_content_disposition, civil_from_unix_secs, guess_mime_type,
@@ -180,10 +181,110 @@ use crate::BoxBody;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tofu_storage_client::StorageV2Client;
+
+type ScopedTaskNotifierMap = HashMap<(i64, String), Vec<Weak<tokio::sync::Notify>>>;
+
+fn scoped_task_notifiers() -> &'static Mutex<ScopedTaskNotifierMap> {
+    static MAP: OnceLock<Mutex<ScopedTaskNotifierMap>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register an active task SSE notifier under its `(owner_id, conv_id)` scope
+/// (using `conv_id = ""` for unscoped/non-conversation tasks).
+pub(in crate::routes) fn register_scoped_task_notifier(
+    owner_id: i64,
+    conv_id: &str,
+    notifier: &Arc<tokio::sync::Notify>,
+) {
+    let mut map = scoped_task_notifiers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let entries = map.entry((owner_id, conv_id.to_owned())).or_default();
+    entries.retain(|weak| weak.strong_count() > 0);
+    if !entries
+        .iter()
+        .any(|weak| weak.as_ptr() == Arc::as_ptr(notifier))
+    {
+        entries.push(Arc::downgrade(notifier));
+    }
+}
+
+/// Remove dead entries for `(owner_id, conv_id)` when a task stream closes.
+pub(in crate::routes) fn prune_scoped_task_notifier(owner_id: i64, conv_id: &str) {
+    let mut map = scoped_task_notifiers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let key = (owner_id, conv_id.to_owned());
+    let remove_key = match map.get_mut(&key) {
+        Some(entries) => {
+            entries.retain(|weak| weak.strong_count() > 0);
+            entries.is_empty()
+        }
+        None => false,
+    };
+    if remove_key {
+        map.remove(&key);
+    }
+}
+
+/// Wake only task streams whose `(owner_id, conv_id)` matches the committed
+/// scopes (plus any unscoped `(owner_id, "")` streams for those owners).
+/// Global invalidations (`None`) broadcast to all active task streams.
+pub(crate) fn wake_task_streams_for_scopes(scopes: Option<&[(i64, String)]>) {
+    let Some(scopes) = scopes else {
+        tasks::wake_all_task_streams();
+        return;
+    };
+    if scopes.is_empty() {
+        return;
+    }
+    let to_wake: Vec<Arc<tokio::sync::Notify>> = {
+        let mut map = scoped_task_notifiers()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut matched: Vec<Arc<tokio::sync::Notify>> = Vec::new();
+        let mut seen_ptrs: HashSet<*const tokio::sync::Notify> = HashSet::new();
+        let mut owners: HashSet<i64> = HashSet::new();
+        let mut collect = |map: &mut ScopedTaskNotifierMap, key: &(i64, String)| {
+            let remove_key = match map.get_mut(key) {
+                Some(entries) => {
+                    entries.retain(|weak| {
+                        if let Some(strong) = weak.upgrade() {
+                            if seen_ptrs.insert(Arc::as_ptr(&strong)) {
+                                matched.push(strong);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    entries.is_empty()
+                }
+                None => false,
+            };
+            if remove_key {
+                map.remove(key);
+            }
+        };
+        for scope in scopes {
+            owners.insert(scope.0);
+            collect(&mut map, scope);
+        }
+        for owner in owners {
+            let unscoped = (owner, String::new());
+            collect(&mut map, &unscoped);
+        }
+        matched
+    };
+    for notifier in to_wake {
+        notifier.notify_waiters();
+    }
+}
 
 /// Debug-only fence used by the contract-wiring gate. When enabled, the
 /// dispatcher refuses any `/api/` path that is not in the generated operation
@@ -219,7 +320,7 @@ fn registration_guard_enabled() -> bool {
 /// that the HTTP-only authz matcher intentionally excludes.
 #[cfg(debug_assertions)]
 fn registered_native_route(method: &str, path: &str) -> bool {
-    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
+    use tofu_api_contracts::generated_api_v1::{Transport, OPERATIONS};
     let method = if method.eq_ignore_ascii_case("HEAD") {
         "GET"
     } else {
@@ -450,8 +551,8 @@ impl NativeRoutes {
     /// mutations immediately wake active `/api/v4/conversation-events` streams
     /// and durable commits wake active `/api/v4/tasks/{id}/stream` listeners.
     pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
-        broker.add_scope_listener(Arc::new(|_scopes| {
-            tasks::wake_all_task_streams();
+        broker.add_scope_listener(Arc::new(|scopes| {
+            wake_task_streams_for_scopes(scopes);
             conversations::supervision::wake_all_watch_streams();
         }));
         Arc::get_mut(&mut self)
@@ -1283,5 +1384,71 @@ mod storage_health_tests {
         let health = routes.storage_health_snapshot();
         assert_eq!(health["ready"], true);
         assert_eq!(health["state"], "ready");
+    }
+
+    #[tokio::test]
+    async fn scoped_task_wakes_only_notify_matching_conversation_and_global_none_wakes_all() {
+        let conv_a = Arc::new(tokio::sync::Notify::new());
+        let conv_b = Arc::new(tokio::sync::Notify::new());
+        let unscoped = Arc::new(tokio::sync::Notify::new());
+        let other_owner = Arc::new(tokio::sync::Notify::new());
+
+        register_scoped_task_notifier(7001, "conv-a", &conv_a);
+        register_scoped_task_notifier(7001, "conv-b", &conv_b);
+        register_scoped_task_notifier(7001, "", &unscoped);
+        register_scoped_task_notifier(7002, "conv-a", &other_owner);
+
+        {
+            let fut_a = conv_a.notified();
+            let fut_b = conv_b.notified();
+            let fut_unscoped = unscoped.notified();
+            let fut_other = other_owner.notified();
+            tokio::pin!(fut_a);
+            tokio::pin!(fut_b);
+            tokio::pin!(fut_unscoped);
+            tokio::pin!(fut_other);
+            fut_a.as_mut().enable();
+            fut_b.as_mut().enable();
+            fut_unscoped.as_mut().enable();
+            fut_other.as_mut().enable();
+
+            // Commit on (7001, "conv-a") wakes conv-a and owner 7001's unscoped task,
+            // NOT conv-b and NOT owner 7002's conv-a.
+            wake_task_streams_for_scopes(Some(&[(7001, "conv-a".to_owned())]));
+
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut_a)
+                    .await
+                    .is_ok(),
+                "matching (owner, conv_id) stream must wake"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut_unscoped)
+                    .await
+                    .is_ok(),
+                "unscoped task for matching owner must wake"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut fut_b)
+                    .await
+                    .is_err(),
+                "unrelated conversation stream must NOT wake"
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), &mut fut_other)
+                    .await
+                    .is_err(),
+                "other owner's stream must NOT wake"
+            );
+        }
+
+        drop(conv_a);
+        drop(conv_b);
+        drop(unscoped);
+        drop(other_owner);
+        prune_scoped_task_notifier(7001, "conv-a");
+        prune_scoped_task_notifier(7001, "conv-b");
+        prune_scoped_task_notifier(7001, "");
+        prune_scoped_task_notifier(7002, "conv-a");
     }
 }

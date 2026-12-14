@@ -2310,6 +2310,9 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     } else if truthy(get(&rolled_back, "thinking")) {
         projection.insert("thinking".into(), json!(""));
     }
+    if matches!(operation.as_str(), "regenerate" | "checkpoint_resume") {
+        super::ledger::reset_main_frame_if_present(session, &conv_id, user_id, now)?;
+    }
     let attempt_id = uuid4();
     if let Some(response) = late_answer {
         let Some(rounds) = projection.get_mut("toolRounds").and_then(Value::as_array_mut) else {

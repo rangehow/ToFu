@@ -561,11 +561,10 @@ fn is_void_arrival(val: &Map<String, Value>) -> bool {
     val.len() == 1 && val.get("void").and_then(Value::as_bool) == Some(true)
 }
 
-async fn mailbox_get(
-    routes: &NativeRoutes,
+fn build_mailbox_get_payload(
     key: &str,
     binding: &Value,
-) -> Result<(Option<Map<String, Value>>, i64), RouteStorageError> {
+) -> Result<Map<String, Value>, RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -588,7 +587,12 @@ async fn mailbox_get(
             owner, project, recipient
         )),
     );
-    let raw = routes.query("record.get", payload).await?;
+    Ok(payload)
+}
+
+fn parse_mailbox_get_raw(
+    raw: Value,
+) -> Result<(Option<Map<String, Value>>, i64), RouteStorageError> {
     if raw.is_null() {
         return Ok((None, 0));
     }
@@ -600,6 +604,16 @@ async fn mailbox_get(
     };
     let version = json_i64(row.get("version"));
     Ok((Some(val.clone()), version))
+}
+
+async fn mailbox_get(
+    routes: &NativeRoutes,
+    key: &str,
+    binding: &Value,
+) -> Result<(Option<Map<String, Value>>, i64), RouteStorageError> {
+    let payload = build_mailbox_get_payload(key, binding)?;
+    let raw = routes.query("record.get", payload).await?;
+    parse_mailbox_get_raw(raw)
 }
 
 pub(super) struct MailboxHead {
@@ -781,15 +795,25 @@ pub(super) async fn read_mailbox_tail(
     head: &MailboxHead,
 ) -> Result<Vec<Value>, RouteStorageError> {
     let (_, drawn) = mailbox_get(routes, &format!("{mkey}:tickets"), binding).await?;
+    if drawn <= head.tickets {
+        return Ok(Vec::new());
+    }
     let mut rows = Vec::new();
     let mut seen: HashSet<String> = head
         .messages
         .iter()
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
+    let mut payloads = Vec::with_capacity((drawn - head.tickets) as usize);
     for ticket in (head.tickets + 1)..=drawn {
-        let (arrival_opt, _) =
-            mailbox_get(routes, &format!("{mkey}:arrival:{ticket}"), binding).await?;
+        payloads.push(build_mailbox_get_payload(
+            &format!("{mkey}:arrival:{ticket}"),
+            binding,
+        )?);
+    }
+    let raw_arrivals = routes.query_many("record.get", payloads).await?;
+    for raw in raw_arrivals {
+        let (arrival_opt, _) = parse_mailbox_get_raw(raw)?;
         let Some(arrival_map) = arrival_opt else {
             continue;
         };
@@ -1167,27 +1191,39 @@ async fn load_latest_budget_and_assignments(
                 }
             }
 
-            let mut assignments = Vec::new();
-            for aid in assignment_ids {
-                let mut get_payload = Map::new();
-                get_payload.insert("user_id".to_owned(), Value::from(owner));
-                get_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
-                get_payload.insert(
-                    "collection".to_owned(),
-                    Value::String("assignments".to_owned()),
-                );
-                get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
-                let doc_raw = routes.query("project.dispatch.get", get_payload).await?;
-                if let Some(rec) = doc_raw
-                    .as_object()
-                    .and_then(|d| d.get("value"))
-                    .and_then(Value::as_object)
-                    .and_then(|v| v.get("record"))
-                    .and_then(Value::as_object)
-                {
-                    assignments.push(rec.clone());
-                }
-            }
+            let payloads: Vec<Map<String, Value>> = assignment_ids
+                .into_iter()
+                .map(|aid| {
+                    let mut get_payload = Map::new();
+                    get_payload.insert("user_id".to_owned(), Value::from(owner));
+                    get_payload
+                        .insert("project_path".to_owned(), Value::String(project.to_owned()));
+                    get_payload.insert(
+                        "collection".to_owned(),
+                        Value::String("assignments".to_owned()),
+                    );
+                    get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
+                    get_payload
+                })
+                .collect();
+            let assignments = if payloads.is_empty() {
+                Vec::new()
+            } else {
+                routes
+                    .query_many("project.dispatch.get", payloads)
+                    .await?
+                    .into_iter()
+                    .filter_map(|doc_raw| {
+                        doc_raw
+                            .as_object()
+                            .and_then(|d| d.get("value"))
+                            .and_then(Value::as_object)
+                            .and_then(|v| v.get("record"))
+                            .and_then(Value::as_object)
+                            .cloned()
+                    })
+                    .collect()
+            };
             return Ok((vec![budget], assignments));
         }
     }
@@ -1272,9 +1308,12 @@ async fn read_coordinator_budget(
             "A canonical project is required".to_owned(),
         ));
     }
-    let (budgets, assignments) =
-        load_latest_budget_and_assignments(routes, owner, &project).await?;
-    let binding = read_coordination_binding(routes, owner, &project).await?;
+    let (budget_res, binding_res) = tokio::join!(
+        load_latest_budget_and_assignments(routes, owner, &project),
+        read_coordination_binding(routes, owner, &project),
+    );
+    let (budgets, assignments) = budget_res?;
+    let binding = binding_res?;
 
     let latest = budgets
         .iter()
@@ -1301,7 +1340,53 @@ async fn read_coordinator_budget(
         .unwrap_or(0);
     let mut active: i64 = 0;
 
-    let mut attempt_cache: HashMap<String, Option<Map<String, Value>>> = HashMap::new();
+    let mut attempt_ids: Vec<String> = Vec::new();
+    let mut attempt_seen: HashSet<String> = HashSet::new();
+    for row in &assignments {
+        let budget_match = row
+            .get("request")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("delegation"))
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("policy"))
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("requestBudgetId"))
+            .and_then(Value::as_str)
+            == Some(identity);
+        if !budget_match {
+            continue;
+        }
+        if let Some(aid) = row
+            .get("execution")
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("attemptId"))
+            .and_then(Value::as_str)
+        {
+            if attempt_seen.insert(aid.to_owned()) {
+                attempt_ids.push(aid.to_owned());
+            }
+        }
+    }
+
+    let mut attempt_cache: HashMap<String, Option<Map<String, Value>>> =
+        HashMap::with_capacity(attempt_ids.len());
+    if !attempt_ids.is_empty() {
+        let payloads: Vec<Map<String, Value>> = attempt_ids
+            .iter()
+            .map(|aid| {
+                let mut payload = Map::new();
+                payload.insert("attempt_id".to_owned(), Value::String(aid.clone()));
+                payload.insert("user_id".to_owned(), Value::from(owner));
+                payload
+            })
+            .collect();
+        if let Ok(results) = routes.query_many("turn.attempt.get", payloads).await {
+            for (aid, val) in attempt_ids.into_iter().zip(results) {
+                attempt_cache.insert(aid, val.as_object().cloned());
+            }
+        }
+    }
+
     for row in &assignments {
         let budget_match = row
             .get("request")
@@ -1342,26 +1427,15 @@ async fn read_coordinator_budget(
             .and_then(|e| e.get("attemptId"))
             .and_then(Value::as_str);
         let terminal = if let Some(aid) = exec_attempt_id {
-            let attempt = if let Some(cached) = attempt_cache.get(aid) {
-                cached.clone()
-            } else {
-                let mut payload = Map::new();
-                payload.insert("attempt_id".to_owned(), Value::String(aid.to_owned()));
-                payload.insert("user_id".to_owned(), Value::from(owner));
-                let fetched = routes
-                    .query("turn.attempt.get", payload)
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_object().cloned());
-                attempt_cache.insert(aid.to_owned(), fetched.clone());
-                fetched
-            };
-            attempt.is_some_and(|a| {
-                a.get("attemptId").and_then(Value::as_str) == Some(aid)
-                    && a.get("status")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| TERMINAL_ATTEMPT_STATUSES.contains(&s))
-            })
+            attempt_cache
+                .get(aid)
+                .and_then(Option::as_ref)
+                .is_some_and(|a| {
+                    a.get("attemptId").and_then(Value::as_str) == Some(aid)
+                        && a.get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| TERMINAL_ATTEMPT_STATUSES.contains(&s))
+                })
         } else {
             false
         };

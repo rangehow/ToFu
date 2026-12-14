@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use tofu_contracts::generated_api_v1::{self as api, Transport, OPERATIONS};
+use tofu_api_contracts::generated_api_v1::{self as api, Transport, OPERATIONS};
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -105,7 +105,7 @@ fn endpoint_index_owners_are_native_rust_files() {
 
 #[test]
 fn operations_table_is_a_complete_route_registration_table() {
-    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
+    use tofu_api_contracts::generated_api_v1::{Transport, OPERATIONS};
     let mut seen = BTreeSet::new();
     for operation in OPERATIONS {
         assert!(!operation.method.is_empty(), "empty method");
@@ -139,8 +139,8 @@ fn operations_table_is_a_complete_route_registration_table() {
 
 #[test]
 fn operations_match_the_route_registry() {
-    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
-    use tofu_contracts::route_registry::ROUTES;
+    use tofu_api_contracts::generated_api_v1::{Transport, OPERATIONS};
+    use tofu_api_contracts::route_registry::ROUTES;
     assert_eq!(ROUTES.len(), OPERATIONS.len());
     for route in ROUTES {
         let operation = OPERATIONS

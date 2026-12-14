@@ -2,6 +2,8 @@
  * Entry points: showAttachmentPreview, closeAttachmentPreview.
  * Dependencies: injected document/window; no alternate viewer or global listener.
  */
+import './styles/application/08-preview-modal.css';
+
 type PreviewState = {
   trigger: HTMLElement | null;
   timer: number | null;

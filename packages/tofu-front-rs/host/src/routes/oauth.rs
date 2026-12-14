@@ -79,7 +79,7 @@ pub(super) async fn antigravity_turn_ready(routes: &NativeRoutes) -> bool {
     let Some(execution) = routes.task_execution().cloned() else {
         return false;
     };
-    tokio::task::spawn_blocking(move || execution.antigravity_turn_ready())
+    crate::spawn_blocking(move || execution.antigravity_turn_ready())
         .await
         .unwrap_or(false)
 }
@@ -88,7 +88,7 @@ pub(super) async fn opencode_turn_ready(routes: &NativeRoutes) -> bool {
     let Some(execution) = routes.task_execution().cloned() else {
         return false;
     };
-    tokio::task::spawn_blocking(move || execution.opencode_turn_ready())
+    crate::spawn_blocking(move || execution.opencode_turn_ready())
         .await
         .unwrap_or(false)
 }
@@ -368,7 +368,7 @@ pub(super) async fn run_antigravity_cli(
     )
     .then(CancelCliOnDrop::default);
     let cancellable_request = cancel.as_ref().map(|cancel| Arc::clone(&cancel.0));
-    tokio::task::spawn_blocking(move || match find_cli() {
+    crate::spawn_blocking(move || match find_cli() {
         Some(executable) => {
             run_antigravity_cli_at(&executable, &data_dir, operation, cancellable_request)
         }
@@ -439,6 +439,7 @@ fn run_opencode_cli_at(
 /// Vendor cost evidence for free labeling: models whose input price is 0.
 /// Any failure yields an empty set (nothing is labeled free).
 async fn fetch_opencode_free_ids() -> std::collections::BTreeSet<String> {
+    crate::ensure_tls_crypto_provider();
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -479,7 +480,7 @@ pub(super) async fn run_opencode_cli(routes: &NativeRoutes) -> Value {
     let data_dir = routes.data_dir().to_path_buf();
     let free_ids = fetch_opencode_free_ids().await;
     let mut status =
-        tokio::task::spawn_blocking(move || run_opencode_cli_at(&executable, &data_dir, &free_ids))
+        crate::spawn_blocking(move || run_opencode_cli_at(&executable, &data_dir, &free_ids))
             .await
             .unwrap_or_else(|_| json!({"state": "unavailable"}));
     // The CLI can be healthy while the resident engine predates this build;

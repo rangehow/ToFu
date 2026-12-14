@@ -323,7 +323,7 @@ pub async fn handle(
             let root = routes.project_root();
             let config_dir = routes.config_dir();
             let mode = routes.auth_mode_state().mode.as_str().to_owned();
-            let (env_snap, all_feats, relay) = tokio::task::spawn_blocking(move || {
+            let (env_snap, all_feats, relay) = crate::spawn_blocking(move || {
                 let env_snap = current_env_snapshot(&root, false);
                 let all_feats = read_features_flags_in_dir(&config_dir);
                 let relay = read_relay_summary_in_dir(&config_dir, &mode);
@@ -390,7 +390,7 @@ pub async fn handle(
                 return Some(v4_unauthorized(method, path, request_id));
             }
             let root = routes.project_root();
-            let env_snap = tokio::task::spawn_blocking(move || current_env_snapshot(&root, true))
+            let env_snap = crate::spawn_blocking(move || current_env_snapshot(&root, true))
                 .await
                 .unwrap_or_else(|_| EnvSnapshot {
                     revision: 1,

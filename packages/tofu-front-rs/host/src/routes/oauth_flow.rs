@@ -513,7 +513,7 @@ async fn spawn_loopback_relay(
 ) -> Option<oneshot::Sender<()>> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.ok()?;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let lifetime = Duration::from_secs(CODEX_DEVICE_FLOW_TIMEOUT as u64);
         let _ = tokio::time::timeout(lifetime, async {
             loop {
@@ -598,7 +598,7 @@ pub(crate) async fn reuse_local_codex_login(
         ));
     };
     let now = now_seconds();
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let snapshot = crate::spawn_blocking(move || {
         codex_read_file_login(
             "",
             codex_home.as_deref(),
@@ -653,7 +653,7 @@ pub(crate) async fn reuse_local_codex_login(
     });
     let write_config = config.clone();
     let write_record = reference_record.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let directory = write_config.join("oauth");
         std::fs::create_dir_all(&directory).ok()?;
         let _refresh = oauth_codex_store::lock_file(&directory.join("codex.json.refresh.lock"))?;
@@ -1020,7 +1020,7 @@ pub(crate) async fn persist_exchanged_token(
         let config = routes.config_dir();
         let prov = provider.to_owned();
         let rec = record.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             let directory = config.join("oauth");
             std::fs::create_dir_all(&directory).ok()?;
             let _refresh =
@@ -1093,7 +1093,7 @@ async fn seal_and_put_secret_with_store(
     let key_hint = super::fernet::secret_hint(hint_src);
     let config_dir_owned = config_dir.to_path_buf();
     let seal_ref = secret_ref.to_owned();
-    let ciphertext = tokio::task::spawn_blocking(move || {
+    let ciphertext = crate::spawn_blocking(move || {
         super::fernet::seal_bound_secret(
             &config_dir_owned,
             &payload_text,

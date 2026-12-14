@@ -19,7 +19,7 @@ path = "src/main.rs"
 tofu-bytes-util = { path = "../tofu-bytes-util" }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-compaction = { path = "../tofu-compaction" }
-tofu-contracts = { path = "../tofu-contracts" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-process-identity = { path = "../tofu-process-identity" }
 tofu-runtime = { path = "../tofu-runtime", features = ["checkpoint-storage-abi"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "functions", "hooks"] }

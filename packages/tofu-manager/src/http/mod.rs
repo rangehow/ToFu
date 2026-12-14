@@ -56,10 +56,10 @@ pub use quiescence_policy::{
 };
 pub use quiescence_probe::{await_deferred_restart_quiescence, await_restart_quiescence};
 pub use reload::{
-    executable_source_fingerprint, has_reload_candidate_matching, is_dev_candidate,
-    manager_reload_candidates, select_reload_candidate, RejectedCandidate, ReloadPolicy,
-    ReloadRefusal, ReloadSelection, DEV_RELOAD_OPT_IN_ENV, REFUSED_DEV_ON_SERVING_HOST,
-    REFUSED_DEV_WITHOUT_OPT_IN,
+    has_reload_candidate_matching, is_dev_candidate, manager_reload_candidates,
+    probe_source_fingerprint, select_reload_candidate, CandidateProbe, RejectedCandidate,
+    ReloadPolicy, ReloadRefusal, ReloadRefusalKind, ReloadSelection, UnprobedCandidate,
+    DEV_RELOAD_OPT_IN_ENV, REFUSED_DEV_ON_SERVING_HOST, REFUSED_DEV_WITHOUT_OPT_IN,
 };
 
 const OWNERSHIP_POLL_SECONDS: f64 = 0.5;
@@ -178,27 +178,48 @@ impl Server {
 
     fn route_get(&self, request: &Request) -> (u16, Value) {
         match request.path.as_str() {
-            "/health" => (
-                200,
-                json!({
-                    "ok": true, "version": SUPERVISOR_VERSION, "protocolVersion": SUPERVISOR_PROTOCOL_VERSION,
-                    "managerPid": std::process::id(), "projects": self.config.allowlist,
-                    "sourceFingerprint": self.source_fingerprint,
-                    "sourceProjectPath": self.config.source_root.to_string_lossy(),
-                    "startedAt": self.started_at, "implementation": "rust",
-                    "binarySha256": self.binary_sha256,
-                    // WHICH binary: the digest above only says "some bytes". The
-                    // manager hashes its own `/proc/self/exe`, so it is the one
-                    // component that can name the executing image (path, build
-                    // profile, flavour, mtime) even when it is non-dumpable and
-                    // every external reader gets EACCES on `/proc/<pid>/exe`.
-                    "executable": crate::self_image::SelfImage::current().to_json(),
-                    // What a reload would select, and the last refusal by name:
-                    // the manager's own answer to "will you ever re-exec a
-                    // development image, and did you refuse one?".
-                    "reload": self.reload_report(),
-                }),
-            ),
+            "/health" => {
+                // WHICH binary, by INODE: the digest above only says "some
+                // bytes", and a digest of the file at a path describes the
+                // replacement after any rename-over. `SelfIdentity` measures the
+                // mapped inode through a descriptor retained at startup AND
+                // whatever that path holds now, so this reply can say out loud
+                // that the file at its own path is no longer what it runs.
+                let identity = crate::self_image::SelfIdentity::live();
+                (
+                    200,
+                    json!({
+                        "ok": true, "version": SUPERVISOR_VERSION, "protocolVersion": SUPERVISOR_PROTOCOL_VERSION,
+                        "managerPid": std::process::id(), "projects": self.config.allowlist,
+                        "sourceFingerprint": self.source_fingerprint,
+                        "sourceProjectPath": self.config.source_root.to_string_lossy(),
+                        "startedAt": self.started_at, "implementation": "rust",
+                        "binarySha256": self.binary_sha256,
+                        // The RUNNING image: digest read through the descriptor on
+                        // the mapped inode, `fstat` dev/ino/size/mtime from the same
+                        // descriptor, and `deleted` rather than a stripped
+                        // " (deleted)" suffix.
+                        "image": identity.image.to_json(),
+                        // The same object under the name every existing prover
+                        // reads. One builder, so the two can never disagree.
+                        "executable": identity.image.to_json(),
+                        // The FILE AT THE PATH, measured separately and compared.
+                        "pathImage": identity.path_image.to_json(),
+                        // Closed set: running | path-replaced | path-missing |
+                        // unmeasured.
+                        "identity": identity.condition(),
+                        // ONE machine-readable verdict: does the file at this
+                        // process's own path still carry the bytes it executes?
+                        // Consumers deciding "is my fix live" read this and
+                        // `image.sha256`; never `pathImage`.
+                        "imageMatchesPath": identity.image_matches_path(),
+                        // What a reload would select, and the last refusal by name:
+                        // the manager's own answer to "will you ever re-exec a
+                        // development image, and did you refuse one?".
+                        "reload": self.reload_report(),
+                    }),
+                )
+            }
             "/status" => {
                 let project = request
                     .query
@@ -223,6 +244,14 @@ impl Server {
                 for (key, value) in manager.status(probe) {
                     payload[key] = value;
                 }
+                // The supervisor's own image, on `/status` exactly as on
+                // `/health` — set AFTER the project projection so a manager
+                // status key can never shadow the identity of this process.
+                let identity = crate::self_image::SelfIdentity::live();
+                payload["image"] = identity.image.to_json();
+                payload["pathImage"] = identity.path_image.to_json();
+                payload["identity"] = json!(identity.condition());
+                payload["imageMatchesPath"] = json!(identity.image_matches_path());
                 (200, payload)
             }
             _ => (404, json!({"ok": false, "error": "not found"})),

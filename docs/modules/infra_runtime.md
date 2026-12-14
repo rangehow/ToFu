@@ -574,6 +574,91 @@ HEAD is read before `guard rust-build build_rust_runtime`
 `provider: deploy-inline-cargo` blocks carry their own two ends and
 `deploy_receipt.sh` refuses a moved one.
 
+### The bytes must prove they came from the tree
+
+**Problem.** Every check above compares DOCUMENTS — a revision, a sha256, a
+command line — and all of them can agree while the object code came from another
+tree. The 2026-12-13 audit of the 22:15 release found exactly that: `tofu-engine`
+on disk was `555a43d7` (no receipt covered it), the newest receipt named
+`23d7f2f4`, `[profile.release] incremental = true`, and a shared 373-session
+`target/release/incremental/` in which `tofu-core-rs` had been compiled at both
+22:15 and 22:35. `tofu-server` lacked the literals `e1c01141f` introduced (stale),
+`tofu-manager` carried code from a later tree, and `engine`, `sql-authority` and
+`dist/static` came from a third. "Built from this tree" was an assertion.
+
+**Decision.** The binding is measured, recorded, and re-checked at the publish
+gate; a binary without a verified receipt is not publishable.
+
+- `scripts/release_build_verify.cjs` is the ONE implementation of the question
+  and the only module both sides load (`verify`, `coverage`, `derive`). It reads
+  `-p <package> --bin <name>` out of the build plan's own argv, so the mapping
+  binary → package is the one the compiler was given, then walks that package's
+  first-parent history and takes one prose literal per file per commit (newest
+  first, up to three). Every chosen literal must appear in the bytes.
+- The scope is the binary's **own** package (`--scope closure` exists and is not
+  the default). Measured on a real release build: `"Clear tripped circuit-breaker
+  cooldowns on free or external intelligence supply entries"` is real code in
+  `tofu-contracts/src/route_registry/devices_and_mcp.rs`, and it is NOT in
+  `tofu-sql-authority`, because that binary never reaches the item. A
+  closure-scoped check would have refused an honest build; own-package scoping
+  keeps every literal in code the binary's crate actually links.
+- Comments, attributes and `#[cfg(test)]` modules are skipped: `"executing as pid
+  3683"` occurs only in `///` prose and a test assertion in
+  `packages/tofu-manager/src/deploy_receipt.rs`, so deriving it would have
+  produced a false refusal. A literal in a test module is not in the release
+  binary by construction.
+- The manager also answers for itself: `tofu-manager source-fingerprint
+  --project <dir>` prints the `source_fingerprint()` its `build.rs` embedded, and
+  the verifier compares it with the fingerprint of the checkout. That is the only
+  per-binary binding that does not depend on history at all.
+- `CARGO_INCREMENTAL=0` is exported for the compile and `[profile.release]` no
+  longer sets `incremental = true` (the 2026-11-27 profile change assumed Cargo
+  reuses fingerprints across tree states; it does not, and the shared session dir
+  is what let one binary assemble two trees). Belt and braces: any incremental
+  session that appears in the target dir during the build makes the builder exit
+  `6` and write no receipt.
+- The builder writes `verified: true|false` plus the whole measurement under
+  `verification` (per binary: digests, `literalStatus`, the literals with their
+  introducing revision and file, scanned revisions, source fingerprint;
+  workspace-wide: `workspacePresent`). A mismatch exits `7` with the offending
+  literal, file and revision named, and still writes the receipt — the record of
+  a build that could not prove itself is worth reading, and `verified: false` is
+  what the gate refuses.
+
+Consumers, each with the check that refuses it:
+
+| consumer | what it refuses | where |
+| --- | --- | --- |
+| `deploy_local.sh --reuse-build` | a receipt with `verified !== true` — exit `34` `build-literals-unverified`, repeating the audited failure (reason + detail) | `scripts/deploy_local.sh` gate step 6 |
+| `deploy_local.sh --reuse-build` | a recorded literal that is not in the bytes it is about to publish — exit `34`, naming the literal, the file and the binary's sha256 | gate step 6 |
+| `deploy_local.sh --reuse-build` | a `verification` block that names no literal for a binary while `workspacePresent` is true (a mapping hole reading as a pass) — exit `34` | gate step 6 |
+| `deploy_local.sh` (publish, any mode) | binary bytes whose sha256 no receipt covers — exit `33` `artifact-unreceipted`, naming the sha and the near miss (a receipt that describes that sha but is unverified, or names another revision) | `release_build_verify.cjs coverage`, called by `attest_release_bytes` |
+| `deploy_local.sh` (in-deploy compile) | publishing its own `cargo` output without an attestation: after the compile the deploy runs the shipped builder in `--no-build` mode, pinned to the HEAD it measured BEFORE cargo started, then requires coverage | `attest_release_bytes inline` |
+| `deploy_local.sh --no-build` | publishing whatever is on disk with no covering receipt — exit `33` | `attest_release_bytes prebuilt` |
+| `deploy_receipt.sh provenance` | a build block without `verified === true` — exit `7` `build-literals-unverified`, so a slot receipt can never describe unproven bytes | `scripts/deploy_receipt.sh` (`supplied.verified !== true`) |
+
+`verified` is a measurement, not a policy switch: the gate re-checks the recorded
+literals against the bytes on disk instead of trusting the claim, so a receipt
+edited into agreement (or a swapped file) still refuses.
+
+**Proof.** `tests/release_build_binding.test.sh` drives the shipped builder and
+module against a throwaway git workspace whose stub `cargo` "compiles" by writing
+the prose literals of a chosen tree, so a build can be honest or stale with every
+digest, revision and command line still agreeing: case A (`verified: true`, three
+literals from three introducing commits), case B (the audit's stale shape, exit
+`7`, receipt `verified: false` naming the literal, file and revision — while the
+honest sibling binary still passes, so the refusal is precise), case C (an
+incremental session, exit `6`, no receipt), case D (derivation determinism, plus
+each role's block read at its own path — count, newest literal and introducing
+file — so scoping to the binary's own package is asserted instead of grepped for
+across the whole document, 28/28). `tests/deploy_local_reuse_build.test.sh` case 12b refuses an unverified
+receipt (`34`) and case 12c refuses a `verified: true` receipt whose recorded
+literal is not in the bytes (`34`, naming literal and file), 208/208. On the real
+workspace, a fresh `cargo build --release -p tofu-manager -p tofu-sql-authority`
+was measured against the derived literals: all six present, and the manager's
+embedded fingerprint reported `mismatch` while the tree was being edited
+mid-compile — the check catching a real tree move, not a fixture.
+
 ### The frontend bundle is an artifact with a name, not a side effect
 
 **Problem.** `f021ef08c` untracked the manifest under `static/vite`, which was right
@@ -1050,20 +1135,50 @@ still comes from `manager_reload_candidates()`) applies two rules:
    candidate, the manager refuses by name rather than re-execing the first
    candidate on the ladder:
    - `reload-refused: no published candidate for generation <id>` — nothing on
-     disk was built from that generation;
-   - `reload-refused: generation <id> is built only at <path> (debug build); set
-     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — the only image is
-     a dev build on a dev host;
-   - `reload-refused: generation <id> is built only at <path> (debug build); a
-     serving manager never re-execs a target/debug image` — the only image is a
-     dev build and this process is not a dev host.
+     disk was built from that generation (every rung was probed);
+   - `reload-refused: generation <id> is built at <path> (debug build); set
+     TOFU_ALLOW_DEV_RELOAD=1 to select it on this dev host` — a dev build
+     reports the generation, on a dev host;
+   - `reload-refused: generation <id> is built at <path> (debug build); a
+     serving manager never re-execs a target/debug image` — a dev build reports
+     it, and this process is not a dev host.
 
    Each refusal also carries `rejected[]` (`path`, `why`:
    `debug-build-without-opt-in` or `debug-build-never-serves-a-release-host`).
+   `is built at` (not "only at") because a rung that could not be probed may
+   hide another copy, and the sentence names that rung when it happens.
    A request for the generation this process already executes, with unchanged
    bytes at its own path, stays the `200` no-op — but only after the ladder has
    refused, so a freshly published candidate reporting the same generation is
-   still adopted.
+   still adopted, and **only when the refusal is an absence** (see below).
+
+3. **A probe that could not run is an unknown, never an absence.** Judging a
+   candidate means EXECUTING it (`<candidate> source-fingerprint`), and an
+   execution can fail: `execve` refused (`ETXTBSY` while a publisher still holds
+   the file open for writing, a shebang whose interpreter is gone, a lost
+   permission), a non-zero exit, or an answer that is not a generation. Each
+   probe therefore lands in one of three states (`CandidateProbe`): *reported
+   this generation* (select it), *reported another generation* or *no executable
+   file at that rung* (not a candidate here), or *unprobed*. Only the middle
+   state may count towards an absence; refusals carry `kind` plus the `unprobed[]`
+   evidence (`path`, `detail`):
+   - `kind: no-candidate` — every rung was probed and none reports the
+     generation. The ONLY kind that is an absence, and the only one the `200`
+     `reloading: false` no-op may rest on.
+   - `kind: dev-candidate-only` — a refused `target/debug` candidate reports it,
+     so the place is known; the sentence names that path, the opt-in, and any
+     rung that could not be probed.
+   - `kind: unprobed` — at least one rung could not be measured and no
+     selectable candidate answered, so whether the generation is published is
+     UNKNOWN: `reload-refused: could not probe <path> (<detail>) for generation
+     <id>, so whether it is published here is unknown`. Refused (`409`,
+     `reloading: false`), never `200`.
+
+   Measured, not assumed: with sibling threads spawning concurrently, a
+   write-then-exec round fails with `ETXTBSY` in 543 of 4000 attempts, which is
+   how a healthy publish was read as "no published candidate" and answered
+   `200 reloading: false` in 2 of ~8 full-suite runs (2026-12-14). A `409
+   kind=unprobed` naming the failure is the honest answer to both.
 
 Residual limit, stated so it is not mistaken for coverage: selection judges a
 candidate by its PATH, because the only verb a candidate manager answers is
@@ -1074,7 +1189,8 @@ published by path. That image is caught only after it serves, by
 Closing it would take a profile-reporting verb on the candidate.
 
 The refusal is surfaced, not just returned: `POST /reload` answers `409` with
-`message` = the full sentence and a `refusal` object, and the same refusal stays
+`message` = the full sentence and a `refusal` object (`kind`, `reason`,
+`generation`, `rejected[]`, `unprobed[]`), and the same refusal stays
 readable on `/health` (`reload.lastRefusal`, plus `reload.devHost`,
 `reload.allowDevReload`, `reload.devCandidateSelectable`, `reload.refusedAt`) and
 on `/status` (`supervisorReload`). An operator who only sees "the deploy did not
@@ -1124,12 +1240,32 @@ So the manager reports on itself, and every reader compares that:
 
 | surface | field | says |
 | --- | --- | --- |
-| `/health` | `executable` | `path`, `sha256` (of `/proc/self/exe`), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`, `size`, `pid` — measured once at startup and cached (`self_image::SelfImage::current`), so it describes the image that is executing, not the file that now sits at its path |
-| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
+| `/health` | `image` | the RUNNING image, every fact from `fstat` of ONE descriptor opened on `/proc/self/exe` at startup (`self_image::SelfImage::current`): `path`, `exeLink`, `sha256` with `sha256Source` (`mapped-inode`, or `path` only when this process could not open its own image), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`/`mtimeMs`, `size`, `dev`, `ino`, `nlink`, `deleted`, `pid`. `deleted` is `fstat` `nlink == 0` or the kernel's ` (deleted)` on the link — the suffix is never stripped |
+| `/health` | `pathImage` | what the PATH holds NOW, re-measured on every request: `path`, `present`, `dev`, `ino`, `size`, `mtimeMs`, `sha256` (hashed only when it is not the running inode), `sameInode`, `sameBytes`, and `replacedAt`/`replacedAtMs`, when this process first saw the two differ |
+| `/health` | `identity`, `imageMatchesPath` | `running` (the path still names this inode), `path-replaced` (the path names somebody else's bytes: this process does NOT execute the file its path holds) or `path-missing` (the inode has no path any more), and the boolean form of the same answer |
+| `/health` | `executable` | the same object as `image`, under its historical name, so every existing reader keeps working; `binarySha256` stays `image.sha256` |
+| `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `kind` — `no-candidate`/`dev-candidate-only`/`unprobed`, only the first an absence — its `generation`, the `rejected[]` candidates and the `unprobed[]` paths with the failure that prevented measuring them) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
 | `/status` | `supervisorReload` | the same object |
 | `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
+| `/status` | `image`, `pathImage`, `identity`, `imageMatchesPath` | the same four, so a reader that only polls `/status` never has to guess |
 | `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |
 | `manager_activation.sh measure` | `servingImage` | the same, with `known: false` (digest only) for a manager built before the field existed |
+
+The image/path split is not decoration. On 2026-12-14 a publish (`cp` +
+`mv -f`) landed between a manager's `exec` and its first self-measurement, and
+the reply mixed two files: the digest of the inode the process had mapped
+beside the `size`, `mtime` and `pathClass` of the file that had replaced it at
+the same path, with the kernel's ` (deleted)` stripped. Re-measured afterwards
+with a real manager on this host — stopped after `exec`, its path renamed over,
+then resumed — `/health` published the running image's digest next to the
+replacement's `size` and `mtime`, and with the path removed it published
+`size: 0`, `mtime: ""` and a path naming no file. Nothing in that reply answers
+"is my fix live": hashing, stat-ing or grepping the file at the path answers
+what the PATH holds, which is the question. So the digest of record is
+`image.sha256`, the comparison is `identity`/`imageMatchesPath`, and a reader
+that wants to know whether the manager executes the published bytes compares
+`image.sha256` with the published digest — never `pathImage.sha256`, and never
+the file at the path.
 
 Both readers decide one `ServingRelation`, in the same order, with the same
 words:

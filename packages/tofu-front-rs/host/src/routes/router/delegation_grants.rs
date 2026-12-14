@@ -119,7 +119,7 @@ pub(super) async fn read_approvals_doc_async(
     routes: &NativeRoutes,
 ) -> Result<Map<String, Value>, String> {
     let data_dir = routes.data_dir();
-    tokio::task::spawn_blocking(move || read_approvals_doc_in(&data_dir))
+    crate::spawn_blocking(move || read_approvals_doc_in(&data_dir))
         .await
         .unwrap_or_else(|_| Err("The approval store could not be read; nothing ran".to_owned()))
 }
@@ -359,7 +359,7 @@ pub(super) async fn settle_owner_delegated_actions(
     let needs_state = records.iter().any(action_needs_boot_identity);
     let state = if needs_state {
         let data_dir = routes.data_dir();
-        tokio::task::spawn_blocking(move || read_manager_state_in(&data_dir))
+        crate::spawn_blocking(move || read_manager_state_in(&data_dir))
             .await
             .ok()
     } else {
@@ -410,7 +410,7 @@ pub(super) async fn handle_owner_delegation(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let loaded = tokio::task::spawn_blocking(move || {
+    let loaded = crate::spawn_blocking(move || {
         let doc = read_approvals_doc_in(&data_dir)?;
         let raw_actions: Vec<Map<String, Value>> = doc
             .get("delegatedActions")
@@ -611,7 +611,7 @@ pub(super) async fn handle_owner_delegation_post(
         "advisory"
     };
 
-    let update_res = tokio::task::spawn_blocking(move || {
+    let update_res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &approvals_path,
             json!({"records": []}),

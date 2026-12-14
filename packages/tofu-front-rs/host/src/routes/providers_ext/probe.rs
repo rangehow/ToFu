@@ -81,7 +81,7 @@ pub(super) async fn flush_probe_snapshot(
     cache_path: PathBuf,
     snapshot: Value,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         update_json_file_atomic(&cache_path, json!({}), false, |_| {
             Ok::<_, ()>((Some(snapshot), ()))
         })
@@ -868,7 +868,7 @@ pub(super) async fn handle_probe_cells_start(
             Some(val) => Some(val),
             None => {
                 let read_path = cache_path.clone();
-                tokio::task::spawn_blocking(move || {
+                crate::spawn_blocking(move || {
                     std::fs::read_to_string(&read_path)
                         .ok()
                         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -973,7 +973,7 @@ pub(super) async fn handle_probe_cells_start(
     let targets_arc = Arc::new(targets);
     let creds_arc = Arc::new(selected_creds);
 
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let mut decrypted_by_idx: Vec<Result<DecryptedCredential, String>> =
             Vec::with_capacity(creds_arc.len());
         for spec in creds_arc.iter() {
@@ -1008,7 +1008,7 @@ pub(super) async fn handle_probe_cells_start(
             let ckey = worker_cache_key.clone();
             let cpath = worker_cache_path.clone();
 
-            handles.push(tokio::spawn(async move {
+            handles.push(crate::spawn_task(async move {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };

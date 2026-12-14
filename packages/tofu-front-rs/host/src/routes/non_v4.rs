@@ -99,7 +99,7 @@ async fn executable_digest() -> Option<&'static str> {
     if let Some(cached) = EXECUTABLE_DIGEST.get() {
         return cached.as_deref();
     }
-    tokio::task::spawn_blocking(|| {
+    crate::spawn_blocking(|| {
         EXECUTABLE_DIGEST
             .get_or_init(compute_executable_digest)
             .as_deref()
@@ -405,7 +405,7 @@ async fn openapi_documents() -> Result<&'static OpenApiDocuments, ()> {
         tokio::sync::OnceCell::const_new();
     DOCUMENTS
         .get_or_init(|| async {
-            tokio::task::spawn_blocking(build_openapi_documents)
+            crate::spawn_blocking(build_openapi_documents)
                 .await
                 .map_err(|error| error.to_string())?
         })
@@ -605,7 +605,7 @@ async fn inline_artifact_pdf(
 ) -> Response<BoxBody> {
     let root = routes.project_root();
     let (print, _cancel) = tofu_browser::pdf_print::pdf_print();
-    let rendered = tokio::task::spawn_blocking(move || {
+    let rendered = crate::spawn_blocking(move || {
         let executable =
             tofu_browser::pdf_print::managed_chromium(&root).ok_or(std::io::ErrorKind::NotFound)?;
         print.render(&executable, html)
@@ -1580,7 +1580,7 @@ pub(crate) async fn handle(
         let dir = routes.uploads_dir().join("images");
         let target = dir.join(&filename);
         let len = img_bytes.len();
-        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let write_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
             std::fs::write(&target, &img_bytes)?;
             Ok(())
@@ -1705,13 +1705,13 @@ pub(crate) async fn handle(
                 ));
             }
             let p = routes.uploads_dir().join("papers").join(&fname);
-            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&p).unwrap_or_default())
+            let bytes = crate::spawn_blocking(move || std::fs::read(&p).unwrap_or_default())
                 .await
                 .unwrap_or_default();
             (fname, bytes)
         };
         let (pages, text) = if pdf_bytes.starts_with(b"%PDF-") {
-            tokio::task::spawn_blocking(move || inspect_pdf_bytes(&pdf_bytes))
+            crate::spawn_blocking(move || inspect_pdf_bytes(&pdf_bytes))
                 .await
                 .unwrap_or_else(|_| (0, String::new()))
         } else {
@@ -2347,7 +2347,7 @@ pub(crate) async fn handle(
         let dir = routes.data_dir().join("translated_pptx");
         let target = dir.join(&out_name);
         let data = fp.data.clone();
-        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let write_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
             std::fs::write(&target, &data)?;
             Ok(())

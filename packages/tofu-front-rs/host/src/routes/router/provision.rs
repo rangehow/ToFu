@@ -87,7 +87,7 @@ pub(super) async fn provision_router_home_fs(
     let watchdog_dir = home_dir.join(".tofu-watchdog");
     let home_for_fs = home_dir.clone();
     let watchdog_for_fs = watchdog_dir.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    crate::spawn_blocking(move || -> Result<(), String> {
         std::fs::create_dir_all(&home_for_fs)
             .map_err(|e| format!("Failed to create router home directory: {e}"))?;
         std::fs::create_dir_all(&watchdog_for_fs)

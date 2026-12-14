@@ -139,7 +139,7 @@ async fn render_presentation_page(
     };
     let root = routes.project_root();
     let (capture, _cancel) = tofu_browser::pdf_print::pdf_print();
-    let rendered = tokio::task::spawn_blocking(move || {
+    let rendered = crate::spawn_blocking(move || {
         let executable =
             tofu_browser::pdf_print::managed_chromium(&root).ok_or(std::io::ErrorKind::NotFound)?;
         let (html, width, height) = page_html(&bytes, index as usize)?;

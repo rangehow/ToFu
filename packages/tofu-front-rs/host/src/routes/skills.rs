@@ -368,7 +368,7 @@ async fn handle_list(
     let include_shadowed = query_param(query, "include_shadowed").as_deref() == Some("1");
     let data_dir = routes.data_dir();
 
-    let Some(payload) = tokio::task::spawn_blocking(move || {
+    let Some(payload) = crate::spawn_blocking(move || {
         let project_path_clone = decode_proxy_path_raw(raw_project_path);
         let rows = scan_skills(
             &data_dir,
@@ -458,7 +458,7 @@ async fn handle_catalog(
     let raw_project_path = query_param(query, "project_path");
     let data_dir = routes.data_dir();
 
-    let Some(payload) = tokio::task::spawn_blocking(move || {
+    let Some(payload) = crate::spawn_blocking(move || {
         let project_path = decode_proxy_path_raw(raw_project_path);
         let packages = scan_skills(&data_dir, project_path.as_deref(), owner_user_id, false)?;
         let mut installed_ids: BTreeSet<String> = BTreeSet::new();
@@ -540,7 +540,7 @@ async fn handle_files(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = decode_proxy_path_raw(raw_project_path);
         let Some(found) = find_skill(
             &data_dir,
@@ -630,7 +630,7 @@ async fn handle_toggle(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = decode_proxy_path_raw(raw_project_path);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let Some(found) = find_skill(
@@ -708,7 +708,7 @@ async fn handle_delete(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = decode_proxy_path_raw(raw_project_path);
         let Some(found) = find_skill(
             &data_dir,
@@ -845,7 +845,7 @@ async fn handle_scope(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         if let Some(ref target) = target_project_path {
             if !Path::new(target).is_dir() {
                 return Outcome::BadRequest(
@@ -1080,8 +1080,7 @@ async fn handle_install(
         let data_dir = routes.data_dir();
         let bytes = file_part.data.clone();
         Some(
-            match tokio::task::spawn_blocking(move || install_zip::install(&data_dir, owner, bytes))
-                .await
+            match crate::spawn_blocking(move || install_zip::install(&data_dir, owner, bytes)).await
             {
                 Ok(Ok(result)) => {
                     v4_json_response(method, StatusCode::CREATED, &result, request_id)

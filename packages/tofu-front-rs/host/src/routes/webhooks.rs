@@ -234,7 +234,7 @@ pub(crate) async fn handle(
 
     match route {
         WebhookRoute::List => {
-            let subs = tokio::task::spawn_blocking(move || {
+            let subs = crate::spawn_blocking(move || {
                 let doc: Value = std::fs::read_to_string(&file_path)
                     .ok()
                     .and_then(|text| serde_json::from_str(&text).ok())
@@ -309,7 +309,7 @@ pub(crate) async fn handle(
             let mut public_with_secret = stored_entry.as_object().cloned().unwrap_or_default();
             public_with_secret.remove("owner_user_id");
             let write_entry = stored_entry.clone();
-            let write_res = tokio::task::spawn_blocking(move || {
+            let write_res = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({"version": 1, "subs": []}),
@@ -342,7 +342,7 @@ pub(crate) async fn handle(
         }
         WebhookRoute::Delete(sub_id) => {
             let sub_id_clone = sub_id.clone();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &file_path,
                     json!({"version": 1, "subs": []}),

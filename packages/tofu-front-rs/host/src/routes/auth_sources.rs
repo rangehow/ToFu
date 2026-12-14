@@ -524,10 +524,8 @@ pub async fn handle(
                             names: fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
                             client_id: crate::routes::query_param(query, "clientId"),
                         };
-                        match tokio::task::spawn_blocking(move || {
-                            bridge.cookie_presence(owner, request)
-                        })
-                        .await
+                        match crate::spawn_blocking(move || bridge.cookie_presence(owner, request))
+                            .await
                         {
                             Ok(Ok(presence)) => presence,
                             Ok(Err(tofu_browser::bridge::PollError::Invalid)) => {
@@ -1238,7 +1236,7 @@ pub async fn handle(
                     if let Some(bridge) = routes.browser_bridge().cloned() {
                         let bridge_for_status = std::sync::Arc::clone(&bridge);
                         let live_status =
-                            tokio::task::spawn_blocking(move || bridge_for_status.status(owner))
+                            crate::spawn_blocking(move || bridge_for_status.status(owner))
                                 .await
                                 .ok()
                                 .and_then(Result::ok);
@@ -1285,7 +1283,7 @@ pub async fn handle(
                                     names: fields.iter().map(|(n, _)| n.clone()).collect(),
                                     client_id: (!client_id.is_empty()).then_some(client_id.clone()),
                                 };
-                                let probe_res = tokio::task::spawn_blocking(move || {
+                                let probe_res = crate::spawn_blocking(move || {
                                     bridge.cookie_presence(owner, probe_req)
                                 })
                                 .await;

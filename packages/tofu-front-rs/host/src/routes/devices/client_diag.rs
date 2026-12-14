@@ -100,7 +100,7 @@ pub(super) async fn handle_client_diag(
     let requesting_owner = owner.to_string();
     let diag_path = routes.logs_dir().join("desktop_client_diag.log");
 
-    let entries = match tokio::task::spawn_blocking(move || {
+    let entries = match crate::spawn_blocking(move || {
         read_client_diag_entries(&diag_path, &requesting_owner, include_all)
     })
     .await
@@ -211,7 +211,7 @@ pub(super) async fn handle_client_diag_submit(
     line.push('\n');
     let diag_path = routes.logs_dir().join("desktop_client_diag.log");
     let write_res =
-        tokio::task::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes()))
+        crate::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes()))
             .await;
 
     match write_res {

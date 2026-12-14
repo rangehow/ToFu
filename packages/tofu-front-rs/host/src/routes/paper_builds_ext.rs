@@ -348,7 +348,7 @@ async fn schedule_build(
     if let Err(error) = worker {
         let store = routes.store_arc();
         let task = task_id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             revise_task(store.as_ref(), owner, &task, |record| {
                 record["status"] = json!("error");
                 record["error"] = json!(error.to_string());
@@ -1152,7 +1152,7 @@ async fn handle_document_source_edit(
         );
     };
 
-    let edit_res = tokio::task::spawn_blocking(move || -> Result<Value, PaperExtErr> {
+    let edit_res = crate::spawn_blocking(move || -> Result<Value, PaperExtErr> {
         let root = paper_root_dir(&project_root)?;
         let main = paper_safe_path(&root, &main_file)?;
         let base = main
@@ -1436,8 +1436,7 @@ async fn handle_overleaf_select(
             request_id,
         );
     };
-    let catalog = match tokio::task::spawn_blocking(move || port.mcp_catalog_snapshot(&auth)).await
-    {
+    let catalog = match crate::spawn_blocking(move || port.mcp_catalog_snapshot(&auth)).await {
         Ok(Some(catalog)) => catalog,
         _ => {
             return paper_ext_failure_response(
@@ -2043,7 +2042,7 @@ async fn handle_arxiv_import_with_base(
     let plan_settings = settings.clone();
     let plan_arxiv = arxiv.clone();
     let plan_root = requested_root.clone();
-    let planned = tokio::task::spawn_blocking(
+    let planned = crate::spawn_blocking(
         move || -> Result<(String, PathBuf, String, String), PaperExtErr> {
             let plan = plan_arxiv_import_roots(&json!({
                 "arxiv": plan_arxiv,
@@ -2143,16 +2142,15 @@ async fn handle_arxiv_import_with_base(
     }
 
     let payload_bytes = fetched.body;
-    let extracted = tokio::task::spawn_blocking(move || {
-        extract_arxiv_into_root(&root, &name_hint, &payload_bytes)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(PaperExtErr::new(
-            "arxiv_unavailable",
-            "arXiv extraction task failed",
-        ))
-    });
+    let extracted =
+        crate::spawn_blocking(move || extract_arxiv_into_root(&root, &name_hint, &payload_bytes))
+            .await
+            .unwrap_or_else(|_| {
+                Err(PaperExtErr::new(
+                    "arxiv_unavailable",
+                    "arXiv extraction task failed",
+                ))
+            });
 
     let outcome = match extracted {
         Ok(outcome) => outcome,
@@ -2377,7 +2375,7 @@ pub(crate) async fn handle(
             }
             let store = routes.store_arc();
             let instance = routes.paper_build_instance.clone();
-            let recovered = tokio::task::spawn_blocking(move || {
+            let recovered = crate::spawn_blocking(move || {
                 revise_task(store.as_ref(), owner, &task_id, |value| {
                     if value["instance"] == instance
                         || !matches!(value["status"].as_str(), Some("queued" | "running"))
@@ -2703,7 +2701,7 @@ pub(crate) async fn handle(
             let instance = routes.paper_build_instance.clone();
             let updated_task = task_id.clone();
             let control = routes.active_paper_builds.control(owner, &task_id);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::spawn_blocking(move || {
                 // Hold the local lease only across this subscriber edit. A
                 // final publication already in progress commits before it.
                 let mut lease = control
@@ -3025,7 +3023,7 @@ mod tests {
     async fn serve_single_http_response(status_line: &'static str, body: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req_buf = [0u8; 2048];
             let _ = sock.read(&mut req_buf).await;

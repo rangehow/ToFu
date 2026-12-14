@@ -42,7 +42,7 @@ toml = { version = "0.9", default-features = false, features = ["std", "parse", 
 [target.'cfg(target_os = "linux")'.dependencies]
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-webpki-roots = "0.26"
+webpki-roots = "1"
 libc = "0.2"
 # Tray: StatusNotifierItem + com.canonical.dbusmenu over D-Bus in pure Rust (zbus).
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }

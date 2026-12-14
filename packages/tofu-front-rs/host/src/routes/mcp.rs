@@ -76,7 +76,7 @@ async fn settings_snapshot(
         (Some(principal), Some(port)) => {
             let principal = principal.clone();
             let port = port.clone();
-            tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
+            crate::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
                 .await
                 .ok()?
                 .ok()?
@@ -147,7 +147,7 @@ pub(crate) async fn load_config_async(
     owner_user_id: i64,
 ) -> Option<Map<String, Value>> {
     let path = config_path(routes, owner_user_id);
-    tokio::task::spawn_blocking(move || load_config_at(&path))
+    crate::spawn_blocking(move || load_config_at(&path))
         .await
         .ok()
         .flatten()
@@ -887,7 +887,7 @@ pub async fn handle(
             let principal = principal.clone();
             let port = port.clone();
             if let Ok(Ok(Some(snapshot))) =
-                tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal)).await
+                crate::spawn_blocking(move || port.mcp_settings_snapshot(&principal)).await
             {
                 if let Some(live) = snapshot.servers.get(&server_id) {
                     return Some(v4_conditional_read_response(
@@ -932,7 +932,7 @@ pub async fn handle(
             (Some(principal), Some(port)) => {
                 let principal = principal.clone();
                 let port = port.clone();
-                tokio::task::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
+                crate::spawn_blocking(move || port.mcp_settings_snapshot(&principal))
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -1044,10 +1044,9 @@ pub async fn handle(
                     let port = port.clone();
                     let sid = server_id.clone();
                     if purge {
-                        let result = tokio::task::spawn_blocking(move || {
-                            port.remove_mcp_server(&principal, &sid)
-                        })
-                        .await;
+                        let result =
+                            crate::spawn_blocking(move || port.remove_mcp_server(&principal, &sid))
+                                .await;
                         return Some(match result {
                             Ok(Ok(mut receipt)) => {
                                 if let Some(obj) = receipt.as_object_mut() {
@@ -1067,7 +1066,7 @@ pub async fn handle(
                             Err(_) => settings_unavailable(method, path, request_id),
                         });
                     }
-                    let disconnect = tokio::task::spawn_blocking(move || {
+                    let disconnect = crate::spawn_blocking(move || {
                         port.disconnect_configured_mcp(&principal, Some(&sid))
                     })
                     .await;
@@ -1101,7 +1100,7 @@ pub async fn handle(
         let cpath = config_path(routes, owner);
         let sid_clone = server_id.clone();
         if purge {
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &cpath,
                     Value::Object(Map::new()),
@@ -1142,7 +1141,7 @@ pub async fn handle(
                 }
             }
         }
-        let res = tokio::task::spawn_blocking(move || {
+        let res = crate::spawn_blocking(move || {
             update_json_file_atomic(
                 &cpath,
                 Value::Object(Map::new()),
@@ -1269,7 +1268,7 @@ pub async fn handle(
             (Some(_), Some(principal), Some(port)) => {
                 let principal = principal.clone();
                 let port = port.clone();
-                tokio::task::spawn_blocking(move || port.mcp_tool_inventory(&principal))
+                crate::spawn_blocking(move || port.mcp_tool_inventory(&principal))
                     .await
                     .ok()
                     .flatten()
@@ -1568,10 +1567,9 @@ pub async fn handle(
                 if let (Some(principal), Some(port)) = (principal, routes.task_execution()) {
                     let principal = principal.clone();
                     let port = port.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        port.remove_mcp_server(&principal, &name)
-                    })
-                    .await;
+                    let result =
+                        crate::spawn_blocking(move || port.remove_mcp_server(&principal, &name))
+                            .await;
                     return Some(match result {
                         Ok(Ok(receipt)) => {
                             v4_json_response(method, StatusCode::OK, &receipt, request_id)
@@ -1706,7 +1704,7 @@ pub async fn handle(
                     if let (Some(principal), Some(port)) = (principal, routes.task_execution()) {
                         let principal = principal.clone();
                         let port = port.clone();
-                        let result = tokio::task::spawn_blocking(move || {
+                        let result = crate::spawn_blocking(move || {
                             port.replace_mcp_tool_filter(&principal, &name, &disabled_raw)
                         })
                         .await;

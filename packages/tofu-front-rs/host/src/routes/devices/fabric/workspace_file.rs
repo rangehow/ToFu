@@ -96,7 +96,7 @@ impl NativeRoutes {
             .clone();
         let data = self.data_dir();
         let relative = path.relative.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let root = Path::new(&root);
             let protected = data.canonicalize()?;
             if root.starts_with(&protected) || protected.starts_with(root) {
@@ -171,7 +171,7 @@ impl NativeRoutes {
         alias: String,
     ) -> io::Result<OwnedFd> {
         let data = self.data_dir();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             workspace_lease::acquire(
                 &data,
                 owner as u64,
@@ -679,7 +679,7 @@ impl NativeRoutes {
                 .any(|access| access.kind == AccessKind::Local)
         {
             let runtime = tokio::runtime::Handle::current();
-            let summary = tokio::task::spawn_blocking(move || {
+            let summary = crate::spawn_blocking(move || {
                 let _lease = lease;
                 let root = Path::new(&root);
                 match input {
@@ -767,11 +767,9 @@ impl NativeRoutes {
         for access in path.access {
             match access.kind {
                 AccessKind::Local if node.id == inventory.home.node_id => {
-                    return tokio::task::spawn_blocking(move || {
-                        request.read_from(Path::new(&root))
-                    })
-                    .await
-                    .map_err(io::Error::other)?;
+                    return crate::spawn_blocking(move || request.read_from(Path::new(&root)))
+                        .await
+                        .map_err(io::Error::other)?;
                 }
                 AccessKind::Native => {
                     let Some(link) =
@@ -821,7 +819,7 @@ impl NativeRoutes {
                         continue;
                     };
                     let reader =
-                        tokio::task::spawn_blocking(move || SshWorkspaceConnection::prepare(&ssh))
+                        crate::spawn_blocking(move || SshWorkspaceConnection::prepare(&ssh))
                             .await
                             .map_err(io::Error::other)??;
                     let mut process =

@@ -90,6 +90,8 @@
 
 use crate::json::{read_object, Object, ObjectExt};
 use crate::self_image::SelfImage;
+#[cfg(test)]
+use crate::self_image::SHA256_SOURCE_MAPPED_INODE;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2331,11 +2333,16 @@ supervisor.listen(Number(supervisorPort), "127.0.0.1", () => {
             path: path.to_owned(),
             exe_link: path.to_owned(),
             sha256: sha.to_owned(),
+            sha256_source: SHA256_SOURCE_MAPPED_INODE.to_owned(),
             profile: profile.to_owned(),
             path_class: path_class.to_owned(),
             mtime_ns: 1_797_160_167_000_000_000,
             size: 17_765_352,
             pid: 3683,
+            dev: 66305,
+            ino: 4_242,
+            nlink: 1,
+            deleted: false,
         }
     }
 

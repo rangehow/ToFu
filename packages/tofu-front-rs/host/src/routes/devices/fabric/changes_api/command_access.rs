@@ -83,7 +83,7 @@ pub(super) async fn verify_workspace(
     }
     let root = path.to_owned();
     let data = routes.data_dir();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let path = std::path::Path::new(&root);
         let resolved = path
             .canonicalize()

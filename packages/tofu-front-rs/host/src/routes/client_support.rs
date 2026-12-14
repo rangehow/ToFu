@@ -589,7 +589,7 @@ pub async fn handle(
             line.push('\n');
             let dir = report_store_dir(routes);
             if !matches!(
-                tokio::task::spawn_blocking(move || append_report_line(&dir, &line)).await,
+                crate::spawn_blocking(move || append_report_line(&dir, &line)).await,
                 Ok(Ok(_))
             ) {
                 return Some(v4_internal_error(
@@ -720,7 +720,7 @@ pub async fn handle(
                 }
                 let dir = report_store_dir(routes);
                 if !matches!(
-                    tokio::task::spawn_blocking(move || append_report_line(&dir, &lines)).await,
+                    crate::spawn_blocking(move || append_report_line(&dir, &lines)).await,
                     Ok(Ok(_))
                 ) {
                     return Some(v4_internal_error(

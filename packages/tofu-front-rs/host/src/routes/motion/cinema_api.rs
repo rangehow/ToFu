@@ -774,11 +774,10 @@ pub(crate) async fn handle_workspace(
         },
         None => workspace.join(".tofu_cinema"),
     };
-    let snapshot = tokio::task::spawn_blocking(move || {
-        build_workspace_snapshot(&conv_id, &workspace, &project_dir)
-    })
-    .await
-    .unwrap_or_else(|_| json!({ "stages": [], "artifacts": [] }));
+    let snapshot =
+        crate::spawn_blocking(move || build_workspace_snapshot(&conv_id, &workspace, &project_dir))
+            .await
+            .unwrap_or_else(|_| json!({ "stages": [], "artifacts": [] }));
 
     v4_conditional_read_response(method, headers, &snapshot, request_id)
 }
@@ -1050,7 +1049,7 @@ pub(crate) async fn handle_slides_manifest(
     }
     let rel_deck = rel_display(&workspace, &target);
     let manifest_res =
-        tokio::task::spawn_blocking(move || deck_composer::inspect_deck_manifest(&target)).await;
+        crate::spawn_blocking(move || deck_composer::inspect_deck_manifest(&target)).await;
     match manifest_res {
         Ok(Ok(mut manifest)) => {
             if let Some(obj) = manifest.as_object_mut() {
@@ -1129,7 +1128,7 @@ pub(crate) async fn handle_slides_page_html(
             request_id,
         );
     }
-    let html_res = tokio::task::spawn_blocking(move || {
+    let html_res = crate::spawn_blocking(move || {
         deck_composer::render_deck_page_html_from_disk(&target, page_num)
     })
     .await;
@@ -1344,7 +1343,7 @@ pub(crate) async fn handle_slides_patch(
     let fonts_val = parsed.get("fonts").cloned();
     let theme_val = parsed.get("theme").cloned();
 
-    let edit_res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let edit_res = crate::spawn_blocking(move || -> Result<Value, String> {
         let mut last_receipt = Value::Null;
         if has_patch {
             let mut req = Map::new();
@@ -1557,7 +1556,7 @@ pub(crate) async fn handle_slides_to_video(
     };
 
     let ws_clone = workspace.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let res = crate::spawn_blocking(move || -> Result<Value, String> {
         let req =
             tofu_media_studio::motion::cinema::narrated_deck::NarratedDeckRequest::from_payload(
                 &Value::Object(payload),
@@ -1644,7 +1643,7 @@ pub(crate) async fn handle_video_subtitles_get(
         }
         Err(_) => return v4_not_found(method, "file_not_found", path, request_id),
     };
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         tofu_media_studio::motion::cinema::narrated_deck::inspect_video_subtitles(&target)
     })
     .await;
@@ -1744,7 +1743,7 @@ pub(crate) async fn handle_video_subtitles_post(
     let ffprobe = ffprobe_opt.or_else(|| {
         tofu_media_studio::motion::cinema::resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe")
     });
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let mut out = tofu_media_studio::motion::cinema::narrated_deck::update_video_subtitles(
             &target,
             &cues,

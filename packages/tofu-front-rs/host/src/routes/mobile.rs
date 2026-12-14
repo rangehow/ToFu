@@ -665,7 +665,7 @@ pub(crate) async fn handle(
             let dir = report_store_dir(routes);
             let file_path = dir.join(CURRENT_NAME);
             let path_display = file_path.to_string_lossy().into_owned();
-            let reports = tokio::task::spawn_blocking(move || {
+            let reports = crate::spawn_blocking(move || {
                 let Ok(text) = std::fs::read_to_string(&file_path) else {
                     return Vec::new();
                 };
@@ -868,18 +868,18 @@ pub(crate) async fn handle(
             let mut line = serde_json::to_string(&record).unwrap_or_else(|_| "{}".to_owned());
             line.push('\n');
             let dir = report_store_dir(routes);
-            let stored =
-                match tokio::task::spawn_blocking(move || append_report_line(&dir, &line)).await {
-                    Ok(Ok(n)) => n,
-                    _ => {
-                        return Some(v4_internal_error(
-                            method,
-                            "Failed to store client report",
-                            path,
-                            request_id,
-                        ));
-                    }
-                };
+            let stored = match crate::spawn_blocking(move || append_report_line(&dir, &line)).await
+            {
+                Ok(Ok(n)) => n,
+                _ => {
+                    return Some(v4_internal_error(
+                        method,
+                        "Failed to store client report",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
             Some(v4_json_response(
                 method,
                 StatusCode::OK,

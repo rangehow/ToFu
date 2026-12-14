@@ -259,7 +259,7 @@ async fn blocking<T: Send + 'static>(
     lease: Arc<OwnedFd>,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let _lease = lease;
         work()
     })

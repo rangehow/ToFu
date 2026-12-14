@@ -410,7 +410,7 @@ pub(super) async fn handle_chat_stdin_response(
                 .unwrap_or("")
                 .to_owned()
         });
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::spawn_blocking(move || {
             execution.answer_command_stdin(owner_id, &stdin_id, line.as_deref())
         })
         .await;
@@ -503,7 +503,7 @@ pub(super) async fn handle_chat_human_response(
         return Some(v4_bad_request(method, "No response text", path, request_id));
     }
     if let Some(execution) = routes.task_execution().cloned() {
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::spawn_blocking(move || {
             execution.answer_human_guidance(owner_id, &guidance_id, &response_text)
         })
         .await;
@@ -550,8 +550,7 @@ pub(super) async fn handle_chat_abort(
     if let Some(execution) = routes.task_execution().cloned() {
         let task_id_owned = task_id.to_owned();
         let abort_res =
-            tokio::task::spawn_blocking(move || execution.abort_task(owner_id, &task_id_owned))
-                .await;
+            crate::spawn_blocking(move || execution.abort_task(owner_id, &task_id_owned)).await;
         match abort_res {
             Ok(Ok(data)) => {
                 return Some(v4_json_response(method, StatusCode::OK, &data, request_id))
@@ -643,10 +642,9 @@ pub(super) async fn handle_chat_interrupt_command(
     };
     if let Some(execution) = routes.task_execution().cloned() {
         let task_id = task_id.to_owned();
-        let result = tokio::task::spawn_blocking(move || {
-            execution.interrupt_task_command(owner_id, &task_id)
-        })
-        .await;
+        let result =
+            crate::spawn_blocking(move || execution.interrupt_task_command(owner_id, &task_id))
+                .await;
         return Some(match result {
             Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
             Ok(Err(error)) => v4_problem(
@@ -742,7 +740,7 @@ pub(super) async fn handle_chat_background_command(
     if let Some(execution) = routes.task_execution().cloned() {
         let task_id = task_id.to_owned();
         let tool_call_id = tool_call_id.to_owned();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::spawn_blocking(move || {
             execution.background_task_command(owner_id, &task_id, round_num, &tool_call_id)
         })
         .await;
@@ -940,7 +938,7 @@ pub(super) async fn handle_autopilot_kick(
     let has_conversations_scope = principal.has_scope("conversations");
     let has_admin_scope = principal.has_scope("admin");
 
-    let config_res = tokio::task::spawn_blocking(move || -> Result<Map<String, Value>, (StatusCode, &'static str, &'static str)> {
+    let config_res = crate::spawn_blocking(move || -> Result<Map<String, Value>, (StatusCode, &'static str, &'static str)> {
         let default_model = tofu_core_utils::server_config::default_conversation_model(
             &tofu_core_utils::server_config::read_saved(&config_dir),
         );
@@ -1359,7 +1357,7 @@ pub(super) async fn handle_compact_conversation(
             wallet: principal.account_user_id.clone(),
             margin: crate::routes::billing::read_default_margin(&routes.data_dir()),
         });
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         execution.compact_idle_conversation(
             owner_id,
             &execution_tenant,
@@ -1430,7 +1428,7 @@ async fn schedule_compaction_or_get_pending(
         {
             let (conversation, tenant, request) =
                 (conv_id.to_owned(), tenant.to_owned(), id.clone());
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 execution.hint_scheduled_compaction(owner_id, &tenant, &conversation, &request)
             })
             .await

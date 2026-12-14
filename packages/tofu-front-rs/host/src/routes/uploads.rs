@@ -90,7 +90,7 @@ pub(crate) async fn persist_and_register_vlm_task(
     })?;
     let write_path = text_path.clone();
     let tmp_name = format!(".{task_id}.tmp");
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    crate::spawn_blocking(move || -> std::io::Result<()> {
         let parent = write_path.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid VLM task path")
         })?;
@@ -138,7 +138,7 @@ async fn read_vlm_task_text(task: &VlmParseTask) -> std::io::Result<String> {
         ));
     }
     let path = task.text_path.clone();
-    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path))
+    crate::spawn_blocking(move || std::fs::read_to_string(&path))
         .await
         .map_err(|err| std::io::Error::other(format!("vlm read task panicked: {err}")))?
 }
@@ -303,7 +303,7 @@ pub(crate) async fn handle(
                 };
                 return if let Some(task) = removed {
                     let remove_path = task.text_path;
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::spawn_blocking(move || {
                         let _ = std::fs::remove_file(&remove_path);
                     })
                     .await;

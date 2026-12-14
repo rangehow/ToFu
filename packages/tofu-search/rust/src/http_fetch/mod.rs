@@ -38,6 +38,7 @@ impl SearchRuntime {
         config: RuntimeConfig,
         transport: Option<Arc<dyn SearchHttpTransport>>,
     ) -> Result<Self, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let uses_proxy = transport.is_some()
             || config
                 .proxy_url

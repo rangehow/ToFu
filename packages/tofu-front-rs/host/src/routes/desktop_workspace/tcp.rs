@@ -271,7 +271,7 @@ impl TcpAdmission {
             download: consumer.streams.download.clone(),
             upload: consumer.streams.upload.clone(),
         };
-        tokio::spawn(self.run(None));
+        crate::spawn_task(self.run(None));
         Ok(reply)
     }
 

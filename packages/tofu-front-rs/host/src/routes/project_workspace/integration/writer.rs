@@ -56,12 +56,11 @@ pub(in crate::routes::project_workspace) async fn mutate(
     let Some(project) = active_project_path_opt(explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
-    let context =
-        match tokio::task::spawn_blocking(move || integration_project_root(&project)).await {
-            Ok(Ok(project)) => project,
-            Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
-            Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
-        };
+    let context = match crate::spawn_blocking(move || integration_project_root(&project)).await {
+        Ok(Ok(project)) => project,
+        Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
+        Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
+    };
     let identity = || {
         Map::from_iter([
             ("user_id".to_owned(), json!(owner)),
@@ -185,7 +184,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
                                 .as_str()
                                 .unwrap_or_default()
                                 .to_owned();
-                            if !tokio::task::spawn_blocking(move || pin.reconcile(&accepted))
+                            if !crate::spawn_blocking(move || pin.reconcile(&accepted))
                                 .await
                                 .is_ok_and(|result| result.is_ok())
                             {
@@ -250,7 +249,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
         }
         let managed_root = routes.data_dir().join("integration/worktrees");
         let safe_work = tofu_core_utils::git_checkpoint::ic_safe_task(work);
-        let made = tokio::task::spawn_blocking(move || {
+        let made = crate::spawn_blocking(move || {
             create_integration_writer(&root, &managed_root, owner, &safe_work)
         })
         .await;
@@ -271,9 +270,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
             return v4_bad_request(method, "workspacePath is required", path, request_id);
         };
         let checkout = expand_user_abs(workspace);
-        match tokio::task::spawn_blocking(move || integration_writer(&root, Path::new(&checkout)))
-            .await
-        {
+        match crate::spawn_blocking(move || integration_writer(&root, Path::new(&checkout))).await {
             Ok(Ok(writer)) => (writer.checkout, writer.head, None),
             Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
             Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
@@ -329,7 +326,7 @@ pub(in crate::routes::project_workspace) async fn mutate(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     if let Some(pending) = pending {
-        let result = tokio::task::spawn_blocking(move || pending.confirm()).await;
+        let result = crate::spawn_blocking(move || pending.confirm()).await;
         if !result.is_ok_and(|result| result.is_ok()) {
             return v4_internal_error(
                 method,
@@ -446,7 +443,7 @@ async fn save_checkpoint(
                     .as_str()
                     .unwrap_or_default()
                     .to_owned();
-                if !tokio::task::spawn_blocking(move || pin.reconcile(&confirmed))
+                if !crate::spawn_blocking(move || pin.reconcile(&confirmed))
                     .await
                     .is_ok_and(|result| result.is_ok())
                 {
@@ -483,7 +480,7 @@ async fn capture_checkpoint(
 
     let safe_work = ic_safe_task(row["task_id"].as_str().expect("owned work identity"));
     let evidence = row.clone();
-    let capture = tokio::task::spawn_blocking(move || {
+    let capture = crate::spawn_blocking(move || {
         let scoped = evidence["origin"]
             .get("_projectDispatchAdmission")
             .is_some();

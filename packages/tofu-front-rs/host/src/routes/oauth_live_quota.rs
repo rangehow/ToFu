@@ -129,7 +129,7 @@ async fn read_stored_oauth_secret_json(
     let ciphertext = secret.get("ciphertext")?.as_str()?.to_owned();
     let ref_owned = reference.to_owned();
     let config_dir = routes.config_dir();
-    let plaintext = tokio::task::spawn_blocking(move || {
+    let plaintext = crate::spawn_blocking(move || {
         open_bound_secret(
             &config_dir,
             &ciphertext,
@@ -191,7 +191,7 @@ pub(crate) async fn resolve_codex_bearer(
     if super::oauth::can_use_host_oauth_files(routes, ctx) {
         let config = routes.config_dir();
         let now = now_seconds();
-        let snap = tokio::task::spawn_blocking(move || {
+        let snap = crate::spawn_blocking(move || {
             let env = local_codex_env();
             let local_files = env
                 .as_ref()
@@ -443,7 +443,7 @@ pub(crate) async fn spawn_background_refresh_if_needed(
     let cache = routes.oauth_live_quota.clone();
     let push_hub = routes.push_hub().cloned();
     let provider_owned = provider.to_owned();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         if let Ok(entry) =
             execute_fetch(network.as_ref(), owner_u64, &provider_owned, &bearer).await
         {

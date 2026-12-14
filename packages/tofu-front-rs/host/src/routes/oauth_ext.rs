@@ -379,12 +379,10 @@ pub(super) async fn owned_host_codex_status(
         return None;
     }
     let config = routes.config_dir();
-    tokio::task::spawn_blocking(move || {
-        super::oauth_flow::read_host_codex_status_sync(&config, owner)
-    })
-    .await
-    .ok()
-    .flatten()
+    crate::spawn_blocking(move || super::oauth_flow::read_host_codex_status_sync(&config, owner))
+        .await
+        .ok()
+        .flatten()
 }
 
 pub(crate) async fn handle(

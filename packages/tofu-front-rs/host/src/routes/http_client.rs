@@ -136,6 +136,7 @@ fn build_reqwest_client(
     direct_loopback: bool,
     explicit_proxy: Option<&str>,
 ) -> Result<reqwest::Client, String> {
+    crate::ensure_tls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .redirect(redirect_policy(follow_redirects))
         .retry(reqwest::retry::never())
@@ -627,7 +628,7 @@ mod native_http_client_tests {
         let url = format!("http://{}/private-headers", listener.local_addr().unwrap());
         let authorization = "Bearer local-test-secret";
 
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_task(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (req_line, headers, body) = read_http_head(&mut socket).await;
             assert!(req_line.starts_with("POST /private-headers HTTP/1.1"));
@@ -694,7 +695,7 @@ mod native_http_client_tests {
         // Timeout test: server accepts connection and holds headers open past 1s.
         let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let slow_url = format!("http://{}/slow", slow_listener.local_addr().unwrap());
-        let slow_server = tokio::spawn(async move {
+        let slow_server = crate::spawn_task(async move {
             let (_socket, _) = slow_listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(3)).await;
         });
@@ -707,7 +708,7 @@ mod native_http_client_tests {
         // Max response bytes guard: server sends 64 bytes when limit is 16 bytes.
         let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let big_url = format!("http://{}/big", big_listener.local_addr().unwrap());
-        let big_server = tokio::spawn(async move {
+        let big_server = crate::spawn_task(async move {
             let (mut socket, _) = big_listener.accept().await.unwrap();
             let _ = read_http_head(&mut socket).await;
             let payload = "x".repeat(64);
@@ -729,12 +730,12 @@ mod native_http_client_tests {
     async fn enforces_redirect_policy_none_and_max_five_hops() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_task(async move {
             for _ in 0..10 {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(async move {
+                crate::spawn_task(async move {
                     let (req_line, _, _) = read_http_head(&mut socket).await;
                     let path = req_line.split_whitespace().nth(1).unwrap_or("/");
                     let reply = match path {
@@ -805,7 +806,7 @@ mod native_http_client_tests {
     async fn streams_sse_lines_and_reports_mid_stream_truncation() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_task(async move {
             // Request 1: healthy chunked SSE stream with split lines + trailing line.
             let (mut socket, _) = listener.accept().await.unwrap();
             let (req_line, headers, body) = read_http_head(&mut socket).await;
@@ -893,7 +894,7 @@ mod native_http_client_tests {
         let url = format!("https://{}/paper-stop", provider.local_addr().unwrap());
         let target = url.clone();
         let (cancel, mut stop) = tokio::sync::watch::channel(false);
-        let request = tokio::spawn(async move {
+        let request = crate::spawn_task(async move {
             post_bytes_until_stopped(&target, &[], b"{}".to_vec(), 10, 1024, &mut stop).await
         });
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), provider.accept())

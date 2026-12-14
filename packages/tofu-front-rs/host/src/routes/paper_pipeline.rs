@@ -707,7 +707,7 @@ async fn ingest_pdf_bytes_into_library(
         )
     };
     let (pages, text, images) =
-        tokio::task::spawn_blocking(move || -> std::io::Result<(usize, String, Vec<Value>)> {
+        crate::spawn_blocking(move || -> std::io::Result<(usize, String, Vec<Value>)> {
             std::fs::create_dir_all(&pdir)?;
             std::fs::write(&pdf_path, &pdf_bytes)?;
             let (pages, text) = inspect_pdf_bytes(&pdf_bytes);
@@ -899,7 +899,7 @@ fn spawn_paper_background_task(
     let hub = routes.push_hub().cloned();
     let tid = task_id.clone();
 
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         push_paper_event(
             hub.as_ref(),
             owner_id,
@@ -1284,7 +1284,7 @@ pub(crate) async fn handle(
             let store = routes.store_arc();
             let uploads = routes.uploads_dir();
             let data = routes.data_dir();
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 let padding = format!(": {}\n\n", " ".repeat(2048));
                 let _ = tx.send(Bytes::from(padding)).await;
                 async fn emit(tx: &mpsc::Sender<Bytes>, stage: &str, payload: Value) {
@@ -1630,7 +1630,7 @@ pub(crate) async fn handle(
                 });
             let out_dir = paper_images_dir(routes, &phash);
             let phash_clone = phash.clone();
-            let res = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<Value>> {
+            let res = crate::spawn_blocking(move || -> std::io::Result<Vec<Value>> {
                 let bytes = std::fs::read(&pdf_path)?;
                 Ok(extract_embedded_jpegs(&bytes, &out_dir, &phash_clone))
             })
@@ -1677,7 +1677,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let res = tokio::task::spawn_blocking(move || -> std::io::Result<(usize, String)> {
+            let res = crate::spawn_blocking(move || -> std::io::Result<(usize, String)> {
                 let bytes = std::fs::read(&pdf_path)?;
                 Ok(inspect_pdf_bytes(&bytes))
             })

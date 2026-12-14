@@ -1020,7 +1020,7 @@ async fn handle_database_status_with_env(
     let config_dir = routes.config_dir();
     let project_root = routes.project_root_override.clone();
     let env_clone = env.clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
+    let snapshot = crate::spawn_blocking(move || {
         let tofudb_has_data =
             data_dir.join("tofudb").is_dir() || data_dir.join("tofudb-authority").is_dir();
         let sqlite_has_data = data_dir.join("tofu.db").is_file();
@@ -1112,7 +1112,7 @@ async fn handle_database_paths_get(
         return Some(resp);
     }
     let data_dir = routes.data_dir();
-    let candidates = tokio::task::spawn_blocking(move || {
+    let candidates = crate::spawn_blocking(move || {
         let mut out = vec![probe_candidate_entry(&data_dir, true)];
         for extra in ["/tmp", "/dev/shm"] {
             let p = PathBuf::from(extra);
@@ -1257,7 +1257,7 @@ async fn handle_database_paths_post_with_env(
         }
 
         let env_clone = env.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = crate::spawn_blocking(move || {
             let final_dir = if raw_dir.is_empty() {
                 String::new()
             } else {
@@ -1407,7 +1407,7 @@ async fn handle_database_paths_post_with_env(
         }
 
         let env_clone = env.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let outcome = crate::spawn_blocking(move || {
             let fastpath_locked =
                 backend == "tofudb" && data_dir.join("tofudb-authority/FASTPATH").exists();
             if fastpath_locked {
@@ -1556,11 +1556,12 @@ async fn handle_database_backup(
         .unwrap_or("")
         .to_owned();
     let config_dir = routes.config_dir();
-    let prefs = tokio::task::spawn_blocking(move || {
-        preferences_from_panel_raw(&read_panel_raw(&config_dir))
-    })
-    .await
-    .unwrap_or_else(|_| json!({"backup": {"enabled": false, "directory": ""}, "lastBackup": null}));
+    let prefs =
+        crate::spawn_blocking(move || preferences_from_panel_raw(&read_panel_raw(&config_dir)))
+            .await
+            .unwrap_or_else(
+                |_| json!({"backup": {"enabled": false, "directory": ""}, "lastBackup": null}),
+            );
     let target_dir = if !req_dir.is_empty() {
         req_dir
     } else {
@@ -1741,7 +1742,7 @@ async fn handle_update_lifecycle(
             "origin": origin,
         });
         let rec_clone = rec.clone();
-        let res = tokio::task::spawn_blocking(move || {
+        let res = crate::spawn_blocking(move || {
             update_json_file_atomic(&approvals_path, json!({"records": []}), true, |mut root| {
                 let records = root
                     .as_object_mut()
@@ -1868,7 +1869,7 @@ async fn handle_update_lifecycle(
 
     let claim_path = approvals_path.clone();
     let claim_id = approval_id.clone();
-    let requested_at = match tokio::task::spawn_blocking(move || {
+    let requested_at = match crate::spawn_blocking(move || {
         lifecycle_restart::claim(&claim_path, &claim_id, action)
     })
     .await
@@ -1913,7 +1914,7 @@ async fn handle_update_lifecycle(
         }
         Submission::Refused(detail) => {
             if !matches!(
-                tokio::task::spawn_blocking(move || lifecycle_restart::release(
+                crate::spawn_blocking(move || lifecycle_restart::release(
                     &approvals_path,
                     &approval_id,
                     action,

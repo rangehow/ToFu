@@ -1057,7 +1057,7 @@ pub(super) async fn handle_catalog_search(
 
     let project_path = decode_proxy_path_arg(query, "project_path");
     let data_dir = routes.data_dir();
-    let installed_packages = tokio::task::spawn_blocking(move || {
+    let installed_packages = crate::spawn_blocking(move || {
         scan_skills(&data_dir, project_path.as_deref(), owner_user_id, false).unwrap_or_default()
     })
     .await
@@ -1931,7 +1931,7 @@ pub(super) async fn handle_catalog_install(
         }
     };
 
-    match tokio::task::spawn_blocking(move || install_catalog_archive_blocking(install_req)).await {
+    match crate::spawn_blocking(move || install_catalog_archive_blocking(install_req)).await {
         Ok(Ok(payload)) => Some(v4_json_response(
             method,
             StatusCode::CREATED,

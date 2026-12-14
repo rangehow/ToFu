@@ -157,7 +157,15 @@ impl Server {
                 // is still adopted above) and keyed on the bytes (so a rebuilt
                 // image that only claims the generation is not mistaken for a
                 // no-op).
-                if refusal.generation == self.source_fingerprint
+                //
+                // `is_absence()` is the load-bearing part: this quiet answer may
+                // rest ONLY on a ladder that probed every candidate and found
+                // none reporting the generation. A candidate whose probe could
+                // not run leaves the generation UNKNOWN, and an unknown answered
+                // as `reloading: false` is how a failed measurement became
+                // "there is nothing to do" (2 of ~8 full-suite runs, 2026-12-14).
+                if refusal.is_absence()
+                    && refusal.generation == self.source_fingerprint
                     && crate::certification::sha256_file(&self.executable)
                         .ok()
                         .as_deref()
@@ -207,24 +215,62 @@ impl Server {
                        "binarySha256": candidate_sha256}),
             );
         }
-        let candidate_source = std::process::Command::new(&candidate_path)
-            .arg("source-fingerprint")
-            .output()
+        // The selected image must ANSWER with the requested generation, and its
+        // bytes must not have moved under us. A probe that could not run is a
+        // refusal that NAMES the failure — never "it is built from another
+        // source", which is a claim about bytes nobody read.
+        match probe_source_fingerprint(&candidate_path) {
+            CandidateProbe::Reported(reported) if reported == expected => {}
+            CandidateProbe::Reported(reported) => {
+                return (
+                    409,
+                    json!({
+                        "ok":false,"reloading":false,
+                        "message":"The installed manager must be built from the expected native source before reloading.",
+                        "expectedFingerprint":expected,
+                        "candidateFingerprint":reported,
+                    }),
+                )
+            }
+            CandidateProbe::NoExecutable => {
+                return (
+                    409,
+                    json!({
+                        "ok":false,"reloading":false,
+                        "message":format!(
+                            "Could not probe the selected manager image {}: there is no executable file at that path.",
+                            candidate_path.display()
+                        ),
+                        "expectedFingerprint":expected,
+                    }),
+                )
+            }
+            CandidateProbe::Unprobed(detail) => {
+                return (
+                    409,
+                    json!({
+                        "ok":false,"reloading":false,
+                        "message":format!(
+                            "Could not read the source generation of the selected manager image {}: {detail}",
+                            candidate_path.display()
+                        ),
+                        "expectedFingerprint":expected,
+                    }),
+                )
+            }
+        }
+        if crate::certification::sha256_file(&candidate_path)
             .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok());
-        if candidate_source.as_deref().map(str::trim) != Some(expected.as_str())
-            || crate::certification::sha256_file(&candidate_path)
-                .ok()
-                .as_deref()
-                != Some(candidate_sha256.as_str())
+            .as_deref()
+            != Some(candidate_sha256.as_str())
             || crate::certification::sha256_file(&pinned).ok().as_deref()
                 != Some(candidate_sha256.as_str())
         {
             return (
                 409,
                 json!({
-                    "ok":false,"message":"The installed manager must be built from the expected native source before reloading.",
+                    "ok":false,"reloading":false,
+                    "message":"The installed manager executable changed before it could be re-exec'd.",
                     "expectedFingerprint":expected,
                 }),
             );
@@ -432,9 +478,75 @@ impl RejectedCandidate {
     }
 }
 
+/// A candidate whose `source-fingerprint` probe could not be completed.
+///
+/// Its generation is UNKNOWN: not absent, and not a different generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnprobedCandidate {
+    pub path: String,
+    /// What the attempt did instead of answering: the `exec` error, the exit
+    /// status, or an answer that is not a generation.
+    pub detail: String,
+}
+
+impl UnprobedCandidate {
+    pub fn to_json(&self) -> Value {
+        json!({"path": self.path, "detail": self.detail})
+    }
+}
+
+/// The clause a refusal appends when some rung could not be measured, so the
+/// sentence never claims more than the ladder established.
+fn unprobed_clause(unprobed: &[UnprobedCandidate]) -> String {
+    if unprobed.is_empty() {
+        return String::new();
+    }
+    format!("; could not probe {}", unprobed_names(unprobed))
+}
+
+/// Each unprobed candidate with what went wrong instead of an answer.
+fn unprobed_names(unprobed: &[UnprobedCandidate]) -> String {
+    unprobed
+        .iter()
+        .map(|candidate| format!("{} ({})", candidate.path, candidate.detail))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Which fact a [`ReloadRefusal`] states.
+///
+/// Only [`ReloadRefusalKind::NoCandidate`] is an ABSENCE, and it is claimed only
+/// when every candidate on the ladder was actually probed and none reported the
+/// requested generation. The other two say something else, and neither may be
+/// collapsed into "there is nothing to do": [`ReloadRefusal::is_absence`] is the
+/// one predicate a caller may rest a quiet answer on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadRefusalKind {
+    /// Every candidate answered, and none reports the generation.
+    NoCandidate,
+    /// A `target/debug` candidate reports the generation; the gate refuses to
+    /// re-exec it. The generation's location is KNOWN.
+    DevCandidateOnly,
+    /// At least one candidate could not be probed, so the ladder cannot say
+    /// whether the generation is published here. This is an unknown.
+    Unprobed,
+}
+
+impl ReloadRefusalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoCandidate => "no-candidate",
+            Self::DevCandidateOnly => "dev-candidate-only",
+            Self::Unprobed => "unprobed",
+        }
+    }
+}
+
 /// The named refusal a reload answers with when no candidate may serve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReloadRefusal {
+    /// Which fact this is. Only [`ReloadRefusalKind::NoCandidate`] is absence.
+    pub kind: ReloadRefusalKind,
     /// The whole sentence, always starting `reload-refused: `. This is the
     /// name a log line, a `/health` reply and a `tofu ctl` error carry.
     pub reason: String,
@@ -442,14 +554,30 @@ pub struct ReloadRefusal {
     pub generation: String,
     /// Candidates the dev-host gate refused, with the reason each was refused.
     pub rejected: Vec<RejectedCandidate>,
+    /// Candidates the ladder could not probe. Non-empty is the evidence that
+    /// this refusal is NOT an absence.
+    pub unprobed: Vec<UnprobedCandidate>,
 }
 
 impl ReloadRefusal {
+    /// Whether this refusal positively established that nothing on the ladder
+    /// holds the generation.
+    ///
+    /// Only this may license a quiet answer (the `200` `reloading: false`
+    /// no-op). A dev-only refusal names where the generation IS, and an
+    /// unprobed one says the ladder could not tell — reading either as "there
+    /// is no candidate" is the same lie one layer below the requester verdict.
+    pub fn is_absence(&self) -> bool {
+        self.kind == ReloadRefusalKind::NoCandidate
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
+            "kind": self.kind.as_str(),
             "reason": self.reason,
             "generation": self.generation,
             "rejected": self.rejected.iter().map(RejectedCandidate::to_json).collect::<Vec<_>>(),
+            "unprobed": self.unprobed.iter().map(UnprobedCandidate::to_json).collect::<Vec<_>>(),
         })
     }
 }
@@ -493,6 +621,13 @@ impl ReloadSelection {
 ///    the opt-in that would allow it. The old code returned the first candidate
 ///    on the ladder instead, which is how a wrong image became the serving one
 ///    with no record of the choice.
+/// Every candidate is PROBED — the only verb a candidate manager answers is
+/// `source-fingerprint`, which means executing it — and each probe lands in one
+/// of THREE states ([`CandidateProbe`]): it answered with the generation, it
+/// answered with another one (or there is no executable file there), or it
+/// could not be probed at all. The last one is an unknown ([`ReloadRefusalKind::
+/// Unprobed`]): it never contributes to an absence, so an `exec` that failed
+/// under load cannot be reported as "nothing on disk was built from this".
 pub fn select_reload_candidate(
     source_root: &Path,
     expected_fingerprint: Option<&str>,
@@ -510,6 +645,9 @@ pub fn select_reload_candidate(
         .filter(|value| !value.is_empty());
     let generation = expected.unwrap_or_default().to_owned();
 
+    // Which rungs this host MAY exec is decided before anything is probed. A
+    // refused candidate is still probed: the generation it reports is the fact
+    // a dev-only refusal names.
     let mut rejected = Vec::new();
     let mut selectable = Vec::new();
     for candidate in candidates {
@@ -526,11 +664,13 @@ pub fn select_reload_candidate(
         }
         selectable.push(candidate);
     }
-    let refusal = |reason: String| {
+    let refusal = |kind: ReloadRefusalKind, reason: String, unprobed: Vec<UnprobedCandidate>| {
         ReloadSelection::Refused(ReloadRefusal {
+            kind,
             reason,
             generation: generation.clone(),
             rejected: rejected.clone(),
+            unprobed,
         })
     };
 
@@ -538,53 +678,150 @@ pub fn select_reload_candidate(
         return match selectable.into_iter().next() {
             Some(path) => ReloadSelection::Selected(path),
             None => refusal(
+                ReloadRefusalKind::NoCandidate,
                 "reload-refused: no selectable manager candidate is installed for this source tree"
                     .to_owned(),
+                Vec::new(),
             ),
         };
     };
-    if let Some(matched) = selectable
-        .iter()
-        .find(|candidate| executable_source_fingerprint(candidate).as_deref() == Some(expected))
-    {
-        return ReloadSelection::Selected(matched.clone());
+
+    // State (c) is accumulated, never inferred: a candidate the ladder could not
+    // measure is kept as evidence, so a refusal can name it instead of counting
+    // it as a rung that "reported nothing".
+    let mut unprobed: Vec<UnprobedCandidate> = Vec::new();
+    let record =
+        |candidate: &Path, probe: CandidateProbe, unprobed: &mut Vec<UnprobedCandidate>| {
+            if let CandidateProbe::Unprobed(detail) = probe {
+                unprobed.push(UnprobedCandidate {
+                    path: candidate.to_string_lossy().into_owned(),
+                    detail,
+                });
+            }
+        };
+
+    // State (a): a selectable candidate that ANSWERED with the generation. A
+    // positive answer wins even when another rung could not be probed — we do
+    // have an image built from the requested source.
+    for candidate in &selectable {
+        let probe = probe_source_fingerprint(candidate);
+        if probe.reported() == Some(expected) {
+            return ReloadSelection::Selected(candidate.clone());
+        }
+        record(candidate, probe, &mut unprobed);
     }
-    // A generation only a REFUSED dev candidate reports is a different fact
-    // from a generation nothing on disk was built from, and the two refusals
-    // send an operator to different places, so they are named apart.
-    let elsewhere = rejected.iter().find(|candidate| {
-        executable_source_fingerprint(Path::new(&candidate.path)).as_deref() == Some(expected)
-    });
-    match elsewhere {
-        Some(candidate) if candidate.why == REFUSED_DEV_WITHOUT_OPT_IN => refusal(format!(
-            "reload-refused: generation {expected} is built only at {} (debug build); \
-             set {DEV_RELOAD_OPT_IN_ENV}=1 to select it on this dev host",
-            candidate.path
-        )),
-        Some(candidate) => refusal(format!(
-            "reload-refused: generation {expected} is built only at {} (debug build); \
-             a serving manager never re-execs a target/debug image",
-            candidate.path
-        )),
-        None => refusal(format!(
-            "reload-refused: no published candidate for generation {expected}"
-        )),
+    // The same three states for the rungs the dev-host gate refused: a refused
+    // candidate can still PROVE where the generation lives, or leave it unknown.
+    let mut dev_reports = None;
+    for candidate in &rejected {
+        let probe = probe_source_fingerprint(Path::new(&candidate.path));
+        if probe.reported() == Some(expected) && dev_reports.is_none() {
+            dev_reports = Some(candidate.clone());
+            continue;
+        }
+        record(Path::new(&candidate.path), probe, &mut unprobed);
+    }
+    // A generation the ladder DID locate on a refused dev candidate is refused
+    // with the place named — the operator's next move is the opt-in, not a
+    // search. It is not an absence either: something does report it.
+    if let Some(candidate) = dev_reports {
+        let clause = unprobed_clause(&unprobed);
+        let reason = match candidate.why {
+            REFUSED_DEV_WITHOUT_OPT_IN => format!(
+                "reload-refused: generation {expected} is built at {} (debug build); \
+                 set {DEV_RELOAD_OPT_IN_ENV}=1 to select it on this dev host{clause}",
+                candidate.path
+            ),
+            _ => format!(
+                "reload-refused: generation {expected} is built at {} (debug build); \
+                 a serving manager never re-execs a target/debug image{clause}",
+                candidate.path
+            ),
+        };
+        return refusal(ReloadRefusalKind::DevCandidateOnly, reason, unprobed);
+    }
+    // State (c) decides the verdict: the ladder could not measure at least one
+    // rung, so it cannot claim that nothing here is built from the generation.
+    if !unprobed.is_empty() {
+        let reason = format!(
+            "reload-refused: could not probe {} for generation {expected}, \
+             so whether it is published here is unknown",
+            unprobed_names(&unprobed)
+        );
+        return refusal(ReloadRefusalKind::Unprobed, reason, unprobed);
+    }
+    // State (b) for every rung: an absence, and the only kind that is one.
+    refusal(
+        ReloadRefusalKind::NoCandidate,
+        format!("reload-refused: no published candidate for generation {expected}"),
+        unprobed,
+    )
+}
+
+/// What ONE `source-fingerprint` probe established about one candidate.
+///
+/// The three states exist because the probe EXECUTES the candidate, and an
+/// execution can fail: `execve` may be refused (a shebang whose interpreter is
+/// gone, a lost permission, a fork that the kernel refused under load), the
+/// candidate may exit non-zero, or it may print something that is not a
+/// generation. All of those are [`CandidateProbe::Unprobed`] — the generation is
+/// UNKNOWN. Only [`CandidateProbe::Reported`] of another generation and
+/// [`CandidateProbe::NoExecutable`] may count towards an absence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CandidateProbe {
+    /// The candidate ran and reported this generation.
+    Reported(String),
+    /// There is no executable file at this rung. A definite fact from `stat`:
+    /// there is nothing here to probe and nothing here built from anything.
+    NoExecutable,
+    /// The probe was attempted and could not produce an answer.
+    Unprobed(String),
+}
+
+impl CandidateProbe {
+    /// The generation, when the probe actually produced one. `None` here is
+    /// "no answer", which is why it is never an absence: callers must match
+    /// [`CandidateProbe::Unprobed`] themselves to keep the failure's detail.
+    pub fn reported(&self) -> Option<&str> {
+        match self {
+            Self::Reported(reported) => Some(reported),
+            Self::NoExecutable | Self::Unprobed(_) => None,
+        }
     }
 }
 
-/// Probe `candidate source-fingerprint` when `candidate` is an executable file.
-pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
+/// Ask `candidate` for its compiled-in generation (`source-fingerprint`).
+///
+/// The answer is three-valued on purpose. This function used to return
+/// `Option<String>`, which has only two: everything that prevented a
+/// measurement was reported as [`CandidateProbe::NoExecutable`]-shaped `None`,
+/// which the ladder then read as "this candidate reports no generation" and
+/// [`Server::reload`] collapsed into `200` `"reloading": false`. A failed
+/// measurement is not an absence; see [`CandidateProbe`].
+pub fn probe_source_fingerprint(candidate: &Path) -> CandidateProbe {
     if !crate::server_binary::is_executable_file(candidate) {
-        return None;
+        return CandidateProbe::NoExecutable;
     }
-    std::process::Command::new(candidate)
+    let output = match std::process::Command::new(candidate)
         .arg("source-fingerprint")
         .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
+    {
+        Ok(output) => output,
+        Err(error) => return CandidateProbe::Unprobed(format!("executing it failed: {error}")),
+    };
+    if !output.status.success() {
+        return CandidateProbe::Unprobed(format!(
+            "`source-fingerprint` did not succeed ({})",
+            output.status
+        ));
+    }
+    match String::from_utf8(output.stdout) {
+        Ok(text) if !text.trim().is_empty() => CandidateProbe::Reported(text.trim().to_owned()),
+        Ok(_) => CandidateProbe::Unprobed("`source-fingerprint` printed no generation".to_owned()),
+        Err(error) => CandidateProbe::Unprobed(format!(
+            "`source-fingerprint` printed bytes that are not a generation: {error}"
+        )),
+    }
 }
 
 /// Whether the reload ladder may select an image reporting
@@ -594,6 +831,11 @@ pub fn executable_source_fingerprint(candidate: &Path) -> Option<String> {
 /// uses this to skip a doomed reload also skips one the dev-host gate will
 /// refuse: a `target/debug` candidate alone does not answer `true` on a host
 /// that may not re-exec it.
+///
+/// A candidate whose probe could not run also answers `false`: this is a
+/// precheck that decides whether to attempt a reload, never an assertion that no
+/// candidate exists. The manager's own refusal is the authority on that (it
+/// carries `kind` and the `unprobed[]` evidence).
 pub fn has_reload_candidate_matching(source_root: &Path, expected_fingerprint: &str) -> bool {
     select_reload_candidate(
         source_root,

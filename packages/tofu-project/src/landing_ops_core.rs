@@ -11,7 +11,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ProjectError, ProjectResult};
 use crate::radar_queue_core::{
@@ -200,9 +201,201 @@ pub fn cl_read_current(top: &str, path: &str, read: bool) -> ProjectResult<Value
     }
 }
 
+/// The boundary a landing hits when this process cannot write the target
+/// checkout's working tree: the one write landing cannot avoid. Merge commits,
+/// refs and the private index all live under `<checkout>/.git`, which a worker
+/// write ruleset grants (a linked worktree's common dir), but the tree sync does
+/// not. Landing must name that boundary instead of dying on a raw `EACCES`
+/// after it has already created the merge commit.
+pub const CANNOT_WRITE_TARGET_CHECKOUT: &str = "cannot-write-target-checkout";
+
+static WRITE_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The exact command a caller whose write ruleset includes `checkout` runs to
+/// land `branch`; a landing refused for `cannot-write-target-checkout` prints
+/// this so the recovery is a copy-paste, never a guess.
+pub fn cl_land_command(branch: &str, checkout: &Path) -> String {
+    format!(
+        "tofu-project-cli land {branch} --into {}",
+        checkout.display()
+    )
+}
+
+/// The recovery command for an interrupted landing on a checkout this process
+/// cannot write.
+pub fn cl_recover_command(checkout: &Path) -> String {
+    format!(
+        "tofu-project-cli recover-landing --into {}",
+        checkout.display()
+    )
+}
+
+/// One directory landing must create, replace or remove files in, and the
+/// refusal the kernel gave when this process tried to write there.
+pub struct TargetWriteDenial {
+    pub dir: PathBuf,
+    /// The `open(O_CREAT)` refusal, verbatim (`Permission denied (os error 13)`).
+    pub error: String,
+    /// The directory's permission bits, so a reader can tell a mode-bit refusal
+    /// from one a write ruleset (Landlock in this deployment) imposed on a
+    /// directory whose own mode already grants the write.
+    pub mode: u32,
+}
+
+impl TargetWriteDenial {
+    /// Whether the directory's own mode grants the owner the write landing
+    /// needs: then the denial cannot come from DAC.
+    fn mode_grants_write(&self) -> bool {
+        self.mode & 0o200 != 0
+    }
+
+    /// Why the write was refused, at the precision the evidence supports.
+    pub fn detail(&self) -> String {
+        if self.mode_grants_write() {
+            format!(
+                "this process cannot create a file in {} ({}); the directory's mode ({:o}) grants \
+                 its owner that write, so the refusal comes from the write ruleset confining this \
+                 process (Landlock in this deployment), not from the directory's mode bits",
+                self.dir.display(),
+                self.error,
+                self.mode & 0o7777,
+            )
+        } else {
+            format!(
+                "this process cannot create a file in {} ({}); the directory's mode ({:o}) does \
+                 not grant it",
+                self.dir.display(),
+                self.error,
+                self.mode & 0o7777,
+            )
+        }
+    }
+}
+
+/// The directory a landing would write `path` into: its parent, or the nearest
+/// ancestor that already exists when the landing creates the parent itself.
+fn cl_write_dir(top: &Path, path: &Path) -> Option<PathBuf> {
+    let mut dir = path.parent()?;
+    loop {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        if dir == top {
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+}
+
+/// Prove this process can create a regular file in `dir`, and say why not when
+/// it cannot. Landing's only unavoidable write is exactly this one.
+pub fn cl_dir_write_denial(dir: &Path) -> Option<TargetWriteDenial> {
+    match unnamed_dir_probe(dir) {
+        Some(Ok(())) => None,
+        Some(Err(denial)) => Some(denial),
+        None => named_dir_probe(dir),
+    }
+}
+
+fn write_denial_at(dir: &Path, error: String) -> TargetWriteDenial {
+    TargetWriteDenial {
+        dir: dir.to_path_buf(),
+        error,
+        mode: fs::metadata(dir).map(|meta| meta.mode()).unwrap_or(0),
+    }
+}
+
+fn errno_text(errno: rustix::io::Errno) -> String {
+    std::io::Error::from_raw_os_error(errno.raw_os_error()).to_string()
+}
+
+/// Create a file in `dir` without leaving one behind: an unnamed `O_TMPFILE`
+/// open asks the kernel the only question landing needs — may this process add a
+/// regular file here? — and `None` reports that the platform or file system
+/// cannot answer it.
+#[cfg(target_os = "linux")]
+fn unnamed_dir_probe(dir: &Path) -> Option<Result<(), TargetWriteDenial>> {
+    use rustix::fs::{open, Mode, OFlags};
+    match open(
+        dir,
+        OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::from(0o600),
+    ) {
+        Ok(fd) => {
+            drop(fd);
+            Some(Ok(()))
+        }
+        // The platform or file system cannot answer the unnamed question.
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::INVAL | rustix::io::Errno::ISDIR) => {
+            None
+        }
+        Err(errno) => Some(Err(write_denial_at(dir, errno_text(errno)))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unnamed_dir_probe(_dir: &Path) -> Option<Result<(), TargetWriteDenial>> {
+    None
+}
+
+/// The named fallback for file systems without `O_TMPFILE`. Every attempt gets
+/// its own name so a refused removal can never be mistaken for a refused write.
+fn named_dir_probe(dir: &Path) -> Option<TargetWriteDenial> {
+    for _ in 0..64 {
+        let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".tofu-write-probe-{}-{seq}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                return None;
+            }
+            // Another probe of this process already owns that name: the
+            // directory accepted the creation, so it is writable.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Some(write_denial_at(dir, error.to_string())),
+        }
+    }
+    None
+}
+
+/// Prove this process can perform the only write a checkout landing needs:
+/// creating, replacing or removing the working-tree entries in `paths` (the
+/// paths the planned merge touches). Returns the first directory the kernel
+/// refuses so a landing can name what it cannot do before it does anything.
+pub fn cl_target_write_denial(top: &Path, paths: &[String]) -> Option<TargetWriteDenial> {
+    let mut probed: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in paths {
+        let dir = cl_write_dir(top, &top.join(rel))?;
+        if probed.insert(dir.clone()) {
+            if let Some(denial) = cl_dir_write_denial(&dir) {
+                return Some(denial);
+            }
+        }
+    }
+    None
+}
+
 /// Apply delete & write steps atomically onto `top` (`checkout_landing._apply`).
 pub fn cl_apply_steps(top: &str, steps: &[Value], pid: u32) -> ProjectResult<()> {
     let top_p = Path::new(top);
+    // A plan this process cannot write must fail as a named refusal, never as a
+    // raw errno halfway through the file set.
+    let planned: Vec<String> = steps
+        .iter()
+        .filter(|step| matches!(step["action"].as_str(), Some("write" | "delete")))
+        .filter_map(|step| step["path"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(denial) = cl_target_write_denial(top_p, &planned) {
+        return Err(ProjectError::permission(format!(
+            "{CANNOT_WRITE_TARGET_CHECKOUT}: {}",
+            denial.detail()
+        )));
+    }
     let mut deletes: Vec<&str> = steps
         .iter()
         .filter(|s| s.get("action").and_then(Value::as_str) == Some("delete"))

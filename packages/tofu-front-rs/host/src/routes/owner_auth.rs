@@ -172,7 +172,7 @@ pub(crate) async fn check_login(
     }
     let expected = record.password_hash;
     let supplied = password.to_owned();
-    match tokio::task::spawn_blocking(move || verify_password_pbkdf2(&supplied, &expected)).await {
+    match crate::spawn_blocking(move || verify_password_pbkdf2(&supplied, &expected)).await {
         Ok(Some(true)) => OwnerLoginCheck::Ok,
         Ok(_) => OwnerLoginCheck::Mismatch,
         Err(_) => OwnerLoginCheck::Invalid,
@@ -210,7 +210,7 @@ pub(crate) async fn save(
         "created_at": now,
         "updated_at": now,
     });
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         update_json_file_atomic(&path, json!({}), true, |current| {
             if !matches!(current, Value::Object(_)) {
                 return Err("owner auth document is not an object".to_owned());
@@ -235,7 +235,7 @@ pub(crate) async fn save(
 /// Hash a password off the async worker threads.
 pub(crate) async fn hash(password: &str) -> Result<String, String> {
     let password = password.to_owned();
-    tokio::task::spawn_blocking(move || hash_password_pbkdf2(&password))
+    crate::spawn_blocking(move || hash_password_pbkdf2(&password))
         .await
         .map_err(|error| error.to_string())?
 }

@@ -83,7 +83,7 @@ pub(super) async fn abort_before(
     }
     let mut aborted = if let Some(execution) = routes.task_execution().cloned() {
         let conv_owned = conversation.to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             execution.abort_conversation_before(owner, &conv_owned, stop_at)
         })
         .await

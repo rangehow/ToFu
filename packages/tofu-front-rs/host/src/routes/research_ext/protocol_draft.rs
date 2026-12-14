@@ -176,9 +176,7 @@ pub(super) async fn draft(
         scope,
         billing,
     };
-    match tokio::task::spawn_blocking(move || execution.draft_research_protocol(owner, request))
-        .await
-    {
+    match crate::spawn_blocking(move || execution.draft_research_protocol(owner, request)).await {
         Ok(Ok(text)) => match source.finalize(&text) {
             Ok(proposal) => v4_json_response(
                 method,

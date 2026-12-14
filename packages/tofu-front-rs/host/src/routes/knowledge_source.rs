@@ -24,7 +24,7 @@ impl SourceCandidate {
     }
 
     pub(super) async fn remove(self) {
-        let _ = tokio::task::spawn_blocking(move || self.unlink()).await;
+        let _ = crate::spawn_blocking(move || self.unlink()).await;
     }
 }
 

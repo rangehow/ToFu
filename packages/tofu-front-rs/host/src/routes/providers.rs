@@ -530,8 +530,7 @@ async fn handle_provider_probe_cells_status(
     }
 
     let cache_path = probe_cache_path(&routes.config_dir(), &cache_key);
-    let read_result =
-        tokio::task::spawn_blocking(move || std::fs::read_to_string(&cache_path)).await;
+    let read_result = crate::spawn_blocking(move || std::fs::read_to_string(&cache_path)).await;
     let raw_cached = match read_result {
         Ok(Ok(text)) => serde_json::from_str::<Value>(&text).ok(),
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -766,7 +765,7 @@ async fn handle_reveal_credential_secret(
         .unwrap_or("")
         .to_owned();
     let config_dir = routes.config_dir();
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = crate::spawn_blocking(move || {
         open_bound_secret(
             &config_dir,
             &ciphertext,
@@ -815,7 +814,7 @@ pub(crate) async fn stage_model_routing_secret(
     let config_dir = routes.config_dir();
     let seal_ref = new_ref.clone();
     let seal_val = secret_val.to_owned();
-    let ciphertext = match tokio::task::spawn_blocking(move || {
+    let ciphertext = match crate::spawn_blocking(move || {
         seal_bound_secret(
             &config_dir,
             &seal_val,
@@ -1072,7 +1071,7 @@ async fn handle_replace_credential_secret(
         }
     }
     let stamp_dir = routes.config_dir();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         mark_model_routing_secrets_changed(&stamp_dir, owner_user_id);
     })
     .await;

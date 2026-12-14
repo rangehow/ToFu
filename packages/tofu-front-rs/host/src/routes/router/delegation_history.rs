@@ -91,7 +91,7 @@ pub(super) async fn handle_owner_delegation_history(
     };
 
     let data_dir = routes.data_dir();
-    let loaded = tokio::task::spawn_blocking(move || {
+    let loaded = crate::spawn_blocking(move || {
         let doc = read_approvals_doc_in(&data_dir)?;
         let mut by_id: HashMap<String, Map<String, Value>> = HashMap::new();
         let mut unnamed: Vec<Map<String, Value>> = Vec::new();

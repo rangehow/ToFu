@@ -264,7 +264,7 @@ pub(crate) async fn handle(
                 title,
                 pptx: parts.swap_remove(file_index).data,
             };
-            let response = match tokio::task::spawn_blocking(move || import(input)).await {
+            let response = match crate::spawn_blocking(move || import(input)).await {
                 Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
                 Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
                     v4_bad_request(method, "Invalid .pptx presentation", path, request_id)
@@ -298,7 +298,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let response = match tokio::task::spawn_blocking(move || read(workdir, page)).await {
+            let response = match crate::spawn_blocking(move || read(workdir, page)).await {
                 Ok(Ok(Some(mut inventory))) => {
                     inventory["task_id"] = Value::String(task_id);
                     inventory["page"] = Value::from(page);
@@ -330,7 +330,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             };
-            let html = match tokio::task::spawn_blocking(move || render(workdir, page)).await {
+            let html = match crate::spawn_blocking(move || render(workdir, page)).await {
                 Ok(Ok(Some(html))) => html,
                 Ok(Ok(None)) => return Some(v4_not_found(method, "not_found", path, request_id)),
                 _ => return Some(v4_not_found(method, "deck_not_ready", path, request_id)),
@@ -393,7 +393,7 @@ pub(crate) async fn handle(
                 page,
                 operations: ops.iter().take(MAX_PATCH_OPERATIONS).cloned().collect(),
             };
-            let response = match tokio::task::spawn_blocking(move || patch(request)).await {
+            let response = match crate::spawn_blocking(move || patch(request)).await {
                 Ok(Ok(mut result)) => {
                     if result["ok"] == true {
                         result["preview_url"] =

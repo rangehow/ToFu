@@ -567,7 +567,7 @@ impl CredentialValidator for StorageAuth {
                 } else {
                     let store = Arc::clone(&self.store);
                     Box::pin(async move {
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::spawn_blocking(move || {
                             let _ = store.touch(&payload);
                         })
                         .await;
@@ -904,8 +904,8 @@ impl AuthGate {
         let Ok(permit) = Arc::clone(&self.touch_permits).try_acquire_owned() else {
             return;
         };
-        tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
+        crate::spawn_task(async move {
+            let _ = crate::spawn_blocking(move || {
                 let _permit = permit;
                 touch();
             })
@@ -917,7 +917,7 @@ impl AuthGate {
         let Ok(permit) = Arc::clone(&self.touch_permits).try_acquire_owned() else {
             return;
         };
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             let _permit = permit;
             touch.await;
         });
@@ -982,10 +982,8 @@ impl AuthGate {
             }
         } else {
             let validator = Arc::clone(&self.validator);
-            match tokio::task::spawn_blocking(move || {
-                validator.validate_with_deferred_touch(&token)
-            })
-            .await
+            match crate::spawn_blocking(move || validator.validate_with_deferred_touch(&token))
+                .await
             {
                 Ok(Ok((context, touch))) => {
                     if let Some(touch) = touch {

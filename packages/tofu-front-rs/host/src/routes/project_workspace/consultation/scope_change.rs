@@ -565,7 +565,7 @@ impl Dispatch<'_> {
             owner: self.principal.owner,
             binding: raw,
         };
-        let message = tokio::task::spawn_blocking(move || {
+        let message = crate::spawn_blocking(move || {
             project_mailbox_write::append(&mailbox, &key, &binding, &prepared)
         })
         .await

@@ -68,8 +68,7 @@ pub(super) async fn start(
         "checkpoint":journal.checkpoint_receipt(),
     });
     let launched =
-        tokio::task::spawn_blocking(move || execution.start_headless_client_task(owner, &request))
-            .await;
+        crate::spawn_blocking(move || execution.start_headless_client_task(owner, &request)).await;
     let failure = match launched {
         Ok(Ok(())) => {
             return Some(super::control_start::start_response(
@@ -298,7 +297,7 @@ async fn cancel(
         if let Some(execution) = routes.task_execution().cloned() {
             let task_id = id.to_owned();
             let confirmation =
-                tokio::task::spawn_blocking(move || execution.abort_task(owner, &task_id)).await;
+                crate::spawn_blocking(move || execution.abort_task(owner, &task_id)).await;
             if matches!(confirmation, Ok(Ok(ref receipt)) if receipt["aborted"] == true || receipt["alreadyCancelled"] == true)
             {
                 mutation.ok = true;

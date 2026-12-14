@@ -1047,7 +1047,7 @@ async fn handle_get_context(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let Ok(status) = tokio::task::spawn_blocking(move || {
+    let Ok(status) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1098,7 +1098,7 @@ async fn handle_put_context(
     };
     let items_val = parsed.get("items").cloned().unwrap_or(Value::Null);
     let data_dir = routes.data_dir();
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1160,7 +1160,7 @@ async fn handle_create_context_item(
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
     let data_dir = routes.data_dir();
-    let Ok(res) = tokio::task::spawn_blocking(move || -> Result<Value, SaveContextErr> {
+    let Ok(res) = crate::spawn_blocking(move || -> Result<Value, SaveContextErr> {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1252,7 +1252,7 @@ async fn handle_update_context_item(
         Io(String),
     }
 
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1348,7 +1348,7 @@ async fn handle_delete_context_item(
         Io(String),
     }
 
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1448,7 +1448,7 @@ async fn handle_undo_context_change(
         Io(String),
     }
 
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1603,7 +1603,7 @@ async fn handle_get_profile(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let Ok(payload) = tokio::task::spawn_blocking(move || {
+    let Ok(payload) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1694,7 +1694,7 @@ async fn handle_put_profile(
         }
     };
     let data_dir = routes.data_dir();
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let _guard = context_scope_mutex()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -1797,7 +1797,7 @@ async fn handle_resolve_profile_pending(
         Error,
     }
 
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let scope = owner_id.to_string();
         let ppath = pending_path(&data_dir, &scope);
         let claim = short_id("", 16);
@@ -2367,7 +2367,7 @@ async fn handle_owner_memory_search(
     let project_path = resolve_project_path(routes, query);
     let q_owned = q_str.clone();
 
-    let payload = tokio::task::spawn_blocking(move || {
+    let payload = crate::spawn_blocking(move || {
         let doc = {
             let _guard = context_scope_mutex()
                 .lock()
@@ -2499,7 +2499,7 @@ async fn handle_owner_memory_explain(
         Fallback,
     }
 
-    let Ok(res) = tokio::task::spawn_blocking(move || {
+    let Ok(res) = crate::spawn_blocking(move || {
         let doc = {
             let _guard = context_scope_mutex()
                 .lock()

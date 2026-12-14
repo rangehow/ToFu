@@ -169,24 +169,23 @@ pub(in crate::routes) async fn download_extension(
     })
     .to_string()
     .len();
-    let mut entries =
-        match tokio::task::spawn_blocking(move || read_bundle(&root, preseed_bytes)).await {
-            Ok(Ok(entries)) => entries,
-            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return plain_json_error(
-                    method,
-                    StatusCode::NOT_FOUND,
-                    "Browser extension files were not found",
-                );
-            }
-            _ => {
-                return plain_json_error(
-                    method,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "browser_extension_package_unavailable",
-                )
-            }
-        };
+    let mut entries = match crate::spawn_blocking(move || read_bundle(&root, preseed_bytes)).await {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return plain_json_error(
+                method,
+                StatusCode::NOT_FOUND,
+                "Browser extension files were not found",
+            );
+        }
+        _ => {
+            return plain_json_error(
+                method,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "browser_extension_package_unavailable",
+            )
+        }
+    };
     let head = *method == Method::HEAD;
     let bytes = if head {
         Vec::new()

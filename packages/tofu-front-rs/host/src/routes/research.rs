@@ -2031,7 +2031,7 @@ pub(crate) async fn handle(
                 (Some(true), Some(principal), Some(port)) => {
                     let principal = principal.clone();
                     let port = port.clone();
-                    tokio::task::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
+                    crate::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
                         .await
                         .ok()
                         .flatten()

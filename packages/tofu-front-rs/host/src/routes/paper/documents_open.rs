@@ -91,7 +91,7 @@ pub(super) async fn handle_document_source(
         .unwrap_or("")
         .to_owned();
 
-    let read_res = tokio::task::spawn_blocking(move || -> Result<Value, PaperBuildErr> {
+    let read_res = crate::spawn_blocking(move || -> Result<Value, PaperBuildErr> {
         let root = paper_root_dir(&project_root)?;
         let main = paper_safe_path(&root, &main_file)?;
         let base = main
@@ -797,7 +797,7 @@ async fn cached_overleaf_catalog(
     }
     let principal = principal?.clone();
     let port = routes.task_execution()?.clone();
-    tokio::task::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
+    crate::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
         .await
         .ok()
         .flatten()
@@ -914,7 +914,7 @@ pub(super) async fn handle_document_discover(
         Ok((Vec::new(), Vec::new()))
     } else {
         let scan_settings = settings.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             scan_local_paper_documents(&scan_settings, req_root.as_deref(), &req_path)
         })
         .await

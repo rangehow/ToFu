@@ -45,6 +45,16 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   satisfied with the first candidate on the ladder. The reply carries the
   refusal on `POST /reload` (409) and on `/health` `reload.lastRefusal` /
   `/status` `supervisorReload`, so a prover can see it without reading logs.
+- Probing a candidate EXECUTES it (`http::probe_source_fingerprint`), so the
+  answer is three-valued (`CandidateProbe`): reported this generation, reported
+  another one (or no executable file at that rung), or unprobed. Only a probed
+  non-match may count towards an absence: `ReloadRefusal::is_absence()` is the
+  single predicate the `200` `reloading:false` no-op may rest on, and a
+  `kind=unprobed` refusal names the path and the failure (`execve` refused —
+  e.g. `ETXTBSY` while a publisher still holds the file open — a non-zero exit,
+  or an answer that is not a generation). Never re-derive a fingerprint with a
+  two-valued helper: `Option<String>` is how one failed measurement became "no
+  candidate" and then "nothing to do".
 - Every live reload names its requester (`src/reload_request.rs`). The requester
   is a CLOSED set on `POST /reload`: `requestedBy` is `api` (an explicit HTTP
   client — `tofu ctl reload`, `scripts/manager_activation.sh`), `ctl_ensure`

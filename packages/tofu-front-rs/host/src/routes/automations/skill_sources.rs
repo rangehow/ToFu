@@ -389,7 +389,7 @@ pub(super) async fn handle_skill_source_update(
         let cfg = config_dir.clone();
         let owner = scope.owner_id;
         let tenant_copy = tenant_str.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             cleanup_obsolete_skill_source_stages(&cfg, owner, &tenant_copy, &cur);
         })
         .await;
@@ -405,7 +405,7 @@ pub(super) async fn handle_skill_source_update(
         let name_owned = staged_name.clone();
         let tok_owned = tok.to_owned();
         let note = format!("as:{expected_rev}:{digest}");
-        let stage_res = tokio::task::spawn_blocking(move || {
+        let stage_res = crate::spawn_blocking(move || {
             crate::routes::fernet::vault_create_entry_unique(
                 &cfg,
                 &name_owned,
@@ -443,7 +443,7 @@ pub(super) async fn handle_skill_source_update(
         {
             if let Some(staged_name) = staged {
                 let cfg = config_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     let _ = crate::routes::fernet::vault_delete_entry(&cfg, &staged_name);
                 })
                 .await;
@@ -498,7 +498,7 @@ pub(super) async fn handle_skill_source_update(
     let owner = scope.owner_id;
     let tenant_copy = tenant_str;
     let accepted_clone = accepted.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         if let Some(staged_name) = staged {
             if accepted_ref_name.as_deref() != Some(staged_name.as_str()) {
                 let _ = crate::routes::fernet::vault_delete_entry(&cfg, &staged_name);
@@ -842,7 +842,7 @@ pub(super) async fn handle_project_update(
     };
 
     let raw_root_owned = raw_root.to_owned();
-    let root = match tokio::task::spawn_blocking(move || {
+    let root = match crate::spawn_blocking(move || {
         canonical_project_root(&raw_root_owned, active, active)
     })
     .await

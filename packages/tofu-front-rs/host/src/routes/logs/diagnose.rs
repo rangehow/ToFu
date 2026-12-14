@@ -103,7 +103,7 @@ pub(super) async fn handle_diagnostics(
         .unwrap_or_default();
     let log_dir = routes.logs_dir();
     let data_dir = routes.data_dir();
-    let Some(report) = tokio::task::spawn_blocking(move || {
+    let Some(report) = crate::spawn_blocking(move || {
         diagnose_logs_native(
             &log_dir,
             &data_dir,

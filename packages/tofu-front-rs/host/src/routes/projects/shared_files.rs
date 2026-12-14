@@ -144,7 +144,7 @@ async fn list(
         }
         page.push(entry);
     }
-    let observations = tokio::task::spawn_blocking(move || {
+    let observations = crate::spawn_blocking(move || {
         page.into_iter()
             .map(StoredEntry::observe)
             .collect::<Vec<_>>()

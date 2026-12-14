@@ -80,7 +80,7 @@ pub fn start_with_overrides(
     let stop_notify = Arc::new(Notify::new());
     let task_stopped = Arc::clone(&stopped);
     let task_stop_notify = Arc::clone(&stop_notify);
-    let task = tokio::spawn(async move {
+    let task = crate::spawn_task(async move {
         run_supervisor(routes, overrides, task_stopped, task_stop_notify).await;
     });
     ChannelSupervisorHandle {
@@ -385,7 +385,7 @@ async fn reconcile_sessions(
         let session = match channel.as_str() {
             "wechat" => {
                 let api_override = overrides.wechat_api_base.clone();
-                let task = tokio::spawn(async move {
+                let task = crate::spawn_task(async move {
                     wechat_bridge::run_session(
                         task_routes,
                         owner,
@@ -409,7 +409,7 @@ async fn reconcile_sessions(
                 let task_handle = handle.clone();
                 let ws_override = overrides.wecom_ws_url.clone();
                 let hb_override = overrides.wecom_heartbeat;
-                let task = tokio::spawn(async move {
+                let task = crate::spawn_task(async move {
                     wecom_bridge::run_session(
                         task_routes,
                         owner,
@@ -436,7 +436,7 @@ async fn reconcile_sessions(
                 let task_cache = token_cache.clone();
                 let ep_override = overrides.qq_endpoints.clone();
                 let hb_override = overrides.qq_heartbeat;
-                let task = tokio::spawn(async move {
+                let task = crate::spawn_task(async move {
                     qq_bridge::run_session(
                         task_routes,
                         owner,

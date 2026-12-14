@@ -671,7 +671,7 @@ async fn handle_asset(
         .to_owned();
     let data_dir = routes.data_dir().to_path_buf();
     let headers_only = method == Method::HEAD;
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         let mut file = super::knowledge_source::open_asset(&data_dir, owner, &stored_name)?;
         if headers_only {
             return Ok::<_, std::io::Error>((file.metadata()?.len(), Bytes::new()));

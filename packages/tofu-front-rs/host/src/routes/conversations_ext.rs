@@ -346,7 +346,7 @@ pub(crate) async fn handle(
                 }
             };
             let hint_path = routes.data_dir().join("pending_resume.json");
-            let res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let res = crate::spawn_blocking(move || -> Result<(), String> {
                 if !hint_path.is_file() {
                     return Ok(());
                 }
@@ -429,7 +429,7 @@ pub(crate) async fn handle(
                 ));
             };
             let system_prompt = super::query_param(query, "systemPrompt").unwrap_or_default();
-            let snapshot = tokio::task::spawn_blocking(move || {
+            let snapshot = crate::spawn_blocking(move || {
                 debug_messages::reconstruct(&messages, owner, &system_prompt)
             })
             .await;
@@ -839,8 +839,7 @@ pub(super) async fn abort_attempt(
                     }) {
                         routes.notify_conv_changed(owner, conversation_id, None, false);
                         if let Some(port) = routes.dispatch_effects() {
-                            let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner))
-                                .await;
+                            let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
                         }
                         success(
                             json!({
@@ -886,7 +885,7 @@ pub(super) async fn abort_attempt(
                 // or embedded host) so cancellation does not wait for heartbeat poll.
                 if let Some(execution) = routes.task_execution().cloned() {
                     let task_id_owned = task_id.to_owned();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::spawn_blocking(move || {
                         let _ = execution.abort_task(owner, &task_id_owned);
                     })
                     .await;
@@ -908,7 +907,7 @@ pub(super) async fn abort_attempt(
     } else if let Some(execution) = routes.task_execution().cloned() {
         let task_id_owned = task_id.to_owned();
         let abort_res =
-            tokio::task::spawn_blocking(move || execution.abort_task(owner, &task_id_owned)).await;
+            crate::spawn_blocking(move || execution.abort_task(owner, &task_id_owned)).await;
         match abort_res {
             Ok(Ok(_)) => {}
             Ok(Err(error)) if error.status == StatusCode::NOT_FOUND => {

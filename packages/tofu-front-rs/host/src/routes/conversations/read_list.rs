@@ -942,7 +942,7 @@ pub(super) async fn handle_get_compaction(
     }
     if download {
         let serialized =
-            tokio::task::spawn_blocking(move || serde_json::to_vec(&Value::Object(document))).await;
+            crate::spawn_blocking(move || serde_json::to_vec(&Value::Object(document))).await;
         let Ok(Ok(bytes)) = serialized else {
             return Some(crate::routes::v4_internal_error(
                 method,

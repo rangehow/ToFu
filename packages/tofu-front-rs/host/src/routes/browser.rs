@@ -399,7 +399,7 @@ pub(crate) async fn bridge_status(routes: &NativeRoutes, owner: i64) -> Result<V
         return Ok(json!({"clients":[],"pendingCommands":0}));
     };
     let owner = u64::try_from(owner).map_err(|_| PollError::Unavailable)?;
-    tokio::task::spawn_blocking(move || bridge.status(owner))
+    crate::spawn_blocking(move || bridge.status(owner))
         .await
         .unwrap_or(Err(PollError::Unavailable))
 }
@@ -490,10 +490,9 @@ pub(crate) async fn handle(
             return Some(bridge_error(method, PollError::Invalid, request_id));
         };
         let poll_body_for_telemetry = body.clone();
-        let response =
-            tokio::task::spawn_blocking(move || bridge.poll(owner, &Value::Object(body)))
-                .await
-                .unwrap_or(Err(PollError::Unavailable));
+        let response = crate::spawn_blocking(move || bridge.poll(owner, &Value::Object(body)))
+            .await
+            .unwrap_or(Err(PollError::Unavailable));
         return Some(match response {
             Ok(value) => {
                 let cid = value
@@ -536,7 +535,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let browser = tokio::task::spawn_blocking(detect_local_browser_cached)
+        let browser = crate::spawn_blocking(detect_local_browser_cached)
             .await
             .ok()
             .flatten();
@@ -550,7 +549,7 @@ pub(crate) async fn handle(
         };
         let bin = info.binary.clone();
         let url = info.extensions_url;
-        let spawn_res = tokio::task::spawn_blocking(move || {
+        let spawn_res = crate::spawn_blocking(move || {
             std::process::Command::new(&bin)
                 .arg(url)
                 .stdin(std::process::Stdio::null())
@@ -604,7 +603,7 @@ pub(crate) async fn handle(
         let project_root = routes.project_root();
         let is_loopback = peer_ip.is_none_or(|ip| ip.is_loopback());
         let Ok((local_browser, served_ext_version, extension_path)) =
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 let repo_root = site_packs::repo_root_from(&data_dir, &project_root);
                 let lb = detect_local_browser_cached();
                 let ver = served_ext_version_cached(&repo_root);
@@ -796,7 +795,7 @@ pub(crate) async fn handle(
         let data_dir = routes.data_dir();
         let project_root = routes.project_root();
         let config_dir = routes.config_dir();
-        let mut rows = tokio::task::spawn_blocking(move || {
+        let mut rows = crate::spawn_blocking(move || {
             site_packs::load_offline_adapter_rows_from(&data_dir, &project_root, &config_dir)
         })
         .await
@@ -949,7 +948,7 @@ pub(crate) async fn handle(
         };
         let user_id = owner_id.to_string();
         let file_path = store_path(routes);
-        let policy = tokio::task::spawn_blocking(move || {
+        let policy = crate::spawn_blocking(move || {
             let doc = load_doc(&file_path);
             read_policy_from_doc(&doc, &user_id)
         })
@@ -1068,7 +1067,7 @@ pub(crate) async fn handle(
         })
         .unwrap_or_else(|| user_id.clone());
 
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &file_path,
             json!({}),

@@ -134,6 +134,7 @@ fn dispatch_multicall() -> Option<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    tofu_front_host::ensure_tls_crypto_provider();
     if let Some(code) = dispatch_multicall() {
         return code;
     }

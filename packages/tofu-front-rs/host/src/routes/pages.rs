@@ -1176,7 +1176,7 @@ pub(crate) async fn handle(
             let ui_lang = resolve_ui_lang(&root, &cookies);
             let (push_proof, minted_nonce) = compute_push_session(headers);
             let root_clone = root.clone();
-            let rendered = tokio::task::spawn_blocking(move || {
+            let rendered = crate::spawn_blocking(move || {
                 render_index_html_sync(&root_clone, &ui_lang, &push_proof)
             })
             .await;
@@ -1211,7 +1211,7 @@ pub(crate) async fn handle(
             let ui_lang = resolve_ui_lang(&root, &cookies);
             let (push_proof, minted_nonce) = compute_push_session(headers);
             let root_clone = root.clone();
-            let rendered = tokio::task::spawn_blocking(move || {
+            let rendered = crate::spawn_blocking(move || {
                 render_admin_html_sync(&root_clone, &ui_lang, &push_proof)
             })
             .await;
@@ -1230,7 +1230,7 @@ pub(crate) async fn handle(
             let cookies = parse_cookies(headers);
             let ui_lang = resolve_ui_lang(&root, &cookies);
             let (push_proof, minted_nonce) = compute_push_session(headers);
-            let rendered = tokio::task::spawn_blocking(move || {
+            let rendered = crate::spawn_blocking(move || {
                 render_trading_html_sync(&root, &ui_lang, &push_proof)
             })
             .await;
@@ -1459,7 +1459,7 @@ mod tests {
         .with_auth(gate)
         .with_native_routes(routes);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let server = crate::spawn_task(async move {
             let _ = serve(listener, host, shutdown_rx).await;
         });
 
@@ -1468,7 +1468,7 @@ mod tests {
             let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
                 .await
                 .expect("handshake");
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 let _ = conn.await;
             });
             let mut builder = http::Request::builder()

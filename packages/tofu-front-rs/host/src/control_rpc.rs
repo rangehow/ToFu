@@ -175,7 +175,7 @@ impl RpcLane for ControlRpc {
         let id = id.clone();
         let deadline = Instant::now() + CONTRACT_METHOD_TIMEOUT;
         let mut browse = start_browse_directory(path, show_hidden);
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             let (response, wait_for_worker) =
                 wait_for_browse(&id, &mut browse, cancelled, deadline).await;
             {
@@ -215,7 +215,7 @@ mod tests {
         runtime.block_on(async {
             let (started, busy) = oneshot::channel();
             let (release, blocked) = std::sync::mpsc::channel();
-            let running = tokio::task::spawn_blocking(move || {
+            let running = crate::spawn_blocking(move || {
                 started.send(()).unwrap();
                 let _ = blocked.recv();
             });
@@ -223,7 +223,7 @@ mod tests {
 
             let mut interrupted = Vec::new();
             for expected in [CANCELLED, TIMED_OUT] {
-                let mut queued = tokio::task::spawn_blocking(|| Ok(json!({"entered": true})));
+                let mut queued = crate::spawn_blocking(|| Ok(json!({"entered": true})));
                 let (cancel, cancelled) = oneshot::channel();
                 let mut deadline = Instant::now();
                 if expected == CANCELLED {
@@ -252,7 +252,7 @@ mod tests {
     async fn cancelling_running_browse_releases_the_waiter_and_retains_the_worker() {
         let (started, busy) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
-        let mut running = tokio::task::spawn_blocking(move || {
+        let mut running = crate::spawn_blocking(move || {
             started.send(()).unwrap();
             let _ = blocked.recv();
             Ok(json!({"entered": true}))

@@ -337,7 +337,7 @@ async fn handle_status(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.status(&owner, tenant_opt, now)
     })
@@ -391,7 +391,7 @@ async fn handle_check(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.check_feature(&owner, tenant_opt, feature, now)
     })
@@ -443,7 +443,7 @@ async fn handle_activate(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.activate(&owner, tenant_opt, &token, now)
     })
@@ -477,7 +477,7 @@ async fn handle_deactivate(
     let tenant = tenant_id_str(principal);
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.deactivate(&owner, tenant_opt)
     })
@@ -513,7 +513,7 @@ async fn handle_list_devices(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.list_devices(&owner, tenant_opt, now)
     })
@@ -570,7 +570,7 @@ async fn handle_register_device(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.register_device(&owner, tenant_opt, &device_id, &label, &platform, now)
     })
@@ -615,7 +615,7 @@ async fn handle_revoke_device(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.revoke_device(&owner, tenant_opt, &device_id, now)
     })
@@ -693,7 +693,7 @@ async fn handle_export_gate(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.evaluate_export_gate(&owner, tenant_opt, feature, kind, &title, pages, now)
     })
@@ -721,7 +721,7 @@ async fn handle_ledger(
     };
     let owner = owner_id.to_string();
     let store = std::sync::Arc::clone(routes.license_store());
-    let res = tokio::task::spawn_blocking(move || store.ledger_summary(&owner)).await;
+    let res = crate::spawn_blocking(move || store.ledger_summary(&owner)).await;
     match res {
         Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
@@ -748,7 +748,7 @@ async fn handle_certificate(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         let tenant_opt = (!tenant.is_empty()).then_some(tenant.as_str());
         store.studio_certificate(&owner, tenant_opt, now)
     })
@@ -824,7 +824,7 @@ async fn handle_admin_overview(
     }
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
-    let res = tokio::task::spawn_blocking(move || store.admin_overview(now)).await;
+    let res = crate::spawn_blocking(move || store.admin_overview(now)).await;
     match res {
         Ok(Ok(overview)) => {
             let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
@@ -857,7 +857,7 @@ async fn handle_admin_init_key(
     };
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
-    let res = tokio::task::spawn_blocking(move || store.init_issuer_key(rotate, now)).await;
+    let res = crate::spawn_blocking(move || store.init_issuer_key(rotate, now)).await;
     match res {
         Ok(Ok(summary)) => {
             let payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
@@ -945,7 +945,7 @@ async fn handle_admin_mint(
     };
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
-    let res = tokio::task::spawn_blocking(move || store.admin_mint(req, now)).await;
+    let res = crate::spawn_blocking(move || store.admin_mint(req, now)).await;
     match res {
         Ok(Ok(res)) => {
             let payload = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
@@ -985,8 +985,7 @@ async fn handle_admin_set_revoked(
     let now = now_seconds().max(0.0) as u64;
     let store = std::sync::Arc::clone(routes.license_store());
     let res =
-        tokio::task::spawn_blocking(move || store.admin_set_revoked(&license_id, revoked, now))
-            .await;
+        crate::spawn_blocking(move || store.admin_set_revoked(&license_id, revoked, now)).await;
     match res {
         Ok(Ok(overview)) => {
             let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));

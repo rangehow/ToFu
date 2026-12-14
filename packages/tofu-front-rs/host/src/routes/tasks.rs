@@ -465,10 +465,9 @@ pub(crate) async fn handle(
             if let Some(execution) = routes.task_execution() {
                 let execution = Arc::clone(execution);
                 let body_value = Value::Object(parsed);
-                let started = tokio::task::spawn_blocking(move || {
-                    execution.start_task(owner_id, &body_value)
-                })
-                .await;
+                let started =
+                    crate::spawn_blocking(move || execution.start_task(owner_id, &body_value))
+                        .await;
                 return Some(match started {
                     Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
                     Ok(Err(error)) => v4_problem(
@@ -537,8 +536,7 @@ pub(crate) async fn handle(
             };
             let mut rows = if let Some(execution) = routes.task_execution() {
                 let execution = Arc::clone(execution);
-                match tokio::task::spawn_blocking(move || execution.snapshot_tasks(owner_id)).await
-                {
+                match crate::spawn_blocking(move || execution.snapshot_tasks(owner_id)).await {
                     Ok(value) => value.as_array().cloned().unwrap_or_default(),
                     Err(_) => {
                         return Some(v4_internal_error(
@@ -643,8 +641,7 @@ pub(crate) async fn handle(
                 };
                 let execution = Arc::clone(execution);
                 let removed =
-                    tokio::task::spawn_blocking(move || execution.remove_task(owner_id, &task_id))
-                        .await;
+                    crate::spawn_blocking(move || execution.remove_task(owner_id, &task_id)).await;
                 Some(match removed {
                     Ok(Ok(data)) => v4_json_response(method, StatusCode::OK, &data, request_id),
                     Ok(Err(error)) => v4_problem(
@@ -721,10 +718,9 @@ pub(crate) async fn handle(
                 };
                 let execution = Arc::clone(execution);
                 let abort_task_id = task_id.clone();
-                let aborted = tokio::task::spawn_blocking(move || {
-                    execution.abort_task(owner_id, &abort_task_id)
-                })
-                .await;
+                let aborted =
+                    crate::spawn_blocking(move || execution.abort_task(owner_id, &abort_task_id))
+                        .await;
                 match aborted {
                     Ok(Ok(data)) => {
                         return Some(v4_json_response(method, StatusCode::OK, &data, request_id))
@@ -774,7 +770,7 @@ pub(crate) async fn handle(
                 Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
             };
             let execution = Arc::clone(execution);
-            let answered = tokio::task::spawn_blocking(move || {
+            let answered = crate::spawn_blocking(move || {
                 execution.answer_client_tool(owner_id, &task_id, &body)
             })
             .await;

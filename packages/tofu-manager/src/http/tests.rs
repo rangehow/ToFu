@@ -42,14 +42,10 @@ fn reload_notices_a_new_binary_even_when_source_fingerprint_is_unchanged() {
     assert_eq!(status, 200);
     assert_eq!(unchanged["reloading"], false);
     let write_candidate = |digest: &str| {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(
+        write_executable(
             &server.executable,
-            format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&server.executable, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+            &format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n"),
+        );
     };
     write_candidate(&"0".repeat(64));
     let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
@@ -77,7 +73,7 @@ fn reload_notices_a_new_binary_even_when_source_fingerprint_is_unchanged() {
 
 #[test]
 fn reload_follows_rotated_manager_current_symlink() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
     let root = std::env::temp_dir().join(format!(
         "tofu-manager-reload-symlink-{}",
         std::process::id()
@@ -89,8 +85,7 @@ fn reload_follows_rotated_manager_current_symlink() {
     std::fs::create_dir_all(&new_dir).unwrap();
     let old_bin = old_dir.join("tofu-manager");
     let new_bin = new_dir.join("tofu-manager");
-    std::fs::write(&old_bin, b"#!/bin/sh\necho old\n").unwrap();
-    std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_executable(&old_bin, "#!/bin/sh\necho old\n");
 
     let config = Config {
         source_root: root.clone(),
@@ -106,8 +101,7 @@ fn reload_follows_rotated_manager_current_symlink() {
     instance.binary_sha256 = crate::certification::sha256_file(&old_bin).unwrap();
 
     let fp = server.source_fingerprint.clone();
-    std::fs::write(&new_bin, format!("#!/bin/sh\nprintf '%s\\n' '{fp}'\n")).unwrap();
-    std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_candidate(&new_bin, &fp);
     symlink(&new_dir, root.join("data/releases/manager-current")).unwrap();
 
     let payload = json!({"expectedFingerprint": fp});
@@ -123,7 +117,6 @@ fn reload_follows_rotated_manager_current_symlink() {
 
 #[test]
 fn reload_selects_matching_target_release_when_manager_current_is_stale() {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!(
         "tofu-manager-reload-stale-release-{}",
         std::process::id()
@@ -136,12 +129,7 @@ fn reload_selects_matching_target_release_when_manager_current_is_stale() {
 
     let stale_fp = "a".repeat(64);
     let published_bin = published_dir.join("tofu-manager");
-    std::fs::write(
-        &published_bin,
-        format!("#!/bin/sh\nprintf '%s\\n' '{stale_fp}'\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&published_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_candidate(&published_bin, &stale_fp);
 
     let config = Config {
         source_root: root.clone(),
@@ -160,12 +148,7 @@ fn reload_selects_matching_target_release_when_manager_current_is_stale() {
     // With only a stale published release and a stale target/release binary,
     // POST /reload must still refuse with 409.
     let built_bin = target_release.join("tofu-manager");
-    std::fs::write(
-        &built_bin,
-        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", "b".repeat(64)),
-    )
-    .unwrap();
-    std::fs::set_permissions(&built_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_candidate(&built_bin, &"b".repeat(64));
 
     let payload = json!({"expectedFingerprint": expected_fp});
     let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
@@ -174,12 +157,7 @@ fn reload_selects_matching_target_release_when_manager_current_is_stale() {
 
     // Once target/release/tofu-manager matches expectedFingerprint, reload
     // must pick it instead of failing 409 on the stale manager-current.
-    std::fs::write(
-        &built_bin,
-        format!("#!/bin/sh\nprintf '%s\\n' '{expected_fp}'\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&built_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_candidate(&built_bin, &expected_fp);
 
     let (status, accepted) = server.reload("test", payload.as_object().unwrap(), "test");
     assert_eq!(status, 202, "{accepted}");
@@ -191,13 +169,55 @@ fn reload_selects_matching_target_release_when_manager_current_is_stale() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Write `content` to `path` as a `0700` executable — from a CHILD process.
+///
+/// Not `std::fs::write`. This test binary is multi-threaded, and while one
+/// thread holds a descriptor open for writing, another thread's `clone`
+/// inherits that descriptor (`ETXTBSY` race under parallel load).
+fn write_executable(path: &Path, content: &str) {
+    use std::io::Write as _;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#"cat > "$1" && chmod 700 "$1""#)
+        .arg("sh")
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "could not write {path:?} as an executable"
+    );
+}
+
+/// Write an executable `tofu-manager` stand-in whose `source-fingerprint`
+/// probe CANNOT RUN: `execve` fails because the interpreter its shebang
+/// names does not exist. Deterministic — no load, no timing, no retry.
+fn write_unprobeable_candidate(path: &Path) {
+    write_executable(
+        path,
+        &format!(
+            "#!/nonexistent/tofu-cannot-run-{}-interpreter\nprintf '%s\\n' '{f}'\n",
+            std::process::id(),
+            f = "f".repeat(64)
+        ),
+    );
+}
+
 /// Write an executable `tofu-manager` stand-in that reports `fingerprint`
 /// for `source-fingerprint` — the one verb the reload ladder asks.
 fn write_candidate(path: &Path, fingerprint: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{fingerprint}'\n")).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_executable(
+        path,
+        &format!("#!/bin/sh\nprintf '%s\\n' '{fingerprint}'\n"),
+    );
 }
 
 /// A release host: it may never re-exec a `target/debug` image.
@@ -434,6 +454,129 @@ fn a_generation_no_candidate_reports_is_refused_by_name() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The ladder's three states, each pinned by a probe that cannot be argued
+/// with: an ANSWERED match, an ANSWERED non-match, and a probe that could
+/// not run. Only the middle one may ever be read as absent.
+#[test]
+fn only_a_probed_non_match_is_an_absence() {
+    let root = scratch_server("reload-probe-states");
+    let generation = "a".repeat(64);
+    let other = "b".repeat(64);
+    let published = root.join("data/releases/manager-current/tofu-manager");
+
+    // (a) probed: this is the candidate.
+    write_candidate(&published, &generation);
+    let selected = select_reload_candidate(&root, Some(&generation), None, RELEASE_HOST);
+    assert_eq!(selected.selected(), Some(published.as_path()));
+    assert!(selected.refusal().is_none());
+
+    // (b) probed: there is no candidate — the rung answered with another
+    // generation, and every rung was actually measured, so this IS absence.
+    let absent = select_reload_candidate(&root, Some(&other), None, RELEASE_HOST);
+    let absent = absent.refusal().expect("no candidate reports it");
+    assert_eq!(absent.kind, ReloadRefusalKind::NoCandidate);
+    assert!(absent.is_absence());
+    assert!(absent.unprobed.is_empty(), "{}", absent.reason);
+    assert_eq!(
+        absent.reason,
+        format!("reload-refused: no published candidate for generation {other}")
+    );
+
+    // (c) I could not probe. Same directory layout, same request, only the
+    // candidate's ability to RUN differs — and the verdict is not absence.
+    write_unprobeable_candidate(&published);
+    let unknown = select_reload_candidate(&root, Some(&other), None, RELEASE_HOST);
+    let unknown = unknown
+        .refusal()
+        .expect("a failed probe is not a selection");
+    assert_eq!(unknown.kind, ReloadRefusalKind::Unprobed);
+    assert_eq!(unknown.kind.as_str(), "unprobed");
+    assert!(!unknown.is_absence(), "{}", unknown.reason);
+    assert_eq!(unknown.unprobed.len(), 1, "{}", unknown.reason);
+    assert_eq!(unknown.unprobed[0].path, published.to_string_lossy());
+    assert!(
+        unknown
+            .reason
+            .contains(&published.to_string_lossy().into_owned()),
+        "the unknown must name the path it could not measure: {}",
+        unknown.reason
+    );
+    assert!(
+        !unknown.reason.contains("no published candidate"),
+        "a failed probe may never be worded as an absence: {}",
+        unknown.reason
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A rung the ladder could not measure does not outrank a rung that
+/// ANSWERED: a candidate reporting the generation is still the image to
+/// re-exec, and the failed probe is not a reason to refuse it.
+#[test]
+fn a_probe_that_could_not_run_does_not_hide_the_candidate_that_answered() {
+    let root = scratch_server("reload-unprobed-beside-match");
+    let generation = "d".repeat(64);
+    write_unprobeable_candidate(&root.join("data/releases/manager-current/tofu-manager"));
+    let release = root.join("target/release/tofu-manager");
+    write_candidate(&release, &generation);
+    let selection = select_reload_candidate(&root, Some(&generation), None, RELEASE_HOST);
+    assert_eq!(selection.selected(), Some(release.as_path()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Nothing at a rung is a definite fact (`stat`), not a failed measurement:
+/// a ladder of paths that hold no executable file is a real absence, which
+/// is what keeps the `200` "already serving" no-op working.
+#[test]
+fn a_rung_with_no_executable_file_is_an_absence_never_an_unknown() {
+    let root = scratch_server("reload-rung-empty");
+    let not_executable = root.join("target/release/tofu-manager");
+    std::fs::create_dir_all(not_executable.parent().unwrap()).unwrap();
+    std::fs::write(&not_executable, b"a build that was never given +x").unwrap();
+    let generation = "e".repeat(64);
+    let selection = select_reload_candidate(&root, Some(&generation), None, RELEASE_HOST);
+    let refusal = selection.refusal().expect("nothing here reports it");
+    assert_eq!(refusal.kind, ReloadRefusalKind::NoCandidate);
+    assert!(refusal.is_absence());
+    assert!(refusal.unprobed.is_empty(), "{}", refusal.reason);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A dev-only refusal is not an absence either — it names where the
+/// generation IS — and it still carries the rungs it could not measure, so
+/// its "is built at" sentence is never read as "built only there".
+#[test]
+fn a_dev_only_refusal_names_both_the_place_and_what_it_could_not_probe() {
+    let root = scratch_server("reload-dev-only-unprobed");
+    let generation = "c".repeat(64);
+    write_unprobeable_candidate(&root.join("target/release/tofu-manager"));
+    let debug = root.join("target/debug/tofu-manager");
+    write_candidate(&debug, &generation);
+    let selection = select_reload_candidate(&root, Some(&generation), None, DEV_HOST_NO_OPT_IN);
+    let refusal = selection.refusal().expect("a dev image is not selectable");
+    assert_eq!(refusal.kind, ReloadRefusalKind::DevCandidateOnly);
+    assert!(!refusal.is_absence());
+    assert!(
+        refusal.reason.contains(DEV_RELOAD_OPT_IN_ENV),
+        "{}",
+        refusal.reason
+    );
+    assert!(
+        refusal
+            .reason
+            .contains(&debug.to_string_lossy().into_owned()),
+        "{}",
+        refusal.reason
+    );
+    assert!(
+        refusal.reason.contains("could not probe"),
+        "a rung that was not measured must be named in the sentence: {}",
+        refusal.reason
+    );
+    assert_eq!(refusal.unprobed.len(), 1, "{}", refusal.reason);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// The production wiring: `Server::new` reads the gate from THIS process —
 /// its own `/proc/self/exe` measurement and `TOFU_ALLOW_DEV_RELOAD` — and
 /// `/health` publishes that decision. `cargo test` always runs a debug
@@ -622,6 +765,68 @@ fn a_live_reload_names_its_requester_and_the_image_it_creates_can_too() {
     assert_eq!(inherited["requestedBy"], json!("ctl_ensure"));
     assert_eq!(inherited["prevSha"], json!(serving_sha));
     assert_eq!(inherited["candidateSha256"], json!(release_sha));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A probe that COULD NOT RUN is not a candidate that does not exist.
+#[test]
+fn a_reload_whose_candidate_probe_cannot_run_reports_unknown_never_absent() {
+    let root = scratch_server("reload-unprobed");
+    let serving = root.join("target/debug/tofu-manager");
+    write_candidate(&serving, &"b".repeat(64));
+    let server = server_with(&root, &serving, RELEASE_HOST);
+    let release = root.join("target/release/tofu-manager");
+    write_unprobeable_candidate(&release);
+    let release_path = release.to_string_lossy().into_owned();
+
+    let payload = json!({"expectedFingerprint": server.source_fingerprint});
+    let (status, reply) = server.reload("test", payload.as_object().unwrap(), "tofu-ctl");
+    assert_ne!(
+        status, 200,
+        "a probe that could not run may not read as 'there is nothing to do': {reply}"
+    );
+    assert_eq!(status, 409, "{reply}");
+    assert_eq!(reply["reloading"], json!(false));
+    assert_eq!(reply["refusal"]["kind"], json!("unprobed"), "{reply}");
+    let reason = reply["refusal"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("reload-refused: ") && reason.contains(&release_path),
+        "the refusal must name the candidate it could not probe: {reason}"
+    );
+    assert!(
+        !reason.contains("no published candidate"),
+        "a failed probe may never be worded as an absence: {reason}"
+    );
+    assert_eq!(
+        reply["refusal"]["unprobed"][0]["path"],
+        json!(release_path),
+        "{reply}"
+    );
+    assert!(
+        !reply["refusal"]["unprobed"][0]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "the unknown must say what went wrong: {reply}"
+    );
+    assert!(
+        server.reload_request().is_none(),
+        "nothing was reloaded, so nothing may be attributed"
+    );
+
+    // The same fact stays readable afterwards on `/health`, so a prover sees
+    // it without reading logs.
+    let health = health_of(&server);
+    assert_eq!(
+        health["reload"]["lastRefusal"]["kind"],
+        json!("unprobed"),
+        "{health}"
+    );
+    assert_eq!(
+        health["reload"]["lastRefusal"]["unprobed"][0]["path"],
+        json!(release_path),
+        "{health}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -1395,7 +1395,7 @@ impl ConversationSse {
         let cancellation = Arc::clone(&self.watch_cancellation);
         let interval = self.config.heartbeat_interval;
         let backoff = self.config.watch_backoff;
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             let mut cursor = Value::Null;
             while !stop.load(Ordering::Acquire) {
                 let deadline_unix_ms = now_unix_ms().saturating_add(
@@ -1411,7 +1411,7 @@ impl ConversationSse {
                 } else {
                     let store_clone = Arc::clone(&store);
                     let cancel_clone = Arc::clone(&cancellation);
-                    tokio::task::spawn_blocking(move || {
+                    crate::spawn_blocking(move || {
                         store_clone.conversation_watch(
                             req_cursor,
                             deadline_unix_ms,
@@ -1488,7 +1488,7 @@ impl ConversationSse {
 
         let sse = Arc::clone(self);
         let disconnect_task = Arc::clone(&disconnect);
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             sse.run_multiplexed_batch(
                 parsed.streams,
                 user_id,
@@ -1609,7 +1609,7 @@ impl ConversationSse {
         let delivered_cursor = parsed
             .supplied_cursor
             .unwrap_or_else(|| stream_start_cursor(&parsed.conversation_id, user_id));
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             let _close_guard =
                 SubscriptionCloseGuard::new(Arc::clone(&subscription), "generator_closed");
             let _ = sse
@@ -1709,7 +1709,7 @@ impl ConversationSse {
         if !immediate_closed.is_empty() {
             let tx_closed = tx.clone();
             let disconnect_closed = Arc::clone(&disconnect);
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 for (frame_mode, closed) in immediate_closed {
                     if disconnect_closed.is_cancelled() {
                         break;
@@ -1768,7 +1768,7 @@ impl ConversationSse {
             let sse = Arc::clone(&self);
             let tx = tx.clone();
             let disconnect = Arc::clone(&disconnect);
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 sse.run_multiplexed_stream_with_initial(
                     item.index,
                     item.stream,
@@ -1825,7 +1825,7 @@ impl ConversationSse {
         let store = Arc::clone(&self.store);
         let requests_owned = requests.to_vec();
         let meta_owned = meta.to_vec();
-        match tokio::task::spawn_blocking(move || {
+        match crate::spawn_blocking(move || {
             let raw_results = store.changes_batch(&requests_owned, None);
             let mut pages = Vec::with_capacity(requests_owned.len());
             for (raw_result, (conv_id, after)) in raw_results.into_iter().zip(meta_owned.iter()) {
@@ -2214,7 +2214,7 @@ impl ConversationSse {
         let store = Arc::clone(&self.store);
         let after_clone = after.clone();
         let conv_id = conversation_id.to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let stored = store.changes(&request, cancellation.as_deref())?;
             let Some(stored) = stored else {
                 return Ok(None);

@@ -423,7 +423,7 @@ async fn legacy_snapshot(config: &Path, owner: i64, tenant: &str) -> Option<Valu
     let fallback = personal_owner(owner);
     let config = config.to_path_buf();
     let tenant = tenant.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let codex_home = std::env::var("CODEX_HOME").ok();
         let home_dir =
             std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
@@ -457,7 +457,7 @@ async fn desktop_reference(
     let personal = personal_owner(owner)?;
     let config = config.to_owned();
     let tenant = tenant.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         read_desktop_codex_reference(&config, owner, &tenant, Some(personal))
     })
     .await

@@ -224,7 +224,7 @@ pub(super) async fn write_watchdog_heartbeat_async(
 ) {
     let logs_dir = routes.logs_dir();
     let schedule = schedule.to_owned();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         write_watchdog_heartbeat_in_dir(logs_dir, owner_id, schedule, enabled);
     })
     .await;

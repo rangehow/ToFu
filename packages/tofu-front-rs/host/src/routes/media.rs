@@ -451,7 +451,7 @@ pub(crate) async fn delete_knowledge_document_and_files(
         }
     }
     let data_dir = routes.data_dir().to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         if is_safe_basename(&stored_name) {
             let _ = super::knowledge_source::unlink_original(&data_dir, owner_id, &stored_name);
         }
@@ -503,7 +503,7 @@ pub(crate) async fn handle(
             }
             let uploads_dir = routes.uploads_dir();
             let data = file_part.data;
-            let stored = tokio::task::spawn_blocking(move || {
+            let stored = crate::spawn_blocking(move || {
                 store_archive_blocking(&uploads_dir, &filename, &data)
             })
             .await;
@@ -591,7 +591,7 @@ pub(crate) async fn handle(
             let stored_name = doc.get("stored_name").and_then(Value::as_str).unwrap_or("");
             let data_dir = routes.data_dir().to_path_buf();
             let stored_name = stored_name.to_owned();
-            let file = match tokio::task::spawn_blocking(move || {
+            let file = match crate::spawn_blocking(move || {
                 open_document_source(&data_dir, owner_id, &stored_name)
             })
             .await
@@ -754,7 +754,7 @@ pub(crate) async fn handle(
             }
             let reg_path = routes.data_dir().join("video_analysis.json");
             let vid_clone = video_id.clone();
-            let rec: Option<Map<String, Value>> = tokio::task::spawn_blocking(move || {
+            let rec: Option<Map<String, Value>> = crate::spawn_blocking(move || {
                 let text = std::fs::read_to_string(&reg_path).ok()?;
                 let Value::Object(reg) = serde_json::from_str::<Value>(&text).ok()? else {
                     return None;

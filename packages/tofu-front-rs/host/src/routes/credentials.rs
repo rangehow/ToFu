@@ -224,7 +224,7 @@ async fn handle_list_vault_credentials(
         .parent()
         .and_then(|p| p.parent())
         .map(|p| p.join(".secrets"));
-    let result = tokio::task::spawn_blocking(move || -> Option<Vec<Value>> {
+    let result = crate::spawn_blocking(move || -> Option<Vec<Value>> {
         let entries_map: Map<String, Value> = match std::fs::read_to_string(&vault_path) {
             Ok(text) => {
                 let parsed: Value = serde_json::from_str(&text).ok()?;
@@ -330,10 +330,9 @@ async fn handle_set_vault_credential(
         );
     }
     let config_dir = routes.config_dir();
-    let res = tokio::task::spawn_blocking(move || {
-        vault_set_entry(&config_dir, &name, &value, note.as_deref())
-    })
-    .await;
+    let res =
+        crate::spawn_blocking(move || vault_set_entry(&config_dir, &name, &value, note.as_deref()))
+            .await;
     match res {
         Ok(Ok(meta)) => v4_json_response(
             method,
@@ -363,8 +362,7 @@ async fn handle_delete_vault_credential(
     }
     let config_dir = routes.config_dir();
     let owned_name = name.to_owned();
-    let res =
-        tokio::task::spawn_blocking(move || vault_delete_entry(&config_dir, &owned_name)).await;
+    let res = crate::spawn_blocking(move || vault_delete_entry(&config_dir, &owned_name)).await;
     match res {
         Ok(Ok(true)) => {
             v4_json_response(method, StatusCode::OK, &json!({ "name": name }), request_id)
@@ -401,7 +399,7 @@ async fn handle_reveal_vault_credential(
     }
     let config_dir = routes.config_dir();
     let lookup_name = normalized.clone();
-    let res = tokio::task::spawn_blocking(move || vault_get_entry(&config_dir, &lookup_name)).await;
+    let res = crate::spawn_blocking(move || vault_get_entry(&config_dir, &lookup_name)).await;
     match res {
         Ok(Ok(Some(value))) => v4_json_response(
             method,

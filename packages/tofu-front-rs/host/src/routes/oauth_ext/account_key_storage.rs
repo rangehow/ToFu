@@ -53,7 +53,7 @@ pub(super) async fn publish(
     let config_dir = routes.config_dir();
     let payload = secret_payload(key);
     let seal_ref = reference.to_owned();
-    let Ok(Ok(ciphertext)) = tokio::task::spawn_blocking(move || {
+    let Ok(Ok(ciphertext)) = crate::spawn_blocking(move || {
         seal_bound_secret(
             &config_dir,
             &payload,

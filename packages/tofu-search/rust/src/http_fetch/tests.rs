@@ -396,7 +396,10 @@ async fn exact_official_record_finishes_before_unresponsive_general_engines() {
     let runtime = SearchRuntime::with_transport(
         config,
         Arc::new(JournalFixture {
-            client: Client::builder().no_proxy().build().unwrap(),
+            client: {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                Client::builder().no_proxy().build().unwrap()
+            },
             endpoint,
         }),
     )

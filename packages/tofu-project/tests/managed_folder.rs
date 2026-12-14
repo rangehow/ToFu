@@ -15,22 +15,126 @@ use tofu_project::landing_verification::lv_check_revision_prep_rust;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// The nearest Git repository that contains `path`, if any.
+///
+/// This is the same ancestor `.git` walk the product performs before it refuses
+/// a project root as `inside_other_repository`.
+fn enclosing_repository(path: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Scratch bases a fixture may create a project root under, best first.
+///
+/// The configured temp directory (`$TMPDIR`, else `/tmp`) comes first, then the
+/// conventional Unix scratch roots, then the parents of whatever repositories
+/// enclose those — every parent of a repository root is outside it. Candidates
+/// are ordered only; whether a base is usable is decided per fixture, because
+/// usability is writability plus the repository question below.
+fn scratch_bases() -> Vec<PathBuf> {
+    let mut candidates = vec![
+        std::env::temp_dir(),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/tmp"),
+    ];
+    for candidate in candidates.clone() {
+        let mut enclosing = enclosing_repository(&candidate);
+        while let Some(repository) = enclosing {
+            let Some(parent) = repository.parent().map(Path::to_path_buf) else {
+                break;
+            };
+            candidates.push(parent.clone());
+            enclosing = enclosing_repository(&parent);
+        }
+    }
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !bases.contains(&candidate) && candidate.is_dir() {
+            bases.push(candidate);
+        }
+    }
+    bases
+}
+
+/// Name of the running test, for diagnostics a passing run would otherwise
+/// swallow.
+fn current_test_name() -> String {
+    std::thread::current()
+        .name()
+        .unwrap_or("<unnamed test>")
+        .to_owned()
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
+    /// A scratch folder under the configured temp directory.
+    ///
+    /// Enough for tests that Git-initialize the folder themselves before the
+    /// product inspects it: the folder is its own repository root by then, so
+    /// the temp directory may sit inside a checkout.
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "tofu-managed-folder-{}-{nonce}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
+        let path = unique_path(&std::env::temp_dir());
         fs::create_dir(&path).unwrap();
         Self(path)
     }
+
+    /// A scratch folder whose project root lies outside every Git work tree.
+    ///
+    /// `prepare-folder` prepares whole folders only and therefore refuses a
+    /// project root that is a subdirectory of an enclosing repository
+    /// (`inside_other_repository`, see `mr_validate_repo_layout`). That refusal
+    /// is correct product behaviour and stays, so a fixture that asks the
+    /// product to prepare an *unversioned* folder needs a base that no Git work
+    /// tree contains — which the configured temp directory is not when it sits
+    /// inside a checkout (for example a `TMPDIR` under the repository's own
+    /// `data/scratch`).
+    ///
+    /// `None` reports that this process has no writable base outside every work
+    /// tree at all — every writable path it has is inside a checkout, where the
+    /// product refuses to prepare any folder — instead of asserting an
+    /// impossible precondition.
+    fn outside_repository() -> Option<Self> {
+        let mut unusable = Vec::new();
+        for base in scratch_bases() {
+            if let Some(repository) = enclosing_repository(&base) {
+                unusable.push(format!(
+                    "{} is inside the Git repository {}",
+                    base.display(),
+                    repository.display()
+                ));
+                continue;
+            }
+            let path = unique_path(&base);
+            match fs::create_dir(&path) {
+                Ok(()) => return Some(Self(path)),
+                Err(error) => unusable.push(format!("{}: {error}", path.display())),
+            }
+        }
+        eprintln!(
+            "SKIPPED (host_only) {}: no writable scratch base outside every Git work tree ({}); \
+             Tofu prepares only whole folders and refuses a project root that is a subdirectory of \
+             an enclosing repository (inside_other_repository)",
+            current_test_name(),
+            unusable.join("; ")
+        );
+        None
+    }
+}
+
+fn unique_path(base: &Path) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    base.join(format!(
+        "tofu-managed-folder-{}-{nonce}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ))
 }
 
 impl Drop for Fixture {
@@ -122,7 +226,9 @@ fn revision_preflight_accepts_native_checkout_and_refuses_dirty_bytes() {
 
 #[test]
 fn preview_and_apply_preserve_files_and_record_only_the_declared_baseline() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::outside_repository() else {
+        return;
+    };
     let root = fixture.0.join("project");
     fs::create_dir_all(root.join("reference")).unwrap();
     fs::write(root.join("README.md"), b"original\n").unwrap();
@@ -180,7 +286,9 @@ fn preview_and_apply_preserve_files_and_record_only_the_declared_baseline() {
 
 #[test]
 fn preserves_existing_history_and_requires_an_explicit_nested_project_decision() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::outside_repository() else {
+        return;
+    };
     let root = fixture.0.join("container");
     fs::create_dir_all(root.join("child")).unwrap();
     fs::write(root.join("child/Cargo.toml"), b"[workspace]\n").unwrap();
@@ -194,7 +302,13 @@ fn preserves_existing_history_and_requires_an_explicit_nested_project_decision()
     assert_eq!(accepted["shared"], serde_json::json!(["child"]));
     let enclosed = prepare(&root.join("child"), &["--apply"]);
     assert!(!enclosed.status.success());
-    assert!(String::from_utf8_lossy(&enclosed.stderr).contains("inside_other_repository"));
+    let enclosed_stderr = String::from_utf8_lossy(&enclosed.stderr);
+    assert!(
+        enclosed_stderr.contains("inside_other_repository")
+            && enclosed_stderr.contains("is a subdirectory of the Git repository")
+            && enclosed_stderr.contains("never changes an enclosing repository"),
+        "unexpected refusal for a folder inside the prepared repository: {enclosed_stderr}"
+    );
     assert!(!root.join("child/.git").exists());
 
     let ordinary = fixture.0.join("ordinary");
@@ -225,9 +339,57 @@ fn preserves_existing_history_and_requires_an_explicit_nested_project_decision()
     assert!(!ordinary.join("AGENTS.md").exists());
 }
 
+/// The refusal this suite works around must keep firing for a genuinely
+/// enclosed folder: only the fixture's scratch base moved outside every Git
+/// work tree, the product still prepares whole folders only.
+#[test]
+fn a_folder_inside_an_enclosing_repository_is_still_refused_by_name() {
+    let fixture = Fixture::new();
+    let enclosing = fixture.0.join("enclosing");
+    fs::create_dir(&enclosing).unwrap();
+    git(&enclosing, &["init", "--quiet"]);
+    fs::write(enclosing.join("README.md"), b"enclosing project\n").unwrap();
+    git(&enclosing, &["add", "README.md"]);
+    git(
+        &enclosing,
+        &[
+            "-c",
+            "user.email=native-fixture@example.invalid",
+            "-c",
+            "user.name=Native Fixture",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "enclosing repository",
+        ],
+    );
+    let nested = enclosing.join("nested/unversioned");
+    fs::create_dir_all(&nested).unwrap();
+    let refused = prepare(&nested, &["--apply"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let expected = format!(
+        "Project root {} is a subdirectory of the Git repository {}; Tofu prepares only whole \
+         folders and never changes an enclosing repository.",
+        nested.canonicalize().unwrap().display(),
+        enclosing.canonicalize().unwrap().display(),
+    );
+    assert!(
+        stderr.contains(&expected),
+        "the enclosing-repository refusal must name both folders; expected {expected:?} in \
+         {stderr}"
+    );
+    assert!(stderr.contains("\"code\":\"inside_other_repository\""));
+    assert!(!nested.join(".git").exists());
+    assert!(!nested.join("AGENTS.md").exists());
+}
+
 #[test]
 fn cancellation_and_concurrent_git_initialization_preserve_the_project() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::outside_repository() else {
+        return;
+    };
     let root = &fixture.0;
     fs::write(root.join("notes.txt"), b"keep me\n").unwrap();
     let options = ManagedFolderOptions {
@@ -413,7 +575,9 @@ fn unborn_adoption_resumes_after_installing_the_index_before_creating_the_ref() 
 
 #[test]
 fn managed_policy_grows_without_committing_shared_or_ignored_files() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::outside_repository() else {
+        return;
+    };
     let root = &fixture.0;
     fs::write(root.join("notes.txt"), b"tracked project content\n").unwrap();
     fs::create_dir(root.join("reference")).unwrap();
@@ -486,7 +650,9 @@ fn managed_policy_grows_without_committing_shared_or_ignored_files() {
 
 #[test]
 fn managed_policy_and_working_input_recover_the_same_revision_together() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::outside_repository() else {
+        return;
+    };
     let root = &fixture.0;
     fs::write(root.join("notes.txt"), b"old working input\n").unwrap();
     let original = checked(prepare(root, &["--apply"]));
@@ -552,7 +718,9 @@ fn managed_policy_and_working_input_recover_the_same_revision_together() {
 
 #[test]
 fn managed_refresh_records_working_input_and_keeps_separate_staged_bytes() {
-    let fixture = Fixture::new();
+    let Some(fixture) = Fixture::outside_repository() else {
+        return;
+    };
     let root = &fixture.0;
     fs::write(root.join("notes.txt"), b"initial\n").unwrap();
     let original = checked(prepare(root, &["--apply"]));

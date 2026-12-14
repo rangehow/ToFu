@@ -235,7 +235,7 @@ pub(super) async fn handle_env_list(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -343,7 +343,7 @@ pub(super) async fn handle_env_put(
     let skill_ref = query_param(query, "skill_ref").filter(|s| !s.is_empty());
     let data_dir = routes.data_dir();
     let sid_check = skill_id.to_owned();
-    let Some(skill_found) = tokio::task::spawn_blocking(move || {
+    let Some(skill_found) = crate::spawn_blocking(move || {
         find_skill(
             &data_dir,
             &sid_check,
@@ -424,7 +424,7 @@ pub(super) async fn handle_env_put(
         Internal(String),
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let norm_sid = norm_skill_id_for_vault(&sid);
         let entry_name = format!(
             "skill.u{owner_user_id}.{norm_sid}.{}",
@@ -500,7 +500,7 @@ pub(super) async fn handle_env_delete(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let Some(found) = find_skill(
             &data_dir,
             &sid,

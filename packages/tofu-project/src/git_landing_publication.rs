@@ -9,6 +9,9 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use tofu_contracts::assignment_publication::DeliveryMode;
 
+use crate::landing_ops_core::{
+    cl_land_command, cl_target_write_denial, TargetWriteDenial, CANNOT_WRITE_TARGET_CHECKOUT,
+};
 use crate::landing_source_pin::{self, SourcePin};
 
 #[path = "git_landing_publication/assignment.rs"]
@@ -550,6 +553,44 @@ fn after(step: &Value) -> Value {
         Some("delete") => json!({"kind": "missing", "data_b64": "", "executable": false}),
         _ => step["current"].clone(),
     }
+}
+
+/// Refuse a landing whose only unavoidable write — the target checkout's
+/// working tree — is outside the write ruleset this process was granted. It runs
+/// before the merge commit, the index lock and the recovery record, so the
+/// refusal leaves the checkout exactly as it was and names both the boundary and
+/// the command a caller outside that ruleset runs.
+fn cannot_write_target_checkout(
+    top: &str,
+    denial: &TargetWriteDenial,
+    branch: &str,
+    branch_ref: &str,
+    target: &str,
+    tip: &str,
+) -> Value {
+    let command = cl_land_command(branch, Path::new(top));
+    let mut refused = refused_json(
+        &format!(
+            "{CANNOT_WRITE_TARGET_CHECKOUT}: {}. Landing has to create, replace or remove entries \
+             in that directory, so it stops here instead of failing halfway through the file set.",
+            denial.detail()
+        ),
+        vec![denial.dir.display().to_string()],
+        &format!(
+            "Run `{command}` from a process whose write ruleset includes {top} (a project \
+             conversation, not a worker sandbox); it lands {branch_ref} at tip {tip} into {target}. \
+             This refusal mutated nothing, so there is nothing to recover: no merge commit, index \
+             byte, working file or record changed."
+        ),
+    );
+    refused["refusal"] = Value::from(CANNOT_WRITE_TARGET_CHECKOUT);
+    refused["branch"] = Value::from(branch);
+    refused["branchRef"] = Value::from(branch_ref);
+    refused["tip"] = Value::from(tip);
+    refused["target"] = Value::from(target);
+    refused["targetCheckout"] = Value::from(top);
+    refused["privilegedCommand"] = Value::from(command);
+    refused
 }
 
 fn conflicts(paths: Vec<String>) -> Value {
@@ -1535,6 +1576,17 @@ fn publish_verified(
     let target = string(&preflight, "branch_ref")?;
     let source = string(&preflight, "source")?;
     let file_mode = preflight["file_mode"] == true;
+    // The label every subsequent report names: the queued intent's branch, else
+    // the source label the preflight resolved.
+    let label = match mode {
+        PublicationMode::Queued { branch, .. } => branch.to_owned(),
+        _ => string(&preflight, "label")?.to_owned(),
+    };
+    // `prepare` only plans; every other mode writes the target working tree.
+    let publishes_tree = matches!(
+        mode,
+        PublicationMode::Publish | PublicationMode::Queued { .. } | PublicationMode::Resolve(_)
+    );
     let auto_replan = matches!(
         mode,
         PublicationMode::Publish | PublicationMode::Queued { .. }
@@ -1580,6 +1632,17 @@ fn publish_verified(
                 Vec::new(),
                 "",
             ));
+        }
+        // The merge and the index all live under the checkout's `.git`, which a
+        // worker write ruleset grants; the working tree does not. Prove the plan
+        // can be applied there before anything is committed or locked.
+        if publishes_tree && !changed_paths.is_empty() {
+            if let Some(denial) = cl_target_write_denial(Path::new(&top), &changed_paths) {
+                let tip = cl_rev(Path::new(&top), source, env)?;
+                return Ok(cannot_write_target_checkout(
+                    &top, &denial, &label, source, target, &tip,
+                ));
+            }
         }
         let families = gi_affected_families(&changed_paths);
         let verify_family = |family: &str| -> (ProjectResult<()>, &'static str) {
@@ -1806,14 +1869,7 @@ fn publish_verified(
             tree,
             head,
             source,
-            &format!(
-                "Merge '{}' into '{}'",
-                match mode {
-                    PublicationMode::Queued { branch, .. } => branch,
-                    _ => string(&preflight, "label")?,
-                },
-                string(&preflight, "target")?
-            ),
+            &format!("Merge '{}' into '{}'", label, string(&preflight, "target")?),
             env,
         )?;
 
@@ -2808,19 +2864,33 @@ mod tests {
         let index_before = fs::read(&index).unwrap();
 
         fs::set_permissions(top.join("readonly"), fs::Permissions::from_mode(0o500)).unwrap();
-        let failure = land(top, "topic", &env);
+        let refusal = land(top, "topic", &env);
         fs::set_permissions(top.join("readonly"), fs::Permissions::from_mode(0o700)).unwrap();
 
-        let error = failure.expect_err("a read-only directory must refuse the working-file write");
-        // The failure names what happened and what the reader must not do next.
-        assert!(
-            error.to_string().contains("aborted-before-mutation"),
-            "the failure must name the pre-mutation outcome: {error}"
+        // The refusal is a report, not a raw errno from the middle of the file
+        // set: it types the boundary, names the directory it cannot write and
+        // says there is nothing to recover.
+        let receipt = refusal.expect("a read-only directory must refuse the landing");
+        assert_eq!(receipt["status"], json!("refused"), "{receipt}");
+        assert_eq!(
+            receipt["refusal"],
+            json!("cannot-write-target-checkout"),
+            "the failure names the boundary it hit: {receipt}"
+        );
+        assert_eq!(receipt["branch"], json!("topic"), "{receipt}");
+        assert_eq!(
+            receipt["paths"],
+            json!([top.join("readonly").display().to_string()]),
+            "the failure names the directory it cannot write: {receipt}"
         );
         assert!(
-            error.to_string().contains("needs no recovery"),
-            "the failure must say that no recovery is needed: {error}"
+            receipt["advice"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nothing to recover"),
+            "the failure must say that no recovery is needed: {receipt}"
         );
+        let error = receipt.to_string();
         assert_eq!(cl_rev(top, "refs/heads/main", &env).unwrap(), head_before);
         assert_eq!(
             fs::read(&index).unwrap(),

@@ -63,7 +63,7 @@ let backgroundConversationActivity = new Map();
 
   function _mountDock() {
     if (_disposed || !_dockBundle) return;
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : '';
     const input = runtimeScope.ConversationTurnRead?.latest?.(
       convId, turn => ['human', 'critic', 'virtual_user'].includes(turn.actor), 'main',
     );
@@ -74,7 +74,7 @@ let backgroundConversationActivity = new Map();
 
   function _readDockAgentItems() {
     if (_disposed) return [];
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : '';
     const conv = getConvById(convId);
     const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
     const swarms = summarizeBackgroundActivity(_last, convId).swarms;
@@ -95,7 +95,7 @@ let backgroundConversationActivity = new Map();
 
   function _updateDock() {
     if (_disposed) return;
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : '';
     const conv = getConvById(convId);
     // Temporary retained rendering ports; remove when swarm cards migrate.
     const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
@@ -205,7 +205,7 @@ let backgroundConversationActivity = new Map();
   /* ── Snapshot → chip ──────────────────────────────────────────── */
 
   function _summarize(data) {
-    const convId = typeof activeConvId !== 'undefined' ? activeConvId : null;
+    const convId = typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : null;
     // Agents live in the right dock; the composer retains command visibility.
     const summary = summarizeBackgroundActivity(data, convId);
     return { ...summary, swarms: [], agentsActive: 0, agentsRunning: 0, agentsQueued: 0 };
@@ -446,10 +446,15 @@ let backgroundConversationActivity = new Map();
   }
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
+  runtimeScope._updateBackgroundActivityImpl = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
   runtimeScope._refreshSwarmDock = _updateDock;
   runtimeScope.readDockAgentItems = _readDockAgentItems;
   runtimeScope.readDockBackgroundCommands = (convId) => summarizeBackgroundActivity(_last, convId).commands;
+  runtimeScope.sidebarBackgroundActivityFor = (convId) => (
+    sidebarBackgroundActivity(backgroundConversationActivity.get(convId), (key, _fallback, vars) => t(key, vars))
+  );
+  runtimeScope._backgroundActivityEvidenceChangedImpl = createBackgroundActivityEvidenceObserver();
 
   // Render/mount only: commits and the rail track pass never start reads.
   runtimeScope.renderBackgroundAgents = _updateDock;
@@ -490,9 +495,7 @@ let backgroundConversationActivity = new Map();
     backgroundConversationActivity = new Map();
   }
 
-  if (typeof retainedCompositionLifecycle !== 'undefined') {
-    retainedCompositionLifecycle.add(_dispose);
-  }
+  runtimeScope._registerCompositionCleanup?.(_dispose);
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', _onVisibilityChange);
     if (document.readyState === 'loading') {

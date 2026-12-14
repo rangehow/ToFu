@@ -294,20 +294,23 @@ export function findStreamingPrefixEnd(
 }
 
 /**
- * Incremental prefix boundary for a tight single-level unordered list
- * (`- `, `* `, or `+ ` at column 0 with no blank lines, nested blocks,
- * raw block HTML, display math, or reference-capable brackets).
- * Returns the exact marker and byte offset of the last sealed list item
- * (an item immediately followed by another item with the same marker that
- * cannot become a thematic break), or null when `text` is not a tight
- * single-level unordered list with a sealed prefix.
+ * Incremental prefix boundary for a tight single-level unordered or ordered list
+ * (`- `, `* `, `+ `, or `1. ` / `1) ` at column 0 with no blank lines, nested
+ * blocks, raw block HTML, display math, or reference-capable brackets).
+ * Returns the list tag, canonical continuation marker, optional `<ol start>`,
+ * and byte offset of the last sealed list item (an item immediately followed by
+ * another item with the same delimiter that cannot become a thematic break), or
+ * null when `text` is not a tight single-level list with a sealed prefix.
  */
 export interface StreamingTightListSplit {
+  readonly listTag: 'ul' | 'ol';
   readonly marker: string;
+  readonly start?: number;
   readonly settledEnd: number;
 }
 
 const UNORDERED_ITEM_MARKER_RE = /^([-*+]) /;
+const ORDERED_ITEM_MARKER_RE = /^(\d{1,9})([.)]) /;
 const NESTED_BLOCK_START_RE = /^(?:[ \t]|#{1,6}(?:[ \t]|$)|>|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})/;
 
 export function findStreamingTightListSplit(
@@ -327,9 +330,15 @@ export function findStreamingTightListSplit(
       break;
     }
   }
-  const firstMatch = UNORDERED_ITEM_MARKER_RE.exec(text.slice(offset, offset + 2));
-  if (!firstMatch) return null;
-  const marker = `${firstMatch[1]} `;
+  const firstSlice = text.slice(offset, offset + 12);
+  const unorderedMatch = UNORDERED_ITEM_MARKER_RE.exec(firstSlice);
+  const orderedMatch = unorderedMatch ? null : ORDERED_ITEM_MARKER_RE.exec(firstSlice);
+  if (!unorderedMatch && !orderedMatch) return null;
+
+  const listTag: 'ul' | 'ol' = unorderedMatch ? 'ul' : 'ol';
+  const orderedDelimiter = orderedMatch ? orderedMatch[2] : '';
+  const marker = unorderedMatch ? `${unorderedMatch[1]} ` : `1${orderedDelimiter} `;
+  const start = orderedMatch ? Number(orderedMatch[1]) : undefined;
   const escapeRawHtml = Boolean(options?.escapeRawHtml);
   let itemCount = 0;
   let prevLineEnd = offset;
@@ -346,8 +355,15 @@ export function findStreamingTightListSplit(
       }
     }
     if (!line.trim()) return null;
-    if (!line.startsWith(marker) || THEMATIC_BREAK_RE.test(line)) return null;
-    const body = line.slice(2);
+    let body: string;
+    if (listTag === 'ul') {
+      if (!line.startsWith(marker) || THEMATIC_BREAK_RE.test(line)) return null;
+      body = line.slice(2);
+    } else {
+      const m = ORDERED_ITEM_MARKER_RE.exec(line);
+      if (!m || m[2] !== orderedDelimiter) return null;
+      body = line.slice(m[0].length);
+    }
     if (NESTED_BLOCK_START_RE.test(body)) return null;
     const stripped = stripInlineCodeSpans(body);
     if (updateDisplayMathState(stripped, '') !== '') return null;
@@ -364,7 +380,49 @@ export function findStreamingTightListSplit(
     prevLineEnd = newline + 1;
     offset = prevLineEnd;
   }
-  return settledEnd > 0 ? { marker, settledEnd } : null;
+  return settledEnd > 0 ? { listTag, marker, start, settledEnd } : null;
+}
+
+/**
+ * Incremental detector for a trailing open fenced code block (column-0 fence of
+ * 3+ backticks or tildes followed by an optional clean language info token, `\n`,
+ * and unclosed body with no `\r` or NUL bytes). Lets streaming Markdown append
+ * escaped code tokens in O(delta) without re-running parser + sanitizer + scratch DOM.
+ */
+export interface StreamingOpenFence {
+  readonly fenceHeaderRaw: string;
+  readonly fenceChar: '`' | '~';
+  readonly fenceLen: number;
+  readonly lang: string;
+  readonly body: string;
+}
+
+const OPEN_FENCE_LINE_RE = /^(`{3,}|~{3,})[ \t]*([\w+-]*)[ \t]*$/;
+
+export function findStreamingOpenFence(text: string): StreamingOpenFence | null {
+  if (!text || text.includes('\r') || text.includes('\u0000')) return null;
+  let offset = 0;
+  while (offset < text.length && text.charCodeAt(offset) === 10) offset += 1;
+  if (offset >= text.length) return null;
+  const firstChar = text.charCodeAt(offset);
+  if (firstChar !== 96 && firstChar !== 126) return null;
+  const headerNl = text.indexOf('\n', offset);
+  if (headerNl < 0) return null;
+  const headerLine = text.slice(offset, headerNl);
+  const match = OPEN_FENCE_LINE_RE.exec(headerLine);
+  if (!match) return null;
+  const fenceRun = match[1];
+  const fenceChar = fenceRun[0] as '`' | '~';
+  const fenceLen = fenceRun.length;
+  const lang = match[2] || '';
+  const bodyStart = headerNl + 1;
+  return {
+    fenceHeaderRaw: text.slice(0, bodyStart),
+    fenceChar,
+    fenceLen,
+    lang,
+    body: text.slice(bodyStart),
+  };
 }
 
 export interface StreamingPrefixSnapshot {

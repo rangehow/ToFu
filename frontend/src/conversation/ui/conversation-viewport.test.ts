@@ -99,7 +99,7 @@ it('keeps following when the clamp of a pinned tail scrolls before the resize is
   f.clamp(200);
   expect(f.port.following).toBe(true);
   expect(f.viewport.scrollTop).toBe(800);
-  f.grow(); f.port.followLatest?.(f.root, { force: false });
+  f.grow(); f.port.followLatest?.(f.root, { force: false }); f.flush();
   expect(f.viewport.scrollTop).toBe(1000);
   // Leaving the physical bottom remains reader intent.
   f.userScroll(700);
@@ -395,4 +395,65 @@ it('uses native instant scrollTo without mutating viewport inline style when ava
   expect(scrollCalls).toEqual([{ top: 1200, behavior: 'instant' }]);
   expect(styleWrites).toBe(0);
   expect(f.viewport.scrollTop).toBe(1000);
+});
+
+it('defers scrollHeight/clientHeight reads during streaming followLatest({ force: false }) until post-layout flush', () => {
+  const viewport = document.createElement('div');
+  const root = document.createElement('div');
+  viewport.append(root);
+  document.body.append(viewport);
+  let scrollHeight = 1000;
+  const clientHeight = 200;
+  let scrollTop = 0;
+  let scrollHeightReads = 0;
+  let clientHeightReads = 0;
+  Object.defineProperty(viewport, 'scrollHeight', {
+    configurable: true,
+    get: () => { scrollHeightReads += 1; return scrollHeight; },
+  });
+  Object.defineProperty(viewport, 'clientHeight', {
+    configurable: true,
+    get: () => { clientHeightReads += 1; return clientHeight; },
+  });
+  Object.defineProperty(viewport, 'scrollTop', {
+    configurable: true,
+    get: () => scrollTop,
+    set: (value: number) => {
+      scrollTop = Math.max(0, Math.min(Math.max(0, scrollHeight - clientHeight), value));
+    },
+  });
+  const frames: Array<() => void> = [];
+  const port = createConversationViewportPort(viewport, {
+    scheduleAfterLayout: (cb) => { frames.push(cb); return () => {}; },
+  });
+  cleanups.push(() => { port.dispose?.(); viewport.remove(); });
+  const flush = () => { while (frames.length) frames.shift()!(); };
+
+  port.followLatest?.(root, { force: true });
+  flush();
+  expect(viewport.scrollTop).toBe(800);
+
+  // Streaming growth: followLatest({ force: false }) must NOT trigger a sync layout read.
+  scrollHeight = 1200;
+  scrollHeightReads = 0;
+  clientHeightReads = 0;
+  const snap = port.capture(root);
+  port.restore(root, snap);
+  port.followLatest?.(root, { force: false });
+  expect(scrollHeightReads).toBe(0);
+  expect(clientHeightReads).toBe(0);
+  expect(viewport.scrollTop).toBe(800);
+
+  // One post-layout flush pins to the new bottom.
+  flush();
+  expect(viewport.scrollTop).toBe(1000);
+  expect(scrollHeightReads).toBe(1);
+  expect(clientHeightReads).toBe(1);
+
+  // Explicit force: true still pins immediately.
+  scrollHeight = 1400;
+  scrollHeightReads = 0;
+  port.followLatest?.(root, { force: true });
+  expect(viewport.scrollTop).toBe(1200);
+  expect(scrollHeightReads).toBeGreaterThan(0);
 });

@@ -17,7 +17,7 @@ pub(crate) enum Frame {
 struct Framer {
     line: String,
     line_has_content: bool,
-    data_lines: Vec<String>,
+    data_buf: String,
     saw_data_field: bool,
     event_bytes: usize,
     discard_event: bool,
@@ -28,7 +28,7 @@ impl Framer {
     fn reset_event(&mut self) {
         self.line.clear();
         self.line_has_content = false;
-        self.data_lines.clear();
+        self.data_buf.clear();
         self.saw_data_field = false;
         self.event_bytes = 0;
         self.discard_event = false;
@@ -41,7 +41,7 @@ impl Framer {
         self.frames.push(Frame::Issue);
         self.discard_event = true;
         self.line.clear();
-        self.data_lines.clear();
+        self.data_buf.clear();
         self.saw_data_field = false;
     }
 
@@ -61,7 +61,8 @@ impl Framer {
         self.line.push_str(text);
     }
 
-    fn parse_field(&mut self, line: &str) {
+    fn parse_current_line(&mut self) {
+        let line = self.line.as_str();
         if line.is_empty() || line.starts_with(':') {
             return;
         }
@@ -70,14 +71,16 @@ impl Framer {
             None => (line, ""),
         };
         if field == "data" {
+            if self.saw_data_field {
+                self.data_buf.push('\n');
+            }
             self.saw_data_field = true;
-            self.data_lines.push(value.to_owned());
+            self.data_buf.push_str(value);
         }
     }
 
     fn finish_line(&mut self) {
         let line_was_empty = !self.line_has_content;
-        let line = std::mem::take(&mut self.line);
         self.line_has_content = false;
         if !line_was_empty {
             if !self.discard_event {
@@ -85,17 +88,19 @@ impl Framer {
                 if self.event_bytes > MAX_SSE_EVENT_BYTES {
                     self.mark_oversized();
                 } else {
-                    self.parse_field(&line);
+                    self.parse_current_line();
                 }
             }
+            self.line.clear();
             return;
         }
+        self.line.clear();
         if self.discard_event {
             self.reset_event();
             return;
         }
         if self.saw_data_field {
-            let data = self.data_lines.join("\n");
+            let data = std::mem::take(&mut self.data_buf);
             self.frames.push(Frame::Event(data));
         }
         self.reset_event();
@@ -165,22 +170,37 @@ impl IncrementalFramer {
             self.started = true;
             text = text.strip_prefix('\u{feff}').unwrap_or(text);
         }
-        let mut segment_start = 0;
-        for (index, ch) in text.char_indices() {
-            if self.swallow_lf {
-                self.swallow_lf = false;
-                if ch == '\n' {
-                    segment_start = index + 1;
-                    continue;
+        let bytes = text.as_bytes();
+        let mut segment_start = 0usize;
+        let mut index = 0usize;
+        if self.swallow_lf && !bytes.is_empty() {
+            self.swallow_lf = false;
+            if bytes[0] == b'\n' {
+                segment_start = 1;
+                index = 1;
+            }
+        }
+        while let Some(rel) = bytes[index..]
+            .iter()
+            .position(|&b| b == b'\r' || b == b'\n')
+        {
+            let pos = index + rel;
+            let b = bytes[pos];
+            self.framer.append(&text[segment_start..pos]);
+            self.framer.finish_line();
+            if b == b'\r' {
+                if pos + 1 < bytes.len() {
+                    if bytes[pos + 1] == b'\n' {
+                        index = pos + 2;
+                        segment_start = index;
+                        continue;
+                    }
+                } else {
+                    self.swallow_lf = true;
                 }
             }
-            if ch != '\r' && ch != '\n' {
-                continue;
-            }
-            self.framer.append(&text[segment_start..index]);
-            self.framer.finish_line();
-            segment_start = index + 1;
-            self.swallow_lf = ch == '\r';
+            index = pos + 1;
+            segment_start = index;
         }
         self.framer.append(&text[segment_start..]);
     }

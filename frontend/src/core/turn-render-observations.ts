@@ -12,9 +12,9 @@ import type {
   ConversationSyncApi,
 } from '../api/conversation-sync.generated';
 import { entityRecordValues } from './entity-record';
-import {
-  createTurnPerceptionRecorder,
-  type PerceptionAttemptIdentity,
+import type {
+  PerceptionAttemptIdentity,
+  TurnPerceptionRecorder,
 } from './perception-recorder';
 import type { TurnState } from './turn-state';
 
@@ -58,25 +58,52 @@ export function createTurnRenderObservations(
   const receiptKey = (conversationId: string, turnId: string): string =>
     `${conversationId}\u0000${turnId}`;
 
-  const perceptionRecorder = createTurnPerceptionRecorder({
-    api: options.api,
-    clientId: options.streamClientId,
-    getTurnMountToken: options.getTurnMountToken,
-    isRendered(conversationId, identity) {
-      const turn = renderedTurns.get(identity.turnId);
-      const current = authority.readState(conversationId)?.turnsById[identity.turnId];
-      // Evaluate O(1) identity/state checks before isTurnMounted(), which
-      // invokes checkVisibility() and forces synchronous style/layout.
-      return renderedConversationId === conversationId
-        && authority.isActive(conversationId)
-        && renderedHealthSignature === healthSignature(conversationId)
-        && turn?.attemptId === identity.attemptId
-        && turn?.projectionRevision === identity.projectionRevision
-        && current?.currentAttemptId === identity.attemptId
-        && Number(current?.projectionRevision) === identity.projectionRevision
-        && Boolean(options.isTurnMounted?.(conversationId, identity.turnId));
-    },
-  });
+  let perceptionRecorder: TurnPerceptionRecorder | null = null;
+  let perceptionRecorderPromise: Promise<TurnPerceptionRecorder> | null = null;
+  const pendingPerceptionOps: Array<(recorder: TurnPerceptionRecorder) => void> = [];
+  const ensurePerceptionRecorder = (): Promise<TurnPerceptionRecorder> => {
+    if (perceptionRecorder) return Promise.resolve(perceptionRecorder);
+    if (!perceptionRecorderPromise) {
+      perceptionRecorderPromise = import('./perception-recorder').then(({ createTurnPerceptionRecorder }) => {
+        const instance = createTurnPerceptionRecorder({
+          api: options.api,
+          clientId: options.streamClientId,
+          getTurnMountToken: options.getTurnMountToken,
+          isRendered(conversationId, identity) {
+            const turn = renderedTurns.get(identity.turnId);
+            const current = authority.readState(conversationId)?.turnsById[identity.turnId];
+            // Evaluate O(1) identity/state checks before isTurnMounted(), which
+            // invokes checkVisibility() and forces synchronous style/layout.
+            return renderedConversationId === conversationId
+              && authority.isActive(conversationId)
+              && renderedHealthSignature === healthSignature(conversationId)
+              && turn?.attemptId === identity.attemptId
+              && turn?.projectionRevision === identity.projectionRevision
+              && current?.currentAttemptId === identity.attemptId
+              && Number(current?.projectionRevision) === identity.projectionRevision
+              && Boolean(options.isTurnMounted?.(conversationId, identity.turnId));
+          },
+        });
+        perceptionRecorder = instance;
+        const queued = pendingPerceptionOps.splice(0, pendingPerceptionOps.length);
+        for (const op of queued) op(instance);
+        return instance;
+      }).catch((error: unknown) => {
+        perceptionRecorderPromise = null;
+        pendingPerceptionOps.length = 0;
+        throw error;
+      });
+    }
+    return perceptionRecorderPromise;
+  };
+  const withPerceptionRecorder = (op: (recorder: TurnPerceptionRecorder) => void): void => {
+    if (perceptionRecorder) {
+      op(perceptionRecorder);
+      return;
+    }
+    pendingPerceptionOps.push(op);
+    void ensurePerceptionRecorder().catch(() => {});
+  };
 
   const perceptionIdentity = (
     conversationId: string,
@@ -140,13 +167,13 @@ export function createTurnRenderObservations(
       if (!authority.isActive(conversationId)
           || state.conversationId !== conversationId) return;
       if (renderedConversationId && renderedConversationId !== conversationId) {
-        perceptionRecorder.invalidateRenderedConversation(renderedConversationId);
+        perceptionRecorder?.invalidateRenderedConversation(renderedConversationId);
       }
       const mountedIds = new Set(mountedTurnIds.slice(-128));
       for (const [turnId, previous] of renderedTurns) {
         if (!mountedIds.has(turnId)
             || previous.mountToken !== options.getTurnMountToken?.(conversationId, turnId)) {
-          perceptionRecorder.invalidateRenderedTurn(conversationId, previous);
+          perceptionRecorder?.invalidateRenderedTurn(conversationId, previous);
         }
       }
       renderedConversationId = conversationId;
@@ -170,27 +197,34 @@ export function createTurnRenderObservations(
         const received = receivedEvents.get(receiptKey(conversationId, turnId));
         const matches = received?.attemptId === identity.attemptId
           && received?.revision === identity.projectionRevision;
-        perceptionRecorder.observeAttemptEvent({
+        const observedEvent = {
           conversationId, ...identity,
-          type: settled ? 'terminal_settlement' : 'projection_updated',
+          type: (settled ? 'terminal_settlement' : 'projection_updated') as 'terminal_settlement' | 'projection_updated',
           payload: { phase },
-        }, matches ? received?.receivedAt : undefined,
-        matches ? received?.publishedAt : undefined);
+        };
+        const recvAt = matches ? received?.receivedAt : undefined;
+        const pubAt = matches ? received?.publishedAt : undefined;
+        withPerceptionRecorder((recorder) => {
+          recorder.observeAttemptEvent(observedEvent, recvAt, pubAt);
+        });
       }
       const health = authority.readHealth(conversationId);
-      if (health) perceptionRecorder.observeHealth(
-        conversationId, health, perceptionIdentity(conversationId),
-      );
+      if (health) {
+        const currentIdentity = perceptionIdentity(conversationId);
+        withPerceptionRecorder((recorder) => {
+          recorder.observeHealth(conversationId, health, currentIdentity);
+        });
+      }
     },
     invalidateConversation(conversationId: string): void {
-      perceptionRecorder.invalidateRenderedConversation(conversationId);
+      perceptionRecorder?.invalidateRenderedConversation(conversationId);
       clearRenderedConversation(conversationId);
     },
     // Revoke paint evidence before the host disposes DOM. The host callback
     // may re-enter the runtime; receipt disposal follows that callback.
     clearRenderedConversation,
     disposeConversation(conversationId: string): void {
-      perceptionRecorder.disposeConversation(conversationId);
+      perceptionRecorder?.disposeConversation(conversationId);
       for (const key of receivedEvents.keys()) {
         if (key.startsWith(`${conversationId}\u0000`)) receivedEvents.delete(key);
       }

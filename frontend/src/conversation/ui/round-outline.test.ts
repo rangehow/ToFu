@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { RoundOutline } from './round-outline';
 import type { ConversationTurnViewModel, ToolBlockViewModel } from '../presentation/conversation-view-model';
 import { selectConversationViewModel } from '../presentation/conversation-view-model';
@@ -269,4 +269,71 @@ it('counts live programs as they run and keeps the reader choice through settlem
     expect(head.getAttribute('aria-expanded')).toBe('true');
     expect(folded(container)).toEqual([]);
   } finally { surface.dispose(); container.remove(); }
+});
+
+it('memoizes RoundOutline.completeBlock so unchanged historical tool rows run 0 querySelector calls across streaming frames', () => {
+  const host = document.createElement('div');
+  const outline = new RoundOutline(host, translate);
+  const count = 100;
+  const blocks: ToolBlockViewModel[] = Array.from({ length: count }, (_, i) => ({
+    kind: 'tool',
+    blockId: `tool-${i}`,
+    identitySource: 'contract',
+    source: {},
+    toolCallId: `call-${i}`,
+    name: 'read_file',
+    input: { path: `src/file_${i}.ts` },
+    result: { status: i === count - 1 ? 'running' : 'done', content: 'ok' },
+    round: { toolName: 'read_file', status: i === count - 1 ? 'running' : 'done' },
+  }));
+  const nodes = blocks.map((b) => {
+    const el = document.createElement('section');
+    el.dataset.blockId = b.blockId;
+    el.innerHTML = `<details><summary class="ptool-result-header"><span class="ptool-text">${b.name}</span></summary></details>`;
+    host.append(el);
+    return el;
+  });
+
+  // Initial commit populates summaries and caches each mounted tool row.
+  const turn1 = { role: 'assistant', blocks } as unknown as ConversationTurnViewModel;
+  outline.update(turn1, blocks);
+  blocks.forEach((b, i) => {
+    outline.patchBlock(nodes[i], b);
+    outline.completeBlock(nodes[i], b);
+  });
+
+  // Spy on querySelector across all 99 settled historical tool nodes.
+  const spies = nodes.slice(0, count - 1).map((n) => vi.spyOn(n, 'querySelector'));
+
+  // Simulate 5 streaming commits where only the last block changes while the 99 historical blocks stay identical.
+  for (let frame = 0; frame < 5; frame += 1) {
+    const nextBlocks = blocks.slice();
+    nextBlocks[count - 1] = {
+      ...blocks[count - 1],
+      result: { status: frame === 4 ? 'done' : 'running', content: `chunk-${frame}` },
+      round: { toolName: 'read_file', status: frame === 4 ? 'done' : 'running' },
+    };
+    const nextTurn = { role: 'assistant', blocks: nextBlocks } as unknown as ConversationTurnViewModel;
+    outline.update(nextTurn, nextBlocks);
+    nextBlocks.forEach((b, i) => {
+      outline.patchBlock(nodes[i], b);
+      outline.completeBlock(nodes[i], b);
+    });
+  }
+
+  const totalHistoricalQueries = spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+  expect(totalHistoricalQueries).toBe(0);
+
+  // Verify cache invalidates cleanly when a historical row transitions state (e.g. error arrives).
+  const updatedBlocks = blocks.slice();
+  updatedBlocks[0] = {
+    ...blocks[0],
+    result: { status: 'error', content: 'boom' },
+    round: { toolName: 'read_file', status: 'error' },
+  };
+  outline.update({ role: 'assistant', blocks: updatedBlocks } as unknown as ConversationTurnViewModel, updatedBlocks);
+  outline.patchBlock(nodes[0], updatedBlocks[0]);
+  outline.completeBlock(nodes[0], updatedBlocks[0]);
+  expect(spies[0].mock.calls.length).toBeGreaterThan(0);
+  expect(nodes[0].querySelector<HTMLElement>('.conversation-action-state')?.dataset.state).toBe('attention');
 });

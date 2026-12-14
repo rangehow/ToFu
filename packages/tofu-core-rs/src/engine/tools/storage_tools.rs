@@ -38,6 +38,8 @@ use crate::engine::types::ToolRun;
 pub const MEMORY_NAMESPACE: &str = "owner_memory_v1";
 /// Owner-scoped `record.*` namespace for shared subagent artifacts.
 pub const ARTIFACT_NAMESPACE: &str = "subagent_artifact_v1";
+/// Durable `record.*` namespace for search blocklist settings (`update_search_settings`).
+pub const SEARCH_SETTINGS_NAMESPACE: &str = "search_settings_v1";
 
 const ALLOWED_TASK_TYPES: [&str; 3] = ["command", "prompt", "agent"];
 const TOOL_UPDATABLE_SCHEDULE_FIELDS: [&str; 6] = [
@@ -761,11 +763,19 @@ pub fn tool_knowledge_list(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let sort = args
+    let raw_sort = args
         .get("sort")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("updated");
+        .filter(|s| !s.is_empty())
+        .unwrap_or("updated_desc");
+    let sort = match raw_sort {
+        "updated" => "updated_desc",
+        "created" => "created_desc",
+        "name" => "name_asc",
+        "size" => "size_desc",
+        other => other,
+    };
     let payload = json!({
         "user_id": ctx.owner_user_id,
         "page": page,
@@ -3229,4 +3239,269 @@ pub fn tool_read_tool_artifact_shim(
         },
         Err(err) => storage_err_run("read_tool_artifact", err),
     }
+}
+
+/// Server-wide search source blocklist (`update_search_settings`).
+/// Validates entries via `tofu_search_native::safety::valid_blocklist_entry`, persists
+/// via storage (`record.put`), and hot-reloads `fetch_quality_settings` on disk when bound.
+pub fn tool_update_search_settings(
+    ctx: &StorageToolContext<'_>,
+    settings_file: Option<&Path>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+
+    let block_domain = args
+        .get("block_domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let unblock_domain = args
+        .get("unblock_domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let get_payload = json!({
+        "namespace": SEARCH_SETTINGS_NAMESPACE,
+        "key": "fetch_skip_domains",
+    });
+    let existing_row = match ctx
+        .client
+        .query("record.get", get_payload.as_object(), None, None)
+    {
+        Ok(row) => row,
+        Err(err) => return storage_err_run("update_search_settings.get", err),
+    };
+    let expected_version = existing_row.get("version").and_then(Value::as_u64);
+    let mut domains: Vec<String> = existing_row
+        .pointer("/value/fetch_skip_domains")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Merge any pre-existing settings file rules if storage is empty.
+    if domains.is_empty() {
+        if let Some(path) = settings_file {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(parsed) = tofu_search_native::json_lite::parse(&raw) {
+                    domains = tofu_search_native::host_search::saved_fetch_skip_domains(
+                        parsed.get("search"),
+                    );
+                }
+            }
+        }
+    }
+
+    if block_domain.is_none() && unblock_domain.is_none() {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "action": "read",
+                "applied": [],
+                "rejected": [],
+                "fetch_skip_domains": domains,
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    let mut applied: Vec<Value> = Vec::new();
+    let mut rejected: Vec<Value> = Vec::new();
+    let mut changed = false;
+
+    if let Some(entry) = block_domain {
+        if !tofu_search_native::safety::valid_blocklist_entry(entry) {
+            let reason = tofu_search_native::safety::blocklist_entry_error(entry)
+                .unwrap_or_else(|| "invalid blocklist source rule".to_owned());
+            rejected.push(json!({"op": "block_domain", "value": entry, "reason": reason}));
+        } else if domains
+            .iter()
+            .any(|existing| tofu_search_native::safety::same_blocklist_entry(existing, entry))
+        {
+            applied
+                .push(json!({"op": "block_domain", "value": entry, "status": "already_blocked"}));
+        } else {
+            domains.push(entry.to_owned());
+            changed = true;
+            applied.push(json!({"op": "block_domain", "value": entry, "status": "blocked"}));
+        }
+    }
+
+    if let Some(entry) = unblock_domain {
+        if !tofu_search_native::safety::valid_blocklist_entry(entry) {
+            let reason = tofu_search_native::safety::blocklist_entry_error(entry)
+                .unwrap_or_else(|| "invalid blocklist source rule".to_owned());
+            rejected.push(json!({"op": "unblock_domain", "value": entry, "reason": reason}));
+        } else {
+            let before = domains.len();
+            domains.retain(|existing| {
+                !tofu_search_native::safety::same_blocklist_entry(existing, entry)
+            });
+            if domains.len() < before {
+                changed = true;
+                applied
+                    .push(json!({"op": "unblock_domain", "value": entry, "status": "unblocked"}));
+            } else {
+                rejected.push(json!({
+                    "op": "unblock_domain",
+                    "value": entry,
+                    "reason": "source rule was not in the blocklist",
+                }));
+            }
+        }
+    }
+
+    if changed {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut put_payload = json!({
+            "namespace": SEARCH_SETTINGS_NAMESPACE,
+            "key": "fetch_skip_domains",
+            "value": {
+                "fetch_skip_domains": domains,
+                "updated_at_ms": now_ms,
+                "updated_by_user_id": ctx.owner_user_id,
+            },
+        });
+        if let Some(ver) = expected_version {
+            put_payload["expected_version"] = json!(ver);
+        }
+        let cmd_id = ctx.cmd_id("search-settings-put");
+        if let Err(err) =
+            ctx.client
+                .command("record.put", put_payload.as_object(), Some(&cmd_id), None)
+        {
+            return storage_err_run("update_search_settings.put", err);
+        }
+
+        // Hot-reload settings file on disk if configured so web_fetch/web_search see it immediately.
+        if let Some(path) = settings_file {
+            let mut root_obj = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let search_entry = root_obj
+                .entry("search".to_owned())
+                .or_insert_with(|| json!({}));
+            if !search_entry.is_object() {
+                *search_entry = json!({});
+            }
+            if let Some(sobj) = search_entry.as_object_mut() {
+                sobj.insert("fetch_skip_domains".into(), json!(domains));
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(root_obj)) {
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
+    }
+
+    let ok = rejected.is_empty();
+    ToolRun::Finished {
+        output: json!({
+            "ok": ok,
+            "changed": changed,
+            "applied": applied,
+            "rejected": rejected,
+            "fetch_skip_domains": domains,
+        })
+        .to_string(),
+        is_error: !ok && applied.is_empty(),
+    }
+}
+
+/// Persist a validated & chunked knowledge document produced by `knowledge_upsert`
+/// into owner-scoped storage (`knowledge.document.create`) so `knowledge_search`
+/// and `knowledge_get` can query it immediately.
+pub fn persist_knowledge_document_upsert(
+    ctx: &StorageToolContext<'_>,
+    prepared: &Value,
+    scope: &str,
+) -> Result<Value, StorageError> {
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let doc_id = prepared["id"].as_str().unwrap_or("kb_doc");
+    let sha256 = prepared["sha256"].as_str().unwrap_or("");
+    let name = prepared["name"].as_str().unwrap_or("note.md");
+    let kind = prepared["kind"].as_str().unwrap_or("text");
+    let size_bytes = prepared["size_bytes"].as_u64().unwrap_or(0);
+    let text_chars = prepared["text_chars"].as_u64().unwrap_or(0);
+    let raw_chunks = prepared["chunks"].as_array().cloned().unwrap_or_default();
+    let mut storage_chunks = Vec::with_capacity(raw_chunks.len());
+    for (idx, chunk) in raw_chunks.iter().enumerate() {
+        let content = chunk
+            .get("content")
+            .or_else(|| chunk.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let section = chunk.get("section").and_then(Value::as_str).unwrap_or("");
+        let location = chunk.get("location").and_then(Value::as_str).unwrap_or("");
+        let search_text = chunk
+            .get("search_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(content);
+        storage_chunks.push(json!({
+            "ordinal": idx,
+            "section": section,
+            "location": location,
+            "content": content,
+            "search_text": search_text,
+            "assets": [],
+        }));
+    }
+    let stored_name = format!("{doc_id}.txt");
+    let payload = json!({
+        "user_id": ctx.owner_user_id,
+        "document_id": doc_id,
+        "document": {
+            "id": doc_id,
+            "sha256": sha256,
+            "name": name,
+            "stored_name": stored_name,
+            "kind": kind,
+            "size_bytes": size_bytes,
+            "method": "knowledge_upsert",
+            "warnings_json": "[]",
+            "text_chars": text_chars,
+            "chunk_count": storage_chunks.len(),
+            "pages": 0,
+            "scope": scope,
+            "media_metadata_json": "{}",
+            "created_at": now_s,
+            "updated_at": now_s,
+            "chunks": storage_chunks,
+            "assets": [],
+        }
+    });
+    let cmd_id = ctx.cmd_id("knowledge-upsert");
+    ctx.client.command(
+        "knowledge.document.create",
+        payload.as_object(),
+        Some(&cmd_id),
+        None,
+    )
 }

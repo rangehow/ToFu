@@ -648,6 +648,30 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
             "additionalProperties": false
         }),
     );
+    add(
+        "integration_submit",
+        "Save and submit a verified checkpoint of this execution into the integration landing queue.",
+        json!({
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "What changed and how it was verified."},
+                "branch": {"type": "string", "description": "Optional explicit branch to submit when running from the integration checkout."}
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        }),
+    );
+    add(
+        "update_search_settings",
+        "SERVER-WIDE source blocklist for web_search listings, fetch_url, and browser navigation. No arguments reads the current blocklist; block_domain/unblock_domain add or remove one validated source rule.",
+        json!({
+            "type": "object",
+            "properties": {
+                "block_domain": {"type": "string", "description": "Source rule to refuse, e.g. www.example.com:8443/private."},
+                "unblock_domain": {"type": "string", "description": "Blocked source rule to remove."}
+            }
+        }),
+    );
 
     // ── Checklist, memory, artifacts, ledger, scheduler, human guidance ──────
     add(
@@ -1910,13 +1934,125 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "motion_video_env_check",
-        "Check local FFmpeg, FFprobe, Blender, and Node availability for video production.",
-        json!({"type": "object", "properties": {}}),
+        "Check local FFmpeg, FFprobe, HyperFrames, Chromium, Blender, and Node availability for video production.",
+        json!({
+            "type": "object",
+            "properties": {
+                "install": {"type": "boolean"}
+            }
+        }),
     );
     add(
         "motion_video_storyboard_check",
-        "Validate a motion video storyboard JSON against pacing, duration, and shot recipe contracts.",
-        json!({"type": "object", "properties": {"path": {"type": "string"}, "storyboard": {"type": "object"}}}),
+        "Validate a scenes.json storyboard against its SRT transcript (or standalone storyboard JSON) for pacing, duration, contiguity, timeline contract, and shot recipes.",
+        json!({
+            "type": "object",
+            "properties": {
+                "srt_path": {"type": "string", "description": "Path to the SRT transcript (project-relative)."},
+                "scenes_path": {"type": "string", "description": "Path to scenes.json list of {id, start, end, text, visual?}."},
+                "tolerance": {"type": "number", "description": "Coverage tolerance in seconds (default 0.1)."},
+                "path": {"type": "string"},
+                "storyboard": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "motion_video_check",
+        "Run static composition lint, text-fidelity, and continuity gates on a scene or whole-film project_dir containing index.html.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_dir": {"type": "string", "description": "Scene project dir holding index.html."},
+                "scene": {"type": "object"},
+                "path": {"type": "string"},
+                "storyboard": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "motion_video_render",
+        "Render one scene or continuous whole-film composition dir to MP4 via HyperFrames after static composition and continuity gates pass.",
+        json!({
+            "type": "object",
+            "required": ["project_dir", "output"],
+            "properties": {
+                "project_dir": {"type": "string", "description": "Scene project dir holding index.html."},
+                "output": {"type": "string", "description": "Output MP4 path."},
+                "quality": {"type": "string", "enum": ["draft", "standard", "high"]},
+                "fps": {"type": "integer", "enum": [24, 30, 60]},
+                "timeout": {"type": "integer"}
+            }
+        }),
+    );
+    add(
+        "motion_video_probe",
+        "Probe a media file (ffprobe with ffmpeg fallback) for codec, resolution, fps, duration, and audio-track presence.",
+        json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative media file path."}
+            }
+        }),
+    );
+    add(
+        "motion_video_concat",
+        "Assemble final.mp4 from ordered scene MP4s via lossless stream copy or real FFmpeg xfade transitions with post-probe verification.",
+        json!({
+            "type": "object",
+            "required": ["inputs", "output"],
+            "properties": {
+                "inputs": {"type": "array", "items": {"type": "string"}, "description": "Ordered scene MP4 paths."},
+                "output": {"type": "string", "description": "Output MP4 path."},
+                "timeout": {"type": "integer"},
+                "transitions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["duration_s", "ffmpeg"],
+                        "properties": {
+                            "duration_s": {"type": "number", "minimum": 0, "maximum": 0.8},
+                            "ffmpeg": {
+                                "type": "string",
+                                "enum": ["", "fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright", "slideup", "slidedown"]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    add(
+        "motion_video_narrate",
+        "Plan and synthesize per-scene TTS narration WAVs + alignment manifest from storyboard scenes.json; degrades gracefully (ok=false, degraded=true) when no TTS slot is configured.",
+        json!({
+            "type": "object",
+            "required": ["scenes_path", "out_dir"],
+            "properties": {
+                "scenes_path": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "voice": {"type": "string"},
+                "speed": {"type": "number"},
+                "alignment": {"type": "string", "enum": ["loose", "strict"]},
+                "tail_pad": {"type": "number"}
+            }
+        }),
+    );
+    add(
+        "motion_video_mux",
+        "Mux video with a narration track (loudnorm) or a motion-audio-v1 audio_plan_path (staging licensed local BGM/SFX, ducking, attribution, and post-verification).",
+        json!({
+            "type": "object",
+            "required": ["video", "output"],
+            "properties": {
+                "video": {"type": "string"},
+                "audio": {"type": "string"},
+                "output": {"type": "string"},
+                "loudnorm": {"type": "boolean"},
+                "audio_plan_path": {"type": "string"},
+                "scenes_path": {"type": "string"}
+            }
+        }),
     );
     add(
         "generate_image",
@@ -2101,13 +2237,37 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
         }),
     );
     add(
-        "patch_slides",
-        "Deterministically edit an existing editable PPTX + .pptd.json sidecar in place (text, styles, bounds, charts, tables, shapes, images, add_element, delete, duplicate, notes, page add/duplicate/move/reorder/delete, and undo/redo) and re-export PPTX + pptx_qa with durable version history.",
+        "edit_slides",
+        "Edit one or several pages (<=8) of an editable slide deck (.pptx/.pptd.json or produce_slides task_id), snapshotting the previous version, applying validated edits/theme changes, and re-exporting PPTX + pptx_qa.",
         json!({
             "type": "object",
-            "required": ["path"],
+            "required": ["instruction"],
+            "properties": {
+                "path": {"type": "string", "description": "Workspace-relative path to .pptx or .pptd.json."},
+                "task_id": {"type": "string", "description": "The produce_slides job id (alternative to path)."},
+                "page": {"type": "integer", "minimum": 1, "description": "1-based page number to edit (mutually exclusive with pages)."},
+                "pages": {"type": "array", "maxItems": 8, "items": {"type": "integer", "minimum": 1}, "description": "1-based page numbers for batch edit (<=8)."},
+                "instruction": {"type": "string", "description": "What to change on the target page(s)."},
+                "lang": {"type": "string", "enum": ["zh", "en"]},
+                "title": {"type": "string"},
+                "notes": {"type": "string"},
+                "slide": {"type": "object"},
+                "ops": {"type": "array", "items": {"type": "object"}},
+                "theme_preset": {"type": "string"},
+                "theme_id": {"type": "string"},
+                "colors": {"type": "object"},
+                "fonts": {"type": "object"}
+            }
+        }),
+    );
+    add(
+        "patch_slides",
+        "Deterministically edit an existing editable PPTX + .pptd.json sidecar (or task_id) in place (text, styles, bounds, charts, tables, shapes, images, add_element, delete, duplicate, notes, page add/duplicate/move/reorder/delete, and undo/redo) and re-export PPTX + pptx_qa with durable version history.",
+        json!({
+            "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
+                "task_id": {"type": "string", "description": "The produce_slides job id (alternative to path)."},
                 "page": {"type": "integer", "minimum": 1, "description": "1-based default slide page index for element ops/notes."},
                 "ops": {
                     "type": "array",
@@ -2116,7 +2276,8 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                         "properties": {
                             "op": {"type": "string", "enum": ["add_element", "set_text", "set_style", "set_bounds", "set_chart", "set_table", "set_shape", "set_image", "delete", "duplicate", "swap_image", "set_notes"]},
                             "page": {"type": "integer"},
-                            "target": {"type": "string", "description": "elementId (not required for add_element)."},
+                            "target": {"type": "string", "description": "elementId or role selector (not required for add_element)."},
+                            "field": {"type": "string"},
                             "elementType": {"type": "string", "enum": ["text", "shape", "table", "chart", "image"]},
                             "text": {"type": "string"},
                             "style": {"type": "object"},
@@ -2127,6 +2288,9 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
                             "shape": {"type": "object"},
                             "image": {"type": "object"},
                             "src": {"type": "string"},
+                            "newId": {"type": "string"},
+                            "dx": {"type": "number"},
+                            "dy": {"type": "number"},
                             "notes": {"type": "string"}
                         }
                     }
@@ -2144,32 +2308,69 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "restyle_slides",
-        "Instant zero-LLM deck-wide visual theme/palette/font restyle on an editable PPTX + .pptd.json sidecar; re-exports PPTX + pptx_qa immediately.",
+        "Instant zero-LLM deck-wide visual theme/palette/font restyle on an editable PPTX + .pptd.json sidecar (or task_id/manifest); saves a revert snapshot and re-exports PPTX + pptx_qa immediately.",
         json!({
             "type": "object",
-            "required": ["path"],
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
+                "task_id": {"type": "string", "description": "The produce_slides job id (alternative to path)."},
+                "theme_id": {"type": "string", "description": "Curated theme id alias for theme_preset."},
                 "theme_preset": {
                     "type": "string",
                     "enum": ["editorial_ink", "midnight_tech", "executive_navy", "warm_studio", "academic_slate", "botanical_calm", "minimal_swiss", "obsidian_gold"]
                 },
                 "colors": {"type": "object"},
                 "fonts": {"type": "object"},
-                "theme": {"type": "object"}
+                "theme": {"type": "object"},
+                "manifest": {"type": "object"}
             }
         }),
     );
     add(
         "revert_slides",
-        "Undo, redo, or restore a saved revision snapshot of an editable PPTX deck from its durable .pptd.history/ stack and re-export PPTX + pptx_qa.",
+        "Undo, redo, or restore a saved revision snapshot of an editable PPTX deck (from .pptd.history/ or edit snapshots) by path or task_id and re-export PPTX + pptx_qa.",
         json!({
             "type": "object",
-            "required": ["path"],
             "properties": {
                 "path": {"type": "string", "description": "Workspace-relative path to the .pptx (or .pptd.json) file."},
+                "task_id": {"type": "string", "description": "The produce_slides job id (alternative to path)."},
                 "history_action": {"type": "string", "enum": ["undo", "redo"], "default": "undo"},
-                "version": {"type": "integer", "minimum": 1, "description": "Optional explicit revision number to restore."}
+                "version": {"type": "integer", "minimum": 1, "description": "Optional explicit snapshot version number to restore."}
+            }
+        }),
+    );
+    add(
+        "edit_video",
+        "Edit one scene (rewrite, set_narration, swap_asset) or job-level subtitle style (set_subtitle_style) of a motion video job using pure-Rust revision pipelines.",
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "The produce_video job id."},
+                "job_dir": {"type": "string", "description": "Workspace-relative job directory (alternative to task_id)."},
+                "scene": {"type": "string", "description": "1-based scene number ('2') or scene id ('scene-002')."},
+                "instruction": {"type": "string"},
+                "op": {"type": "string", "enum": ["rewrite", "set_narration", "set_subtitle_style", "swap_asset"]},
+                "style": {"type": "object"},
+                "model": {"type": "string"},
+                "asset_kind": {"type": "string", "enum": ["stock", "generate", "t2v"]},
+                "target": {"type": "string"},
+                "html": {"type": "string"},
+                "audio_path": {"type": "string"},
+                "asset_path": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "revert_video",
+        "Restore one motion video scene composition to a previously captured snapshot version and re-publish the film.",
+        json!({
+            "type": "object",
+            "required": ["scene", "version"],
+            "properties": {
+                "task_id": {"type": "string", "description": "The produce_video job id."},
+                "job_dir": {"type": "string", "description": "Workspace-relative job directory (alternative to task_id)."},
+                "scene": {"type": "string", "description": "1-based scene number ('2') or scene id ('scene-002')."},
+                "version": {"type": "integer", "minimum": 1, "description": "Snapshot version to restore."}
             }
         }),
     );
@@ -2216,27 +2417,189 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "slides_qa",
-        "Inspect an exported PPTX presentation file for slide count, XML integrity, editable sidecar manifest, font/layout issues, and readability.",
+        "Inspect an exported PPTX presentation file for slide count, XML integrity, editable sidecar manifest, review_context projection, font/layout issues, and readability.",
         json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "path": {"type": "string"},
-                "expected_pages": {"type": "integer"}
+                "expected_pages": {"type": "integer"},
+                "page": {"type": "integer", "minimum": 1},
+                "request": {"type": "string"}
             }
         }),
     );
     add(
         "produce_report",
-        "Generate a structured research or analysis report deliverable inside the workspace.",
+        "Generate a structured research or analysis report deliverable inside the workspace (or run a research protocol/manuscript audit when protocol/runs are supplied).",
         json!({
             "type": "object",
-            "required": ["topic"],
             "properties": {
                 "topic": {"type": "string"},
-                "depth": {"type": "string"},
+                "depth": {"type": "string", "enum": ["brief", "standard", "deep"]},
+                "lang": {"type": "string", "enum": ["zh", "en"]},
                 "sources": {"type": "array", "items": {"type": "string"}},
-                "out_path": {"type": "string"}
+                "sections": {"type": "array", "items": {"type": "object"}},
+                "out_path": {"type": "string"},
+                "protocol": {"type": "object"},
+                "runs": {"type": "array", "items": {"type": "object"}},
+                "claims": {"type": "array", "items": {"type": "object"}},
+                "history": {"type": "object"}
+            }
+        }),
+    );
+
+    // ── Academic Paper authoring, verification, citation & layout tools ──────
+    add(
+        "paper_build",
+        "Compile this conversation's LaTeX paper project through the bounded build service and read the verified receipt/diagnostics. Use action='diagnostics' to read the latest retained build without recompiling.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["compile", "diagnostics"]},
+                "source": {"type": "string", "enum": ["overleaf"]},
+                "project_id": {"type": "string", "description": "Selected 24-hex Overleaf project ID."},
+                "mcp_server": {"type": "string", "description": "Connected Overleaf MCP server name."},
+                "main_file": {"type": "string", "description": "Main .tex file inside the paper project."},
+                "path": {"type": "string", "description": "Optional main .tex file or source directory, relative to project root."},
+                "engine": {"type": "string", "enum": ["auto", "pdflatex", "xelatex", "lualatex"]}
+            }
+        }),
+    );
+    add(
+        "paper_check",
+        "Submission-readiness gate for a LaTeX paper: source-level academic QA rules (unreferenced figures, missing graphics, undefined refs/citations, LaTeX syntax) plus PDF-level checks (fonts, image DPI, page count).",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Optional main .tex file or source directory, relative to project root."},
+                "scope": {"type": "string", "enum": ["all", "source", "pdf"]}
+            }
+        }),
+    );
+    add(
+        "paper_citation_audit",
+        "Audit local .bib entries and \\cite keys (duplicates, undefined citations, unused entries, bibliography status) and optionally verify bounded batches against OpenAlex with cursor pagination.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Optional main .tex file or source directory, relative to project root."},
+                "cursor": {"type": "string", "maxLength": 80, "pattern": "^c1:[0-9a-f]{64}:(0|[1-9][0-9]{0,9})$"},
+                "verify_remote": {"type": "boolean"}
+            }
+        }),
+    );
+    add(
+        "paper_cite_search",
+        "Search academic literature (OpenAlex) to find verified works with DOIs, venue, year, citation counts, and retraction flags before inserting citations.",
+        json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "query": {"type": "string", "maxLength": 300},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 25}
+            }
+        }),
+    );
+    add(
+        "paper_cite_insert",
+        "Resolve a work's real BibTeX (by doi, openalex_id, or arxiv), deduplicate and append it to the project's .bib file, and optionally insert \\cite{key} at a unique anchor in a .tex file.",
+        json!({
+            "type": "object",
+            "properties": {
+                "doi": {"type": "string", "maxLength": 256},
+                "openalex_id": {"type": "string", "maxLength": 64},
+                "arxiv": {"type": "string", "maxLength": 64},
+                "key": {"type": "string", "maxLength": 64},
+                "cite_file": {"type": "string", "maxLength": 256},
+                "tex_file": {"type": "string", "maxLength": 256},
+                "anchor": {"type": "string", "maxLength": 300},
+                "anchor_position": {"type": "string", "enum": ["after", "before"]},
+                "path": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "paper_import_arxiv",
+        "Import an arXiv paper's TeX source archive atomically into a fresh arxiv-<id>/ directory inside the workspace without overwriting existing files and discover its main .tex file.",
+        json!({
+            "type": "object",
+            "required": ["arxiv"],
+            "properties": {
+                "arxiv": {"type": "string", "maxLength": 160, "description": "arXiv ID or URL, e.g. 2301.12345 or https://arxiv.org/abs/2301.12345"}
+            }
+        }),
+    );
+    add(
+        "paper_layout",
+        "Report the LaTeX paper's page budget and section-to-page map from SyncTeX (or section outline + PDF page count when SyncTeX is absent). Read-only.",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Optional main .tex file, relative to project root."}
+            }
+        }),
+    );
+    add(
+        "paper_propose_edits",
+        "Propose exact-anchor .tex/.bib search/replace hunks for user review and validate every hunk against current files on disk without applying them.",
+        json!({
+            "type": "object",
+            "required": ["edits"],
+            "properties": {
+                "path": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "search"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "search": {"type": "string"},
+                            "replace": {"type": "string"},
+                            "description": {"type": "string", "maxLength": 200}
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    add(
+        "paper_scaffold",
+        "Generate a LaTeX paper skeleton proposal (main.tex + per-section stubs) as text without writing files to disk.",
+        json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": {"type": "string", "maxLength": 200},
+                "sections": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+                "path": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "paper_review",
+        "Assemble a rigorous peer-review dossier for a paper project (or query venues / finalize review text / classify OpenReview forms).",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "focus": {"type": "string", "maxLength": 500},
+                "action": {"type": "string", "enum": ["venues", "finalize", "classify_openreview", "scaffold"]}
+            }
+        }),
+    );
+    add(
+        "paper_read",
+        "Read project-confined .tex, .bib, or .pdf paper files (extracting PDF text, parsing BibTeX entries, or auditing TeX sections/syntax).",
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "tex_text": {"type": "string"},
+                "bib_text": {"type": "string"}
             }
         }),
     );
@@ -2356,6 +2719,9 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
 
     drop(add);
+    for (name, spec) in super::browser::specifications() {
+        specs.entry(name.to_owned()).or_insert(spec);
+    }
     specs.insert(
         "poll".to_owned(),
         super::command_background::poll_specification(),
@@ -2364,7 +2730,7 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     specs
 }
 
-/// Modeless deliverable tool names available across Academic Papers, Cinema/Video, Slides/PPTX, and Reports.
+/// Modeless deliverable tool names available across Academic Papers, Cinema/Video, Slides/PPTX, Server Browser, and Reports.
 const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "paper_frame",
     "paper_figure",
@@ -2389,12 +2755,21 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "cinema_blender_render",
     "motion_video_env_check",
     "motion_video_storyboard_check",
+    "motion_video_check",
+    "motion_video_render",
+    "motion_video_probe",
+    "motion_video_concat",
+    "motion_video_narrate",
+    "motion_video_mux",
+    "edit_video",
+    "revert_video",
     "generate_image",
     "generate_video",
     "generate_audio_stem",
     "generate_speech",
     "slides_plan",
     "produce_slides",
+    "edit_slides",
     "patch_slides",
     "restyle_slides",
     "revert_slides",
@@ -2402,6 +2777,20 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
     "slides_import",
     "slides_qa",
     "produce_report",
+    "paper_build",
+    "paper_check",
+    "paper_citation_audit",
+    "paper_cite_insert",
+    "paper_cite_search",
+    "paper_import_arxiv",
+    "paper_layout",
+    "paper_propose_edits",
+    "paper_scaffold",
+    "paper_review",
+    "paper_read",
+    "browser_preview_page",
+    "browser_download_url_to_server",
+    "update_search_settings",
 ];
 
 /// Read-only planning, pre-spend budget quoting, and visual/quantitative QA tools
@@ -2417,11 +2806,22 @@ const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
     "slides_import",
     "motion_video_env_check",
     "motion_video_storyboard_check",
+    "motion_video_check",
+    "motion_video_probe",
     "cinema_analyze_reference",
     "cinema_check_clip",
     "cinema_audio_analyze",
     "cinema_cost_quote",
     "cinema_taste_summary",
+    "paper_check",
+    "paper_citation_audit",
+    "paper_cite_search",
+    "paper_layout",
+    "paper_propose_edits",
+    "paper_scaffold",
+    "paper_review",
+    "paper_read",
+    "browser_preview_page",
 ];
 
 /// Return searchable-only deliverable tool schemas:
@@ -2706,7 +3106,11 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if opts.has_git_workspace {
-                    push_unique(specs, catalog, &["integration_checkpoint"]);
+                    push_unique(
+                        specs,
+                        catalog,
+                        &["integration_checkpoint", "integration_submit"],
+                    );
                 }
             }
         }
@@ -2881,6 +3285,7 @@ const PLAN_MODE_BANNED_TOOLS: &[&str] = &[
     "kill",
     "kill_background_command",
     "integration_checkpoint",
+    "integration_submit",
 ];
 
 pub fn tool_namespace_for_name(name: &str) -> String {
@@ -2900,6 +3305,8 @@ pub fn tool_namespace_for_name(name: &str) -> String {
                 | "generate_speech"
                 | "inspect_image"
                 | "inspect_video"
+                | "edit_video"
+                | "revert_video"
         )
     {
         return "cinema".into();
@@ -3276,13 +3683,27 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
             | "kill"
             | "kill_background_command"
             | "integration_checkpoint"
+            | "integration_submit"
             | "produce_slides"
             | "slides_create"
             | "slides_render"
+            | "edit_slides"
             | "patch_slides"
             | "restyle_slides"
             | "revert_slides"
             | "slides_to_video"
+            | "edit_video"
+            | "revert_video"
+            | "motion_video_render"
+            | "motion_video_concat"
+            | "motion_video_narrate"
+            | "motion_video_mux"
+            | "paper_build"
+            | "paper_cite_insert"
+            | "paper_import_arxiv"
+            | "paper_write"
+            | "paper_compile"
+            | "produce_paper"
             | "generate_image"
             | "generate_video"
             | "generate_audio_stem"

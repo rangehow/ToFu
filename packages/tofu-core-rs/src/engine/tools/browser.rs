@@ -1,17 +1,30 @@
 //! Browser tools execute against the live browser owner, with engine-owned
 //! cancellation and exact owner, device, tab and Chrome document targeting.
+use std::collections::BTreeSet;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_browser::access::{
+    browser_tool_requires_write, check_site_scope, devtools_source_url, plan_tool_access_precheck,
+};
 use tofu_browser::bridge::{BridgePort, BrowserBridge, CommandAccess, CommandError, Device};
 use tofu_browser::content::observed_url_str_with_policy;
+use tofu_browser::dispatch::normalize_browser_args;
 use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
+use tofu_browser::pdf_print::{managed_chromium, pdf_print};
+use tofu_storage_client::StorageV2Client;
 
 use super::super::{
     cancel::CancelToken,
     types::{MessageImage, ToolRun},
 };
+use super::fs_ops::resolve_confined_path;
+use super::web::{self, WebToolConfig};
 
 #[derive(Clone)]
 pub struct BrowserTools {
@@ -157,10 +170,87 @@ pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
             "frame_id":{"type":"integer","minimum":0}
         }), json!([])),
         ("browser_close", "Close a tab created for automation on this browser.", json!({}), json!(["tab_id"])),
+        ("browser_close_tab", "Close one or more browser automation tabs by their tab IDs.", json!({
+            "tab_ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Multiple tab IDs to close"}
+        }), json!([])),
+        ("browser_check", "Set a radio/checkbox/switch to an exact state (idempotent), by visible label text (preferred) or CSS selector. Requires a browser write grant.", json!({
+            "text":{"type":"string","description":"Visible label of the control, fuzzy matched."},
+            "selector":{"type":"string","description":"CSS selector of the control (explicit alternative to text)"},
+            "checked":{"type":"boolean","description":"Target state (default true); false unchecks."},
+            "scroll_to":{"type":"boolean","description":"Scroll the control into view first (default: true)"},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!([])),
+        ("browser_devtools", "Use a bounded DevTools Bridge in the user's Chrome: read console and exceptions, await/evaluate expressions, safely expand complex objects, inspect execution contexts, and debug JavaScript.", json!({
+            "action":{"type":"string","enum":["console_read","console_clear","context_list","evaluate","inspect","debug_start","debug_state","debug_stop","breakpoint_set","breakpoint_remove","pause","resume","step_over","step_into","step_out","frame_evaluate","script_source"]},
+            "expression":{"type":"string"},
+            "await_promise":{"type":"boolean"},
+            "observe_ms":{"type":"integer"},
+            "max_depth":{"type":"integer"},
+            "session_ttl_ms":{"type":"integer"},
+            "context_id":{"type":"integer"},
+            "session_id":{"type":"string"},
+            "source_url":{"type":"string"},
+            "line_number":{"type":"integer"},
+            "column_number":{"type":"integer"},
+            "condition":{"type":"string"},
+            "breakpoint_id":{"type":"string"},
+            "call_frame_id":{"type":"string"},
+            "script_id":{"type":"string"},
+            "frame_id":{"type":"integer","minimum":0}
+        }), json!(["action"])),
+        ("browser_get_cookies", "Inspect cookie METADATA in the user's browser, filtered by URL, domain, or name. Values are always redacted and remain inside Chrome.", json!({
+            "url":{"type":"string","description":"URL to get cookies for"},
+            "domain":{"type":"string","description":"Domain to filter cookies"},
+            "name":{"type":"string","description":"Specific cookie name to retrieve"}
+        }), json!([])),
+        ("browser_get_history", "Search the user's browser history. Returns URLs, titles, visit counts and timestamps.", json!({
+            "query":{"type":"string","description":"Search query to filter history entries (empty string = all)"},
+            "max_results":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum results to return (default 100)"}
+        }), json!([])),
+        ("browser_research_page", "Deep-read an exact URL with bounded same-origin traversal, target extraction and coverage.", json!({
+            "url":{"type":"string"},
+            "target":{"type":"object","additionalProperties":false,"properties":{
+                "kind":{"type":"string","enum":["auto","list","article","record"]},
+                "query":{"type":"string","maxLength":512},
+                "fields":{"type":"array","maxItems":12,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64}}
+            }},
+            "mode":{"type":"string","enum":["both","content","analysis"]},
+            "max_scrolls":{"type":"integer","minimum":0,"maximum":8},
+            "max_pages":{"type":"integer","minimum":1,"maximum":5},
+            "pagination":{"type":"string","enum":["auto","links","none"]}
+        }), json!(["url"])),
+        ("browser_site", "Run a native site capability, NOT web search. Omit site to discover; pass site to inspect schemas; add operation/params to execute. Uses the selected logged-in browser.", json!({
+            "site":{"type":"string","maxLength":64},
+            "operation":{"type":"string","maxLength":64},
+            "params":{"type":"object","maxProperties":16}
+        }), json!([])),
+        ("browser_preview_page", "Render one page in a headless browser ON THE SERVER; return screenshot, console, uncaught JS errors, and failed requests. Supply either a project-relative .html path or an HTTP(S) url.", json!({
+            "path":{"type":"string","minLength":1,"description":"Project-relative .html/.htm file."},
+            "url":{"type":"string","minLength":1,"description":"HTTP(S) page URL."},
+            "width":{"type":"integer","minimum":320,"maximum":3840},
+            "height":{"type":"integer","minimum":240,"maximum":2160},
+            "full_page":{"type":"boolean"},
+            "wait_ms":{"type":"integer","minimum":0,"maximum":15000}
+        }), json!([])),
+        ("browser_download_url_to_server", "Stage one remote file ON THE TOFU SERVER. Supply exact HTTP(S) url, or text/selector (+ optional tab_id) to recover a signed link from an open tab. Tries bounded server HTTP first, then selected logged-in browser.", json!({
+            "url":{"type":"string","minLength":1,"maxLength":8192},
+            "text":{"type":"string","minLength":1,"maxLength":500},
+            "selector":{"type":"string","minLength":1,"maxLength":2048}
+        }), json!([])),
     ] {
         let mut properties = extra.as_object().expect("browser schema properties").clone();
-        properties.insert("client_id".into(), json!({"type":"string"}));
-        if name != "browser_list_tabs" {
+        if !matches!(name, "browser_preview_page") {
+            properties.insert("client_id".into(), json!({"type":"string"}));
+        }
+        if !matches!(
+            name,
+            "browser_list_tabs"
+                | "browser_get_cookies"
+                | "browser_get_history"
+                | "browser_research_page"
+                | "browser_site"
+                | "browser_preview_page"
+        ) {
             properties.insert("tab_id".into(), json!({"type":"integer","minimum":1}));
         }
         tools.push((name, json!({"type":"function","function":{
@@ -169,6 +259,831 @@ pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
         }})));
     }
     tools
+}
+
+const DEVTOOLS_ACTIONS: &[&str] = &[
+    "console_read",
+    "console_clear",
+    "context_list",
+    "evaluate",
+    "inspect",
+    "debug_start",
+    "debug_state",
+    "debug_stop",
+    "breakpoint_set",
+    "breakpoint_remove",
+    "pause",
+    "resume",
+    "step_over",
+    "step_into",
+    "step_out",
+    "frame_evaluate",
+    "script_source",
+];
+
+fn redact_cookie_entry(entry: &Value) -> Value {
+    let Some(obj) = entry.as_object() else {
+        return Value::Null;
+    };
+    let mut out = Map::new();
+    for key in [
+        "name",
+        "domain",
+        "path",
+        "secure",
+        "httpOnly",
+        "sameSite",
+        "session",
+        "hostOnly",
+        "expirationDate",
+        "storeId",
+    ] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    out.insert("value_redacted".into(), Value::Bool(true));
+    Value::Object(out)
+}
+
+fn collect_close_tab_ids(args: &Value) -> Result<Vec<u64>, CommandError> {
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(single) = id(&args["tab_id"])? {
+        if seen.insert(single) {
+            ids.push(single);
+        }
+    }
+    if let Some(arr) = args.get("tab_ids").filter(|v| !v.is_null()) {
+        let Some(items) = arr.as_array() else {
+            return Err(refusal(
+                "tab_ids must be an array of positive Chrome tab IDs.",
+            ));
+        };
+        for item in items {
+            let tid = id(item)?
+                .ok_or_else(|| refusal("tab_ids entries must be positive Chrome tab IDs."))?;
+            if seen.insert(tid) {
+                ids.push(tid);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn site_catalog() -> Vec<Value> {
+    vec![
+        json!({
+            "site": "github",
+            "domains": ["github.com", "api.github.com"],
+            "origin": "https://github.com",
+            "operations": ["read_issue", "read_pr", "list_notifications", "search_code"],
+        }),
+        json!({
+            "site": "arxiv",
+            "domains": ["arxiv.org", "export.arxiv.org"],
+            "origin": "https://arxiv.org",
+            "operations": ["read_abs", "list_recent"],
+        }),
+        json!({
+            "site": "openreview",
+            "domains": ["openreview.net", "api2.openreview.net"],
+            "origin": "https://openreview.net",
+            "operations": ["read_forum", "list_reviews"],
+        }),
+        json!({
+            "site": "linear",
+            "domains": ["linear.app"],
+            "origin": "https://linear.app",
+            "operations": ["read_issue", "list_issues"],
+        }),
+        json!({
+            "site": "notion",
+            "domains": ["notion.so", "www.notion.so"],
+            "origin": "https://www.notion.so",
+            "operations": ["read_page", "search_pages"],
+        }),
+        json!({
+            "site": "jira",
+            "domains": ["atlassian.net"],
+            "origin": "https://atlassian.net",
+            "operations": ["read_issue", "search_issues"],
+        }),
+    ]
+}
+
+fn find_site_spec(site: &str) -> Option<Value> {
+    let needle = site.trim().to_ascii_lowercase();
+    site_catalog()
+        .into_iter()
+        .find(|s| s["site"].as_str() == Some(needle.as_str()))
+}
+
+fn now_unix_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Server-side `browser_preview_page` rendered in isolated headless Chromium via `tofu_browser::pdf_print`.
+/// Does NOT require a paired user browser extension.
+pub(crate) fn run_browser_preview_page(
+    workspace: &Path,
+    web_config: &WebToolConfig,
+    args: &Value,
+    cancel: &CancelToken,
+    mut stage_image: impl FnMut(String, MessageImage),
+) -> ToolRun {
+    let refuse = |reason: String| ToolRun::RefusedBeforeEntry { reason };
+    let path_arg = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let url_arg = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if path_arg.is_some() == url_arg.is_some() {
+        return refuse(
+            "browser_preview_page requires exactly one of 'path' (project-relative .html) or 'url' (HTTP(S)).".into(),
+        );
+    }
+    let width = args
+        .get("width")
+        .and_then(Value::as_u64)
+        .unwrap_or(1280)
+        .clamp(320, 3840) as u32;
+    let height = args
+        .get("height")
+        .and_then(Value::as_u64)
+        .unwrap_or(800)
+        .clamp(240, 2160) as u32;
+    let full_page = args
+        .get("full_page")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (source_label, html) = if let Some(rel) = path_arg {
+        let resolved = match resolve_confined_path(workspace, rel) {
+            Ok(p) => p,
+            Err(err) => return refuse(err),
+        };
+        let ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "html" | "htm") {
+            return refuse(
+                "browser_preview_page 'path' must point to a .html or .htm file.".into(),
+            );
+        }
+        if !resolved.is_file() {
+            return ToolRun::Finished {
+                output: format!(
+                    "browser_preview_page file not found: {}",
+                    resolved.display()
+                ),
+                is_error: true,
+            };
+        }
+        match std::fs::read_to_string(&resolved) {
+            Ok(text) => (resolved.to_string_lossy().into_owned(), text),
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("failed reading {}: {err}", resolved.display()),
+                    is_error: true,
+                }
+            }
+        }
+    } else {
+        let raw_url = url_arg.unwrap();
+        let valid_url = match http_url(&Value::String(raw_url.to_owned())) {
+            Ok(u) => u.to_owned(),
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(_) => return refuse("Invalid HTTP(S) URL.".into()),
+        };
+        if let Some(settings_path) = web_config.fetch_quality_settings.as_ref() {
+            if let Ok(src) = std::fs::read_to_string(settings_path) {
+                if let Ok(parsed) = tofu_search_native::json_lite::parse(&src) {
+                    let skips = tofu_search_native::host_search::saved_fetch_skip_domains(
+                        parsed.get("search"),
+                    );
+                    if let Some(rule) = tofu_search_native::safety::blocked_url(&valid_url, &skips)
+                    {
+                        return refuse(format!(
+                            "browser_preview_page refused URL matching blocked source rule '{rule}'"
+                        ));
+                    }
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        match web::download_to(web_config, &valid_url, &mut cursor, cancel) {
+            Ok(_) => (
+                redact_url_str(&valid_url),
+                String::from_utf8_lossy(&buf).into_owned(),
+            ),
+            Err(web::HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("browser_preview_page failed fetching {valid_url}: {err}"),
+                    is_error: true,
+                }
+            }
+        }
+    };
+
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    let Some(chromium) = managed_chromium(workspace) else {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": false,
+                "error_code": "headless_browser_unavailable",
+                "error": "No Chromium or Chrome binary was found on the server; install Chromium or set PLAYWRIGHT_BROWSERS_PATH.",
+                "source": source_label,
+                "width": width,
+                "height": height,
+            })
+            .to_string(),
+            is_error: true,
+        };
+    };
+
+    let (printer, cancel_handle) = pdf_print();
+    let _guard = cancel.on_cancel(move || drop(cancel_handle));
+    match printer.capture_slide(&chromium, html, width, height) {
+        Ok(capture) => {
+            let data_url = format!("data:image/png;base64,{}", capture.png_base64);
+            let (visually_staged, bytes) = if let Some((img, _mime, len)) =
+                super::media_inspect::decode_data_url_image(&data_url, "png")
+            {
+                stage_image(
+                    format!("browser_preview_page({source_label}) {width}x{height}"),
+                    img,
+                );
+                (true, len)
+            } else {
+                (false, 0)
+            };
+            ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "source": source_label,
+                    "width": width,
+                    "height": height,
+                    "full_page": full_page,
+                    "bytes": bytes,
+                    "visually_staged": visually_staged,
+                    "links": capture.links,
+                    "console": [],
+                    "uncaught_errors": [],
+                    "failed_requests": [],
+                })
+                .to_string(),
+                is_error: false,
+            }
+        }
+        Err(_) if cancel.is_cancelled() => ToolRun::Cancelled { entered: true },
+        Err(err) => ToolRun::Finished {
+            output: format!("browser_preview_page headless render failed: {err}"),
+            is_error: true,
+        },
+    }
+}
+
+/// Native site capability discovery, inspection, and execution (`browser_site`) backed by
+/// `tofu_browser::access`, `browser.site_observation.*` storage, and the paired `BrowserBridge`.
+pub(crate) fn run_browser_site(
+    owner: u64,
+    browser: Option<&BrowserTools>,
+    storage: Option<&Arc<StorageV2Client>>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let refuse = |reason: String| ToolRun::RefusedBeforeEntry { reason };
+    if let Err(err) =
+        plan_tool_access_precheck("browser_site", Some(args), &owner.to_string(), "", "")
+    {
+        return refuse(err.message);
+    }
+    let site_opt = args
+        .get("site")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let op_opt = args
+        .get("operation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(site_name) = site_opt else {
+        if op_opt.is_some() {
+            return refuse("browser_site requires 'site' when 'operation' is specified.".into());
+        }
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "discover",
+                "connected": browser.is_some(),
+                "sites": site_catalog(),
+            })
+            .to_string(),
+            is_error: false,
+        };
+    };
+
+    if site_name.chars().count() > 64 {
+        return refuse("browser_site 'site' exceeds 64 characters.".into());
+    }
+    let Some(spec) = find_site_spec(site_name) else {
+        let catalog = site_catalog();
+        let available: Vec<&str> = catalog.iter().filter_map(|s| s["site"].as_str()).collect();
+        return ToolRun::Finished {
+            output: format!(
+                "unknown browser_site '{site_name}'; available sites: {}",
+                available.join(", ")
+            ),
+            is_error: true,
+        };
+    };
+
+    let origin = spec["origin"].as_str().unwrap_or("");
+    let domains: Vec<String> = spec["domains"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(operation) = op_opt else {
+        let mut observations = Map::new();
+        if let Some(client) = storage {
+            if let Some(ops) = spec["operations"].as_array() {
+                let now_ms = now_unix_ms_i64();
+                for op in ops.iter().filter_map(Value::as_str) {
+                    let q = json!({
+                        "owner_user_id": owner,
+                        "origin": origin,
+                        "route_family": format!("/{site_name}"),
+                        "operation": op,
+                        "now_ms": now_ms,
+                    });
+                    if let Ok(obs) =
+                        client.query("browser.site_observation.get", q.as_object(), None, None)
+                    {
+                        if !obs.is_null() {
+                            observations.insert(op.to_owned(), obs);
+                        }
+                    }
+                }
+            }
+        }
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "inspect",
+                "connected": browser.is_some(),
+                "site": spec,
+                "observations": Value::Object(observations),
+            })
+            .to_string(),
+            is_error: false,
+        };
+    };
+
+    if operation.chars().count() > 64 {
+        return refuse("browser_site 'operation' exceeds 64 characters.".into());
+    }
+    let allowed_ops: Vec<&str> = spec["operations"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !allowed_ops.contains(&operation) {
+        return ToolRun::Finished {
+            output: format!(
+                "unsupported operation '{operation}' for site '{site_name}'; allowed: {}",
+                allowed_ops.join(", ")
+            ),
+            is_error: true,
+        };
+    }
+
+    let params_val = args.get("params").cloned().unwrap_or_else(|| json!({}));
+    if !params_val.is_object() {
+        return refuse("browser_site 'params' must be an object.".into());
+    }
+    if let Some(target_url) = params_val.get("url").and_then(Value::as_str) {
+        if let Err(err) = check_site_scope(target_url, &domains, site_name, origin, false) {
+            return refuse(format!("{}: {}", err.error_type, err.message));
+        }
+    }
+
+    let Some(bt) = browser else {
+        return refuse(format!(
+            "browser_disconnected: browser_site({site_name}.{operation}) requires a connected paired browser extension."
+        ));
+    };
+
+    let normalized_params = match normalize_browser_args(&params_val) {
+        Ok(v) => v,
+        Err(err) => return refuse(err.message),
+    };
+    let explicit_device = args.get("client_id").and_then(Value::as_str);
+    let device = match bt
+        .bridge
+        .select_device(owner, bt.preferred_device.as_deref().or(explicit_device))
+    {
+        Ok(d) => d,
+        Err(CommandError::Refused(r)) => return refuse(r),
+        Err(err) => return refuse(format!("browser device unavailable: {err:?}")),
+    };
+    if !bt.bridge.read_allowed(owner, origin) {
+        return refuse(format!(
+            "access_denied: browser read access is denied for site origin '{origin}'."
+        ));
+    }
+
+    let wire_params = json!({
+        "site": site_name,
+        "operation": operation,
+        "params": normalized_params,
+    });
+    let access = CommandAccess {
+        read_urls: vec![origin.to_owned()],
+        write_url: None,
+    };
+    match bt.command(
+        &device,
+        "site_capability",
+        "read",
+        wire_params,
+        access,
+        cancel,
+    ) {
+        Ok(result) => {
+            if let (Some(client), Some(obs)) =
+                (storage, result.get("observation").filter(|v| v.is_object()))
+            {
+                let rec_payload = json!({
+                    "owner_user_id": owner,
+                    "origin": origin,
+                    "route_family": format!("/{site_name}"),
+                    "operation": operation,
+                    "now_ms": now_unix_ms_i64(),
+                    "observation": obs,
+                });
+                let _ = client.command(
+                    "browser.site_observation.record",
+                    rec_payload.as_object(),
+                    None,
+                    None,
+                );
+            }
+            ToolRun::Finished {
+                output: redact_json(&result, 60_000).to_string(),
+                is_error: false,
+            }
+        }
+        Err(CommandError::Refused(reason)) => ToolRun::RefusedBeforeEntry { reason },
+        Err(CommandError::Cancelled { entered }) => ToolRun::Cancelled { entered },
+        Err(CommandError::Lost(detail)) => ToolRun::LostAfterEntry { detail },
+        Err(CommandError::RejectedResult(output)) => ToolRun::Finished {
+            output,
+            is_error: true,
+        },
+        Err(CommandError::Extension) => ToolRun::LostAfterEntry {
+            detail: "The extension did not confirm the browser_site capability call.".into(),
+        },
+    }
+}
+
+/// Stage one remote file onto server staging (`browser_download_url_to_server`):
+/// tries bounded server HTTP first, then falls back to the selected logged-in browser.
+pub(crate) fn run_browser_download_url_to_server(
+    workspace: &Path,
+    owner: u64,
+    web_config: &WebToolConfig,
+    browser: Option<&BrowserTools>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    let refuse = |reason: String| ToolRun::RefusedBeforeEntry { reason };
+    let raw_url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let selector = args
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if raw_url.is_none() && selector.is_none() && text.is_none() {
+        return refuse(
+            "browser_download_url_to_server requires 'url' or 'selector'/'text' to recover a link from an open tab."
+                .into(),
+        );
+    }
+
+    let resolved_url = if let Some(u) = raw_url {
+        match http_url(&Value::String(u.clone())) {
+            Ok(_) => u,
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(_) => return refuse("An HTTP(S) file URL is required.".into()),
+        }
+    } else {
+        let Some(bt) = browser else {
+            return refuse(
+                "browser_disconnected: recovering a link via selector/text requires a connected paired browser extension."
+                    .into(),
+            );
+        };
+        let explicit_device = args.get("client_id").and_then(Value::as_str);
+        let device = match bt
+            .bridge
+            .select_device(owner, bt.preferred_device.as_deref().or(explicit_device))
+        {
+            Ok(d) => d,
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(err) => return refuse(format!("browser device unavailable: {err:?}")),
+        };
+        let tab_id = match bt.resolve_target_tab(&device, &args["tab_id"], cancel) {
+            Ok(tid) => tid,
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(CommandError::Cancelled { entered }) => return ToolRun::Cancelled { entered },
+            Err(err) => return refuse(format!("unable to select target tab: {err:?}")),
+        };
+        let state = match bt.command(
+            &device,
+            "page_state",
+            "frame_authority",
+            json!({"tabId": tab_id, "frameId": 0}),
+            CommandAccess::default(),
+            cancel,
+        ) {
+            Ok(s) => s,
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(CommandError::Cancelled { entered }) => return ToolRun::Cancelled { entered },
+            Err(err) => return refuse(format!("unable to inspect tab state: {err:?}")),
+        };
+        let page_url = match http_url(&state["url"]) {
+            Ok(u) => u.to_owned(),
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(_) => return refuse("Current tab has no HTTP(S) URL.".into()),
+        };
+        if !bt.bridge.read_allowed(owner, &page_url) {
+            return refuse(
+                "access_denied: browser read access is denied for the target tab.".into(),
+            );
+        }
+        let lookup_res = match bt.command(
+            &device,
+            "resolve_download_url",
+            "read",
+            json!({
+                "tabId": tab_id,
+                "selector": selector,
+                "text": text,
+            }),
+            CommandAccess {
+                read_urls: vec![page_url.clone()],
+                write_url: None,
+            },
+            cancel,
+        ) {
+            Ok(v) => v,
+            Err(CommandError::Refused(r)) => return refuse(r),
+            Err(CommandError::Cancelled { entered }) => return ToolRun::Cancelled { entered },
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("failed to recover download link from tab {tab_id}: {err:?}"),
+                    is_error: true,
+                }
+            }
+        };
+        let recovered = lookup_res
+            .get("url")
+            .or_else(|| lookup_res.get("href"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match http_url(&Value::String(recovered.to_owned())) {
+            Ok(u) => u.to_owned(),
+            Err(_) => {
+                return ToolRun::Finished {
+                    output: "target element has no recoverable HTTP(S) download URL".into(),
+                    is_error: true,
+                }
+            }
+        }
+    };
+
+    // Enforce operator blocklist before any server or browser download.
+    if let Some(settings_path) = web_config.fetch_quality_settings.as_ref() {
+        if let Ok(src) = std::fs::read_to_string(settings_path) {
+            if let Ok(parsed) = tofu_search_native::json_lite::parse(&src) {
+                let skips =
+                    tofu_search_native::host_search::saved_fetch_skip_domains(parsed.get("search"));
+                if let Some(rule) = tofu_search_native::safety::blocked_url(&resolved_url, &skips) {
+                    return refuse(format!(
+                        "browser_download_url_to_server refused URL matching blocked source rule '{rule}'"
+                    ));
+                }
+            }
+        }
+    }
+
+    let staging_dir = workspace.join(".tofu-staging");
+    if let Err(err) = std::fs::create_dir_all(&staging_dir) {
+        return refuse(format!("cannot create server staging dir: {err}"));
+    }
+    let parsed_url = url::Url::parse(&resolved_url).ok();
+    let base_name = parsed_url
+        .as_ref()
+        .and_then(|u| u.path_segments().and_then(|mut s| s.next_back()))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(80)
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "download.bin".to_owned());
+    let url_hash = hex::encode(Sha256::digest(resolved_url.as_bytes()));
+    let staged_path = staging_dir.join(format!("{}-{base_name}", &url_hash[..12]));
+
+    enum ServerDownloadErr {
+        Cancelled,
+        Failed(String),
+    }
+
+    // 1. Bounded server HTTP first.
+    let tmp_path = staging_dir.join(format!(".{}-{}.tmp", &url_hash[..12], std::process::id()));
+    let http_attempt = (|| -> Result<(u64, String), ServerDownloadErr> {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        let (_, written) = web::download_to(web_config, &resolved_url, &mut file, cancel).map_err(
+            |e| match e {
+                web::HttpFetchError::Cancelled => ServerDownloadErr::Cancelled,
+                other => ServerDownloadErr::Failed(other.to_string()),
+            },
+        )?;
+        drop(file);
+        let mut reader =
+            std::fs::File::open(&tmp_path).map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hex::encode(hasher.finalize());
+        std::fs::rename(&tmp_path, &staged_path)
+            .map_err(|e| ServerDownloadErr::Failed(e.to_string()))?;
+        Ok((written, digest))
+    })();
+
+    match http_attempt {
+        Ok((bytes, sha256)) => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "location": "server_staging",
+                "path": staged_path.to_string_lossy(),
+                "bytes": bytes,
+                "sha256": sha256,
+                "transport": "server_http",
+                "url": redact_url_str(&resolved_url),
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(ServerDownloadErr::Cancelled) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            ToolRun::Cancelled { entered: true }
+        }
+        Err(ServerDownloadErr::Failed(server_err)) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            // 2. Fallback to the selected logged-in browser bridge if connected.
+            let Some(bt) = browser else {
+                return ToolRun::Finished {
+                    output: format!(
+                        "browser_download_url_to_server failed via server HTTP ({server_err}) and no paired browser extension is connected for logged-in fallback."
+                    ),
+                    is_error: true,
+                };
+            };
+            if !bt.bridge.read_allowed(owner, &resolved_url) {
+                return refuse(
+                    "access_denied: browser read access is denied for the requested download URL."
+                        .into(),
+                );
+            }
+            let explicit_device = args.get("client_id").and_then(Value::as_str);
+            let device = match bt
+                .bridge
+                .select_device(owner, bt.preferred_device.as_deref().or(explicit_device))
+            {
+                Ok(d) => d,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!(
+                            "browser_download_url_to_server failed via server HTTP ({server_err}) and browser device is unavailable ({err:?})."
+                        ),
+                        is_error: true,
+                    }
+                }
+            };
+            match bt.command(
+                &device,
+                "download_url",
+                "downloads",
+                json!({"url": resolved_url}),
+                CommandAccess {
+                    read_urls: vec![resolved_url.clone()],
+                    write_url: None,
+                },
+                cancel,
+            ) {
+                Ok(resp) => {
+                    let Some(b64) = resp
+                        .get("dataBase64")
+                        .or_else(|| resp.get("data_base64"))
+                        .and_then(Value::as_str)
+                    else {
+                        return ToolRun::Finished {
+                            output: "browser download fallback returned no binary payload".into(),
+                            is_error: true,
+                        };
+                    };
+                    let decoded = match base64::engine::general_purpose::STANDARD.decode(b64) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return ToolRun::Finished {
+                                output: format!("invalid base64 payload from browser download: {e}"),
+                                is_error: true,
+                            }
+                        }
+                    };
+                    let digest = hex::encode(Sha256::digest(&decoded));
+                    if let Err(e) = std::fs::write(&staged_path, &decoded) {
+                        return ToolRun::Finished {
+                            output: format!("failed writing staged download: {e}"),
+                            is_error: true,
+                        };
+                    }
+                    ToolRun::Finished {
+                        output: json!({
+                            "ok": true,
+                            "location": "server_staging",
+                            "path": staged_path.to_string_lossy(),
+                            "bytes": decoded.len(),
+                            "sha256": digest,
+                            "transport": "browser_extension",
+                            "url": redact_url_str(&resolved_url),
+                        })
+                        .to_string(),
+                        is_error: false,
+                    }
+                }
+                Err(CommandError::Refused(reason)) => ToolRun::RefusedBeforeEntry { reason },
+                Err(CommandError::Cancelled { entered }) => ToolRun::Cancelled { entered },
+                Err(err) => ToolRun::Finished {
+                    output: format!(
+                        "browser_download_url_to_server failed via server HTTP ({server_err}) and browser fallback ({err:?})."
+                    ),
+                    is_error: true,
+                },
+            }
+        }
+    }
 }
 
 fn refusal(message: &str) -> CommandError {
@@ -322,6 +1237,31 @@ impl BrowserTools {
         .as_array()
         .cloned()
         .ok_or_else(|| refusal("Invalid browser tab list."))
+    }
+
+    pub(crate) fn resolve_target_tab(
+        &self,
+        device: &Device,
+        raw_tab_id: &Value,
+        cancel: &CancelToken,
+    ) -> Result<u64, CommandError> {
+        match id(raw_tab_id)? {
+            Some(value) => Ok(value),
+            None => {
+                let tabs = self.tabs(device, cancel)?;
+                let mut owned = tabs
+                    .iter()
+                    .filter(|row| row["automation"] == true && row["isClient"] != true);
+                match (owned.next(), owned.next()) {
+                    (Some(row), None) => {
+                        id(&row["id"])?.ok_or_else(|| refusal("Invalid browser tab ID."))
+                    }
+                    _ => Err(refusal(
+                        "Run browser_list_tabs and pass the intended tab_id.",
+                    )),
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -624,40 +1564,318 @@ impl BrowserTools {
             return Ok(redact_json(&result, 1000));
         }
 
-        let tab_id = match tab {
-            Some(value) => value,
-            None => {
-                let tabs = self.tabs(&device, cancel)?;
+        if name == "browser_get_cookies" {
+            let mut params = Map::new();
+            let mut read_urls = Vec::new();
+            if args
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                let valid = http_url(&args["url"])?;
+                if !self.bridge.read_allowed(owner, valid) {
+                    return Err(refusal("Browser read access denied for cookie URL."));
+                }
+                read_urls.push(valid.to_owned());
+                params.insert("url".into(), json!(valid));
+            }
+            if let Some(d) = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let probe_url = format!("https://{}/", d.trim_start_matches('.'));
+                if !self.bridge.read_allowed(owner, &probe_url) {
+                    return Err(refusal("Browser read access denied for cookie domain."));
+                }
+                read_urls.push(probe_url);
+                params.insert("domain".into(), json!(d));
+            }
+            if let Some(n) = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params.insert("name".into(), json!(n));
+            }
+            let result = self.command(
+                &device,
+                "get_cookies",
+                "cookie_match",
+                Value::Object(params),
+                CommandAccess {
+                    read_urls,
+                    write_url: None,
+                },
+                cancel,
+            )?;
+            let raw_cookies = result
+                .as_array()
+                .or_else(|| result.get("cookies").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+            let redacted: Vec<Value> = raw_cookies
+                .iter()
+                .map(redact_cookie_entry)
+                .filter(|v| !v.is_null())
+                .collect();
+            return Ok(json!({
+                "ok": true,
+                "count": redacted.len(),
+                "values_redacted": true,
+                "cookies": redacted,
+            }));
+        }
+
+        if name == "browser_get_history" {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(1, 500);
+            let result = self.command(
+                &device,
+                "get_history",
+                "read",
+                json!({"query": query, "maxResults": max_results}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let raw_rows = result
+                .as_array()
+                .or_else(|| result.get("items").and_then(Value::as_array))
+                .or_else(|| result.get("history").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+            let filtered: Vec<Value> = raw_rows
+                .into_iter()
+                .filter(|row| {
+                    http_url(&row["url"]).is_ok_and(|u| self.bridge.read_allowed(owner, u))
+                })
+                .map(|row| redact_json(&row, 2_000))
+                .collect();
+            return Ok(json!({
+                "ok": true,
+                "query": query,
+                "count": filtered.len(),
+                "items": filtered,
+            }));
+        }
+
+        if name == "browser_research_page" {
+            let url = http_url(&args["url"])?;
+            if !self.bridge.read_allowed(owner, url) {
+                return Err(refusal("Browser read access denied for research URL."));
+            }
+            let plan = tofu_browser::page::build_page_command("research", args)
+                .map_err(|e| refusal(&e.message))?;
+            let mut params = plan["params"].clone();
+            if let Some(target) = args.get("target").filter(|v| v.is_object()) {
+                params["target"] = target.clone();
+            }
+            if let Some(mode) = args.get("mode").and_then(Value::as_str) {
+                if !matches!(mode, "both" | "content" | "analysis") {
+                    return Err(refusal(
+                        "browser_research_page mode must be both, content, or analysis.",
+                    ));
+                }
+                params["mode"] = json!(mode);
+            }
+            let result = self.command(
+                &device,
+                "research_url",
+                "read",
+                params,
+                CommandAccess {
+                    read_urls: vec![url.to_owned()],
+                    write_url: None,
+                },
+                cancel,
+            )?;
+            if !self.bridge.read_allowed(owner, url) {
+                return Err(refusal(
+                    "Browser read access was revoked before the research result was accepted.",
+                ));
+            }
+            if result.get("url").and_then(Value::as_str).is_some() {
+                let valid_obs = http_url(&result["url"])?;
+                if !self.bridge.read_allowed(owner, valid_obs) {
+                    return Err(CommandError::RejectedResult(
+                        "Browser read access denied for observed research page.".into(),
+                    ));
+                }
+            }
+            let validated = tofu_browser::page::validate_research_result(&result).unwrap_or(result);
+            return Ok(redact_json(&validated, 60_000));
+        }
+
+        if matches!(name, "browser_close" | "browser_close_tab") {
+            let mut targets = collect_close_tab_ids(args)?;
+            let tabs = self.tabs(&device, cancel)?;
+            if targets.is_empty() {
                 let mut owned = tabs
                     .iter()
                     .filter(|row| row["automation"] == true && row["isClient"] != true);
                 match (owned.next(), owned.next()) {
                     (Some(row), None) => {
-                        id(&row["id"])?.ok_or_else(|| refusal("Invalid browser tab ID."))?
+                        targets.push(
+                            id(&row["id"])?.ok_or_else(|| refusal("Invalid browser tab ID."))?,
+                        );
                     }
                     _ => {
                         return Err(refusal(
-                            "Run browser_list_tabs and pass the intended tab_id.",
+                            "Run browser_list_tabs and pass tab_id or tab_ids to close.",
                         ))
                     }
                 }
             }
-        };
-        if name == "browser_close" {
-            if !self.tabs(&device, cancel)?.iter().any(|row| {
-                row["id"] == json!(tab_id) && row["automation"] == true && row["isClient"] != true
-            }) {
-                return Err(refusal("Only automation tabs may be closed by this tool."));
+            for &tid in &targets {
+                if !tabs.iter().any(|row| {
+                    row["id"] == json!(tid) && row["automation"] == true && row["isClient"] != true
+                }) {
+                    return Err(refusal("Only automation tabs may be closed by this tool."));
+                }
             }
-            return self.command(
+            if targets.len() == 1 && args.get("tab_ids").is_none() {
+                return self.command(
+                    &device,
+                    "close_tab",
+                    "tabs",
+                    json!({"tabId": targets[0]}),
+                    CommandAccess::default(),
+                    cancel,
+                );
+            }
+            let mut closed = Vec::with_capacity(targets.len());
+            for tid in targets {
+                let res = self.command(
+                    &device,
+                    "close_tab",
+                    "tabs",
+                    json!({"tabId": tid}),
+                    CommandAccess::default(),
+                    cancel,
+                )?;
+                closed.push(json!({"tab_id": tid, "result": res}));
+            }
+            return Ok(json!({"ok": true, "closed": closed}));
+        }
+
+        let tab_id = self.resolve_target_tab(&device, &args["tab_id"], cancel)?;
+
+        if name == "browser_check" {
+            let has_text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_sel = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_text && !has_sel {
+                return Err(refusal(
+                    "browser_check requires 'text' (label) or 'selector'.",
+                ));
+            }
+            let frame = args
+                .get("frame_id")
+                .map_or(Some(0), Value::as_i64)
+                .filter(|f| *f >= 0)
+                .ok_or_else(|| refusal("Invalid frame_id."))?;
+            let state = self.command(
                 &device,
-                "close_tab",
-                "tabs",
-                json!({"tabId":tab_id}),
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
                 CommandAccess::default(),
                 cancel,
-            );
+            )?;
+            let frame_state = tofu_browser::page::validate_frame_state(&state, frame)
+                .map_err(|_| refusal("Cannot verify the target frame document."))?;
+            let parent_url = http_url(&state["url"])?;
+            let frame_url = http_url(&frame_state["url"])?;
+            let requires_write = browser_tool_requires_write("browser_check", Some(args));
+            let mut params = normalize_browser_args(args).map_err(|e| refusal(&e.message))?;
+            params["tabId"] = json!(tab_id);
+            params["frameId"] = json!(frame);
+            params["expectedDocumentId"] = frame_state["documentId"].clone();
+            if params.get("checked").is_none() {
+                params["checked"] = Value::Bool(true);
+            }
+            if params.get("scrollTo").is_none() {
+                params["scrollTo"] = Value::Bool(true);
+            }
+            let access = CommandAccess {
+                read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
+                write_url: requires_write.then(|| frame_url.to_owned()),
+            };
+            let result = self.command(&device, "page_check", "click", params, access, cancel)?;
+            return Ok(redact_json(&result, 8_000));
         }
+
+        if name == "browser_devtools" {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| DEVTOOLS_ACTIONS.contains(s))
+                .ok_or_else(|| refusal("browser_devtools requires a valid 'action'."))?;
+            let frame = args
+                .get("frame_id")
+                .map_or(Some(0), Value::as_i64)
+                .filter(|f| *f >= 0)
+                .ok_or_else(|| refusal("Invalid frame_id."))?;
+            let state = self.command(
+                &device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
+                CommandAccess::default(),
+                cancel,
+            )?;
+            let frame_state = tofu_browser::page::validate_frame_state(&state, frame)
+                .map_err(|_| refusal("Cannot verify the target frame document."))?;
+            let parent_url = http_url(&state["url"])?;
+            let frame_url = http_url(&frame_state["url"])?;
+            let mut read_urls = vec![parent_url.to_owned(), frame_url.to_owned()];
+            if let Some(src_url) = devtools_source_url("browser_devtools", Some(args)) {
+                if !self.bridge.read_allowed(owner, &src_url) {
+                    return Err(refusal(
+                        "Browser read access denied for devtools source_url.",
+                    ));
+                }
+                read_urls.push(src_url);
+            }
+            let requires_write = browser_tool_requires_write("browser_devtools", Some(args));
+            let mut params = normalize_browser_args(args).map_err(|e| refusal(&e.message))?;
+            params["action"] = json!(action);
+            params["tabId"] = json!(tab_id);
+            params["frameId"] = json!(frame);
+            params["expectedDocumentId"] = frame_state["documentId"].clone();
+            let access = CommandAccess {
+                read_urls,
+                write_url: requires_write.then(|| frame_url.to_owned()),
+            };
+            let devtools_capability = match action {
+                "network_get_body" => "network_body",
+                a if a.starts_with("network_") => "network_capture",
+                a if a.starts_with("debugger_") => "js_debugger",
+                _ => "devtools_console",
+            };
+            let result = self.command(
+                &device,
+                "devtools",
+                devtools_capability,
+                params,
+                access,
+                cancel,
+            )?;
+            return Ok(redact_json(&result, 32_000));
+        }
+
         self.observe_or_act(owner, &device, name, tab_id, args, cancel, stage_image)
     }
 

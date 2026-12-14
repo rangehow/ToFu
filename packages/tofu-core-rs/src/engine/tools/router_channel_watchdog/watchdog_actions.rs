@@ -250,13 +250,28 @@ pub(in crate::engine::tools) fn tool_resume_stalled_continuation(
         };
     }
     let doc = read_conversation_doc(cc.storage.client, owner, &conv_id, false).ok();
-    let proj = doc
+    let stored_proj = doc
         .as_ref()
         .and_then(|d| d.get("settings").or_else(|| d["metadata"].get("settings")))
         .and_then(|s| s.get("projectPath"))
         .and_then(Value::as_str)
-        .map(normalize_project_path)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            args.get("project_path")
+                .or_else(|| args.get("projectPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_default();
+    let proj = if stored_proj.is_empty() {
+        String::new()
+    } else {
+        normalize_project_path(&stored_proj)
+    };
     let role = if cc
         .data_root
         .is_some_and(|r| proj == router_home_path(r, owner))
@@ -275,22 +290,35 @@ pub(in crate::engine::tools) fn tool_resume_stalled_continuation(
     let mut cfg = Map::new();
     cfg.insert("model".into(), json!(model));
     cfg.insert("sessionRole".into(), json!(role));
-    if !proj.is_empty() {
-        cfg.insert("projectPath".into(), json!(proj));
-        cfg.insert("workspace".into(), json!(proj));
+    let effective_proj = if !stored_proj.is_empty() {
+        &stored_proj
+    } else {
+        &proj
+    };
+    if !effective_proj.is_empty() {
+        cfg.insert("projectPath".into(), json!(effective_proj));
+        cfg.insert("workspace".into(), json!(effective_proj));
         if let Ok(row) = record_get(
             cc.storage.client,
             owner,
             COORDINATION_BINDING_NAMESPACE,
-            &binding_key(owner, &proj),
-        ) {
+            &binding_key(owner, effective_proj),
+        )
+        .or_else(|_| {
+            record_get(
+                cc.storage.client,
+                owner,
+                COORDINATION_BINDING_NAMESPACE,
+                &binding_key(owner, &proj),
+            )
+        }) {
             if let Some(rev) = row.get("version").and_then(Value::as_u64) {
                 cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
         }
     }
     let text = format!(
-        "[Watchdog Stalled-Lead Resume]\nReason: {reason}\nInspect pending Workers (`get_project_workers`) and your task board (`update_task_progress`), review any completed Worker results, or dispatch ready work."
+        "[Watchdog Stalled-Lead Resume]\nReason: {reason}\nInspect active work (`conversations_snapshot(active_only=true)` / `get_project_workers`) and your task board (`update_task_progress`), review any completed Worker results, or fan out all independent ready work in parallel."
     );
     let resume_cmd = args
         .get("idempotency_key")

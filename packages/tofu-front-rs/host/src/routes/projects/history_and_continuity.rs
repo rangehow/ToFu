@@ -250,18 +250,48 @@ pub(super) async fn handle_coordination_conversations(
     list_p.insert(
         "settings_keys".to_owned(),
         json!([
+            "canonicalProjectPath",
             "projectPath",
             "_coordinatorSource",
+            "parentConversationId",
             "archived",
             "readOnly",
             "folderId"
         ]),
     );
 
-    let page_raw = match routes.query("conversation.list", list_p).await {
+    let mut binding_p = Map::new();
+    binding_p.insert("user_id".to_owned(), Value::from(owner));
+    binding_p.insert(
+        "namespace".to_owned(),
+        Value::String(tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE.to_owned()),
+    );
+    binding_p.insert(
+        "key".to_owned(),
+        Value::String(format!("{owner}:{}", sha256_hex(project.as_bytes()))),
+    );
+    let mut wq = Map::new();
+    wq.insert("user_id".to_owned(), Value::from(owner));
+    wq.insert("task_kinds".to_owned(), json!(["conversation-attempt"]));
+    let (page_res, binding_res, jobs_res) = tokio::join!(
+        routes.query("conversation.list", list_p),
+        routes.query("record.get", binding_p),
+        routes.query("worker_job.active.list", wq),
+    );
+    let page_raw = match page_res {
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
+    let bound_coordinator_id = binding_res
+        .ok()
+        .and_then(|v| {
+            v.pointer("/value/conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
     let (items, has_more) = match page_raw {
         Value::Object(page_obj) => {
             let items = page_obj
@@ -289,10 +319,7 @@ pub(super) async fn handle_coordination_conversations(
 
     // Fetch live busy conversation IDs from worker_job.active.list.
     let mut busy_ids: HashSet<String> = HashSet::new();
-    let mut wq = Map::new();
-    wq.insert("user_id".to_owned(), Value::from(owner));
-    wq.insert("task_kinds".to_owned(), json!(["conversation-attempt"]));
-    if let Ok(Value::Array(jobs)) = routes.query("worker_job.active.list", wq).await {
+    if let Ok(Value::Array(jobs)) = jobs_res {
         for job in jobs {
             if let Some(cid) = job
                 .get("conversation_id")
@@ -313,10 +340,27 @@ pub(super) async fn handle_coordination_conversations(
         let archived = py_val_truthy(settings.and_then(|s| s.get("archived")));
         let read_only = py_val_truthy(settings.and_then(|s| s.get("readOnly")));
         let row_proj = settings
-            .and_then(|s| s.get("projectPath"))
-            .and_then(Value::as_str)
+            .and_then(|s| {
+                s.get("canonicalProjectPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| s.get("projectPath").and_then(Value::as_str))
+            })
             .unwrap_or("");
-        if archived || read_only || normalize_project_path(row_proj) != project {
+        let source = settings
+            .and_then(|s| {
+                s.get("_coordinatorSource")
+                    .or_else(|| s.get("parentConversationId"))
+            })
+            .filter(|v| py_val_truthy(Some(v)));
+        let source_matches_binding = source
+            .and_then(Value::as_str)
+            .is_some_and(|cid| !bound_coordinator_id.is_empty() && cid == bound_coordinator_id);
+        if archived
+            || read_only
+            || (normalize_project_path(row_proj) != project && !source_matches_binding)
+        {
             continue;
         }
         let id = meta.get("id").and_then(Value::as_str).unwrap_or("");
@@ -325,10 +369,7 @@ pub(super) async fn handle_coordination_conversations(
         // proxy for it: the Rust-only server answered the router/watchdog
         // paths HTTP 404 and the office retried the stream forever
         // (2026-12-04). The lead's own pinned entry is not in this page.
-        let Some(source) = settings
-            .and_then(|s| s.get("_coordinatorSource"))
-            .filter(|v| py_val_truthy(Some(v)))
-        else {
+        let Some(source) = source else {
             continue;
         };
         let coord_id = source

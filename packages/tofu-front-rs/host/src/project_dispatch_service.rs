@@ -3489,6 +3489,14 @@ async fn inspect_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> O
     for row in live_rows {
         if let Some(val) = row.get("value").and_then(Value::as_object) {
             if val.get("status").and_then(Value::as_str) == Some("open") {
+                let sig_conv = val
+                    .get("conversation_id")
+                    .or_else(|| val.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if crate::routes::router::is_ephemeral_probe_conv_id(sig_conv) {
+                    continue;
+                }
                 if let Some(id) = val
                     .get("id")
                     .or_else(|| val.get("signalId"))
@@ -3510,6 +3518,14 @@ async fn inspect_open_watchdog_signals(routes: &NativeRoutes, user_id: i64) -> O
                 .and_then(Value::as_i64)
                 .is_none_or(|o| o == user_id);
             if owner_ok && val.get("status").and_then(Value::as_str) != Some("resolved") {
+                let sig_conv = val
+                    .get("conversationId")
+                    .or_else(|| val.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if crate::routes::router::is_ephemeral_probe_conv_id(sig_conv) {
+                    continue;
+                }
                 if let Some(id) = val
                     .get("signalId")
                     .or_else(|| val.get("id"))
@@ -4176,7 +4192,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                                 (None, watchdog_home.clone())
                             } else {
                                 structured_brief = Some(format!(
-                                    "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot, inspect open signals and stalled leads, and take or schedule recovery.",
+                                    "Scheduled Watchdog review: {} open fault signal(s) detected. Call watchdog_snapshot and conversations_snapshot(active_only=true), drill into stalled/failed threads with conversation_tail, resolve stale/recovered signals, register conversation_watch subscriptions for ongoing recovery, and take or schedule recovery.",
                                     open_signals.total
                                 ));
                                 (Some(id), watchdog_home.clone())

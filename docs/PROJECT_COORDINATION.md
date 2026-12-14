@@ -305,6 +305,36 @@ classification).
   Swarm coding edits unconditionally by default (default `auto_land: false`
   preserves parent review while opt-in `auto_land: true` enables hands-free waves).
 
+## 2026-12-14 Lead Parallelism, Restart Continuity & Bounded Observability Hardening
+
+- **Problem:** Live empirical forensics of the Coordinator fleet surfaced five structural defects:
+  (1) unattributed external wakes stripped Coordinator `sessionRole` (poisoning `tool_wire_baseline_v1`
+  and blocking `report_to_user` via `Publication::authorized_attempt` rejecting unattributed live
+  turns); (2) `PLANNED_RESTART` drain failed to wake `poll` waiters at `t=0` and cancelled delegated
+  Workers instead of handing them off to a restart-continuation successor, while crash recovery hit
+  `database_conflict` on attended `_coordinatorReportScope` attempts; (3) `supervision.rs`,
+  `conversation_supervision.rs`, and `sync_projection.rs` fell back to unbounded full-history reads
+  (`HTTP 500 database_resource_exhausted`) and 15 s sequential snapshot scans while misclassifying
+  `blocking: false` owner questions as `waiting_for_user` and deliberate `user_abort` as `stalled`;
+  (4) worktree Workers (`canonicalProjectPath`, `_coordinatorSource`, `parentConversationId`) leaked
+  into orphan Payroll departments and were omitted from project conversation lists, and wedged
+  OpenCode ACP `open_session` handshakes hung indefinitely without triggering `FallbackToNative`;
+  (5) Lead/Watchdog prompts lacked event-driven supervision & unlimited parallel fan-out guidance,
+  and UI cards/sidebar discarded `livePhase` tool detail while Office miswired `alarmCount`.
+- **Decision:** Structurally upgraded bound Coordinator roles from live `coordinator_report`
+  bindings in `execute_job.rs`, self-healed degraded `tool_wire_baseline_v1`, aligned
+  `Publication::authorized_attempt` to `authorizes_live_turn(config, true)`, CAS-deduplicated Worker
+  settlement parent wakes, notified all `BackgroundPollEvents` waiters on `begin_quiesce()`, added
+  seamless `PLANNED_RESTART` Worker successor handoff (`try_dispatch_restart_successor` +
+  `record_delegated_worker_restart_handoff`), switched all tail/sync projections to bounded
+  `turn.sync.snapshot` / `turn.sync.page` with `sync_sequence` handshake, rolled `canonicalProjectPath`
+  and `_coordinatorSource`/`parentConversationId` into owning projects, unified
+  `ACP_CONNECT_LIVENESS_DEADLINE` in `tofu-agent-runtime` for `open_session_until`, updated
+  Lead/Watchdog prompts + Watchdog `conversation_watch` allowlist, and surfaced compact `livePhase`
+  activity + accurate Office `alarmCount` across the browser UI.
+- **Alternatives rejected:** Adding worker concurrency caps, Watchdog polling timers, or disabling
+  `FreeFirst` routing globally (violates Standing Principles 3 and 5).
+
 ## Invariants
 
 - One Coordinator binding per project; one board; one dispatch authority.

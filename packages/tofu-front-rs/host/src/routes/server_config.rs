@@ -518,7 +518,8 @@ async fn handle_get_server_config(
     let mut per_model_ctx = Map::new();
     if let Some(owner_id) = require_owner_id(principal) {
         let mut mr_payload = Map::new();
-        mr_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
+        mr_payload.insert("tenant_id".to_owned(), Value::String(String::new()));
         if let Ok(mr_val) = routes.query("model_routing.get", mr_payload).await {
             if let Some(offerings) = mr_val
                 .pointer("/document/offerings")

@@ -50,7 +50,10 @@ pub(super) async fn read_office_facts(
     busy_q.insert("user_id".to_owned(), Value::from(owner_id));
     busy_q.insert(
         "task_kinds".to_owned(),
-        json!(["conversation-attempt", "conversation-plan"]),
+        json!([
+            "conversation-attempt",
+            tofu_contracts::conversation_dispatch::PLANNER_JOB_KIND
+        ]),
     );
     let q_prefix = format!("{owner_id}:");
     let owner_prefix = format!("{owner_id}:");
@@ -413,6 +416,68 @@ pub(super) async fn read_office_facts(
                 }
                 running.insert(conv_id.to_owned(), Value::String(task_id.to_owned()));
             }
+            // Also include live in-process background commands & active swarms so
+            // Office `busy` reflects real background/swarm work, not only durable
+            // attempt jobs.
+            if let Some(execution) = routes.task_execution().cloned() {
+                if let Ok(Ok(activity)) =
+                    crate::spawn_blocking(move || execution.background_activity(owner_id)).await
+                {
+                    if let Some(arr) = activity.get("backgroundCommands").and_then(Value::as_array)
+                    {
+                        for bg in arr {
+                            let cid = bg
+                                .get("conversation_id")
+                                .or_else(|| bg.get("conversationId"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let cmd_id = bg
+                                .get("command_id")
+                                .or_else(|| bg.get("commandId"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("bg");
+                            if !cid.is_empty() && !running.contains_key(cid) {
+                                if let Some(lead) = leads_by_conv.get(cid) {
+                                    if let Some(proj) =
+                                        lead.get("projectPath").and_then(Value::as_str)
+                                    {
+                                        placements
+                                            .entry(format!("bg:{cmd_id}"))
+                                            .or_insert_with(|| json!({ "projectPath": proj }));
+                                    }
+                                }
+                                running.insert(cid.to_owned(), json!(format!("bg:{cmd_id}")));
+                            }
+                        }
+                    }
+                    if let Some(arr) = activity.get("swarms").and_then(Value::as_array) {
+                        for sw in arr {
+                            let cid = sw
+                                .get("conversation_id")
+                                .or_else(|| sw.get("conversationId"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let tid = sw
+                                .get("task_id")
+                                .or_else(|| sw.get("taskId"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("swarm");
+                            if !cid.is_empty() && !running.contains_key(cid) {
+                                if let Some(lead) = leads_by_conv.get(cid) {
+                                    if let Some(proj) =
+                                        lead.get("projectPath").and_then(Value::as_str)
+                                    {
+                                        placements
+                                            .entry(format!("swarm:{tid}"))
+                                            .or_insert_with(|| json!({ "projectPath": proj }));
+                                    }
+                                }
+                                running.insert(cid.to_owned(), json!(format!("swarm:{tid}")));
+                            }
+                        }
+                    }
+                }
+            }
             match tofu_channels_router::router::dispatch(
                 "office_facts.build_busy_facts",
                 &json!({
@@ -540,6 +605,9 @@ pub(super) async fn read_office_facts(
                     .or_else(|| val.get("conversationId"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if super::is_ephemeral_probe_conv_id(cid) {
+                    continue;
+                }
                 alarm_inputs.push(json!({
                     "signalId": sid,
                     "conversationId": cid,
@@ -583,6 +651,9 @@ pub(super) async fn read_office_facts(
                     .or_else(|| val.get("conversation_id"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if super::is_ephemeral_probe_conv_id(cid) {
+                    continue;
+                }
                 alarm_inputs.push(json!({
                     "signalId": sid,
                     "conversationId": cid,

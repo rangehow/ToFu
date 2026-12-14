@@ -425,6 +425,18 @@ pub(in crate::engine::tools) fn tool_watchdog_message(
 
 // ── Live Watchdog Signal Producer & Turn-Boundary Message Drain ──────────────
 
+/// Ephemeral automated probe / live-E2E test conversation IDs that should not
+/// accumulate permanent Watchdog alert backlogs.
+pub(crate) fn is_ephemeral_probe_conversation_id(conversation_id: &str) -> bool {
+    let lower = conversation_id.trim().to_ascii_lowercase();
+    lower.starts_with("live-e2e-")
+        || lower.starts_with("probe-")
+        || lower.starts_with("ag-auto-")
+        || lower.starts_with("ag-live-")
+        || lower.starts_with("ag-prev-")
+        || lower.starts_with("codex-live-verify-")
+}
+
 /// Emit a structured open fault signal into `watchdog.signals.v1` when a turn,
 /// provider route, billing gate, or outbox delivery fails. Deduplicated by
 /// `(kind, conversation_id, code)` so repeated faults update in place cleanly.
@@ -436,7 +448,11 @@ pub(crate) fn emit_watchdog_fault_signal(
     code: &str,
     detail: &str,
 ) {
-    if owner == 0 || conversation_id.is_empty() {
+    if owner == 0
+        || conversation_id.is_empty()
+        || (matches!(kind, "turn_failure" | "embedded_turn_failure")
+            && is_ephemeral_probe_conversation_id(conversation_id))
+    {
         return;
     }
     let key = format!(

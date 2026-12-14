@@ -1063,4 +1063,22 @@ describe('terminal 404/410 not-found halt', () => {
     expect(conversationConnectionHealth.get('conv')).toMatchObject({ state: 'live', retryCount: 0 });
     expect(sources).toHaveLength(1);
   });
+
+  it('stops retrying on structured non-transient HTTP 500 (e.g. database_resource_exhausted) and publishes offline http-500', async () => {
+    const { coordinator, api, sources } = fixture();
+    const structured500 = Object.assign(new Error('turn list exceeds its bounded streamed payload'), {
+      status: 500,
+      serverRequestId: 'req-500',
+      body: { error: { code: 'database_resource_exhausted', message: 'turn list exceeds its bounded streamed payload' } },
+    });
+    api.snapshot.mockRejectedValue(structured500);
+    await expect(coordinator.hydrate()).rejects.toThrow(/bounded streamed payload/);
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'offline',
+      reason: 'http-500',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+  });
 });

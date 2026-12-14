@@ -32,6 +32,8 @@ export interface GlobalRouterPorts {
   changed?(): void;
   /** An ensure answered with an available router; the server ensures its health checks with it. */
   ensured?(): void;
+  /** Optional live activity read for the bound router conversation (streaming phase/tool). */
+  liveActivity?(conversationId: string): { label: string; title?: string; streaming?: boolean } | null;
   workerModel: RouterWorkerModelPorts;
   resourceCharter?: RouterResourceCharterPorts;
   instructions: RouterInstructionPorts;
@@ -96,8 +98,8 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
   mark.append(routerMark());
   const body = document.createElement('span');
   body.className = 'coordination-leader-body';
-  body.append(staticLabel('globalRouter.entry', 'coordination-leader-label'),
-    staticLabel('globalRouter.entryMeta', 'coordination-leader-meta'));
+  const entryMeta = staticLabel('globalRouter.entryMeta', 'coordination-leader-meta');
+  body.append(staticLabel('globalRouter.entry', 'coordination-leader-label'), entryMeta);
   const go = document.createElement('span');
   go.className = 'coordination-leader-go';
   go.setAttribute('aria-hidden', 'true');
@@ -153,6 +155,15 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
     const active = !!state && ports.activeConversationId() === state.conversationId;
     setStableHidden(header, !active);
     setStableAttribute(card, 'aria-current', active ? 'page' : null);
+    const live = state ? ports.liveActivity?.(state.conversationId) ?? null : null;
+    const baseTitle = t('globalRouter.entryTitle');
+    const nextI18n = live?.label ? null : 'globalRouter.entryMeta';
+    const nextMeta = live?.label || t('globalRouter.entryMeta');
+    const nextTitle = live?.title ? `${baseTitle} · ${live.title}` : baseTitle;
+    setStableAttribute(entryMeta, 'data-i18n', nextI18n);
+    if (entryMeta.textContent !== nextMeta) entryMeta.textContent = nextMeta;
+    setStableAttribute(card, 'data-live-busy', live?.streaming ? 'true' : null);
+    setStableAttribute(card, 'title', nextTitle);
   }
 
   async function activate() {

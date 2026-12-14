@@ -1316,7 +1316,7 @@ fn execute_conversation_attempt(
     };
 
     let mut client_tools = HashMap::new();
-    let session_role = super::super::tools::SessionRole::resolve_from_config(
+    let mut session_role = super::super::tools::SessionRole::resolve_from_config(
         &attempt_config,
         Some(&ctx.data_root),
         ctx.owner_user_id,
@@ -1529,6 +1529,50 @@ fn execute_conversation_attempt(
         ));
         None
     };
+    // Structural authority preservation: if this Turn is proved by storage to be
+    // the live bound Coordinator for a project/router/watchdog home, never let
+    // an unattributed wake (Watchdog, Global Router, control_conversation,
+    // conversation_intervene, or queued steer) downgrade `session_role` to
+    // `Unspecified` and strip Coordinator dispatch/review tools.
+    if session_role == super::super::tools::SessionRole::Unspecified
+        && !attempt_config
+            .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        && attempt_config.get("dagNodeId").is_none()
+        && attempt_config.get("dag_node_id").is_none()
+    {
+        if let Some(binding) = coordinator_report.as_ref() {
+            let bound_path = binding.scope.project_path.trim().trim_end_matches('/');
+            let router_home = ctx
+                .data_root
+                .join("router")
+                .join(ctx.owner_user_id.to_string());
+            let watchdog_home = router_home.join(".tofu-watchdog");
+            let router_norm = router_home
+                .canonicalize()
+                .unwrap_or(router_home)
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_owned();
+            let watchdog_norm = watchdog_home
+                .canonicalize()
+                .unwrap_or(watchdog_home)
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_owned();
+            let upgraded = if !bound_path.is_empty() && bound_path == watchdog_norm {
+                super::super::tools::SessionRole::Watchdog
+            } else if !bound_path.is_empty() && bound_path == router_norm {
+                super::super::tools::SessionRole::GlobalRouterL0
+            } else if attempt_config.contains_key(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+            {
+                super::super::tools::SessionRole::AttendedCoordinator
+            } else {
+                super::super::tools::SessionRole::ProjectCoordinatorL1
+            };
+            session_role = upgraded;
+            attempt_config.insert("sessionRole".into(), json!(upgraded.as_str()));
+        }
+    }
     if let Some(specs) = attempt_config
         .get_mut("tools")
         .and_then(Value::as_array_mut)
@@ -2027,15 +2071,15 @@ fn execute_conversation_attempt(
     let mut initial_disclosed_tools: Vec<String> = Vec::new();
 
     if should_advertise_role_surface {
-        let owner_mcp_tools = if prefetch_surface_state {
+        let owner_mcp_tools = if session_role != super::super::tools::SessionRole::Unspecified {
+            Vec::new()
+        } else if prefetch_surface_state {
             prefetched_mcp_tools
-        } else if session_role == super::super::tools::SessionRole::Unspecified {
+        } else {
             ctx.mcp_client
                 .as_ref()
                 .map(|client| client.openai_tool_defs(ctx.owner_user_id))
                 .unwrap_or_default()
-        } else {
-            Vec::new()
         };
         let mut specs = attempt_config
             .remove("tools")
@@ -3694,10 +3738,11 @@ fn execute_conversation_attempt(
                     }
                 }
             }
-            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
+            let closed_job = if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
                 || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
             {
                 finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj.clone());
+                None
             } else {
                 finish_worker_job(
                     &ctx.client,
@@ -3705,34 +3750,71 @@ fn execute_conversation_attempt(
                     &claim,
                     terminal_status,
                     error_obj.clone(),
-                );
-            }
+                )
+            };
             if let Some(marker) = scheduled_retirement {
                 marker.retire(&ctx.client);
             }
+            // Planned-restart seamless continuation (`docs/PROJECT_COORDINATION.md`
+            // "Restart-paused Worker continuation"): when a supervisor replaces this
+            // quiesced process, hand off eligible in-flight Workers / non-attended
+            // Turns via a storage-issued successor attempt so the replacement
+            // `tofu-engine` resumes them automatically from checkpoint instead of
+            // stranding them in `stalled` and falsely notifying parent Leads with
+            // `status=cancelled`.
+            let planned_restart_successor = if cancel.reason().as_deref()
+                == Some(crate::engine::abort::PLANNED_RESTART)
+                && closed_job
+                    .as_ref()
+                    .is_none_or(|closed| !worker_cancellation_requested(closed))
+                && !super::bootstrap_turn::is_attended_checkpoint_recovery(
+                    &attempt,
+                    &attempt_config,
+                ) {
+                super::bootstrap_turn::try_dispatch_restart_successor(
+                    ctx,
+                    conversation_id,
+                    turn_id,
+                    attempt_id,
+                    None,
+                    &attempt_config,
+                )
+            } else {
+                None
+            };
             if let Some(worker_scope) = attempt_config
                 .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             {
-                let worker_terminal = match terminal_status {
-                    "succeeded" => "completed",
-                    "cancelled" => "cancelled",
-                    _ => "failed",
-                };
-                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
-                    &ctx.client,
-                    ctx.owner_user_id,
-                    conversation_id,
-                    Some(attempt_id),
-                    worker_scope,
-                    worker_terminal,
-                    &session_outcome.content,
-                    session_outcome.error_kind.as_deref(),
-                    &ctx.data_root,
-                    cancel
-                        .reason()
-                        .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
-                        .as_ref(),
-                );
+                if let Some(ref successor_attempt_id) = planned_restart_successor {
+                    super::super::tools::coordination_runtime::record_delegated_worker_restart_handoff(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        worker_scope,
+                        attempt_id,
+                        successor_attempt_id,
+                    );
+                } else {
+                    let worker_terminal = match terminal_status {
+                        "succeeded" => "completed",
+                        "cancelled" => "cancelled",
+                        _ => "failed",
+                    };
+                    super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        Some(attempt_id),
+                        worker_scope,
+                        worker_terminal,
+                        &session_outcome.content,
+                        session_outcome.error_kind.as_deref(),
+                        &ctx.data_root,
+                        cancel
+                            .reason()
+                            .and_then(|reason| ctx.registry.stop_attribution_for(task_id, &reason))
+                            .as_ref(),
+                    );
+                }
             }
             let cancel_reason = cancel.reason();
             settle_channel_outbox_delivery(
@@ -4826,6 +4908,7 @@ fn hydrate_queued_turn_config(
         "externalRuntime",
         tofu_oauth::antigravity::ATTEMPT_ACCOUNT,
         "thinkingDepth",
+        "sessionRole",
         "projectPath",
         "projectPaths",
         "readOnlyPaths",
@@ -4836,7 +4919,6 @@ fn hydrate_queued_turn_config(
         "browserEnabled",
         "codeExecEnabled",
         "memoryEnabled",
-        "planMode",
         "uiLang",
     ] {
         let should_fill = match next_config.get(key) {
@@ -4893,6 +4975,28 @@ fn hydrate_queued_turn_config(
             .is_some_and(|s| !s.trim().is_empty())
         {
             next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
+        } else if !project.is_empty()
+            && !next_config
+                .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            && settings.get("workerAssignmentId").is_none()
+        {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(project.as_bytes());
+            let bkey = format!("{}:{:x}", ctx.owner_user_id, hasher.finalize());
+            let query = json!({
+                "namespace": tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE,
+                "key": bkey,
+            });
+            if let Ok(row) = ctx
+                .client
+                .query("record.get", query.as_object(), None, None)
+            {
+                if row.pointer("/value/conversationId").and_then(Value::as_str)
+                    == Some(conversation_id)
+                {
+                    next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
+                }
+            }
         }
     }
 }
@@ -4901,14 +5005,18 @@ fn hydrate_queued_turn_config(
 /// before `queue.enqueue` or `turn.create_pair`.
 ///
 /// `turn.create_pair` refuses `_coordinatorReportScope` whenever `input_actor`
-/// is not `"human"` or `dispatch_principal` is absent, and rejects stale
-/// non-null `_conversationExecutionIdentity.capabilityBinding` pinned to a
-/// previous `(turnId, attemptId)`. Calling this both at steer-requeue time and
-/// at queue-drain time keeps fresh requeues clean and self-heals already-queued
+/// is not `"human"` or `dispatch_principal` is absent, refuses
+/// `_automationAgentAttemptBinding` without `automation_agent`, refuses
+/// `planMode: true` on `reply` turns, and rejects stale non-null
+/// `_conversationExecutionIdentity.capabilityBinding` pinned to a previous
+/// `(turnId, attemptId)`. Calling this both at steer-requeue time and at
+/// queue-drain time keeps fresh requeues clean and self-heals already-queued
 /// items persisted by earlier builds.
 pub(super) fn sanitize_queued_turn_config(config: &mut Map<String, Value>, is_human: bool) {
     config.remove("_resumeSource");
     config.remove("_dispatchRequestStartedAtMs");
+    config.remove("_automationAgentAttemptBinding");
+    config.remove("planMode");
     if !is_human {
         config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
         config.remove("_conversationExecutionIdentity");
@@ -5146,17 +5254,27 @@ pub(super) fn drain_next_queued_turn(
     pair_payload.insert("require_lane_idle".into(), json!(true));
     pair_payload.insert("reject_if_human_queued".into(), json!(false));
     if is_human {
-        if let Some(principal) = next_config
+        let valid_principal = next_config
             .get("_conversationExecutionIdentity")
+            .filter(|id| {
+                id.get("version").and_then(Value::as_u64) == Some(1)
+                    && id.get("attended") == Some(&Value::Bool(true))
+            })
             .and_then(|id| id.get("principal"))
-            .filter(|p| p.is_object())
-        {
-            pair_payload.insert("dispatch_principal".into(), principal.clone());
+            .filter(|p| {
+                p.is_object()
+                    && p.get("kind").and_then(Value::as_str) == Some("user")
+                    && p.get("owner_user_id").and_then(Value::as_u64) == Some(ctx.owner_user_id)
+            })
+            .cloned();
+        if let Some(principal) = valid_principal {
+            pair_payload.insert("dispatch_principal".into(), principal);
         } else {
-            // `turn.create_pair` requires `dispatch_principal` whenever
-            // `_coordinatorReportScope` is carried; strip any inherited scope
-            // if the queued human item has no attended principal.
+            // `turn.create_pair` requires a valid `dispatch_principal` whenever
+            // `_coordinatorReportScope` or `_conversationExecutionIdentity` is
+            // carried; strip stale/malformed attended keys so activation succeeds.
             next_config.remove(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
+            next_config.remove("_conversationExecutionIdentity");
         }
     }
     pair_payload.insert("config".into(), Value::Object(next_config));
@@ -5193,6 +5311,27 @@ pub(super) fn drain_next_queued_turn(
                 None,
             );
             QueueDrainOutcome::LaneBusy
+        }
+        Err(err) if err.code == "database_protocol_error" => {
+            // A non-retryable protocol error (e.g. a legacy malformed queue item)
+            // will never succeed on future lease replays. Finalize it out of the
+            // head of the queue so it cannot wedge the Coordinator forever.
+            eprintln!(
+                "tofu-engine serve: retiring unactivatable queued item {queue_id} on {conversation_id}: {}: {}",
+                err.code, err.message
+            );
+            let _ = ctx.client.command(
+                "queue.finalize",
+                json!({
+                    "user_id": ctx.owner_user_id,
+                    "conv_id": conversation_id,
+                    "queue_id": queue_id,
+                })
+                .as_object(),
+                Some(&format!("queue-finalize-poison:{queue_id}")),
+                None,
+            );
+            QueueDrainOutcome::Failed
         }
         Err(err) => {
             eprintln!(
@@ -7462,5 +7601,40 @@ mod settlement_and_queue_tests {
         drop(lease);
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn sanitize_queued_turn_config_strips_plan_mode_and_automation_binding_for_nonhuman() {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
+        cfg.insert("planMode".into(), json!(true));
+        cfg.insert(
+            "_automationAgentAttemptBinding".into(),
+            json!({"attempt": "a1"}),
+        );
+        cfg.insert(
+            "_coordinatorReportScope".into(),
+            json!({"projectPath": "/repo"}),
+        );
+        cfg.insert("model".into(), json!("deepseek-v4.1-flash"));
+
+        sanitize_queued_turn_config(&mut cfg, false);
+        assert_eq!(
+            cfg.get("sessionRole").and_then(Value::as_str),
+            Some("project_coordinator_l1"),
+            "nonhuman wake must preserve explicit sessionRole so Lead dispatch tools are never stripped"
+        );
+        assert!(
+            !cfg.contains_key("planMode"),
+            "planMode must be stripped on queued nonhuman wakes"
+        );
+        assert!(
+            !cfg.contains_key("_automationAgentAttemptBinding"),
+            "_automationAgentAttemptBinding must be stripped on queued nonhuman wakes"
+        );
+        assert!(
+            !cfg.contains_key("_coordinatorReportScope"),
+            "attended _coordinatorReportScope must be stripped on nonhuman wakes"
+        );
     }
 }

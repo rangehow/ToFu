@@ -15,7 +15,7 @@ import { reportEvents } from './events';
 import { createHud, type HudChipKind, type PushState } from './hud';
 import { createWorldLive, type LiveTeam, type PushPort, type WorldLive } from './live';
 import { createJournals } from './journal';
-import { busyConversations, factQuestions, type FactsView } from './facts';
+import { alarmCount, busyConversations, factQuestions, type FactsView } from './facts';
 import {
   busyOf, memberPerson, newestAssignments, projectOffice, type DeskDocument, type Office, type Person, type PersonLabels, type TeamInput,
 } from './model';
@@ -753,7 +753,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     office = projectOffice(time, [...next.values()], labels, {
       payroll: payrollIndex,
       activity,
-      alarmCount: (activity?.backgroundCommands?.length ?? 0) + (activity?.swarms?.length ?? 0),
+      alarmCount: alarmCount(facts),
     });
     const deniedTeams = new Set(live.state.teams.filter(team => team.reports.denied).map(team => team.key));
     const leadDocuments = new Set(office.documents.map(document => document.id));

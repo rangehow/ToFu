@@ -21,7 +21,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tofu_agent_runtime::{
-    acp::AcpRuntime, process::CancelHandle, RuntimeBinding, RuntimeError, TurnStatus,
+    acp::{AcpRuntime, ACP_CONNECT_LIVENESS_DEADLINE},
+    process::CancelHandle,
+    RuntimeBinding, RuntimeError, TurnStatus,
 };
 use tofu_oauth::antigravity::find_cli;
 
@@ -29,7 +31,7 @@ const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
 const OPENCODE_PATH: &str = "/api/v4/oauth/opencode";
 // Settings handshake and logout request deadlines in docs/modules/auth_providers_billing.md.
-const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = ACP_CONNECT_LIVENESS_DEADLINE;
 const ANTIGRAVITY_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const ANTIGRAVITY_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 const ANTIGRAVITY_PERSONAL_LOGIN: &str = "oauth-personal";

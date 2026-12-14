@@ -67,6 +67,9 @@ export function createProjectCoordinationSurface(ports: {
 
   canCreate?(): boolean;
 
+  /** Optional live activity read for the bound coordinator conversation (streaming phase/tool). */
+  liveActivity?(conversationId: string): { label: string; title?: string; streaming?: boolean } | null;
+
   changed?(): void;
 }) {
   let alive = true, generation = 0, pending = false;
@@ -399,7 +402,10 @@ export function createProjectCoordinationSurface(ports: {
       // A settled non-unread report changes no visible fact, so it must not
       // replace the row or its focus. Unread state and failures do.
       const visibleReport = report?.unread ? report : null;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressUnavailable, boardViewUnavailable, visibleReport,
+      const live = binding?.availability === 'available'
+        ? ports.liveActivity?.(binding.conversationId) ?? null
+        : null;
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressEvidence, progressUnavailable, boardViewUnavailable, visibleReport, live,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
@@ -465,10 +471,17 @@ export function createProjectCoordinationSurface(ports: {
         leader.textContent = t('projectCoordination.coordinator'); body.append(leader);
         const meta = document.createElement('span'); meta.className = 'coordination-leader-meta';
         if (available) {
-          meta.textContent = detailsPending ? t('common.loading')
+          const baseMeta = detailsPending ? t('common.loading')
             : progressUnavailable ? t('projectCoordination.boardUnavailable')
             : coordinatorProgressHeadline(progressBoard, progressEvidence) ?? t('projectCoordination.sidebarIdle');
-          if (progressBoard) row.title = `${t('projectCoordination.openCoordinator')} · ${coordinatorProgressText(translation, progressBoard.summary)}`;
+          meta.textContent = live?.label
+            ? (progressBoard ? `${baseMeta} · ${live.label}` : live.label)
+            : baseMeta;
+          if (live?.streaming) row.dataset.liveBusy = 'true';
+          const titleParts = [t('projectCoordination.openCoordinator')];
+          if (progressBoard) titleParts.push(coordinatorProgressText(translation, progressBoard.summary));
+          if (live?.title || live?.label) titleParts.push(live.title || live.label);
+          row.title = titleParts.join(' · ');
         } else {
           meta.textContent = t(!binding ? 'projectCoordination.error' : binding.availability === 'unbound'
             ? 'projectCoordination.unbound' : 'projectCoordination.unavailable');

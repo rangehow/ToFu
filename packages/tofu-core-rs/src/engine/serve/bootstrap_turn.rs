@@ -1376,7 +1376,6 @@ pub(super) fn recover_crashed_running_attempt(
         .cloned()
         .unwrap_or_default();
     let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
-    let external_runtime = antigravity::selected(&attempt["config"]);
 
     // Fail closed if the original worker execution witness names a live PID.
     if let Some(recorded_pid) = config_map
@@ -1464,13 +1463,9 @@ pub(super) fn recover_crashed_running_attempt(
     // A second recovery of an explicit checkpoint Continue would need the
     // paid lineage of more than one source Attempt. A bounded execution also
     // needs its original usage and deadline; retain the interrupted head.
-    if project_dispatch
-        || external_runtime
-        || attended_limits::from_saved_config(&Value::Object(config_map.clone()), ctx.owner_user_id)
-            .is_some()
-        || is_attended_checkpoint_recovery(attempt, &config_map)
-        || worker_cancellation_requested(&closed)
+    if worker_cancellation_requested(&closed)
         || ctx.shutdown.load(Ordering::SeqCst)
+        || is_attended_checkpoint_recovery(attempt, &config_map)
     {
         if !ctx.shutdown.load(Ordering::SeqCst) {
             super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
@@ -1478,22 +1473,70 @@ pub(super) fn recover_crashed_running_attempt(
         return;
     }
 
+    if try_dispatch_restart_successor(
+        ctx,
+        &retired.conversation_id,
+        &retired.turn_id,
+        attempt_id,
+        Some(retired.projection_revision),
+        &config_map,
+    )
+    .is_none()
+    {
+        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
+    }
+}
+
+/// Shared eligibility + creation + dispatch helper for resuming a
+/// restart-interrupted Attempt (`recover_crashed_running_attempt` and
+/// `PLANNED_RESTART` seamless worker handoff in `execute_job.rs`).
+///
+/// Returns `Some(successor_attempt_id)` when a storage-issued successor attempt
+/// was created and dispatched for the next resident engine to claim; returns
+/// `None` (without failing noisily on known ineligible shapes) when the source
+/// Attempt requires human/project re-admission, uses an external CLI runtime,
+/// carries an attended `_coordinatorReportScope`, or is paused by the restart
+/// storm guard.
+pub(super) fn try_dispatch_restart_successor(
+    ctx: &ServeContext,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    fallback_projection_revision: Option<u64>,
+    config_map: &Map<String, Value>,
+) -> Option<String> {
+    let config_value = Value::Object(config_map.clone());
+    let project_dispatch = config_map.contains_key(PROJECT_DISPATCH_ADMISSION_KEY);
+    let external_runtime = antigravity::selected(&config_value)
+        || config_map
+            .get("externalRuntime")
+            .is_some_and(|value| !value.is_null());
+    // An attended Coordinator Turn carries `_coordinatorReportScope`; storage's
+    // `coordinator_report::successor_scope` strictly forbids unattended
+    // takeover without a verified human `dispatch_principal` (R9). Skip
+    // unattended successor creation cleanly instead of hitting deterministic
+    // `database_conflict` and stranding subsequent queued turns.
+    let attended_coordinator_scope =
+        config_map.contains_key(tofu_contracts::coordinator_report::ATTEMPT_SCOPE);
+    if project_dispatch
+        || external_runtime
+        || attended_coordinator_scope
+        || attended_limits::from_saved_config(&config_value, ctx.owner_user_id).is_some()
+    {
+        return None;
+    }
+
     if let Some(ref guard) = ctx.auto_resume_pause_guard {
         eprintln!(
             "tofu-engine serve: auto-resume standing down for {attempt_id} ({guard}); waiting for manual Continue"
         );
-        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
-        return;
+        return None;
     }
 
     // The settled owner may have selected a required human answer. A resident
     // takeover cannot synthesize the owner action or reissue its model call.
-    let Ok(retired_turn) =
-        read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
-    else {
-        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
-        return;
-    };
+    let retired_turn =
+        read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id).ok()?;
     let options = retired_turn["settlement"]["resumeOptions"]
         .as_array()
         .map(Vec::as_slice)
@@ -1501,9 +1544,11 @@ pub(super) fn recover_crashed_running_attempt(
     let offers_continue = options
         .iter()
         .any(|option| option["operation"] == "continue");
-    if !offers_continue {
-        super::execute_job::drain_next_queued_turn(ctx, conversation_id, &config_map);
-        return;
+    let offers_regenerate = options
+        .iter()
+        .any(|option| option["operation"] == "regenerate");
+    if !offers_continue && !offers_regenerate {
+        return None;
     }
     let has_completed_checkpoint = locate_source_checkpoint_archive(
         &ctx.client,
@@ -1511,7 +1556,7 @@ pub(super) fn recover_crashed_running_attempt(
         conversation_id,
         turn_id,
         attempt_id,
-        &config_map,
+        config_map,
     )
     .is_some();
     let projection = retired_turn.get("projection").and_then(Value::as_object);
@@ -1535,26 +1580,28 @@ pub(super) fn recover_crashed_running_attempt(
             .as_u64()
             .unwrap_or(0)
             == 0;
-    let offers_regenerate = options
-        .iter()
-        .any(|option| option["operation"] == "regenerate");
     let resume_operation = if !has_completed_checkpoint && source_unproduced && offers_regenerate {
         // The interrupted attempt died before Round 1 completed (no paid rounds
         // and no checkpoint archive). Regenerating replays cleanly from the
         // original input instead of failing with `checkpoint_not_found`.
         "regenerate"
-    } else {
+    } else if offers_continue {
         "continue"
+    } else {
+        return None;
     };
+    let expected_revision = retired_turn["projectionRevision"]
+        .as_u64()
+        .or(fallback_projection_revision)?;
     let successor_cmd = format!("restart-resume:{attempt_id}");
-    let successor_cfg = sanitize_successor_config(&config_map);
+    let successor_cfg = sanitize_successor_config(config_map);
     let created = match create_successor_attempt(
         &ctx.client,
         ctx.owner_user_id,
-        &retired.conversation_id,
-        &retired.turn_id,
+        conversation_id,
+        turn_id,
         resume_operation,
-        retired.projection_revision,
+        expected_revision,
         successor_cfg,
         &successor_cmd,
     ) {
@@ -1564,7 +1611,7 @@ pub(super) fn recover_crashed_running_attempt(
                 "tofu-engine serve: create_successor_attempt for {attempt_id} failed: {}: {}",
                 err.code, err.message
             );
-            return;
+            return None;
         }
     };
     let Some(successor_attempt_id) = created
@@ -1572,14 +1619,15 @@ pub(super) fn recover_crashed_running_attempt(
         .and_then(|a| a.get("attemptId"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        .map(str::to_owned)
     else {
         eprintln!("tofu-engine serve: create_successor_attempt returned no attemptId: {created}");
-        return;
+        return None;
     };
     if let Err(err) = dispatch_attempt_worker(
         &ctx.client,
         ctx.owner_user_id,
-        successor_attempt_id,
+        &successor_attempt_id,
         now_unix_ms(),
         &format!("{successor_cmd}:dispatch"),
     ) {
@@ -1587,7 +1635,9 @@ pub(super) fn recover_crashed_running_attempt(
             "tofu-engine serve: dispatch_attempt_worker({successor_attempt_id}) failed: {}: {}",
             err.code, err.message
         );
+        return None;
     }
+    Some(successor_attempt_id)
 }
 
 #[cfg(test)]

@@ -35,6 +35,18 @@ pub(crate) fn watchdog_home_location(routes: &NativeRoutes, owner_id: i64) -> St
     watchdog_location(routes, owner_id)
 }
 
+/// Throwaway probe / live-e2e test conversations should never pollute Office
+/// alarms or wake the Watchdog LLM.
+pub(crate) fn is_ephemeral_probe_conv_id(conv_id: &str) -> bool {
+    let cid = conv_id.trim();
+    cid.starts_with("live-e2e-")
+        || cid.starts_with("probe-")
+        || cid.starts_with("ag-auto-")
+        || cid.starts_with("ag-live-")
+        || cid.starts_with("ag-prev-")
+        || cid.starts_with("codex-live-verify-")
+}
+
 pub(crate) struct CoordinationBinding {
     pub project_path: String,
     pub conversation_id: String,

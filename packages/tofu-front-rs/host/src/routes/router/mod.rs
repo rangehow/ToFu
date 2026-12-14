@@ -50,8 +50,8 @@ pub(super) use office_reports::OfficeReports;
 // Cross-module and sibling-submodule re-exports
 use bindings::coordination_binding_page;
 pub(crate) use bindings::{
-    coordinator_report_destination, global_router_conversation_id, router_home_location,
-    watchdog_home_location, CoordinationBinding,
+    coordinator_report_destination, global_router_conversation_id, is_ephemeral_probe_conv_id,
+    router_home_location, watchdog_home_location, CoordinationBinding,
 };
 pub(super) use bindings::{read_coordination_binding, watchdog_location};
 pub(crate) use delegation_grants::allows_project_follow_up;

@@ -66,11 +66,11 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 |---|---|
 | `tofu-agent-runtime` | `acp`, `approval`, `claude`, `codex`, `context`, `contracts`, `pool`, `process`, … |
 | `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
-| `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
+| `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `generated_command_timeouts`, `network_evidence`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
-| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
+| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `conv`, `ctl`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `continuation_policy`, `conversation_dispatch`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |

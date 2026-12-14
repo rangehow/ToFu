@@ -537,11 +537,28 @@ export function scanApiSources(sources) {
   return { endpoints, deferred, forwarders, errors };
 }
 
+const GIT_OVERRIDE_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+  'GIT_SUPER_PREFIX',
+];
+
+function cleanGitEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of GIT_OVERRIDE_ENV_KEYS) delete env[key];
+  return env;
+}
+
 export function collectApiSources(root) {
   const names = execFileSync(
     'git',
     ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'frontend/src', 'static'],
-    { cwd: root, encoding: 'utf8' },
+    { cwd: root, encoding: 'utf8', env: cleanGitEnv() },
   ).split('\0');
   const sources = Object.fromEntries([...new Set(names)].filter((name) => (
     (/^frontend\/src\/.*\.(?:ts|js)$/.test(name)

@@ -553,6 +553,7 @@ impl NativeRoutes {
     pub fn with_wake_broker(mut self: Arc<Self>, broker: Arc<ConversationWakeBroker>) -> Arc<Self> {
         broker.add_scope_listener(Arc::new(|scopes| {
             wake_task_streams_for_scopes(scopes);
+            conversations::supervision::wake_all_watch_streams();
         }));
         Arc::get_mut(&mut self)
             .expect("wake broker attaches before NativeRoutes is shared")

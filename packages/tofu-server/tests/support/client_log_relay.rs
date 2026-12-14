@@ -21,7 +21,6 @@ fn sqlite_client_relay_persists_sanitized_browser_logs() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_client_relay_persists_sanitized_browser_logs() {
     let root = scratch("tofudb-client-log-relay");
     let daemon = start_native_authority_for_owner(&root, 1, false);

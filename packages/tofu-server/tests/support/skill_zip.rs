@@ -20,7 +20,6 @@ fn sqlite_skill_zip_installs_to_the_owner_global_store() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_skill_zip_installs_to_the_owner_global_store() {
     let root = scratch("skill-zip-tofudb");
     let daemon = start_native_authority_for_owner(&root, 1, false);

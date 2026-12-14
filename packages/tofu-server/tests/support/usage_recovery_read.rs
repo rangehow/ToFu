@@ -33,7 +33,6 @@ fn tofudb_usage_recovery_checks_durable_attempt_and_effects() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn daemon_usage_recovery_checks_durable_attempt_and_effects() {
     let root = scratch("daemon-usage-recovery-read");
     let authority = start_native_authority(&root, false);
@@ -60,7 +59,6 @@ fn sqlite_usage_recovery_preserves_confirmation_provenance() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_usage_recovery_preserves_confirmation_provenance() {
     let root = scratch("tofudb-usage-recovery-provenance");
     let authority = start_native_authority(&root, false);

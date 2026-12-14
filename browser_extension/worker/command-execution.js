@@ -25,6 +25,7 @@ class BrowserCommandExecutor {
     this.inflight.add(key);
     let result = null;
     let error = null;
+    let errorMeta = null;
     let resources;
     try {
       resources = ports.createResources();
@@ -38,8 +39,20 @@ class BrowserCommandExecutor {
       ports.log(`✓ ${command.type} (${ports.now() - start}ms)`);
     } catch (failure) {
       error = failure?.message || String(failure);
+      const inferredPhase = failure?.tofuPhase
+        || (/timed out/i.test(error) ? 'timeout'
+          : /syntaxerror|evalerror|content security policy|unsafe-eval/i.test(error) ? 'compile'
+          : /^(?:Unknown command:|No |Cannot (?:verify|execute|interact|read|snapshot|annotate|upload|capture|fetch|research|use DevTools)|Tab \d+ not found|Page origin changed|Target frame|Invalid )/i.test(error) ? 'precheck'
+          : 'runtime');
+      errorMeta = {
+        phase: inferredPhase,
+        ...(failure?.tofuCode ? {code: String(failure.tofuCode)}
+          : (failure?.name && failure.name !== 'Error' ? {code: String(failure.name)} : {})),
+        ...(failure?.tofuStack ? {stack: String(failure.tofuStack).slice(0, 1500)} : {}),
+        ...(failure?.tofuPage && typeof failure.tofuPage === 'object' ? {page: failure.tofuPage} : {}),
+      };
       this.failed += 1;
-      ports.error(`✗ ${command.type}: ${error}`);
+      ports.error(`✗ ${command.type} [${inferredPhase}]: ${error}`);
     } finally {
       if (resources) {
         try { await resources.close(); }
@@ -47,6 +60,7 @@ class BrowserCommandExecutor {
           ports.warn(`Temporary tab cleanup failed: ${ports.describeError(failure)}`);
           if (!error) {
             error = `Temporary browser tab cleanup failed: ${ports.describeError(failure)}`;
+            errorMeta = {phase: 'runtime', code: 'temporary_tab_cleanup_failed'};
             result = null;
             this.completed -= 1;
             this.failed += 1;
@@ -54,7 +68,10 @@ class BrowserCommandExecutor {
         }
       }
     }
-    ports.outbox.enqueue(connection, {id: command.id, result, error});
+    const receipt = errorMeta
+      ? {id: command.id, result, error, errorMeta}
+      : {id: command.id, result, error};
+    ports.outbox.enqueue(connection, receipt);
     this.inflight.delete(key);
     ports.settled(connection);
   }

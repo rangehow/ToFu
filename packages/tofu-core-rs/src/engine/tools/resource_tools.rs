@@ -1804,3 +1804,334 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         Err(error) => storage_err_run("resource_change", error),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::cancel::CancelToken;
+    use crate::engine::tools::web::{HomeResourceEndpoint, WebToolConfig};
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+
+    static RT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    const RT_SECRET: &[u8] = b"resource-tools-unit-secret-0123456789";
+
+    struct ResourceDb {
+        root: PathBuf,
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner_id: u64,
+    }
+
+    impl ResourceDb {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = RT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-res-tools-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            std::fs::create_dir_all(&root).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut RT_SECRET.to_vec()).unwrap();
+            let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner_id,
+            }
+        }
+
+        fn client(&self) -> Arc<tofu_storage_client::StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    RT_SECRET,
+                    self.owner_id,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for ResourceDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn schemas_owner_isolation_and_query_mode_validation_fail_closed() {
+        let qs = query_schema();
+        assert_eq!(qs["additionalProperties"], json!(false));
+        assert!(qs["properties"]["review_id"].is_object());
+        let cs = change_schema();
+        assert!(cs["properties"]["operation"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "prepare_colab"));
+        let es = execution_schema();
+        assert_eq!(es["additionalProperties"], json!(false));
+
+        let db = ResourceDb::start("val", 7);
+        let client = db.client();
+        let web = WebToolConfig::default();
+        let cancel = CancelToken::new();
+
+        // Owner mismatch refuses both `query` and `draft` before entry.
+        let wrong_ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 8,
+            conversation_id: "conv-r",
+            task_id: "t-r",
+            turn_id: "turn-r",
+            call_id: "c-wrong",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+        for run in [
+            query(&wrong_ctx, &json!({}), &web, &cancel),
+            draft(&wrong_ctx, &json!({"operation": "prepare_colab"})),
+        ] {
+            match run {
+                ToolRun::RefusedBeforeEntry { reason } => {
+                    assert!(reason.contains("owner_scope_mismatch"), "{reason}");
+                }
+                other => panic!("expected owner refusal, got: {other:?}"),
+            }
+        }
+
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-r",
+            task_id: "t-r",
+            turn_id: "turn-r",
+            call_id: "c-q",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+
+        // `review_id` must be used alone and match `rch-...`.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = query(
+            &ctx,
+            &json!({"review_id": "rch-12345678", "query": "gpu"}),
+            &web,
+            &cancel,
+        )
+        else {
+            panic!("mixed review_id must fail");
+        };
+        assert_eq!(
+            output,
+            "Use review_id by itself to read a resource approval."
+        );
+
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = query(
+            &ctx,
+            &json!({"review_id": "not-a-review-id"}),
+            &web,
+            &cancel,
+        )
+        else {
+            panic!("bad review_id format must fail");
+        };
+        assert_eq!(output, "Use the exact rch- ID from the resource approval.");
+
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = query(
+            &ctx,
+            &json!({"review_id": "rch-0123456789abcdef0123456789abcdef"}),
+            &web,
+            &cancel,
+        )
+        else {
+            panic!("unknown review_id must report not found");
+        };
+        assert_eq!(output, "Resource review not found.");
+
+        // `observations` cannot combine with another query mode.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = query(
+            &ctx,
+            &json!({"observations": {}, "discoveries": true}),
+            &web,
+            &cancel,
+        )
+        else {
+            panic!("mixed observations must fail");
+        };
+        assert_eq!(
+            output,
+            "Choose observations or another resource query mode."
+        );
+
+        // Unregistered `shared_roots_on` node is refused cleanly.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = query(
+            &ctx,
+            &json!({"shared_roots_on": "node-missing"}),
+            &web,
+            &cancel,
+        )
+        else {
+            panic!("unknown paired node must fail");
+        };
+        assert_eq!(output, "Choose a registered paired node ID.");
+
+        // Pre-cancelled `read_home_resources` returns `Cancelled { entered: false }`.
+        let web_with_home = WebToolConfig {
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: db.root.clone(),
+                owner: 7,
+            }),
+            ..Default::default()
+        };
+        let cancelled = CancelToken::new();
+        cancelled.cancel("user_abort");
+        assert_eq!(
+            query(
+                &ctx,
+                &json!({"observations": {}}),
+                &web_with_home,
+                &cancelled
+            ),
+            ToolRun::Cancelled { entered: false }
+        );
+    }
+
+    #[test]
+    fn resource_change_draft_persists_reads_back_is_idempotent_and_rejects_conflicting_replay() {
+        let db = ResourceDb::start("draft", 7);
+        let client = db.client();
+        let web = WebToolConfig::default();
+        let cancel = CancelToken::new();
+
+        let ctx = StorageToolContext {
+            client: &client,
+            owner_user_id: 7,
+            conversation_id: "conv-res-draft",
+            task_id: "t-res-draft",
+            turn_id: "turn-res-draft",
+            call_id: "call-colab-1",
+            frame_id: 0,
+            pending_subframe_folds: None,
+        };
+
+        // Invalid operation rejected with schema hint.
+        let ToolRun::Finished {
+            output: bad_op,
+            is_error: true,
+        } = draft(&ctx, &json!({"operation": "unknown_op"}))
+        else {
+            panic!("invalid operation must fail");
+        };
+        assert!(!bad_op.is_empty());
+
+        // Valid `prepare_colab` draft creates a durable ChangeRecord awaiting confirmation.
+        let colab_args = json!({
+            "operation": "prepare_colab",
+            "requirements": {
+                "variant": "VARIANT_GPU",
+                "accelerator": "T4"
+            }
+        });
+        let ToolRun::Finished {
+            output: d1,
+            is_error: false,
+        } = draft(&ctx, &colab_args)
+        else {
+            panic!("prepare_colab draft must succeed");
+        };
+        let d1_val: Value = serde_json::from_str(&d1).unwrap();
+        let review_id = d1_val["id"].as_str().expect("draft id").to_owned();
+        assert!(review_id.starts_with("rch-"), "{review_id}");
+        assert_eq!(
+            d1_val["review_url"],
+            json!(format!("#/devices/changes/{review_id}"))
+        );
+
+        // Reading back by `review_id` returns the saved review with `evidence == "saved_resource_review"`.
+        let ToolRun::Finished {
+            output: read_out,
+            is_error: false,
+        } = query(&ctx, &json!({"review_id": review_id}), &web, &cancel)
+        else {
+            panic!("query by review_id must succeed");
+        };
+        let read_val: Value = serde_json::from_str(&read_out).unwrap();
+        assert_eq!(read_val["id"], review_id);
+        assert_eq!(read_val["evidence"], "saved_resource_review");
+
+        // Replaying the exact same draft under the same `call_id` is idempotent.
+        let ToolRun::Finished {
+            output: d2,
+            is_error: false,
+        } = draft(&ctx, &colab_args)
+        else {
+            panic!("idempotent replay must succeed");
+        };
+        let d2_val: Value = serde_json::from_str(&d2).unwrap();
+        assert_eq!(d2_val["id"], review_id);
+
+        // Replaying a DIFFERENT intent under the same `call_id` fails closed!
+        let ToolRun::Finished {
+            output: conflict,
+            is_error: true,
+        } = draft(
+            &ctx,
+            &json!({
+                "operation": "prepare_colab",
+                "requirements": {
+                    "variant": "VARIANT_CPU"
+                }
+            }),
+        )
+        else {
+            panic!("conflicting replay under same call_id must fail");
+        };
+        assert_eq!(
+            conflict,
+            "The recorded draft belongs to a different resource change."
+        );
+    }
+}

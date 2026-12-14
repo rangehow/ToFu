@@ -185,7 +185,11 @@ mod owned_image_wire_tests {
                 ]}],
                 "base_url":"http://127.0.0.1:1/v1","api_key":"local-key",
             });
-            assert!(wire::prepare_request_json(&raw).is_err(), "{protocol:?}");
+            let raw_err = wire::prepare_request_json(&raw).unwrap_err();
+            assert!(
+                raw_err.to_string().contains("image") || raw_err.to_string().contains("media"),
+                "{protocol:?}: unexpected wire image refusal: {raw_err}"
+            );
         }
     }
 }
@@ -241,10 +245,25 @@ mod owned_video_wire_tests {
             ])
         );
         options.protocol = Protocol::OpenAi;
-        assert!(prepare(&request, &options).is_err());
+        let wrong_proto_err = prepare(&request, &options)
+            .err()
+            .expect("non-Gemini protocol must refuse video attachment");
+        assert!(
+            wrong_proto_err.to_string().contains("video")
+                || wrong_proto_err.to_string().contains("Gemini"),
+            "unexpected non-Gemini video refusal: {wrong_proto_err}"
+        );
         request.messages = restored.into_iter().map(std::sync::Arc::new).collect();
         options.protocol = Protocol::Gemini;
-        assert!(prepare(&request, &options).is_err());
+        let unresolved_err = prepare(&request, &options)
+            .err()
+            .expect("unresolved video reference must be refused");
+        assert!(
+            unresolved_err.to_string().contains("video")
+                || unresolved_err.to_string().contains("resolved")
+                || unresolved_err.to_string().contains("owner"),
+            "unexpected unresolved video ref refusal: {unresolved_err}"
+        );
     }
 }
 
@@ -408,10 +427,11 @@ pub fn prepare_with_extras(
         // automatic mid-anchor layout must not move or multiply them.
         body.insert("_tofuCompilerBreakpoints".to_owned(), json!(true));
     }
-    let include_stream_usage = body
-        .shift_remove("_tofuMeteredStreamUsage")
+    let omit_stream_options = body
+        .shift_remove("_tofuOmitStreamOptions")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let _legacy_metered_stream_usage = body.shift_remove("_tofuMeteredStreamUsage");
     let sealed = wire::prepare_with_payload_hook(
         body,
         options.protocol,
@@ -421,9 +441,12 @@ pub fn prepare_with_extras(
             if options.protocol == Protocol::Anthropic {
                 cap_anthropic_cache_controls(wire_root, 4);
             }
-            if include_stream_usage && options.protocol == Protocol::OpenAi {
+            if !omit_stream_options && options.protocol == Protocol::OpenAi {
                 if let Some(obj) = wire_root.as_object_mut() {
-                    obj.insert("stream_options".to_owned(), json!({"include_usage": true}));
+                    let is_streaming = obj.get("stream").and_then(Value::as_bool).unwrap_or(true);
+                    if is_streaming && !obj.contains_key("stream_options") {
+                        obj.insert("stream_options".to_owned(), json!({"include_usage": true}));
+                    }
                 }
             }
         },
@@ -3253,6 +3276,9 @@ pub fn stream_decode(
     loop {
         if cancel.is_cancelled() {
             let partial_text = parser.partial_text().to_owned();
+            if let Some(usage) = parser.partial_usage() {
+                on_item(StreamItem::Usage(usage));
+            }
             return ProviderReport {
                 outcome: ProviderOutcome::Cancelled { partial_text },
                 parsed: None,
@@ -3324,6 +3350,9 @@ pub fn stream_decode(
             Err(err) => {
                 let partial_text = parser.partial_text().to_owned();
                 if cancel.is_cancelled() {
+                    if let Some(usage) = parser.partial_usage() {
+                        on_item(StreamItem::Usage(usage));
+                    }
                     return ProviderReport {
                         outcome: ProviderOutcome::Cancelled { partial_text },
                         parsed: None,
@@ -3365,6 +3394,9 @@ pub fn stream_decode(
     }
     if cancel.is_cancelled() {
         let partial_text = parser.partial_text().to_owned();
+        if let Some(usage) = parser.partial_usage() {
+            on_item(StreamItem::Usage(usage));
+        }
         return ProviderReport {
             outcome: ProviderOutcome::Cancelled { partial_text },
             parsed: None,
@@ -3377,16 +3409,21 @@ pub fn stream_decode(
     }
 
     let parsed = parser.finish(&mut |delta| dispatch_delta(delta, on_item, cancel));
-    let partial_text = match &parsed {
-        Ok(StreamOutcome::Finished(done)) => done
-            .message
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
-        _ => String::new(),
+    let (partial_text, finished_usage) = match &parsed {
+        Ok(StreamOutcome::Finished(done)) => (
+            done.message
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            (!done.usage.is_empty()).then(|| Value::Object(done.usage.clone())),
+        ),
+        _ => (String::new(), None),
     };
     let outcome = if cancel.is_cancelled() {
+        if let Some(usage) = finished_usage {
+            on_item(StreamItem::Usage(usage));
+        }
         ProviderOutcome::Cancelled { partial_text }
     } else {
         map_parsed_outcome(&parsed, partial_text, true)
@@ -3567,6 +3604,9 @@ pub struct WireEndpointTarget {
     pub extra_headers: Vec<(String, String)>,
     pub inference_profile: Option<Value>,
     pub max_tokens: u64,
+    pub provider_id: String,
+    pub credential_id: String,
+    pub key_tail: String,
 }
 
 impl std::fmt::Debug for WireEndpointTarget {
@@ -3577,8 +3617,23 @@ impl std::fmt::Debug for WireEndpointTarget {
             .field("api_key", &"[redacted]")
             .field("protocol", &self.protocol)
             .field("max_tokens", &self.max_tokens)
+            .field("provider_id", &self.provider_id)
+            .field("credential_id", &self.credential_id)
+            .field("key_tail", &self.key_tail)
             .finish()
     }
+}
+
+fn safe_key_tail(raw_key: &str, oauth_bearer: bool) -> String {
+    if oauth_bearer {
+        return String::new();
+    }
+    let trimmed = raw_key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() < 8 {
+        return String::new();
+    }
+    chars[chars.len() - 4..].iter().collect()
 }
 
 impl WireEndpointTarget {
@@ -3594,6 +3649,7 @@ impl WireEndpointTarget {
                 extra_headers.push((name.to_owned(), value.to_owned()));
             }
         }
+        let key_tail = safe_key_tail(&resolved.api_key, resolved.oauth_bearer);
         let api_key = if resolved.oauth_bearer {
             // Send OAuth token strictly as `Authorization: Bearer <token>` and
             // omit API-key-only headers (`x-api-key`, `x-goog-api-key`).
@@ -3618,6 +3674,9 @@ impl WireEndpointTarget {
             extra_headers,
             inference_profile: resolved.inference_profile,
             max_tokens: resolved.max_output_tokens.unwrap_or(default_max_tokens),
+            provider_id: resolved.provider_id,
+            credential_id: resolved.credential_id,
+            key_tail,
         }
     }
 
@@ -3896,6 +3955,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         output_cap: Option<u64>,
         omit_tools: bool,
         fold_system: bool,
+        omit_stream_options: bool,
     ) -> Result<PreparedRequest, String> {
         let messages = if fold_system {
             fold_system_messages(&request.messages)
@@ -3993,10 +4053,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     .and_then(Value::as_str)
                     == Some("unsupported")
             });
-        if metered_protocol == Some(Protocol::OpenAi)
-            || (target.protocol == Protocol::OpenAi && !stream_usage_unsupported)
-        {
-            merged_extras.insert("_tofuMeteredStreamUsage".into(), json!(true));
+        if (omit_stream_options || stream_usage_unsupported) && metered_protocol.is_none() {
+            merged_extras.insert("_tofuOmitStreamOptions".into(), json!(true));
         }
         let extras_ref = (!merged_extras.is_empty()).then_some(&merged_extras);
         let mut prepared = prepare_with_extras(&wire_request, &options, extras_ref)
@@ -4213,6 +4271,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
 
                 let mut omit_tools = false;
                 let mut fold_system = false;
+                let mut omit_stream_options = false;
                 let mut geo_healed = false;
                 loop {
                     if cancel.is_cancelled() {
@@ -4230,6 +4289,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         output_cap,
                         omit_tools,
                         fold_system,
+                        omit_stream_options,
                     ) {
                         Ok(p) => p,
                         Err(detail) => {
@@ -4251,6 +4311,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 output_cap,
                                 omit_tools,
                                 fold_system,
+                                omit_stream_options,
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
@@ -4260,19 +4321,28 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         }
                     }
 
-                    let attempt_trace =
-                        if total_attempts == 1 && !omit_tools && !fold_system && !geo_healed {
-                            self.trace_id.clone()
-                        } else {
-                            format!(
-                                "{}-a{}{}{}{}",
-                                self.trace_id,
-                                total_attempts,
-                                if omit_tools { "-notools" } else { "" },
-                                if fold_system { "-nosys" } else { "" },
-                                if geo_healed { "-geo" } else { "" }
-                            )
-                        };
+                    let attempt_trace = if total_attempts == 1
+                        && !omit_tools
+                        && !fold_system
+                        && !omit_stream_options
+                        && !geo_healed
+                    {
+                        self.trace_id.clone()
+                    } else {
+                        format!(
+                            "{}-a{}{}{}{}{}",
+                            self.trace_id,
+                            total_attempts,
+                            if omit_tools { "-notools" } else { "" },
+                            if fold_system { "-nosys" } else { "" },
+                            if omit_stream_options {
+                                "-nostreamopts"
+                            } else {
+                                ""
+                            },
+                            if geo_healed { "-geo" } else { "" }
+                        )
+                    };
                     let ep_key = target.endpoint_key();
                     if let Some(dispatch) = dispatch.as_mut() {
                         if let Some(authorize) = dispatch.authorize.as_mut() {
@@ -4283,6 +4353,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         dispatch.evidence.entered_transport = true;
                     }
 
+                    let stream_started = Instant::now();
                     match self
                         .transport
                         .open_stream(&prepared.sealed, &attempt_trace, cancel)
@@ -4314,7 +4385,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         Ok(stream) => {
                             let header_retry_after = stream.retry_after_secs;
                             let mut emitted_any = false;
-                            let report = stream_decode(
+                            let mut report = stream_decode(
                                 &prepared,
                                 stream,
                                 &attempt_trace,
@@ -4324,6 +4395,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 },
                                 cancel,
                             );
+                            let stream_elapsed_ms = stream_started.elapsed().as_millis() as u64;
                             if let Some(dispatch) = dispatch.as_mut() {
                                 dispatch.evidence.usage = match metered_protocol {
                                     Some(Protocol::OpenAi) => {
@@ -4351,13 +4423,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             .keys()
                                             .all(|key| matches!(key.as_str(), "role" | "content"))
                                     {
+                                        let mut usage_val = Value::Object(done.usage.clone());
+                                        stamp_dispatch_usage_metadata(
+                                            &mut usage_val,
+                                            target,
+                                            &attempt_trace,
+                                            stream_elapsed_ms,
+                                        );
                                         return (
                                             ProviderOutcome::Completed {
                                                 text: String::new(),
                                                 tool_calls: Vec::new(),
                                                 finish_reason: "stop".to_owned(),
                                                 reasoning_blocks: Vec::new(),
-                                                usage: Value::Object(done.usage.clone()),
+                                                usage: usage_val,
                                             },
                                             total_attempts,
                                         );
@@ -4365,6 +4444,22 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 }
                             }
                             match &report.outcome {
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !omit_stream_options
+                                    && target.protocol == Protocol::OpenAi
+                                    && is_stream_options_unsupported_error(detail) =>
+                                {
+                                    omit_stream_options = true;
+                                    continue;
+                                }
                                 ProviderOutcome::HttpError {
                                     status,
                                     partial_text,
@@ -4446,6 +4541,16 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     if let Some(ref cb) = self.circuit_breaker {
                                         cb.record_success(&ep_key);
                                     }
+                                    if let ProviderOutcome::Completed { ref mut usage, .. } =
+                                        report.outcome
+                                    {
+                                        stamp_dispatch_usage_metadata(
+                                            usage,
+                                            target,
+                                            &attempt_trace,
+                                            stream_elapsed_ms,
+                                        );
+                                    }
                                     return (report.outcome, total_attempts);
                                 }
                                 _ => return (report.outcome, total_attempts),
@@ -4476,6 +4581,68 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             total_attempts,
         )
     }
+}
+
+fn stamp_dispatch_usage_metadata(
+    usage: &mut Value,
+    target: &WireEndpointTarget,
+    trace_id: &str,
+    stream_elapsed_ms: u64,
+) {
+    if !usage.is_object() {
+        *usage = Value::Object(serde_json::Map::new());
+    }
+    let Some(map) = usage.as_object_mut() else {
+        return;
+    };
+    map.entry("stream_elapsed_ms".to_owned())
+        .or_insert_with(|| json!(stream_elapsed_ms));
+    if !trace_id.is_empty() {
+        map.entry("trace_id".to_owned())
+            .or_insert_with(|| json!(trace_id));
+    }
+    let mut dispatch = map
+        .get("_dispatch")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !target.wire_model_id.is_empty() {
+        dispatch
+            .entry("model".to_owned())
+            .or_insert_with(|| json!(target.wire_model_id));
+    }
+    dispatch
+        .entry("protocol".to_owned())
+        .or_insert_with(|| json!(target.protocol.name()));
+    if !target.provider_id.is_empty() {
+        dispatch
+            .entry("provider_id".to_owned())
+            .or_insert_with(|| json!(target.provider_id));
+    }
+    if !target.credential_id.is_empty() {
+        dispatch
+            .entry("key".to_owned())
+            .or_insert_with(|| json!(target.credential_id));
+    }
+    if !target.key_tail.is_empty() {
+        dispatch
+            .entry("key_tail".to_owned())
+            .or_insert_with(|| json!(target.key_tail));
+    }
+    if !dispatch.is_empty() {
+        map.insert("_dispatch".to_owned(), Value::Object(dispatch));
+    }
+}
+
+fn is_stream_options_unsupported_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("stream_options")
+        && (lower.contains("unsupported")
+            || lower.contains("unknown")
+            || lower.contains("unrecognized")
+            || lower.contains("not allowed")
+            || lower.contains("invalid")
+            || lower.contains("extra_forbidden"))
 }
 
 fn is_function_calling_unsupported_error(detail: &str) -> bool {
@@ -4919,6 +5086,9 @@ mod context_overflow_classification_tests {
                 base_url: "https://api.openai.com/v1".into(),
                 api_key: "sk-test".into(),
                 wire_model_id: "gpt-5.4".into(),
+                provider_id: String::new(),
+                credential_id: String::new(),
+                key_tail: String::new(),
                 max_tokens: 1024,
                 inference_profile: profile,
                 extra_headers: Vec::new(),
@@ -4949,7 +5119,7 @@ mod context_overflow_classification_tests {
         let p_default = make_provider(None);
         let target_default = &p_default.routes["gpt-5.4"][0];
         let prep = p_default
-            .prepare_for_target(&req, target_default, None, None, true, false)
+            .prepare_for_target(&req, target_default, None, None, true, false, false)
             .unwrap();
         let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
         assert_eq!(body["stream_options"]["include_usage"], json!(true));
@@ -4959,7 +5129,7 @@ mod context_overflow_classification_tests {
         })));
         let target_unsup = &p_unsup.routes["gpt-5.4"][0];
         let prep_unsup = p_unsup
-            .prepare_for_target(&req, target_unsup, None, None, true, false)
+            .prepare_for_target(&req, target_unsup, None, None, true, false, false)
             .unwrap();
         let body_unsup: Value = serde_json::from_slice(&prep_unsup.sealed.payload).unwrap();
         assert!(body_unsup.get("stream_options").is_none());

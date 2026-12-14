@@ -24,10 +24,9 @@ fn sqlite_reads_owned_channel_outbox_and_audit_indexes() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_reads_owned_channel_outbox_and_audit_indexes() {
     let root = scratch("tofudb-channel-outbox-reads");
-    let config = |daemon: &RunningServer, owner| {
+    let config = |daemon: &NativeAuthority, owner| {
         json!({"host":"127.0.0.1","port":daemon.address.port(),"token":TOKEN,
             "ownerId":owner,"tenantId":1})
     };

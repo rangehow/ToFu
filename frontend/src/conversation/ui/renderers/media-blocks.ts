@@ -204,7 +204,8 @@ export function renderAttachmentsBlock(
   /* A unified image attachment (a channel file, a lead's attached image) shows
    * as the thumbnail a human's uploaded image does. */
   const isImageMedia = (item: typeof block.mediaAttachments[number]): boolean =>
-    item.kind === 'document' && /^image\//i.test(item.mimeType ?? '')
+    ((item.kind as string) === 'image'
+      || (item.kind === 'document' && /^image\//i.test(item.mimeType ?? '')))
     && Boolean(safeMediaUrl(item.sourceUrl, ports));
   const imageMedia = block.mediaAttachments.filter(isImageMedia);
   if (block.images.length || imageMedia.length) {
@@ -252,9 +253,13 @@ export function renderAttachmentsBlock(
       }
       const size = document.createElement('span');
       size.className = 'msg-img-size';
+      const imgSizeBytes = (item as { sizeBytes?: number }).sizeBytes;
+      const sizeText = item.sizeKB != null
+        ? `${item.sizeKB}KB`
+        : (compactFileSize(imgSizeBytes) || '?KB');
       size.textContent = item.pdfPage
-        ? `P${item.pdfPage}/${item.pdfTotal ?? '?'} · ${item.sizeKB ?? '?'}KB`
-        : `${item.sizeKB ?? '?'}KB`;
+        ? `P${item.pdfPage}/${item.pdfTotal ?? '?'} · ${sizeText}`
+        : sizeText;
       thumb.appendChild(size);
       grid.appendChild(thumb);
     });
@@ -293,12 +298,21 @@ export function renderAttachmentsBlock(
       const unified = legacyIndex === null
         ? item as typeof block.mediaAttachments[number] : null;
       const legacy = legacyIndex === null
-        ? null : item as typeof block.videos[number];
+        ? null
+        : item as (typeof block.videos[number] & {
+            sourceUrl?: string;
+            previewUrl?: string;
+            durationSeconds?: number;
+            frameCount?: number;
+            sizeBytes?: number;
+            status?: string;
+            attachmentId?: string;
+          });
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'msg-video-card conversation-attachment-button';
       const videoUrl = safeMediaUrl(
-        unified?.sourceUrl ?? legacy?.video_url, ports);
+        unified?.sourceUrl ?? legacy?.sourceUrl ?? legacy?.video_url, ports);
       if (videoUrl) {
         card.dataset.conversationAction = unified ? 'open-media' : 'open-video';
         card.dataset.operation = unified
@@ -311,7 +325,7 @@ export function renderAttachmentsBlock(
       const thumb = document.createElement('span');
       thumb.className = 'msg-video-thumb';
       const poster = safeMediaUrl(
-        unified?.previewUrl ?? legacy?.poster, ports);
+        unified?.previewUrl ?? legacy?.previewUrl ?? legacy?.poster, ports);
       if (poster) {
         const image = document.createElement('img');
         image.src = poster;
@@ -336,16 +350,19 @@ export function renderAttachmentsBlock(
       metadata.className = 'msg-video-meta';
       const frameCount = unified
         ? (unified.frameCount ?? 0)
-        : (legacy?.frame_count ?? legacy?.frames?.length ?? 0);
+        : (legacy?.frameCount ?? legacy?.frame_count ?? legacy?.frames?.length ?? 0);
+      const durationSeconds = unified?.durationSeconds ?? legacy?.durationSeconds ?? legacy?.duration_s;
+      const videoSizeText = compactFileSize(unified?.sizeBytes ?? legacy?.sizeBytes);
       metadata.textContent = [
-        (unified?.durationSeconds ?? legacy?.duration_s)
-          ? formatDuration(unified?.durationSeconds ?? legacy?.duration_s ?? 0)
-          : '',
-        `${frameCount} ${textFor(ports, 'upload.videoFrames', 'frames')}`,
+        durationSeconds ? formatDuration(durationSeconds) : '',
+        frameCount > 0 || !videoSizeText
+          ? `${frameCount} ${textFor(ports, 'upload.videoFrames', 'frames')}`
+          : videoSizeText,
         unified
           ? unified.status
-          : (legacy?.transcript
-            ? textFor(ports, 'upload.videoTranscript', 'transcript') : ''),
+          : (legacy?.status
+            || (legacy?.transcript
+              ? textFor(ports, 'upload.videoTranscript', 'transcript') : '')),
       ].filter(Boolean).join(' · ');
       info.append(name, metadata);
       card.append(thumb, info);

@@ -14,9 +14,23 @@ pub const DEFAULT_USD_CNY_RATE: f64 = 7.25;
 pub const ANTHROPIC_CACHE_WRITE_1H_MUL: f64 = 2.0;
 pub const RESPONSES_INPUT_USAGE_KEY: &str = "_wire_responses_input_usage";
 
-const INPUT_ALIASES: &[&str] = &["prompt_tokens", "input_tokens"];
-const OUTPUT_ALIASES: &[&str] = &["completion_tokens", "output_tokens"];
-const CACHE_WRITE_ALIASES: &[&str] = &["cache_write_tokens", "cache_creation_input_tokens"];
+const INPUT_ALIASES: &[&str] = &[
+    "prompt_tokens",
+    "input_tokens",
+    "inputTokens",
+    "promptTokenCount",
+];
+const OUTPUT_ALIASES: &[&str] = &[
+    "completion_tokens",
+    "output_tokens",
+    "outputTokens",
+    "candidatesTokenCount",
+];
+const CACHE_WRITE_ALIASES: &[&str] = &[
+    "cache_write_tokens",
+    "cache_creation_input_tokens",
+    "cacheWriteTokens",
+];
 const CACHE_READ_ALIASES: &[&str] = &[
     "cache_read_tokens",
     "cache_read_input_tokens",
@@ -24,8 +38,15 @@ const CACHE_READ_ALIASES: &[&str] = &[
     "effectiveCachedTokens",
     "prompt_cache_hit_tokens",
     "cached_content_token_count",
+    "cachedContentTokenCount",
+    "cacheReadTokens",
 ];
-const THINKING_ALIASES: &[&str] = &["reasoning_tokens", "thinking_tokens"];
+const THINKING_ALIASES: &[&str] = &[
+    "reasoning_tokens",
+    "thinking_tokens",
+    "thinkingTokens",
+    "thoughtsTokenCount",
+];
 
 const USAGE_KEY_ALIASES: &[(&str, &[&str])] = &[
     ("input", INPUT_ALIASES),
@@ -36,10 +57,28 @@ const USAGE_KEY_ALIASES: &[(&str, &[&str])] = &[
 ];
 
 const USAGE_NESTED_ALIASES: &[(&str, &[(&str, &str)])] = &[
-    ("cache_read", &[("prompt_tokens_details", "cached_tokens")]),
+    (
+        "cache_read",
+        &[
+            ("prompt_tokens_details", "cached_tokens"),
+            ("input_tokens_details", "cached_tokens"),
+        ],
+    ),
+    (
+        "cache_write",
+        &[
+            ("prompt_tokens_details", "cache_write_tokens"),
+            ("prompt_tokens_details", "cache_creation_input_tokens"),
+            ("input_tokens_details", "cache_write_tokens"),
+            ("input_tokens_details", "cache_creation_input_tokens"),
+        ],
+    ),
     (
         "thinking",
-        &[("completion_tokens_details", "reasoning_tokens")],
+        &[
+            ("completion_tokens_details", "reasoning_tokens"),
+            ("output_tokens_details", "reasoning_tokens"),
+        ],
     ),
 ];
 
@@ -82,6 +121,8 @@ const AGGREGATE_PRICE_KEYS: &[&str] = &[
     "outputCostCny",
     "cacheWriteCostCny",
     "cacheReadCostCny",
+    "cacheSavingsUsd",
+    "cacheSavingsCny",
     "pricingSource",
 ];
 
@@ -514,8 +555,10 @@ pub fn observed_cache_read(usage: &Value) -> Option<i64> {
             values.push(v);
         }
     }
-    {
-        let (parent_key, child_key) = ("prompt_tokens_details", "cached_tokens");
+    for (parent_key, child_key) in [
+        ("prompt_tokens_details", "cached_tokens"),
+        ("input_tokens_details", "cached_tokens"),
+    ] {
         if let Some(Value::Object(parent)) = u_map.get(parent_key) {
             if let Some(v) = parent.get(child_key) {
                 values.push(v);
@@ -579,6 +622,8 @@ fn nested_cached(u_map: &Map<String, Value>) -> i64 {
         "effectiveCachedTokens",
         "prompt_cache_hit_tokens",
         "cached_content_token_count",
+        "cachedContentTokenCount",
+        "cacheReadTokens",
     ] {
         if let Some(v) = u_map.get(k) {
             if py_truthy(v) {
@@ -588,10 +633,12 @@ fn nested_cached(u_map: &Map<String, Value>) -> i64 {
             }
         }
     }
-    if let Some(Value::Object(details)) = u_map.get("prompt_tokens_details") {
-        if let Some(v) = details.get("cached_tokens") {
-            if py_truthy(v) {
-                return py_int_coerce(v).unwrap_or(0);
+    for parent_key in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(Value::Object(details)) = u_map.get(parent_key) {
+            if let Some(v) = details.get("cached_tokens") {
+                if py_truthy(v) {
+                    return py_int_coerce(v).unwrap_or(0);
+                }
             }
         }
     }
@@ -622,8 +669,33 @@ pub fn usage_cache_convention(usage: &Value) -> &'static str {
         }
         return "openai";
     }
+    // OpenAI Responses raw usage uses `input_tokens` (total prompt) together
+    // with `input_tokens_details` rather than Anthropic's residual keys.
     if u_map.get("input_tokens").is_some_and(|v| !v.is_null()) {
+        if u_map
+            .get("input_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            let cached = nested_cached(u_map);
+            let written = py_int_or_zero(u_map.get("cache_write_tokens"));
+            let prompt = py_int_or_zero(u_map.get("input_tokens"));
+            return if cached.saturating_add(written) > prompt {
+                "anthropic"
+            } else {
+                "openai"
+            };
+        }
         return "anthropic";
+    }
+    // Rust TurnUsageTotals camelCase projections record total input in `inputTokens`.
+    if u_map.get("inputTokens").is_some_and(|v| !v.is_null()) {
+        let cached = py_int_or_zero(u_map.get("cacheReadTokens"));
+        let written = py_int_or_zero(u_map.get("cacheWriteTokens"));
+        let prompt = py_int_or_zero(u_map.get("inputTokens"));
+        if cached.saturating_add(written) > prompt {
+            return "anthropic";
+        }
+        return "openai";
     }
     "openai"
 }

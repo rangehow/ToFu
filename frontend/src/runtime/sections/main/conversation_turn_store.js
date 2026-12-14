@@ -811,9 +811,15 @@ async function sendBranchMessage(text, images) {
     replyQuotes = getPendingReplyQuotes() || [];
     if (replyQuotes.length) clearReplyQuote();
   }
+  const rawImages = Array.isArray(images) ? images : [];
+  let normalizedImages = rawImages;
+  if (rawImages.length && typeof _ensureOwnedImageAttachment === 'function') {
+    normalizedImages = await Promise.all(rawImages.map((image) =>
+      _ensureOwnedImageAttachment(image)));
+  }
   const payload = {
     text: String(text || ''),
-    images: images || [],
+    images: normalizedImages,
     ...(replyQuotes.length ? { replyQuotes } : {}),
   };
   try {
@@ -1141,9 +1147,13 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
      * back through the positional compatibility message array: that would
      * make an otherwise keyed render depend on array order and a second
      * projection snapshot. */
+    const conv = typeof getConvById === 'function'
+      ? getConvById(turn.source.conversationId) : null;
     const finishProjection = {
       ...turn.source.projection,
       _conversationId: turn.source.conversationId,
+      _conversationModel: conv?.model || conv?.settings?.model || '',
+      _conversationProviderId: conv?.provider_id || conv?.settings?.preferredProviderId || '',
       ...(turn.taskId ? { _taskId: turn.taskId } : {}),
       _turnStatus: turn.status,
       _turnSettlement: turn.source.settlement || {},
@@ -1585,11 +1595,20 @@ const _conversationSurfaceController = createConversationSurfaceController({
         });
         if (isPublishedEntityRecord(turnsById)) unpriced.set(turnsById, list);
       }
+      const conv = typeof getConvById === 'function'
+        ? getConvById(state?.conversationId || (typeof activeConvId !== 'undefined' ? activeConvId : null))
+        : null;
+      const fallbackModel = conv?.model || conv?.settings?.model || '';
+      const fallbackProvider = conv?.provider_id || conv?.settings?.preferredProviderId || '';
       for (const [id, turn] of list) {
         let value = priced.get(turn);
         if (value === undefined) {
           const p = turn.projection;
-          const cost = calcCostCny(p.usage, p.model || '', p.providerId || p.provider_id || '');
+          const cost = calcCostCny(
+            p.usage,
+            p.model || fallbackModel,
+            p.providerId || p.provider_id || fallbackProvider,
+          );
           if (cost && cost.costCny > 0) priced.set(turn, value = String(cost.costCny));
         }
         if (value !== undefined) signatures.set(id, value);
@@ -1767,14 +1786,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       const mediaAttachment = projection.attachments?.find(
         (item) => item?.attachmentId === intent.operation,
       );
-      const isImage = /^image\//i.test(String(mediaAttachment?.mimeType || ''));
+      const isImage = mediaAttachment?.kind === 'image'
+        || /^image\//i.test(String(mediaAttachment?.mimeType || ''));
       const source = safeAttachmentUrl(mediaAttachment?.sourceUrl, isImage);
       if (source && isImage && typeof openImagePreview === 'function') openImagePreview(source);
       else if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
     else if (intent.type === 'open-video' && Number.isInteger(attachmentIndex)) {
+      const videoEntry = projection.videos?.[attachmentIndex];
       const source = safeAttachmentUrl(
-        projection.videos?.[attachmentIndex]?.video_url, false,
+        videoEntry?.sourceUrl || videoEntry?.video_url, false,
       );
       if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }

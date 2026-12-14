@@ -41,28 +41,47 @@ let backgroundConversationActivity = new Map();
   let _state = null;
 
   let _dock = null;
+  let _dockBundle = null;
+  let _dockBundleLoading = false;
+
+  function _ensureDockBundle() {
+    if (_dockBundle) return _dockBundle;
+    if (_dockBundleLoading || _disposed) return null;
+    const loader = runtimeScope._loadAgentDockBundle;
+    if (typeof loader !== 'function') return null;
+    _dockBundleLoading = true;
+    Promise.resolve(loader()).then((mod) => {
+      _dockBundleLoading = false;
+      if (_disposed || !mod) return;
+      _dockBundle = mod;
+      _updateDock();
+    }, () => {
+      _dockBundleLoading = false;
+    });
+    return null;
+  }
 
   function _mountDock() {
-    if (_disposed) return;
+    if (_disposed || !_dockBundle) return;
     const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
     const input = runtimeScope.ConversationTurnRead?.latest?.(
       convId, turn => ['human', 'critic', 'virtual_user'].includes(turn.actor), 'main',
     );
-    const host = backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
-    if (!_dock && host) _dock = createAgentSidebarDock({ host, translate: _tt });
+    const host = _dockBundle.backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
+    if (!_dock && host) _dock = _dockBundle.createAgentSidebarDock({ host, translate: _tt });
     _dock?.mount(host);
   }
 
-  function _updateDock() {
-    if (_disposed) return;
-    _mountDock();
-    if (!_dock) return;
+  function _readDockAgentItems() {
+    if (_disposed) return [];
     const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
     const conv = getConvById(convId);
-    // Temporary retained rendering ports; remove when swarm cards migrate.
     const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
     const swarms = summarizeBackgroundActivity(_last, convId).swarms;
-    _dock.update(convId || '', agentDockProjection({
+    if (!turns.length && !swarms.length) return [];
+    const bundle = _ensureDockBundle();
+    if (!bundle) return [];
+    return bundle.agentDockProjection({
       turns,
       swarms,
       recover: (...args) => _recoverSwarmAgents(...args),
@@ -71,8 +90,27 @@ let backgroundConversationActivity = new Map();
       openConversation: loadConversation,
       stopAgent: _stopAgent,
       translate: _tt,
-    }), swarmMessagesProjection(turns, swarms));
+    });
+  }
+
+  function _updateDock() {
+    if (_disposed) return;
+    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+    const conv = getConvById(convId);
+    // Temporary retained rendering ports; remove when swarm cards migrate.
+    const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
+    const swarms = summarizeBackgroundActivity(_last, convId).swarms;
+    if (turns.length || swarms.length || _dock) {
+      const bundle = _ensureDockBundle();
+      if (bundle) {
+        _mountDock();
+        if (_dock) {
+          _dock.update(convId || '', _readDockAgentItems(), bundle.swarmMessagesProjection(turns, swarms));
+        }
+      }
+    }
     _demandDockReconciliation(convId || '', turns);
+    runtimeScope.syncConversationDock?.();
   }
 
   /* The dock lists launches whose panels may never render (older Turns), so
@@ -409,6 +447,8 @@ let backgroundConversationActivity = new Map();
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
+  runtimeScope.readDockAgentItems = _readDockAgentItems;
+  runtimeScope.readDockBackgroundCommands = (convId) => summarizeBackgroundActivity(_last, convId).commands;
 
   // Render/mount only: commits and the rail track pass never start reads.
   runtimeScope.renderBackgroundAgents = _updateDock;

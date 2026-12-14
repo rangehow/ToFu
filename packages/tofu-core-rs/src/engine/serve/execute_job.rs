@@ -1380,6 +1380,7 @@ fn execute_conversation_attempt(
         builtins.insert("produce_research".to_owned());
         builtins.insert(swarm_native::TOOL.to_owned());
         builtins.insert(super::super::tools::swarm_archive::NAME.to_owned());
+        builtins.insert("manage_agents".to_owned());
         builtins.insert(super::super::tools::device_wait::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::super::tools::response_documents::NAME.to_owned());
@@ -1742,7 +1743,18 @@ fn execute_conversation_attempt(
     if let Some(worker) = &file_worker {
         attempt_config.insert("tools".into(), json!(worker.specs()));
     }
-    let swarm = if !restricted_project && conversation_input_allowed && !attended_checkpoint {
+    let swarm_role_allowed = !restricted_project
+        && !planner
+        && !deadline_notice
+        && !attended_checkpoint
+        && !staged_automation_agent
+        && file_worker.is_none()
+        && consultation.is_none()
+        && session_role != super::super::tools::SessionRole::Watchdog
+        && (conversation_input_allowed
+            || session_role.is_coordination_role()
+            || session_role == super::super::tools::SessionRole::TaskWorkerL2);
+    let swarm = if swarm_role_allowed {
         swarm_native::prepare(
             ctx,
             &attempt_config,
@@ -1762,19 +1774,27 @@ fn execute_conversation_attempt(
         specs.retain(|spec| {
             !matches!(
                 spec["function"]["name"].as_str(),
-                Some(swarm_native::TOOL | super::super::tools::swarm_archive::NAME)
+                Some(
+                    swarm_native::TOOL | super::super::tools::swarm_archive::NAME | "manage_agents"
+                )
             )
         });
         if swarm.is_some() {
             specs.push(swarm_native::specification());
             specs.push(super::super::tools::swarm_archive::specification());
+            specs.push(super::super::tools::storage_tools::manage_agents_specification());
+            if !specs.iter().any(|spec| spec["function"]["name"] == "poll") {
+                specs.push(super::super::tools::command_background::poll_specification());
+            }
         }
     } else if swarm.is_some() {
         attempt_config.insert(
             "tools".into(),
             json!([
                 swarm_native::specification(),
-                super::super::tools::swarm_archive::specification()
+                super::super::tools::swarm_archive::specification(),
+                super::super::tools::storage_tools::manage_agents_specification(),
+                super::super::tools::command_background::poll_specification()
             ]),
         );
     }
@@ -2210,6 +2230,30 @@ fn execute_conversation_attempt(
     if session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only {
         tools = tools.with_dag_read_only();
     }
+    if session_role == super::super::tools::SessionRole::TaskWorkerL2 {
+        if let (Some(dag_node_id), Some(dag_project_path)) = (
+            attempt_config
+                .get("dagNodeId")
+                .or_else(|| attempt_config.get("dag_node_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            attempt_config
+                .get("projectPath")
+                .or_else(|| attempt_config.get("canonicalProjectPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            tools = tools.with_dag_pulse(EngineDagLeasePulse::start(
+                Arc::clone(&ctx.client),
+                ctx.owner_user_id as i64,
+                dag_project_path.to_owned(),
+                dag_node_id.to_owned(),
+                conversation_id.to_owned(),
+            ));
+        }
+    }
     #[cfg(unix)]
     if let Some(tenant) = working_fact_scope {
         tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
@@ -2223,9 +2267,23 @@ fn execute_conversation_attempt(
             super::super::tools::swarm_archive::NAME.into(),
             super::super::tools::swarm_archive::specification()["function"]["parameters"].clone(),
         );
+        tools.tool_schemas.insert(
+            "manage_agents".into(),
+            super::super::tools::storage_tools::manage_agents_specification()["function"]
+                ["parameters"]
+                .clone(),
+        );
+        tools.tool_schemas.entry("poll".into()).or_insert_with(|| {
+            super::super::tools::command_background::poll_specification()["function"]["parameters"]
+                .clone()
+        });
     }
-    tools.native_swarm = swarm
-        .map(|port| port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone()));
+    let force_swarm_read_only =
+        session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only;
+    tools.native_swarm = swarm.map(|port| {
+        port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone())
+            .with_force_read_only(force_swarm_read_only)
+    });
     #[cfg(target_os = "linux")]
     {
         tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
@@ -5150,6 +5208,155 @@ pub(super) fn propagate_cancel_hints(
     }
 }
 
+/// Non-blocking DAG worker-lease heartbeat sink for split-process DAG workers
+/// executing inside `tofu-engine serve`. Mirrors `tofu-server`'s `DispatchLeasePulse`
+/// so long-running split-process DAG workers continuously renew their `task_nodes`
+/// lease and publish live step/file progress without blocking tool rounds.
+struct EngineDagLeasePulse {
+    tx: Option<std::sync::mpsc::Sender<(String, u32)>>,
+    conversation_id: String,
+}
+
+impl EngineDagLeasePulse {
+    fn is_file_write_tool(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "write_file"
+                | "edit_file"
+                | "multi_edit"
+                | "delete_file"
+                | "move_file"
+                | "apply_patch"
+                | "create_file"
+                | "patch_file"
+        )
+    }
+
+    fn start(
+        client: Arc<StorageV2Client>,
+        owner_user_id: i64,
+        project_path: String,
+        node_id: String,
+        conversation_id: String,
+    ) -> Arc<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, u32)>();
+        let thread_conv = conversation_id.clone();
+        let tx = std::thread::Builder::new()
+            .name("tofu-engine-dag-lease".to_owned())
+            .spawn(move || {
+                while let Ok((mut tool, mut delta)) = rx.recv() {
+                    while let Ok((next_tool, next_delta)) = rx.try_recv() {
+                        tool = next_tool;
+                        delta = delta.saturating_add(next_delta);
+                    }
+                    let _ = Self::heartbeat_once(
+                        &client,
+                        owner_user_id,
+                        &project_path,
+                        &node_id,
+                        &thread_conv,
+                        Some(tool),
+                        delta,
+                        now_unix_ms() as i64,
+                    );
+                }
+            })
+            .ok()
+            .map(|_| tx);
+        Arc::new(Self {
+            tx,
+            conversation_id,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heartbeat_once(
+        client: &StorageV2Client,
+        owner: i64,
+        project_path: &str,
+        node_id: &str,
+        conversation_id: &str,
+        tool_name: Option<String>,
+        touched_files_delta: u32,
+        now_ms: i64,
+    ) -> Result<bool, String> {
+        use std::collections::BTreeMap;
+        use tofu_project::topology_tracker::{
+            record_worker_step_heartbeat, DagTaskNode, TaskNodeState,
+        };
+        const MAX_CAS_RETRIES: usize = 8;
+
+        for attempt in 1..=MAX_CAS_RETRIES {
+            let query = json!({
+                "user_id": owner,
+                "project_path": project_path,
+                "collection": "task_nodes",
+                "id": node_id,
+            });
+            let raw = client
+                .query("project.dispatch.get", query.as_object(), None, None)
+                .map_err(|e| e.diagnostic())?;
+            if raw.is_null() {
+                return Ok(false);
+            }
+            let version = raw.get("version").and_then(Value::as_i64).unwrap_or(0);
+            let value = raw.get("value").cloned().unwrap_or(Value::Null);
+            let Ok(node) = serde_json::from_value::<DagTaskNode>(value) else {
+                return Ok(false);
+            };
+            let TaskNodeState::Running {
+                ref worker_conv_id, ..
+            } = node.state
+            else {
+                return Ok(false);
+            };
+            if worker_conv_id != conversation_id {
+                return Ok(false);
+            }
+            let mut nodes: BTreeMap<String, DagTaskNode> = BTreeMap::new();
+            nodes.insert(node.node_id.clone(), node);
+            record_worker_step_heartbeat(
+                &mut nodes,
+                node_id,
+                tool_name.clone(),
+                touched_files_delta,
+                now_ms,
+            )?;
+            let updated = nodes.remove(node_id).expect("node exists");
+            let commit = json!({
+                "user_id": owner,
+                "project_path": project_path,
+                "changes": [{
+                    "collection": "task_nodes",
+                    "id": node_id,
+                    "expected_version": version,
+                    "value": serde_json::to_value(&updated).map_err(|e| e.to_string())?,
+                }],
+            });
+            match client.command("project.dispatch.commit", commit.as_object(), None, None) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.code == "database_conflict" && attempt < MAX_CAS_RETRIES => {
+                    std::thread::sleep(Duration::from_millis(3 * attempt as u64));
+                }
+                Err(err) => return Err(err.diagnostic()),
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl super::super::tools::DagPulseSink for EngineDagLeasePulse {
+    fn record_tool_step(&self, pulse: &super::super::tools::ToolStepPulse) {
+        if pulse.conversation_id != self.conversation_id {
+            return;
+        }
+        if let Some(ref tx) = self.tx {
+            let delta = u32::from(!pulse.is_error && Self::is_file_write_tool(&pulse.tool_name));
+            let _ = tx.send((pulse.tool_name.clone(), delta));
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod settlement_and_queue_tests {
     use super::*;
@@ -6736,6 +6943,136 @@ mod settlement_and_queue_tests {
         assert_eq!(job2_after["status"], json!("cancelled"), "{job2_after}");
 
         drop(ctx);
+        drop(client);
+        drop(lease);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root_path);
+    }
+
+    #[test]
+    fn engine_dag_lease_pulse_updates_running_node_heartbeat() {
+        let root_path = std::env::temp_dir().join(format!(
+            "tofu-dag-pulse-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let db_dir = root_path.join("db");
+        let owner = 31u64;
+        let secret = b"engine-dag-pulse-test-secret-0123456";
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, owner, Some(1), &mut secret.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new("127.0.0.1", port, secret, owner, Some(1)))
+                .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let project = "/tmp/pulse-proj";
+        let now = now_unix_ms() as i64;
+        let mut nodes = tofu_project::dag_pump::compile_dag_plan(
+            1,
+            None,
+            vec![tofu_project::dag_pump::NodeInputSpec {
+                node_id: "n1".into(),
+                title: "Build".into(),
+                prompt_spec: "Build crate".into(),
+                depends_on: Vec::new(),
+                read_scopes: vec!["src".into()],
+                write_scopes: vec!["src".into()],
+                acceptance_checks: Vec::new(),
+                model: Some("gpt-5.4".into()),
+                allow_repo_wide_write: false,
+                allow_barrier_dep: false,
+                max_retries: 0,
+            }],
+        )
+        .unwrap();
+        let spawns =
+            tofu_project::dag_pump::pump_ready_frontier(project, &mut nodes, usize::MAX, now);
+        assert_eq!(spawns.len(), 1);
+        tofu_project::topology_tracker::mark_worker_running(
+            &mut nodes,
+            "n1",
+            "dag-31-att1".into(),
+            "att1".into(),
+            now,
+        )
+        .unwrap();
+        let initial_node = nodes.remove("n1").unwrap();
+        client
+            .command(
+                "project.dispatch.commit",
+                json!({
+                    "user_id": owner,
+                    "project_path": project,
+                    "expected_revision": 0,
+                    "head": {},
+                    "changes": [{
+                        "collection": "task_nodes",
+                        "id": "n1",
+                        "expected_version": 0,
+                        "value": serde_json::to_value(&initial_node).unwrap(),
+                    }],
+                })
+                .as_object(),
+                Some("seed-pulse-node"),
+                None,
+            )
+            .unwrap();
+
+        let pulsed = EngineDagLeasePulse::heartbeat_once(
+            &client,
+            owner as i64,
+            project,
+            "n1",
+            "dag-31-att1",
+            Some("edit_file".into()),
+            1,
+            now + 5_000,
+        )
+        .unwrap();
+        assert!(pulsed);
+
+        let after = client
+            .query(
+                "project.dispatch.get",
+                json!({
+                    "user_id": owner,
+                    "project_path": project,
+                    "collection": "task_nodes",
+                    "id": "n1",
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let after_node: tofu_project::topology_tracker::DagTaskNode =
+            serde_json::from_value(after["value"].clone()).unwrap();
+        match after_node.state {
+            tofu_project::topology_tracker::TaskNodeState::Running {
+                step_count,
+                touched_files_count,
+                last_tool_name,
+                lease_expires_at_ms,
+                ..
+            } => {
+                assert_eq!(step_count, 1);
+                assert_eq!(touched_files_count, 1);
+                assert_eq!(last_tool_name.as_deref(), Some("edit_file"));
+                assert!(lease_expires_at_ms > now + 5_000);
+            }
+            other => panic!("expected Running node after pulse, got {other:?}"),
+        }
+
         drop(client);
         drop(lease);
         worker.join().unwrap();

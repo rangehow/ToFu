@@ -2237,8 +2237,237 @@ pub fn tool_get_agent_result(
     }
 }
 
+pub(in crate::engine) fn manage_agents_specification() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "manage_agents",
+            "description": "Inspect, stop, terminate, safely land, or clean up Swarm sub-agents and their isolated Git worktrees.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "status", "stop", "terminate", "land", "cleanup", "update", "complete"],
+                        "description": "Action to perform. `stop` cancels one or more active agents; `terminate` stops an entire Swarm run; `land` safely merges a completed coding agent's branch into its target project and reclaims its worktree; `cleanup` deletes an unlanded worktree and branch (pass `force=true` if dirty)."
+                    },
+                    "swarm_run_id": { "type": "string", "description": "Optional Swarm run id returned by spawn_agents." },
+                    "swarm_key": { "type": "string", "description": "Optional Swarm session key." },
+                    "agent_id": { "type": "string", "description": "Single target agent id." },
+                    "agent_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Multiple target agent ids for batch stop, land, or cleanup."
+                    },
+                    "force": { "type": "boolean", "description": "Allow `cleanup` to discard uncommitted files in a Swarm worktree." },
+                    "status": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "result": { "type": "object" }
+                },
+                "required": ["action"]
+            }
+        }
+    })
+}
+
+fn collect_target_agent_ids(args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(single) = args
+        .get("agent_id")
+        .or_else(|| args.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if seen.insert(single.to_owned()) {
+            out.push(single.to_owned());
+        }
+    }
+    if let Some(arr) = args
+        .get("agent_ids")
+        .or_else(|| args.get("ids"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve an agent's Git worktree metadata `(project_path, branch, workspace, head_commit, run_id, archive_version_and_record)`
+/// from either the durable `swarm.run_results.v1` archive or live/current Swarm sessions.
+fn resolve_swarm_agent_git_metadata(
+    ctx: &StorageToolContext<'_>,
+    live_swarms: Option<&crate::engine::resident::SwarmSessionRegistry>,
+    requested_run: Option<&str>,
+    agent_id: &str,
+    cancel: &CancelToken,
+) -> Option<(
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<(u64, Value)>,
+)> {
+    if let Some(run_id) = requested_run {
+        if let Ok(Some((ver, record))) =
+            super::swarm_archive::read_raw_record(ctx, run_id, agent_id, cancel)
+        {
+            let res = &record["result"];
+            let branch = res
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)?;
+            let project_path = res
+                .get("project_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)?;
+            let workspace = res
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let head_commit = res
+                .get("head_commit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Some((
+                project_path,
+                branch,
+                workspace,
+                head_commit,
+                Some(run_id.to_owned()),
+                Some((ver, record)),
+            ));
+        }
+    }
+    let swarms =
+        super::swarm_current::read_matching_swarms(ctx, requested_run, live_swarms).ok()?;
+    for swarm in swarms {
+        if let Some(member) = swarm.member(agent_id) {
+            let branch = member
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)?;
+            let project_path = member
+                .get("project_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)?;
+            let workspace = member
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let head_commit = member
+                .get("head_commit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let archive_rec =
+                super::swarm_archive::read_raw_record(ctx, &swarm.run_id, agent_id, cancel)
+                    .ok()
+                    .flatten();
+            return Some((
+                project_path,
+                branch,
+                workspace,
+                head_commit,
+                Some(swarm.run_id),
+                archive_rec,
+            ));
+        }
+    }
+    None
+}
+
+pub(super) fn tool_get_agent_result_with_live(
+    ctx: &StorageToolContext<'_>,
+    live_swarms: Option<&crate::engine::resident::SwarmSessionRegistry>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    // When explicit `swarm_key` is absent and we have concurrent live sessions,
+    // search matching active/current Swarms if the canonical key misses the agent.
+    let explicit_key = args
+        .get("swarm_key")
+        .or_else(|| args.get("session_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit_key.is_none() {
+        if let Some(agent_id) = args
+            .get("agent_id")
+            .or_else(|| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let run_filter = args
+                .get("swarm_run_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Ok(swarms) =
+                super::swarm_current::read_matching_swarms(ctx, run_filter, live_swarms)
+            {
+                for swarm in swarms {
+                    if let Some(member) = swarm.member(agent_id) {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "swarm_key": swarm.key,
+                                "swarm_run_id": swarm.run_id,
+                                "agent_id": agent_id,
+                                "agent": member,
+                            })
+                            .to_string(),
+                            is_error: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    tool_get_agent_result(ctx, args, cancel)
+}
+
 pub fn tool_manage_agents(
     ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    tool_manage_agents_with_runtime(ctx, None, None, args, cancel)
+}
+
+pub(super) fn tool_manage_agents_with_runtime(
+    ctx: &StorageToolContext<'_>,
+    live_swarms: Option<&crate::engine::resident::SwarmSessionRegistry>,
+    data_root: Option<&Path>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -2254,13 +2483,149 @@ pub fn tool_manage_agents(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("list");
-    let swarm_key = default_swarm_key(ctx, args);
+    let requested_run = args
+        .get("swarm_run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_key = args
+        .get("swarm_key")
+        .or_else(|| args.get("session_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_swarm_key = if let Some(k) = explicit_key {
+        k.to_owned()
+    } else if let Some(run_id) = requested_run {
+        super::swarm_current::read_matching_swarms(ctx, Some(run_id), live_swarms)
+            .ok()
+            .and_then(|list| list.into_iter().next().map(|s| s.key))
+            .unwrap_or_else(|| default_swarm_key(ctx, args))
+    } else {
+        default_swarm_key(ctx, args)
+    };
     let now = now_unix_ms();
 
     match action {
-        "list" | "status" => tool_get_agent_result(ctx, args, cancel),
-        "terminate" | "stop" => {
-            let payload = json!({ "swarm_key": swarm_key, "now_ms": now });
+        "list" | "status" => {
+            if requested_run.is_some()
+                && args
+                    .get("agent_id")
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return super::swarm_archive::run_with_live(ctx, live_swarms, args, cancel);
+            }
+            if explicit_key.is_none() {
+                if let Ok(swarms) =
+                    super::swarm_current::read_matching_swarms(ctx, requested_run, live_swarms)
+                {
+                    if !swarms.is_empty() {
+                        let sessions: Vec<Value> = swarms
+                            .into_iter()
+                            .map(|swarm| {
+                                let live_meta = live_swarms
+                                    .and_then(|reg| reg.status_owned(ctx.owner_user_id, &swarm.key));
+                                json!({
+                                    "swarm_key": swarm.key,
+                                    "swarm_run_id": swarm.run_id,
+                                    "status": swarm.status,
+                                    "live": live_meta,
+                                    "agents": swarm.agents(),
+                                })
+                            })
+                            .collect();
+                        return ToolRun::Finished {
+                            output: json!({
+                                "ok": true,
+                                "count": sessions.len(),
+                                "swarms": sessions,
+                            })
+                            .to_string(),
+                            is_error: false,
+                        };
+                    }
+                }
+            }
+            tool_get_agent_result_with_live(ctx, live_swarms, args, cancel)
+        }
+        "stop" => {
+            let targets = collect_target_agent_ids(args);
+            if !targets.is_empty() {
+                let mut outcomes = Vec::with_capacity(targets.len());
+                for (idx, agent_id) in targets.iter().enumerate() {
+                    let target_key = if explicit_key.is_none() {
+                        super::swarm_current::read_matching_swarms(ctx, requested_run, live_swarms)
+                            .ok()
+                            .and_then(|list| {
+                                list.into_iter()
+                                    .find(|s| s.member(agent_id).is_some())
+                                    .map(|s| s.key)
+                            })
+                            .unwrap_or_else(|| resolved_swarm_key.clone())
+                    } else {
+                        resolved_swarm_key.clone()
+                    };
+                    let live_stop = live_swarms.map(|reg| {
+                        reg.stop_member_any_state(ctx.owner_user_id, &target_key, agent_id)
+                    });
+                    let existing_member =
+                        super::swarm_current::read_swarm_by_key(ctx, target_key.clone())
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.member(agent_id));
+                    let role = existing_member
+                        .as_ref()
+                        .and_then(|m| m.get("role").and_then(Value::as_str))
+                        .unwrap_or("worker");
+                    let objective = existing_member
+                        .as_ref()
+                        .and_then(|m| m.get("objective").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let payload = json!({
+                        "swarm_key": target_key,
+                        "agent_id": agent_id,
+                        "role": role,
+                        "objective": objective,
+                        "status": "stopped",
+                        "rounds_used": existing_member.as_ref().and_then(|m| m.get("rounds_used").and_then(Value::as_u64)).unwrap_or(0),
+                        "messages": [],
+                        "result": { "error_message": "Stopped via manage_agents" },
+                        "delivered": false,
+                        "now_ms": now,
+                    });
+                    let cmd_id = ctx.cmd_id(&format!("tool-swarm-stop-{idx}"));
+                    let persisted = ctx
+                        .client
+                        .command("swarm.agent.save", payload.as_object(), Some(&cmd_id), None)
+                        .is_ok();
+                    outcomes.push(json!({
+                        "agent_id": agent_id,
+                        "swarm_key": target_key,
+                        "stopped": live_stop
+                            .as_ref()
+                            .and_then(Option::as_ref)
+                            .and_then(|v| v.get("stopped").and_then(Value::as_bool))
+                            .unwrap_or(persisted),
+                        "live": live_stop,
+                        "persisted": persisted,
+                    }));
+                }
+                return ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "stop",
+                        "results": outcomes,
+                    })
+                    .to_string(),
+                    is_error: false,
+                };
+            }
+            // No agent_id specified: stop/terminate the whole Swarm session (backwards-compatible).
+            let live_abort = live_swarms
+                .map(|reg| reg.abort_owned(ctx.owner_user_id, &resolved_swarm_key));
+            let payload = json!({ "swarm_key": resolved_swarm_key, "now_ms": now });
             let cmd_id = ctx.cmd_id("tool-swarm-terminate");
             match ctx.client.command(
                 "swarm.session.terminate",
@@ -2272,13 +2637,212 @@ pub fn tool_manage_agents(
                     output: json!({
                         "ok": true,
                         "action": "terminate",
-                        "swarm_key": swarm_key,
+                        "swarm_key": resolved_swarm_key,
+                        "live": live_abort,
                         "result": res,
                     })
                     .to_string(),
                     is_error: false,
                 },
                 Err(err) => storage_err_run("manage_agents.terminate", err),
+            }
+        }
+        "terminate" => {
+            let live_abort = live_swarms
+                .map(|reg| reg.abort_owned(ctx.owner_user_id, &resolved_swarm_key));
+            let payload = json!({ "swarm_key": resolved_swarm_key, "now_ms": now });
+            let cmd_id = ctx.cmd_id("tool-swarm-terminate");
+            match ctx.client.command(
+                "swarm.session.terminate",
+                payload.as_object(),
+                Some(&cmd_id),
+                None,
+            ) {
+                Ok(res) => ToolRun::Finished {
+                    output: json!({
+                        "ok": true,
+                        "action": "terminate",
+                        "swarm_key": resolved_swarm_key,
+                        "live": live_abort,
+                        "result": res,
+                    })
+                    .to_string(),
+                    is_error: false,
+                },
+                Err(err) => storage_err_run("manage_agents.terminate", err),
+            }
+        }
+        "land" => {
+            let targets = collect_target_agent_ids(args);
+            if targets.is_empty() {
+                return ToolRun::Finished {
+                    output: "Error: manage_agents 'land' requires agent_id or agent_ids".into(),
+                    is_error: true,
+                };
+            }
+            let Some(root) = data_root else {
+                return ToolRun::Finished {
+                    output: "Error: manage_agents 'land' requires a configured engine data_root".into(),
+                    is_error: true,
+                };
+            };
+            let mut results = Vec::with_capacity(targets.len());
+            let mut any_error = false;
+            for (idx, agent_id) in targets.iter().enumerate() {
+                let Some((project_path, branch, workspace, head_commit, run_id, archive_rec)) =
+                    resolve_swarm_agent_git_metadata(ctx, live_swarms, requested_run, agent_id, cancel)
+                else {
+                    any_error = true;
+                    results.push(json!({
+                        "agent_id": agent_id,
+                        "landed": false,
+                        "error": "No managed Swarm worktree branch found for this agent",
+                    }));
+                    continue;
+                };
+                match crate::engine::serve::swarm_native::land_swarm_agent_branch(
+                    Path::new(&project_path),
+                    root,
+                    ctx.owner_user_id,
+                    &branch,
+                    head_commit.as_deref(),
+                    workspace.as_deref().map(Path::new),
+                ) {
+                    Ok(outcome) => {
+                        if let (Some(rid), Some((ver, mut rec))) = (run_id.as_ref(), archive_rec) {
+                            if let Some(res_obj) =
+                                rec.get_mut("result").and_then(Value::as_object_mut)
+                            {
+                                res_obj.insert("landed".into(), json!(outcome.landed));
+                                if let Some(ref sha) = outcome.landed_sha {
+                                    res_obj.insert("landed_sha".into(), json!(sha));
+                                }
+                                if let Some(ref reason) = outcome.reason {
+                                    res_obj.insert("land_error".into(), json!(reason));
+                                } else {
+                                    res_obj.remove("land_error");
+                                }
+                            }
+                            if let Ok(owner_i64) = i64::try_from(ctx.owner_user_id) {
+                                let key = tofu_storage_client::swarm_archive::key(
+                                    owner_i64, rid, agent_id,
+                                );
+                                let mut put_payload = json!({
+                                    "namespace": tofu_storage_client::swarm_archive::NAMESPACE,
+                                    "key": key,
+                                    "value": rec,
+                                });
+                                if ver > 0 {
+                                    put_payload["expected_version"] = json!(ver);
+                                }
+                                let cmd_id = ctx.cmd_id(&format!("tool-swarm-land-archive-{idx}"));
+                                let _ = ctx.client.command(
+                                    "record.put",
+                                    put_payload.as_object(),
+                                    Some(&cmd_id),
+                                    None,
+                                );
+                            }
+                        }
+                        if !outcome.landed {
+                            any_error = true;
+                        }
+                        results.push(json!({
+                            "agent_id": agent_id,
+                            "project_path": project_path,
+                            "branch": branch,
+                            "landed": outcome.landed,
+                            "landed_sha": outcome.landed_sha,
+                            "cleaned_worktree": outcome.cleaned_worktree,
+                            "reason": outcome.reason,
+                        }));
+                    }
+                    Err(err) => {
+                        any_error = true;
+                        results.push(json!({
+                            "agent_id": agent_id,
+                            "project_path": project_path,
+                            "branch": branch,
+                            "landed": false,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+            ToolRun::Finished {
+                output: json!({
+                    "ok": !any_error,
+                    "action": "land",
+                    "results": results,
+                })
+                .to_string(),
+                is_error: any_error,
+            }
+        }
+        "cleanup" => {
+            let targets = collect_target_agent_ids(args);
+            if targets.is_empty() {
+                return ToolRun::Finished {
+                    output: "Error: manage_agents 'cleanup' requires agent_id or agent_ids".into(),
+                    is_error: true,
+                };
+            }
+            let Some(root) = data_root else {
+                return ToolRun::Finished {
+                    output: "Error: manage_agents 'cleanup' requires a configured engine data_root".into(),
+                    is_error: true,
+                };
+            };
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let mut results = Vec::with_capacity(targets.len());
+            let mut any_error = false;
+            for agent_id in &targets {
+                let Some((project_path, branch, workspace, _, _, _)) =
+                    resolve_swarm_agent_git_metadata(ctx, live_swarms, requested_run, agent_id, cancel)
+                else {
+                    any_error = true;
+                    results.push(json!({
+                        "agent_id": agent_id,
+                        "cleaned": false,
+                        "error": "No managed Swarm worktree branch found for this agent",
+                    }));
+                    continue;
+                };
+                match crate::engine::serve::swarm_native::cleanup_swarm_agent_worktree(
+                    Path::new(&project_path),
+                    root,
+                    ctx.owner_user_id,
+                    &branch,
+                    workspace.as_deref().map(Path::new),
+                    true,
+                    force,
+                ) {
+                    Ok(cleaned) => results.push(json!({
+                        "agent_id": agent_id,
+                        "project_path": project_path,
+                        "branch": branch,
+                        "cleaned": cleaned,
+                    })),
+                    Err(err) => {
+                        any_error = true;
+                        results.push(json!({
+                            "agent_id": agent_id,
+                            "project_path": project_path,
+                            "branch": branch,
+                            "cleaned": false,
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+            ToolRun::Finished {
+                output: json!({
+                    "ok": !any_error,
+                    "action": "cleanup",
+                    "results": results,
+                })
+                .to_string(),
+                is_error: any_error,
             }
         }
         "complete" | "update" => {
@@ -2310,7 +2874,7 @@ pub fn tool_manage_agents(
                     let summary = args.get("summary").and_then(Value::as_str).unwrap_or("");
                     json!({"summary": summary})
                 });
-            let state_payload = json!({ "swarm_key": swarm_key, "agent_id": agent_id });
+            let state_payload = json!({ "swarm_key": resolved_swarm_key, "agent_id": agent_id });
             let frame_id = ctx
                 .client
                 .query("swarm.agent.state.get", state_payload.as_object(), None, None)
@@ -2322,7 +2886,7 @@ pub fn tool_manage_agents(
                         .and_then(Value::as_u64)
                 });
             let payload = json!({
-                "swarm_key": swarm_key,
+                "swarm_key": resolved_swarm_key,
                 "agent_id": agent_id,
                 "role": args.get("role").and_then(Value::as_str).unwrap_or("worker"),
                 "objective": args.get("objective").and_then(Value::as_str).unwrap_or(""),
@@ -2352,7 +2916,7 @@ pub fn tool_manage_agents(
                     ToolRun::Finished {
                         output: json!({
                             "ok": true,
-                            "swarm_key": swarm_key,
+                            "swarm_key": resolved_swarm_key,
                             "agent_id": agent_id,
                             "status": status,
                             "result": res,
@@ -2366,7 +2930,7 @@ pub fn tool_manage_agents(
         }
         other => ToolRun::Finished {
             output: format!(
-                "Error: unsupported manage_agents action {other:?} (supported: list, status, update, complete, terminate)"
+                "Error: unsupported manage_agents action {other:?} (supported: list, status, stop, terminate, land, cleanup, update, complete)"
             ),
             is_error: true,
         },

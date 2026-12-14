@@ -926,6 +926,50 @@ fn execute(
     Ok((outcome.status, outcome.usage, outcome.text))
 }
 
+/// Dispatch one Swarm sub-agent turn through the shared [`ExternalSessionCoordinator`]
+/// (`codex_app_server`, `claude_code`, or `opencode_acp`) inside the sub-agent's
+/// isolated workspace/worktree.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_swarm_external_turn(
+    driver: &str,
+    subscription: &str,
+    owner_user_id: u64,
+    conversation_id: &str,
+    task_id: &str,
+    cwd: &str,
+    model: &str,
+    system_prompt: &str,
+    objective: &str,
+    allow_writes: bool,
+    cancel: &CancelToken,
+) -> Result<(TurnStatus, Option<RuntimeUsage>, String), StoreError> {
+    let options = if allow_writes {
+        BTreeMap::from([("approval_mode".to_owned(), json!("allow"))])
+    } else {
+        BTreeMap::new()
+    };
+    let req = ExternalDispatchRequest {
+        driver,
+        subscription,
+        owner_id: owner_user_id.to_string(),
+        conversation_id,
+        turn_id: task_id,
+        attempt_id: task_id,
+        cwd,
+        model,
+        prompt_only: objective,
+        full_handoff_text: objective,
+        system_prompt,
+        approval_policy: "never",
+        executable: "",
+        options,
+        turn_metadata: BTreeMap::new(),
+    };
+    let mut noop = |_: &RuntimeEvent| {};
+    let outcome = default_external_coordinator().dispatch_turn(&req, cancel, &mut noop)?;
+    Ok((outcome.status, outcome.usage, outcome.text))
+}
+
 /// Outcome of executing an external runtime attempt (`antigravity` or `opencode_acp`).
 /// When a free OpenCode worker fails operationally (429 / quota / crash / empty output)
 /// and `autoFallbackOnFreeFailure` is enabled with a `nativeFallbackModel`, returns

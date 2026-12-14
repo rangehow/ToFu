@@ -11,21 +11,35 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
+use tofu_bytes_util::sha256_hex;
 use tofu_channels_router::router::autonomy_rpc;
+use tofu_project::dag_pump::TransitionEffects;
 use tofu_project::dag_rpc;
+use tofu_project::topology_tracker::{mark_worker_running, DagTaskNode, TaskNodeState};
 
 use super::coordination_runtime::{
     effective_project_path, normalize_project_path, now_unix_ms, project_dispatch_commit,
-    project_dispatch_get, project_dispatch_list, project_dispatch_projects, record_list,
-    router_home_path, watchdog_home_path, CoordinationContext, COORDINATION_BINDING_NAMESPACE,
+    project_dispatch_get, project_dispatch_list_page, project_dispatch_projects, record_list,
+    resolve_worker_model, router_home_path, watchdog_home_path, CoordinationContext,
+    COORDINATION_BINDING_NAMESPACE,
 };
 use super::tool_role_policy::SessionRole;
 use crate::engine::types::ToolRun;
 
-const DEFAULT_MAX_PARALLEL_SLOTS: usize = 4;
+/// External storage page size contract for `project.dispatch.list`.
+const DISPATCH_LIST_PAGE_ROWS: usize = 64;
+const DAG_STATE_KEY: &str = "dagPump";
+const PENDING_EFFECTS_KEY: &str = "pendingDispatchEffects";
+
+fn dispatch_key_prefix(owner: u64, project_path: &str, collection: &str) -> String {
+    format!(
+        "{owner}:{}:{collection}:",
+        sha256_hex(project_path.as_bytes())
+    )
+}
 
 struct DispatchCollectionSnapshot {
     docs: BTreeMap<String, (u64, Value)>,
@@ -37,18 +51,49 @@ fn load_collection(
     collection: &str,
 ) -> Result<DispatchCollectionSnapshot, String> {
     let owner = cc.storage.owner_user_id;
-    let rows = project_dispatch_list(cc.storage.client, owner, project_path, collection, None, 64)?;
+    let key_prefix = dispatch_key_prefix(owner, project_path, collection);
     let mut docs = BTreeMap::new();
-    for row in rows {
-        let raw_key = row["key"].as_str().unwrap_or("");
-        let Some(id) = raw_key.rsplit(':').next().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let doc = project_dispatch_get(cc.storage.client, owner, project_path, collection, id)?;
-        if let Some(val) = doc.get("value").filter(|v| v.is_object()) {
-            let ver = doc.get("version").and_then(Value::as_u64).unwrap_or(0);
-            docs.insert(id.to_owned(), (ver, val.clone()));
+    let mut after_key: Option<String> = None;
+    loop {
+        let rows = project_dispatch_list_page(
+            cc.storage.client,
+            owner,
+            project_path,
+            collection,
+            None,
+            after_key.as_deref(),
+            DISPATCH_LIST_PAGE_ROWS,
+        )?;
+        if rows.is_empty() {
+            break;
         }
+        let page_len = rows.len();
+        let mut last_key = String::new();
+        for row in rows {
+            let raw_key = row["key"].as_str().unwrap_or("");
+            if !raw_key.is_empty() {
+                last_key = raw_key.to_owned();
+            }
+            let id = raw_key
+                .strip_prefix(&key_prefix)
+                .or_else(|| raw_key.rsplit(':').next())
+                .filter(|s| !s.is_empty());
+            let Some(id) = id else {
+                continue;
+            };
+            let doc = project_dispatch_get(cc.storage.client, owner, project_path, collection, id)?;
+            if let Some(val) = doc.get("value").filter(|v| v.is_object()) {
+                let ver = doc.get("version").and_then(Value::as_u64).unwrap_or(0);
+                docs.insert(id.to_owned(), (ver, val.clone()));
+            }
+        }
+        if page_len < DISPATCH_LIST_PAGE_ROWS
+            || last_key.is_empty()
+            || after_key.as_deref() == Some(last_key.as_str())
+        {
+            break;
+        }
+        after_key = Some(last_key);
     }
     Ok(DispatchCollectionSnapshot { docs })
 }
@@ -507,11 +552,7 @@ pub(super) fn tool_evaluate_decision_proposal(
                 };
             }
         };
-        let dag_revision = head_state
-            .get("dagRevision")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
+        let dag_revision = head_dag_revision(&head_state).max(1);
 
         // Fill in live defaults for coordinator_conv_id, dag_revision, and context_sha256
         // when the LLM omits boilerplate context fields.
@@ -536,10 +577,11 @@ pub(super) fn tool_evaluate_decision_proposal(
                         docs: BTreeMap::new(),
                     },
                 );
+                let (pump_slots, _) = resolve_dag_slots(&Value::Null, &head_state);
                 let ctx_sha = dag_rpc::board_snapshot(&json!({
                     "dag_revision": dag_revision,
                     "nodes": values_map(&nodes_snap),
-                    "max_parallel_slots": DEFAULT_MAX_PARALLEL_SLOTS,
+                    "max_parallel_slots": pump_slots,
                 }))
                 .ok()
                 .and_then(|b| b["contextSha256"].as_str().map(str::to_owned))
@@ -897,6 +939,164 @@ pub(super) fn tool_rework_decision_memo(cc: &CoordinationContext<'_>, args: &Val
 
 // ── Static DAG tools (`admit_dag`, `verify_dag_node`, `topology_board`, `pd_dag_*`) ──
 
+fn head_dag_revision(head_state: &Map<String, Value>) -> u64 {
+    head_state
+        .get(DAG_STATE_KEY)
+        .and_then(|d| d.get("dagRevision"))
+        .and_then(Value::as_u64)
+        .or_else(|| head_state.get("dagRevision").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn head_dag_active_node_ids(head_state: &Map<String, Value>) -> BTreeSet<String> {
+    head_state
+        .get(DAG_STATE_KEY)
+        .and_then(|d| d.get("nodeIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve the runtime pump slot limit: `0` or omitted means unlimited
+/// (`usize::MAX`, per standing Principle 3: hardware never limits work).
+fn resolve_dag_slots(args: &Value, head_state: &Map<String, Value>) -> (usize, usize) {
+    let explicit = args
+        .get("max_parallel_slots")
+        .or_else(|| args.get("maxParallelSlots"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            head_state
+                .get(DAG_STATE_KEY)
+                .and_then(|d| d.get("maxParallelSlots"))
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| head_state.get("maxParallelSlots").and_then(Value::as_u64));
+    match explicit {
+        Some(n) if n > 0 => (n as usize, n as usize),
+        _ => (usize::MAX, 0),
+    }
+}
+
+/// Mirror `project_dispatch_service/runtime.rs`:
+/// 1. Bind every `spawn_commands` entry by transitioning `Admitting -> Running`
+///    with canonical `worker_conv_id = format!("dag-{owner}-{attempt}")` so
+///    `replay_effects` will spawn it rather than discarding an unbound intent.
+/// 2. Persist non-empty `TransitionEffects` into the `dispatch_effects` collection
+///    and register the effect ID on `head_state["pendingDispatchEffects"]` so the
+///    resident `project_dispatch_service` sweeper executes spawns, aborts, and
+///    coordinator wakes durably and idempotently.
+fn bind_and_persist_dag_effects(
+    cc: &CoordinationContext<'_>,
+    project_path: &str,
+    head_state: &mut Map<String, Value>,
+    nodes_val: &mut Value,
+    effects_val: &Value,
+    changes: &mut Vec<Value>,
+) -> Result<Option<String>, String> {
+    let owner = cc.storage.owner_user_id;
+    let Ok(effects) = serde_json::from_value::<TransitionEffects>(effects_val.clone()) else {
+        return Ok(None);
+    };
+
+    if !effects.spawn_commands.is_empty() {
+        let mut nodes_map: BTreeMap<String, DagTaskNode> =
+            serde_json::from_value(nodes_val.clone())
+                .map_err(|e| format!("deserialize compiled DAG nodes for worker binding: {e}"))?;
+        for spawn in &effects.spawn_commands {
+            let Some(node) = nodes_map.get(&spawn.node_id) else {
+                continue;
+            };
+            let TaskNodeState::Admitting { admitted_at_ms, .. } = node.state else {
+                continue;
+            };
+            let attempt = spawn
+                .spawn_idempotency_key
+                .strip_prefix("spw:")
+                .unwrap_or(&spawn.spawn_idempotency_key);
+            mark_worker_running(
+                &mut nodes_map,
+                &spawn.node_id,
+                format!("dag-{owner}-{attempt}"),
+                attempt.to_owned(),
+                admitted_at_ms,
+            )
+            .map_err(|e| format!("bind DAG worker attempt for {}: {e}", spawn.node_id))?;
+        }
+        *nodes_val = serde_json::to_value(&nodes_map)
+            .map_err(|e| format!("serialize bound DAG nodes: {e}"))?;
+    }
+
+    if effects.spawn_commands.is_empty()
+        && effects.abort_commands.is_empty()
+        && effects.coordinator_wake.is_none()
+    {
+        return Ok(None);
+    }
+    let body =
+        serde_json::to_value(&effects).map_err(|e| format!("serialize dispatch effects: {e}"))?;
+    let effect_id = format!("effects:{}", sha256_hex(body.to_string().as_bytes()));
+    let mut pending: Vec<String> = head_state
+        .get(PENDING_EFFECTS_KEY)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let already_exists = pending.contains(&effect_id)
+        || project_dispatch_get(
+            cc.storage.client,
+            owner,
+            project_path,
+            "dispatch_effects",
+            &effect_id,
+        )
+        .ok()
+        .is_some_and(|row| !row.is_null());
+    if !already_exists {
+        changes.push(json!({
+            "collection": "dispatch_effects",
+            "id": effect_id,
+            "expected_version": 0,
+            "value": body,
+        }));
+        pending.push(effect_id.clone());
+        head_state.insert(PENDING_EFFECTS_KEY.into(), json!(pending));
+    }
+    Ok(Some(effect_id))
+}
+
+fn stamp_dag_pump_head(
+    head_state: &mut Map<String, Value>,
+    dag_revision: u64,
+    stored_slots: usize,
+    node_ids: Vec<String>,
+    now_ms: i64,
+) {
+    let mut sorted_ids = node_ids;
+    sorted_ids.sort();
+    sorted_ids.dedup();
+    head_state.insert(
+        DAG_STATE_KEY.into(),
+        json!({
+            "dagRevision": dag_revision,
+            "maxParallelSlots": stored_slots,
+            "nodeIds": sorted_ids,
+            "updatedAtMs": now_ms,
+            "needsSweep": true,
+        }),
+    );
+    // Keep legacy top-level keys synced for backwards compatibility.
+    head_state.insert("dagRevision".into(), json!(dag_revision));
+    head_state.insert("maxParallelSlots".into(), json!(stored_slots));
+    head_state.insert("dagUpdatedAtMs".into(), json!(now_ms));
+}
+
 pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> ToolRun {
     if let Err(refused) = cc.storage.verify_owner() {
         return refused;
@@ -906,10 +1106,11 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
     }
     let owner = cc.storage.owner_user_id;
     let project_path = effective_project_path(cc, args);
-    let Some(specs) = args
+    let Some(raw_specs) = args
         .get("specs")
         .or_else(|| args.get("nodes"))
-        .filter(|v| v.is_array())
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
     else {
         return ToolRun::Finished {
             output:
@@ -918,12 +1119,36 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
             is_error: true,
         };
     };
-    let max_parallel_slots = args
-        .get("max_parallel_slots")
-        .or_else(|| args.get("maxParallelSlots"))
-        .and_then(Value::as_u64)
-        .map(|v| (v as usize).clamp(1, 32))
-        .unwrap_or(DEFAULT_MAX_PARALLEL_SLOTS);
+
+    // Auto-fill missing per-node `model` with the owner's configured Worker model
+    // so live `NativeDispatchEffects::spawn_worker` always receives a frozen model.
+    let default_worker_model = resolve_worker_model(
+        cc.storage.client,
+        owner,
+        cc.storage.conversation_id,
+        "implementer",
+        "standard",
+        cc.data_root,
+    )
+    .unwrap_or_else(|| "default".to_owned());
+    let specs: Value = Value::Array(
+        raw_specs
+            .iter()
+            .map(|spec| {
+                let mut cloned = spec.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    let missing_model = obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .is_none_or(|m| m.trim().is_empty());
+                    if missing_model {
+                        obj.insert("model".into(), json!(default_worker_model));
+                    }
+                }
+                cloned
+            })
+            .collect(),
+    );
     let source_directive_id = args
         .get("source_directive_id")
         .or_else(|| args.get("sourceDirectiveId"))
@@ -948,10 +1173,8 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
                 };
             }
         };
-        let current_dag_rev = head_state
-            .get("dagRevision")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let (pump_slots, stored_slots) = resolve_dag_slots(args, &head_state);
+        let current_dag_rev = head_dag_revision(&head_state);
         let next_dag_rev = args
             .get("dag_revision")
             .and_then(Value::as_u64)
@@ -962,18 +1185,27 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
         let mut payload = json!({
             "project_path": project_path,
             "dag_revision": next_dag_rev,
-            "max_parallel_slots": max_parallel_slots,
+            "max_parallel_slots": pump_slots,
             "now_ms": now_ms,
             "specs": specs,
         });
         if let Some(dir_id) = source_directive_id {
             payload["source_directive_id"] = json!(dir_id);
         }
+        let active_ids = head_dag_active_node_ids(&head_state);
         if !nodes_snap.docs.is_empty() {
-            payload["previous_nodes"] = values_map(&nodes_snap);
+            let mut prev = Map::new();
+            for (id, (_, val)) in &nodes_snap.docs {
+                if active_ids.is_empty() || active_ids.contains(id) {
+                    prev.insert(id.clone(), val.clone());
+                }
+            }
+            if !prev.is_empty() {
+                payload["previous_nodes"] = Value::Object(prev);
+            }
         }
 
-        let compiled = match dag_rpc::compile_and_pump(&payload) {
+        let mut compiled = match dag_rpc::compile_and_pump(&payload) {
             Ok(v) => v,
             Err(err) => {
                 let map = err.to_response_map();
@@ -985,7 +1217,32 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
             }
         };
 
-        let mut changes = diff_collection_changes("task_nodes", &nodes_snap, &compiled["nodes"]);
+        let mut nodes_val = compiled["nodes"].take();
+        let effects_val = compiled["effects"].clone();
+        let mut extra_changes = Vec::new();
+        let persisted_effect_id = match bind_and_persist_dag_effects(
+            cc,
+            &project_path,
+            &mut head_state,
+            &mut nodes_val,
+            &effects_val,
+            &mut extra_changes,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error preparing DAG dispatch effects: {err}"),
+                    is_error: true,
+                };
+            }
+        };
+
+        let mut changes = diff_collection_changes("task_nodes", &nodes_snap, &nodes_val);
+        changes.extend(extra_changes);
+        let node_ids: Vec<String> = nodes_val
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
         let rev_id = format!("rev:{next_dag_rev:08}");
         changes.push(json!({
             "collection": "dag_revisions",
@@ -994,14 +1251,19 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
             "value": {
                 "dagRevision": next_dag_rev,
                 "sourceDirectiveId": source_directive_id,
-                "maxParallelSlots": max_parallel_slots,
+                "maxParallelSlots": stored_slots,
                 "admittedAtMs": now_ms,
-                "nodeCount": compiled["nodes"].as_object().map(Map::len).unwrap_or(0),
+                "nodeCount": node_ids.len(),
             },
         }));
-        head_state.insert("dagRevision".into(), json!(next_dag_rev));
-        head_state.insert("maxParallelSlots".into(), json!(max_parallel_slots));
-        head_state.insert("dagUpdatedAtMs".into(), json!(now_ms));
+        head_state.remove("dispatchDeliveredWakes");
+        stamp_dag_pump_head(
+            &mut head_state,
+            next_dag_rev,
+            stored_slots,
+            node_ids,
+            now_ms,
+        );
 
         match project_dispatch_commit(
             cc.storage.client,
@@ -1021,8 +1283,10 @@ pub(super) fn tool_admit_dag(cc: &CoordinationContext<'_>, args: &Value) -> Tool
                         "ok": true,
                         "project_path": project_path,
                         "dag_revision": next_dag_rev,
-                        "nodes": compiled["nodes"],
-                        "effects": compiled["effects"],
+                        "max_parallel_slots": stored_slots,
+                        "pending_effect_id": persisted_effect_id,
+                        "nodes": nodes_val,
+                        "effects": effects_val,
                     })
                     .to_string(),
                     is_error: false,
@@ -1076,7 +1340,7 @@ pub(super) fn tool_verify_dag_node(cc: &CoordinationContext<'_>, args: &Value) -
     };
 
     for attempt in 0..4u32 {
-        let (head_rev, head_state) = match load_head(cc, &project_path) {
+        let (head_rev, mut head_state) = match load_head(cc, &project_path) {
             Ok(v) => v,
             Err(err) => {
                 return ToolRun::Finished {
@@ -1106,16 +1370,8 @@ pub(super) fn tool_verify_dag_node(cc: &CoordinationContext<'_>, args: &Value) -
                 is_error: true,
             };
         };
-        let dag_revision = head_state
-            .get("dagRevision")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        let max_parallel_slots = head_state
-            .get("maxParallelSlots")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MAX_PARALLEL_SLOTS);
+        let dag_revision = head_dag_revision(&head_state).max(1);
+        let (pump_slots, stored_slots) = resolve_dag_slots(args, &head_state);
         let now_ms = now_unix_ms() as i64;
         let mut nodes_val = values_map(&nodes_snap);
 
@@ -1158,7 +1414,7 @@ pub(super) fn tool_verify_dag_node(cc: &CoordinationContext<'_>, args: &Value) -
         let mut verify_payload = json!({
             "project_path": project_path,
             "dag_revision": dag_revision,
-            "max_parallel_slots": max_parallel_slots,
+            "max_parallel_slots": pump_slots,
             "now_ms": now_ms,
             "node_id": node_id,
             "ok": ok,
@@ -1180,7 +1436,7 @@ pub(super) fn tool_verify_dag_node(cc: &CoordinationContext<'_>, args: &Value) -
                 .unwrap_or("Verification failed"));
         }
 
-        let verified = match dag_rpc::on_verified(&verify_payload) {
+        let mut verified = match dag_rpc::on_verified(&verify_payload) {
             Ok(v) => v,
             Err(err) => {
                 let map = err.to_response_map();
@@ -1192,16 +1448,53 @@ pub(super) fn tool_verify_dag_node(cc: &CoordinationContext<'_>, args: &Value) -
             }
         };
 
-        let changes = diff_collection_changes("task_nodes", &nodes_snap, &verified["nodes"]);
-        let mut next_head = head_state.clone();
-        next_head.insert("dagUpdatedAtMs".into(), json!(now_ms));
+        let mut next_nodes_val = verified["nodes"].take();
+        let effects_val = verified["effects"].clone();
+        let mut extra_changes = Vec::new();
+        let persisted_effect_id = match bind_and_persist_dag_effects(
+            cc,
+            &project_path,
+            &mut head_state,
+            &mut next_nodes_val,
+            &effects_val,
+            &mut extra_changes,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error preparing DAG verification effects: {err}"),
+                    is_error: true,
+                };
+            }
+        };
+
+        let mut changes = diff_collection_changes("task_nodes", &nodes_snap, &next_nodes_val);
+        changes.extend(extra_changes);
+        let active_ids: Vec<String> = {
+            let existing = head_dag_active_node_ids(&head_state);
+            if existing.is_empty() {
+                next_nodes_val
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                existing.into_iter().collect()
+            }
+        };
+        stamp_dag_pump_head(
+            &mut head_state,
+            dag_revision,
+            stored_slots,
+            active_ids,
+            now_ms,
+        );
 
         match project_dispatch_commit(
             cc.storage.client,
             owner,
             &project_path,
             Some(head_rev),
-            Some(Value::Object(next_head)),
+            Some(Value::Object(head_state)),
             changes,
             Some(
                 &cc.storage
@@ -1215,8 +1508,9 @@ pub(super) fn tool_verify_dag_node(cc: &CoordinationContext<'_>, args: &Value) -
                         "project_path": project_path,
                         "node_id": node_id,
                         "verified": ok,
-                        "node": verified["nodes"][node_id],
-                        "effects": verified["effects"],
+                        "pending_effect_id": persisted_effect_id,
+                        "node": next_nodes_val[node_id],
+                        "effects": effects_val,
                     })
                     .to_string(),
                     is_error: false,
@@ -1260,21 +1554,25 @@ pub(super) fn tool_topology_board(cc: &CoordinationContext<'_>, args: &Value) ->
             };
         }
     };
-    let dag_revision = head_state
-        .get("dagRevision")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let max_parallel_slots = args
-        .get("max_parallel_slots")
-        .and_then(Value::as_u64)
-        .or_else(|| head_state.get("maxParallelSlots").and_then(Value::as_u64))
-        .map(|v| v as usize)
-        .unwrap_or(DEFAULT_MAX_PARALLEL_SLOTS);
+    let dag_revision = head_dag_revision(&head_state);
+    let (pump_slots, _) = resolve_dag_slots(args, &head_state);
+    let active_ids = head_dag_active_node_ids(&head_state);
+    let active_nodes_val = if active_ids.is_empty() {
+        values_map(&nodes_snap)
+    } else {
+        let mut map = Map::new();
+        for (id, (_, val)) in &nodes_snap.docs {
+            if active_ids.contains(id) {
+                map.insert(id.clone(), val.clone());
+            }
+        }
+        Value::Object(map)
+    };
 
     match dag_rpc::board_snapshot(&json!({
         "dag_revision": dag_revision,
-        "nodes": values_map(&nodes_snap),
-        "max_parallel_slots": max_parallel_slots,
+        "nodes": active_nodes_val,
+        "max_parallel_slots": pump_slots,
     })) {
         Ok(board) => ToolRun::Finished {
             output: json!({
@@ -1330,22 +1628,14 @@ pub(super) fn tool_pd_dag_mutation(
                 };
             }
         };
-        let dag_revision = head_state
-            .get("dagRevision")
-            .and_then(Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        let max_parallel_slots = head_state
-            .get("maxParallelSlots")
-            .and_then(Value::as_u64)
-            .map(|v| v as usize)
-            .unwrap_or(DEFAULT_MAX_PARALLEL_SLOTS);
+        let dag_revision = head_dag_revision(&head_state).max(1);
+        let (pump_slots, stored_slots) = resolve_dag_slots(args, &head_state);
         let now_ms = now_unix_ms() as i64;
 
         let mut payload = args.as_object().cloned().unwrap_or_default();
         payload.insert("project_path".into(), json!(project_path));
         payload.insert("dag_revision".into(), json!(dag_revision));
-        payload.insert("max_parallel_slots".into(), json!(max_parallel_slots));
+        payload.insert("max_parallel_slots".into(), json!(pump_slots));
         payload.insert("now_ms".into(), json!(now_ms));
         payload.insert("nodes".into(), values_map(&nodes_snap));
 
@@ -1361,7 +1651,7 @@ pub(super) fn tool_pd_dag_mutation(
                 };
             }
         };
-        let updated = match res {
+        let mut updated = match res {
             Ok(v) => v,
             Err(err) => {
                 let map = err.to_response_map();
@@ -1372,7 +1662,32 @@ pub(super) fn tool_pd_dag_mutation(
                 };
             }
         };
-        let changes = diff_collection_changes("task_nodes", &nodes_snap, &updated["nodes"]);
+        let mut next_nodes_val = updated["nodes"].take();
+        let effects_val = updated.get("effects").cloned().unwrap_or(Value::Null);
+        let mut extra_changes = Vec::new();
+        let persisted_effect_id = if effects_val.is_object() {
+            match bind_and_persist_dag_effects(
+                cc,
+                &project_path,
+                &mut head_state,
+                &mut next_nodes_val,
+                &effects_val,
+                &mut extra_changes,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error preparing {tool_name} dispatch effects: {err}"),
+                        is_error: true,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        updated["nodes"] = next_nodes_val.clone();
+        let mut changes = diff_collection_changes("task_nodes", &nodes_snap, &next_nodes_val);
+        changes.extend(extra_changes);
         if changes.is_empty() {
             return ToolRun::Finished {
                 output: json!({"ok": true, "project_path": project_path, "result": updated})
@@ -1380,7 +1695,24 @@ pub(super) fn tool_pd_dag_mutation(
                 is_error: false,
             };
         }
-        head_state.insert("dagUpdatedAtMs".into(), json!(now_ms));
+        let active_ids: Vec<String> = {
+            let existing = head_dag_active_node_ids(&head_state);
+            if existing.is_empty() {
+                next_nodes_val
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                existing.into_iter().collect()
+            }
+        };
+        stamp_dag_pump_head(
+            &mut head_state,
+            dag_revision,
+            stored_slots,
+            active_ids,
+            now_ms,
+        );
         match project_dispatch_commit(
             cc.storage.client,
             owner,
@@ -1392,8 +1724,13 @@ pub(super) fn tool_pd_dag_mutation(
         ) {
             Ok(_) => {
                 return ToolRun::Finished {
-                    output: json!({"ok": true, "project_path": project_path, "result": updated})
-                        .to_string(),
+                    output: json!({
+                        "ok": true,
+                        "project_path": project_path,
+                        "pending_effect_id": persisted_effect_id,
+                        "result": updated,
+                    })
+                    .to_string(),
                     is_error: false,
                 };
             }

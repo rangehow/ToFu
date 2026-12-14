@@ -6,10 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -271,6 +271,18 @@ pub(super) fn project_dispatch_list(
     prefix: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>, String> {
+    project_dispatch_list_page(client, owner, project_path, collection, prefix, None, limit)
+}
+
+pub(super) fn project_dispatch_list_page(
+    client: &StorageV2Client,
+    owner: u64,
+    project_path: &str,
+    collection: &str,
+    prefix: Option<&str>,
+    after_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
     let mut payload = json!({
         "user_id": owner,
         "project_path": project_path,
@@ -279,6 +291,9 @@ pub(super) fn project_dispatch_list(
     });
     if let Some(p) = prefix.filter(|s| !s.is_empty()) {
         payload["prefix"] = json!(p);
+    }
+    if let Some(cursor) = after_key.filter(|s| !s.is_empty()) {
+        payload["after_key"] = json!(cursor);
     }
     let raw = client
         .query("project.dispatch.list", payload.as_object(), None, None)
@@ -1283,6 +1298,10 @@ fn is_managed_worker_worktree(project_path: &Path, workspace: &Path) -> bool {
 /// merged `worker/asgn-*` branch with safe `git branch -d`, or force-delete an
 /// unused rollback branch). Never deletes a worktree that still has uncommitted
 /// edits unless `force_rollback` is true (failed spawn before any worker ran).
+///
+/// Uses an atomic sibling rename + narrow `git_lanes_engine::repo_admin_lock`
+/// around `worktree prune` & `branch -d/-D` so recursive directory removal runs
+/// completely unlocked without blocking concurrent worker creation.
 fn cleanup_managed_worker_worktree(
     project_path: &Path,
     workspace: &Path,
@@ -1305,26 +1324,49 @@ fn cleanup_managed_worker_worktree(
         });
     }
     let repo_lock = worktree_repo_lock(project_path);
-    let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let ws_str = workspace.to_string_lossy().into_owned();
-    let mut rm_args = vec!["worktree", "remove"];
-    if force_rollback {
-        rm_args.push("--force");
-    }
-    rm_args.push(&ws_str);
-    let removed = git_output(project_path, &rm_args).is_ok();
-    let _ = git_output(project_path, &["worktree", "prune"]);
-    let mut branch_deleted = false;
-    if removed {
-        if let Some(b) = branch.filter(|b| b.starts_with("worker/asgn-")) {
-            if force_rollback {
-                branch_deleted = git_output(project_path, &["branch", "-D", b]).is_ok();
-            } else if delete_merged_branch {
-                // Safe `-d`: git itself refuses unless `b` is merged into HEAD.
-                branch_deleted = git_output(project_path, &["branch", "-d", b]).is_ok();
+    let staged_dir = workspace.parent().and_then(|parent| {
+        let name = workspace.file_name()?.to_str()?;
+        let staged = parent.join(format!(".removing-{name}-{}", now_unix_ms()));
+        std::fs::rename(workspace, &staged).ok().map(|()| staged)
+    });
+    let (removed, branch_deleted) = if let Some(ref staged) = staged_dir {
+        let mut branch_deleted = false;
+        {
+            let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = git_output(project_path, &["worktree", "prune"]);
+            if let Some(b) = branch.filter(|b| b.starts_with("worker/asgn-")) {
+                if force_rollback {
+                    branch_deleted = git_output(project_path, &["branch", "-D", b]).is_ok();
+                } else if delete_merged_branch {
+                    branch_deleted = git_output(project_path, &["branch", "-d", b]).is_ok();
+                }
             }
         }
-    }
+        let _ = std::fs::remove_dir_all(staged);
+        (true, branch_deleted)
+    } else {
+        let _guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let ws_str = workspace.to_string_lossy().into_owned();
+        let mut rm_args = vec!["worktree", "remove"];
+        if force_rollback {
+            rm_args.push("--force");
+        }
+        rm_args.push(&ws_str);
+        let removed = git_output(project_path, &rm_args).is_ok();
+        let _ = git_output(project_path, &["worktree", "prune"]);
+        let mut branch_deleted = false;
+        if removed {
+            if let Some(b) = branch.filter(|b| b.starts_with("worker/asgn-")) {
+                if force_rollback {
+                    branch_deleted = git_output(project_path, &["branch", "-D", b]).is_ok();
+                } else if delete_merged_branch {
+                    // Safe `-d`: git itself refuses unless `b` is merged into HEAD.
+                    branch_deleted = git_output(project_path, &["branch", "-d", b]).is_ok();
+                }
+            }
+        }
+        (removed, branch_deleted)
+    };
     json!({
         "cleaned": removed,
         "branch_deleted": branch_deleted,
@@ -1332,43 +1374,20 @@ fn cleanup_managed_worker_worktree(
 }
 
 fn worktree_repo_lock(project_path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let canonical =
-        std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
-    let mut map = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    map.entry(canonical)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    tofu_project::git_lanes_engine::repo_admin_lock(project_path)
 }
 
-fn prepare_worker_workspace(
+fn prepare_worker_workspace_from_ref(
     project_path: &Path,
     data_root: Option<&Path>,
     assignment_id: &str,
     use_worktree: bool,
     read_only: bool,
+    base_ref: Option<&str>,
 ) -> Result<(PathBuf, Option<String>, Option<String>), String> {
     if !use_worktree || !is_git_repo(project_path) {
         return Ok((project_path.to_path_buf(), None, None));
     }
-    let repo_lock = worktree_repo_lock(project_path);
-    let _guard = repo_lock.lock().unwrap_or_else(|p| p.into_inner());
-    let base_sha = match git_output(project_path, &["rev-parse", "HEAD"]) {
-        Ok(sha) => sha,
-        Err(err) => {
-            if !read_only {
-                return Err(format!(
-                    "Cannot create isolated git worktree for writable worker {assignment_id} \
-                     (failed to resolve HEAD in {}): {err}",
-                    project_path.display()
-                ));
-            }
-            return Ok((project_path.to_path_buf(), None, None));
-        }
-    };
     let worktree_parent = data_root
         .map(|r| r.join("worktrees"))
         .unwrap_or_else(|| std::env::temp_dir().join("tofu-worktrees"));
@@ -1379,39 +1398,85 @@ fn prepare_worker_workspace(
                 worktree_parent.display()
             ));
         }
-        return Ok((project_path.to_path_buf(), None, Some(base_sha)));
+        return Ok((project_path.to_path_buf(), None, None));
     }
     let worktree_dir = worktree_parent.join(assignment_id);
     let branch = format!("worker/{assignment_id}");
-    if worktree_dir.exists() {
-        return Ok((worktree_dir, Some(branch), Some(base_sha)));
-    }
-    let wt_str = worktree_dir.to_string_lossy().into_owned();
-    match git_output(
-        project_path,
-        &["worktree", "add", &wt_str, "-b", &branch, "HEAD"],
-    ) {
-        Ok(_) => {
-            // Bridge ignored dependency directories (`node_modules`, `.venv`, `.pnpm-store`)
-            // via the single shared `tofu-project` helper so worker worktrees stay hot.
-            tofu_project::git_lanes_engine::bridge_worktree_dependencies(
-                project_path,
-                &worktree_dir,
-            );
-            Ok((worktree_dir, Some(branch), Some(base_sha)))
+    let target_ref = base_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+
+    // Hold the shared per-repo admin lock ONLY for resolving the base commit
+    // and registering the linked worktree (`--no-checkout`). Materializing the
+    // working tree (`git checkout`) and bridging dependencies run unlocked so
+    // parallel workers on the same repository never serialize on disk I/O.
+    let repo_lock = worktree_repo_lock(project_path);
+    let base_sha = {
+        let _guard = repo_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let resolved_sha = match git_output(project_path, &["rev-parse", "--verify", target_ref])
+            .or_else(|_| git_output(project_path, &["rev-parse", "HEAD"]))
+        {
+            Ok(sha) => sha,
+            Err(err) => {
+                if !read_only {
+                    return Err(format!(
+                        "Cannot create isolated git worktree for writable worker {assignment_id} \
+                         (failed to resolve HEAD in {}): {err}",
+                        project_path.display()
+                    ));
+                }
+                return Ok((project_path.to_path_buf(), None, None));
+            }
+        };
+        if worktree_dir.exists() {
+            return Ok((worktree_dir, Some(branch), Some(resolved_sha)));
         }
-        Err(err) => {
+        let wt_str = worktree_dir.to_string_lossy().into_owned();
+        if let Err(err) = git_output(
+            project_path,
+            &[
+                "worktree",
+                "add",
+                "--no-checkout",
+                &wt_str,
+                "-b",
+                &branch,
+                &resolved_sha,
+            ],
+        ) {
             if !read_only {
-                Err(format!(
+                return Err(format!(
                     "Failed to create isolated git worktree `{wt_str}` (branch `{branch}`) for \
                      writable worker {assignment_id}; refusing to mutate canonical checkout `{}`: {err}",
                     project_path.display()
-                ))
-            } else {
-                Ok((project_path.to_path_buf(), None, Some(base_sha)))
+                ));
             }
+            return Ok((project_path.to_path_buf(), None, Some(resolved_sha)));
         }
+        resolved_sha
+    };
+
+    if let Err(err) = git_output(&worktree_dir, &["checkout", "--force", "HEAD"]) {
+        let _ = cleanup_managed_worker_worktree(
+            project_path,
+            &worktree_dir,
+            Some(&branch),
+            false,
+            true,
+        );
+        if !read_only {
+            return Err(format!(
+                "Failed checking out isolated git worktree `{}` (branch `{branch}`): {err}",
+                worktree_dir.display()
+            ));
+        }
+        return Ok((project_path.to_path_buf(), None, Some(base_sha)));
     }
+    // Bridge ignored dependency directories (`node_modules`, `.venv`, `.pnpm-store`)
+    // via the single shared `tofu-project` helper so worker worktrees stay hot.
+    tofu_project::git_lanes_engine::bridge_worktree_dependencies(project_path, &worktree_dir);
+    Ok((worktree_dir, Some(branch), Some(base_sha)))
 }
 
 pub(super) struct CoordinationContext<'a> {
@@ -1587,22 +1652,77 @@ pub(super) fn tool_delegate_project_work(
         .and_then(Value::as_bool)
         .unwrap_or(!read_only);
 
-    let (worker_workspace, branch, base_sha) = match prepare_worker_workspace(
-        &project_dir,
-        cc.data_root,
-        &assignment_id,
-        use_worktree,
-        read_only,
-    ) {
-        Ok(ws) => ws,
-        Err(err) => {
+    // Parse optional `dependencies` (prerequisite assignment IDs) and `board_task_keys`.
+    let dependencies: Vec<String> = {
+        let mut seen = HashSet::new();
+        let mut deps = Vec::new();
+        if let Some(arr) = args.get("dependencies").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen.insert(s.to_owned()) {
+                        deps.push(s.to_owned());
+                    }
+                }
+            }
+        }
+        deps
+    };
+    let board_task_keys: Vec<String> = args
+        .get("board_task_keys")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut pending_deps: Vec<String> = Vec::new();
+    let mut completed_prereq_docs: Vec<Value> = Vec::new();
+    for dep_id in &dependencies {
+        if dep_id == &assignment_id {
             return ToolRun::Finished {
-                output: format!("Error: {err}"),
+                output: format!(
+                    "Error: delegate_project_work cannot depend on itself ({assignment_id})"
+                ),
                 is_error: true,
             };
         }
-    };
-    let worker_workspace_str = normalize_project_path(&worker_workspace.to_string_lossy());
+        match find_assignment(cc.storage.client, cc.storage.owner_user_id, dep_id) {
+            Ok(Some((_, dep_doc, _))) => {
+                let st = dep_doc["status"].as_str().unwrap_or("");
+                match st {
+                    "completed" => completed_prereq_docs.push(dep_doc),
+                    "failed" | "cancelled" | "blocked" => {
+                        return ToolRun::Finished {
+                            output: format!(
+                                "Error: prerequisite assignment `{dep_id}` is already `{st}`; cannot schedule dependent worker"
+                            ),
+                            is_error: true,
+                        };
+                    }
+                    _ => pending_deps.push(dep_id.clone()),
+                }
+            }
+            Ok(None) => {
+                return ToolRun::Finished {
+                    output: format!(
+                        "Error: prerequisite assignment `{dep_id}` in `dependencies` was not found"
+                    ),
+                    is_error: true,
+                };
+            }
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error resolving prerequisite assignment `{dep_id}`: {err}"),
+                    is_error: true,
+                };
+            }
+        }
+    }
 
     let explicit_model = args
         .get("model")
@@ -1839,6 +1959,118 @@ pub(super) fn tool_delegate_project_work(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // If prerequisite assignments are still running/pending, park this worker as
+    // `waiting_dependencies` without creating its worktree yet; `settle_delegated_worker_attempt`
+    // will branch from the fresh post-prerequisite commit and launch it automatically.
+    if !pending_deps.is_empty() {
+        let now_ms_parked = now_unix_ms();
+        let pending_launch = json!({
+            "objective": objective,
+            "context": context_note,
+            "acceptance_criteria": acceptance,
+            "title": title,
+            "role": role_label,
+            "tier": tier,
+            "read_only": read_only,
+            "use_worktree": use_worktree,
+            "work_class": work_class.map(|w| w.as_str()),
+            "resource_hints": resource_hints,
+            "worker_model": worker_model,
+            "native_fallback_model": native_fallback_model,
+            "use_opencode": use_opencode,
+            "external_runtime_driver": external_runtime_driver,
+            "external_runtime_selection": external_runtime_selection,
+            "opencode_fallback_models": opencode_fallback_models,
+            "auto_fallback_on_free_failure": charter.auto_fallback_on_free_failure,
+            "review_spec": review_spec,
+            "review_loop_id": review_loop_id,
+            "parent_task_id": cc.storage.task_id,
+        });
+        let parked_doc = json!({
+            "owner": cc.storage.owner_user_id,
+            "assignment_id": assignment_id,
+            "worker_conversation_id": worker_conv_id,
+            "parent_conversation_id": cc.storage.conversation_id,
+            "project_path": project_path,
+            "workspace": "",
+            "branch": Value::Null,
+            "base_commit": Value::Null,
+            "title": title,
+            "objective": objective,
+            "acceptance_criteria": acceptance,
+            "role": role_label,
+            "tier": tier,
+            "model": worker_model,
+            "runtime": external_runtime_driver.unwrap_or("tofu"),
+            "external_runtime": external_runtime_selection.clone().unwrap_or(Value::Null),
+            "review_loop_id": review_loop_id,
+            "read_only": read_only,
+            "dependencies": dependencies,
+            "waiting_on": pending_deps,
+            "board_task_keys": board_task_keys,
+            "pending_launch": pending_launch,
+            "status": "waiting_dependencies",
+            "turn_id": "",
+            "attempt_id": "",
+            "task_id": "",
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "created_at_ms": now_ms_parked,
+        });
+        let park_cmd = cc.storage.cmd_id(&format!("delegate-park:{assignment_id}"));
+        if let Err(err) = record_put(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &assignment_key,
+            parked_doc,
+            None,
+            &park_cmd,
+        ) {
+            return ToolRun::Finished {
+                output: format!("Error persisting parked assignment `{assignment_id}`: {err}"),
+                is_error: true,
+            };
+        }
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "assignment_id": assignment_id,
+                "worker_conversation_id": worker_conv_id,
+                "model": worker_model,
+                "supply_resolution": supply_resolution,
+                "status": "waiting_dependencies",
+                "dependencies": dependencies,
+                "waiting_on": pending_deps,
+                "board_task_keys": board_task_keys,
+                "note": "Worker is parked waiting for prerequisite assignments and will launch automatically (with fresh worktree + upstream context) as soon as all dependencies complete."
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    // If all prerequisites already completed and there is a single unlanded
+    // same-repo prerequisite commit, chain this worktree directly off it.
+    let chained_base_ref = single_unlanded_prereq_commit(&project_path, &completed_prereq_docs);
+    let (worker_workspace, branch, base_sha) = match prepare_worker_workspace_from_ref(
+        &project_dir,
+        cc.data_root,
+        &assignment_id,
+        use_worktree,
+        read_only,
+        chained_base_ref.as_deref(),
+    ) {
+        Ok(ws) => ws,
+        Err(err) => {
+            return ToolRun::Finished {
+                output: format!("Error: {err}"),
+                is_error: true,
+            };
+        }
+    };
+    let worker_workspace_str = normalize_project_path(&worker_workspace.to_string_lossy());
+
     let mut prompt =
         format!("# Delegated Assignment ({assignment_id})\n\n## Objective\n{objective}");
     if let Some(ctx_text) = context_note {
@@ -1847,6 +2079,7 @@ pub(super) fn tool_delegate_project_work(
     if let Some(acc) = acceptance {
         prompt.push_str(&format!("\n\n## Acceptance & Verification\n{acc}"));
     }
+    append_completed_prereqs_to_prompt(&mut prompt, &completed_prereq_docs);
     prompt.push_str(&format!(
         "\n\n## Workspace\n- Working directory: `{worker_workspace_str}`\n- Canonical project: `{project_path}`"
     ));
@@ -1953,6 +2186,8 @@ pub(super) fn tool_delegate_project_work(
         "external_runtime": external_runtime_selection.clone().unwrap_or(Value::Null),
         "review_loop_id": review_loop_id,
         "read_only": read_only,
+        "dependencies": dependencies,
+        "board_task_keys": board_task_keys,
         "status": "pending",
         "turn_id": "",
         "attempt_id": "",
@@ -2209,6 +2444,570 @@ pub(super) fn tool_delegate_project_work(
     }
 }
 
+fn single_unlanded_prereq_commit(
+    project_path: &str,
+    completed_prereqs: &[Value],
+) -> Option<String> {
+    if completed_prereqs.len() != 1 {
+        return None;
+    }
+    let up = &completed_prereqs[0];
+    let up_proj = up["project_path"]
+        .as_str()
+        .map(normalize_project_path)
+        .unwrap_or_default();
+    if up_proj != normalize_project_path(project_path) {
+        return None;
+    }
+    if up.get("landed").and_then(Value::as_bool) == Some(true)
+        || up.get("review_status").and_then(Value::as_str) == Some("landed")
+    {
+        return None;
+    }
+    let head = up["head_commit"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let base = up["base_commit"].as_str().map(str::trim).unwrap_or("");
+    (head != base).then(|| head.to_owned())
+}
+
+fn append_completed_prereqs_to_prompt(prompt: &mut String, completed_prereqs: &[Value]) {
+    if completed_prereqs.is_empty() {
+        return;
+    }
+    prompt.push_str("\n\n## Completed Prerequisite Assignments");
+    for up in completed_prereqs {
+        let aid = up["assignment_id"].as_str().unwrap_or("");
+        let title = up["title"].as_str().unwrap_or("");
+        let branch = up["branch"].as_str().unwrap_or("none");
+        let head = up["head_commit"].as_str().unwrap_or("");
+        let answer: String = up["final_answer"]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .take(1_500)
+            .collect();
+        prompt.push_str(&format!(
+            "\n\n### {aid}: {title}\n- Branch: `{branch}`\n- Commit: `{head}`"
+        ));
+        if !answer.is_empty() {
+            prompt.push_str(&format!("\n- Summary:\n{answer}"));
+        }
+    }
+}
+
+/// Inspect parked `waiting_dependencies` assignments owned by `parent_conv_id`
+/// whenever a prerequisite `settled_assignment_id` reaches a terminal status.
+/// - On `"completed"`: atomically CAS-claims ready dependents whose prerequisites
+///   are all `"completed"`, prepares a fresh worktree (chaining off a single
+///   unlanded same-repo prerequisite commit when applicable), injects upstream
+///   evidence, and launches their live Worker Turn automatically.
+/// - On non-`"completed"` (`"failed"` / `"cancelled"` / `"blocked"`): marks
+///   dependents `"blocked"` and cascades through any transitive dependents.
+fn release_dependent_assignments(
+    client: &StorageV2Client,
+    owner: u64,
+    parent_conv_id: &str,
+    settled_assignment_id: &str,
+    settled_status: &str,
+    data_root: &Path,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut launched = Vec::new();
+    let mut blocked = Vec::new();
+    let mut queue: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::from(
+        [(settled_assignment_id.to_owned(), settled_status.to_owned())],
+    );
+
+    while let Some((cur_id, cur_status)) = queue.pop_front() {
+        let Ok(rows) = list_owned_assignments(client, owner) else {
+            break;
+        };
+        let by_id: HashMap<String, Value> = rows
+            .iter()
+            .filter_map(|(_, doc, _)| {
+                doc["assignment_id"]
+                    .as_str()
+                    .map(|id| (id.to_owned(), doc.clone()))
+            })
+            .collect();
+
+        for (dep_key, dep_doc, dep_ver) in rows {
+            if dep_doc["parent_conversation_id"].as_str() != Some(parent_conv_id) {
+                continue;
+            }
+            if dep_doc["status"].as_str() != Some("waiting_dependencies") {
+                continue;
+            }
+            let deps: Vec<String> = dep_doc
+                .get("dependencies")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !deps.iter().any(|d| d == &cur_id) {
+                continue;
+            }
+            let dep_asgn_id = dep_doc["assignment_id"]
+                .as_str()
+                .unwrap_or(&dep_key)
+                .to_owned();
+
+            if cur_status != "completed" {
+                let mut next_doc = dep_doc.clone();
+                next_doc["status"] = json!("blocked");
+                next_doc["blocked_by"] = json!(cur_id);
+                next_doc["error_detail"] = json!(format!(
+                    "Prerequisite assignment `{cur_id}` ended with status `{cur_status}`"
+                ));
+                next_doc["updated_at"] = json!(now_iso());
+                if let Some(obj) = next_doc.as_object_mut() {
+                    obj.remove("pending_launch");
+                    obj.remove("waiting_on");
+                }
+                let cmd = format!("delegate-dep-block:{dep_asgn_id}:{cur_id}");
+                if record_put(
+                    client,
+                    owner,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &dep_key,
+                    next_doc,
+                    dep_ver,
+                    &cmd,
+                )
+                .is_ok()
+                {
+                    blocked.push(json!({
+                        "assignment_id": dep_asgn_id,
+                        "blocked_by": cur_id,
+                        "status": "blocked",
+                    }));
+                    queue.push_back((dep_asgn_id, "blocked".to_owned()));
+                }
+                continue;
+            }
+
+            // Check whether ALL declared prerequisites of this parked assignment are completed.
+            let mut prereq_docs = Vec::with_capacity(deps.len());
+            let mut still_waiting = Vec::new();
+            let mut failed_dep: Option<(String, String)> = None;
+            for d in &deps {
+                match by_id.get(d) {
+                    Some(doc) => match doc["status"].as_str().unwrap_or("") {
+                        "completed" => prereq_docs.push(doc.clone()),
+                        st @ ("failed" | "cancelled" | "blocked") => {
+                            failed_dep = Some((d.clone(), st.to_owned()));
+                            break;
+                        }
+                        _ => still_waiting.push(d.clone()),
+                    },
+                    None => still_waiting.push(d.clone()),
+                }
+            }
+            if let Some((bad_id, bad_st)) = failed_dep {
+                let mut next_doc = dep_doc.clone();
+                next_doc["status"] = json!("blocked");
+                next_doc["blocked_by"] = json!(bad_id);
+                next_doc["error_detail"] = json!(format!(
+                    "Prerequisite assignment `{bad_id}` ended with status `{bad_st}`"
+                ));
+                next_doc["updated_at"] = json!(now_iso());
+                if let Some(obj) = next_doc.as_object_mut() {
+                    obj.remove("pending_launch");
+                    obj.remove("waiting_on");
+                }
+                let cmd = format!("delegate-dep-block:{dep_asgn_id}:{bad_id}");
+                if record_put(
+                    client,
+                    owner,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &dep_key,
+                    next_doc,
+                    dep_ver,
+                    &cmd,
+                )
+                .is_ok()
+                {
+                    blocked.push(json!({
+                        "assignment_id": dep_asgn_id,
+                        "blocked_by": bad_id,
+                        "status": "blocked",
+                    }));
+                    queue.push_back((dep_asgn_id, "blocked".to_owned()));
+                }
+                continue;
+            }
+            if !still_waiting.is_empty() {
+                // Keep parked, updating `waiting_on` for accurate observability.
+                let mut next_doc = dep_doc.clone();
+                next_doc["waiting_on"] = json!(still_waiting);
+                next_doc["updated_at"] = json!(now_iso());
+                let cmd = format!("delegate-dep-progress:{dep_asgn_id}:{cur_id}");
+                let _ = record_put(
+                    client,
+                    owner,
+                    WORKER_ASSIGNMENT_NAMESPACE,
+                    &dep_key,
+                    next_doc,
+                    dep_ver,
+                    &cmd,
+                );
+                continue;
+            }
+
+            // Atomically claim the launch with expected_version CAS so concurrent
+            // settlements never double-launch the same dependent assignment.
+            let mut claiming_doc = dep_doc.clone();
+            claiming_doc["status"] = json!("launching");
+            claiming_doc["updated_at"] = json!(now_iso());
+            let claim_cmd = format!("delegate-dep-claim:{dep_asgn_id}");
+            let claimed_ver = match record_put(
+                client,
+                owner,
+                WORKER_ASSIGNMENT_NAMESPACE,
+                &dep_key,
+                claiming_doc.clone(),
+                dep_ver,
+                &claim_cmd,
+            ) {
+                Ok(rec) => rec.get("version").and_then(Value::as_u64),
+                Err(_) => continue, // Another settling prerequisite already claimed launch.
+            };
+
+            let pending = &dep_doc["pending_launch"];
+            let project_path = dep_doc["project_path"].as_str().unwrap_or("").to_owned();
+            let worker_conv_id = dep_doc["worker_conversation_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let objective = pending["objective"]
+                .as_str()
+                .or_else(|| dep_doc["objective"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            let context_note = pending["context"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let acceptance = pending["acceptance_criteria"]
+                .as_str()
+                .or_else(|| dep_doc["acceptance_criteria"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let title = pending["title"]
+                .as_str()
+                .or_else(|| dep_doc["title"].as_str())
+                .unwrap_or(&dep_asgn_id)
+                .to_owned();
+            let role_label = pending["role"]
+                .as_str()
+                .or_else(|| dep_doc["role"].as_str())
+                .unwrap_or("implementer")
+                .to_owned();
+            let read_only = pending["read_only"]
+                .as_bool()
+                .or_else(|| dep_doc["read_only"].as_bool())
+                .unwrap_or(false);
+            let use_worktree = pending["use_worktree"].as_bool().unwrap_or(!read_only);
+            let worker_model = pending["worker_model"]
+                .as_str()
+                .or_else(|| dep_doc["model"].as_str())
+                .unwrap_or("default")
+                .to_owned();
+            let parent_task_id = pending["parent_task_id"].as_str().unwrap_or("");
+            let resource_hints: Vec<String> = pending
+                .get("resource_hints")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let project_dir = PathBuf::from(&project_path);
+            let chained_base_ref = single_unlanded_prereq_commit(&project_path, &prereq_docs);
+            let ws_res = prepare_worker_workspace_from_ref(
+                &project_dir,
+                Some(data_root),
+                &dep_asgn_id,
+                use_worktree,
+                read_only,
+                chained_base_ref.as_deref(),
+            );
+            let (worker_workspace, branch, base_sha) = match ws_res {
+                Ok(ws) => ws,
+                Err(err) => {
+                    claiming_doc["status"] = json!("failed");
+                    claiming_doc["error_detail"] = json!(err);
+                    claiming_doc["updated_at"] = json!(now_iso());
+                    if let Some(obj) = claiming_doc.as_object_mut() {
+                        obj.remove("pending_launch");
+                        obj.remove("waiting_on");
+                    }
+                    let _ = record_put(
+                        client,
+                        owner,
+                        WORKER_ASSIGNMENT_NAMESPACE,
+                        &dep_key,
+                        claiming_doc,
+                        claimed_ver,
+                        &format!("delegate-dep-wsfail:{dep_asgn_id}"),
+                    );
+                    queue.push_back((dep_asgn_id, "failed".to_owned()));
+                    continue;
+                }
+            };
+            let worker_workspace_str = normalize_project_path(&worker_workspace.to_string_lossy());
+
+            let mut prompt =
+                format!("# Delegated Assignment ({dep_asgn_id})\n\n## Objective\n{objective}");
+            if let Some(ctx_text) = context_note {
+                prompt.push_str(&format!("\n\n## Context\n{ctx_text}"));
+            }
+            if let Some(acc) = acceptance {
+                prompt.push_str(&format!("\n\n## Acceptance & Verification\n{acc}"));
+            }
+            append_completed_prereqs_to_prompt(&mut prompt, &prereq_docs);
+            prompt.push_str(&format!(
+                "\n\n## Workspace\n- Working directory: `{worker_workspace_str}`\n- Canonical project: `{project_path}`"
+            ));
+            if let Some(ref b) = branch {
+                prompt.push_str(&format!("\n- Isolated git branch: `{b}`"));
+            }
+            if !resource_hints.is_empty() {
+                prompt.push_str(&format!(
+                    "\n\n## Resource Hints from Coordinator\nProactively leverage these attached resources (inspect live details via `resource_brief`): {}",
+                    resource_hints.join(", ")
+                ));
+            }
+
+            let launch_now_ms = now_unix_ms();
+            let scope = json!({
+                "owner": owner,
+                "assignmentId": dep_asgn_id,
+                "parentConversationId": parent_conv_id,
+                "parentTaskId": parent_task_id,
+                "projectPath": project_path,
+                "workspace": worker_workspace_str,
+                "branch": branch,
+                "baseCommit": base_sha,
+                "title": title,
+                "role": role_label,
+                "readOnly": read_only,
+                "createdAtMs": launch_now_ms,
+            });
+            let mut worker_cfg = Map::new();
+            worker_cfg.insert("model".into(), json!(worker_model));
+            if let Some(wc) = pending.get("work_class").and_then(Value::as_str) {
+                worker_cfg.insert("workClass".into(), json!(wc));
+            }
+            if !resource_hints.is_empty() {
+                worker_cfg.insert("resourceHints".into(), json!(resource_hints));
+            }
+            let ext_sel = pending
+                .get("external_runtime_selection")
+                .filter(|v| v.is_object())
+                .cloned();
+            if pending["use_opencode"].as_bool() == Some(true) {
+                if let Some(ref sel) = ext_sel {
+                    worker_cfg.insert("externalRuntime".into(), sel.clone());
+                }
+                if let Some(nf) = pending.get("native_fallback_model").and_then(Value::as_str) {
+                    worker_cfg.insert("nativeFallbackModel".into(), json!(nf));
+                }
+                worker_cfg.insert(
+                    "autoFallbackOnFreeFailure".into(),
+                    json!(pending["auto_fallback_on_free_failure"]
+                        .as_bool()
+                        .unwrap_or(true)),
+                );
+                if let Some(fb) = pending
+                    .get("opencode_fallback_models")
+                    .and_then(Value::as_array)
+                    .filter(|a| !a.is_empty())
+                {
+                    worker_cfg.insert("opencodeFallbackModels".into(), Value::Array(fb.clone()));
+                }
+            } else if let Some(ref sel) = ext_sel {
+                worker_cfg.insert("externalRuntime".into(), sel.clone());
+            }
+            worker_cfg.insert("sessionRole".into(), json!("task_worker_l2"));
+            worker_cfg.insert("projectPath".into(), json!(worker_workspace_str));
+            worker_cfg.insert("workspace".into(), json!(worker_workspace_str));
+            worker_cfg.insert("canonicalProjectPath".into(), json!(project_path));
+            worker_cfg.insert("codeExecEnabled".into(), json!(!read_only));
+            worker_cfg.insert("workerReadOnly".into(), json!(read_only));
+            worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope);
+
+            let mut defaults_settings = json!({
+                "model": worker_model,
+                "projectPath": worker_workspace_str,
+                "canonicalProjectPath": project_path,
+                "sessionRole": "task_worker_l2",
+                "workerAssignmentId": dep_asgn_id,
+                "parentConversationId": parent_conv_id,
+                "_coordinatorSource": parent_conv_id,
+                "codeExecEnabled": !read_only,
+                "workerReadOnly": read_only,
+            });
+            if let Some(ref sel) = ext_sel {
+                defaults_settings["externalRuntime"] = sel.clone();
+            }
+            let defaults = json!({
+                "allowCreate": true,
+                "title": title,
+                "createdAt": launch_now_ms,
+                "settings": defaults_settings,
+            });
+
+            let turn_cmd = format!("delegate-dep-turn:{dep_asgn_id}");
+            match enqueue_live_turn(
+                client,
+                owner,
+                &worker_conv_id,
+                &prompt,
+                "virtual_user",
+                worker_cfg,
+                Some(defaults),
+                None,
+                true,
+                false,
+                &turn_cmd,
+            ) {
+                Ok(created) => {
+                    let attempt_id = created["attempt"]["attemptId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    let turn_id = created["turn"]["turnId"]
+                        .as_str()
+                        .or_else(|| created["outputTurn"]["turnId"].as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let task_id = created["attempt"]["taskId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+
+                    claiming_doc["status"] = json!("running");
+                    claiming_doc["workspace"] = json!(worker_workspace_str);
+                    claiming_doc["branch"] = json!(branch);
+                    claiming_doc["base_commit"] = json!(base_sha);
+                    claiming_doc["turn_id"] = json!(turn_id);
+                    claiming_doc["attempt_id"] = json!(attempt_id);
+                    claiming_doc["task_id"] = json!(task_id);
+                    claiming_doc["updated_at"] = json!(now_iso());
+                    if let Some(obj) = claiming_doc.as_object_mut() {
+                        obj.remove("pending_launch");
+                        obj.remove("waiting_on");
+                    }
+                    let _ = record_put(
+                        client,
+                        owner,
+                        WORKER_ASSIGNMENT_NAMESPACE,
+                        &dep_key,
+                        claiming_doc,
+                        claimed_ver,
+                        &format!("delegate-dep-running:{dep_asgn_id}"),
+                    );
+
+                    // Initialize optional independent review loop if configured.
+                    if let (Some(spec), Some(loop_id)) = (
+                        pending.get("review_spec").filter(|v| v.is_object()),
+                        pending
+                            .get("review_loop_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        let subject = spec["subject"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&objective);
+                        let binding_rev = record_get(
+                            client,
+                            owner,
+                            COORDINATION_BINDING_NAMESPACE,
+                            &binding_key(owner, &project_path),
+                        )
+                        .ok()
+                        .and_then(|row| row.get("version").and_then(Value::as_u64));
+                        let loop_record = json!({
+                            "loopId": loop_id,
+                            "owner": owner,
+                            "projectPath": project_path,
+                            "coordinatorId": parent_conv_id,
+                            "tenantId": client.tenant_id(),
+                            "bindingRevision": binding_rev,
+                            "title": title,
+                            "subject": subject,
+                            "reviewers": spec["reviewers"],
+                            "authorAssignmentId": dep_asgn_id,
+                            "rounds": [],
+                            "outcome": Value::Null,
+                            "createdAt": launch_now_ms,
+                            "updatedAt": launch_now_ms,
+                        });
+                        let loop_key = review_loop_key(owner, &project_path, loop_id);
+                        let _ = record_put(
+                            client,
+                            owner,
+                            REVIEW_LOOP_NAMESPACE,
+                            &loop_key,
+                            loop_record,
+                            None,
+                            &format!("review-loop-dep-init:{loop_id}"),
+                        );
+                    }
+
+                    launched.push(json!({
+                        "assignment_id": dep_asgn_id,
+                        "worker_conversation_id": worker_conv_id,
+                        "title": title,
+                        "branch": branch,
+                        "workspace": worker_workspace_str,
+                        "turn_id": turn_id,
+                    }));
+                }
+                Err(err) => {
+                    let _ = cleanup_managed_worker_worktree(
+                        &project_dir,
+                        &worker_workspace,
+                        branch.as_deref(),
+                        false,
+                        true,
+                    );
+                    claiming_doc["status"] = json!("failed");
+                    claiming_doc["error_detail"] = json!(format!(
+                        "Failed auto-launching dependent worker after prerequisites completed: {err}"
+                    ));
+                    claiming_doc["updated_at"] = json!(now_iso());
+                    if let Some(obj) = claiming_doc.as_object_mut() {
+                        obj.remove("pending_launch");
+                        obj.remove("waiting_on");
+                    }
+                    let _ = record_put(
+                        client,
+                        owner,
+                        WORKER_ASSIGNMENT_NAMESPACE,
+                        &dep_key,
+                        claiming_doc,
+                        claimed_ver,
+                        &format!("delegate-dep-launchfail:{dep_asgn_id}"),
+                    );
+                    queue.push_back((dep_asgn_id, "failed".to_owned()));
+                }
+            }
+        }
+    }
+    (launched, blocked)
+}
+
 /// Called by `execute_job.rs` / `composition.rs` after a delegated Worker
 /// (`_delegatedWorkerScope`) commits its terminal Turn state. Updates the
 /// durable assignment record and automatically enqueues (or steers/queues when
@@ -2334,6 +3133,15 @@ pub fn settle_delegated_worker_attempt(
         );
     }
 
+    let (auto_launched_deps, blocked_deps) = release_dependent_assignments(
+        client,
+        owner,
+        parent_conv_id,
+        assignment_id,
+        mapped_status,
+        data_root,
+    );
+
     // Build parent Coordinator wake turn carrying the Worker's evidence.
     let parent_model =
         resolve_conversation_model(client, owner, parent_conv_id, None, Some(data_root))
@@ -2401,6 +3209,40 @@ pub fn settle_delegated_worker_attempt(
     }
     if !excerpt.is_empty() {
         notice.push_str(&format!("\n\nWorker final output:\n{excerpt}"));
+    }
+    if !auto_launched_deps.is_empty() {
+        let lines: Vec<String> = auto_launched_deps
+            .iter()
+            .map(|item| {
+                format!(
+                    "- {} (`{}` branch `{}`)",
+                    item["assignment_id"].as_str().unwrap_or(""),
+                    item["title"].as_str().unwrap_or(""),
+                    item["branch"].as_str().unwrap_or("none"),
+                )
+            })
+            .collect();
+        notice.push_str(&format!(
+            "\n\nAuto-launched ready dependent assignments:\n{}",
+            lines.join("\n")
+        ));
+    }
+    if !blocked_deps.is_empty() {
+        let lines: Vec<String> = blocked_deps
+            .iter()
+            .map(|item| {
+                format!(
+                    "- {} (blocked by prerequisite `{}` = `{}`)",
+                    item["assignment_id"].as_str().unwrap_or(""),
+                    assignment_id,
+                    mapped_status
+                )
+            })
+            .collect();
+        notice.push_str(&format!(
+            "\n\nBlocked dependent assignments:\n{}",
+            lines.join("\n")
+        ));
     }
     if role == "global_router_l0" {
         notice.push_str("\n\nReview the Worker's evidence (`review_project_work` / `get_project_assignment`), dispatch any ready follow-up work, or reply concisely to tell the owner (non-`[SILENT]` replies on the Global Router are delivered to the owner's connected command chat; output `[SILENT]` alone when nothing needs to disturb the owner, and use `report_to_user` with kind `progress|decision|blocked|delivery` for durable Tofu deliverable cards).");
@@ -2557,7 +3399,10 @@ pub(super) fn tool_get_project_workers(cc: &CoordinationContext<'_>, args: &Valu
             }
             let st = doc["status"].as_str().unwrap_or("");
             if scope == "active" || !include_completed {
-                matches!(st, "running" | "pending" | "queued")
+                matches!(
+                    st,
+                    "running" | "pending" | "queued" | "waiting_dependencies"
+                )
             } else {
                 true
             }
@@ -2957,23 +3802,41 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         .as_str()
         .unwrap_or(lookup.trim())
         .to_owned();
-    let cancel_res = match cancel_conversation_execution(
-        cc.storage.client,
-        cc.storage.owner_user_id,
-        &worker_conv,
-        cc.registry,
-        &reason,
-        &cc.storage.cmd_id(&format!("cancel-work:{assignment_id}")),
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            return ToolRun::Finished {
-                output: format!("Error cancelling worker {worker_conv}: {err}"),
-                is_error: true,
-            };
+    let parent_conv = doc["parent_conversation_id"]
+        .as_str()
+        .unwrap_or(cc.storage.conversation_id)
+        .to_owned();
+    let was_parked = doc["status"].as_str() == Some("waiting_dependencies");
+    let cancel_res = if was_parked {
+        json!({
+            "conversation_id": worker_conv,
+            "cancelled_local": 0,
+            "cancelled_jobs": [],
+            "parked_before_launch": true,
+        })
+    } else {
+        match cancel_conversation_execution(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            &worker_conv,
+            cc.registry,
+            &reason,
+            &cc.storage.cmd_id(&format!("cancel-work:{assignment_id}")),
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                return ToolRun::Finished {
+                    output: format!("Error cancelling worker {worker_conv}: {err}"),
+                    is_error: true,
+                };
+            }
         }
     };
     doc["status"] = json!("cancelled");
+    if let Some(obj) = doc.as_object_mut() {
+        obj.remove("pending_launch");
+        obj.remove("waiting_on");
+    }
     // Additive: the rendered structured reason keeps the existing `cancel_reason`
     // key readable, while `cancel_cause`/`cancel_actor`/`cancel_note` make the
     // who and the why machine-readable. Rows written before this contract keep
@@ -2993,6 +3856,18 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
         &cc.storage
             .cmd_id(&format!("cancel-work-rec:{assignment_id}")),
     );
+    let (_, blocked_deps) = if let Some(root) = cc.data_root {
+        release_dependent_assignments(
+            cc.storage.client,
+            cc.storage.owner_user_id,
+            &parent_conv,
+            &assignment_id,
+            "cancelled",
+            root,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     ToolRun::Finished {
         output: json!({
             "ok": true,
@@ -3002,6 +3877,7 @@ pub(super) fn tool_cancel_project_work(cc: &CoordinationContext<'_>, args: &Valu
             "cancel_cause": record.cause,
             "cancel_actor": record.actor.to_json(),
             "cancel_note": record.note,
+            "blocked_dependents": blocked_deps,
             "cancel": cancel_res,
         })
         .to_string(),

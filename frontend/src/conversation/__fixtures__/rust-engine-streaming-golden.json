@@ -8848,7 +8848,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 17.857587
+                            "score": 17.857675
                           },
                           {
                             "type": "tool_catalog_match",
@@ -8857,7 +8857,7 @@
                             "namespace": "git",
                             "snippet": "Show git status for the workspace.",
                             "arguments": [],
-                            "score": 17.792509
+                            "score": 17.792614
                           },
                           {
                             "type": "tool_catalog_match",
@@ -8872,7 +8872,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 17.72886
+                            "score": 17.728982
                           },
                           {
                             "type": "tool_catalog_match",
@@ -8887,7 +8887,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.836848
+                            "score": 4.837066
                           },
                           {
                             "type": "tool_catalog_match",
@@ -8907,7 +8907,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.663782
+                            "score": 4.664034
                           },
                           {
                             "type": "tool_catalog_match",
@@ -9002,7 +9002,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.652811
+                            "score": 4.653141
                           },
                           {
                             "type": "tool_catalog_match",
@@ -9062,7 +9062,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.52839
+                            "score": 4.528716
                           },
                           {
                             "type": "tool_catalog_match",
@@ -9087,7 +9087,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.502672
+                            "score": 4.502955
                           }
                         ]
                       },
@@ -9206,7 +9206,7 @@
                           2,
                           "toolContent"
                         ],
-                        "value": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857587,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792509,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.72886,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.836848,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.663782,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.652811,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.52839,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502672,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}"
+                        "value": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857675,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792614,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.728982,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.837066,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.664034,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.653141,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.528716,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502955,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}"
                       },
                       {
                         "op": "set",
@@ -9231,7 +9231,7 @@
                           "input": "{\"query\":\"git\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857587,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792509,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.72886,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.836848,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.663782,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.652811,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.52839,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502672,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
+                            "content": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857675,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792614,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.728982,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.837066,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.664034,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.653141,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.528716,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502955,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
                             "status": "done"
                           },
                           "roundNum": 3,
@@ -10163,7 +10163,7 @@
                           "required": false
                         }
                       ],
-                      "score": 17.857587
+                      "score": 17.857675
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10172,7 +10172,7 @@
                       "namespace": "git",
                       "snippet": "Show git status for the workspace.",
                       "arguments": [],
-                      "score": 17.792509
+                      "score": 17.792614
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10187,7 +10187,7 @@
                           "required": false
                         }
                       ],
-                      "score": 17.72886
+                      "score": 17.728982
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10202,7 +10202,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.836848
+                      "score": 4.837066
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10222,7 +10222,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.663782
+                      "score": 4.664034
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10317,7 +10317,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.652811
+                      "score": 4.653141
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10377,7 +10377,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.52839
+                      "score": 4.528716
                     },
                     {
                       "type": "tool_catalog_match",
@@ -10402,14 +10402,14 @@
                           "required": false
                         }
                       ],
-                      "score": 4.502672
+                      "score": 4.502955
                     }
                   ],
                   "tEnd": 1700000000000,
                   "toolSearchTotal": 9,
                   "toolSearchFailOpen": false,
                   "toolSearchNextCursor": "OA",
-                  "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857587,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792509,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.72886,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.836848,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.663782,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.652811,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.52839,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502672,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
+                  "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857675,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792614,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.728982,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.837066,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.664034,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.653141,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.528716,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502955,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
                   "isError": false
                 },
                 {
@@ -10690,7 +10690,7 @@
                         "required": false
                       }
                     ],
-                    "score": 17.857587
+                    "score": 17.857675
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10699,7 +10699,7 @@
                     "namespace": "git",
                     "snippet": "Show git status for the workspace.",
                     "arguments": [],
-                    "score": 17.792509
+                    "score": 17.792614
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10714,7 +10714,7 @@
                         "required": false
                       }
                     ],
-                    "score": 17.72886
+                    "score": 17.728982
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10729,7 +10729,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.836848
+                    "score": 4.837066
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10749,7 +10749,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.663782
+                    "score": 4.664034
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10844,7 +10844,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.652811
+                    "score": 4.653141
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10904,7 +10904,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.52839
+                    "score": 4.528716
                   },
                   {
                     "type": "tool_catalog_match",
@@ -10929,14 +10929,14 @@
                         "required": false
                       }
                     ],
-                    "score": 4.502672
+                    "score": 4.502955
                   }
                 ],
                 "tEnd": 1700000000000,
                 "toolSearchTotal": 9,
                 "toolSearchFailOpen": false,
                 "toolSearchNextCursor": "OA",
-                "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857587,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792509,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.72886,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.836848,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.663782,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.652811,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.52839,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502672,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
+                "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.857675,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.792614,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.728982,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.837066,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.664034,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.653141,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.528716,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.502955,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
                 "isError": false
               },
               {

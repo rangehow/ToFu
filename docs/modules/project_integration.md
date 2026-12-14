@@ -240,6 +240,26 @@ and the source branch are retained.
   post-write verification (rejected: violates stale-binary and concurrent-editor
   safety guarantees).
 
+### Syscall narrowing, Git subprocess coalescing, and zero-base64 blob checks (2026-12-14)
+
+- **Problem**: FUSE-sensitive directory walks (`read_tools_core.rs`, `managed_repo_core.rs`) issued full-path `fs::symlink_metadata` + `File::open` syscalls even on ignored/non-matching entries; `landing_verification.rs`, `git_lanes_engine.rs`, `integration/{managed_folder,checkpoint,candidate}.rs`, and `git_landing_engine.rs` executed serial chains of read-only `git` subprocesses (`rev-parse`, `check-ignore`, `config --local`, `for-each-ref`, `hash-object -w --stdin` per file); and `bl_sanity_check_tree_rust` / `cl_tree_files_rust` base64-encoded and decoded the entire `git cat-file --batch` stdout before decoding each blob again for structural inspection.
+- **Decision**:
+  1. `packages/tofu-project/src/read_tools_core.rs`: inspect `entry.file_type()` (`d_type`, zero extra syscalls) and filter ignored directories, non-regular entries, and non-matching globs before calling `rustix::fs::statat` against the open directory fd with incremental relative paths.
+  2. `packages/tofu-project/src/managed_repo_core.rs`: replace per-path `ancestors()` `Vec<String>` allocations with zero-alloc `ancestor_slices` and combine readability + stat into one `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat(fd)` using a single cached parent `OwnedFd` (zero thread-spawn overhead, bounded to 2 fds, exact `ELOOP` symlink fallback).
+  3. `packages/tofu-project/src/landing_verification.rs`: collapse the 4 serial `git rev-parse` calls in `lv_check_revision_prep_rust` into 1 multi-arg `rev-parse` (guarded for `-`-prefixed refs with fallback) and overlap `merge-base`, `diff --quiet`, and `ls-files --others` via `std::thread::scope`.
+  4. `packages/tofu-project/src/git_lanes_engine.rs` & `integration/{managed_folder,checkpoint,candidate}.rs`: batch `bridge_deps` into 1 `git check-ignore --no-index -z --stdin`, coalesce `rev-parse` calls in `capture_working_tree` and `lanes_save_wip`, skip `ls-files -v -z` on fresh `read-tree` / absent indexes, return `"head"` from `lanes_create_with_admin_lock`, pre-fetch branch tips and WIP refs in one `git for-each-ref` and run read-only `lanes_cleanup_merged` / `lanes_commit_checkpoint` / `require_unchanged_checkout` checks concurrently via `std::thread::scope`, collapse `checkpoint.rs::direct_revision` into 1 `git rev-parse --quiet <ref> --symbolic-full-name <ref>`, write initial `Candidate::initialize` local config directly with fallback, and avoid the duplicate pre-lock `existing_repository` probe on uncontended `prepare_managed_folder(apply=true)`.
+  5. `packages/tofu-project/src/git_landing_engine.rs`: batch `cl_generated_tree_rust` writes via one `git hash-object -w --no-filters --stdin-paths` overlapped with `read-tree`, parallelize `cl_prepare_generated_rust` tree/untracked fetches and disk reads, remove the duplicate `bl_common_dir` call in `bl_resolve_top_and_label_rust`, and parse `git cat-file --batch` stdout directly as raw byte slices in `cl_tree_files_rust` and `bl_sanity_check_tree_rust` (base64-encoding only `.py` blobs handed to Python compile checks).
+- **Alternatives considered**: Spawning `available_parallelism()` threads inside `plan_content` (measured slower on 500-file trees due to thread-creation overhead on high-core hosts and violates hardware-independent sizing; replaced by single-fd `openat`+`fstat`); using `git for-each-ref` for `direct_revision` (rejected: `for-each-ref` silently omits dangling symrefs).
+- **Reproducible `--release` benchmark results** (`packages/tofu-project/tests/bench_suite.rs`, `--test-threads=1`, base `af0800031` vs Wave P5):
+
+| Benchmark | Operation | Baseline (`--release`, ext4) | Wave P5 (`--release`, ext4 / tmpfs) | Speedup |
+|---|---|---:|---:|---:|
+| `bench_fuse_walk_and_plan_content` (3,000-file tree) | `fallback_find` | 5.79 ms | 2.53 / 1.77 ms | **2.3× / 3.3×** |
+| `bench_fuse_walk_and_plan_content` (3,000-file tree) | `plan_content` | 8.91 ms | 2.78 / 2.09 ms | **3.2× / 4.3×** |
+| `bench_git_landing_and_lanes_ops` | `lv_check_revision_prep_rust` (5×) | 117.74 ms | 45.61 / 55.14 ms | **2.6× / 2.1×** |
+| `bench_git_landing_and_lanes_ops` | `cl_generated_tree_rust` (30 files) | 1,662.89 ms | 17.48 / 13.35 ms | **95.1× / 124.6×** |
+| `bench_git_landing_and_lanes_ops` | `bl_sanity_check_tree_rust` (20 blobs) | 323.56 ms | 10.11 / 12.34 ms | **32.0× / 26.2×** |
+
 For a requested merge, use the publisher's commit receipt and confirm the
 verified source is an ancestor of the destination branch with
 `git merge-base --is-ancestor <source-commit> <target-branch>`. If publication
@@ -414,6 +434,65 @@ own worktree and submits again through `integration_checkpoint`.
 Queue retention follows the durable intent rows; there is no per-attempt
 in-memory retry budget. A failed publication leaves the source and its evidence
 in place.
+
+### Deterministic Delivery Harness & Coalesced Release Train (2026-12-14)
+
+- **Problem**: Requiring an LLM agent to decide step-by-step when to rebuild a
+  stale `tofu-project-cli`, merge `main`, re-run generators, run minimal gates,
+  land via `tofu-project-cli land`, remove worktrees, and execute `make ship`
+  spends reasoning tokens on purely mechanical work, risks forgotten cleanups
+  or duplicate overlapping deploys across concurrent sessions, and cannot be
+  reused cleanly across external projects managed by ToFu.
+- **Decision**:
+  1. Define a single-authority declarative manifest schema in
+     `contracts/delivery_manifest_v1.schema.json` (generated via
+     `make contracts` into `packages/tofu-contracts/src/generated_delivery_manifest.rs`
+     and `frontend/src/api/delivery-manifest.generated.ts`) and commit ToFu's
+     own root manifest `tofu.delivery.json`. Any repository (ToFu or an
+     external project) declares `landBranch`, `generators`, `verifyCmd`,
+     `shipCmd`, `postLandPolicy` (`coalesced_ship` | `verify_only` | `manual`),
+     `cleanupWorktree`, `toolRebuildCmd`, `resolverHook`, and `probes`.
+  2. Implement `packages/tofu-project/src/delivery_manifest.rs` and
+     `packages/tofu-project/src/delivery_harness.rs` reusing `LandingQueue`
+     (`tofu-merge-queue.json`), `publication::land_delivered_verified`,
+     `landing_source_pin::verify_for_operation`, and `state_file`
+     (`tofu-delivery-state.json`). Expose four CLI commands on
+     `tofu-project-cli`: `deliver`, `drain-delivery`, `delivery-status`, and
+     `validate-delivery-manifest`.
+  3. **Deterministic happy path (zero LLM tokens)**:
+     - On `ToolStale`, execute `toolRebuildCmd` once and re-exec the fresh
+       binary with `TOFU_DELIVERY_SELF_REBUILT=1`; a second stale observation
+       refuses with `ResolverKind::ToolRebuildFailed` instead of looping.
+     - Enqueue branch intent into `LandingQueue`. If another driver holds
+       `tofu-merge-queue.driver.lock`, return `status: "queued", driverActive: true`
+       immediately.
+     - Under the exclusive driver lease, merge each ready branch against
+       `landBranch` inside an isolated temporary candidate worktree, execute
+       declared `generators` (committing refreshed outputs if changed), run
+       `verifyCmd`, publish atomically via `publication::land_delivered_verified`
+       with ancestry verification, and safely remove clean linked writer
+       worktrees plus merged branches (`git branch -d`).
+     - **Coalesced Release Train (zero debounce timers or magic constants)**:
+       trigger `shipCmd` strictly on the exact queue-drained state predicate
+       (`readyQueueCount == 0 && head != lastShippedHead` when
+       `postLandPolicy == "coalesced_ship"`). Immediately after `shipCmd`
+       succeeds, re-check `LandingQueue` for branches that arrived during
+       shipping; exit only after a linearizable `driver_lock -> state_lock`
+       re-check releases `driver_lock` before `state_lock`.
+  4. **On-demand LLM exception handler**: *only* on genuine 3-way merge
+     conflict (`merge_conflict`), generator/verification failure
+     (`verify_failed`), live deploy rollback (`ship_rollback`, which preserves
+     `lastShippedHead`), or failed self-rebuild (`tool_rebuild_failed`) emit a
+     structured `ResolverPacketV1` (both sides' commit intents, conflict diff
+     or command/rollback receipt, and exact `resumeCommand`), persist it in
+     `tofu-delivery-state.json`, and invoke `resolverHook` (stdin JSON) if
+     configured.
+- **Alternatives considered**: Debounce windows or sleep timers before running
+  `shipCmd` (rejected: violates no-tuning-hyperparameters and adds fixed
+  latency even when one branch lands); separate merge/deploy queue outside
+  `LandingQueue` (rejected: duplicates durable locking, pinning, and crash
+  recovery); invoking an LLM turn on every landing (rejected: wastes tokens and
+  latency when merges, generators, gates, and live probes succeed).
 
 ## Repository hygiene
 

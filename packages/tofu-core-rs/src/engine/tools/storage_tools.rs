@@ -796,6 +796,347 @@ pub fn tool_knowledge_list(
     }
 }
 
+pub fn tool_orchestration_status(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let tenant_id = ctx
+        .client
+        .tenant_id()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    if let Some(run_id) = args
+        .get("run_id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "tenant_id": tenant_id,
+            "run_id": run_id,
+        });
+        return match ctx
+            .client
+            .query("orchestration.run.get", payload.as_object(), None, None)
+        {
+            Ok(val) => ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "found": !val.is_null(),
+                    "run_id": run_id,
+                    "run": val,
+                })
+                .to_string(),
+                is_error: false,
+            },
+            Err(err) => storage_err_run("orchestration_status", err),
+        };
+    }
+    if let Some(orch_id) = args
+        .get("orchestration_id")
+        .or_else(|| args.get("definition_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "tenant_id": tenant_id,
+            "orchestration_id": orch_id,
+        });
+        return match ctx.client.query(
+            "orchestration.definition.get",
+            payload.as_object(),
+            None,
+            None,
+        ) {
+            Ok(val) => ToolRun::Finished {
+                output: json!({
+                    "ok": true,
+                    "found": !val.is_null(),
+                    "orchestration_id": orch_id,
+                    "definition": val,
+                })
+                .to_string(),
+                is_error: false,
+            },
+            Err(err) => storage_err_run("orchestration_status", err),
+        };
+    }
+    if args.get("definition").is_some()
+        || (args.get("nodes").is_some() && args.get("edges").is_some())
+    {
+        let defn = args.get("definition").unwrap_or(args);
+        let inspected = tofu_orchestration::validation::inspect_definition(defn, true);
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "definition_inspection",
+                "inspection": inspected,
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    let owner_payload = json!({
+        "user_id": ctx.owner_user_id,
+        "tenant_id": tenant_id,
+    });
+    let definitions = match ctx.client.query(
+        "orchestration.definition.list",
+        owner_payload.as_object(),
+        None,
+        None,
+    ) {
+        Ok(val) => val,
+        Err(err) => return storage_err_run("orchestration_status", err),
+    };
+    let runs = match ctx.client.query(
+        "orchestration.run.list",
+        owner_payload.as_object(),
+        None,
+        None,
+    ) {
+        Ok(val) => val,
+        Err(err) if err.code == "database_unsupported" => Value::Array(Vec::new()),
+        Err(err) => return storage_err_run("orchestration_status", err),
+    };
+    ToolRun::Finished {
+        output: json!({
+            "ok": true,
+            "definitions": definitions,
+            "runs": runs,
+        })
+        .to_string(),
+        is_error: false,
+    }
+}
+
+pub fn tool_orchestration_run(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let tenant_id = ctx
+        .client
+        .tenant_id()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let orch_id = args
+        .get("orchestration_id")
+        .or_else(|| args.get("definition_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let loaded_row = if args.get("definition").is_none() && args.get("nodes").is_none() {
+        if let Some(ref def_id) = orch_id {
+            let payload = json!({
+                "user_id": ctx.owner_user_id,
+                "tenant_id": tenant_id,
+                "orchestration_id": def_id,
+            });
+            match ctx.client.query(
+                "orchestration.definition.get",
+                payload.as_object(),
+                None,
+                None,
+            ) {
+                Ok(Value::Object(row)) => Some(row),
+                Ok(_) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: orchestration definition {def_id:?} was not found"),
+                        is_error: true,
+                    };
+                }
+                Err(err) => return storage_err_run("orchestration_run", err),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let defn = loaded_row
+        .as_ref()
+        .and_then(|row| row.get("definition"))
+        .or_else(|| args.get("definition"))
+        .unwrap_or(args);
+    let (prepared, verdict) = tofu_orchestration::validation::prepare_definition(defn, true);
+    let valid = verdict
+        .get("ok")
+        .or_else(|| verdict.get("valid"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let plan = prepared
+        .as_ref()
+        .map(tofu_orchestration::graph::compile_plan);
+    let layout = prepared
+        .as_ref()
+        .map(tofu_orchestration::graph::project_definition_layout);
+    if !valid || prepared.is_none() {
+        let errors = verdict.get("errors").cloned().unwrap_or_else(|| json!([]));
+        return ToolRun::Finished {
+            output: format!(
+                "OrchestrationValidationError: orchestration definition is invalid: {errors}"
+            ),
+            is_error: true,
+        };
+    }
+
+    let prepared_defn = prepared.as_ref().unwrap();
+    let initial_phase = tofu_orchestration::validation::initial_phase_for_flow(prepared_defn);
+    let first_role = tofu_orchestration::validation::first_executed_role(prepared_defn);
+    let chat_projection = tofu_orchestration::validation::chat_projection_for_flow(prepared_defn);
+    let save_def = args.get("save").and_then(Value::as_bool).unwrap_or(false);
+    let mut saved_def_id = orch_id.clone();
+    if save_def && loaded_row.is_none() {
+        let def_id = saved_def_id
+            .clone()
+            .unwrap_or_else(|| format!("orch_{}", &ctx.cmd_id("orch-def")[..16]));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let create_payload = json!({
+            "user_id": ctx.owner_user_id,
+            "tenant_id": tenant_id,
+            "orchestration_id": def_id,
+            "definition": prepared_defn,
+            "now_ms": now_ms,
+        });
+        let cmd_id = ctx.cmd_id("orch-def-create");
+        if let Err(err) = ctx.client.command(
+            "orchestration.definition.create",
+            create_payload.as_object(),
+            Some(&cmd_id),
+            None,
+        ) {
+            return storage_err_run("orchestration_run", err);
+        }
+        saved_def_id = Some(def_id);
+    }
+
+    let run_id = args
+        .get("run_id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("run_{}", &ctx.cmd_id("orch-run")[..20]));
+    let adapter_state =
+        tofu_orchestration::runner_policy::adapter_init_state(&run_id, false, chat_projection);
+
+    if args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "run_prepared",
+                "dry_run": true,
+                "persisted": false,
+                "run_id": run_id,
+                "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| prepared_defn.get("name").and_then(Value::as_str))
+        .unwrap_or("");
+    let input = args.get("input").and_then(Value::as_str).unwrap_or("");
+    let run_payload = json!({
+        "user_id": ctx.owner_user_id,
+        "tenant_id": tenant_id,
+        "run_id": run_id,
+        "orch_id": saved_def_id.as_deref().unwrap_or(""),
+        "name": name,
+        "definition": prepared_defn,
+        "input": input,
+        "created_by": "agent_tool",
+    });
+    let cmd_id = ctx.cmd_id("orch-run-create");
+    match ctx.client.command(
+        "orchestration.run.create",
+        run_payload.as_object(),
+        Some(&cmd_id),
+        None,
+    ) {
+        Ok(run) => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "run_prepared",
+                "persisted": true,
+                "run_id": run_id,
+                "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+                "run": run,
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(err) if err.code == "database_unsupported" => ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "mode": "run_prepared",
+                "persisted": false,
+                "run_id": run_id,
+                "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
+                "verdict": verdict,
+                "plan": plan,
+                "layout": layout,
+                "note": "Validated and compiled plan; durable run creation requires an execution-enabled storage session.",
+            })
+            .to_string(),
+            is_error: false,
+        },
+        Err(err) => storage_err_run("orchestration_run", err),
+    }
+}
+
 pub fn tool_update_memory(
     ctx: &StorageToolContext<'_>,
     args: &Value,
@@ -3432,8 +3773,9 @@ pub fn tool_update_search_settings(
 }
 
 /// Persist a validated & chunked knowledge document produced by `knowledge_upsert`
-/// into owner-scoped storage (`knowledge.document.create`) so `knowledge_search`
-/// and `knowledge_get` can query it immediately.
+/// into owner-scoped storage (`knowledge.document.create` for new docs or CAS
+/// `knowledge.document.replace` when updating an existing document) so
+/// `knowledge_search` and `knowledge_get` can query it immediately.
 pub fn persist_knowledge_document_upsert(
     ctx: &StorageToolContext<'_>,
     prepared: &Value,
@@ -3463,7 +3805,23 @@ pub fn persist_knowledge_document_upsert(
             .get("search_text")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .unwrap_or(content);
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(&json!({
+                    "text": format!("{name} {section} {content}")
+                }))
+                .ok()
+                .and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| content.to_owned())
+            });
         storage_chunks.push(json!({
             "ordinal": idx,
             "section": section,
@@ -3473,35 +3831,759 @@ pub fn persist_knowledge_document_upsert(
             "assets": [],
         }));
     }
-    let stored_name = format!("{doc_id}.txt");
-    let payload = json!({
+
+    let lookup = json!({
         "user_id": ctx.owner_user_id,
         "document_id": doc_id,
-        "document": {
-            "id": doc_id,
-            "sha256": sha256,
-            "name": name,
-            "stored_name": stored_name,
-            "kind": kind,
-            "size_bytes": size_bytes,
-            "method": "knowledge_upsert",
-            "warnings_json": "[]",
-            "text_chars": text_chars,
-            "chunk_count": storage_chunks.len(),
-            "pages": 0,
-            "scope": scope,
-            "media_metadata_json": "{}",
-            "created_at": now_s,
-            "updated_at": now_s,
-            "chunks": storage_chunks,
-            "assets": [],
-        }
     });
-    let cmd_id = ctx.cmd_id("knowledge-upsert");
-    ctx.client.command(
-        "knowledge.document.create",
-        payload.as_object(),
-        Some(&cmd_id),
-        None,
-    )
+    let existing = match ctx
+        .client
+        .query("knowledge.document.get", lookup.as_object(), None, None)
+    {
+        Ok(Value::Object(map)) => Some(map),
+        Ok(_) => None,
+        Err(err) => return Err(err),
+    };
+
+    let created_at = existing
+        .as_ref()
+        .and_then(|m| m.get("created_at").and_then(Value::as_f64))
+        .unwrap_or(now_s);
+    let stored_name = format!("{doc_id}.txt");
+    let document = json!({
+        "id": doc_id,
+        "sha256": sha256,
+        "name": name,
+        "stored_name": stored_name,
+        "kind": kind,
+        "size_bytes": size_bytes,
+        "method": "knowledge_upsert",
+        "warnings_json": "[]",
+        "text_chars": text_chars,
+        "chunk_count": storage_chunks.len(),
+        "pages": 0,
+        "scope": scope,
+        "media_metadata_json": "{}",
+        "created_at": created_at,
+        "updated_at": now_s,
+        "chunks": storage_chunks,
+        "assets": [],
+    });
+
+    if let Some(existing_map) = existing {
+        let expected_updated_at = existing_map
+            .get("updated_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(created_at);
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "document_id": doc_id,
+            "expected_updated_at": expected_updated_at,
+            "document": document,
+        });
+        let cmd_id = ctx.cmd_id("knowledge-replace");
+        ctx.client.command(
+            "knowledge.document.replace",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
+    } else {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "document_id": doc_id,
+            "document": document,
+        });
+        let cmd_id = ctx.cmd_id("knowledge-upsert");
+        ctx.client.command(
+            "knowledge.document.create",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    static ST_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    const ST_SECRET: &[u8] = b"storage-tools-unit-test-secret-0123456789";
+
+    struct StorageToolsDb {
+        root: PathBuf,
+        workspace: PathBuf,
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+    }
+
+    impl StorageToolsDb {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = ST_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-storage-tools-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            let workspace = root.join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut ST_SECRET.to_vec()).unwrap();
+            let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                workspace,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+            }
+        }
+
+        fn client_for(&self, owner: u64) -> Arc<StorageV2Client> {
+            use tofu_storage_client::{ClientConfig, KnownCredentialRedactor};
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    ST_SECRET,
+                    owner,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for StorageToolsDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn make_ctx<'a>(
+        client: &'a Arc<StorageV2Client>,
+        owner_user_id: u64,
+        conversation_id: &'a str,
+        call_id: &'a str,
+    ) -> StorageToolContext<'a> {
+        StorageToolContext {
+            client,
+            owner_user_id,
+            conversation_id,
+            task_id: "task-st-1",
+            turn_id: "turn-st-1",
+            call_id,
+            frame_id: 0,
+            pending_subframe_folds: None,
+        }
+    }
+
+    #[test]
+    fn helpers_owner_isolation_and_pre_cancellation_fail_closed_before_storage() {
+        assert_eq!(slugify("Hello, Rust World! 2026"), "hello-rust-world-2026");
+        assert_eq!(slugify("   !!!   "), "item");
+        assert_eq!(
+            extract_string_list(Some(&json!([" alpha ", "", 42, "beta"]))),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        assert!(short_hash_id("mem", "seed").starts_with("mem-"));
+
+        let db = StorageToolsDb::start("iso", 7);
+        let client = db.client_for(7);
+        let mismatched = make_ctx(&client, 9, "conv-1", "c-mis");
+        let zero_owner = make_ctx(&client, 0, "conv-1", "c-zero");
+        let cancelled = CancelToken::new();
+        cancelled.cancel("user_abort");
+        let live = CancelToken::new();
+
+        // Owner mismatch refuses before entry across every storage tool family.
+        for run in [
+            tool_search_memories(&mismatched, &json!({"query": "x"}), &live),
+            tool_create_memory(&mismatched, &json!({"name": "n", "body": "b"}), &live),
+            tool_update_memory(&mismatched, &json!({"memory_id": "m1", "body": "b"}), &live),
+            tool_delete_memory(&mismatched, &json!({"memory_id": "m1"}), &live),
+            tool_merge_memories(&mismatched, &json!({"source_ids": ["a", "b"]}), &live),
+            tool_store_artifact(&mismatched, &json!({"key": "k", "content": "v"}), &live),
+            tool_read_artifact(&mismatched, &json!({"key": "k"}), &live),
+            tool_list_artifacts(&mismatched, &json!({}), &live),
+            tool_schedule_create(
+                &mismatched,
+                &json!({"name": "s", "schedule": "every:5m", "command": "echo hi"}),
+                &live,
+            ),
+            tool_schedule_list(&mismatched, &json!({}), &live),
+            tool_rule_board(
+                &mismatched,
+                &json!({"op": "set", "key": "k", "value": "v"}),
+                &live,
+            ),
+            tool_recall_span(&mismatched, &json!({"seq_start": 1, "seq_end": 2}), &live),
+            tool_update_search_settings(&mismatched, None, &json!({}), &live),
+            tool_search_memories(&zero_owner, &json!({"query": "x"}), &live),
+        ] {
+            match run {
+                ToolRun::RefusedBeforeEntry { reason } => {
+                    assert!(reason.contains("owner_scope_mismatch"), "{reason}");
+                }
+                other => panic!("expected owner_scope_mismatch refusal, got: {other:?}"),
+            }
+        }
+
+        // Pre-cancelled token refuses with `Cancelled { entered: false }`.
+        let ok_ctx = make_ctx(&client, 7, "conv-1", "c-cancel");
+        assert_eq!(
+            tool_search_memories(&ok_ctx, &json!({}), &cancelled),
+            ToolRun::Cancelled { entered: false }
+        );
+        assert_eq!(
+            tool_store_artifact(&ok_ctx, &json!({"key": "k", "content": "v"}), &cancelled),
+            ToolRun::Cancelled { entered: false }
+        );
+        assert_eq!(
+            tool_rule_board(
+                &ok_ctx,
+                &json!({"op": "set", "key": "k", "value": "v"}),
+                &cancelled
+            ),
+            ToolRun::Cancelled { entered: false }
+        );
+    }
+
+    #[test]
+    fn memory_crud_search_merge_and_project_memory_roundtrip_on_real_tofudb() {
+        let db = StorageToolsDb::start("mem", 7);
+        let client = db.client_for(7);
+        let cancel = CancelToken::new();
+
+        // Empty name+body is rejected.
+        let ctx_bad = make_ctx(&client, 7, "conv-m", "c-empty");
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_create_memory(&ctx_bad, &json!({}), &cancel)
+        else {
+            panic!("empty memory must fail");
+        };
+        assert!(
+            output.contains("requires non-empty name or body"),
+            "{output}"
+        );
+
+        // Create two global memories and read/search/update/merge/delete them.
+        let ctx1 = make_ctx(&client, 7, "conv-m", "c-m1");
+        let ToolRun::Finished {
+            output: out1,
+            is_error: false,
+        } = tool_create_memory(
+            &ctx1,
+            &json!({
+                "name": "Rust build policy",
+                "body": "Always run cargo test --locked --offline in the unified workspace.",
+                "tags": ["rust", "ci"],
+                "scope": "global"
+            }),
+            &cancel,
+        )
+        else {
+            panic!("create_memory 1 must succeed");
+        };
+        let created1: Value = serde_json::from_str(&out1).unwrap();
+        let id1 = created1["memory_id"].as_str().unwrap().to_owned();
+
+        let ctx2 = make_ctx(&client, 7, "conv-m", "c-m2");
+        let ToolRun::Finished {
+            output: out2,
+            is_error: false,
+        } = tool_create_memory(
+            &ctx2,
+            &json!({
+                "name": "Clippy gate",
+                "body": "Zero clippy warnings enforced via -D warnings.",
+                "tags": ["rust", "lint"],
+                "scope": "global"
+            }),
+            &cancel,
+        )
+        else {
+            panic!("create_memory 2 must succeed");
+        };
+        let created2: Value = serde_json::from_str(&out2).unwrap();
+        let id2 = created2["memory_id"].as_str().unwrap().to_owned();
+
+        // Direct ID lookup & hybrid BM25 search with tag filtering.
+        let ToolRun::Finished {
+            output: by_id,
+            is_error: false,
+        } = tool_search_memories(&ctx1, &json!({"memory_id": id1}), &cancel)
+        else {
+            panic!("lookup by id must succeed");
+        };
+        assert!(by_id.contains("Rust build policy"), "{by_id}");
+
+        let ToolRun::Finished {
+            output: search_out,
+            is_error: false,
+        } = tool_search_memories(
+            &ctx1,
+            &json!({"query": "clippy warnings", "tag": "lint"}),
+            &cancel,
+        )
+        else {
+            panic!("search must succeed");
+        };
+        let search_json: Value = serde_json::from_str(&search_out).unwrap();
+        assert_eq!(search_json["count"], 1);
+        assert_eq!(search_json["memories"][0]["id"], id2);
+
+        // Update memory 1 cleanly.
+        let ctx_upd = make_ctx(&client, 7, "conv-m", "c-upd");
+        let ToolRun::Finished {
+            output: upd_out,
+            is_error: false,
+        } = tool_update_memory(
+            &ctx_upd,
+            &json!({
+                "memory_id": id1,
+                "body": "Always run cargo test --locked --offline and cargo fmt --check.",
+                "tags": ["rust", "ci", "fmt"]
+            }),
+            &cancel,
+        )
+        else {
+            panic!("update_memory must succeed");
+        };
+        assert!(upd_out.contains(&id1), "{upd_out}");
+
+        // Merge memory 1 and memory 2 into a consolidated entry, then delete it.
+        let ctx_merge = make_ctx(&client, 7, "conv-m", "c-merge");
+        let ToolRun::Finished {
+            output: merge_out,
+            is_error: false,
+        } = tool_merge_memories(
+            &ctx_merge,
+            &json!({
+                "memory_ids": [id1, id2],
+                "name": "Unified Rust Verification Policy",
+                "body": "Run fmt, clippy -D warnings, and locked offline tests.",
+                "tags": ["rust"]
+            }),
+            &cancel,
+        )
+        else {
+            panic!("merge_memories must succeed");
+        };
+        let merged: Value = serde_json::from_str(&merge_out).unwrap();
+        let merged_id = merged["memory_id"].as_str().unwrap().to_owned();
+
+        let ctx_del = make_ctx(&client, 7, "conv-m", "c-del");
+        let ToolRun::Finished {
+            output: del_out,
+            is_error: false,
+        } = tool_delete_memory(&ctx_del, &json!({"memory_id": merged_id}), &cancel)
+        else {
+            panic!("delete_memory must succeed");
+        };
+        assert!(del_out.contains(&merged_id), "{del_out}");
+
+        // Deleting again returns not-found error cleanly.
+        let ctx_del2 = make_ctx(&client, 7, "conv-m", "c-del2");
+        let ToolRun::Finished {
+            output: del2_out,
+            is_error: true,
+        } = tool_delete_memory(&ctx_del2, &json!({"memory_id": merged_id}), &cancel)
+        else {
+            panic!("second delete must fail");
+        };
+        assert!(del2_out.contains("not found"), "{del2_out}");
+
+        // Project-scoped memory writes directly to `<workspace>/.tofu/memory/` and queries via `tool_project_memory`.
+        let ctx_pm = make_ctx(&client, 7, "conv-m", "c-pm1");
+        let ToolRun::Finished {
+            output: pm_out,
+            is_error: false,
+        } = tool_create_memory_with_roots(
+            &ctx_pm,
+            None,
+            Some(&db.workspace),
+            &json!({
+                "scope": "project",
+                "name": "Architecture boundary",
+                "body": "Storage RPCs use deterministic command_id.",
+                "tags": ["arch"]
+            }),
+            &cancel,
+        )
+        else {
+            panic!("project-scoped create_memory must succeed");
+        };
+        assert!(pm_out.contains("\"scope\":\"project\""), "{pm_out}");
+
+        let ToolRun::Finished {
+            output: pm_status,
+            is_error: false,
+        } = tool_project_memory(
+            &ctx_pm,
+            Some(&db.workspace),
+            true,
+            &json!({"action": "status"}),
+            &cancel,
+        )
+        else {
+            panic!("project_memory status must succeed");
+        };
+        let pm_status_json: Value = serde_json::from_str(&pm_status).unwrap();
+        assert_eq!(pm_status_json["ok"], json!(true));
+        assert_eq!(pm_status_json["active_count"], 1);
+
+        let ToolRun::Finished {
+            output: pm_list,
+            is_error: false,
+        } = tool_project_memory(
+            &ctx_pm,
+            Some(&db.workspace),
+            false,
+            &json!({"action": "list"}),
+            &cancel,
+        )
+        else {
+            panic!("project_memory list must succeed even read-only");
+        };
+        assert!(pm_list.contains("Architecture boundary"), "{pm_list}");
+
+        // Read-only caller (`allow_write = false`) is refused mutations.
+        let ToolRun::Finished {
+            output: pm_ro_refuse,
+            is_error: true,
+        } = tool_project_memory(
+            &ctx_pm,
+            Some(&db.workspace),
+            false,
+            &json!({"action": "delete", "id": "any"}),
+            &cancel,
+        )
+        else {
+            panic!("read-only project_memory delete must fail");
+        };
+        assert!(
+            pm_ro_refuse.contains("read-only for this role"),
+            "{pm_ro_refuse}"
+        );
+    }
+
+    #[test]
+    fn artifacts_schedules_rule_board_owner_lock_recall_span_and_search_settings_roundtrip() {
+        let db = StorageToolsDb::start("ops", 7);
+        let client = db.client_for(7);
+        let cancel = CancelToken::new();
+        let conv_id = "conv-st-ops";
+        client
+            .command(
+                "conversation.create",
+                json!({
+                    "conv_id": conv_id,
+                    "user_id": 7,
+                    "title": "storage tools ops",
+                    "created_at": 1_700_000_000_000u64,
+                    "settings": {},
+                })
+                .as_object(),
+                Some("create-st-ops"),
+                None,
+            )
+            .unwrap();
+
+        // 1. Artifacts: store, read, list with tag filter, missing refusals.
+        let ctx_a1 = make_ctx(&client, 7, conv_id, "c-art-1");
+        let ToolRun::Finished {
+            output: s_out,
+            is_error: false,
+        } = tool_store_artifact(
+            &ctx_a1,
+            &json!({"key": "design-doc", "content": "spec-v1", "tags": ["spec", "v1"]}),
+            &cancel,
+        )
+        else {
+            panic!("store_artifact must succeed");
+        };
+        assert!(s_out.contains("\"ok\":true"), "{s_out}");
+
+        let ToolRun::Finished {
+            output: r_out,
+            is_error: false,
+        } = tool_read_artifact(&ctx_a1, &json!({"key": "design-doc"}), &cancel)
+        else {
+            panic!("read_artifact must succeed");
+        };
+        let r_val: Value = serde_json::from_str(&r_out).unwrap();
+        assert_eq!(r_val["content"], "spec-v1");
+
+        let ToolRun::Finished {
+            output: l_out,
+            is_error: false,
+        } = tool_list_artifacts(&ctx_a1, &json!({"tag": "SPEC"}), &cancel)
+        else {
+            panic!("list_artifacts must succeed");
+        };
+        let l_val: Value = serde_json::from_str(&l_out).unwrap();
+        assert_eq!(l_val["count"], 1);
+        assert_eq!(l_val["artifacts"][0]["key"], "design-doc");
+
+        let ToolRun::Finished {
+            output: miss_out,
+            is_error: true,
+        } = tool_read_artifact(&ctx_a1, &json!({"key": "nonexistent"}), &cancel)
+        else {
+            panic!("missing artifact must error");
+        };
+        assert!(miss_out.contains("not found"), "{miss_out}");
+
+        // 2. Schedules: validation refusal + create -> list -> pause -> delete.
+        let ctx_sc = make_ctx(&client, 7, conv_id, "c-sched-1");
+        let ToolRun::Finished {
+            output: bad_type,
+            is_error: true,
+        } = tool_schedule_create(
+            &ctx_sc,
+            &json!({"name": "job", "schedule": "every:5m", "command": "echo 1", "task_type": "invalid"}),
+            &cancel,
+        )
+        else {
+            panic!("invalid task_type must fail");
+        };
+        assert!(bad_type.contains("unsupported task_type"), "{bad_type}");
+
+        let ToolRun::Finished {
+            output: sc_out,
+            is_error: false,
+        } = tool_schedule_create(
+            &ctx_sc,
+            &json!({"name": "nightly-check", "schedule": "every:60m", "command": "echo ok", "task_type": "command"}),
+            &cancel,
+        )
+        else {
+            panic!("schedule_create must succeed");
+        };
+        let sc_json: Value = serde_json::from_str(&sc_out).unwrap();
+        let sched_id = sc_json["task_id"]
+            .as_str()
+            .or_else(|| sc_json["id"].as_str())
+            .expect("schedule id")
+            .to_owned();
+
+        let ToolRun::Finished {
+            output: sl_out,
+            is_error: false,
+        } = tool_schedule_list(&ctx_sc, &json!({}), &cancel)
+        else {
+            panic!("schedule_list must succeed");
+        };
+        assert!(sl_out.contains(&sched_id), "{sl_out}");
+
+        let ctx_sm = make_ctx(&client, 7, conv_id, "c-sched-disable");
+        let ToolRun::Finished {
+            output: disable_out,
+            is_error: false,
+        } = tool_schedule_manage(
+            &ctx_sm,
+            &json!({"action": "disable", "task_id": sched_id}),
+            &cancel,
+        )
+        else {
+            panic!("schedule disable must succeed");
+        };
+        assert!(
+            disable_out.contains("\"action\":\"disable\""),
+            "{disable_out}"
+        );
+
+        let ctx_se = make_ctx(&client, 7, conv_id, "c-sched-enable");
+        let ToolRun::Finished {
+            output: enable_out,
+            is_error: false,
+        } = tool_schedule_manage(
+            &ctx_se,
+            &json!({"action": "enable", "task_id": sched_id}),
+            &cancel,
+        )
+        else {
+            panic!("schedule enable must succeed");
+        };
+        assert!(enable_out.contains("\"action\":\"enable\""), "{enable_out}");
+
+        let ctx_sd = make_ctx(&client, 7, conv_id, "c-sched-del");
+        let ToolRun::Finished {
+            output: del_sc,
+            is_error: false,
+        } = tool_schedule_manage(
+            &ctx_sd,
+            &json!({"action": "delete", "task_id": sched_id}),
+            &cancel,
+        )
+        else {
+            panic!("schedule delete must succeed");
+        };
+        assert!(
+            del_sc.contains("deleted") || del_sc.contains(&sched_id),
+            "{del_sc}"
+        );
+
+        // 3. Rule board: invalid key/op refused, owner-locked RULES.md refused, normal set+remove mirrored.
+        let ctx_rb = make_ctx(&client, 7, conv_id, "c-rb-1");
+        let ToolRun::Finished {
+            output: bad_rb,
+            is_error: true,
+        } = tool_rule_board(
+            &ctx_rb,
+            &json!({"op": "set", "key": "BAD KEY!", "value": "x"}),
+            &cancel,
+        )
+        else {
+            panic!("invalid rule key must fail");
+        };
+        assert!(bad_rb.contains("Invalid rule_board arguments"), "{bad_rb}");
+
+        let pm_store = tofu_memory::project_memory::ProjectMemoryStore::new(&db.workspace);
+        pm_store
+            .mutate_rule(
+                "owner_invariant",
+                Some("Protected by owner"),
+                tofu_memory::project_memory::ActorClass::Owner,
+                Some(conv_id),
+            )
+            .unwrap();
+        let ToolRun::Finished {
+            output: locked_out,
+            is_error: true,
+        } = tool_rule_board_with_workspace(
+            &ctx_rb,
+            Some(&db.workspace),
+            true,
+            &json!({"op": "set", "key": "owner_invariant", "value": "overwrite attempt"}),
+            &cancel,
+        )
+        else {
+            panic!("owner-locked rule must be refused");
+        };
+        assert!(locked_out.contains("owner-locked"), "{locked_out}");
+
+        let ToolRun::Finished {
+            output: ok_rb,
+            is_error: false,
+        } = tool_rule_board_with_workspace(
+            &ctx_rb,
+            Some(&db.workspace),
+            true,
+            &json!({"op": "set", "key": "build_flag", "value": "--locked --offline"}),
+            &cancel,
+        )
+        else {
+            panic!("rule_board set must succeed");
+        };
+        assert!(
+            ok_rb.contains("rule_board updated (set build_flag)"),
+            "{ok_rb}"
+        );
+
+        // 4. `recall_span_request` scopes to caller's exact `frame_id`!
+        let mut sub_ctx = make_ctx(&client, 7, conv_id, "c-recall");
+        sub_ctx.frame_id = 3;
+        let req_payload =
+            recall_span_request(&sub_ctx, 1, 5, sub_ctx.frame_id, sub_ctx.frame_id, 0, None);
+        assert_eq!(req_payload["frame_id"], 3);
+        assert_eq!(req_payload["caller_frame_id"], 3);
+        assert_eq!(req_payload["seq_start"], 1);
+        assert_eq!(req_payload["seq_end"], 5);
+
+        // 5. Search settings: read empty, block domain, unblock domain.
+        let ctx_ss1 = make_ctx(&client, 7, conv_id, "c-ss-1");
+        let ToolRun::Finished {
+            output: ss_read,
+            is_error: false,
+        } = tool_update_search_settings(&ctx_ss1, None, &json!({}), &cancel)
+        else {
+            panic!("search settings read must succeed");
+        };
+        assert!(ss_read.contains("\"action\":\"read\""), "{ss_read}");
+
+        let ctx_ss2 = make_ctx(&client, 7, conv_id, "c-ss-2");
+        let ToolRun::Finished {
+            output: ss_blk,
+            is_error: false,
+        } = tool_update_search_settings(
+            &ctx_ss2,
+            None,
+            &json!({"block_domain": "spam.example.com"}),
+            &cancel,
+        )
+        else {
+            panic!("block_domain must succeed");
+        };
+        assert!(ss_blk.contains("spam.example.com"), "{ss_blk}");
+
+        // 6. Knowledge upsert + list + get + search roundtrip.
+        let ctx_k = make_ctx(&client, 7, conv_id, "c-k-1");
+        let prepared_doc = json!({
+            "id": "doc-1",
+            "sha256": "a".repeat(64),
+            "name": "Architecture Notes",
+            "kind": "markdown",
+            "size_bytes": 70,
+            "text_chars": 70,
+            "chunks": [{
+                "section": "Overview",
+                "location": "L1",
+                "content": "TofuDB stores durable conversation ledgers with idempotent command IDs."
+            }]
+        });
+        persist_knowledge_document_upsert(&ctx_k, &prepared_doc, "library").unwrap();
+        let ToolRun::Finished {
+            output: kl_out,
+            is_error: false,
+        } = tool_knowledge_list(&ctx_k, &json!({}), &cancel)
+        else {
+            panic!("knowledge_list must succeed");
+        };
+        assert!(kl_out.contains("Architecture Notes"), "{kl_out}");
+
+        let ToolRun::Finished {
+            output: kg_out,
+            is_error: false,
+        } = tool_knowledge_get(&ctx_k, &json!({"document_id": "doc-1"}), &cancel)
+        else {
+            panic!("knowledge_get must succeed");
+        };
+        assert!(kg_out.contains("idempotent command IDs"), "{kg_out}");
+
+        let ToolRun::Finished {
+            output: ks_out,
+            is_error: false,
+        } = tool_search_knowledge(&ctx_k, &json!({"query": "idempotent command"}), &cancel)
+        else {
+            panic!("knowledge_search must succeed");
+        };
+        assert!(ks_out.contains("Architecture Notes"), "{ks_out}");
+    }
 }

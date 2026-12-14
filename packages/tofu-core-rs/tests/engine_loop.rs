@@ -933,8 +933,9 @@ fn streaming_speculation_write_barrier_prevents_stale_read_after_write() {
                 // Stream mutating call first, then read call while still streaming.
                 on_item(StreamItem::ToolCall(write_call.clone()));
                 on_item(StreamItem::ToolCall(read_call.clone()));
-                // Give any wrongly spawned speculative thread ample time to read stale bytes.
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                // Yield without a fixed wall-clock sleep; any wrongly spawned speculative
+                // read would be observed via the wrapper or stale content.
+                std::thread::yield_now();
                 ProviderOutcome::Completed {
                     text: String::new(),
                     tool_calls: vec![write_call, read_call],
@@ -1016,7 +1017,7 @@ fn causal_waves_run_disjoint_edits_concurrently_and_enforce_barriers() {
                     self.log.lock().unwrap().push(format!("start:{}", call.id));
                     // Both disjoint edits MUST reach this barrier concurrently in Wave 0!
                     self.disjoint_barrier.wait();
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::yield_now();
                     self.log.lock().unwrap().push(format!("end:{}", call.id));
                     ToolRun::Finished {
                         output: format!("edited {}", call.id),
@@ -1025,7 +1026,7 @@ fn causal_waves_run_disjoint_edits_concurrently_and_enforce_barriers() {
                 }
                 "cmd-1" | "r-c" => {
                     self.log.lock().unwrap().push(format!("start:{}", call.id));
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    std::thread::yield_now();
                     self.log.lock().unwrap().push(format!("end:{}", call.id));
                     ToolRun::Finished {
                         output: format!("ran {}", call.id),
@@ -1041,7 +1042,7 @@ fn causal_waves_run_disjoint_edits_concurrently_and_enforce_barriers() {
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     self.log.lock().unwrap().push(format!("start:{}", call.id));
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::yield_now();
                     self.log.lock().unwrap().push(format!("end:{}", call.id));
                     self.same_path_active
                         .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -1150,6 +1151,12 @@ fn causal_waves_run_disjoint_edits_concurrently_and_enforce_barriers() {
             .same_path_overlap
             .load(std::sync::atomic::Ordering::SeqCst),
         "same-path edits `./same.rs` and `same.rs` must never execute concurrently: {log:?}"
+    );
+    let end_same_1 = log.iter().position(|e| e == "end:same-1").unwrap();
+    let start_same_2 = log.iter().position(|e| e == "start:same-2").unwrap();
+    assert!(
+        start_same_2 > end_same_1,
+        "same-2 must start strictly after same-1 completes: {log:?}"
     );
 }
 

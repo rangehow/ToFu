@@ -1570,35 +1570,43 @@ async fn load_newest_dispatch_rows(
                     None,
                 )
             })?;
-        let mut rows = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let Some(aid) = entry
-                .get("value")
-                .and_then(Value::as_object)
-                .and_then(|v| v.get("id"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            let mut get_payload = Map::new();
-            get_payload.insert("user_id".to_owned(), Value::from(owner));
-            get_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
-            get_payload.insert(
-                "collection".to_owned(),
-                Value::String("assignments".to_owned()),
-            );
-            get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
-            let doc_raw = store.query("project.dispatch.get", get_payload).await?;
-            if let Some(rec) = doc_raw
-                .as_object()
-                .and_then(|d| d.get("value"))
-                .and_then(Value::as_object)
-                .and_then(|v| v.get("record"))
-                .and_then(Value::as_object)
-            {
-                rows.push(rec.clone());
-            }
-        }
+        let payloads: Vec<Map<String, Value>> = entries
+            .iter()
+            .filter_map(|entry| {
+                let aid = entry
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .and_then(|v| v.get("id"))
+                    .and_then(Value::as_str)?;
+                let mut get_payload = Map::new();
+                get_payload.insert("user_id".to_owned(), Value::from(owner));
+                get_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
+                get_payload.insert(
+                    "collection".to_owned(),
+                    Value::String("assignments".to_owned()),
+                );
+                get_payload.insert("id".to_owned(), Value::String(sha256_hex(aid.as_bytes())));
+                Some(get_payload)
+            })
+            .collect();
+        let mut rows = if payloads.is_empty() {
+            Vec::new()
+        } else {
+            store
+                .query_many("project.dispatch.get", payloads)
+                .await?
+                .into_iter()
+                .filter_map(|doc_raw| {
+                    doc_raw
+                        .as_object()
+                        .and_then(|d| d.get("value"))
+                        .and_then(Value::as_object)
+                        .and_then(|v| v.get("record"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                })
+                .collect()
+        };
         rows.reverse();
         return Ok(rows);
     }
@@ -1877,4 +1885,148 @@ async fn handle_linkable_requests(
     });
 
     v4_conditional_read_response(method, headers, &json!({"requests": requests}), request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingMyDayStore {
+        rpc_calls: AtomicUsize,
+        query_many_calls: AtomicUsize,
+        query_many_batch_sizes: Mutex<Vec<usize>>,
+        num_assignments: usize,
+    }
+
+    impl CountingMyDayStore {
+        fn eval_one(&self, operation: &str, payload: &Map<String, Value>) -> Value {
+            let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(1);
+            let project = payload
+                .get("project_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match operation {
+                "project.dispatch.get" => {
+                    let col = payload
+                        .get("collection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if col == "head" {
+                        return json!({
+                            "version": 1,
+                            "value": {
+                                "format": DISPATCH_STORAGE_FORMAT,
+                                "owner": owner,
+                                "projectPath": project,
+                                "state": {
+                                    "format": DISPATCH_CUTOVER_FORMAT,
+                                    "phase": "ready"
+                                }
+                            }
+                        });
+                    }
+                    if col == "assignments" {
+                        let id_hash = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                        for i in 0..self.num_assignments {
+                            let aid = format!("asgn-{i:03}");
+                            if sha256_hex(aid.as_bytes()) == id_hash {
+                                return json!({
+                                    "version": 1,
+                                    "value": {
+                                        "record": {
+                                            "id": aid,
+                                            "seq": i
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Value::Null
+                }
+                "project.dispatch.list" => {
+                    // Reverse chronological order as returned by reverse=true on assignments:order:
+                    let entries: Vec<Value> = (0..self.num_assignments)
+                        .rev()
+                        .map(|i| {
+                            json!({
+                                "key": format!("assignments:order:{i:06}"),
+                                "version": 1,
+                                "value": { "id": format!("asgn-{i:03}") }
+                            })
+                        })
+                        .collect();
+                    Value::Array(entries)
+                }
+                _ => Value::Null,
+            }
+        }
+    }
+
+    impl ApiStoragePort for CountingMyDayStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            self.rpc_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.eval_one(operation, payload))
+        }
+
+        fn query_many(
+            &self,
+            operation: &str,
+            payloads: Vec<Map<String, Value>>,
+        ) -> Result<Vec<Value>, RouteStorageError> {
+            self.rpc_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_many_calls.fetch_add(1, Ordering::SeqCst);
+            self.query_many_batch_sizes
+                .lock()
+                .unwrap()
+                .push(payloads.len());
+            Ok(payloads
+                .iter()
+                .map(|p| self.eval_one(operation, p))
+                .collect())
+        }
+
+        fn command(
+            &self,
+            _operation: &str,
+            _payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            Ok(json!({"ok": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn load_newest_dispatch_rows_batches_assignments_into_single_query_many() {
+        let count = HISTORY_PAGE_ROWS;
+        let port = Arc::new(CountingMyDayStore {
+            rpc_calls: AtomicUsize::new(0),
+            query_many_calls: AtomicUsize::new(0),
+            query_many_batch_sizes: Mutex::new(Vec::new()),
+            num_assignments: count,
+        });
+        let routes = NativeRoutes::with_store(port.clone());
+        let rows = load_newest_dispatch_rows(routes.route_store(), 7, "/work/myday-proj")
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), count);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.get("id").and_then(Value::as_str),
+                Some(format!("asgn-{i:03}").as_str())
+            );
+        }
+        // 1 head get + 1 indexes list + 1 batched query_many(get) = 3 total RPCs (down from 52!).
+        assert_eq!(port.rpc_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(port.query_many_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*port.query_many_batch_sizes.lock().unwrap(), vec![count]);
+    }
 }

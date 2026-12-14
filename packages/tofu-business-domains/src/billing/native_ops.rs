@@ -391,11 +391,31 @@ fn aggregate_cost_schema() -> &'static Value {
 // ── Exact observed_usage_totals port (`packages/tofu-core-utils/src/cost_engine.rs`) ─────────────────────────
 
 const USAGE_ALIASES: &[(&str, &[&str])] = &[
-    ("input", &["prompt_tokens", "input_tokens"]),
-    ("output", &["completion_tokens", "output_tokens"]),
+    (
+        "input",
+        &[
+            "prompt_tokens",
+            "input_tokens",
+            "inputTokens",
+            "promptTokenCount",
+        ],
+    ),
+    (
+        "output",
+        &[
+            "completion_tokens",
+            "output_tokens",
+            "outputTokens",
+            "candidatesTokenCount",
+        ],
+    ),
     (
         "cache_write",
-        &["cache_write_tokens", "cache_creation_input_tokens"],
+        &[
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+        ],
     ),
     (
         "cache_read",
@@ -406,16 +426,35 @@ const USAGE_ALIASES: &[(&str, &[&str])] = &[
             "effectiveCachedTokens",
             "prompt_cache_hit_tokens",
             "cached_content_token_count",
+            "cachedContentTokenCount",
+            "cacheReadTokens",
         ],
     ),
-    ("thinking", &["reasoning_tokens", "thinking_tokens"]),
+    (
+        "thinking",
+        &[
+            "reasoning_tokens",
+            "thinking_tokens",
+            "thinkingTokens",
+            "thoughtsTokenCount",
+        ],
+    ),
 ];
 
 const USAGE_NESTED_ALIASES: &[(&str, &[(&str, &str)])] = &[
-    ("cache_read", &[("prompt_tokens_details", "cached_tokens")]),
+    (
+        "cache_read",
+        &[
+            ("prompt_tokens_details", "cached_tokens"),
+            ("input_tokens_details", "cached_tokens"),
+        ],
+    ),
     (
         "thinking",
-        &[("completion_tokens_details", "reasoning_tokens")],
+        &[
+            ("completion_tokens_details", "reasoning_tokens"),
+            ("output_tokens_details", "reasoning_tokens"),
+        ],
     ),
 ];
 
@@ -512,6 +551,8 @@ fn nested_cached(usage: &Map<String, Value>) -> i64 {
         "effectiveCachedTokens",
         "prompt_cache_hit_tokens",
         "cached_content_token_count",
+        "cachedContentTokenCount",
+        "cacheReadTokens",
     ] {
         if let Some(v) = usage.get(k) {
             if value_is_truthy(v) {
@@ -522,11 +563,13 @@ fn nested_cached(usage: &Map<String, Value>) -> i64 {
             }
         }
     }
-    if let Some(details) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-    {
-        return coerce_int_loose(details.get("cached_tokens"));
+    for parent_key in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(details) = usage.get(parent_key).and_then(Value::as_object) {
+            let n = coerce_int_loose(details.get("cached_tokens"));
+            if n != 0 {
+                return n;
+            }
+        }
     }
     0
 }
@@ -550,7 +593,29 @@ fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
         return "openai";
     }
     if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
+        if usage
+            .get("input_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            let cached = nested_cached(usage);
+            let written = coerce_int_loose(usage.get("cache_write_tokens"));
+            let prompt = coerce_int_loose(usage.get("input_tokens"));
+            return if cached + written > prompt {
+                "anthropic"
+            } else {
+                "openai"
+            };
+        }
         return "anthropic";
+    }
+    if usage.get("inputTokens").is_some_and(|v| !v.is_null()) {
+        let cached = coerce_int_loose(usage.get("cacheReadTokens"));
+        let written = coerce_int_loose(usage.get("cacheWriteTokens"));
+        let prompt = coerce_int_loose(usage.get("inputTokens"));
+        if cached + written > prompt {
+            return "anthropic";
+        }
+        return "openai";
     }
     "openai"
 }

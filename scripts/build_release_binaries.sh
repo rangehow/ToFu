@@ -64,6 +64,11 @@
 #
 set -euo pipefail
 
+# Never let inherited GIT_* repository overrides hijack `git -C "$PROJECT"`.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
+
 PROJECT="$(cd "$(dirname "$0")/.." && pwd -P)"
 RELEASE_ROOT=""
 RUN_BUILD=1
@@ -123,6 +128,16 @@ for (const value of (Array.isArray(plan.generatedPaths) ? plan.generatedPaths : 
 }
 ' "$PLAN"
 )
+mapfile -t MULTICALL_LINKS < <(
+    node -e '
+const plan = JSON.parse(process.argv[1] || "{}");
+for (const entry of (Array.isArray(plan.multicallLinks) ? plan.multicallLinks : [])) {
+  if (entry && typeof entry.source === "string" && typeof entry.target === "string" && entry.source && entry.target) {
+    process.stdout.write(`${entry.source}:${entry.target}\n`);
+  }
+}
+' "$PLAN"
+)
 
 source_head() {
     git -C "$PROJECT" rev-parse HEAD 2>/dev/null || true
@@ -157,7 +172,19 @@ fi
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if [ "$RUN_BUILD" -eq 1 ]; then
     say "Building in $PROJECT: ${BUILD_ARGV[*]}"
-    ( cd "$PROJECT" && "${BUILD_ARGV[@]}" )
+    (
+        cd "$PROJECT"
+        "${BUILD_ARGV[@]}"
+        for pair in ${MULTICALL_LINKS[@]+"${MULTICALL_LINKS[@]}"}; do
+            src="${pair%%:*}"
+            dst="${pair#*:}"
+            if [ ! "$src" -ef "$dst" ]; then
+                tmp="${dst}.multicall-tmp.$$"
+                ln -f "$src" "$tmp"
+                mv -f "$tmp" "$dst"
+            fi
+        done
+    )
 else
     say "--no-build: hashing the artifacts already in $PROJECT/target/release/"
 fi

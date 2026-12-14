@@ -92,10 +92,9 @@ fn sqlite_channel_downloads_a_published_outbox_image() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_channel_downloads_a_published_outbox_image() {
     let root = scratch("tofudb-outbox-published-image");
-    let config = |daemon: &RunningServer, owner| {
+    let config = |daemon: &NativeAuthority, owner| {
         json!({"host":"127.0.0.1",
         "port":daemon.address.port(),"token":TOKEN,"ownerId":owner,"tenantId":1})
     };

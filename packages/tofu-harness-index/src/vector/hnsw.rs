@@ -765,9 +765,9 @@ pub(super) fn max_links_for_level(level: u8) -> usize {
 
 /// Min-heap candidate (pops smallest `(dist, id)` first).
 #[derive(Debug, Clone, Copy)]
-struct MinCand {
-    dist: f32,
-    id: u64,
+pub(super) struct MinCand {
+    pub(super) dist: f32,
+    pub(super) id: u64,
 }
 
 impl PartialEq for MinCand {
@@ -796,9 +796,9 @@ impl Ord for MinCand {
 
 /// Max-heap candidate (pops largest `(dist, id)` first).
 #[derive(Debug, Clone, Copy)]
-struct MaxCand {
-    dist: f32,
-    id: u64,
+pub(super) struct MaxCand {
+    pub(super) dist: f32,
+    pub(super) id: u64,
 }
 
 impl PartialEq for MaxCand {

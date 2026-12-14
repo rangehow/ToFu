@@ -465,6 +465,9 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
             extra_headers: Vec::new(),
             inference_profile: None,
             max_tokens: 2048,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
         }],
         Some(tools),
         None,
@@ -1029,6 +1032,9 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
         extra_headers: Vec::new(),
         inference_profile: None,
         max_tokens: 256,
+        provider_id: String::new(),
+        credential_id: String::new(),
+        key_tail: String::new(),
     };
     let primary_key = primary_target.endpoint_key();
     let secondary_target = WireEndpointTarget {
@@ -1039,6 +1045,9 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
         extra_headers: Vec::new(),
         inference_profile: None,
         max_tokens: 256,
+        provider_id: String::new(),
+        credential_id: String::new(),
+        key_tail: String::new(),
     };
 
     let provider = make_resilient(

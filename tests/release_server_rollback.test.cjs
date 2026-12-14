@@ -45,7 +45,7 @@ const routes = {
   '/static/vite/manifest.json': JSON.stringify({
     'frontend/src/main.ts': { file: 'assets/main-abc.js', isEntry: true },
   }),
-  '/static/vite/assets/main-abc.js': 'export const booted = true;\n// ' + 'x'.repeat(1200) + '\n',
+  '/static/vite/assets/main-abc.js': '/* stub Vite entry bundle */\n' + 'export const ok = true;\n'.repeat(60),
 };
 const server = http.createServer((request, response) => {
   const url = request.url.split('?')[0];
@@ -83,11 +83,10 @@ const server = http.createServer((request, response) => {
     response.end('<h1>Sign in required</h1>');
     return;
   }
-  response.writeHead(200, {
-    'content-type': url === '/'
-      ? 'text/html; charset=utf-8'
-      : (url.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'application/json'),
-  });
+  const contentType = url === '/'
+    ? 'text/html; charset=utf-8'
+    : (url.endsWith('.js') ? 'application/javascript; charset=utf-8' : 'application/json');
+  response.writeHead(200, { 'content-type': contentType });
   response.end(url === '/'
     ? '<script type="module" src="static/vite/assets/main-abc.js"></script>'
     : (routes[url] ?? '{}'));

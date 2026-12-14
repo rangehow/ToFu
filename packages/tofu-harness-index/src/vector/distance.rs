@@ -125,8 +125,31 @@ pub fn dot_f32_u8(query: &[f32], codes: &[u8]) -> f32 {
 
 #[inline]
 pub(crate) fn sum_u8(codes: &[u8]) -> u32 {
-    let mut total = 0u32;
-    for &c in codes {
+    let chunks = codes.chunks_exact(8);
+    let rem = chunks.remainder();
+    let mut a0 = 0u32;
+    let mut a1 = 0u32;
+    let mut a2 = 0u32;
+    let mut a3 = 0u32;
+    let mut a4 = 0u32;
+    let mut a5 = 0u32;
+    let mut a6 = 0u32;
+    let mut a7 = 0u32;
+    for c in chunks {
+        a0 = a0.wrapping_add(u32::from(c[0]));
+        a1 = a1.wrapping_add(u32::from(c[1]));
+        a2 = a2.wrapping_add(u32::from(c[2]));
+        a3 = a3.wrapping_add(u32::from(c[3]));
+        a4 = a4.wrapping_add(u32::from(c[4]));
+        a5 = a5.wrapping_add(u32::from(c[5]));
+        a6 = a6.wrapping_add(u32::from(c[6]));
+        a7 = a7.wrapping_add(u32::from(c[7]));
+    }
+    let mut total = a0
+        .wrapping_add(a1)
+        .wrapping_add(a2.wrapping_add(a3))
+        .wrapping_add(a4.wrapping_add(a5).wrapping_add(a6.wrapping_add(a7)));
+    for &c in rem {
         total = total.wrapping_add(u32::from(c));
     }
     total
@@ -134,36 +157,54 @@ pub(crate) fn sum_u8(codes: &[u8]) -> u32 {
 
 #[inline]
 pub(super) fn dot_u8_u8(a: &[u8], b: &[u8]) -> u64 {
-    let chunks_a = a.chunks_exact(8);
-    let chunks_b = b.chunks_exact(8);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
+    // Accumulate 8 u32 lanes in blocks of up to 8192 chunks (65,536 elements):
+    // max per lane = 8192 * 255 * 255 = 532,676,608 < u32::MAX, so zero overflow
+    // while enabling 2x wider packed 32-bit SIMD lanes than u64 accumulation.
+    let n = a.len().min(b.len());
+    let mut total = 0u64;
+    let mut offset = 0usize;
+    while offset < n {
+        let block_end = (offset + 65_536).min(n);
+        let chunks_a = a[offset..block_end].chunks_exact(8);
+        let chunks_b = b[offset..block_end].chunks_exact(8);
+        let rem_a = chunks_a.remainder();
+        let rem_b = chunks_b.remainder();
 
-    let mut acc0 = 0u64;
-    let mut acc1 = 0u64;
-    let mut acc2 = 0u64;
-    let mut acc3 = 0u64;
-    let mut acc4 = 0u64;
-    let mut acc5 = 0u64;
-    let mut acc6 = 0u64;
-    let mut acc7 = 0u64;
+        let mut acc0 = 0u32;
+        let mut acc1 = 0u32;
+        let mut acc2 = 0u32;
+        let mut acc3 = 0u32;
+        let mut acc4 = 0u32;
+        let mut acc5 = 0u32;
+        let mut acc6 = 0u32;
+        let mut acc7 = 0u32;
 
-    for (ca, cb) in chunks_a.zip(chunks_b) {
-        acc0 += u64::from(u16::from(ca[0]) * u16::from(cb[0]));
-        acc1 += u64::from(u16::from(ca[1]) * u16::from(cb[1]));
-        acc2 += u64::from(u16::from(ca[2]) * u16::from(cb[2]));
-        acc3 += u64::from(u16::from(ca[3]) * u16::from(cb[3]));
-        acc4 += u64::from(u16::from(ca[4]) * u16::from(cb[4]));
-        acc5 += u64::from(u16::from(ca[5]) * u16::from(cb[5]));
-        acc6 += u64::from(u16::from(ca[6]) * u16::from(cb[6]));
-        acc7 += u64::from(u16::from(ca[7]) * u16::from(cb[7]));
+        for (ca, cb) in chunks_a.zip(chunks_b) {
+            acc0 += u32::from(ca[0]) * u32::from(cb[0]);
+            acc1 += u32::from(ca[1]) * u32::from(cb[1]);
+            acc2 += u32::from(ca[2]) * u32::from(cb[2]);
+            acc3 += u32::from(ca[3]) * u32::from(cb[3]);
+            acc4 += u32::from(ca[4]) * u32::from(cb[4]);
+            acc5 += u32::from(ca[5]) * u32::from(cb[5]);
+            acc6 += u32::from(ca[6]) * u32::from(cb[6]);
+            acc7 += u32::from(ca[7]) * u32::from(cb[7]);
+        }
+
+        let mut block_sum = u64::from(acc0)
+            + u64::from(acc1)
+            + u64::from(acc2)
+            + u64::from(acc3)
+            + u64::from(acc4)
+            + u64::from(acc5)
+            + u64::from(acc6)
+            + u64::from(acc7);
+        for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
+            block_sum += u64::from(u32::from(x) * u32::from(y));
+        }
+        total += block_sum;
+        offset = block_end;
     }
-
-    let mut sum = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
-    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
-        sum += u64::from(u16::from(x) * u16::from(y));
-    }
-    sum
+    total
 }
 
 /// Chunked 8-way unrolled squared Euclidean distance (`sum((a_i - b_i)^2)`).
@@ -247,6 +288,36 @@ pub fn cosine_distance(a: &[f32], norm_a: f32, b: &[f32], norm_b: f32) -> f32 {
     } else {
         1.0 - (dot_product(a, b) / denom).clamp(-1.0, 1.0)
     }
+}
+
+/// Exact, division-free-on-fast-path evaluation of `cosine_distance(a, na, b, nb) < threshold`.
+///
+/// For any finite positive norms, `1.0 - clamp(dot / (na * nb), -1, 1) < threshold` is
+/// equivalent to `dot > (1.0 - threshold) * (na * nb)` outside an 8-ULP rounding band
+/// around the boundary; inside that band (or on degenerate/zero norms) it evaluates the
+/// exact [`cosine_distance`] formula so results are 100% bit-for-bit identical.
+#[inline]
+pub(super) fn cosine_distance_lt_exact(
+    a: &[f32],
+    na: f32,
+    b: &[f32],
+    nb: f32,
+    threshold: f32,
+) -> bool {
+    let denom = na * nb;
+    if denom > 0.0 && denom.is_finite() && threshold > 0.0 && threshold < 2.0 {
+        let dot = dot_product(a, b);
+        let target = (1.0_f32 - threshold) * denom;
+        let band = 8.0_f32 * f32::EPSILON * denom;
+        if dot > target + band {
+            return true;
+        }
+        if dot < target - band {
+            return false;
+        }
+        return 1.0_f32 - (dot / denom).clamp(-1.0, 1.0) < threshold;
+    }
+    cosine_distance(a, na, b, nb) < threshold
 }
 
 #[inline]
@@ -485,6 +556,20 @@ pub(crate) fn to_vector_hit(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn validate_fp32_le_bytes(raw_b: &[u8]) -> Result<(), IndexError> {
+    for cb in raw_b.chunks_exact(4) {
+        let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        if !y.is_finite() {
+            return Err(IndexError::Codec(
+                "corrupted non-finite f32 in stored vector".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 pub(super) fn dot_product_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, IndexError> {
     let chunks_a = a.chunks_exact(8);
@@ -510,19 +595,6 @@ pub(super) fn dot_product_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, I
         let b5 = f32::from_le_bytes([cb[20], cb[21], cb[22], cb[23]]);
         let b6 = f32::from_le_bytes([cb[24], cb[25], cb[26], cb[27]]);
         let b7 = f32::from_le_bytes([cb[28], cb[29], cb[30], cb[31]]);
-        if !(b0.is_finite()
-            && b1.is_finite()
-            && b2.is_finite()
-            && b3.is_finite()
-            && b4.is_finite()
-            && b5.is_finite()
-            && b6.is_finite()
-            && b7.is_finite())
-        {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         acc0 += ca[0] * b0;
         acc1 += ca[1] * b1;
         acc2 += ca[2] * b2;
@@ -536,12 +608,14 @@ pub(super) fn dot_product_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, I
     let mut sum = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
     for (&x, cb) in rem_a.iter().zip(rem_b.chunks_exact(4)) {
         let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
-        if !y.is_finite() {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         sum += x * y;
+    }
+    // Since `a` is guaranteed finite, any NaN or +/-Inf in `raw_b` forces `sum`
+    // to be NaN or +/-Inf (even 0.0 * Inf == NaN). Validating once after the loop
+    // lets LLVM emit branchless packed SIMD FMA/mul+add instructions while keeping
+    // 100% identical error semantics (including finite overflow returning Ok(Inf)).
+    if !sum.is_finite() {
+        validate_fp32_le_bytes(raw_b)?;
     }
     Ok(sum)
 }
@@ -571,19 +645,6 @@ pub(super) fn l2_squared_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, In
         let b5 = f32::from_le_bytes([cb[20], cb[21], cb[22], cb[23]]);
         let b6 = f32::from_le_bytes([cb[24], cb[25], cb[26], cb[27]]);
         let b7 = f32::from_le_bytes([cb[28], cb[29], cb[30], cb[31]]);
-        if !(b0.is_finite()
-            && b1.is_finite()
-            && b2.is_finite()
-            && b3.is_finite()
-            && b4.is_finite()
-            && b5.is_finite()
-            && b6.is_finite()
-            && b7.is_finite())
-        {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         let d0 = ca[0] - b0;
         let d1 = ca[1] - b1;
         let d2 = ca[2] - b2;
@@ -605,13 +666,11 @@ pub(super) fn l2_squared_f32_le_bytes(a: &[f32], raw_b: &[u8]) -> Result<f32, In
     let mut sum = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
     for (&x, cb) in rem_a.iter().zip(rem_b.chunks_exact(4)) {
         let y = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
-        if !y.is_finite() {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
         let d = x - y;
         sum += d * d;
+    }
+    if !sum.is_finite() {
+        validate_fp32_le_bytes(raw_b)?;
     }
     Ok(sum)
 }

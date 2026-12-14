@@ -1,7 +1,6 @@
 {
   "version": 1,
-  "responsibility": "Ordered authoring sections for the generated settings stylesheet.",
-  "output": "static/settings.css",
+  "responsibility": "Ordered authoring sections for the Vite lazy-loaded settings stylesheet.",
   "sections": [
     {
       "path": "00-status-colors.css"

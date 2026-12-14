@@ -148,4 +148,82 @@ describe('setStreamingMarkdownHtml O(delta) fast paths', () => {
     expect(second.textContent).toBe('Two');
     expect(host.lastElementChild?.textContent).toBe('Summary');
   });
+
+  it('preserves .md-table-wrapper scrollLeft, <table>, <thead>, and leading <tr> nodes while streaming GFM tables', () => {
+    const host = makeHost();
+    const wrap = (bodyRows: string, suffix = '') =>
+      `<p>Metrics</p><div class="md-table-wrapper"><div class="table-header"><span>table</span><button class="copy-btn" data-tofu-action="copyTableMarkdown(this)">Copy</button></div><table><thead><tr><th>Name</th><th>Value</th></tr></thead><tbody>${bodyRows}</tbody></table></div>${suffix}`;
+
+    const html1 = wrap('<tr><td>CPU</td><td>12%</td></tr><tr><td>Mem</td><td>4</td></tr>');
+    expect(setStreamingMarkdownHtml(host, html1)).toBe(true);
+    const wrapper = host.querySelector<HTMLElement>('.md-table-wrapper')!;
+    const table = wrapper.querySelector('table')!;
+    const thead = table.querySelector('thead')!;
+    const tbody = table.querySelector('tbody')!;
+    const [row0, row1] = Array.from(tbody.querySelectorAll('tr'));
+    const row1ValCell = row1.children[1];
+    const row1ValText = row1ValCell.firstChild as Text;
+    wrapper.scrollLeft = 96;
+
+    // Frame 2: second row's value cell grows and a third row arrives.
+    const html2 = wrap('<tr><td>CPU</td><td>12%</td></tr><tr><td>Mem</td><td>4.2 GB</td></tr><tr><td>Disk</td><td>18 GB</td></tr>');
+    expect(setStreamingMarkdownHtml(host, html2)).toBe(true);
+    expect(host.querySelector('.md-table-wrapper')).toBe(wrapper);
+    expect(wrapper.scrollLeft).toBe(96);
+    expect(wrapper.querySelector('table')).toBe(table);
+    expect(table.querySelector('thead')).toBe(thead);
+    expect(tbody.children).toHaveLength(3);
+    expect(tbody.children[0]).toBe(row0);
+    expect(tbody.children[1]).toBe(row1);
+    expect(row1.children[1]).toBe(row1ValCell);
+    expect(row1ValCell.firstChild).toBe(row1ValText);
+    expect(row1ValCell.textContent).toBe('4.2 GB');
+    expect(tbody.children[2].textContent).toBe('Disk18 GB');
+
+    // Frame 3: fourth row arrives plus a trailing paragraph after the table.
+    const row2 = tbody.children[2];
+    const html3 = wrap(
+      '<tr><td>CPU</td><td>12%</td></tr><tr><td>Mem</td><td>4.2 GB</td></tr><tr><td>Disk</td><td>18 GB</td></tr><tr><td>Net</td><td>1 Gbps</td></tr>',
+      '<p>Done</p>',
+    );
+    expect(setStreamingMarkdownHtml(host, html3)).toBe(true);
+    expect(host.querySelector('.md-table-wrapper')).toBe(wrapper);
+    expect(wrapper.scrollLeft).toBe(96);
+    expect(table.querySelector('thead')).toBe(thead);
+    expect(tbody.children[0]).toBe(row0);
+    expect(tbody.children[1]).toBe(row1);
+    expect(tbody.children[2]).toBe(row2);
+    expect(tbody.children[3].textContent).toBe('Net1 Gbps');
+    expect(host.lastElementChild?.tagName).toBe('P');
+    expect(host.lastElementChild?.textContent).toBe('Done');
+  });
+
+  it('supports streaming bare <table> elements and HTML entities in O(delta) <pre> appends', () => {
+    const host = makeHost();
+    setStreamingMarkdownHtml(host, '<table><thead><tr><th>K</th></tr></thead><tbody><tr><td>a</td></tr></tbody></table>');
+    const table = host.querySelector('table')!;
+    const thead = table.querySelector('thead')!;
+    const tr0 = table.querySelector('tbody tr')!;
+    setStreamingMarkdownHtml(host, '<table><thead><tr><th>K</th></tr></thead><tbody><tr><td>a</td></tr><tr><td>b</td></tr></tbody></table>');
+    expect(host.querySelector('table')).toBe(table);
+    expect(table.querySelector('thead')).toBe(thead);
+    expect(table.querySelectorAll('tbody tr')[0]).toBe(tr0);
+    expect(table.querySelectorAll('tbody tr')[1].textContent).toBe('b');
+
+    const codeHost = makeHost();
+    setStreamingMarkdownHtml(
+      codeHost,
+      '<pre><div class="code-header"><span>ts</span><button class="copy-btn">Copy</button></div><code class="language-ts">if (a</code></pre>\n',
+    );
+    const pre = codeHost.querySelector('pre')!;
+    const code = pre.querySelector('code')!;
+    const textNode = code.firstChild as Text;
+    setStreamingMarkdownHtml(
+      codeHost,
+      '<pre><div class="code-header"><span>ts</span><button class="copy-btn">Copy</button></div><code class="language-ts">if (a &lt; b &amp;&amp; c &gt; 0)</code></pre>\n',
+    );
+    expect(codeHost.querySelector('pre')).toBe(pre);
+    expect(code.firstChild).toBe(textNode);
+    expect(code.textContent).toBe('if (a < b && c > 0)');
+  });
 });

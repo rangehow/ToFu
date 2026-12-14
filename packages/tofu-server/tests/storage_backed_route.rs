@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tofu_db::authority::AuthorityDatabase;
-use tofu_db::protocol::{read_frame, write_frame, Message, NegotiatedProtocol, Request, Response};
+use tofu_db::protocol::{read_frame, write_frame, Message, Response};
 use tofu_db::semantic::{admit_request, AuthenticatedScope};
 use tofu_db::semantic_executor::execute_admitted_request;
 
@@ -352,20 +352,6 @@ fn solid_grayscale_png_data_uri(tone: u8, size: usize) -> String {
     format!("data:image/png;base64,{}", STANDARD.encode(&png))
 }
 
-fn pause_before_command(
-    pause: &Mutex<Option<PausedStorageCommand>>,
-    operation: &str,
-    payload: &Value,
-    command_id: Option<String>,
-) -> bool {
-    if let Some(fault) = take_matching_pause(pause, operation, payload) {
-        let _ = fault.arrived.send(command_id);
-        let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
-        return fault.disconnect;
-    }
-    false
-}
-
 fn take_matching_pause(
     pause: &Mutex<Option<PausedStorageCommand>>,
     operation: &str,
@@ -398,6 +384,20 @@ fn take_matching_pause(
         })
         .then(|| pending.take())
         .flatten()
+}
+
+fn pause_before_command(
+    pause: &Mutex<Option<PausedStorageCommand>>,
+    operation: &str,
+    payload: &Value,
+    command_id: Option<String>,
+) -> bool {
+    if let Some(fault) = take_matching_pause(pause, operation, payload) {
+        let _ = fault.arrived.send(command_id);
+        let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
+        return fault.disconnect;
+    }
+    false
 }
 
 fn fake_authority() -> FakeAuthority {
@@ -435,7 +435,7 @@ fn authority_with_owner(
             let shared = Arc::clone(&shared);
             let database = database.clone();
             let pause = paused_commands.clone();
-            thread::spawn(move || serve(stream, shared, database, owner, pause));
+            thread::spawn(move || serve(stream, shared, database, owner, &pause));
         }
     });
     FakeAuthority {
@@ -454,12 +454,87 @@ fn dropped_fixture_authority_releases_the_accept_thread() {
     assert!(observation.upgrade().is_none());
 }
 
+fn execute_fake_authority_request(
+    request: tofu_db::protocol::Request,
+    payload: Value,
+    protocol: tofu_db::protocol::NegotiatedProtocol,
+    database: Option<&Mutex<AuthorityDatabase>>,
+    owner: u64,
+) -> Message {
+    if let Some(database) = database {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let scope = AuthenticatedScope {
+            owner_id: owner,
+            tenant_id: Some(1),
+        };
+        let result = admit_request(&request, protocol, scope, now)
+            .map_err(|error| error.code())
+            .and_then(|admitted| {
+                execute_admitted_request(&mut database.lock().unwrap(), admitted, now).map_err(
+                    |error| {
+                        eprintln!(
+                            "fixture authority failed to execute {}: {error:?}",
+                            request.operation
+                        );
+                        error.code()
+                    },
+                )
+            });
+        let (status, payload, error_code) = match result {
+            Ok(payload) => (0, payload, None),
+            Err(code) => (1, Vec::new(), Some(code.to_owned())),
+        };
+        return Message::Response(Response {
+            correlation_id: request.correlation_id,
+            schema_id: request.schema_id,
+            payload,
+            status,
+            error_message: error_code.clone(),
+            error_code,
+            retryable: false,
+        });
+    }
+    let answer = match request.operation.as_str() {
+        "credential.exists" => json!({"exists": false}),
+        "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
+        "credential.touch" => json!({"ok": true}),
+        "scheduler.task.get" => match payload["task_id"].as_str() {
+            Some("scheduled") => json!({
+                "task_type": "agent", "target_conv_id": "conversation",
+                "tools_config": {"search": true},
+            }),
+            Some("command") => json!({"task_type": "command"}),
+            Some("legacy") => json!({"name": "Legacy task"}),
+            _ => Value::Null,
+        },
+        "conversation.get" => json!({
+            "metadata": {"rev": 7, "settings": {"model": "gpt-4.1"}},
+        }),
+        "scheduler.task.update" => json!({
+            "outcome": "started", "execution_task_id": "resident-task",
+        }),
+        other => json!({"ok": true, "operation": other}),
+    };
+    Message::Response(Response {
+        correlation_id: request.correlation_id,
+        schema_id: request.schema_id,
+        payload: serde_json::to_vec(&answer).unwrap(),
+        status: 0,
+        error_code: None,
+        error_message: None,
+        retryable: false,
+    })
+}
+
 fn serve(
     stream: TcpStream,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     database: Option<Arc<Mutex<AuthorityDatabase>>>,
     owner: u64,
-    pause: Arc<Mutex<Option<PausedStorageCommand>>>,
+    pause: &Mutex<Option<PausedStorageCommand>>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let writer = Arc::new(Mutex::new(stream));
@@ -487,7 +562,7 @@ fn serve(
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
-        if let Some(fault) = take_matching_pause(&pause, &request.operation, &payload) {
+        if let Some(fault) = take_matching_pause(pause, &request.operation, &payload) {
             // Execute paused commands off the reader thread so concurrent
             // requests multiplexed on the same AsyncMuxSession socket continue
             // making progress instead of deadlocking behind the injected pause.
@@ -500,106 +575,23 @@ fn serve(
                     let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
                     return;
                 }
-                let _ = respond_to_request(
-                    &writer,
-                    database.as_deref(),
+                let response = execute_fake_authority_request(
+                    request,
+                    payload,
                     protocol,
+                    database.as_deref(),
                     owner,
-                    &request,
-                    &payload,
                 );
+                let _ = write_frame(&mut *writer.lock().unwrap(), &response);
             });
             continue;
         }
-        if !respond_to_request(
-            &writer,
-            database.as_deref(),
-            protocol,
-            owner,
-            &request,
-            &payload,
-        ) {
+        let response =
+            execute_fake_authority_request(request, payload, protocol, database.as_deref(), owner);
+        if write_frame(&mut *writer.lock().unwrap(), &response).is_err() {
             return;
         }
     }
-}
-
-fn respond_to_request(
-    writer: &Mutex<TcpStream>,
-    database: Option<&Mutex<AuthorityDatabase>>,
-    protocol: NegotiatedProtocol,
-    owner: u64,
-    request: &Request,
-    payload: &Value,
-) -> bool {
-    if let Some(database) = database {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let scope = AuthenticatedScope {
-            owner_id: owner,
-            tenant_id: Some(1),
-        };
-        let result = admit_request(request, protocol, scope, now)
-            .map_err(|error| error.code())
-            .and_then(|admitted| {
-                execute_admitted_request(&mut database.lock().unwrap(), admitted, now).map_err(
-                    |error| {
-                        eprintln!(
-                            "fixture authority failed to execute {}: {error:?}",
-                            request.operation
-                        );
-                        error.code()
-                    },
-                )
-            });
-        let (status, payload, error_code) = match result {
-            Ok(payload) => (0, payload, None),
-            Err(code) => (1, Vec::new(), Some(code.to_owned())),
-        };
-        let response = Message::Response(Response {
-            correlation_id: request.correlation_id,
-            schema_id: request.schema_id,
-            payload,
-            status,
-            error_message: error_code.clone(),
-            error_code,
-            retryable: false,
-        });
-        return write_frame(&mut *writer.lock().unwrap(), &response).is_ok();
-    }
-    let answer = match request.operation.as_str() {
-        "credential.exists" => json!({"exists": false}),
-        "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
-        "credential.touch" => json!({"ok": true}),
-        "scheduler.task.get" => match payload["task_id"].as_str() {
-            Some("scheduled") => json!({
-                "task_type": "agent", "target_conv_id": "conversation",
-                "tools_config": {"search": true},
-            }),
-            Some("command") => json!({"task_type": "command"}),
-            Some("legacy") => json!({"name": "Legacy task"}),
-            _ => Value::Null,
-        },
-        "conversation.get" => json!({
-            "metadata": {"rev": 7, "settings": {"model": "gpt-4.1"}},
-        }),
-        "scheduler.task.update" => json!({
-            "outcome": "started", "execution_task_id": "resident-task",
-        }),
-        other => json!({"ok": true, "operation": other}),
-    };
-    let response = Message::Response(Response {
-        correlation_id: request.correlation_id,
-        schema_id: request.schema_id,
-        payload: serde_json::to_vec(&answer).unwrap(),
-        status: 0,
-        error_code: None,
-        error_message: None,
-        retryable: false,
-    });
-    write_frame(&mut *writer.lock().unwrap(), &response).is_ok()
 }
 
 struct RunningServer {
@@ -617,7 +609,44 @@ impl Drop for RunningServer {
 }
 
 #[cfg(target_os = "linux")]
-fn start_native_authority(root: &Path, enable_search_projection: bool) -> RunningServer {
+enum NativeAuthorityBackend {
+    External {
+        child: Child,
+    },
+    InProcess {
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<thread::JoinHandle<()>>,
+    },
+}
+
+struct NativeAuthority {
+    #[cfg(target_os = "linux")]
+    backend: NativeAuthorityBackend,
+    address: SocketAddr,
+    #[allow(dead_code)]
+    data_dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativeAuthority {
+    fn drop(&mut self) {
+        match &mut self.backend {
+            NativeAuthorityBackend::External { child } => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            NativeAuthorityBackend::InProcess { lease, worker } => {
+                lease.take();
+                if let Some(worker) = worker.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_native_authority(root: &Path, enable_search_projection: bool) -> NativeAuthority {
     start_native_authority_for_owner(root, 1, enable_search_projection)
 }
 
@@ -626,7 +655,7 @@ fn start_native_authority_for_owner(
     root: &Path,
     owner: u64,
     enable_search_projection: bool,
-) -> RunningServer {
+) -> NativeAuthority {
     drop(AuthorityDatabase::initialize(&root.join("authority")).unwrap());
     serve_native_authority_for_owner(root, owner, enable_search_projection)
 }
@@ -636,51 +665,89 @@ fn serve_native_authority_for_owner(
     root: &Path,
     owner: u64,
     enable_search_projection: bool,
-) -> RunningServer {
-    let binary = PathBuf::from(
-        std::env::var_os("TOFUDB_CERTIFICATION_BIN")
-            .expect("absolute path to a standalone tofu-db built with its default features"),
-    );
-    assert!(binary.is_absolute() && binary.is_file());
-    let data = root.join("authority");
-    let mut command = Command::new(binary);
-    command
-        .args(["serve", "--data-dir"])
-        .arg(data)
-        .arg("--owner-id")
-        .arg(owner.to_string())
-        .args(["--tenant-id", "1"])
-        .env("TOFU_STORAGE_TOKEN", TOKEN)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped());
-    if enable_search_projection {
+) -> NativeAuthority {
+    if let Some(raw_binary) =
+        std::env::var_os("TOFUDB_CERTIFICATION_BIN").filter(|value| !value.is_empty())
+    {
+        let binary = PathBuf::from(raw_binary);
+        assert!(binary.is_absolute() && binary.is_file());
+        let data = root.join("authority");
+        let mut command = Command::new(binary);
         command
-            .arg("--search-projection-dir")
-            .arg(root.join("search-projection"));
+            .args(["serve", "--data-dir"])
+            .arg(data)
+            .arg("--owner-id")
+            .arg(owner.to_string())
+            .args(["--tenant-id", "1"])
+            .env("TOFU_STORAGE_TOKEN", TOKEN)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if enable_search_projection {
+            command
+                .arg("--search-projection-dir")
+                .arg(root.join("search-projection"));
+        }
+        let mut child = command.spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, received) = mpsc::channel();
+        thread::spawn(move || {
+            let mut readiness = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut readiness);
+            let _ = send.send(serde_json::from_str::<Value>(&readiness));
+        });
+        let mut authority = NativeAuthority {
+            backend: NativeAuthorityBackend::External { child },
+            address: "127.0.0.1:0".parse().unwrap(),
+            data_dir: root.to_path_buf(),
+        };
+        let readiness = received
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        assert_eq!(readiness["type"], "storage.ready", "{readiness}");
+        authority
+            .address
+            .set_port(readiness["port"].as_u64().unwrap().try_into().unwrap());
+        return authority;
     }
-    let mut child = command.spawn().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (send, received) = mpsc::channel();
-    thread::spawn(move || {
-        let mut readiness = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut readiness);
-        let _ = send.send(serde_json::from_str::<Value>(&readiness));
-    });
-    let mut authority = RunningServer {
-        child,
-        address: "127.0.0.1:0".parse().unwrap(),
-        data_dir: root.to_path_buf(),
-        stderr: Arc::new(Mutex::new(String::new())),
-    };
-    let readiness = received
-        .recv_timeout(Duration::from_secs(15))
-        .unwrap()
+
+    let data = root.join("authority");
+    let mut secret = TOKEN.as_bytes().to_vec();
+    let mut config =
+        tofu_db::daemon::DaemonConfig::new(&data, owner, Some(1), &mut secret).unwrap();
+    let durability = tofu_db::resource_probe::automatic_wal_durability(&data);
+    config = config
+        .with_wal_durability(durability, tofu_db::daemon::DEFAULT_WAL_FLUSH_INTERVAL)
         .unwrap();
+    if enable_search_projection {
+        config = config
+            .with_search_projection_dir(&root.join("search-projection"))
+            .unwrap();
+    }
+    let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    ready
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let worker = thread::spawn(move || {
+        tofu_db::daemon::serve_supervised(config, reader, &mut writer).unwrap();
+    });
+    let mut line = String::new();
+    BufReader::new(ready).read_line(&mut line).unwrap();
+    let readiness: Value = serde_json::from_str(line.trim()).unwrap_or_else(|error| {
+        panic!("in-process tofu-db failed to emit storage.ready ({error}): {line:?}")
+    });
     assert_eq!(readiness["type"], "storage.ready", "{readiness}");
-    authority
-        .address
-        .set_port(readiness["port"].as_u64().unwrap().try_into().unwrap());
-    authority
+    let mut address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    address.set_port(readiness["port"].as_u64().unwrap().try_into().unwrap());
+    NativeAuthority {
+        backend: NativeAuthorityBackend::InProcess {
+            lease: Some(lease),
+            worker: Some(worker),
+        },
+        address,
+        data_dir: root.to_path_buf(),
+    }
 }
 
 fn binary() -> PathBuf {
@@ -1338,14 +1405,16 @@ fn census_accepted_refusal(status: u16, template: &str, code: Option<&str>) -> b
 #[test]
 fn every_v4_get_is_storage_wired_on_a_fresh_authority() {
     let root = scratch("v4-get-census");
+    let isolated_bin = root.join("empty-bin");
+    std::fs::create_dir_all(&isolated_bin).expect("create isolated PATH dir");
     let authority = fake_authority_for_project(Some(root.join("authority")));
     let isolated_home = root.join("isolated-home");
     std::fs::create_dir_all(&isolated_home).unwrap();
     let server = start_server_in(root, authority.port, |_, cmd| {
-        // Isolate HOME, PATH, and outbound proxy so host CLI/internet probes
-        // (e.g., opencode, update/check) fail fast instead of exceeding the 1s census budget.
+        // Isolate HOME, PATH, and outbound proxy so local-CLI and internet probes
+        // fail fast deterministically instead of invoking live host binaries or DNS/TLS.
         cmd.env("HOME", &isolated_home)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &isolated_bin)
             .env("HTTP_PROXY", "http://127.0.0.1:1")
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("ALL_PROXY", "http://127.0.0.1:1")
@@ -1478,14 +1547,16 @@ fn census_mutation_accepted(status: u16, template: &str, code: Option<&str>) -> 
 #[test]
 fn every_v4_mutation_is_storage_wired_on_a_fresh_authority() {
     let root = scratch("v4-mutation-census");
+    let isolated_bin = root.join("empty-bin");
+    std::fs::create_dir_all(&isolated_bin).expect("create isolated PATH dir");
     let authority = fake_authority_for_project(Some(root.join("authority")));
     let isolated_home = root.join("isolated-home");
     std::fs::create_dir_all(&isolated_home).unwrap();
     let server = start_server_in(root, authority.port, |_, cmd| {
-        // Isolate HOME, PATH, and outbound proxy so internet-facing refreshes
-        // fail fast within the 1s census budget instead of timing out on DNS/TLS.
+        // Isolate HOME, PATH, and outbound proxy so local-CLI and internet-facing
+        // probes fail fast within the 1s census budget.
         cmd.env("HOME", &isolated_home)
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", &isolated_bin)
             .env("HTTP_PROXY", "http://127.0.0.1:1")
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("ALL_PROXY", "http://127.0.0.1:1")

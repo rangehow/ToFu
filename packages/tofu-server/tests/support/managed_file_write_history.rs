@@ -16,7 +16,6 @@ fn sqlite_managed_write_requires_ack_before_publication() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_requires_ack_before_publication() {
     verify(false, Confirmation::Normal);
 }
@@ -27,7 +26,6 @@ fn sqlite_managed_write_cancelled_before_ack_keeps_original() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_cancelled_before_ack_keeps_original() {
     verify(false, Confirmation::Cancelled);
 }
@@ -38,7 +36,6 @@ fn sqlite_managed_write_lost_ack_replays_only_confirmation() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_lost_ack_replays_only_confirmation() {
     verify(false, Confirmation::Lost);
 }
@@ -49,7 +46,6 @@ fn sqlite_managed_single_file_undo_restores_exact_image() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_undo_restores_exact_image() {
     verify(false, Confirmation::Undo);
 }
@@ -60,7 +56,6 @@ fn sqlite_managed_single_file_undo_reconciles_after_api_restart() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_undo_reconciles_after_api_restart() {
     verify(false, Confirmation::UndoRestart);
 }
@@ -71,7 +66,6 @@ fn sqlite_managed_single_file_redo_restores_exact_image() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_redo_restores_exact_image() {
     verify(false, Confirmation::Redo);
 }
@@ -82,7 +76,6 @@ fn sqlite_managed_single_file_redo_reconciles_after_api_restart() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_redo_reconciles_after_api_restart() {
     verify(false, Confirmation::RedoRestart);
 }
@@ -93,7 +86,6 @@ fn sqlite_managed_create_requires_ack_before_publication() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_create_requires_ack_before_publication() {
     verify(false, Confirmation::Create);
 }
@@ -104,7 +96,6 @@ fn sqlite_managed_create_preserves_concurrent_target() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_create_preserves_concurrent_target() {
     verify(false, Confirmation::CreateConflict);
 }
@@ -115,7 +106,6 @@ fn sqlite_managed_create_cancelled_before_ack_stays_absent() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_create_cancelled_before_ack_stays_absent() {
     verify(false, Confirmation::CreateCancelled);
 }
@@ -126,7 +116,6 @@ fn sqlite_managed_create_releases_acknowledged_intent_on_late_conflict() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_create_releases_acknowledged_intent_on_late_conflict() {
     verify(false, Confirmation::CreatePreparedConflict);
 }
@@ -161,7 +150,6 @@ fn sqlite_managed_single_file_edit_undoes_an_acknowledged_replacement() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_edit_undoes_an_acknowledged_replacement() {
     verify(false, Confirmation::EditUndo);
 }
@@ -172,7 +160,6 @@ fn sqlite_managed_single_file_edit_abort_preserves_the_original_image() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_edit_abort_preserves_the_original_image() {
     verify(false, Confirmation::EditCancelled);
 }
@@ -183,7 +170,6 @@ fn sqlite_managed_single_file_edit_recovers_the_exact_lost_receipt() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_edit_recovers_the_exact_lost_receipt() {
     verify(false, Confirmation::EditLost);
 }
@@ -194,7 +180,6 @@ fn sqlite_managed_single_file_edit_interruption_keeps_the_original_and_effect() 
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_single_file_edit_interruption_keeps_the_original_and_effect() {
     verify(false, Confirmation::EditInterrupted);
 }
@@ -205,7 +190,6 @@ fn sqlite_managed_file_effect_reports_committed_evidence() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_file_effect_reports_committed_evidence() {
     verify(false, Confirmation::InspectCommitted);
 }
@@ -216,7 +200,6 @@ fn sqlite_managed_file_effect_reports_known_unpublished_creation() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_file_effect_reports_known_unpublished_creation() {
     verify(false, Confirmation::InspectUnpublished);
 }
@@ -227,7 +210,6 @@ fn sqlite_model_inspects_committed_file_publication() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_model_inspects_committed_file_publication() {
     verify(false, Confirmation::ModelInspectCommitted);
 }
@@ -238,7 +220,6 @@ fn sqlite_model_inspects_known_unpublished_file_creation() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_model_inspects_known_unpublished_file_creation() {
     verify(false, Confirmation::ModelInspectUnpublished);
 }

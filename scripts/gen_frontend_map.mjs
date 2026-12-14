@@ -132,7 +132,7 @@ export async function renderFrontendMap() {
     '| Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |',
     '| --- | --- | --- | --- | --- |',
     `| \`static/styles.css\` | \`frontend/src/styles/application/manifest.json\` | ${appCriticalCount} | ${appDeferredCount} | ${appLegacyShaCount} |`,
-    `| \`static/settings.css\` | \`frontend/src/styles/settings/manifest.json\` | ${stgSectionCount} | 0 | ${stgLegacyShaCount} |`,
+    `| \`frontend/src/styles/settings/settings.generated.css\` (Vite lazy chunk) | \`frontend/src/styles/settings/manifest.json\` | ${stgSectionCount} | 0 | ${stgLegacyShaCount} |`,
     '',
     'See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).',
     '',

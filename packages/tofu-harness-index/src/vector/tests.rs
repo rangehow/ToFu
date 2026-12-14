@@ -269,3 +269,79 @@ fn legacy_vmeta_31_bytes_decodes_as_fp32_and_corrupt_sq8_returns_codec_error() {
         Err(IndexError::Codec(_))
     ));
 }
+
+#[test]
+fn fp32_le_bytes_auto_simd_preserves_nan_inf_and_finite_overflow_semantics() {
+    let encode_f32s = |vals: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // Valid vector across multiple 8-wide chunks + remainder matches slice kernels bit-for-bit.
+    let a: Vec<f32> = (0..19).map(|i| (i as f32) * 0.125 - 1.0).collect();
+    let b: Vec<f32> = (0..19).map(|i| ((18 - i) as f32) * 0.0625 - 0.5).collect();
+    let raw_b = encode_f32s(&b);
+    assert_eq!(
+        dot_product_f32_le_bytes(&a, &raw_b).unwrap().to_bits(),
+        dot_product(&a, &b).to_bits()
+    );
+    assert_eq!(
+        l2_squared_f32_le_bytes(&a, &raw_b).unwrap().to_bits(),
+        l2_squared(&a, &b).to_bits()
+    );
+
+    // Non-finite component at every lane (chunk + remainder), even when query lane is 0.0.
+    let zero_query = vec![0.0_f32; 19];
+    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for pos in [0usize, 3, 7, 8, 15, 16, 18] {
+            let mut corrupted = b.clone();
+            corrupted[pos] = bad_val;
+            let raw = encode_f32s(&corrupted);
+            assert!(matches!(
+                dot_product_f32_le_bytes(&a, &raw),
+                Err(IndexError::Codec(_))
+            ));
+            assert!(matches!(
+                dot_product_f32_le_bytes(&zero_query, &raw),
+                Err(IndexError::Codec(_))
+            ));
+            assert!(matches!(
+                l2_squared_f32_le_bytes(&a, &raw),
+                Err(IndexError::Codec(_))
+            ));
+            let mut dst = vec![42.0_f32];
+            assert!(matches!(
+                decode_fp32_slice_into(&raw, &mut dst),
+                Err(IndexError::Codec(_))
+            ));
+            assert_eq!(dst, vec![42.0_f32], "failed decode must roll back output");
+        }
+    }
+
+    // Opposite infinities in different lanes still produce NaN -> rejected!
+    let mut canceling_inf = b.clone();
+    canceling_inf[0] = f32::INFINITY;
+    canceling_inf[1] = f32::NEG_INFINITY;
+    let ones = vec![1.0_f32; 19];
+    let raw_cancel = encode_f32s(&canceling_inf);
+    assert!(matches!(
+        dot_product_f32_le_bytes(&ones, &raw_cancel),
+        Err(IndexError::Codec(_))
+    ));
+
+    // Legitimate finite overflow returns Ok(INFINITY) just like previous validator.
+    let huge = vec![1e30_f32; 11];
+    let raw_huge = encode_f32s(&huge);
+    assert_eq!(
+        dot_product_f32_le_bytes(&huge, &raw_huge).unwrap(),
+        f32::INFINITY
+    );
+    let neg_huge = vec![-1e30_f32; 11];
+    assert_eq!(
+        l2_squared_f32_le_bytes(&neg_huge, &raw_huge).unwrap(),
+        f32::INFINITY
+    );
+}

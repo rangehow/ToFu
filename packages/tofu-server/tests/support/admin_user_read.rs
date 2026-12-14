@@ -266,7 +266,6 @@ fn sqlite_admin_user_detail_keeps_open_bridge_policy() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_admin_user_detail_keeps_directory_scope() {
     let root = scratch("tofudb-admin-user-detail");
     let daemon = start_native_authority_for_owner(&root, OWNER, false);

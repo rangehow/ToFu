@@ -196,7 +196,7 @@ fn cancellation_timeout_disconnect_and_extension_error_report_exact_entered_stat
         other => panic!("expected Refused timeout, got {other:?}"),
     }
 
-    // Extension error receipt resolves to CommandError::Extension.
+    // Extension error receipt resolves to CommandError::Extension with preserved details.
     let err_poll = poll(&bridge, 7, body("device-a", "work", json!([])));
     let err_ticket = bridge
         .enqueue(
@@ -217,10 +217,27 @@ fn cancellation_timeout_disconnect_and_extension_error_report_exact_entered_stat
         body(
             "device-a",
             "work",
-            json!([{"id": err_id, "result": null, "error": "tab crashed"}]),
+            json!([{
+                "id": err_id,
+                "result": null,
+                "error": "EvalError: Refused to evaluate a string as JavaScript because 'unsafe-eval'",
+                "errorMeta": {"phase": "compile", "code": "EvalError"}
+            }]),
         ),
     );
-    assert!(matches!(err_ticket.wait(), Err(CommandError::Extension)));
+    match err_ticket.wait() {
+        Err(CommandError::Extension(ext_err)) => {
+            assert_eq!(ext_err.phase, ExtensionErrorPhase::Compile);
+            assert!(!ext_err.phase.side_effects_possible());
+            assert_eq!(ext_err.code.as_deref(), Some("EvalError"));
+            assert!(
+                ext_err.message.contains("unsafe-eval"),
+                "{}",
+                ext_err.message
+            );
+        }
+        other => panic!("expected CommandError::Extension, got {other:?}"),
+    }
 
     // Closing the bridge withdraws pending claimed and unclaimed tickets with exact `entered` flags.
     // `settle_poll` is already waiting on `device-a`, so it deterministically claims `entered_ticket`.

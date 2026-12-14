@@ -3,6 +3,7 @@
  * Requests and drafts belong to this mount; disposal aborts/fences late work.
  * No task status mutation, automatic acceptance, timers, or artifact HTML.
  */
+import '../styles/application/18-artifact-review.css';
 import { createAlert, createButton, createField } from '../ui';
 import { ARTIFACT_REVIEW_MAX_FACT_BINDINGS, type ArtifactCriterion, type ArtifactReviewCommand,
   type ArtifactReviewView, type ArtifactFactEvidence, type TurnReviewView, type TurnReviewCommand } from '../api/artifact-review.generated';

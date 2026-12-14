@@ -55,9 +55,13 @@ impl BuildSelection {
             "--offline".to_owned(),
             "--release".to_owned(),
         ];
+        // `tofu-server` embeds `tofu-engine` via argv[0] multicall dispatch
+        // (`packages/tofu-server/src/bin/tofu_server.rs`), so when both are
+        // selected we link `tofu-server` once and hardlink `tofu-engine` to it.
+        let need_standalone_engine = self.engine && !self.server;
         let flags = [
             (self.server, "tofu-server", "tofu-server"),
-            (self.engine, "tofu-core-rs", "tofu-engine"),
+            (need_standalone_engine, "tofu-core-rs", "tofu-engine"),
             (
                 self.sql_authority,
                 "tofu-sql-authority",
@@ -74,6 +78,10 @@ impl BuildSelection {
             }
         }
         args
+    }
+
+    pub(super) fn uses_multicall_engine(&self) -> bool {
+        self.server && self.engine
     }
 
     pub(super) fn built_roles(&self) -> Vec<&'static str> {

@@ -102,12 +102,30 @@ fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String 
         parts.push(call_desc);
 
         if include_details {
-            if let Some(args) = rnd
+            if let Some(th) = rnd
+                .get("thinking")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let snippet = export_truncate(th, 1500);
+                parts.push(format!("       [thinking] {snippet}"));
+            }
+            let parsed_tool_args = rnd.get("toolArgs").and_then(|v| match v {
+                Value::Object(m) => Some(m.clone()),
+                Value::String(s) => serde_json::from_str::<Value>(s)
+                    .ok()
+                    .and_then(|parsed| parsed.as_object().cloned()),
+                _ => None,
+            });
+            let args_map = rnd
                 .get("args")
                 .or_else(|| rnd.get("arguments"))
                 .and_then(Value::as_object)
-            {
-                for (key, val) in args {
+                .cloned()
+                .or(parsed_tool_args);
+            if let Some(args) = args_map {
+                for (key, val) in &args {
                     let mut val_str = value_to_py_str(val);
                     if val_str.chars().count() > 500 {
                         let p: String = val_str.chars().take(500).collect();
@@ -116,6 +134,7 @@ fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String 
                     parts.push(format!("       {key}: {val_str}"));
                 }
             }
+            let mut emitted_result = false;
             if let Some(results) = rnd.get("results").or_else(|| rnd.get("result")) {
                 match results {
                     Value::Array(arr) => {
@@ -130,6 +149,7 @@ fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String 
                                     res_text
                                 };
                                 parts.push(format!("       → {formatted}"));
+                                emitted_result = true;
                             }
                         }
                     }
@@ -141,8 +161,44 @@ fn export_format_tool_rounds(rounds: &[Value], include_details: bool) -> String 
                             s.clone()
                         };
                         parts.push(format!("       → {formatted}"));
+                        emitted_result = true;
+                    }
+                    Value::Object(obj) if !obj.is_empty() => {
+                        let res_text = export_extract_result_text(results);
+                        let raw = if res_text.is_empty() {
+                            serde_json::to_string(obj).unwrap_or_default()
+                        } else {
+                            res_text
+                        };
+                        if !raw.is_empty() {
+                            let formatted = if raw.chars().count() > 3000 {
+                                let p: String = raw.chars().take(3000).collect();
+                                format!("{p}\n       ... [result truncated]")
+                            } else {
+                                raw
+                            };
+                            parts.push(format!("       → {formatted}"));
+                            emitted_result = true;
+                        }
                     }
                     _ => {}
+                }
+            }
+            if !emitted_result {
+                if let Some(tc) = rnd
+                    .get("toolContent")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let len = tc.chars().count();
+                    let formatted = if len > 3000 {
+                        let p: String = tc.chars().take(3000).collect();
+                        format!("{p}\n       ... [result truncated, {len} chars total]")
+                    } else {
+                        tc.to_owned()
+                    };
+                    parts.push(format!("       → {formatted}"));
                 }
             }
         }

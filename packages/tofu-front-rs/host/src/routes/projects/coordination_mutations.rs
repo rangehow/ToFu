@@ -538,6 +538,7 @@ pub(super) async fn handle_coordination_reports_read(
             "projectSequence": now_millis(),
             "projectKey": project,
             "kind": "coordinator_report",
+            "conversationId": conv_id,
         }),
     );
 

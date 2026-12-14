@@ -179,15 +179,35 @@ impl<'a> Candidate<'a> {
             env,
             shared_object_store: None,
         };
-        for (key, value) in [
-            ("core.bare", "false"),
-            ("core.logAllRefUpdates", "true"),
-            ("core.autocrlf", "false"),
-            ("core.excludesFile", "/dev/null"),
-            ("tofu.managedRepository", "true"),
-            ("tofu.linearCheckpoint", "true"),
-        ] {
-            candidate.git(&["config", "--local", key, value], None)?;
+        let config_path = candidate.directory.join("config");
+        let patched = fs::read_to_string(&config_path)
+            .ok()
+            .filter(|cfg| cfg.contains("\tbare = true\n") && !cfg.contains("[tofu]"))
+            .map(|cfg| {
+                let mut updated = cfg.replacen(
+                    "\tbare = true\n",
+                    "\tbare = false\n\tlogAllRefUpdates = true\n\tautocrlf = false\n\texcludesFile = /dev/null\n",
+                    1,
+                );
+                if !updated.ends_with('\n') {
+                    updated.push('\n');
+                }
+                updated.push_str("[tofu]\n\tmanagedRepository = true\n\tlinearCheckpoint = true\n");
+                updated
+            });
+        if let Some(updated) = patched {
+            fs::write(&config_path, updated.as_bytes()).map_err(os_error)?;
+        } else {
+            for (key, value) in [
+                ("core.bare", "false"),
+                ("core.logAllRefUpdates", "true"),
+                ("core.autocrlf", "false"),
+                ("core.excludesFile", "/dev/null"),
+                ("tofu.managedRepository", "true"),
+                ("tofu.linearCheckpoint", "true"),
+            ] {
+                candidate.git(&["config", "--local", key, value], None)?;
+            }
         }
         Ok(candidate)
     }
@@ -725,23 +745,33 @@ pub fn prepare_managed_folder(
             "The managed project root must be a directory",
         ));
     }
-    if managed_adoption::pending(&root) {
-        if !options.apply {
+    if !options.apply {
+        if managed_adoption::pending(&root) {
             return Ok(json!({"state":"adoption_pending","root":root}));
         }
-    } else {
         if let Some(report) = existing_repository(&root, options)? {
-            if !options.apply || report["state"] != "unchanged" {
-                return Ok(report);
-            }
+            return Ok(report);
         }
     }
     let root_handle = File::open(&root).map_err(os_error)?;
     let env = git_environment();
-    let _apply_lock = options
-        .apply
-        .then(|| FolderPreparationLock::acquire(&root_handle))
-        .transpose()?;
+    let _apply_lock = if options.apply {
+        match FolderPreparationLock::acquire(&root_handle) {
+            Ok(lock) => Some(lock),
+            Err(busy) => {
+                if !managed_adoption::pending(&root) {
+                    if let Some(report) = existing_repository(&root, options)? {
+                        if report["state"] != "unchanged" {
+                            return Ok(report);
+                        }
+                    }
+                }
+                return Err(busy);
+            }
+        }
+    } else {
+        None
+    };
     if options.apply {
         if managed_adoption::pending(&root) {
             let commit = managed_adoption::recover(&root, &env, || {

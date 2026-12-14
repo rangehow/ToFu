@@ -231,8 +231,14 @@ fn handed_off_child_reacts_immediately_to_normal_exit_and_stop() {
     let identity = capture_pid(child.id()).unwrap();
     let state = HandoffStopState::new(true);
     let stop = HandoffStop::new(None, Arc::clone(&state));
+    let waiter_state = Arc::clone(&state);
     let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
+        let (lock, cv) = &*waiter_state;
+        let mut guard = lock.lock().unwrap();
+        while !guard.waiter_entered {
+            guard = cv.wait(guard).unwrap();
+        }
+        drop(guard);
         assert!(stop.request());
     });
     let t1 = Instant::now();
@@ -381,9 +387,13 @@ fn loopback_server_supports_health_registry_abort_interrupt_guidance_and_owner_i
     assert!(!cancel_a.is_cancelled());
 
     // Steer enqueue enforces owner isolation and preserves FIFO order.
-    assert!(registry
+    let foreign_steer_err = registry
         .enqueue_steer(9, "task-owner-7", json!({"blockId": "foreign"}))
-        .is_err());
+        .unwrap_err();
+    assert_eq!(
+        foreign_steer_err,
+        "active turn not found for authenticated owner"
+    );
     assert_eq!(
         registry
             .enqueue_steer(
@@ -674,17 +684,43 @@ fn thread_per_connection_handles_concurrent_calls_and_close_joins_entered_callba
 
     // Close must wait for entered connection 1 to finish before returning.
     let handler_check = Arc::clone(&handler);
+    let closer_done = Arc::new(AtomicBool::new(false));
+    let closer_done_bg = Arc::clone(&closer_done);
     let closer = thread::spawn(move || {
         server.close();
         assert!(
             handler_check.completed.load(Ordering::SeqCst),
             "close() returned before entered callback joined"
         );
+        closer_done_bg.store(true, Ordering::SeqCst);
     });
-    thread::sleep(Duration::from_millis(50));
+    // Wait deterministically until close() has withdrawn admission on the
+    // listening socket (new control calls fail with control_unavailable/refused),
+    // then verify close() is still blocked waiting on entered connection 1.
+    let close_guard = Instant::now() + Duration::from_secs(5);
+    loop {
+        match CommandControlClient::call(&ep, "device_policy_reconcile", "", 7, json!({}), None) {
+            Err(err) => {
+                assert!(
+                    err.code == "control_unavailable" || err.code == "control_refused",
+                    "unexpected close-probe error: {err}"
+                );
+                break;
+            }
+            Ok(_) => {
+                assert!(
+                    Instant::now() < close_guard,
+                    "server.close() did not withdraw admission"
+                );
+                thread::yield_now();
+            }
+        }
+    }
+    assert!(!closer_done.load(Ordering::SeqCst));
     assert!(!handler.completed.load(Ordering::SeqCst));
     release_tx.send(()).unwrap();
     closer.join().unwrap();
+    assert!(closer_done.load(Ordering::SeqCst));
     assert_eq!(
         slow_client.join().unwrap().unwrap(),
         json!({"scheduled": true})
@@ -828,7 +864,9 @@ fn scoped_human_gate_keeps_waiting_after_a_refused_commit() {
         .unwrap()
         .is_none());
     assert_eq!(commits.load(Ordering::SeqCst), 0);
-    assert!(gates.answer_owned(7, "scoped", "first").is_err());
+    let first_err = gates.answer_owned(7, "scoped", "first").unwrap_err();
+    assert_eq!(first_err.code, "database_unavailable");
+    assert_eq!(first_err.message, "test refusal");
     assert_eq!(waiter.wait_timeout(Duration::ZERO), None);
     assert!(gates
         .answer_owned(7, "scoped", "accepted")
@@ -1282,7 +1320,8 @@ fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolatio
         .unwrap(),
     )
     .unwrap();
-    assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+    let stopped_err = ControlEndpoint::from_service_state_file(&state_path).unwrap_err();
+    assert_eq!(stopped_err, "execution service state is not ready");
     // Mismatched serviceId fails closed.
     std::fs::write(
         &state_path,
@@ -1295,7 +1334,11 @@ fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolatio
         .unwrap(),
     )
     .unwrap();
-    assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+    let mismatch_err = ControlEndpoint::from_service_state_file(&state_path).unwrap_err();
+    assert_eq!(
+        mismatch_err,
+        "commandControl.serviceId does not match state file serviceId"
+    );
     #[cfg(target_os = "linux")]
     {
         let pid = std::process::id();
@@ -1315,10 +1358,16 @@ fn all_contracted_command_control_v1_methods_work_end_to_end_with_owner_isolatio
         assert!(ControlEndpoint::probe_current_service_state(&state_path)
             .unwrap()
             .is_none());
-        assert!(ControlEndpoint::from_current_service_state(&state_path).is_err());
+        let stale_err = ControlEndpoint::from_current_service_state(&state_path).unwrap_err();
+        assert_eq!(stale_err, "execution incarnation is no longer current");
         current["commandControl"]["serviceId"] = json!("wrong-service");
         std::fs::write(&state_path, current.to_string()).unwrap();
-        assert!(ControlEndpoint::probe_current_service_state(&state_path).is_err());
+        let probe_mismatch_err =
+            ControlEndpoint::probe_current_service_state(&state_path).unwrap_err();
+        assert_eq!(
+            probe_mismatch_err,
+            "commandControl.serviceId does not match state file serviceId"
+        );
     }
     let _ = std::fs::remove_dir_all(&state_dir);
 

@@ -12,7 +12,6 @@ fn sqlite_public_produce_research_creates_and_harvests_a_frozen_run() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_public_produce_research_creates_and_harvests_a_frozen_run() {
     verify(false, None);
 }
@@ -89,7 +88,6 @@ fn sqlite_survey_map_settles_the_first_batch_without_replaying_it() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_map_settles_the_first_batch_without_replaying_it() {
     verify(false, Some(SurveyFixture::Complete));
 }
@@ -100,7 +98,6 @@ fn sqlite_survey_map_preserves_an_unconfirmed_charge_without_replaying_it() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_map_preserves_an_unconfirmed_charge_without_replaying_it() {
     verify(false, Some(SurveyFixture::MissingUsage));
 }
@@ -116,7 +113,6 @@ fn sqlite_survey_synthesis_runs_from_a_settled_complete_map() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_synthesis_runs_from_a_settled_complete_map() {
     verify(false, Some(SurveyFixture::Synthesis));
 }
@@ -127,7 +123,6 @@ fn sqlite_survey_synthesis_preserves_an_unconfirmed_charge() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_synthesis_preserves_an_unconfirmed_charge() {
     verify(false, Some(SurveyFixture::SynthesisMissingUsage));
 }
@@ -143,7 +138,6 @@ fn sqlite_survey_dispatches_the_next_frozen_batch_after_map_settlement() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_dispatches_the_next_frozen_batch_after_map_settlement() {
     verify(false, Some(SurveyFixture::SecondMap));
 }
@@ -154,7 +148,6 @@ fn sqlite_survey_holds_an_unconfirmed_second_batch_without_replay() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_holds_an_unconfirmed_second_batch_without_replay() {
     verify(false, Some(SurveyFixture::SecondMapMissingUsage));
 }
@@ -170,7 +163,6 @@ fn sqlite_survey_reduces_a_fully_settled_oversized_map_prefix() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_reduces_a_fully_settled_oversized_map_prefix() {
     verify(false, Some(SurveyFixture::Reduce));
 }
@@ -181,7 +173,6 @@ fn sqlite_survey_holds_unconfirmed_reduce_usage_without_replay() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_holds_unconfirmed_reduce_usage_without_replay() {
     verify(false, Some(SurveyFixture::ReduceMissingUsage));
 }
@@ -197,7 +188,6 @@ fn sqlite_survey_continues_to_the_next_reduction_group() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_continues_to_the_next_reduction_group() {
     verify(false, Some(SurveyFixture::RemainingReduce));
 }
@@ -208,7 +198,6 @@ fn sqlite_survey_holds_unconfirmed_usage_from_a_remaining_group() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_holds_unconfirmed_usage_from_a_remaining_group() {
     verify(false, Some(SurveyFixture::RemainingReduceMissingUsage));
 }
@@ -224,7 +213,6 @@ fn sqlite_survey_synthesizes_from_the_complete_reduction_level() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_synthesizes_from_the_complete_reduction_level() {
     verify(false, Some(SurveyFixture::MultiSynthesis));
 }
@@ -235,7 +223,6 @@ fn sqlite_survey_holds_unconfirmed_multi_map_synthesis_without_replay() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_holds_unconfirmed_multi_map_synthesis_without_replay() {
     verify(false, Some(SurveyFixture::MultiSynthesisMissingUsage));
 }
@@ -251,7 +238,6 @@ fn sqlite_survey_synthesizes_fit_multi_map_without_reduction() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_synthesizes_fit_multi_map_without_reduction() {
     verify(false, Some(SurveyFixture::DirectMultiSynthesis));
 }
@@ -262,7 +248,6 @@ fn sqlite_survey_reports_retryable_error_when_next_batch_probe_fails() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_reports_retryable_error_when_next_batch_probe_fails() {
     verify(false, Some(SurveyFixture::MapProbeFailure));
 }
@@ -273,7 +258,6 @@ fn sqlite_survey_replays_the_durable_queued_batch_without_a_resident() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_survey_replays_the_durable_queued_batch_without_a_resident() {
     verify(false, Some(SurveyFixture::QueuedMapWithoutResident));
 }

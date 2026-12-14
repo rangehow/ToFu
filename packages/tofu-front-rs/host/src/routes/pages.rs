@@ -1002,6 +1002,28 @@ pub(crate) fn application_shell_health(project_root: &Path) -> Result<(), String
     Ok(())
 }
 
+fn resolve_vite_manifest_asset(project_root: &Path, manifest_key: &str) -> Option<String> {
+    let vite_dir = project_root.join("static").join("vite");
+    for candidate in ["manifest.json", "previous-manifest.json"] {
+        let manifest_path = vite_dir.join(candidate);
+        let Ok(manifest) = load_parsed_manifest(&manifest_path) else {
+            continue;
+        };
+        let Some(file) = manifest
+            .get(manifest_key)
+            .and_then(Value::as_object)
+            .and_then(|row| row.get("file"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if !file.is_empty() && !file.contains("..") && vite_dir.join(file).is_file() {
+            return Some(format!("static/vite/{file}"));
+        }
+    }
+    None
+}
+
 fn render_index_html_sync(
     project_root: &Path,
     ui_lang: &str,
@@ -1011,11 +1033,11 @@ fn render_index_html_sync(
     let template = load_assembled_index_template(project_root)?;
     let boot_tag = boot_config_tag("main", push_proof, ui_lang);
     let i18n_preload = {
-        let rel = format!("frontend/src/i18n/generated/{ui_lang}.generated.json");
-        if project_root.join(&rel).is_file() {
+        let key = format!("frontend/src/i18n/generated/{ui_lang}.generated.json");
+        if let Some(asset_href) = resolve_vite_manifest_asset(project_root, &key) {
             format!(
-                "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/{}\">\n",
-                html_escape_attr(&rel)
+                "<link rel=\"preload\" as=\"fetch\" crossorigin href=\"{}\">\n",
+                html_escape_attr(&asset_href)
             )
         } else {
             String::new()
@@ -1775,5 +1797,43 @@ mod trading_replay_page_tests {
         let mut decoded = String::new();
         std::io::Read::read_to_string(&mut decoder, &mut decoded).unwrap();
         assert!(decoded.contains("v2-updated-panel-content"));
+    }
+
+    #[test]
+    fn render_index_html_preloads_hashed_vite_i18n_catalog_never_raw_frontend_src_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let vite_dir = root.path().join("static/vite");
+        let assets_dir = vite_dir.join("assets");
+        let raw_i18n_dir = root.path().join("frontend/src/i18n/generated");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::create_dir_all(&raw_i18n_dir).unwrap();
+        std::fs::write(
+            root.path().join("index.html"),
+            "<!doctype html><html><head><!-- TOFU_APP_ASSETS --></head><body></body></html>",
+        )
+        .unwrap();
+        std::fs::write(raw_i18n_dir.join("zh.generated.json"), "{}").unwrap();
+        std::fs::write(assets_dir.join("main-TEST01.js"), "export {};").unwrap();
+        std::fs::write(assets_dir.join("zh.generated-HASH01.json"), "{}").unwrap();
+        std::fs::write(
+            vite_dir.join("manifest.json"),
+            r#"{
+                "frontend/src/main.ts": {"file": "assets/main-TEST01.js", "isEntry": true},
+                "frontend/src/i18n/generated/zh.generated.json": {"file": "assets/zh.generated-HASH01.json"}
+            }"#,
+        )
+        .unwrap();
+
+        let html = super::render_index_html_sync(root.path(), "zh", "proof").expect("render index");
+        assert!(
+            html.contains(
+                r#"<link rel="preload" as="fetch" crossorigin href="static/vite/assets/zh.generated-HASH01.json">"#
+            ),
+            "expected hashed Vite i18n preload, got: {html}"
+        );
+        assert!(
+            !html.contains("/frontend/src/i18n/generated/"),
+            "raw unserved frontend/src path must never be emitted: {html}"
+        );
     }
 }

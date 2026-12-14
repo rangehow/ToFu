@@ -14,6 +14,8 @@ mod channel_threads;
 mod router_governance;
 mod router_projects;
 mod router_routing;
+#[cfg(test)]
+mod tests;
 mod watchdog_actions;
 mod watchdog_signals;
 mod watchdog_snapshot;

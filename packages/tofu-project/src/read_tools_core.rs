@@ -3,6 +3,7 @@
 //! walkers (`packages/tofu-project/src`).
 
 use regex::{Regex, RegexBuilder};
+use rustix::fs::{open, statat, AtFlags, Mode, OFlags};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -709,6 +710,12 @@ pub fn scan_directory_entries(
 ) -> Result<(Vec<Value>, bool, usize), String> {
     let ignore_set: HashSet<&str> = ignore_dirs.iter().map(String::as_str).collect();
     let rd = fs::read_dir(target).map_err(|e| e.to_string())?;
+    let dir_fd = open(
+        target,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok();
     let mut rows: Vec<(bool, String, String, Value)> = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
@@ -721,14 +728,17 @@ pub fn scan_directory_entries(
         let Ok(entry) = entry_res else {
             continue;
         };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+        // Use `d_type` via `entry.file_type()` first (0 extra stat syscalls on
+        // Linux/FUSE) so ignored directories, filtered non-regular entries, and
+        // directories when `!include_dir_stat` never trigger `lstat`.
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        let ft = meta.file_type();
         let is_symlink = ft.is_symlink();
         let is_dir = ft.is_dir();
         let is_file = ft.is_file();
@@ -738,24 +748,45 @@ pub fn scan_directory_entries(
         if !is_dir && !is_file && !include_non_regular {
             continue;
         }
+        let path = entry.path();
         let (size, modified) = if is_file || include_dir_stat || include_non_regular {
-            let sz = if is_dir {
-                Value::Null
+            if let Some(ref dfd) = dir_fd {
+                let Ok(st) = statat(dfd, &raw_name, AtFlags::SYMLINK_NOFOLLOW) else {
+                    continue;
+                };
+                let sz = if is_dir {
+                    Value::Null
+                } else {
+                    json!(u64::try_from(st.st_size).unwrap_or(0))
+                };
+                let mtime = if st.st_mtime >= 0 {
+                    json!(st.st_mtime as f64 + (st.st_mtime_nsec as f64 / 1_000_000_000.0))
+                } else {
+                    Value::Null
+                };
+                (sz, mtime)
             } else {
-                json!(meta.size())
-            };
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| json!(d.as_secs_f64()))
-                .unwrap_or(Value::Null);
-            (sz, mtime)
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let sz = if is_dir {
+                    Value::Null
+                } else {
+                    json!(meta.size())
+                };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| json!(d.as_secs_f64()))
+                    .unwrap_or(Value::Null);
+                (sz, mtime)
+            }
         } else {
             (Value::Null, Value::Null)
         };
         let lower = name.to_lowercase();
-        let path_str = entry.path().to_string_lossy().into_owned();
+        let path_str = path.to_string_lossy().into_owned();
         let row = json!({
             "name": name,
             "path": path_str,
@@ -988,16 +1019,27 @@ pub fn fallback_find(
     };
 
     let base_path = Path::new(base);
+    let target_path = Path::new(target).to_path_buf();
+    let initial_rel: Option<String> = target_path
+        .strip_prefix(base_path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.1));
     let mut matches: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
     let mut error_notices = 0usize;
-    let mut stack = vec![Path::new(target).to_path_buf()];
+    let mut stack = vec![(target_path, initial_rel)];
 
-    while let Some(root) = stack.pop() {
+    while let Some((root, rel_prefix)) = stack.pop() {
         let mut child_dirs = Vec::new();
         match fs::read_dir(&root) {
             Ok(rd) => {
+                let dir_fd = open(
+                    &root,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .ok();
                 for entry_res in rd.flatten() {
                     scanned += 1;
                     if scanned % 256 == 0 && Instant::now() > deadline {
@@ -1010,49 +1052,99 @@ pub fn fallback_find(
                         ]));
                         return Ok(matches);
                     }
-                    let path = entry_res.path();
-                    let name = entry_res.file_name().to_string_lossy().into_owned();
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                    // Inspect `d_type` via `entry_res.file_type()` (0 extra syscalls)
+                    // and filter ignored directories and non-matching globs BEFORE
+                    // calling `fstatat(dir_fd, name, AT_SYMLINK_NOFOLLOW)` for file size.
+                    let Ok(ft) = entry_res.file_type() else {
                         continue;
                     };
-                    let ft = meta.file_type();
+                    let raw_name = entry_res.file_name();
+                    let name = raw_name.to_string_lossy();
+                    let build_rel = |prefix: &Option<String>, leaf: &str| -> String {
+                        match prefix {
+                            Some(p) if p.is_empty() => leaf.to_owned(),
+                            Some(p) => {
+                                let mut s = String::with_capacity(p.len() + 1 + leaf.len());
+                                s.push_str(p);
+                                s.push('/');
+                                s.push_str(leaf);
+                                s
+                            }
+                            None => rel_to_base(&root.join(leaf), base_path),
+                        }
+                    };
                     if ft.is_dir() {
-                        if respect_project_ignores && ignore_dir_set.contains(name.as_str()) {
+                        if respect_project_ignores && ignore_dir_set.contains(name.as_ref()) {
                             continue;
                         }
-                        let rel = rel_to_base(&path, base_path);
-                        if !gi_patterns.is_empty() && gitignore_match(&rel, true, &gi_patterns) {
-                            continue;
+                        let child_rel = rel_prefix.as_ref().map(|p| {
+                            if p.is_empty() {
+                                name.as_ref().to_owned()
+                            } else {
+                                let mut s = String::with_capacity(p.len() + 1 + name.len());
+                                s.push_str(p);
+                                s.push('/');
+                                s.push_str(name.as_ref());
+                                s
+                            }
+                        });
+                        if !gi_patterns.is_empty() {
+                            let rel_for_gi = match &child_rel {
+                                Some(s) => s.as_str(),
+                                None => "",
+                            };
+                            let owned_gi;
+                            let gi_target = if !rel_for_gi.is_empty() {
+                                rel_for_gi
+                            } else {
+                                owned_gi = rel_to_base(&root.join(&raw_name), base_path);
+                                owned_gi.as_str()
+                            };
+                            if gitignore_match(gi_target, true, &gi_patterns) {
+                                continue;
+                            }
                         }
-                        child_dirs.push(path);
+                        child_dirs.push((root.join(&raw_name), child_rel));
                         continue;
                     }
                     if !ft.is_file() {
                         continue;
                     }
+                    let mut cached_rel: Option<String> = None;
                     let selected = if let Some(ref g) = compiled_glob {
-                        let cand = if g.name_only {
-                            name.clone()
+                        if g.name_only {
+                            g.matches(name.as_ref())
                         } else {
-                            rel_to_base(&path, base_path)
-                        };
-                        g.matches(&cand)
+                            let rel = build_rel(&rel_prefix, name.as_ref());
+                            let hit = g.matches(&rel);
+                            cached_rel = Some(rel);
+                            hit
+                        }
+                    } else if case_sensitive {
+                        shlex_compat::fnmatchcase(name.as_ref(), &cmp_pat)
                     } else {
-                        let cand = if case_sensitive {
-                            name.clone()
-                        } else {
-                            name.to_lowercase()
-                        };
-                        shlex_compat::fnmatchcase(&cand, &cmp_pat)
+                        let lowered = name.to_lowercase();
+                        shlex_compat::fnmatchcase(&lowered, &cmp_pat)
                     };
                     if !selected {
                         continue;
                     }
-                    let rel = rel_to_base(&path, base_path);
+                    let rel = cached_rel.unwrap_or_else(|| build_rel(&rel_prefix, name.as_ref()));
                     if !gi_patterns.is_empty() && gitignore_match(&rel, false, &gi_patterns) {
                         continue;
                     }
-                    matches.push(json!([rel, meta.size()]));
+                    let size = if let Some(ref dfd) = dir_fd {
+                        let Ok(st) = statat(dfd, &raw_name, AtFlags::SYMLINK_NOFOLLOW) else {
+                            continue;
+                        };
+                        u64::try_from(st.st_size).unwrap_or(0)
+                    } else {
+                        let Ok(meta) = fs::symlink_metadata(root.join(&raw_name)) else {
+                            continue;
+                        };
+                        meta.size()
+                    };
+                    matches.push(json!([rel, size]));
                     if matches.len() >= cap {
                         return Ok(matches);
                     }

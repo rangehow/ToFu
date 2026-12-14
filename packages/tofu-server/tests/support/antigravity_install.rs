@@ -9,7 +9,6 @@ fn sqlite_antigravity_install_recognizes_existing_cli() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_antigravity_install_recognizes_existing_cli() {
     verify_existing_cli(false);
 }

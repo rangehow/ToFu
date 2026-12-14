@@ -8,14 +8,156 @@ import { createMarkdownCodeProjection } from './code-blocks';
 import { prepareMarkdownSource } from './prepare-source';
 import { projectMarkdownHtml, renderMathFragments, completePendingMath } from './html-policy';
 import {
+  findStreamingOpenFence,
   findStreamingPrefixEnd,
   findStreamingTightListSplit,
   streamingPrefixApplies,
+  type StreamingOpenFence,
   type StreamingPrefixSnapshot,
 } from './streaming-prefix';
 import { sameRenderEnvironment, type MarkdownRendererPorts, type MarkdownRenderEnvironment, type MarkdownOptions } from './ports';
 import { createDeferredEnrichment } from './deferred-enrichment';
 export type { MarkdownRendererPorts, MarkdownRenderEnvironment, MarkdownOptions } from './ports';
+
+const APPLY_EXCLUDED_LANGUAGES = new Set(['bash', 'shell', 'sh', 'console', 'terminal', 'cmd', 'powershell', 'zsh']);
+
+/** Canonical HTML5 text-node escaping (`&`, `<`, `>`), matching `code.innerHTML` serialization. */
+function escapeCodeText(value: string): string {
+  if (!value) return '';
+  let out = '';
+  let last = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value.charCodeAt(i);
+    if (ch === 38) { out += value.slice(last, i) + '&amp;'; last = i + 1; }
+    else if (ch === 60) { out += value.slice(last, i) + '&lt;'; last = i + 1; }
+    else if (ch === 62) { out += value.slice(last, i) + '&gt;'; last = i + 1; }
+  }
+  return last === 0 ? value : out + value.slice(last);
+}
+
+interface StreamingOpenFenceSnapshot {
+  escaped: boolean;
+  baseSourcePrefix: string;
+  baseHtmlPrefix: string;
+  fenceHeaderRaw: string;
+  fenceChar: '`' | '~';
+  fenceLen: number;
+  lang: string;
+  rawBody: string;
+  escapedBody: string;
+  currentLineIndex: number;
+  firstNonWsLine: number;
+  lastNonWsLine: number;
+  curLineSpaces: number;
+  curLineFenceRun: number;
+  curLineTrailWs: boolean;
+  curLineInvalid: boolean;
+}
+
+/** Advance an open-fence snapshot by `delta` in O(delta). Returns false when `delta`
+ * introduces a closing fence line, `\r`, or NUL (falling back to full parser). */
+function advanceOpenFenceSnapshot(snap: StreamingOpenFenceSnapshot, delta: string): boolean {
+  if (delta.includes('\r') || delta.includes('\u0000')) return false;
+  const targetCode = snap.fenceChar.charCodeAt(0);
+  let {
+    currentLineIndex, firstNonWsLine, lastNonWsLine,
+    curLineSpaces, curLineFenceRun, curLineTrailWs, curLineInvalid,
+  } = snap;
+  for (let i = 0; i < delta.length; i += 1) {
+    const ch = delta.charCodeAt(i);
+    if (ch === 10) {
+      if (!curLineInvalid && curLineFenceRun >= snap.fenceLen) return false;
+      currentLineIndex += 1;
+      curLineSpaces = 0;
+      curLineFenceRun = 0;
+      curLineTrailWs = false;
+      curLineInvalid = false;
+      continue;
+    }
+    if (ch !== 32 && ch !== 9 && ch !== 12 && ch !== 11) {
+      if (firstNonWsLine < 0) firstNonWsLine = currentLineIndex;
+      lastNonWsLine = currentLineIndex;
+    }
+    if (curLineInvalid) continue;
+    if (curLineFenceRun === 0) {
+      if (ch === 32 && curLineSpaces < 3) curLineSpaces += 1;
+      else if (ch === targetCode) curLineFenceRun = 1;
+      else curLineInvalid = true;
+    } else if (!curLineTrailWs) {
+      if (ch === targetCode) curLineFenceRun += 1;
+      else if (ch === 32 || ch === 9) curLineTrailWs = true;
+      else curLineInvalid = true;
+    } else if (ch !== 32 && ch !== 9) {
+      curLineInvalid = true;
+    }
+  }
+  if (!curLineInvalid && curLineFenceRun >= snap.fenceLen) return false;
+  snap.rawBody += delta;
+  snap.escapedBody += escapeCodeText(delta);
+  snap.currentLineIndex = currentLineIndex;
+  snap.firstNonWsLine = firstNonWsLine;
+  snap.lastNonWsLine = lastNonWsLine;
+  snap.curLineSpaces = curLineSpaces;
+  snap.curLineFenceRun = curLineFenceRun;
+  snap.curLineTrailWs = curLineTrailWs;
+  snap.curLineInvalid = curLineInvalid;
+  return true;
+}
+
+function createOpenFenceSnapshot(
+  open: StreamingOpenFence,
+  escaped: boolean,
+  baseSourcePrefix: string,
+  baseHtmlPrefix: string,
+): StreamingOpenFenceSnapshot | null {
+  const snap: StreamingOpenFenceSnapshot = {
+    escaped,
+    baseSourcePrefix,
+    baseHtmlPrefix,
+    fenceHeaderRaw: open.fenceHeaderRaw,
+    fenceChar: open.fenceChar,
+    fenceLen: open.fenceLen,
+    lang: open.lang,
+    rawBody: '',
+    escapedBody: '',
+    currentLineIndex: 0,
+    firstNonWsLine: -1,
+    lastNonWsLine: -1,
+    curLineSpaces: 0,
+    curLineFenceRun: 0,
+    curLineTrailWs: false,
+    curLineInvalid: false,
+  };
+  return advanceOpenFenceSnapshot(snap, open.body) ? snap : null;
+}
+
+function renderOpenFenceHtml(
+  snap: StreamingOpenFenceSnapshot,
+  environment: MarkdownRenderEnvironment,
+): string {
+  const label = snap.lang || 'code';
+  const hasDoc = Boolean(environment.document);
+  const lineCount = snap.currentLineIndex + 1;
+  const isLong = hasDoc && lineCount > 15;
+  const trimmedLineCount = snap.firstNonWsLine >= 0
+    ? (snap.lastNonWsLine - snap.firstNonWsLine + 1)
+    : 0;
+  const showApply = hasDoc && Boolean(environment.projectActive)
+    && !APPLY_EXCLUDED_LANGUAGES.has(label.toLowerCase())
+    && trimmedLineCount > 3;
+  const preOpen = isLong ? '<pre class="code-long" data-collapsed="true">' : '<pre>';
+  const titleText = isLong ? `${label} · ${lineCount} lines` : label;
+  const collapseBtn = isLong
+    ? '<button class="code-collapse-btn" data-tofu-action="toggleCodeBlock(this)">Expand</button>'
+    : '';
+  const applyBtn = showApply
+    ? '<button class="apply-btn" data-tofu-action="openApplyModal(this)">Apply</button>'
+    : '';
+  const codeOpen = snap.lang ? `<code class="language-${snap.lang}">` : '<code>';
+  // Match marked.parse() fenced code output: strip trailing newlines and emit one final `\n`.
+  const codeBody = `${snap.escapedBody.replace(/\n+$/, '')}\n`;
+  return `${snap.baseHtmlPrefix}${preOpen}<div class="code-header"><span>${titleText}</span>${collapseBtn}<button class="copy-btn" data-tofu-action="copyCode(this)">Copy</button>${applyBtn}</div>${codeOpen}${codeBody}</code></pre>\n`;
+}
 
 export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
   const cache = createMarkdownRenderCache(ports.maximumCacheEntries);
@@ -47,15 +189,34 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
     escaped: boolean;
     baseSourcePrefix: string;
     baseHtmlPrefix: string;
+    listTag: 'ul' | 'ol';
     marker: string;
+    start?: number;
     settledListSource: string;
     settledItemsHtml: string;
   }
   let listSnap: StreamingListSnapshot | null = null;
-  const extractTightListInnerHtml = (ulHtml: string): string | null => {
-    const trimmed = ulHtml.trim();
-    if (!trimmed.startsWith('<ul>') || !trimmed.endsWith('</ul>')) return null;
-    return trimmed.slice(4, -5).trim();
+  let fenceSnap: StreamingOpenFenceSnapshot | null = null;
+  const extractTightListInnerHtml = (listHtml: string, listTag: 'ul' | 'ol'): string | null => {
+    const trimmed = listHtml.trim();
+    if (listTag === 'ul') {
+      if (!trimmed.startsWith('<ul>') || !trimmed.endsWith('</ul>')) return null;
+      return trimmed.slice(4, -5).trim();
+    }
+    const olMatch = /^<ol(?:\s+start="\d+")?>([\s\S]*)<\/ol>$/.exec(trimmed);
+    return olMatch ? olMatch[1].trim() : null;
+  };
+  const wrapTightListHtml = (
+    baseHtmlPrefix: string,
+    listTag: 'ul' | 'ol',
+    start: number | undefined,
+    settledItemsHtml: string,
+    activeInner: string,
+  ): string => {
+    const openTag = listTag === 'ol' && start !== undefined && start !== 1
+      ? `<ol start="${start}">`
+      : `<${listTag}>`;
+    return `${baseHtmlPrefix}${openTag}\n${settledItemsHtml}\n${activeInner}\n</${listTag}>\n`;
   };
   const dropMatchingPrefixes = (text: string, escaped: boolean): void => {
     for (let i = prefixes.length - 1; i >= 0; i -= 1) {
@@ -64,6 +225,10 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
     if (listSnap && listSnap.escaped === escaped
         && text.startsWith(listSnap.baseSourcePrefix + listSnap.settledListSource)) {
       listSnap = null;
+    }
+    if (fenceSnap && fenceSnap.escaped === escaped
+        && text.startsWith(fenceSnap.baseSourcePrefix + fenceSnap.fenceHeaderRaw)) {
+      fenceSnap = null;
     }
   };
 
@@ -88,6 +253,7 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
           cache.clear();
           prefixes.length = 0;
           listSnap = null;
+          fenceSnap = null;
         }
         previousEnvironment = environment;
         if (!environment.parser || !environment.sanitizer) return '<pre style="white-space:pre-wrap">' + escapeHtml(text) + '</pre>';
@@ -109,12 +275,34 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
         const reuse = reuseIndex >= 0 ? prefixes[reuseIndex] : null;
         const rawTail = reuse ? text.slice(reuse.sourcePrefix.length) : text;
         if (streaming) {
+          const baseSourcePrefix = reuse?.sourcePrefix ?? '';
+          const baseHtmlPrefix = reuse?.htmlPrefix ?? '';
+          // O(delta) continuation for an active open trailing fenced code block:
+          // bypasses findStreamingPrefixEnd, marked.parse, DOMPurify.sanitize, and
+          // scratch.innerHTML completely until the closing fence arrives.
+          if (fenceSnap
+              && fenceSnap.escaped === escaped
+              && fenceSnap.baseSourcePrefix === baseSourcePrefix
+              && rawTail.startsWith(fenceSnap.fenceHeaderRaw)
+              && rawTail.startsWith(fenceSnap.rawBody, fenceSnap.fenceHeaderRaw.length)) {
+            const delta = rawTail.slice(fenceSnap.fenceHeaderRaw.length + fenceSnap.rawBody.length);
+            if (advanceOpenFenceSnapshot(fenceSnap, delta)) {
+              if (reuse && reuseIndex > 0) {
+                prefixes.splice(reuseIndex, 1);
+                prefixes.unshift(reuse);
+              }
+              return renderOpenFenceHtml(fenceSnap, environment);
+            }
+            fenceSnap = null;
+          }
           // Compute settled prefix boundary BEFORE projecting so each settled
           // block is parsed and sanitized once instead of twice.
           const prefixEnd = findStreamingPrefixEnd(rawTail, { escapeRawHtml: escaped });
           let html: string;
           let nextSnap = reuse;
           if (prefixEnd > 0) {
+            listSnap = null;
+            fenceSnap = null;
             const grownRaw = rawTail.slice(0, prefixEnd);
             const grownPrepared = prepareMarkdownSource(grownRaw, escaped);
             const grownProjected = project(grownPrepared.source, environment, true);
@@ -122,113 +310,140 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
             const grownHtml = renderMathFragments(
               grownProjected.html, grownPrepared.math, environment, true, code.owner,
             );
-            const htmlPrefix = (reuse?.htmlPrefix ?? '') + grownHtml;
+            const htmlPrefix = baseHtmlPrefix + grownHtml;
             nextSnap = {
               escaped,
-              sourcePrefix: (reuse?.sourcePrefix ?? '') + grownRaw,
+              sourcePrefix: baseSourcePrefix + grownRaw,
               htmlPrefix,
             };
             const remainingRaw = rawTail.slice(prefixEnd);
             if (remainingRaw) {
-              const remPrepared = prepareMarkdownSource(remainingRaw, escaped);
-              const remProjected = project(remPrepared.source, environment, true);
-              if (remPrepared.math.length && !environment.mathRenderer) ensureMath(environment);
-              html = htmlPrefix + renderMathFragments(
-                remProjected.html, remPrepared.math, environment, true, code.owner,
-              );
+              const openFence = findStreamingOpenFence(remainingRaw);
+              const seededFence = openFence
+                ? createOpenFenceSnapshot(openFence, escaped, nextSnap.sourcePrefix, htmlPrefix)
+                : null;
+              if (seededFence) {
+                fenceSnap = seededFence;
+                html = renderOpenFenceHtml(seededFence, environment);
+              } else {
+                const remPrepared = prepareMarkdownSource(remainingRaw, escaped);
+                const remProjected = project(remPrepared.source, environment, true);
+                if (remPrepared.math.length && !environment.mathRenderer) ensureMath(environment);
+                html = htmlPrefix + renderMathFragments(
+                  remProjected.html, remPrepared.math, environment, true, code.owner,
+                );
+              }
             } else {
               html = htmlPrefix;
             }
           } else {
-            // Incremental prefix reuse for a growing tight single-level unordered list:
-            // seal completed leading items once so each token parses O(1) trailing items.
-            const baseSourcePrefix = reuse?.sourcePrefix ?? '';
-            const baseHtmlPrefix = reuse?.htmlPrefix ?? '';
-            const reuseList = listSnap
-              && listSnap.escaped === escaped
-              && listSnap.baseSourcePrefix === baseSourcePrefix
-              && rawTail.startsWith(listSnap.settledListSource)
-              ? listSnap
+            // Check if the trailing unclosed block is a fresh open fenced code block.
+            const openFence = findStreamingOpenFence(rawTail);
+            const seededFence = openFence
+              ? createOpenFenceSnapshot(openFence, escaped, baseSourcePrefix, baseHtmlPrefix)
               : null;
-            const listTailRaw = reuseList
-              ? rawTail.slice(reuseList.settledListSource.length)
-              : rawTail;
-            const tightSplit = listTailRaw
-              ? findStreamingTightListSplit(listTailRaw, {
-                escapeRawHtml: escaped,
-                allowLeadingBlankLines: !reuseList,
-              })
-              : null;
-            const singleItemContinues = reuseList && !tightSplit && listTailRaw
-              ? findStreamingTightListSplit(`${reuseList.marker}x\n${listTailRaw}`, {
-                escapeRawHtml: escaped,
-                allowLeadingBlankLines: false,
-              })
-              : null;
-            const projectFragment = (src: string): string => {
-              const prep = prepareMarkdownSource(src, escaped);
-              const proj = project(prep.source, environment, true);
-              if (prep.math.length && !environment.mathRenderer) ensureMath(environment);
-              return renderMathFragments(proj.html, prep.math, environment, true, code.owner);
-            };
-            if (reuseList && (tightSplit?.marker === reuseList.marker || singleItemContinues?.marker === reuseList.marker)) {
-              let settledSource = reuseList.settledListSource;
-              let settledItemsHtml = reuseList.settledItemsHtml;
-              let activeRaw = listTailRaw;
-              let ok = true;
-              if (tightSplit && tightSplit.settledEnd > 0) {
-                const newlySettledRaw = listTailRaw.slice(0, tightSplit.settledEnd);
-                const inner = extractTightListInnerHtml(projectFragment(newlySettledRaw));
-                if (inner !== null) {
-                  settledSource += newlySettledRaw;
-                  settledItemsHtml = settledItemsHtml ? `${settledItemsHtml}\n${inner}` : inner;
-                  activeRaw = listTailRaw.slice(tightSplit.settledEnd);
-                } else {
-                  ok = false;
-                }
-              }
-              const activeInner = ok ? extractTightListInnerHtml(projectFragment(activeRaw)) : null;
-              if (ok && activeInner !== null) {
-                listSnap = {
-                  escaped,
-                  baseSourcePrefix,
-                  baseHtmlPrefix,
-                  marker: reuseList.marker,
-                  settledListSource: settledSource,
-                  settledItemsHtml,
-                };
-                html = `${baseHtmlPrefix}<ul>\n${settledItemsHtml}\n${activeInner}\n</ul>\n`;
-              } else {
-                listSnap = null;
-                const tailHtml = projectFragment(rawTail);
-                html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
-              }
-            } else if (!reuseList && tightSplit && tightSplit.settledEnd > 0) {
-              const settledRaw = rawTail.slice(0, tightSplit.settledEnd);
-              const activeRaw = rawTail.slice(tightSplit.settledEnd);
-              const settledInner = extractTightListInnerHtml(projectFragment(settledRaw));
-              const activeInner = settledInner !== null
-                ? extractTightListInnerHtml(projectFragment(activeRaw))
-                : null;
-              if (settledInner !== null && activeInner !== null) {
-                listSnap = {
-                  escaped,
-                  baseSourcePrefix,
-                  baseHtmlPrefix,
-                  marker: tightSplit.marker,
-                  settledListSource: settledRaw,
-                  settledItemsHtml: settledInner,
-                };
-                html = `${baseHtmlPrefix}<ul>\n${settledInner}\n${activeInner}\n</ul>\n`;
-              } else {
-                listSnap = null;
-                const tailHtml = projectFragment(rawTail);
-                html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
-              }
+            if (seededFence) {
+              listSnap = null;
+              fenceSnap = seededFence;
+              html = renderOpenFenceHtml(seededFence, environment);
             } else {
-              if (reuseList) listSnap = null;
-              const tailHtml = projectFragment(rawTail);
-              html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
+              if (fenceSnap) fenceSnap = null;
+              // Incremental prefix reuse for a growing tight single-level unordered or ordered list:
+              // seal completed leading items once so each token parses O(1) trailing items.
+              const reuseList = listSnap
+                && listSnap.escaped === escaped
+                && listSnap.baseSourcePrefix === baseSourcePrefix
+                && rawTail.startsWith(listSnap.settledListSource)
+                ? listSnap
+                : null;
+              const listTailRaw = reuseList
+                ? rawTail.slice(reuseList.settledListSource.length)
+                : rawTail;
+              const tightSplit = listTailRaw
+                ? findStreamingTightListSplit(listTailRaw, {
+                  escapeRawHtml: escaped,
+                  allowLeadingBlankLines: !reuseList,
+                })
+                : null;
+              const singleItemContinues = reuseList && !tightSplit && listTailRaw
+                ? findStreamingTightListSplit(`${reuseList.marker}x\n${listTailRaw}`, {
+                  escapeRawHtml: escaped,
+                  allowLeadingBlankLines: false,
+                })
+                : null;
+              const projectFragment = (src: string): string => {
+                const prep = prepareMarkdownSource(src, escaped);
+                const proj = project(prep.source, environment, true);
+                if (prep.math.length && !environment.mathRenderer) ensureMath(environment);
+                return renderMathFragments(proj.html, prep.math, environment, true, code.owner);
+              };
+              const listMatches = reuseList && (
+                (tightSplit?.listTag === reuseList.listTag && tightSplit.marker === reuseList.marker)
+                || (singleItemContinues?.listTag === reuseList.listTag && singleItemContinues.marker === reuseList.marker)
+              );
+              if (reuseList && listMatches) {
+                let settledSource = reuseList.settledListSource;
+                let settledItemsHtml = reuseList.settledItemsHtml;
+                let activeRaw = listTailRaw;
+                let ok = true;
+                if (tightSplit && tightSplit.settledEnd > 0) {
+                  const newlySettledRaw = listTailRaw.slice(0, tightSplit.settledEnd);
+                  const inner = extractTightListInnerHtml(projectFragment(newlySettledRaw), reuseList.listTag);
+                  if (inner !== null) {
+                    settledSource += newlySettledRaw;
+                    settledItemsHtml = settledItemsHtml ? `${settledItemsHtml}\n${inner}` : inner;
+                    activeRaw = listTailRaw.slice(tightSplit.settledEnd);
+                  } else {
+                    ok = false;
+                  }
+                }
+                const activeInner = ok ? extractTightListInnerHtml(projectFragment(activeRaw), reuseList.listTag) : null;
+                if (ok && activeInner !== null) {
+                  listSnap = {
+                    escaped,
+                    baseSourcePrefix,
+                    baseHtmlPrefix,
+                    listTag: reuseList.listTag,
+                    marker: reuseList.marker,
+                    start: reuseList.start,
+                    settledListSource: settledSource,
+                    settledItemsHtml,
+                  };
+                  html = wrapTightListHtml(baseHtmlPrefix, reuseList.listTag, reuseList.start, settledItemsHtml, activeInner);
+                } else {
+                  listSnap = null;
+                  const tailHtml = projectFragment(rawTail);
+                  html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
+                }
+              } else if (!reuseList && tightSplit && tightSplit.settledEnd > 0) {
+                const settledRaw = rawTail.slice(0, tightSplit.settledEnd);
+                const activeRaw = rawTail.slice(tightSplit.settledEnd);
+                const settledInner = extractTightListInnerHtml(projectFragment(settledRaw), tightSplit.listTag);
+                const activeInner = settledInner !== null
+                  ? extractTightListInnerHtml(projectFragment(activeRaw), tightSplit.listTag)
+                  : null;
+                if (settledInner !== null && activeInner !== null) {
+                  listSnap = {
+                    escaped,
+                    baseSourcePrefix,
+                    baseHtmlPrefix,
+                    listTag: tightSplit.listTag,
+                    marker: tightSplit.marker,
+                    start: tightSplit.start,
+                    settledListSource: settledRaw,
+                    settledItemsHtml: settledInner,
+                  };
+                  html = wrapTightListHtml(baseHtmlPrefix, tightSplit.listTag, tightSplit.start, settledInner, activeInner);
+                } else {
+                  listSnap = null;
+                  const tailHtml = projectFragment(rawTail);
+                  html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
+                }
+              } else {
+                if (reuseList) listSnap = null;
+                const tailHtml = projectFragment(rawTail);
+                html = reuse ? reuse.htmlPrefix + tailHtml : tailHtml;
+              }
             }
           }
           if (nextSnap) {
@@ -248,8 +463,8 @@ export function createMarkdownRenderer(ports: MarkdownRendererPorts) {
         return html;
       } catch (error) { reportFailure(error); return '<pre>' + escapeHtml(text) + '</pre>'; }
     },
-    clearCache(): void { cache.clear(); prefixes.length = 0; listSnap = null; },
+    clearCache(): void { cache.clear(); prefixes.length = 0; listSnap = null; fenceSnap = null; },
     cacheStats: () => cache.stats(),
-    dispose(): void { disposed = true; cache.clear(); prefixes.length = 0; listSnap = null; previousEnvironment = null; code.dispose(); enrichment.clear(); },
+    dispose(): void { disposed = true; cache.clear(); prefixes.length = 0; listSnap = null; fenceSnap = null; previousEnvironment = null; code.dispose(); enrichment.clear(); },
   };
 }

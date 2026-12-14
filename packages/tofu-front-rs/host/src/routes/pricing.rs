@@ -1,13 +1,13 @@
 //! Native Rust handlers for pricing data & single cost-engine calculations
-//! (mirrors `packages/tofu-front-rs/host/src/routes/mod.rs:{pricing_data,pricing_refresh}`, `packages/tofu-core-utils/src/pricing/*`,
-//! and `packages/tofu-core-utils/src/cost_engine.rs`):
+//! delegating pricing tables, rate-card resolution, and cost arithmetic to the
+//! single shared `tofu_core_utils::pricing` authority:
 //! - `GET` / `HEAD` `/api/v4/pricing`
 //! - `GET` / `HEAD` `/api/v4/pricing/data`
 //! - `POST` `/api/v4/pricing/refresh`
 //!
-//! Also exports the shared `load_pricing_data`, `build_rate_card`, and
-//! `compute_cost` engine consumed by `billing.rs` (`GET /api/v4/billing/pricing`)
-//! and `logs.rs` (`POST /api/v4/messages/cost{,/batch}`).
+//! Also re-exports `load_pricing_data`, `pricing_tables`, `pricing_for_model`,
+//! `build_rate_card`, and `compute_cost` consumed by `billing.rs`, `logs.rs`,
+//! `daily_report.rs`, `model_routing.rs`, and `router/office_payroll.rs`.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -21,14 +21,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-const PRICING_TABLES_JSON: &str = include_str!("pricing_tables.json");
-pub(crate) const DEFAULT_USD_CNY_RATE: f64 = 7.24;
-const ANTHROPIC_CACHE_WRITE_1H_MUL: f64 = 2.0;
-
-pub(crate) fn pricing_tables() -> &'static Value {
-    static TABLES: OnceLock<Value> = OnceLock::new();
-    TABLES.get_or_init(|| serde_json::from_str(PRICING_TABLES_JSON).unwrap_or_else(|_| json!({})))
-}
+pub(crate) use tofu_core_utils::cost_engine::ANTHROPIC_CACHE_WRITE_1H_MUL;
+pub(crate) use tofu_core_utils::pricing::{
+    default_pricing_data, pricing_tables, DEFAULT_USD_CNY_RATE, PRICING_TABLES_JSON,
+};
 
 fn pricing_tables_digest() -> &'static [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
@@ -65,32 +61,6 @@ pub(crate) fn pricing_config_hash(pricing_data: &Map<String, Value>) -> String {
         }
     }
     hex::encode(hasher.finalize())
-}
-
-fn default_pricing_data() -> Map<String, Value> {
-    let mut m = Map::new();
-    m.insert("model".to_owned(), Value::String(String::new()));
-    m.insert("inputPrice".to_owned(), json!(15.0));
-    m.insert("outputPrice".to_owned(), json!(75.0));
-    m.insert("cacheWriteMul".to_owned(), json!(1.25));
-    m.insert("cacheReadMul".to_owned(), json!(0.1));
-    m.insert("usdToCny".to_owned(), json!(DEFAULT_USD_CNY_RATE));
-    m.insert(
-        "usdRates".to_owned(),
-        json!({"USD": 1.0, "CNY": 7.24, "JPY": 159.0, "KRW": 1385.0}),
-    );
-    m.insert("exchangeRateUpdated".to_owned(), json!(0));
-    m.insert("pricingUpdated".to_owned(), json!(0));
-    m.insert(
-        "pricingSource".to_owned(),
-        Value::String("default".to_owned()),
-    );
-    m.insert(
-        "exchangeRateSource".to_owned(),
-        Value::String("default".to_owned()),
-    );
-    m.insert("onlineMatchedModel".to_owned(), Value::Null);
-    m
 }
 
 /// Load persisted `pricing_cache/pricing` merged over defaults
@@ -984,6 +954,8 @@ fn nested_cached(usage: &Map<String, Value>) -> i64 {
         "effectiveCachedTokens",
         "prompt_cache_hit_tokens",
         "cached_content_token_count",
+        "cachedContentTokenCount",
+        "cacheReadTokens",
     ] {
         if let Some(v) = usage.get(k) {
             if value_is_truthy(v) {
@@ -993,23 +965,42 @@ fn nested_cached(usage: &Map<String, Value>) -> i64 {
             }
         }
     }
-    if let Some(details) = usage
-        .get("prompt_tokens_details")
-        .and_then(Value::as_object)
-    {
-        if let Some(v) = details.get("cached_tokens") {
-            return value_as_i64_lossy(v).unwrap_or(0);
+    for parent in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(details) = usage.get(parent).and_then(Value::as_object) {
+            if let Some(v) = details.get("cached_tokens").filter(|v| value_is_truthy(v)) {
+                return value_as_i64_lossy(v).unwrap_or(0);
+            }
         }
     }
     0
 }
 
 fn normalize_usage(usage: &Map<String, Value>) -> (i64, i64, i64, i64, i64) {
-    let inp = first_truthy_int(usage, &["prompt_tokens", "input_tokens"]);
-    let out = first_truthy_int(usage, &["completion_tokens", "output_tokens"]);
+    let inp = first_truthy_int(
+        usage,
+        &[
+            "prompt_tokens",
+            "input_tokens",
+            "inputTokens",
+            "promptTokenCount",
+        ],
+    );
+    let out = first_truthy_int(
+        usage,
+        &[
+            "completion_tokens",
+            "output_tokens",
+            "outputTokens",
+            "candidatesTokenCount",
+        ],
+    );
     let cw = first_truthy_int(
         usage,
-        &["cache_write_tokens", "cache_creation_input_tokens"],
+        &[
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+            "cacheWriteTokens",
+        ],
     );
     let mut cr = first_truthy_int(
         usage,
@@ -1020,29 +1011,43 @@ fn normalize_usage(usage: &Map<String, Value>) -> (i64, i64, i64, i64, i64) {
             "effectiveCachedTokens",
             "prompt_cache_hit_tokens",
             "cached_content_token_count",
+            "cachedContentTokenCount",
+            "cacheReadTokens",
         ],
     );
     if cr == 0 {
-        if let Some(details) = usage
-            .get("prompt_tokens_details")
-            .and_then(Value::as_object)
-        {
-            if let Some(v) = details.get("cached_tokens").filter(|v| value_is_truthy(v)) {
-                cr = value_as_i64_lossy(v).unwrap_or(0);
+        for parent in ["prompt_tokens_details", "input_tokens_details"] {
+            if let Some(details) = usage.get(parent).and_then(Value::as_object) {
+                if let Some(v) = details.get("cached_tokens").filter(|v| value_is_truthy(v)) {
+                    cr = value_as_i64_lossy(v).unwrap_or(0);
+                    if cr > 0 {
+                        break;
+                    }
+                }
             }
         }
     }
-    let mut think = first_truthy_int(usage, &["reasoning_tokens", "thinking_tokens"]);
+    let mut think = first_truthy_int(
+        usage,
+        &[
+            "reasoning_tokens",
+            "thinking_tokens",
+            "thinkingTokens",
+            "thoughtsTokenCount",
+        ],
+    );
     if think == 0 {
-        if let Some(details) = usage
-            .get("completion_tokens_details")
-            .and_then(Value::as_object)
-        {
-            if let Some(v) = details
-                .get("reasoning_tokens")
-                .filter(|v| value_is_truthy(v))
-            {
-                think = value_as_i64_lossy(v).unwrap_or(0);
+        for parent in ["completion_tokens_details", "output_tokens_details"] {
+            if let Some(details) = usage.get(parent).and_then(Value::as_object) {
+                if let Some(v) = details
+                    .get("reasoning_tokens")
+                    .filter(|v| value_is_truthy(v))
+                {
+                    think = value_as_i64_lossy(v).unwrap_or(0);
+                    if think > 0 {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1059,7 +1064,12 @@ fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
     {
         return "anthropic";
     }
-    if usage.get("prompt_tokens").is_some_and(|v| !v.is_null()) {
+    let prompt_val = usage
+        .get("prompt_tokens")
+        .filter(|v| !v.is_null())
+        .or_else(|| usage.get("inputTokens").filter(|v| !v.is_null()))
+        .or_else(|| usage.get("promptTokenCount").filter(|v| !v.is_null()));
+    if let Some(pv) = prompt_val {
         let cached = usage
             .get("cache_read_tokens")
             .and_then(value_as_i64_lossy)
@@ -1067,18 +1077,24 @@ fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
             .unwrap_or_else(|| nested_cached(usage));
         let written = usage
             .get("cache_write_tokens")
+            .or_else(|| usage.get("cacheWriteTokens"))
             .and_then(value_as_i64_lossy)
             .unwrap_or(0);
-        let prompt = usage
-            .get("prompt_tokens")
-            .and_then(value_as_i64_lossy)
-            .unwrap_or(0);
+        let prompt = value_as_i64_lossy(pv).unwrap_or(0);
         if cached + written > prompt {
             return "anthropic";
         }
         return "openai";
     }
     if usage.get("input_tokens").is_some_and(|v| !v.is_null()) {
+        // OpenAI Responses API emits `input_tokens` + `input_tokens_details`
+        // under OpenAI inclusive convention (never Anthropic residual).
+        if usage
+            .get("input_tokens_details")
+            .is_some_and(Value::is_object)
+        {
+            return "openai";
+        }
         return "anthropic";
     }
     "openai"

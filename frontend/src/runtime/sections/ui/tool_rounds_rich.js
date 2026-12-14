@@ -149,7 +149,7 @@ function _renderConvMetaBlock(round, svg, q, badgeHtml) {
 const _motionCardPorts = Object.freeze({
   text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
   scanWorkUnits: () => { if (typeof _wuScanSoon === 'function') _wuScanSoon(); },
-  convId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
+  convId: () => (typeof runtimeScope.activeConvId === 'string' ? runtimeScope.activeConvId : ''),
   resolveCinemaFileUrl: (convId, filePath) => (
     typeof Api !== 'undefined' && Api?.motion?.cinemaFileUrl
       ? Api.motion.cinemaFileUrl(convId, filePath)
@@ -163,7 +163,7 @@ function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
       || tn === 'generate_audio_stem' || tn === 'generate_speech'
       || tn === 'inspect_image' || tn === 'inspect_video'
       || tn === 'patch_slides' || tn === 'restyle_slides' || tn === 'edit_slides' || tn === 'revert_slides') {
-    if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.scheduleRefresh();
+    runtimeScope.cinemaDirectorController?.scheduleRefresh?.();
   }
   return _renderLazyToolCardShell(
     'motion',

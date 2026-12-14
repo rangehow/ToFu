@@ -4087,6 +4087,28 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/conversations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create a conversation and optionally start its first turn",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "create_conversation",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
       "method": "DELETE",
       "path": "/api/v4/conversations/<conv_id>",
       "transport": "http",
@@ -4326,6 +4348,28 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/conversations/<conv_id>/intervene",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Intervene on an owned conversation (follow_up, steer, answer, resume, stop, abort)",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "intervene_conversation",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/conversations/<conv_id>/messages/by-id/<msg_id>/activity",
       "transport": "http",
@@ -4433,6 +4477,28 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/conversations.rs",
         "packages/tofu-front-rs/host/src/routes/conversations_ext.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/conversations/<conv_id>/tail",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read compact recent turns, tool summaries, blocking point, and pending questions",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "conversation_tail",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
       ]
     },
     {
@@ -5125,6 +5191,117 @@
       "owner": "packages/tofu-front-rs/host/src/routes/conversations.rs",
       "handler": "resolve_settings_route",
       "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/conversations/snapshot",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Batch snapshot of owned conversations with run state, pending questions, and stable state_sig",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "conversations_snapshot",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/conversations/watch-events",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Stream real-time conversation lifecycle transitions over SSE",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "stream_conversation_watch_events",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/conversations/watches",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List active event-driven conversation watch subscriptions",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "list_conversation_watches",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/conversations/watches",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Subscribe a supervisor conversation to conversation lifecycle transitions",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "create_conversation_watch",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+        "packages/tofu-front-rs/host/src/routes/conversations.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/conversations/watches/<watch_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Unsubscribe an active conversation watch subscription",
+      "tags": [
+        "conversations"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
+      "handler": "delete_conversation_watch",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/conversations/supervision.rs",
         "packages/tofu-front-rs/host/src/routes/conversations.rs"
       ]
     },

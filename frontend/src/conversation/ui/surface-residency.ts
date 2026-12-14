@@ -22,6 +22,7 @@ import {
 } from './surface-windowing';
 import {
   type ManagedBlocksContainerElement,
+  type ManagedTurnElement,
   directPart,
   keyedBlockNodes,
 } from './surface-dom';
@@ -43,9 +44,15 @@ const RAIL_HOST_RETENTION_TURNS = 4;
 const retainCoveringRailHost = (
   nodes: ReadonlyArray<Element>, mountedStart: number, nextStart: number,
 ): number => {
-  const shownRail = (node: Element | undefined): boolean => Boolean(node && Array.from(node.children)
-    .some(child => (child as HTMLElement).dataset.conversationPart === 'turn-context-rail'
-      && !(child as HTMLElement).hidden));
+  const shownRail = (node: Element | undefined): boolean => {
+    if (!node) return false;
+    const managedRail = (node as ManagedTurnElement)._tofuContextRail;
+    if (managedRail) return !managedRail.hidden;
+    return Array.from(node.children).some(
+      child => (child as HTMLElement).dataset.conversationPart === 'turn-context-rail'
+        && !(child as HTMLElement).hidden,
+    );
+  };
   const lowest = Math.max(mountedStart, nextStart - RAIL_HOST_RETENTION_TURNS);
   for (let index = nextStart; index >= lowest; index -= 1) {
     if (shownRail(nodes[index - mountedStart])) return index;

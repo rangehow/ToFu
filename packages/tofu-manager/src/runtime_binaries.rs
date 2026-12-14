@@ -346,6 +346,9 @@ fn run_cargo(
 ) -> Result<(), String> {
     let mut build_environment = environment.clone();
     let cargo = resolve_cargo_for_build(&mut build_environment)?;
+    // `tofu-server` embeds `tofu-engine` via argv[0] multicall dispatch
+    // (`packages/tofu-server/src/bin/tofu_server.rs`), so we build `tofu-server`
+    // once and hardlink `tofu-engine` to it after compilation.
     let argv = vec![
         cargo,
         "build".into(),
@@ -354,8 +357,6 @@ fn run_cargo(
         "--offline".into(),
         "--bin".into(),
         SERVER_BIN.into(),
-        "--bin".into(),
-        ENGINE_BIN.into(),
         "--bin".into(),
         SQL_AUTHORITY_BIN.into(),
         "--manifest-path".into(),
@@ -885,6 +886,28 @@ fn prune_old_generation_slots(generations_root: &Path, keep: &[&str]) {
     }
 }
 
+fn link_multicall_alias(source: &Path, dest: &Path) -> Result<(), String> {
+    let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("binary");
+    let tmp = dest.with_file_name(format!(".{file_name}.link-{}-{seq}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let result = fs::hard_link(source, &tmp)
+        .or_else(|_| fs::copy(source, &tmp).map(|_| ()))
+        .and_then(|()| fs::rename(&tmp, dest));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Cannot hardlink multicall alias {} -> {}: {error}",
+            dest.display(),
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
 fn stage_generation_binaries(
     root: &Path,
     previous_content_key: Option<&str>,
@@ -906,11 +929,13 @@ fn stage_generation_binaries(
             slot_dir.display()
         )
     })?;
-    let (staged_server, staged_engine, staged_sql) = std::thread::scope(|scope| {
+    let engine_is_multicall = engine.sha256 == server.sha256;
+    let (staged_server, staged_engine_opt, staged_sql) = std::thread::scope(|scope| {
         let h_server =
             scope.spawn(|| stage_one_binary(&slot_dir, SERVER_BIN, &server.binary, &server.sha256));
-        let h_engine =
-            scope.spawn(|| stage_one_binary(&slot_dir, ENGINE_BIN, &engine.binary, &engine.sha256));
+        let h_engine = (!engine_is_multicall).then(|| {
+            scope.spawn(|| stage_one_binary(&slot_dir, ENGINE_BIN, &engine.binary, &engine.sha256))
+        });
         let h_sql = scope.spawn(|| {
             stage_one_binary(
                 &slot_dir,
@@ -923,16 +948,28 @@ fn stage_generation_binaries(
             h_server
                 .join()
                 .unwrap_or_else(|_| Err("server staging worker panicked".into())),
-            h_engine
-                .join()
-                .unwrap_or_else(|_| Err("engine staging worker panicked".into())),
+            h_engine.map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("engine staging worker panicked".into()))
+            }),
             h_sql
                 .join()
                 .unwrap_or_else(|_| Err("sql-authority staging worker panicked".into())),
         )
     });
     let staged_server = staged_server?;
-    let staged_engine = staged_engine?;
+    let staged_engine = match staged_engine_opt {
+        Some(res) => res?,
+        None => {
+            let dest = slot_dir.join(ENGINE_BIN);
+            link_multicall_alias(&staged_server.binary, &dest)?;
+            PreparedBinary {
+                name: ENGINE_BIN,
+                binary: dest,
+                sha256: staged_server.sha256.clone(),
+            }
+        }
+    };
     let staged_sql = staged_sql?;
     let keep = [content_key.as_str(), previous_content_key.unwrap_or("")];
     prune_old_generation_slots(&generations_root, &keep);
@@ -1408,6 +1445,8 @@ fn build_generation(
     build_environment.insert("TOFU_SERVER_SOURCE_REVISION".into(), revision.to_owned());
     run_cargo_with_recovery(&snapshot, &build_environment, &target, cancel)?;
     let release = target.join("release");
+    // Hardlink `tofu-engine` to the compiled multicall `tofu-server` image.
+    link_multicall_alias(&release.join(SERVER_BIN), &release.join(ENGINE_BIN))?;
     let (raw_server, raw_engine, raw_sql) = prepare_binaries_parallel(
         release.join(SERVER_BIN),
         release.join(ENGINE_BIN),
@@ -1740,10 +1779,20 @@ done
             fs::read_to_string(&runtime.server.binary).unwrap(),
             "tofu-server committed\n"
         );
+        // `tofu-engine` is hardlinked to the multicall `tofu-server` image.
         assert_eq!(
             fs::read_to_string(&runtime.engine.binary).unwrap(),
-            "tofu-engine committed\n"
+            "tofu-server committed\n"
         );
+        assert_eq!(runtime.engine.sha256, runtime.server.sha256);
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(&runtime.engine.binary).unwrap().ino(),
+                fs::metadata(&runtime.server.binary).unwrap().ino(),
+                "staged tofu-engine must share inode with multicall tofu-server"
+            );
+        }
         assert!(runtime
             .server
             .binary
@@ -1760,7 +1809,7 @@ done
         assert_eq!(cached.generation, runtime.generation);
         assert_eq!(
             fs::read_to_string(&cached.engine.binary).unwrap(),
-            "tofu-engine committed\n"
+            "tofu-server committed\n"
         );
         let _ = fs::remove_dir_all(root);
     }

@@ -655,15 +655,10 @@ pub(super) async fn handle_queue_cancel_v3(
             request_id,
         ));
     }
-    if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
-        return Some(native_error_response(
-            method,
-            StatusCode::CONFLICT,
-            "queue_busy",
-            Some("The conversation has an active worker job"),
-            request_id,
-        ));
-    }
+    // Note: Do NOT reject cancellation simply because the conversation has an
+    // active worker job on another turn — users specifically enqueue follow-ups
+    // while the current turn is running. `turn.queue.cancel` atomically guards
+    // against cancelling an item that has already activated.
     let mut payload = Map::new();
     payload.insert(
         "conversation_id".to_owned(),

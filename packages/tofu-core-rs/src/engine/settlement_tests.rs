@@ -205,7 +205,15 @@ fn a_failed_terminal_commit_replays_the_same_retained_bytes_and_publishes_only_a
         assert!(sink.published.lock().unwrap().is_empty());
         assert_eq!(settlement.settled(), None);
         assert_eq!(settlement.retained_event_json(), Some(retained.as_str()));
-        assert!(settlement.propose(done("length")).is_err());
+        let duplicate = settlement.propose(done("length")).unwrap_err();
+        assert_eq!(
+            duplicate,
+            TerminalRefused {
+                held: TerminalKind::Done,
+                refused: TerminalKind::Done,
+                committed: false,
+            }
+        );
         assert_eq!(settlement.commit(&store, &sink), Ok(TerminalKind::Done));
         let calls = store.settle_calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
@@ -318,7 +326,10 @@ fn a_terminal_queue_drain_dispatches_at_most_one_successor_and_only_after_commit
     let sink = CheckingSink::new(&store);
     let mut settlement = TurnSettlement::new();
     settlement.propose(done("stop")).unwrap();
-    assert!(settlement.commit(&store, &sink).is_err());
+    assert_eq!(
+        settlement.commit(&store, &sink),
+        Err(CommitError::Store(timeout()))
+    );
     assert_eq!(
         settlement.queue_drain(&drain("completed")),
         QueueDrain::NoSuccessor

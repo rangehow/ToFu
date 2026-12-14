@@ -42,7 +42,6 @@ fn sqlite_subscription_usage_deduplicates_owned_receipts() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_subscription_usage_deduplicates_owned_receipts() {
     let root = scratch("tofudb-subscription-usage");
     let native = start_native_authority(&root, false);

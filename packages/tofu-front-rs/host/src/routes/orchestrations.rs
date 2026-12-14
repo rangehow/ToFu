@@ -304,30 +304,13 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
-                return Some(v4_unauthorized(method, path, request_id));
-            }
             if !is_personal_deployment() {
+                if require_owner_id(principal).is_none() {
+                    return Some(v4_unauthorized(method, path, request_id));
+                }
                 return Some(orchestration_runtime_unavailable(method, path, request_id));
             }
-            let mutation = orch_mutation_envelope(
-                "abort_run",
-                false,
-                "not_found",
-                &task_id,
-                "",
-                None,
-                Some(false),
-                false,
-                true,
-            );
-            Some(raw_mutation_error(
-                method,
-                StatusCode::NOT_FOUND,
-                "Run not found",
-                mutation,
-                request_id,
-            ))
+            handle_abort_task(routes, &task_id, method, path, principal, request_id).await
         }
         OrchRoute::RunHumanApprove => {
             if *method != Method::POST {

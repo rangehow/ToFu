@@ -3447,6 +3447,30 @@ async fn wave6_orchestrations_and_motion_controls_rfc7807_and_owner_isolation() 
     assert_eq!(o_ra.status, 404);
     assert_eq!(o_ra.json()["mutation"]["action"], "abort_run");
 
+    // RunAbort delegates to handle_abort_task: owner 1 sees 409 terminal on run-done-1,
+    // while foreign owner 2 still sees 404 not_found (owner isolation preserved).
+    let o_ra_term = send_body(
+        srv.addr,
+        "POST",
+        "/api/v4/orchestrations/run/abort/run-done-1",
+        &h_user,
+        b"{}",
+    )
+    .await;
+    assert_eq!(o_ra_term.status, 409);
+    assert_eq!(o_ra_term.json()["mutation"]["reason"], "terminal");
+
+    let o_ra_foreign = send_body(
+        srv.addr,
+        "POST",
+        "/api/v4/orchestrations/run/abort/run-done-1",
+        &h_user2,
+        b"{}",
+    )
+    .await;
+    assert_eq!(o_ra_foreign.status, 404);
+    assert_eq!(o_ra_foreign.json()["mutation"]["action"], "abort_run");
+
     let o_ta = send_body(
         srv.addr,
         "POST",

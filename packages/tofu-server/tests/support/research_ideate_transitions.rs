@@ -17,7 +17,6 @@ fn sqlite_ideate_transitions_finalize_through_storage() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_ideate_transitions_finalize_through_storage() {
     verify(false);
 }

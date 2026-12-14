@@ -229,6 +229,9 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
   const removeRenderedNode = turnRenderer.removeNode;
   const { ensurePart, directKeyedChildren } = turnRenderer.dom;
 
+  let commitHasVisibleContextRail = false;
+  let commitHasVisibleLaterBoundary = false;
+
   const renderBlockBoundary = (
     content: HTMLElement,
     key: string,
@@ -237,6 +240,7 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
   ): HTMLElement => {
     const control = ensurePart(content, `turn-blocks-${direction}`, 'nav');
     setStableHidden(control, count === 0);
+    if (direction === 'later' && count > 0) commitHasVisibleLaterBoundary = true;
     setStableData(control, 'historyBoundary', direction);
     const button = design.blockBoundary(control, direction, count);
     if (button.disabled !== (count === 0)) button.disabled = count === 0;
@@ -254,7 +258,9 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
   ): void => {
     const control = ensurePart(laneNode, `turn-window-${direction}`, 'nav');
     const flight = direction === 'earlier' ? ports.getHistoryFlight(laneId) : undefined;
-    setStableHidden(control, count === 0 && !flight);
+    const hidden = count === 0 && !flight;
+    setStableHidden(control, hidden);
+    if (direction === 'later' && !hidden) commitHasVisibleLaterBoundary = true;
     setStableData(control, 'windowDirection', direction);
     setStableData(control, 'historyBoundary', direction);
     setStableData(control, 'historyState', flight?.state ?? 'idle');
@@ -359,6 +365,12 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
           && turnNode._tofuTurnPlanDecision === planDecisionForTurn
           && turnNode._tofuTurnNarrationOpen === narrationWellOpen
           && turnNode._tofuTurnSurfaceOptions === options) {
+        if (turnNode._tofuContextRail && !turnNode._tofuContextRail.hidden) {
+          commitHasVisibleContextRail = true;
+        }
+        if (turnNode._tofuBlocksLater && !turnNode._tofuBlocksLater.hidden) {
+          commitHasVisibleLaterBoundary = true;
+        }
         if (turnCursor === turnNode) turnCursor = turnNode.nextElementSibling;
         else moveRetainedNodeBefore(turnsContainer, turnNode, turnCursor);
         existingTurns.delete(presentationId);
@@ -371,6 +383,12 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
       turnRenderer.renderTurn(turnNode, turn, lane, {
         visibleBlocks, windows, windowSignature, planDecisionForTurn, narrationOpen: narrationWellOpen,
       });
+      if (turnNode._tofuContextRail && !turnNode._tofuContextRail.hidden) {
+        commitHasVisibleContextRail = true;
+      }
+      if (turnNode._tofuBlocksLater && !turnNode._tofuBlocksLater.hidden) {
+        commitHasVisibleLaterBoundary = true;
+      }
       if (turnCursor === turnNode) turnCursor = turnNode.nextElementSibling;
       else moveRetainedNodeBefore(turnsContainer, turnNode, turnCursor);
       existingTurns.delete(presentationId);
@@ -432,6 +450,8 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
     if (!viewModel) return;
     mountedTurnIds = [];
     laneTurnContainers = new Map<string, HTMLElement>();
+    commitHasVisibleContextRail = false;
+    commitHasVisibleLaterBoundary = false;
     ports.withScrollAnchor(() => {
       state.currentConversationId = viewModel.conversationId;
       /* Every frame with a streamed change commits here. Write only what
@@ -477,15 +497,15 @@ export function createSurfaceLaneReconciler(ports: SurfaceReconcilerPorts) {
       renderQueue(ensurePart(root, 'queue'), viewModel.queue);
       setStableData(root, 'domTurnCount', String(mountedTurnIds.length));
       // Retiring a far Turn or a tail window cut inside a round must not collapse
-      // the track and reflow every line the reader is looking at.
-      if (root.querySelector('[data-conversation-part="turn-context-rail"]:not([hidden])')) {
+      // the track and reflow every line the reader is looking at. Visibility is
+      // tracked incrementally during renderLane/renderTurn instead of running two
+      // full-subtree root.querySelector() walks on every streaming frame.
+      if (commitHasVisibleContextRail) {
         turnContextRailConversationId = viewModel.conversationId;
       }
       setStableData(root, 'turnContextRail', turnContextRailConversationId === viewModel.conversationId
         ? 'present' : contextTrackDemand(mainLaneEvidence));
-      setStableData(root, 'hasLaterContent', String(Boolean(root.querySelector(
-        '[data-history-boundary="later"]:not([hidden])',
-      ))));
+      setStableData(root, 'hasLaterContent', String(commitHasVisibleLaterBoundary));
     });
     options.onCommit?.(mountedTurnIds);
   };

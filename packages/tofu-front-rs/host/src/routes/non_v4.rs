@@ -35,7 +35,7 @@ use crate::auth::AuthContext;
 use crate::routes::deflate::crc32_ieee;
 use crate::routes::multipart::{extract_zip_entry, parse_multipart, parse_zip_directory};
 use crate::routes::paper_pipeline::inspect_pdf_bytes;
-use crate::routes::uploads::{register_vlm_task, VlmParseTask};
+use crate::routes::uploads::persist_and_register_vlm_task;
 use crate::routes::{
     attachment_content_disposition, guess_mime_type, now_millis, now_seconds, parse_json_body,
     percent_decode_segment, query_param, random_hex, raw_json_response, require_owner_id,
@@ -1721,16 +1721,24 @@ pub(crate) async fn handle(
             "vlm_{}",
             random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
         );
-        let task = VlmParseTask {
-            task_id: task_id.clone(),
-            owner_user_id: owner_id,
-            filename: filename.clone(),
-            status: "done".to_owned(),
+        if let Err(err) = persist_and_register_vlm_task(
+            routes.uploads_dir(),
+            task_id.clone(),
+            owner_id,
+            filename.clone(),
+            "done".to_owned(),
             pages,
             text,
-            created_at: now_seconds(),
-        };
-        register_vlm_task(task.clone());
+            now_seconds(),
+        )
+        .await
+        {
+            return Some(plain_json_error(
+                method,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Failed to persist VLM parse result: {err}"),
+            ));
+        }
         return Some(raw_json_response(
             method,
             StatusCode::OK,

@@ -277,14 +277,20 @@ fn account_status_is_witnessed_by_credential_validation() {
     database.commit(transaction).unwrap();
 
     let mut transaction = database.begin_with_identity_claim_scopes(7, 1).unwrap();
-    assert!(validate(&database, &mut transaction, &secret, 30.0)
+    let active_bytes = validate(&database, &mut transaction, &secret, 30.0)
         .unwrap()
-        .is_some());
+        .expect("active account credential must validate");
+    let active_doc: Value = serde_json::from_slice(&active_bytes).unwrap();
+    assert_eq!(active_doc["id"], "credential-bound");
+    assert_eq!(active_doc["owner_user_id"], owner);
+    assert_eq!(active_doc["account_user_id"], "account-a");
+    assert_eq!(active_doc["disabled"], false);
     let mut transaction = database.begin_with_identity_claim_scopes(7, 1).unwrap();
     crate::tenant_user::set_status(&database, &mut transaction, "account-a", "suspended").unwrap();
     database.commit(transaction).unwrap();
     let mut transaction = database.begin_with_identity_claim_scopes(7, 1).unwrap();
-    assert!(validate(&database, &mut transaction, &secret, 30.0)
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        validate(&database, &mut transaction, &secret, 30.0).unwrap(),
+        None
+    );
 }

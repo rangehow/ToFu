@@ -273,58 +273,22 @@ async fn read_head(
     Ok((version, value, state))
 }
 
-/// Ids of every document in one collection, resolved from the opaque page keys.
-async fn list_collection_ids(
-    routes: &NativeRoutes,
+fn dispatch_list_payload(
     user_id: i64,
     project_path: &str,
     collection: &str,
-) -> Result<Vec<String>, DispatchError> {
-    let prefix = document_key_prefix(user_id, project_path, collection);
-    let mut ids = Vec::new();
-    let mut after_key = String::new();
-    loop {
-        let mut payload = owner_payload(user_id, project_path);
-        payload.insert(
-            "collection".to_owned(),
-            Value::String(collection.to_owned()),
-        );
-        payload.insert("prefix".to_owned(), Value::String(String::new()));
-        payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
-        payload.insert("limit".to_owned(), Value::from(PAGE_ROWS as i64));
-        let page = routes.query("project.dispatch.list", payload).await?;
-        let Some(entries) = page.as_array() else {
-            return Err(DispatchError::Invalid(
-                "Invalid project dispatch page".into(),
-            ));
-        };
-        if entries.is_empty() {
-            break;
-        }
-        for entry in entries {
-            let Some(key) = entry.get("key").and_then(Value::as_str) else {
-                return Err(DispatchError::Invalid(
-                    "Invalid project dispatch page cursor".into(),
-                ));
-            };
-            if let Some(id) = key.strip_prefix(prefix.as_str()) {
-                ids.push(id.to_owned());
-            }
-        }
-        let last = entries
-            .last()
-            .and_then(|entry| entry.get("key"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if last.is_empty() || last == after_key {
-            break;
-        }
-        after_key = last.to_owned();
-        if entries.len() < PAGE_ROWS {
-            break;
-        }
-    }
-    Ok(ids)
+    after_key: &str,
+) -> Map<String, Value> {
+    let mut payload = owner_payload(user_id, project_path);
+    payload.insert(
+        "collection".to_owned(),
+        Value::String(collection.to_owned()),
+    );
+    payload.insert("prefix".to_owned(), Value::String(String::new()));
+    payload.insert("after_key".to_owned(), Value::String(after_key.to_owned()));
+    payload.insert("limit".to_owned(), Value::from(PAGE_ROWS as i64));
+    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload
 }
 
 async fn read_document(
@@ -362,17 +326,122 @@ where
 {
     let mut values = BTreeMap::new();
     let mut versions = BTreeMap::new();
-    for id in ids {
-        let Some((version, value)) =
-            read_document(routes, user_id, project_path, collection, &id).await?
-        else {
+    if ids.is_empty() {
+        return Ok((values, versions));
+    }
+    let payloads: Vec<Map<String, Value>> = ids
+        .iter()
+        .map(|id| {
+            let mut payload = owner_payload(user_id, project_path);
+            payload.insert(
+                "collection".to_owned(),
+                Value::String(collection.to_owned()),
+            );
+            payload.insert("id".to_owned(), Value::String(id.clone()));
+            payload
+        })
+        .collect();
+    let raws = routes.query_many("project.dispatch.get", payloads).await?;
+    for (id, raw) in ids.into_iter().zip(raws) {
+        if raw.is_null() {
             continue;
-        };
-        let parsed = parse(&value)
+        }
+        let version = raw.get("version").and_then(Value::as_i64).unwrap_or(0);
+        let value = raw.get("value").unwrap_or(&Value::Null);
+        let parsed = parse(value)
             .map_err(|error| DispatchError::Invalid(format!("{collection}/{id}: {error}")))?;
         values.insert(id.clone(), parsed);
         versions.insert(id, version);
     }
+    Ok((values, versions))
+}
+
+async fn read_collection_with_first_page<T, F>(
+    routes: &NativeRoutes,
+    user_id: i64,
+    project_path: &str,
+    collection: &str,
+    first_page: Option<Value>,
+    parse: F,
+) -> Result<(BTreeMap<String, T>, BTreeMap<String, i64>), DispatchError>
+where
+    F: Fn(&Value) -> Result<T, String>,
+{
+    let prefix = document_key_prefix(user_id, project_path, collection);
+    let mut values = BTreeMap::new();
+    let mut versions = BTreeMap::new();
+    let mut missing_value_ids = Vec::new();
+    let mut after_key = String::new();
+    let mut pending_page = first_page;
+
+    loop {
+        let page = match pending_page.take() {
+            Some(page) => page,
+            None => {
+                routes
+                    .query(
+                        "project.dispatch.list",
+                        dispatch_list_payload(user_id, project_path, collection, &after_key),
+                    )
+                    .await?
+            }
+        };
+        let Some(entries) = page.as_array() else {
+            return Err(DispatchError::Invalid(
+                "Invalid project dispatch page".into(),
+            ));
+        };
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            let Some(key) = entry.get("key").and_then(Value::as_str) else {
+                return Err(DispatchError::Invalid(
+                    "Invalid project dispatch page cursor".into(),
+                ));
+            };
+            let Some(id) = key.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            if let Some(value) = entry.get("value") {
+                let version = entry.get("version").and_then(Value::as_i64).unwrap_or(0);
+                let parsed = parse(value).map_err(|error| {
+                    DispatchError::Invalid(format!("{collection}/{id}: {error}"))
+                })?;
+                values.insert(id.to_owned(), parsed);
+                versions.insert(id.to_owned(), version);
+            } else {
+                missing_value_ids.push(id.to_owned());
+            }
+        }
+        let last = entries
+            .last()
+            .and_then(|entry| entry.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if last.is_empty() || last == after_key {
+            break;
+        }
+        after_key = last.to_owned();
+        if entries.len() < PAGE_ROWS {
+            break;
+        }
+    }
+
+    if !missing_value_ids.is_empty() {
+        let (fetched_values, fetched_versions) = read_selected_documents(
+            routes,
+            user_id,
+            project_path,
+            collection,
+            missing_value_ids,
+            parse,
+        )
+        .await?;
+        values.extend(fetched_values);
+        versions.extend(fetched_versions);
+    }
+
     Ok((values, versions))
 }
 
@@ -386,8 +455,7 @@ async fn read_collection<T, F>(
 where
     F: Fn(&Value) -> Result<T, String>,
 {
-    let ids = list_collection_ids(routes, user_id, project_path, collection).await?;
-    read_selected_documents(routes, user_id, project_path, collection, ids, parse).await
+    read_collection_with_first_page(routes, user_id, project_path, collection, None, parse).await
 }
 
 /// Read one project's dispatch snapshot. All reads are consistent with the
@@ -410,53 +478,131 @@ pub async fn load_snapshot(
         })
         .unwrap_or_default();
 
-    let nodes_fut = async {
-        if !active_node_ids.is_empty() {
-            read_selected_documents(
-                routes,
-                user_id,
-                project_path,
-                "task_nodes",
-                active_node_ids,
-                |value| {
-                    serde_json::from_value::<DagTaskNode>(value.clone())
-                        .map_err(|error| error.to_string())
-                },
-            )
-            .await
-        } else {
-            read_collection(routes, user_id, project_path, "task_nodes", |value| {
-                serde_json::from_value::<DagTaskNode>(value.clone())
-                    .map_err(|error| error.to_string())
-            })
-            .await
-        }
+    let parse_node = |value: &Value| {
+        serde_json::from_value::<DagTaskNode>(value.clone()).map_err(|error| error.to_string())
     };
-    let decisions_fut = read_collection(routes, user_id, project_path, "decisions", |value| {
+    let parse_decision = |value: &Value| {
         serde_json::from_value::<StoredRedlineDecision>(value.clone())
             .map_err(|error| error.to_string())
-    });
-    let memos_fut = read_collection(routes, user_id, project_path, "decision_memos", |value| {
+    };
+    let parse_memo = |value: &Value| {
         serde_json::from_value::<OptimisticDecisionMemo>(value.clone())
             .map_err(|error| error.to_string())
-    });
-    let directives_fut = read_collection(
-        routes,
-        user_id,
-        project_path,
-        "scoped_directives",
-        |value| {
-            serde_json::from_value::<ScopedDirective>(value.clone())
-                .map_err(|error| error.to_string())
-        },
-    );
+    };
+    let parse_directive = |value: &Value| {
+        serde_json::from_value::<ScopedDirective>(value.clone()).map_err(|error| error.to_string())
+    };
 
     let (
         (nodes, node_versions),
         (decisions, decision_versions),
         (memos, memo_versions),
         (directives, directive_versions),
-    ) = tokio::try_join!(nodes_fut, decisions_fut, memos_fut, directives_fut)?;
+    ) = if !active_node_ids.is_empty() {
+        let nodes_fut = read_selected_documents(
+            routes,
+            user_id,
+            project_path,
+            "task_nodes",
+            active_node_ids,
+            parse_node,
+        );
+        let collections_fut = async {
+            let pages = routes
+                .query_many(
+                    "project.dispatch.list",
+                    vec![
+                        dispatch_list_payload(user_id, project_path, "decisions", ""),
+                        dispatch_list_payload(user_id, project_path, "decision_memos", ""),
+                        dispatch_list_payload(user_id, project_path, "scoped_directives", ""),
+                    ],
+                )
+                .await?;
+            let mut page_iter = pages.into_iter();
+            let decisions_page = page_iter.next();
+            let memos_page = page_iter.next();
+            let directives_page = page_iter.next();
+            tokio::try_join!(
+                read_collection_with_first_page(
+                    routes,
+                    user_id,
+                    project_path,
+                    "decisions",
+                    decisions_page,
+                    parse_decision,
+                ),
+                read_collection_with_first_page(
+                    routes,
+                    user_id,
+                    project_path,
+                    "decision_memos",
+                    memos_page,
+                    parse_memo,
+                ),
+                read_collection_with_first_page(
+                    routes,
+                    user_id,
+                    project_path,
+                    "scoped_directives",
+                    directives_page,
+                    parse_directive,
+                ),
+            )
+        };
+        let (nodes, (decisions, memos, directives)) = tokio::try_join!(nodes_fut, collections_fut)?;
+        (nodes, decisions, memos, directives)
+    } else {
+        let pages = routes
+            .query_many(
+                "project.dispatch.list",
+                vec![
+                    dispatch_list_payload(user_id, project_path, "task_nodes", ""),
+                    dispatch_list_payload(user_id, project_path, "decisions", ""),
+                    dispatch_list_payload(user_id, project_path, "decision_memos", ""),
+                    dispatch_list_payload(user_id, project_path, "scoped_directives", ""),
+                ],
+            )
+            .await?;
+        let mut page_iter = pages.into_iter();
+        let nodes_page = page_iter.next();
+        let decisions_page = page_iter.next();
+        let memos_page = page_iter.next();
+        let directives_page = page_iter.next();
+        tokio::try_join!(
+            read_collection_with_first_page(
+                routes,
+                user_id,
+                project_path,
+                "task_nodes",
+                nodes_page,
+                parse_node,
+            ),
+            read_collection_with_first_page(
+                routes,
+                user_id,
+                project_path,
+                "decisions",
+                decisions_page,
+                parse_decision,
+            ),
+            read_collection_with_first_page(
+                routes,
+                user_id,
+                project_path,
+                "decision_memos",
+                memos_page,
+                parse_memo,
+            ),
+            read_collection_with_first_page(
+                routes,
+                user_id,
+                project_path,
+                "scoped_directives",
+                directives_page,
+                parse_directive,
+            ),
+        )?
+    };
 
     let dag = head_state
         .get(DAG_STATE_KEY)
@@ -5090,5 +5236,409 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn load_snapshot_eliminates_n_plus_1_rpc_storm_and_matches_reference() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tofu_channels_router::router::decision_gate::{
+            DecisionOption, MemoStatus, PresenterSurface, RedlineCategory,
+        };
+        use tofu_channels_router::router::scoped_directive::DirectiveOriginKind;
+
+        struct CountingDispatchStore {
+            heads: std::sync::Mutex<BTreeMap<(i64, String), (i64, Value)>>,
+            docs: std::sync::Mutex<BTreeMap<String, (i64, Value)>>,
+            rpc_calls: AtomicUsize,
+            get_calls: AtomicUsize,
+            list_calls: AtomicUsize,
+            query_many_calls: AtomicUsize,
+            honor_include_value: AtomicBool,
+        }
+
+        impl CountingDispatchStore {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    heads: Default::default(),
+                    docs: Default::default(),
+                    rpc_calls: AtomicUsize::new(0),
+                    get_calls: AtomicUsize::new(0),
+                    list_calls: AtomicUsize::new(0),
+                    query_many_calls: AtomicUsize::new(0),
+                    honor_include_value: AtomicBool::new(true),
+                })
+            }
+
+            fn reset_counts(&self) {
+                self.rpc_calls.store(0, Ordering::SeqCst);
+                self.get_calls.store(0, Ordering::SeqCst);
+                self.list_calls.store(0, Ordering::SeqCst);
+                self.query_many_calls.store(0, Ordering::SeqCst);
+            }
+
+            fn eval_one(&self, operation: &str, payload: &Map<String, Value>) -> Value {
+                let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(1);
+                let project = payload
+                    .get("project_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match operation {
+                    "project.dispatch.get" => {
+                        let col = payload
+                            .get("collection")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                        if col == "head" {
+                            return match self
+                                .heads
+                                .lock()
+                                .unwrap()
+                                .get(&(owner, project.to_owned()))
+                            {
+                                Some((ver, val)) => json!({"version": ver, "value": val}),
+                                None => Value::Null,
+                            };
+                        }
+                        let full_key =
+                            format!("{}{}", document_key_prefix(owner, project, col), id);
+                        match self.docs.lock().unwrap().get(&full_key) {
+                            Some((ver, val)) => json!({"version": ver, "value": val}),
+                            None => Value::Null,
+                        }
+                    }
+                    "project.dispatch.list" => {
+                        let col = payload
+                            .get("collection")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let prefix_arg =
+                            payload.get("prefix").and_then(Value::as_str).unwrap_or("");
+                        let after = payload
+                            .get("after_key")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let limit = payload
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(PAGE_ROWS as u64)
+                            as usize;
+                        let include_value = self.honor_include_value.load(Ordering::SeqCst)
+                            && payload
+                                .get("include_value")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(col == "indexes");
+                        let full_prefix =
+                            format!("{}{}", document_key_prefix(owner, project, col), prefix_arg);
+                        let rows: Vec<Value> = self
+                            .docs
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|(k, _)| {
+                                k.starts_with(&full_prefix)
+                                    && (after.is_empty() || k.as_str() > after)
+                            })
+                            .take(limit)
+                            .map(|(k, (ver, val))| {
+                                if include_value {
+                                    json!({"key": k, "version": ver, "value": val, "updated_at_ms": 1})
+                                } else {
+                                    json!({"key": k, "version": ver, "updated_at_ms": 1})
+                                }
+                            })
+                            .collect();
+                        Value::Array(rows)
+                    }
+                    _ => Value::Null,
+                }
+            }
+        }
+
+        impl crate::routes::ApiStoragePort for CountingDispatchStore {
+            fn query(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                self.rpc_calls.fetch_add(1, Ordering::SeqCst);
+                if operation == "project.dispatch.get" {
+                    self.get_calls.fetch_add(1, Ordering::SeqCst);
+                } else if operation == "project.dispatch.list" {
+                    self.list_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(self.eval_one(operation, payload))
+            }
+
+            fn query_many(
+                &self,
+                operation: &str,
+                payloads: Vec<Map<String, Value>>,
+            ) -> Result<Vec<Value>, RouteStorageError> {
+                self.rpc_calls.fetch_add(1, Ordering::SeqCst);
+                self.query_many_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(payloads
+                    .iter()
+                    .map(|p| self.eval_one(operation, p))
+                    .collect())
+            }
+
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(json!({"ok": true}))
+            }
+        }
+
+        let owner = 7i64;
+        let project = "/work/rpc-storm-bench";
+        let store = CountingDispatchStore::new();
+
+        // Seed 20 task_nodes + 5 decisions + 5 memos + 5 directives = 35 child docs.
+        let mut expected_nodes = BTreeMap::new();
+        let mut node_ids = Vec::new();
+        for i in 0..20 {
+            let id = format!("node-{i:02}");
+            node_ids.push(id.clone());
+            let node = DagTaskNode {
+                node_id: id.clone(),
+                dag_revision: 3,
+                spec_fingerprint: format!("fp-{i:02}"),
+                source_directive_id: Some("dir:00000000000000000000000000000000".to_owned()),
+                title: format!("Task {i}"),
+                prompt_spec: format!("Execute step {i}"),
+                depends_on: Vec::new(),
+                unmet_deps_count: 0,
+                wave_index: 0,
+                critical_path_weight: 1,
+                read_scopes: Vec::new(),
+                write_scopes: vec![format!("src/mod_{i}")],
+                model: None,
+                allow_repo_wide_write: false,
+                allow_barrier_dep: false,
+                acceptance_checks: Vec::new(),
+                resolved_decision_notes: Vec::new(),
+                max_retries: 1,
+                retry_count: 0,
+                state: TaskNodeState::Succeeded {
+                    worker_conv_id: format!("worker-{i:02}"),
+                    landed_sha: None,
+                    completed_at_ms: 1_000 + i as i64,
+                    note: None,
+                },
+            };
+            store.docs.lock().unwrap().insert(
+                format!(
+                    "{}{}",
+                    document_key_prefix(owner, project, "task_nodes"),
+                    id
+                ),
+                (i as i64 + 1, serde_json::to_value(&node).unwrap()),
+            );
+            expected_nodes.insert(id, node);
+        }
+
+        let mut expected_decisions = BTreeMap::new();
+        for i in 0..5 {
+            let id = format!("dec:{i:032x}");
+            let dec = StoredRedlineDecision {
+                decision_id: id.clone(),
+                owner_id: owner,
+                project_path: project.to_owned(),
+                coordinator_conv_id: "coord-1".to_owned(),
+                task_node_id: format!("node-{i:02}"),
+                category: RedlineCategory::PublicReleaseOrPush,
+                redline_evidence: "Publish release artifacts to registry".to_owned(),
+                question_title: format!("Approve release {i}?"),
+                options: vec![DecisionOption {
+                    option_id: "approve".to_owned(),
+                    label: "Approve".to_owned(),
+                    impact_summary: "Proceed".to_owned(),
+                }],
+                timeout_fallback: TimeoutFallbackAction::SkipAsSafeNoop {
+                    fallback_note: "skip".to_owned(),
+                },
+                expected_dag_revision: 3,
+                context_sha256: "abc".to_owned(),
+                created_at_ms: 2_000 + i as i64,
+                state: DecisionLifecycleState::PendingOwner {
+                    expires_at_ms: 9_000_000,
+                    presenter_surface: PresenterSurface::StudioUnifiedInbox,
+                },
+            };
+            store.docs.lock().unwrap().insert(
+                format!("{}{}", document_key_prefix(owner, project, "decisions"), id),
+                (2, serde_json::to_value(&dec).unwrap()),
+            );
+            expected_decisions.insert(id, dec);
+        }
+
+        let mut expected_memos = BTreeMap::new();
+        for i in 0..5 {
+            let id = format!("memo:{i:024x}");
+            let memo = OptimisticDecisionMemo {
+                memo_id: id.clone(),
+                owner_id: owner,
+                project_path: project.to_owned(),
+                dag_revision: 3,
+                task_node_id: format!("node-{i:02}"),
+                title: format!("Default choice {i}"),
+                applied_default_option: "opt-a".to_owned(),
+                alternative_options: Vec::new(),
+                rework_objective_template: "Rework".to_owned(),
+                created_at_ms: 3_000 + i as i64,
+                status: MemoStatus::ActiveDefaultApplied,
+            };
+            store.docs.lock().unwrap().insert(
+                format!(
+                    "{}{}",
+                    document_key_prefix(owner, project, "decision_memos"),
+                    id
+                ),
+                (3, serde_json::to_value(&memo).unwrap()),
+            );
+            expected_memos.insert(id, memo);
+        }
+
+        let mut expected_directives = BTreeMap::new();
+        for i in 0..5 {
+            let id = format!("dir:{i:032x}");
+            let dir = ScopedDirective {
+                directive_id: id.clone(),
+                owner_id: owner,
+                source_router_conv_id: "router-1".to_owned(),
+                source_turn_id: format!("turn-{i}"),
+                target_project_path: project.to_owned(),
+                clean_objective: format!("Directive {i}"),
+                constraints: Vec::new(),
+                origin_kind: DirectiveOriginKind::DirectProjectChat,
+                created_at_ms: 4_000 + i as i64,
+                revoked_at_ms: None,
+                revoke_reason: None,
+            };
+            store.docs.lock().unwrap().insert(
+                format!(
+                    "{}{}",
+                    document_key_prefix(owner, project, "scoped_directives"),
+                    id
+                ),
+                (4, serde_json::to_value(&dir).unwrap()),
+            );
+            expected_directives.insert(id, dir);
+        }
+
+        store.heads.lock().unwrap().insert(
+            (owner, project.to_owned()),
+            (
+                9,
+                json!({
+                    "owner": owner,
+                    "projectPath": project,
+                    "state": {
+                        DAG_STATE_KEY: {
+                            "dagRevision": 3,
+                            "maxParallelSlots": 4,
+                            "nodeIds": node_ids,
+                        }
+                    }
+                }),
+            ),
+        );
+
+        let routes = NativeRoutes::with_store(store.clone());
+
+        // Case A: active_node_ids populated -> 1 head get + 1 query_many(get) + 1 query_many(list) = 3 RPCs!
+        store.reset_counts();
+        let snap = load_snapshot(&routes, owner, project).await.unwrap();
+        let rpcs_with_node_ids = store.rpc_calls.load(Ordering::SeqCst);
+        assert!(
+            rpcs_with_node_ids <= 6,
+            "expected <= 6 RPCs for 35-doc snapshot, got {rpcs_with_node_ids}"
+        );
+        assert_eq!(rpcs_with_node_ids, 3);
+        assert_eq!(snap.head_revision, 9);
+        assert_eq!(snap.dag_revision, 3);
+        assert_eq!(snap.nodes, expected_nodes);
+        assert_eq!(snap.decisions, expected_decisions);
+        assert_eq!(snap.memos, expected_memos);
+        assert_eq!(snap.directives, expected_directives);
+        assert_eq!(snap.node_versions.get("node-19"), Some(&20));
+        assert_eq!(snap.decision_versions.len(), 5);
+        assert_eq!(snap.memo_versions.len(), 5);
+        assert_eq!(snap.directive_versions.len(), 5);
+
+        // Case B: empty active_node_ids -> 1 head get + 1 query_many(list include_value=true) = 2 RPCs!
+        store.heads.lock().unwrap().insert(
+            (owner, project.to_owned()),
+            (
+                10,
+                json!({
+                    "owner": owner,
+                    "projectPath": project,
+                    "state": {
+                        DAG_STATE_KEY: {
+                            "dagRevision": 3,
+                            "maxParallelSlots": 4,
+                            "nodeIds": [],
+                        }
+                    }
+                }),
+            ),
+        );
+        store.reset_counts();
+        let snap_full_scan = load_snapshot(&routes, owner, project).await.unwrap();
+        let rpcs_full_scan = store.rpc_calls.load(Ordering::SeqCst);
+        assert_eq!(rpcs_full_scan, 2);
+        assert_eq!(snap_full_scan.nodes, expected_nodes);
+        assert_eq!(snap_full_scan.decisions, expected_decisions);
+        assert_eq!(snap_full_scan.memos, expected_memos);
+        assert_eq!(snap_full_scan.directives, expected_directives);
+
+        // Case C: legacy server/mock that omits `value` in list -> falls back cleanly via batched query_many.
+        store.honor_include_value.store(false, Ordering::SeqCst);
+        store.reset_counts();
+        let snap_fallback = load_snapshot(&routes, owner, project).await.unwrap();
+        assert_eq!(snap_fallback.nodes, expected_nodes);
+        assert_eq!(snap_fallback.decisions, expected_decisions);
+        assert_eq!(snap_fallback.memos, expected_memos);
+        assert_eq!(snap_fallback.directives, expected_directives);
+        // 1 head + 1 query_many(list) + 4 fallback query_many(get) = 6 RPCs (zero N+1!)
+        assert_eq!(store.rpc_calls.load(Ordering::SeqCst), 6);
+
+        // Case D: pagination > PAGE_ROWS (70 directives) with include_value=true.
+        store.honor_include_value.store(true, Ordering::SeqCst);
+        for i in 5..70 {
+            let id = format!("dir:{i:032x}");
+            let dir = ScopedDirective {
+                directive_id: id.clone(),
+                owner_id: owner,
+                source_router_conv_id: "router-1".to_owned(),
+                source_turn_id: format!("turn-{i}"),
+                target_project_path: project.to_owned(),
+                clean_objective: format!("Directive {i}"),
+                constraints: Vec::new(),
+                origin_kind: DirectiveOriginKind::DirectProjectChat,
+                created_at_ms: 4_000 + i as i64,
+                revoked_at_ms: None,
+                revoke_reason: None,
+            };
+            store.docs.lock().unwrap().insert(
+                format!(
+                    "{}{}",
+                    document_key_prefix(owner, project, "scoped_directives"),
+                    id
+                ),
+                (4, serde_json::to_value(&dir).unwrap()),
+            );
+            expected_directives.insert(id, dir);
+        }
+        store.reset_counts();
+        let snap_paginated = load_snapshot(&routes, owner, project).await.unwrap();
+        assert_eq!(snap_paginated.directives, expected_directives);
+        // 1 head + 1 query_many(list first pages) + 1 follow-up list page for directives = 3 RPCs!
+        assert_eq!(store.rpc_calls.load(Ordering::SeqCst), 3);
     }
 }

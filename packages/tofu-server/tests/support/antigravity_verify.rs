@@ -98,8 +98,15 @@ done
     std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     let isolated_home = root.join("home");
     std::fs::create_dir_all(&isolated_home).unwrap();
-    let executable_path =
-        std::env::join_paths([tools, PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap();
+    let system_path = std::env::var_os("PATH").unwrap_or_default();
+    let executable_path = std::env::join_paths(std::iter::once(tools).chain(
+        std::env::split_paths(&system_path).filter(|dir| {
+            !dir.join("opencode").exists()
+                && !dir.join("agy").exists()
+                && !dir.join("antigravity").exists()
+        }),
+    ))
+    .unwrap();
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("HOME", &isolated_home)

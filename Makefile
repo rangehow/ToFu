@@ -50,18 +50,24 @@ deploy: ## Build frontend + incremental Rust binaries, publish, reload & smoke-t
 deploy-frontend: ## Rebuild & attest only the frontend bundle (no Rust compile, no downtime)
 	@bash scripts/deploy_local.sh --frontend-only
 
-build-native: ## Build all production Rust binaries into unified target/release/
+build-native: ## Build production Rust binaries into target/release/ with multicall hardlinks
 	$(CARGO) build --locked --release \
 		-p tofu-cli --bin tofu \
-		-p tofu-manager --bin tofu-manager \
 		-p tofu-db --bin tofu-db \
 		-p tofu-sql-authority --bin tofu-sql-authority \
-		-p tofu-core-rs --bin tofu-engine \
 		-p tofu-server --bin tofu-server \
-		-p tofu-mcp --bin tofu-mcp-host \
-		-p tofu-project --bin tofu-project-cli \
 		-p tofu-overleaf-mcp --bin tofu-overleaf-mcp \
 		-p tofu-node --bin tofu-node
+	@set -eu; \
+	dir="$${CARGO_TARGET_DIR:-target}/release"; \
+	for alias in tofu-engine tofu-mcp-host tofu-project-cli; do \
+		if [ ! "$$dir/tofu-server" -ef "$$dir/$$alias" ]; then \
+			ln -f "$$dir/tofu-server" "$$dir/$$alias.tmp.$$$$" && mv -f "$$dir/$$alias.tmp.$$$$" "$$dir/$$alias"; \
+		fi; \
+	done; \
+	if [ ! "$$dir/tofu" -ef "$$dir/tofu-manager" ]; then \
+		ln -f "$$dir/tofu" "$$dir/tofu-manager.tmp.$$$$" && mv -f "$$dir/tofu-manager.tmp.$$$$" "$$dir/tofu-manager"; \
+	fi
 
 build-dist: ## Build LTO-optimized multicall distribution binaries into target/dist/
 	$(CARGO) build --locked --profile dist \

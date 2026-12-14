@@ -92,10 +92,9 @@ fn sqlite_owned_bounded_conversation_diagnostic() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_owned_bounded_conversation_diagnostic() {
     let root = scratch("tofudb-bounded-conversation-diagnostic");
-    let connect = |daemon: &RunningServer, owner| {
+    let connect = |daemon: &NativeAuthority, owner| {
         let client = StorageV2Client::new(ClientConfig::new(
             "127.0.0.1",
             daemon.address.port(),

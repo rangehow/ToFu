@@ -714,6 +714,22 @@ fn apply_tunnel_proxy_env(cmd: &mut Command, proxy_url: Option<&str>) {
     }
 }
 
+fn normalize_tunnel_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("socks5://")
+    {
+        return Some(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("socks5h://") {
+        // Go's `net/http` proxy dialer (`cloudflared`) understands `socks5://`
+        // (and performs remote DNS resolution for SOCKS5 dialers) but rejects `socks5h://`.
+        return Some(format!("socks5://{rest}"));
+    }
+    None
+}
+
 fn resolve_outbound_proxy(config_dir: &Path) -> Option<String> {
     let saved = tofu_core_utils::server_config::read_saved(config_dir);
     if let Some(pool) = saved.get("proxy_pool").and_then(Value::as_array) {
@@ -728,14 +744,9 @@ fn resolve_outbound_proxy(config_dir: &Path) -> Option<String> {
             if let Some(url) = entry
                 .get("url")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| {
-                    s.starts_with("http://")
-                        || s.starts_with("https://")
-                        || s.starts_with("socks5://")
-                })
+                .and_then(normalize_tunnel_proxy_url)
             {
-                return Some(url.to_owned());
+                return Some(url);
             }
         }
     }
@@ -745,12 +756,9 @@ fn resolve_outbound_proxy(config_dir: &Path) -> Option<String> {
             .or_else(|| cfg.get("https_proxy"))
             .or_else(|| cfg.get("http_proxy"))
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| {
-                s.starts_with("http://") || s.starts_with("https://") || s.starts_with("socks5://")
-            })
+            .and_then(normalize_tunnel_proxy_url)
         {
-            return Some(url.to_owned());
+            return Some(url);
         }
     }
     None
@@ -1643,4 +1651,26 @@ async fn serve(
         path,
         request_id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_tunnel_proxy_url;
+
+    #[test]
+    fn tunnel_proxy_normalizes_socks5h_and_keeps_http_socks5() {
+        assert_eq!(
+            normalize_tunnel_proxy_url("  http://127.0.0.1:7890  ").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            normalize_tunnel_proxy_url("socks5h://127.0.0.1:7891").as_deref(),
+            Some("socks5://127.0.0.1:7891")
+        );
+        assert_eq!(
+            normalize_tunnel_proxy_url("socks5://127.0.0.1:7891").as_deref(),
+            Some("socks5://127.0.0.1:7891")
+        );
+        assert_eq!(normalize_tunnel_proxy_url("ftp://127.0.0.1:21"), None);
+    }
 }

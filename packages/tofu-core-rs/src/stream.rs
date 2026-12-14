@@ -215,6 +215,17 @@ impl StreamParser {
         &self.accumulator.thinking
     }
 
+    /// Any provider-reported usage already observed mid-stream (e.g. Anthropic
+    /// `message_start` input/cache counts or Gemini `usageMetadata`).
+    pub fn partial_usage(&self) -> Option<Value> {
+        self.accumulator
+            .usage
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .map(Value::Object)
+    }
+
     /// Feed a newly arrived byte slice, emitting ready deltas immediately.
     pub fn feed(
         &mut self,
@@ -368,6 +379,11 @@ impl StreamParser {
             self.emitted_content_len = self.accumulator.content.len();
             on_delta(IncrementalDelta::Text(delta));
         }
+        if self.accumulator.tool_calls.is_empty()
+            || self.emitted_tool_slots.len() >= self.accumulator.tool_calls.len()
+        {
+            return;
+        }
         let max_slot = self.accumulator.tool_calls.keys().next_back().copied();
         let saw_finish = self.accumulator.saw_finish_reason;
         let ready: Vec<(usize, String, String, String)> = self
@@ -386,14 +402,23 @@ impl StreamParser {
                 {
                     return None;
                 }
-                let raw_args = slot_str(slot, "arguments");
                 let closed_by_translator = self.accumulator.is_tool_slot_closed(idx);
                 let closed_by_next_or_finish =
                     closed_by_translator || max_slot.is_some_and(|max| max > idx) || saw_finish;
-                let complete_json_object = !raw_args.is_empty()
-                    && serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object());
-                if !closed_by_next_or_finish && !complete_json_object {
-                    return None;
+                let raw_args = slot_str(slot, "arguments");
+                if !closed_by_next_or_finish {
+                    let maybe_complete = self
+                        .accumulator
+                        .tool_arg_scanners
+                        .get(&idx)
+                        .is_some_and(JsonObjectScanner::maybe_complete_object);
+                    let complete_json_object = maybe_complete
+                        && !raw_args.is_empty()
+                        && serde_json::from_str::<Value>(raw_args)
+                            .is_ok_and(|value| value.is_object());
+                    if !complete_json_object {
+                        return None;
+                    }
                 }
                 let arguments = if py::strip(raw_args).is_empty() {
                     "{}".to_owned()
@@ -469,6 +494,85 @@ fn set_function(slot: &mut Map<String, Value>, field: &str, value: String) {
     }
 }
 
+fn append_function_arguments(slot: &mut Map<String, Value>, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Some(function) = slot.get_mut("function").and_then(Value::as_object_mut) {
+        if let Some(Value::String(existing)) = function.get_mut("arguments") {
+            existing.push_str(delta);
+            return;
+        }
+        function.insert("arguments".into(), Value::String(delta.to_owned()));
+    }
+}
+
+/// O(delta) incremental structural scanner for a streaming top-level JSON
+/// object. Sound necessary condition: only returns `true` once the top-level
+/// `{ ... }` brace depth returns to zero outside a JSON string with no
+/// non-whitespace prefix or trailing tokens, preventing O(N²) full re-parses
+/// on partial tool-call argument chunks.
+#[derive(Default, Clone, Copy)]
+struct JsonObjectScanner {
+    in_string: bool,
+    escaped: bool,
+    brace_depth: usize,
+    saw_open_brace: bool,
+    invalid_prefix: bool,
+    trailing_after_close: bool,
+}
+
+impl JsonObjectScanner {
+    fn feed(&mut self, delta: &str) {
+        if self.invalid_prefix || self.trailing_after_close {
+            return;
+        }
+        for b in delta.bytes() {
+            if !self.saw_open_brace {
+                match b {
+                    b' ' | b'\t' | b'\n' | b'\r' => continue,
+                    b'{' => {
+                        self.saw_open_brace = true;
+                        self.brace_depth = 1;
+                    }
+                    _ => {
+                        self.invalid_prefix = true;
+                        return;
+                    }
+                }
+            } else if self.brace_depth == 0 {
+                if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    self.trailing_after_close = true;
+                    return;
+                }
+            } else if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => self.in_string = true,
+                    b'{' => self.brace_depth += 1,
+                    b'}' => self.brace_depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn maybe_complete_object(&self) -> bool {
+        self.saw_open_brace
+            && !self.invalid_prefix
+            && !self.trailing_after_close
+            && !self.in_string
+            && self.brace_depth == 0
+    }
+}
+
 /// `is_gateway_limit_response` for a tool-call-free body.
 fn is_gateway_limit_response(content: &str, finish_reason: Option<&str>) -> bool {
     if finish_reason != Some("stop") {
@@ -495,6 +599,7 @@ struct Accumulator {
     signature: String,
     redacted_thinking: String,
     tool_calls: BTreeMap<usize, Map<String, Value>>,
+    tool_arg_scanners: HashMap<usize, JsonObjectScanner>,
     finish_reason: Option<String>,
     usage: Option<Map<String, Value>>,
     saw_done: bool,
@@ -522,6 +627,7 @@ impl Accumulator {
             signature: String::new(),
             redacted_thinking: String::new(),
             tool_calls: BTreeMap::new(),
+            tool_arg_scanners: HashMap::new(),
             finish_reason: None,
             usage: None,
             saw_done: false,
@@ -799,15 +905,15 @@ impl Accumulator {
             return Ok(());
         };
         let incoming_id = match call.get("id") {
-            None | Some(Value::Null) => String::new(),
+            None | Some(Value::Null) => "",
             Some(Value::String(id)) if py::char_len(id) > MAX_TOOL_CALL_ID_CHARS => {
                 self.malformed += 1;
-                String::new()
+                ""
             }
-            Some(Value::String(id)) => id.clone(),
+            Some(Value::String(id)) => id.as_str(),
             Some(_) => {
                 self.malformed += 1;
-                String::new()
+                ""
             }
         };
         let empty = Map::new();
@@ -824,16 +930,16 @@ impl Accumulator {
             self.malformed += 1;
         }
         let name = match function.get("name") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(name)) => name.clone(),
+            None | Some(Value::Null) => "",
+            Some(Value::String(name)) => name.as_str(),
             Some(_) => {
                 self.malformed += 1;
-                String::new()
+                ""
             }
         };
         let arguments = match function.get("arguments") {
             None | Some(Value::Null) => None,
-            Some(Value::String(arguments)) => Some(arguments.clone()),
+            Some(Value::String(arguments)) => Some(arguments.as_str()),
             Some(_) => {
                 self.malformed += 1;
                 None
@@ -916,7 +1022,8 @@ impl Accumulator {
             if let Some(upstream) = upstream {
                 self.tc_index_map.insert(upstream, idx);
             }
-            self.tool_calls.insert(idx, new_slot(&incoming_id, ""));
+            self.tool_calls.insert(idx, new_slot(incoming_id, ""));
+            self.tool_arg_scanners.remove(&idx);
             slot_id_before.clear();
         } else if !incoming_id.is_empty() {
             self.tool_calls
@@ -942,21 +1049,18 @@ impl Accumulator {
                 set_function(
                     self.tool_calls.get_mut(&idx).expect("slot exists"),
                     "name",
-                    name,
+                    name.to_owned(),
                 );
             } else if previous == name && !new_id {
                 let accumulated = slot_str(&self.tool_calls[&idx], "arguments");
-                if arguments
-                    .as_deref()
-                    .is_some_and(|args| !args.is_empty() && args == accumulated)
-                {
+                if arguments.is_some_and(|args| !args.is_empty() && args == accumulated) {
                     ignore_reissued_arguments = true;
                 }
-            } else if !new_id && self.is_name_fragment(&incoming_id, idx) {
+            } else if !new_id && self.is_name_fragment(incoming_id, idx) {
                 set_function(
                     self.tool_calls.get_mut(&idx).expect("slot exists"),
                     "name",
-                    previous + &name,
+                    previous + name,
                 );
             } else {
                 let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
@@ -970,7 +1074,7 @@ impl Accumulator {
                 if let Some(upstream) = upstream {
                     self.tc_index_map.insert(upstream, idx);
                 }
-                let mut fresh = new_slot(&incoming_id, &name);
+                let mut fresh = new_slot(incoming_id, name);
                 if let Some(extra) = extra_content {
                     fresh.insert("extra_content".into(), extra.clone());
                 }
@@ -978,12 +1082,16 @@ impl Accumulator {
                     fresh.insert("caller".into(), caller.clone());
                 }
                 self.tool_calls.insert(idx, fresh);
+                self.tool_arg_scanners.remove(&idx);
             }
         }
         if let Some(arguments) = arguments.filter(|_| !ignore_reissued_arguments) {
             let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
-            let joined = format!("{}{arguments}", slot_str(slot, "arguments"));
-            set_function(slot, "arguments", joined);
+            append_function_arguments(slot, arguments);
+            self.tool_arg_scanners
+                .entry(idx)
+                .or_default()
+                .feed(arguments);
         }
         Ok(())
     }
@@ -1125,10 +1233,11 @@ impl Accumulator {
         if !self.redacted_thinking.is_empty() {
             message.insert("redacted_thinking".into(), json!(self.redacted_thinking));
         }
-        if tool_calls.is_empty() {
+        let has_tool_calls = !tool_calls.is_empty();
+        if !has_tool_calls {
             message.insert("content".into(), json!(self.content));
         } else {
-            message.insert("tool_calls".into(), Value::Array(tool_calls.clone()));
+            message.insert("tool_calls".into(), Value::Array(tool_calls));
             if !self.content.is_empty() {
                 message.insert("content".into(), json!(self.content));
             }
@@ -1141,12 +1250,12 @@ impl Accumulator {
         let empty_response = self.saw_finish_reason
             && finish == Some("stop")
             && py::strip(&self.content).is_empty()
-            && tool_calls.is_empty();
+            && !has_tool_calls;
         let gateway_limit = self.saw_finish_reason
-            && tool_calls.is_empty()
+            && !has_tool_calls
             && is_gateway_limit_response(&self.content, finish);
         let tool_payload_missing = matches!(finish, Some("tool_calls" | "tool_use"))
-            && tool_calls.is_empty()
+            && !has_tool_calls
             && self.chunk_count > 0;
         let state = if self.malformed > 0 {
             "malformed_stream"

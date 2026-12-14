@@ -314,6 +314,7 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
     assert!(!forced_full.build.frontend);
     assert!(forced_full.build.all_rust());
     let args = forced_full.build.cargo_build_args();
+    assert!(forced_full.build.uses_multicall_engine());
     assert_eq!(
         args,
         vec![
@@ -326,17 +327,32 @@ fn build_selection_modes_and_remaining_ship_plan_branches() {
             "--bin",
             "tofu-server",
             "-p",
+            "tofu-sql-authority",
+            "--bin",
+            "tofu-sql-authority",
+            "-p",
+            "tofu-manager",
+            "--bin",
+            "tofu-manager",
+        ]
+    );
+    // Standalone engine-only selection still builds `tofu-engine` directly.
+    let engine_only = BuildSelection {
+        engine: true,
+        ..Default::default()
+    };
+    assert!(!engine_only.uses_multicall_engine());
+    assert_eq!(
+        engine_only.cargo_build_args(),
+        vec![
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "-p",
             "tofu-core-rs",
             "--bin",
             "tofu-engine",
-            "-p",
-            "tofu-sql-authority",
-            "--bin",
-            "tofu-sql-authority",
-            "-p",
-            "tofu-manager",
-            "--bin",
-            "tofu-manager",
         ]
     );
 

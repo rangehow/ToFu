@@ -291,15 +291,40 @@ pub(super) fn decode_sq8_params(bytes: &[u8]) -> Result<Sq8Params, IndexError> {
 }
 
 pub(crate) fn decode_fp32_slice_into(bytes: &[u8], out: &mut Vec<f32>) -> Result<(), IndexError> {
+    let prev_len = out.len();
     out.reserve(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if !v.is_finite() {
-            return Err(IndexError::Codec(
-                "corrupted non-finite f32 in stored vector".to_string(),
-            ));
-        }
+    let chunks = bytes.chunks_exact(32);
+    let rem = chunks.remainder();
+    let mut any_non_finite = false;
+    for cb in chunks {
+        let v0 = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        let v1 = f32::from_le_bytes([cb[4], cb[5], cb[6], cb[7]]);
+        let v2 = f32::from_le_bytes([cb[8], cb[9], cb[10], cb[11]]);
+        let v3 = f32::from_le_bytes([cb[12], cb[13], cb[14], cb[15]]);
+        let v4 = f32::from_le_bytes([cb[16], cb[17], cb[18], cb[19]]);
+        let v5 = f32::from_le_bytes([cb[20], cb[21], cb[22], cb[23]]);
+        let v6 = f32::from_le_bytes([cb[24], cb[25], cb[26], cb[27]]);
+        let v7 = f32::from_le_bytes([cb[28], cb[29], cb[30], cb[31]]);
+        any_non_finite |= !(v0.is_finite()
+            & v1.is_finite()
+            & v2.is_finite()
+            & v3.is_finite()
+            & v4.is_finite()
+            & v5.is_finite()
+            & v6.is_finite()
+            & v7.is_finite());
+        out.extend_from_slice(&[v0, v1, v2, v3, v4, v5, v6, v7]);
+    }
+    for cb in rem.chunks_exact(4) {
+        let v = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        any_non_finite |= !v.is_finite();
         out.push(v);
+    }
+    if any_non_finite {
+        out.truncate(prev_len);
+        return Err(IndexError::Codec(
+            "corrupted non-finite f32 in stored vector".to_string(),
+        ));
     }
     Ok(())
 }

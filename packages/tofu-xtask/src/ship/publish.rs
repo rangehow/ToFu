@@ -372,6 +372,18 @@ pub(super) fn build_and_activate_release(
         .to_owned();
 
     let release_dir = target_dir(root).join("release");
+    if plan.build.uses_multicall_engine() {
+        let server_path = release_dir.join("tofu-server");
+        let engine_path = release_dir.join("tofu-engine");
+        let tmp_link =
+            release_dir.join(format!(".tofu-engine.multicall-tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_link);
+        fs::hard_link(&server_path, &tmp_link)
+            .or_else(|_| fs::copy(&server_path, &tmp_link).map(|_| ()))
+            .map_err(|e| format!("hardlink multicall tofu-engine -> tofu-server: {e}"))?;
+        fs::rename(&tmp_link, &engine_path)
+            .map_err(|e| format!("publish multicall tofu-engine: {e}"))?;
+    }
     let prev_slot = fs::canonicalize(root.join("data/releases/current")).ok();
     let pick_bin = |built: bool, target_name: &str, slot_name: &str| -> Result<PathBuf, String> {
         if built {

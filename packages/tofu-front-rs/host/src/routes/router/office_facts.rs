@@ -113,25 +113,35 @@ pub(super) async fn read_office_facts(
                 }
             }
         }
-        let project_results = join_all(available_bindings.into_iter().map(|binding| async move {
-            let (head_res, report_res, assignments_res) = tokio::join!(
-                crate::routes::projects::read_progress_head(
-                    routes,
-                    owner_id,
-                    &binding.project_path,
-                    &binding.conversation_id,
-                    binding.revision,
-                ),
-                crate::routes::projects::coordinator_report_metadata(routes, owner_id, &binding),
-                read_project_dispatch_assignments_for_office(
-                    routes,
-                    owner_id,
-                    &binding.project_path,
-                ),
-            );
-            (binding, head_res, report_res, assignments_res)
-        }))
-        .await;
+        let project_paths: Vec<String> = available_bindings
+            .iter()
+            .map(|binding| binding.project_path.clone())
+            .collect();
+        let (heads_and_reports, batched_assignments) = tokio::join!(
+            join_all(available_bindings.into_iter().map(|binding| async move {
+                let (head_res, report_res) = tokio::join!(
+                    crate::routes::projects::read_progress_head(
+                        routes,
+                        owner_id,
+                        &binding.project_path,
+                        &binding.conversation_id,
+                        binding.revision,
+                    ),
+                    crate::routes::projects::coordinator_report_metadata(
+                        routes, owner_id, &binding,
+                    ),
+                );
+                (binding, head_res, report_res)
+            })),
+            read_project_dispatch_assignments_for_office_batch(routes, owner_id, &project_paths),
+        );
+        let project_results: Vec<_> = heads_and_reports
+            .into_iter()
+            .zip(batched_assignments)
+            .map(|((binding, head_res, report_res), assignments_res)| {
+                (binding, head_res, report_res, assignments_res)
+            })
+            .collect();
         Ok::<_, RouteStorageError>((wd_conv, unavailable_convs, had_binding_err, project_results))
     };
 

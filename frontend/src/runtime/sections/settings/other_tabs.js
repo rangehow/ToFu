@@ -581,7 +581,7 @@ function _proxyPoolTest(btn) {
           .replace('{label}', r.label || r.target)
           .replace('{code}', String(r.status));
       }
-      if (r.verdict === 'proxy_auth') {
+      if (r.verdict === 'proxy_auth' || r.verdict === 'proxy_auth_required') {
         return (t('settings.proxyTestAuthTpl') || '{label} 代理认证失败（凭证失效或已过期）')
           .replace('{label}', r.label || r.target);
       }
@@ -592,8 +592,9 @@ function _proxyPoolTest(btn) {
   }).catch(function (e) {
     btn.disabled = false;
     result.className = 'pp-result err';
-    result.textContent = ((e && e.body && e.body.error) || (e && e.message) ||
-      (t('settings.proxyTestFail') || '测试失败'));
+    result.textContent = ((e && e.body && (e.body.detail || e.body.error || e.body.title))
+      || (e && e.message)
+      || (t('settings.proxyTestFail') || '测试失败'));
   });
 }
 

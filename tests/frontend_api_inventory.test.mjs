@@ -202,15 +202,33 @@ test('imported forwarders resolve by symbol without confusing same-named functio
 });
 
 
+const GIT_OVERRIDE_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+  'GIT_SUPER_PREFIX',
+];
+
+function cleanGitEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of GIT_OVERRIDE_ENV_KEYS) delete env[key];
+  return env;
+}
+
 test('source census includes new clients and ignores deleted and generated runtime files', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tofu-api-census-'));
   try {
     const sourceRoot = path.join(root, 'frontend/src/api');
     fs.mkdirSync(sourceRoot, { recursive: true });
-    execFileSync('git', ['init', '-q'], {cwd: root});
+    const gitEnv = cleanGitEnv();
+    execFileSync('git', ['init', '-q'], { cwd: root, env: gitEnv });
     fs.writeFileSync(path.join(sourceRoot, 'deleted.ts'), "request('/api/v4/deleted');");
     fs.writeFileSync(path.join(sourceRoot, 'retained.ts'), "request('/api/v4/retained');");
-    execFileSync('git', ['add', '.'], {cwd: root});
+    execFileSync('git', ['add', '.'], { cwd: root, env: gitEnv });
     fs.unlinkSync(path.join(sourceRoot, 'deleted.ts'));
     fs.writeFileSync(path.join(sourceRoot, 'new.ts'), "request('/api/v4/new');");
     fs.writeFileSync(path.join(sourceRoot, 'composed.generated.js'), "request('/api/v4/ignored');");
@@ -223,6 +241,55 @@ test('source census includes new clients and ignores deleted and generated runti
     ]);
   } finally {
     fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('source census stays isolated when GIT_DIR and GIT_WORK_TREE point to an external canary repo', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tofu-api-census-canary-'));
+  const saved = Object.fromEntries(GIT_OVERRIDE_ENV_KEYS.map((k) => [k, process.env[k]]));
+  try {
+    const canary = path.join(scratch, 'canary');
+    const fixture = path.join(scratch, 'fixture');
+    fs.mkdirSync(canary, { recursive: true });
+    fs.mkdirSync(path.join(fixture, 'frontend/src/api'), { recursive: true });
+    const gitEnv = cleanGitEnv();
+    execFileSync('git', ['init', '-q'], { cwd: canary, env: gitEnv });
+    fs.writeFileSync(path.join(canary, 'canary.txt'), 'canary base\n');
+    execFileSync('git', ['add', '.'], { cwd: canary, env: gitEnv });
+    execFileSync(
+      'git',
+      ['-c', 'user.email=canary@example.invalid', '-c', 'user.name=Canary', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'canary base'],
+      { cwd: canary, env: gitEnv },
+    );
+    fs.writeFileSync(path.join(canary, 'dirty.txt'), 'uncommitted canary edit\n');
+    const canaryHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: canary, env: gitEnv, encoding: 'utf8' }).trim();
+    const canaryStatusBefore = execFileSync('git', ['status', '--porcelain'], { cwd: canary, env: gitEnv, encoding: 'utf8' });
+
+    // Poison process.env with all Git repository override variables pointing at canary.
+    process.env.GIT_DIR = path.join(canary, '.git');
+    process.env.GIT_WORK_TREE = canary;
+    process.env.GIT_INDEX_FILE = path.join(canary, '.git/index');
+    process.env.GIT_COMMON_DIR = path.join(canary, '.git');
+    process.env.GIT_OBJECT_DIRECTORY = path.join(canary, '.git/objects');
+    process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(canary, '.git/objects');
+
+    const isolatedEnv = cleanGitEnv();
+    execFileSync('git', ['init', '-q'], { cwd: fixture, env: isolatedEnv });
+    fs.writeFileSync(path.join(fixture, 'frontend/src/api/isolated.ts'), "request('/api/v4/isolated');");
+    execFileSync('git', ['add', '.'], { cwd: fixture, env: isolatedEnv });
+    const sources = collectApiSources(fixture);
+    assert.deepEqual(Object.keys(sources), ['frontend/src/api/isolated.ts']);
+
+    const canaryHeadAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: canary, env: gitEnv, encoding: 'utf8' }).trim();
+    const canaryStatusAfter = execFileSync('git', ['status', '--porcelain'], { cwd: canary, env: gitEnv, encoding: 'utf8' });
+    assert.equal(canaryHeadAfter, canaryHeadBefore);
+    assert.equal(canaryStatusAfter, canaryStatusBefore);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
 

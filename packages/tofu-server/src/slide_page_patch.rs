@@ -305,3 +305,353 @@ fn snapshot_deck(deck: &Path, sources: &[PathBuf], page: u32) -> io::Result<()> 
     }
     write_synced(&index, &serde_json::to_vec(&entries)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn build_valid_deck(root: &Path, owner_user_id: i64, state: &str) -> PathBuf {
+        let workdir = root.join("jobs").join("deck-job");
+        let deck = workdir.join("deck");
+        fs::create_dir_all(deck.join("pages")).unwrap();
+        fs::write(
+            workdir.join("job.json"),
+            json!({"user_id": owner_user_id, "state": state}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            deck.join("deck.pptd"),
+            "version: v2\nsize: [920, 520]\npages:\n  - pages/01.page\n",
+        )
+        .unwrap();
+        fs::write(
+            deck.join("pages/01.page"),
+            concat!(
+                "elements:\n",
+                "  - elementId: heading\n",
+                "    elementType: text\n",
+                "    bounds: [20, 30, 500, 80]\n",
+                "    content:\n",
+                "      text: \"<p>Quarterly report</p>\"\n",
+                "      fontSize: 34\n",
+                "      color: \"#314258\"\n",
+            ),
+        )
+        .unwrap();
+        workdir
+    }
+
+    fn patch_request(
+        workdir: PathBuf,
+        project_root: PathBuf,
+        owner: i64,
+        page: u32,
+        ops: Value,
+    ) -> PagePatch {
+        PagePatch {
+            workdir,
+            project_root,
+            owner_user_id: owner,
+            page,
+            operations: ops.as_array().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn minimal_zip_with_entry(entry_name: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let name = entry_name.as_bytes();
+        let crc = crc32_ieee(data);
+        let len = data.len() as u32;
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name);
+        let cd_size = (out.len() as u32) - cd_offset;
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn apply_enforces_path_confinement_owner_isolation_and_running_job_guard() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let isolated_project = root.path().join("no-browser");
+        fs::create_dir_all(&isolated_project).unwrap();
+
+        // Missing deck directory -> PermissionDenied.
+        let empty_job = root.path().join("jobs/empty");
+        fs::create_dir_all(&empty_job).unwrap();
+        let err = apply(patch_request(
+            empty_job,
+            isolated_project.clone(),
+            7,
+            1,
+            json!([]),
+        ))
+        .expect_err("missing deck refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Symlinked deck escaping workdir -> PermissionDenied.
+        let outside = root.path().join("outside-deck");
+        fs::create_dir_all(&outside).unwrap();
+        let escaped_job = root.path().join("jobs/escaped");
+        fs::create_dir_all(&escaped_job).unwrap();
+        symlink(&outside, escaped_job.join("deck")).unwrap();
+        let err = apply(patch_request(
+            escaped_job,
+            isolated_project.clone(),
+            7,
+            1,
+            json!([]),
+        ))
+        .expect_err("symlinked deck escaping workdir refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Wrong owner -> PermissionDenied.
+        let workdir = build_valid_deck(root.path(), 7, "succeeded");
+        let err = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            8,
+            1,
+            json!([]),
+        ))
+        .expect_err("foreign owner refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Running job -> PermissionDenied.
+        fs::write(
+            workdir.join("job.json"),
+            r#"{"user_id":7,"state":"running"}"#,
+        )
+        .unwrap();
+        let err = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            1,
+            json!([]),
+        ))
+        .expect_err("running job refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Symlinked job.json -> PermissionDenied.
+        let real_job = root.path().join("real-job.json");
+        fs::write(&real_job, r#"{"user_id":7,"state":"succeeded"}"#).unwrap();
+        fs::remove_file(workdir.join("job.json")).unwrap();
+        symlink(&real_job, workdir.join("job.json")).unwrap();
+        let err = apply(patch_request(workdir, isolated_project, 7, 1, json!([])))
+            .expect_err("symlinked job.json refused");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn apply_rejects_bad_pages_ops_repeated_sources_embedded_fonts_and_preserves_live_deck() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let isolated_project = root.path().join("no-browser");
+        fs::create_dir_all(&isolated_project).unwrap();
+        let workdir = build_valid_deck(root.path(), 7, "succeeded");
+        let live_page = workdir.join("deck/pages/01.page");
+        let original_bytes = fs::read(&live_page).unwrap();
+
+        // Page 0 -> InvalidInput.
+        let err = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            0,
+            json!([]),
+        ))
+        .expect_err("page 0 refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Page out of bounds -> ok: false without mutating deck.
+        let res = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            9,
+            json!([]),
+        ))
+        .expect("out of range returns typed rejection");
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["errors"][0], "page is outside the presentation");
+
+        // Invalid patch operation targeting unknown element -> ok: false.
+        let res = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            1,
+            json!([{"op": "set_text", "target": "no-such-element", "text": "x"}]),
+        ))
+        .expect("unknown target returns ok: false");
+        assert_eq!(res["ok"], false);
+        assert!(!res["errors"].as_array().unwrap().is_empty());
+
+        // Repeated page sources in deck.pptd -> ok: false.
+        fs::write(
+            workdir.join("deck/deck.pptd"),
+            "version: v2\nsize: [920, 520]\npages:\n  - pages/01.page\n  - pages/01.page\n",
+        )
+        .unwrap();
+        let res = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            1,
+            json!([{"op": "set_text", "target": "heading", "text": "Updated"}]),
+        ))
+        .expect("repeated sources rejected cleanly");
+        assert_eq!(res["ok"], false);
+        assert_eq!(
+            res["errors"][0],
+            "presentation contains repeated page sources"
+        );
+        fs::write(
+            workdir.join("deck/deck.pptd"),
+            "version: v2\nsize: [920, 520]\npages:\n  - pages/01.page\n",
+        )
+        .unwrap();
+
+        // Embedded font inside existing deck.pptx -> ok: false.
+        let font_pptx = minimal_zip_with_entry("ppt/fonts/custom.fntdata", b"font-bytes");
+        fs::write(workdir.join("deck/deck.pptx"), font_pptx).unwrap();
+        let res = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            1,
+            json!([{"op": "set_text", "target": "heading", "text": "Updated"}]),
+        ))
+        .expect("embedded font pptx rejected cleanly");
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["errors"][0], "this edit needs embedded font export");
+
+        // Multiple .pptx files -> ok: false.
+        fs::write(workdir.join("deck/extra.pptx"), b"extra").unwrap();
+        let res = apply(patch_request(
+            workdir.clone(),
+            isolated_project.clone(),
+            7,
+            1,
+            json!([{"op": "set_text", "target": "heading", "text": "Updated"}]),
+        ))
+        .expect("ambiguous pptx files rejected cleanly");
+        assert_eq!(res["ok"], false);
+        assert_eq!(
+            res["errors"][0],
+            "this deck requires a different editable PPTX export"
+        );
+        fs::remove_file(workdir.join("deck/extra.pptx")).unwrap();
+        fs::remove_file(workdir.join("deck/deck.pptx")).unwrap();
+
+        // Live deck bytes remain 100% untouched across every failed transaction!
+        assert_eq!(fs::read(&live_page).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn clone_deck_and_snapshot_deck_enforce_symlink_safety_and_version_pruning() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("src-deck");
+        fs::create_dir_all(src.join("pages")).unwrap();
+        let manifest = src.join("deck.pptd");
+        let page = src.join("pages/01.page");
+        fs::write(&manifest, "version: v2\n").unwrap();
+        fs::write(&page, "elements: []\n").unwrap();
+
+        // clone_deck copies tree and hard-links regular files.
+        let dst = root.path().join("cloned-deck");
+        clone_deck(&src, &dst).expect("clone succeeds");
+        assert_eq!(
+            fs::read_to_string(dst.join("deck.pptd")).unwrap(),
+            "version: v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("pages/01.page")).unwrap(),
+            "elements: []\n"
+        );
+        assert_eq!(editable_pptx(&dst).unwrap(), Some(dst.join("deck.pptx")));
+        sync_directories(&dst).expect("sync_directories succeeds");
+
+        // Symlink inside source deck is rejected with InvalidData.
+        symlink(&manifest, src.join("bad-link")).unwrap();
+        let bad_dst = root.path().join("cloned-bad");
+        let err = clone_deck(&src, &bad_dst).expect_err("symlink inside deck rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // snapshot_deck records versions and prunes oldest snapshots beyond MAX_DECK_VERSIONS (12).
+        let sources = vec![dst.join("deck.pptd"), dst.join("pages/01.page")];
+        for step in 1..=(MAX_DECK_VERSIONS + 2) {
+            snapshot_deck(&dst, &sources, step as u32).expect("snapshot recorded");
+        }
+        let versions_dir = dst.join(".versions");
+        let entries: Vec<Value> =
+            serde_json::from_slice(&fs::read(versions_dir.join("versions.json")).unwrap()).unwrap();
+        assert_eq!(entries.len(), MAX_DECK_VERSIONS);
+        assert_eq!(entries.first().unwrap()["version"], 3);
+        assert_eq!(
+            entries.last().unwrap()["version"],
+            (MAX_DECK_VERSIONS + 2) as u64
+        );
+        assert!(!versions_dir.join("1").exists());
+        assert!(!versions_dir.join("2").exists());
+        assert!(versions_dir.join("3/pages/01.page").is_file());
+        assert!(versions_dir
+            .join(format!("{}/deck.pptd", MAX_DECK_VERSIONS + 2))
+            .is_file());
+    }
+}

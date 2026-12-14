@@ -39,6 +39,8 @@
 //!   key/neighbor scratch buffers and scores raw KV byte slices directly with 8-way unrolled
 //!   auto-SIMD kernels (`dot(q, min + scale * u8) = min * sum(q) + scale * dot(q, u8)`).
 
+mod batch;
+mod batch_state;
 mod distance;
 mod hnsw;
 mod index;

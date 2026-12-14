@@ -162,6 +162,19 @@ pub struct WorkingFactInput {
     pub(crate) requires_confirmation: bool,
 }
 
+/// Compact append-only tail notice emitted when an MCP server's tool catalog
+/// changes mid-turn (`notifications/tools/list_changed`). Appended strictly at
+/// the tail of the message list so the Round-0 system prompt and Round-0 wire
+/// `tools` array prefix remain 100% byte-identical for LLM KV caches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCatalogTailNotice {
+    pub generation: u64,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+    pub text: String,
+}
+
 pub trait ToolPort: Send + Sync {
     /// Plan Mode rejects provider tool output before tool announcement or entry.
     fn planner_text_only(&self) -> bool {
@@ -340,6 +353,13 @@ pub trait ToolPort: Send + Sync {
     /// the images (compatible with OpenAI Chat / OpenCode Go / Responses / Anthropic / Gemini).
     fn drain_pending_tool_images(&self) -> Vec<(String, super::types::MessageImage)> {
         Vec::new()
+    }
+
+    /// Drain any mid-turn MCP tool catalog delta (`notifications/tools/list_changed`)
+    /// observed since the previous round. Returning `Some` appends a compact
+    /// tail notice without mutating the Round-0 system prompt or wire `tools` prefix.
+    fn drain_mcp_catalog_delta(&self) -> Option<McpCatalogTailNotice> {
+        None
     }
 
     /// Notify the tool host that conversation context has been compacted (epoch

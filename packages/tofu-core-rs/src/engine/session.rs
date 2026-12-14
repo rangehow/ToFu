@@ -429,6 +429,11 @@ impl Loop<'_> {
                 Ok(steered) => canonical_text_retry &= !steered,
                 Err(error) => return self.settle_storage_failure(&error),
             }
+            if round > 1 {
+                if let Err(error) = self.inject_mcp_catalog_delta(round) {
+                    return self.settle_storage_failure(&error);
+                }
+            }
             let mut compacted = false;
             if self.runtime.ledger.is_some() {
                 if let Some(budget_cfg) = self.runtime.context_budget.as_ref() {
@@ -717,6 +722,28 @@ impl Loop<'_> {
             )?;
         }
         Ok(steered)
+    }
+
+    fn inject_mcp_catalog_delta(&mut self, round: u32) -> Result<(), StoreError> {
+        let Some(delta) = self.ports.tools.drain_mcp_catalog_delta() else {
+            return Ok(());
+        };
+        let before = self.history.len();
+        self.history.push(std::sync::Arc::new(Message {
+            role: Role::User,
+            content: delta.text,
+            is_meta: true,
+            ..Message::default()
+        }));
+        self.request_messages = None;
+        self.append_ledger_delta_tagged(
+            before,
+            &format!(
+                "{}:{round}:mcp_catalog:{}",
+                self.config.attempt_id, delta.generation
+            ),
+        )?;
+        Ok(())
     }
 
     fn ledger_frame(&self) -> Option<LedgerFrame> {

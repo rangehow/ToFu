@@ -130,7 +130,7 @@ pub(in super::super) fn try_compile_research_record_put(
             ) =>
         {
             use tofu_contracts::research_discovery_birth::{self as birth, BirthRequest};
-            let logical_key = required_text(&payload, "key", 512)?;
+            let logical_key = required_text(payload, "key", 512)?;
             let task =
                 tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
                     .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
@@ -177,7 +177,7 @@ pub(in super::super) fn try_compile_research_record_put(
             if payload.get("expected_version").and_then(Value::as_str)
                 == Some(tofu_contracts::research_survey_map::PROTOCOL) =>
         {
-            let logical_key = required_text(&payload, "key", 512)?;
+            let logical_key = required_text(payload, "key", 512)?;
             let task =
                 tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
                     .filter(|task| task.starts_with("research-"))
@@ -218,7 +218,7 @@ pub(in super::super) fn try_compile_research_record_put(
                 == Some(tofu_contracts::research_review_dispatch::protocol()) =>
         {
             use tofu_contracts::research_review_dispatch::{scoped_task, DispatchCommand};
-            let logical_key = required_text(&payload, "key", 512)?;
+            let logical_key = required_text(payload, "key", 512)?;
             let task = scoped_task(owner_user_id, logical_key)
                 .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
             if namespace != tofu_contracts::research_discovery::RUNS
@@ -253,7 +253,7 @@ pub(in super::super) fn try_compile_research_record_put(
                 == Some(tofu_contracts::research_ideate::PROTOCOL) =>
         {
             use tofu_contracts::research_ideate::DispatchCommand;
-            let logical_key = required_text(&payload, "key", 512)?;
+            let logical_key = required_text(payload, "key", 512)?;
             let task =
                 tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
                     .filter(|task| task.starts_with("research-"))
@@ -293,7 +293,7 @@ pub(in super::super) fn try_compile_research_record_put(
             if payload.get("expected_version").and_then(Value::as_str)
                 == Some(tofu_contracts::research_discovery_birth::SEEDS_PROTOCOL) =>
         {
-            let logical_key = required_text(&payload, "key", 512)?;
+            let logical_key = required_text(payload, "key", 512)?;
             let task =
                 tofu_contracts::research_review_dispatch::scoped_task(owner_user_id, logical_key)
                     .filter(|task| task.starts_with("research-"))

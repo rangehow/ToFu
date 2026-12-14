@@ -316,7 +316,7 @@ pub(super) fn build_and_activate_release(
         let rs_out = Command::new("cargo")
             .args(&cargo_args)
             .current_dir(root)
-            .env("TMPDIR", &scratch)
+            .env("TMPDIR", scratch)
             .output()
             .map_err(|e| format!("spawn cargo build: {e}"))?;
         rust_build_ms = rs_start.elapsed().as_millis() as u64;
@@ -332,7 +332,7 @@ pub(super) fn build_and_activate_release(
         fe_build_ms = fe_res?;
     } else {
         if plan.build.frontend {
-            fe_build_ms = build_frontend_bundle(root, &scratch, json_output)?;
+            fe_build_ms = build_frontend_bundle(root, scratch, json_output)?;
         }
         if plan.build.any_rust() {
             if !json_output {
@@ -342,7 +342,7 @@ pub(super) fn build_and_activate_release(
             let rs_out = Command::new("cargo")
                 .args(&cargo_args)
                 .current_dir(root)
-                .env("TMPDIR", &scratch)
+                .env("TMPDIR", scratch)
                 .output()
                 .map_err(|e| format!("spawn cargo build: {e}"))?;
             rust_build_ms = rs_start.elapsed().as_millis() as u64;
@@ -430,7 +430,7 @@ pub(super) fn build_and_activate_release(
 
     let expected_server_sha = sha256_file(&server_bin)?;
     let provenance_json = build_provenance_json(
-        &head_at_start,
+        head_at_start,
         &head_at_finish,
         &cargo_args,
         &server_bin,
@@ -461,7 +461,7 @@ pub(super) fn build_and_activate_release(
             &expected_server_sha[..12]
         );
     }
-    run_script_checked(root, &release_script, &pub_args, &[], &scratch)?;
+    run_script_checked(root, release_script, &pub_args, &[], scratch)?;
 
     let release_dir = fs::canonicalize(root.join("data/releases/current"))
         .map_err(|e| format!("resolve published release slot: {e}"))?;
@@ -469,14 +469,14 @@ pub(super) fn build_and_activate_release(
     let prov_str = provenance_json.to_string();
     run_script_checked(
         root,
-        &receipt_script,
+        receipt_script,
         &[
             "provenance".to_owned(),
             "--release-dir".to_owned(),
             release_dir_s.clone(),
         ],
         &[("DEPLOY_RECEIPT_BUILD", &prov_str)],
-        &scratch,
+        scratch,
     )?;
 
     // Activate manager if published/changed.
@@ -484,13 +484,13 @@ pub(super) fn build_and_activate_release(
         if !json_output {
             eprintln!("[ship] activating published tofu-manager...");
         }
-        let act_out = Command::new(&manager_script)
+        let act_out = Command::new(manager_script)
             .args([
                 "activate",
                 "--project",
                 &root.to_string_lossy(),
                 "--supervisor",
-                &supervisor_url,
+                supervisor_url,
                 "--published",
                 &root
                     .join("data/releases/manager-current/tofu-manager")
@@ -498,7 +498,7 @@ pub(super) fn build_and_activate_release(
                 "--json",
             ])
             .current_dir(root)
-            .env("TMPDIR", &scratch)
+            .env("TMPDIR", scratch)
             .output()
             .map_err(|e| format!("spawn manager_activation.sh: {e}"))?;
         let act_json: Value = serde_json::from_slice(&act_out.stdout).unwrap_or_else(|_| json!({}));
@@ -537,7 +537,7 @@ pub(super) fn build_and_activate_release(
         } else {
             "unmeasured"
         };
-        let _ = Command::new(&receipt_script)
+        let _ = Command::new(receipt_script)
             .args([
                 "manager",
                 "--release-dir",
@@ -556,7 +556,7 @@ pub(super) fn build_and_activate_release(
                 activation_state,
             ])
             .current_dir(root)
-            .env("TMPDIR", &scratch)
+            .env("TMPDIR", scratch)
             .output();
         if !active {
             return Err(format!(
@@ -570,7 +570,7 @@ pub(super) fn build_and_activate_release(
     // Record restarting + trigger supervisor restart (unless already serving exact digest).
     let _ = run_script_checked(
         root,
-        &receipt_script,
+        receipt_script,
         &[
             "stage".to_owned(),
             "--release-dir".to_owned(),
@@ -581,10 +581,10 @@ pub(super) fn build_and_activate_release(
             format!("tofu-xtask ship restarting tofu-server onto {expected_server_sha}"),
         ],
         &[],
-        &scratch,
+        scratch,
     );
 
-    let pre_restart_health = http_get_json(&server_url, "/api/health").ok();
+    let pre_restart_health = http_get_json(server_url, "/api/health").ok();
     let pre_restart_boot_id = pre_restart_health
         .as_ref()
         .and_then(|(_, h)| h.get("bootId").and_then(Value::as_str))
@@ -611,7 +611,7 @@ pub(super) fn build_and_activate_release(
         let status_file = scratch.join("restart-status");
         run_script_checked(
             root,
-            &restart_script,
+            restart_script,
             &[
                 "--supervisor".to_owned(),
                 supervisor_url.to_owned(),
@@ -625,7 +625,7 @@ pub(super) fn build_and_activate_release(
                 status_file.to_string_lossy().into_owned(),
             ],
             &[],
-            &scratch,
+            scratch,
         )?;
         restart_http_status = fs::read_to_string(&status_file)
             .unwrap_or_default()
@@ -635,7 +635,7 @@ pub(super) fn build_and_activate_release(
 
     // Wait for live digest proof (and a fresh bootId whenever a restart was requested).
     let (live_pid, live_boot_id) = poll_live_digest(
-        &server_url,
+        server_url,
         &expected_server_sha,
         if already_serving {
             None
@@ -656,7 +656,7 @@ pub(super) fn build_and_activate_release(
         restarted_args.push("--http-status".to_owned());
         restarted_args.push(restart_http_status.clone());
     }
-    let _ = run_script_checked(root, &receipt_script, &restarted_args, &[], &scratch);
+    let _ = run_script_checked(root, receipt_script, &restarted_args, &[], scratch);
 
     Ok(ActivatedRelease {
         release_dir,

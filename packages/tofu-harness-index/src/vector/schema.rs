@@ -232,8 +232,6 @@ pub struct VectorHit {
     pub distance: f32,
 }
 
-/// Decoded vector payload cached ephemerally during construction or held in mixed read slabs.
-
 /// Reusable stack-owned KV key buffers eliminating per-hop heap allocations during HNSW traversal.
 pub(super) struct KeyScratch {
     vvec_buf: Vec<u8>,

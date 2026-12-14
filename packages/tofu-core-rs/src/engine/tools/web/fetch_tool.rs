@@ -353,10 +353,6 @@ pub(super) fn project_cached_page(
     }
 }
 
-/// Readable text extracted from one received response. The caller owns
-/// presentation and query-focused excerpting; this owner only decides whether
-/// the response can be read as source text.
-
 pub(super) fn project_section_read(
     mut header: String,
     text: &str,

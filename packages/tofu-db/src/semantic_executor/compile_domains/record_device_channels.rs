@@ -268,7 +268,7 @@ pub(in super::super) fn try_compile_device_channel_record_put(
     let op = "record.put";
     let compiled = match op {
         "record.put" if namespace == "channels.v1" && payload.contains_key("channels_approval") => {
-            compile_channel_approval_records(&payload, tenant_id, owner_user_id, now_unix_ms)?
+            compile_channel_approval_records(payload, tenant_id, owner_user_id, now_unix_ms)?
         }
         "record.put"
             if namespace == tofu_contracts::desktop_device_waits::WAITS

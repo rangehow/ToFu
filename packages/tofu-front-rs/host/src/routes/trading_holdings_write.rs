@@ -542,7 +542,7 @@ pub(super) async fn remove_holding(
     let transaction_key = trading_row_key(owner, TRANSACTIONS, &[json!(transaction)])
         .ok_or(ReadError::InvalidReceipt)?;
     let now = now_millis();
-    let date = tokio::task::spawn_blocking(move || {
+    let date = crate::spawn_blocking(move || {
         let seconds = now.div_euclid(1000);
         let local = format_utc_iso8601(seconds + local_utc_offset_seconds(seconds));
         local.split('T').next().unwrap_or_default().to_owned()

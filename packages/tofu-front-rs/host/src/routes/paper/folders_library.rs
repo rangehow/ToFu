@@ -878,7 +878,7 @@ pub(super) async fn handle_library_prune_broken(
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
     let root = paper_dir(routes);
-    let observed = tokio::task::spawn_blocking(move || {
+    let observed = crate::spawn_blocking(move || {
         rows.into_iter()
             .filter_map(|row| {
                 let id = row["id"].as_str()?.to_owned();

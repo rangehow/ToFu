@@ -889,8 +889,7 @@ pub(crate) async fn handle(
     match path {
         "/api/v4/local-serve/hardware" => {
             let data_dir = routes.data_dir();
-            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await
-            else {
+            let Ok(hw) = crate::spawn_blocking(move || probe_hardware(&data_dir)).await else {
                 return Some(v4_internal_error(
                     method,
                     "Failed to probe local serving hardware",
@@ -911,8 +910,7 @@ pub(crate) async fn handle(
                 .trim()
                 .to_owned();
             let data_dir = routes.data_dir();
-            let Ok(hw) = tokio::task::spawn_blocking(move || probe_hardware(&data_dir)).await
-            else {
+            let Ok(hw) = crate::spawn_blocking(move || probe_hardware(&data_dir)).await else {
                 return Some(v4_internal_error(
                     method,
                     "Failed to probe local serving hardware",
@@ -954,8 +952,7 @@ pub(crate) async fn handle(
             let ledger = routes.config_dir().join("local_serve.json");
             let data = routes.data_dir();
             let read =
-                tokio::task::spawn_blocking(move || deployment_rows(&ledger, &data, owner_id))
-                    .await;
+                crate::spawn_blocking(move || deployment_rows(&ledger, &data, owner_id)).await;
             let Ok(Ok(mut rows)) = read else {
                 return Some(v4_internal_error(
                     method,

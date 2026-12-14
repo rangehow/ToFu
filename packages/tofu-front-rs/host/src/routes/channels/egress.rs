@@ -605,7 +605,7 @@ async fn try_heal_route(http_url: &Url) -> Option<EgressRoute> {
         return None;
     }
     let url_str = http_url.as_str().to_owned();
-    let outcome = tokio::task::spawn_blocking(move || heal_origin_blocking(&url_str))
+    let outcome = crate::spawn_blocking(move || heal_origin_blocking(&url_str))
         .await
         .ok()?;
     match outcome {
@@ -626,6 +626,7 @@ fn build_http_client(
     route: &EgressRoute,
     http1_only: bool,
 ) -> Result<reqwest::Client, EgressError> {
+    crate::ensure_tls_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -1164,7 +1165,7 @@ mod tests {
             // Target echo server
             let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let target_port = target_listener.local_addr().unwrap().port();
-            let target_task = tokio::spawn(async move {
+            let target_task = crate::spawn_task(async move {
                 let (mut sock, _) = target_listener.accept().await.unwrap();
                 let mut buf = [0u8; 4];
                 sock.read_exact(&mut buf).await.unwrap();
@@ -1177,7 +1178,7 @@ mod tests {
             let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let proxy_port = proxy_listener.local_addr().unwrap().port();
             let expected_auth = format!("Basic {}", BASE64.encode(b"tofu:secret"));
-            let proxy_task = tokio::spawn(async move {
+            let proxy_task = crate::spawn_task(async move {
                 for _ in 0..2 {
                     let (mut client, _) = proxy_listener.accept().await.unwrap();
                     let mut raw = Vec::new();
@@ -1252,7 +1253,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let server = tokio::spawn(async move {
+            let server = crate::spawn_task(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let msg = ws.next().await.unwrap().unwrap();
@@ -1283,7 +1284,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let server = tokio::spawn(async move {
+            let server = crate::spawn_task(async move {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 1024];

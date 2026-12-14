@@ -743,7 +743,7 @@ async fn resolve_latest_version(
         let repo = repo.to_owned();
         let remote = state.upstream_remote.clone();
         let branch = state.upstream_branch.clone();
-        return tokio::task::spawn_blocking(move || fetch_upstream_latest(&repo, &remote, &branch))
+        return crate::spawn_blocking(move || fetch_upstream_latest(&repo, &remote, &branch))
             .await
             .unwrap_or_else(|error| {
                 Err(UpdateFailure {
@@ -860,15 +860,14 @@ fn schedule_upstream_refresh(repo: PathBuf, remote: String, branch: String, key:
     };
     let started_at = now_seconds();
     handle.spawn(async move {
-        let fetched =
-            tokio::task::spawn_blocking(move || fetch_upstream_latest(&repo, &remote, &branch))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(UpdateFailure {
-                        kind: "network",
-                        detail: truncate_detail(&error.to_string()),
-                    })
-                });
+        let fetched = crate::spawn_blocking(move || fetch_upstream_latest(&repo, &remote, &branch))
+            .await
+            .unwrap_or_else(|error| {
+                Err(UpdateFailure {
+                    kind: "network",
+                    detail: truncate_detail(&error.to_string()),
+                })
+            });
         if let Ok(latest) = fetched {
             if let Ok(mut cache) = update_check_cache().lock() {
                 let current = cache.as_ref();
@@ -1338,7 +1337,7 @@ pub(crate) async fn handle(
             let repo_override = repo_override_set();
             let observed = {
                 let repo = project_root.clone();
-                tokio::task::spawn_blocking(move || {
+                crate::spawn_blocking(move || {
                     let state = inspect_git_state(&repo);
                     let current = observe_source_identity(&repo);
                     (state, current)
@@ -1424,7 +1423,7 @@ pub(crate) async fn handle(
                     let repo = project_root.clone();
                     let running = loaded.revision.clone().or_else(|| loaded.head.clone());
                     let checkout = state.head.clone();
-                    tokio::task::spawn_blocking(move || {
+                    crate::spawn_blocking(move || {
                         observe_upstream_relation(
                             &repo,
                             running.as_deref(),
@@ -1516,7 +1515,7 @@ pub(crate) async fn handle(
             let project_root = routes.project_root();
             let check_state = {
                 let repo = project_root.clone();
-                tokio::task::spawn_blocking(move || inspect_git_state(&repo))
+                crate::spawn_blocking(move || inspect_git_state(&repo))
                     .await
                     .unwrap_or_else(|_| GitState::default())
             };
@@ -1566,7 +1565,7 @@ pub(crate) async fn handle(
             {
                 let path = state_path.clone();
                 let state = running_state;
-                let _ = tokio::task::spawn_blocking(move || write_apply_state(&path, state)).await;
+                let _ = crate::spawn_blocking(move || write_apply_state(&path, state)).await;
             }
 
             let repo_bg = project_root;
@@ -1577,7 +1576,7 @@ pub(crate) async fn handle(
             let push_hub_bg = routes.push_hub().cloned();
             let update_repo_bg = update_repo();
             let owner_str = owner_id.to_string();
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 let old_version_for_pull = old_version_bg.clone();
                 let running_for_apply = running_bg.clone();
                 let (
@@ -1609,7 +1608,7 @@ pub(crate) async fn handle(
                         })
                     } else if action == "rollback" {
                         let root_for_rb = repo_bg.clone();
-                        tokio::task::spawn_blocking(move || {
+                        crate::spawn_blocking(move || {
                             update_release::rollback_signed_release(&root_for_rb)
                         })
                         .await
@@ -1661,7 +1660,7 @@ pub(crate) async fn handle(
                         ),
                     }
                 } else {
-                    let result = tokio::task::spawn_blocking(move || {
+                    let result = crate::spawn_blocking(move || {
                         if dry_run {
                             return Ok::<AppliedUpdate, (String, String)>(AppliedUpdate {
                                 changed: false,
@@ -1738,8 +1737,7 @@ pub(crate) async fn handle(
                 {
                     let path = state_path_bg.clone();
                     let state = terminal_state;
-                    let _ =
-                        tokio::task::spawn_blocking(move || write_apply_state(&path, state)).await;
+                    let _ = crate::spawn_blocking(move || write_apply_state(&path, state)).await;
                 }
 
                 if let Some(hub) = push_hub_bg {

@@ -235,7 +235,7 @@ pub(super) async fn answer(
         };
         let (bound, guidance, reply) =
             (command.clone(), guidance_id.to_owned(), response.to_owned());
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::spawn_blocking(move || {
             execution.answer_attended_guidance(owner, &guidance, &reply, &bound)
         })
         .await;

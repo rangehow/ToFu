@@ -17,7 +17,7 @@ path = "src/bin/tofu_project_cli.rs"
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
-tofu-contracts = { path = "../tofu-contracts" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 base64.workspace = true
 hex.workspace = true
 fs2 = "0.4"

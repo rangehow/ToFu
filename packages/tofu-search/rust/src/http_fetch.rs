@@ -562,6 +562,7 @@ impl SearchRuntime {
         config: RuntimeConfig,
         transport: Option<Arc<dyn SearchHttpTransport>>,
     ) -> Result<Self, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let uses_proxy = transport.is_some()
             || config
                 .proxy_url
@@ -4059,7 +4060,10 @@ data: {"result":{"content":[{"type":"text","text":"Title: Understanding Success 
         let runtime = SearchRuntime::with_transport(
             config,
             Arc::new(JournalFixture {
-                client: Client::builder().no_proxy().build().unwrap(),
+                client: {
+                    let _ = rustls::crypto::ring::default_provider().install_default();
+                    Client::builder().no_proxy().build().unwrap()
+                },
                 endpoint,
             }),
         )

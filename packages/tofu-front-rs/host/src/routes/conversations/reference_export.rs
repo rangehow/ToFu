@@ -16,7 +16,7 @@ pub(super) async fn render(
 ) -> Result<Option<Value>, RouteStorageError> {
     let store = routes.store_arc();
     let conversation_id = conversation_id.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         read_reference(&conversation_id, include_details, |window, before| {
             let mut payload = json!({
                 "conv_id":conversation_id,"user_id":owner,

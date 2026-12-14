@@ -137,7 +137,7 @@ pub(crate) async fn observe(probe: Option<SharedLiveAttemptsProbe>) -> LiveAttem
     // request's runtime thread and bound it here as well as inside.
     let joined = tokio::time::timeout(
         PROBE_DEADLINE,
-        tokio::task::spawn_blocking(move || probe.live_attempts()),
+        crate::spawn_blocking(move || probe.live_attempts()),
     );
     match joined.await {
         Ok(Ok(observed)) => observed,

@@ -101,7 +101,7 @@ async fn check_workspace_inner(
         return Ok(None);
     };
     let relative = relative.to_owned();
-    let Ok(Ok(ready)) = tokio::task::spawn_blocking(move || {
+    let Ok(Ok(ready)) = crate::spawn_blocking(move || {
         tofu_resource_fabric::migration::workspace_regular_file(&root, &relative)
     })
     .await

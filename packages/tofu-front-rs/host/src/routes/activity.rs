@@ -26,8 +26,7 @@ pub(crate) async fn handle(
     };
     if let Some(execution) = routes.task_execution().cloned() {
         return Some(
-            match tokio::task::spawn_blocking(move || execution.background_activity(owner_user_id))
-                .await
+            match crate::spawn_blocking(move || execution.background_activity(owner_user_id)).await
             {
                 Ok(Ok(data)) => v4_conditional_read_response(method, headers, &data, request_id),
                 Ok(Err(error)) => v4_problem(

@@ -352,7 +352,7 @@ async fn resolve_key(
     let ciphertext = secret["ciphertext"].as_str()?.to_owned();
     let reference = reference.to_owned();
     let config_dir = routes.config_dir();
-    let plaintext = tokio::task::spawn_blocking(move || {
+    let plaintext = crate::spawn_blocking(move || {
         open_bound_secret(
             &config_dir,
             &ciphertext,

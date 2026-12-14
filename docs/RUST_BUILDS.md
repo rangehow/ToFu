@@ -96,6 +96,73 @@ Root `Cargo.toml` sets `[profile.release]` to `opt-level = 3`,
   incrementally at `8.13s` than `opt-level = 3` at `7.08s`); switching `[profile.dist]`
   (rejected to preserve release distribution binary optimization).
 
+### Dependency, TLS, schema-codegen, and spawn-monomorphization decoupling
+
+- **Problem**: Clean `--release` `--timings` profiles of `tofu-server`, `tofu-mcp-host`,
+  and `tofu-engine` (`362.43s` wall, `1,143.5 unit-s`) and full-workspace `cargo check`
+  exposed four structural bottlenecks:
+  1. `reqwest/rustls` and `rmcp/reqwest` pulled a second TLS crypto stack
+     (`aws-lc-rs`/`aws-lc-sys` + `cmake` + `quinn`, 14 extra crates) alongside `ring`,
+     adding an `88.30s` C/CMake build that stalled `tofu-search-native`, `tofu-core-rs`,
+     and `tofu-front-host` until `t = 104.05s`.
+  2. `packages/tofu-core-rs/src/engine/tools/surface.rs::build_all_tool_specifications`
+     (2,374 lines, 151 nested `serde_json::json!` macros) and `browser.rs::specifications`
+     (49 `json!` macros) caused LLVM `opt-level=3` to spend `252.45s` on `tofu-core-rs`.
+  3. `tofu-contracts::generated_events_v1` (9,854 lines, 23% of `tofu-contracts`) compiled
+     unconditionally for 10 non-event consumers (`tofu-db`, `tofu-sql-authority`,
+     `tofu-storage-client`, `tofu-project`, `tofu-channels-router`, `tofu-orchestration`,
+     `tofu-runtime-ops`, `tofu-scheduler`, `tofu-trading`, `tofu-api-contracts`), while
+     unused deps (`indexmap`, `memmap2`, `memchr`, `serde`) and duplicate `webpki-roots 0.26`
+     bloated leaf crates. Separately, workspace `serde_json/preserve_order` unification broke
+     `tofu-db`'s sorted canonical JSON digests in `paper_document.rs` and
+     `semantic_executor/validate.rs`.
+  4. 417 `tokio::task::spawn_blocking` and 73 `tokio::spawn` call sites in
+     `tofu-front-host` generated 1,821 monomorphized `tokio::runtime::task::harness::poll_future`
+     and 1,214 `cancel_task` copies, inflating release binary `.text` and secondary CGUs.
+- **Decision**:
+  1. Switch all `reqwest` (`rustls-no-provider`) and `rmcp` (`reqwest-tls-no-provider`)
+     consumers to the workspace-standard `ring` provider via idempotent
+     `rustls::crypto::ring::default_provider().install_default()`
+     (`tofu_front_host::ensure_tls_crypto_provider()` plus crate-local guards in
+     `tofu-search-native`, `tofu-mcp`, and `tofu-server`), removing 14 third-party crates
+     from `Cargo.lock`.
+  2. Extract the 151 static OpenAI tool schemas and 23 static browser tool schemas into
+     `packages/tofu-core-rs/src/engine/tools/tool_specifications.json` and
+     `packages/tofu-core-rs/src/engine/tools/browser_specifications.json`, loaded once via
+     `include_str!` + `OnceLock` while keeping all 14 dynamic module-owned schema helpers
+     in Rust.
+  3. Gate `tofu-contracts::generated_events_v1` behind `default = ["events-v1"]` and set
+     `default-features = false` in the 10 non-event consumers; prune unused deps in
+     `tofu-core-utils`, `tofu-db`, and `tofu-knowledge-studio`; unify `tofu-node` on
+     `webpki-roots = "1"`; explicitly sort JSON object keys in `tofu-db`'s
+     `paper_document::python_json` and `semantic_executor::validate::canonical_request`.
+  4. Route crate-internal `tofu-front-host` spawns through `#[inline(never)]` type-erased
+     `crate::spawn_blocking` and `crate::spawn_task` wrappers in
+     `packages/tofu-front-rs/host/src/lib.rs`.
+- **Measured before → after** (local SSD, `--release --timings`):
+  - `tofu-core-rs` `--release` compile: `252.45s` → **`57.70s` (`4.38x` faster, `-77.1%`)**.
+  - Critical-path dependency start (`tofu-core-rs` & `tofu-front-host`): `104.05s` →
+    **`39.07s` (`2.66x` earlier, `-65.0s`, `aws-lc-sys` removed)**.
+  - Clean 3-binary `--release` build (`tofu-server`, `tofu-mcp-host`, `tofu-engine`):
+    `362.43s` (`1,143.5 unit-s`) → **`252.60s` (`795.8 unit-s`, `-30.3%` wall / `-30.4%` unit-s)**;
+    incremental `tofu-server` `--release` rebuild stays at **`11.73s`**.
+  - Stripped release binary sizes: `tofu-server` `148.64 MiB` → **`141.80 MiB` (`-6.84 MiB`)**,
+    `tofu-engine` `63.47 MiB` → **`61.71 MiB` (`-1.77 MiB`)**, `tofu-mcp-host`
+    `31.07 MiB` → **`28.80 MiB` (`-2.27 MiB`)** (**`-10.88 MiB`** total).
+  - `tofu-front-host` secondary release CGUs #2–#4: `8.65 / 7.82 / 5.16 MiB` →
+    **`3.88 / 3.88 / 3.47 MiB` (`-55%`)**; the remaining #1 CGU (`~29 MiB`) is
+    `core::ptr::drop_glue` across all async route state machines in the crate (confirmed
+    independent of `incremental = true` via `CARGO_INCREMENTAL=0` at `210.61s`).
+  - Clean full-workspace `cargo check`: `506` units / `528.0 unit-s` (`76.67s`, 40 crates) →
+    **`498` units / `502.6 unit-s` (`72.47s`, 41 crates)**; standalone `tofu-db` check compiles
+    `tofu-contracts` without `events-v1` in `6.24s`.
+- **Alternatives considered**: Splitting `tofu-front-host` back into sub-crates to shard
+  `core::ptr::drop_glue` (deferred to preserve the consolidated layout documented in
+  `docs/CRATE_STRUCTURE.md`); disabling `incremental = true` in `[profile.release]`
+  (benchmarked identical `210.61s` on `tofu-front-host` while losing incremental speed);
+  removing `serde_json/preserve_order` from `tofu-compaction` (rejected because
+  `tofu-compaction`'s `behavioral_wave4` contract requires insertion-order JSON).
+
 Root `Cargo.toml` sets `[profile.dev]` and `[profile.test]` to
 `debug = "line-tables-only"` for workspace crates (retaining full `file:line`
 backtraces) and `debug = 0, opt-level = 2` for third-party dependencies

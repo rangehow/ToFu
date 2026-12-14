@@ -1921,7 +1921,7 @@ fn read_approvals_doc_in(data_dir: &Path) -> Result<Map<String, Value>, String> 
 
 async fn read_approvals_doc_async(routes: &NativeRoutes) -> Result<Map<String, Value>, String> {
     let data_dir = routes.data_dir();
-    tokio::task::spawn_blocking(move || read_approvals_doc_in(&data_dir))
+    crate::spawn_blocking(move || read_approvals_doc_in(&data_dir))
         .await
         .unwrap_or_else(|_| Err("The approval store could not be read; nothing ran".to_owned()))
 }
@@ -2158,7 +2158,7 @@ async fn settle_owner_delegated_actions(
     let needs_state = records.iter().any(action_needs_boot_identity);
     let state = if needs_state {
         let data_dir = routes.data_dir();
-        tokio::task::spawn_blocking(move || read_manager_state_in(&data_dir))
+        crate::spawn_blocking(move || read_manager_state_in(&data_dir))
             .await
             .ok()
     } else {
@@ -2209,7 +2209,7 @@ async fn handle_owner_delegation(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let data_dir = routes.data_dir();
-    let loaded = tokio::task::spawn_blocking(move || {
+    let loaded = crate::spawn_blocking(move || {
         let doc = read_approvals_doc_in(&data_dir)?;
         let raw_actions: Vec<Map<String, Value>> = doc
             .get("delegatedActions")
@@ -2488,7 +2488,7 @@ async fn handle_owner_delegation_post(
         "advisory"
     };
 
-    let update_res = tokio::task::spawn_blocking(move || {
+    let update_res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &approvals_path,
             json!({"records": []}),
@@ -2721,7 +2721,7 @@ async fn handle_owner_delegation_history(
     };
 
     let data_dir = routes.data_dir();
-    let loaded = tokio::task::spawn_blocking(move || {
+    let loaded = crate::spawn_blocking(move || {
         let doc = read_approvals_doc_in(&data_dir)?;
         let mut by_id: HashMap<String, Map<String, Value>> = HashMap::new();
         let mut unnamed: Vec<Map<String, Value>> = Vec::new();
@@ -2940,7 +2940,7 @@ async fn write_watchdog_heartbeat_async(
 ) {
     let logs_dir = routes.logs_dir();
     let schedule = schedule.to_owned();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         write_watchdog_heartbeat_in_dir(logs_dir, owner_id, schedule, enabled);
     })
     .await;
@@ -4259,7 +4259,7 @@ async fn provision_router_home_fs(
     let watchdog_dir = home_dir.join(".tofu-watchdog");
     let home_for_fs = home_dir.clone();
     let watchdog_for_fs = watchdog_dir.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    crate::spawn_blocking(move || -> Result<(), String> {
         std::fs::create_dir_all(&home_for_fs)
             .map_err(|e| format!("Failed to create router home directory: {e}"))?;
         std::fs::create_dir_all(&watchdog_for_fs)

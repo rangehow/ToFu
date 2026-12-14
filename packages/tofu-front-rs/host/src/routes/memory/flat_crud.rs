@@ -243,7 +243,7 @@ pub(super) async fn handle_list_memories(
     let raw_project_path = query_param(query, "project_path");
     let project_root = routes.project_root();
     let scope_for_disk = scope.clone();
-    let Some(mut memories) = tokio::task::spawn_blocking(move || {
+    let Some(mut memories) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         scan_flat_memories(&data_dir, &project_path, &scope_for_disk, summary, false)
     })
@@ -330,7 +330,7 @@ pub(super) async fn handle_get_memory(
         Fallback,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         run_storage_migrations(&data_dir, &project_path);
         // Check server global skills package shadow first.
@@ -423,7 +423,7 @@ pub(super) async fn handle_preview_clear_memories(
     let data_dir = routes.data_dir();
     let raw_project_path = query_param(query, "project_path");
     let project_root = routes.project_root();
-    let Some(memories) = tokio::task::spawn_blocking(move || {
+    let Some(memories) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         scan_flat_memories(&data_dir, &project_path, "all", true, false)
     })
@@ -876,7 +876,7 @@ pub(super) async fn handle_create_memory(
         IoError(String),
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         run_storage_migrations(&data_dir, &project_path);
         let dirpath = target_memory_dir(&data_dir, &project_path, &scope);
@@ -989,7 +989,7 @@ pub(super) async fn handle_update_memory(
 
     let updates_for_storage = updates.clone();
     let id_for_storage = id_clean.clone();
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = explicit_project_path
             .unwrap_or_else(|| resolve_project_path_from(raw_project_path, project_root));
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
@@ -1114,7 +1114,7 @@ pub(super) async fn handle_delete_memory(
         RevisionConflict,
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         match locate_flat_memory(&data_dir, &project_path, &id_clean) {
@@ -1248,7 +1248,7 @@ pub(super) async fn handle_toggle_memory(
     }
 
     let id_for_storage = id_clean.clone();
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let owner_package =
@@ -1471,7 +1471,7 @@ pub(super) async fn handle_merge_memories(
         IoError(String),
     }
 
-    let Ok(outcome) = tokio::task::spawn_blocking(move || {
+    let Ok(outcome) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if has_pending_legacy_migration(&data_dir, &project_path) {
@@ -1739,7 +1739,7 @@ pub(super) async fn handle_clear_memories(
     let data_dir = routes.data_dir();
     let raw_project_path = query_param(query, "project_path");
     let project_root = routes.project_root();
-    let Some(result) = tokio::task::spawn_blocking(move || {
+    let Some(result) = crate::spawn_blocking(move || {
         let project_path = resolve_project_path_from(raw_project_path, project_root);
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let memories = scan_flat_memories(&data_dir, &project_path, "all", true, false)?;

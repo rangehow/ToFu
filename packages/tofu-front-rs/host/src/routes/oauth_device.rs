@@ -123,7 +123,7 @@ pub(super) async fn start(routes: &NativeRoutes, owner: i64) -> StartResult {
     let mode = routes.auth_mode_provider.clone();
     let store = routes.store.clone();
     let push_hub = routes.push_hub.clone();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let mut ready = Some(ready);
         let attempt = DeviceAttempt {
             flights,
@@ -168,7 +168,7 @@ impl DeviceAttempt {
     async fn run(&self, ready: &mut Option<oneshot::Sender<StartResult>>) -> Result<(), Failure> {
         let config = self.config.clone();
         let owner = self.owner;
-        let original = tokio::task::spawn_blocking(move || load_owned_witness(&config, owner))
+        let original = crate::spawn_blocking(move || load_owned_witness(&config, owner))
             .await
             .map_err(|_| CREDENTIAL)??;
         if !allowed_mode(&self.mode) {
@@ -281,7 +281,7 @@ impl DeviceAttempt {
             let generation = self.generation.clone();
             let mode = self.mode.clone();
             let record_for_sync = record.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 let directory = config.join("oauth");
                 std::fs::create_dir_all(&directory).map_err(|_| CREDENTIAL)?;
                 if !std::fs::symlink_metadata(&directory)
@@ -347,7 +347,7 @@ pub(super) async fn logout(routes: &NativeRoutes, owner: i64) -> Result<(), Fail
     routes.oauth_live_quota.invalidate(owner, "codex");
     let config = routes.config_dir();
     let mode = routes.auth_mode_provider.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let directory = config.join("oauth");
         match std::fs::symlink_metadata(&directory) {
             Ok(metadata) if metadata.is_dir() => {}

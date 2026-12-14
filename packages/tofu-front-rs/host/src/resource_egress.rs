@@ -36,7 +36,7 @@ impl Listener {
         let listener = UnixListener::bind_addr(&socket_address(data_dir)?)?;
         listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(listener)?;
-        Ok(Self(tokio::spawn(async move {
+        Ok(Self(crate::spawn_task(async move {
             let mut active = JoinSet::new();
             loop {
                 tokio::select! {

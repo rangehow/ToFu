@@ -1969,9 +1969,7 @@ async fn handle_outbox_attachment(
         let file = PathBuf::from(raw_path);
         let roots = vec![routes.project_root(), routes.data_dir()];
         let bytes =
-            match tokio::task::spawn_blocking(move || read_workspace_attachment(&file, &roots))
-                .await
-            {
+            match crate::spawn_blocking(move || read_workspace_attachment(&file, &roots)).await {
                 Ok(Some(bytes)) => bytes,
                 _ => {
                     return Some(channel_error(
@@ -2073,7 +2071,7 @@ async fn handle_outbox_attachment(
         };
         let mime = mime.to_owned();
         let expected_conv = expected_conv.to_owned();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::spawn_blocking(move || {
             tofu_core_utils::artifacts::decode_published_image(
                 &Value::Object(art_row),
                 owner_id,
@@ -2712,7 +2710,7 @@ async fn handle_bot_account_update(
             }
             let cfg = routes.config_dir();
             let entry_clone = entry.clone();
-            let secret_opt = tokio::task::spawn_blocking(move || {
+            let secret_opt = crate::spawn_blocking(move || {
                 crate::routes::fernet::vault_get_entry(&cfg, &entry_clone)
             })
             .await
@@ -2794,7 +2792,7 @@ async fn handle_bot_account_update(
         let cfg = config_dir.clone();
         let name = own_vault_name.clone();
         let note = format!("{label} bot channel secret (Tofu owner {owner_id})");
-        let save_res = tokio::task::spawn_blocking(move || {
+        let save_res = crate::spawn_blocking(move || {
             crate::routes::fernet::vault_set_entry(&cfg, &name, &sec, Some(&note))
         })
         .await;
@@ -2884,7 +2882,7 @@ async fn handle_bot_account_update(
         if prev_managed && !prev_name.is_empty() && changed_or_cleared {
             let cfg = config_dir;
             let del_name = prev_name.to_owned();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 let _ = crate::routes::fernet::vault_delete_entry(&cfg, &del_name);
             })
             .await;
@@ -3227,7 +3225,7 @@ async fn handle_github_account_update(
         if prev_managed && !prev_name.is_empty() && changed_or_cleared {
             let cfg = routes.config_dir();
             let del_name = prev_name.to_owned();
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::spawn_blocking(move || {
                 let _ = crate::routes::fernet::vault_delete_entry(&cfg, &del_name);
             })
             .await;
@@ -3241,7 +3239,7 @@ async fn handle_github_account_update(
 async fn read_github_credential(routes: &NativeRoutes, name: &str) -> Option<String> {
     let config_dir = routes.config_dir();
     let name = name.to_owned();
-    tokio::task::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &name))
+    crate::spawn_blocking(move || crate::routes::fernet::vault_get_entry(&config_dir, &name))
         .await
         .ok()
         .and_then(Result::ok)
@@ -3352,7 +3350,7 @@ async fn commit_github_account_update(
             "has_credential": true, "credential": credential, "moment_ms": moment,
         });
         let probe_token = token.clone();
-        let verified = tokio::task::spawn_blocking(move || {
+        let verified = crate::spawn_blocking(move || {
             execution.prepare_github_account(owner, &probe_token, &plan)
         })
         .await;
@@ -3399,7 +3397,7 @@ async fn commit_github_account_update(
             let cfg = routes.config_dir();
             let staged = staged.clone();
             let token = token.clone();
-            let created = tokio::task::spawn_blocking(move || {
+            let created = crate::spawn_blocking(move || {
                 crate::routes::fernet::vault_create_entry_unique(
                     &cfg,
                     &staged,
@@ -3470,7 +3468,7 @@ async fn commit_github_account_update(
     }
     routes.channel_supervisor_wake().notify_one();
     if let Some(execution) = routes.task_execution().cloned() {
-        let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
+        let _ = crate::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
     }
     let view = render_github_account_view(routes, owner, &next).await;
     v4_json_response(method, StatusCode::OK, &view, request_id)
@@ -3479,8 +3477,7 @@ async fn commit_github_account_update(
 async fn retire_github_credential(routes: &NativeRoutes, name: String) {
     let cfg = routes.config_dir();
     let _ =
-        tokio::task::spawn_blocking(move || crate::routes::fernet::vault_delete_entry(&cfg, &name))
-            .await;
+        crate::spawn_blocking(move || crate::routes::fernet::vault_delete_entry(&cfg, &name)).await;
 }
 
 #[cfg(test)]

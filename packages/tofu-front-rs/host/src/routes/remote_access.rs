@@ -357,7 +357,7 @@ impl RemoteAccessSupervisor {
                     let inner = Arc::clone(&self.inner);
                     let protected = self.protected_hosts.clone();
                     let ready = Arc::clone(&self.url_ready);
-                    reader_tasks.push(tokio::spawn(async move {
+                    reader_tasks.push(crate::spawn_task(async move {
                         let mut line = String::new();
                         loop {
                             line.clear();
@@ -527,7 +527,7 @@ impl RemoteAccessSupervisor {
                         continue;
                     };
                     let inner = Arc::clone(&self.inner);
-                    reader_tasks.push(tokio::spawn(async move {
+                    reader_tasks.push(crate::spawn_task(async move {
                         let mut line = String::new();
                         loop {
                             line.clear();
@@ -677,7 +677,7 @@ impl RemoteAccessSupervisor {
                         continue;
                     };
                     let inner = Arc::clone(&self.inner);
-                    reader_tasks.push(tokio::spawn(async move {
+                    reader_tasks.push(crate::spawn_task(async move {
                         let mut line = String::new();
                         loop {
                             line.clear();

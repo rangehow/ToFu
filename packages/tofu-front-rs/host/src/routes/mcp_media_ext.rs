@@ -253,7 +253,7 @@ pub(crate) async fn handle(
             let principal = principal.clone();
             let port = port.clone();
             let target = target.map(str::to_owned);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::spawn_blocking(move || {
                 port.connect_configured_mcp(&principal, target.as_deref())
             })
             .await;
@@ -317,7 +317,7 @@ pub(crate) async fn handle(
             let principal = principal.clone();
             let port = port.clone();
             let target = target.map(str::to_owned);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = crate::spawn_blocking(move || {
                 port.disconnect_configured_mcp(&principal, target.as_deref())
             })
             .await;
@@ -442,7 +442,7 @@ pub(crate) async fn handle(
             let server_cfg = build_catalog_server_config(entry, &merged_env, existing);
             let cpath = mcp::config_path(routes, owner);
             let sid_for_save = server_id.to_owned();
-            let save_res = tokio::task::spawn_blocking(move || {
+            let save_res = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &cpath,
                     Value::Object(Map::new()),
@@ -476,10 +476,9 @@ pub(crate) async fn handle(
             let principal = principal.clone();
             let port = port.clone();
             let sid = server_id.to_owned();
-            let connect_res = tokio::task::spawn_blocking(move || {
-                port.connect_configured_mcp(&principal, Some(&sid))
-            })
-            .await;
+            let connect_res =
+                crate::spawn_blocking(move || port.connect_configured_mcp(&principal, Some(&sid)))
+                    .await;
             Some(match connect_res {
                 Ok(Ok(receipt)) => {
                     let tools_count = receipt
@@ -606,7 +605,7 @@ pub(crate) async fn handle(
             let new_args = mcp::build_updated_args(existing, &reference, &latest);
             let cpath = mcp::config_path(routes, owner);
             let sid_for_save = server_id.to_owned();
-            let save_res = tokio::task::spawn_blocking(move || {
+            let save_res = crate::spawn_blocking(move || {
                 update_json_file_atomic(
                     &cpath,
                     Value::Object(Map::new()),
@@ -656,7 +655,7 @@ pub(crate) async fn handle(
                     let principal = principal.clone();
                     let port = port.clone();
                     let sid = server_id.to_owned();
-                    let reconnect = tokio::task::spawn_blocking(move || {
+                    let reconnect = crate::spawn_blocking(move || {
                         let _ = port.disconnect_configured_mcp(&principal, Some(&sid));
                         port.connect_configured_mcp(&principal, Some(&sid))
                     })

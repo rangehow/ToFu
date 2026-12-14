@@ -258,7 +258,7 @@ pub(super) async fn start(
         request[PAID_CONTEXT] = json!(paid_route);
     }
     let started =
-        tokio::task::spawn_blocking(move || execution.start_headless_client_task(owner, &request))
+        crate::spawn_blocking(move || execution.start_headless_client_task(owner, &request))
             .await
             .unwrap_or_else(|_| {
                 Err(TaskExecutionFailure::new(

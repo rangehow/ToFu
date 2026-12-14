@@ -374,7 +374,7 @@ pub(super) async fn start_login(
         let _ = previous.cancel.send(());
     }
     let wake = routes.wechat_bridge_wake();
-    tokio::spawn(poll_until_settled(
+    crate::spawn_task(poll_until_settled(
         network,
         routes.store.clone(),
         routes.config_dir(),
@@ -765,7 +765,7 @@ async fn confirm_login(
     let cfg = config_dir.to_path_buf();
     let vault_entry = entry.clone();
     let vault_token = token.clone();
-    let saved = tokio::task::spawn_blocking(move || {
+    let saved = crate::spawn_blocking(move || {
         crate::routes::fernet::vault_set_entry(&cfg, &vault_entry, &vault_token, Some(&note))
     })
     .await;
@@ -825,7 +825,7 @@ async fn confirm_login(
     if !accepted {
         let cfg = config_dir.to_path_buf();
         let orphan = entry.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             let _ = crate::routes::fernet::vault_delete_entry(&cfg, &orphan);
         })
         .await;
@@ -833,7 +833,7 @@ async fn confirm_login(
     }
     if let Some(previous) = previous_managed {
         let cfg = config_dir.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             let _ = crate::routes::fernet::vault_delete_entry(&cfg, &previous);
         })
         .await;

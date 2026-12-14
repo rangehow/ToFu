@@ -414,7 +414,7 @@ async fn submit(
         .ok_or(JobError::Unavailable)?;
     let owner_id = i64::try_from(owner).map_err(|_| JobError::Integrity)?;
     let available =
-        tokio::task::spawn_blocking(move || port.trading_replay_worker_availability(owner_id))
+        crate::spawn_blocking(move || port.trading_replay_worker_availability(owner_id))
             .await
             .map_err(|_| JobError::Unavailable)?;
     if available != DurableJobAvailability::Available {

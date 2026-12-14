@@ -518,7 +518,7 @@ pub(super) async fn handle_video_lookup(
         .unwrap_or_else(|| routes.data_dir().join("motion_videos"));
     let jobs_dir = motion_dir.join("jobs");
     let phash_check = phash.clone();
-    let disk_match = tokio::task::spawn_blocking(move || {
+    let disk_match = crate::spawn_blocking(move || {
         let Ok(entries) = std::fs::read_dir(&jobs_dir) else {
             return None;
         };

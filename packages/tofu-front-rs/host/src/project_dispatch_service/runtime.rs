@@ -273,10 +273,8 @@ pub async fn settle_dag_worker(
         let auto_outcome = if let Some(port) = routes.dispatch_effects() {
             let project_owned = project.to_owned();
             let cmd_clone = cmd.clone();
-            match tokio::task::spawn_blocking(move || {
-                port.verify_node(owner, &project_owned, &cmd_clone)
-            })
-            .await
+            match crate::spawn_blocking(move || port.verify_node(owner, &project_owned, &cmd_clone))
+                .await
             {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(err)) => {
@@ -608,7 +606,7 @@ pub(crate) async fn verify_dag_node(
                 let project = project.to_owned();
                 let checkpoint = checkpoint.clone();
                 let landed = landed.clone();
-                let reachable = tokio::task::spawn_blocking(move || {
+                let reachable = crate::spawn_blocking(move || {
                     [(&checkpoint, landed.as_str()), (&landed, "HEAD")]
                         .iter()
                         .all(|(sha, tip)| {

@@ -1916,7 +1916,7 @@ async fn handle_calendar(
     let (conv_days, cost_overview, days_res) = tokio::join!(
         month_conv_days(routes, owner_id, year, month_u32),
         compute_month_cost_overview(routes, owner_id, year, month_u32, &today),
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             scan_month_report_days_in(&config_dir, owner_id, year, month_u32)
         }),
     );
@@ -2291,7 +2291,7 @@ async fn handle_task_status(
 
     let fpath = report_file_path(routes, owner_id, &date_str);
     let date_owned = date_str.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &fpath,
             Value::Null,
@@ -2472,7 +2472,7 @@ async fn mutate_tomorrow_toggle(
     let fpath = report_file_path(routes, owner_id, date_str);
     let date_owned = date_str.to_owned();
     let todo_owned = todo_id.to_owned();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &fpath,
             Value::Null,
@@ -2544,7 +2544,7 @@ async fn handle_delete_inherited_todo(
     }
     let fpath = report_file_path(routes, owner_id, &origin_date);
     let date_owned = origin_date.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &fpath,
             Value::Null,
@@ -2639,7 +2639,7 @@ async fn handle_add_task(
         "stats": {"totalConversations": 0},
         "quote": pick_quote(),
     });
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &fpath,
             default_report,
@@ -2705,7 +2705,7 @@ async fn handle_delete_task(
 
     let fpath = report_file_path(routes, owner_id, &date_str);
     let date_owned = date_str.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &fpath,
             Value::Null,

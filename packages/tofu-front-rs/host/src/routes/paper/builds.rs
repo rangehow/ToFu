@@ -1328,7 +1328,7 @@ pub(super) async fn handle_build_layout(
         });
 
     let build_id_owned = build_id.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         let raw_bytes =
             crate::routes::deflate::gunzip_bytes(&gz_bytes, MAX_SYNCTEX_DECOMPRESSED_BYTES)
                 .unwrap_or(gz_bytes);

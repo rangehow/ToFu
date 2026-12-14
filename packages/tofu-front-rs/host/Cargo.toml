@@ -47,7 +47,7 @@ flate2.workspace = true
 tar = "0.4"
 tempfile.workspace = true
 rustix = { version = "1", features = ["fs", "process", "system"] }
-reqwest = { workspace = true, default-features = false, features = ["rustls", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
+reqwest = { workspace = true, default-features = false, features = ["rustls-no-provider", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"

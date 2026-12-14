@@ -1584,7 +1584,7 @@
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "opt-in differential soak over 10,000 random entity graphs; run explicitly with --ignored"]
     fn batched_walks_equal_per_page_walks_on_10000_random_graphs() {
         assert_batched_walks_equal_per_page_walks(0..10_000);
     }
@@ -1611,7 +1611,7 @@
     /// (`batched`). The peak RSS is reset after the tree is built, so the
     /// printed growth is the walk's own.
     #[test]
-    #[ignore]
+    #[ignore = "opt-in tree-walk memory benchmark; set TOFU_DB_WALK_BENCH_LEAVES"]
     fn measure_walk_memory_on_a_crafted_tree() {
         let Some(leaves) = std::env::var("TOFU_DB_WALK_BENCH_LEAVES").ok().and_then(|value| value.parse::<usize>().ok())
         else {

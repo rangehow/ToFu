@@ -112,12 +112,12 @@
   - **Action**: Split into semantic submodules (planning/scan, SQLite/Postgres execution, verification/reporting; HTTP router, health/status, restart/reload, certification/admin endpoints, tests).
   - **Verify**: `make test-sql-authority && cargo test --locked --offline -p tofu-manager && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-15: Decompose `tofu-front-host` route monoliths: `routes/resources_hub.rs` (3,200 LOC), `routes/devices.rs` (4,102 LOC), and `routes/router.rs` (5,182 LOC) (L3)**
+- [x] **[DONE] `613447730` P1-15: Decompose `tofu-front-host` route monoliths: `routes/resources_hub.rs` (3,196 -> 8 modules <=766 LOC), `routes/devices.rs` (4,092 -> 8 modules <=754 LOC), and `routes/router.rs` (5,745 -> 12 modules <=772 LOC) (L3)**
   - **Target**: `packages/tofu-front-rs/host/src/routes/{resources_hub,devices,router}/`
   - **Action**: Split each monolithic route module into cohesive domain submodules (dispatch, per-resource handlers, payload validation/mappers, tests) while keeping O(1) prefix dispatcher contracts unchanged.
   - **Verify**: `make test-api-core && make architecture-check`
 
-- [ ] **[TODO] P1-16: Decompose `tofu-core-rs` & `tofu-server` tool/execution monoliths: `tools/web.rs` (4,775 LOC), `tools/router_channel_watchdog.rs` (4,774 LOC), and `native_execution.rs` (4,548 LOC) (L3–L5)**
+- [ ] **[IN_PROGRESS] P1-16: Decompose `tofu-core-rs` & `tofu-server` tool/execution monoliths: `tools/web.rs` (4,775 LOC), `tools/router_channel_watchdog.rs` (4,774 LOC), and `native_execution.rs` (4,548 LOC) (L3–L5)**
   - **Target**: `packages/tofu-core-rs/src/engine/tools/{web,router_channel_watchdog}/`, `packages/tofu-server/src/native_execution/`
   - **Action**: Split each monolith into cohesive semantic submodules plus sibling `tests.rs`, checking latest `main` beforehand to avoid peer conflicts.
   - **Verify**: `make test-engine && make test-server && make architecture-check`

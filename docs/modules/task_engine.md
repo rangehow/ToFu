@@ -17,7 +17,7 @@ cancellation or crash.
 | Resident task admission, live control and shutdown | `packages/tofu-server/src/execution_host/host.rs`, `ops.rs` |
 | One model/tool round, tool effects, settlement, checkpoints | `packages/tofu-core-rs/src/engine/session.rs`, `tools/`, `settlement.rs`, `checkpoint.rs` |
 | Production engine composition over storage and providers | `packages/tofu-core-rs/src/engine/serve.rs` |
-| Composed server execution port and command registry | `packages/tofu-server/src/execution.rs`, `native_execution.rs` |
+| Composed server execution port and command registry | `packages/tofu-server/src/execution.rs`, `native_execution/` |
 | Task domains: prompt, trace, inspector, policies, replay | `packages/tofu-tasks/src/` |
 | Handlers, segments, message builder, stream and commit round | `packages/tofu-tasks/src/` |
 | Context composer, tool dispatch and orchestrator | `packages/tofu-core-rs/src/engine/` |
@@ -92,7 +92,7 @@ error and the parent integrates unaffected work.
 
 Foreground command interrupt lives in the engine's command control. Moving a
 live `run_command` to the background uses `tofu-server`'s command registry
-(`src/native_execution.rs`): the owner, task, round and tool-call identity
+(`src/native_execution/`): the owner, task, round and tool-call identity
 claim the process, the accepted transfer returns a background command id, and
 the process remains under server shutdown supervision. A composition without
 that registry returns a typed refusal; it never fabricates a background id.

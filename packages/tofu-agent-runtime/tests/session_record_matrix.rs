@@ -6,6 +6,7 @@
 //! identifiers or generation counters are silently wrong.
 
 use serde_json::{json, Value};
+use tofu_agent_runtime::contracts::RuntimeError;
 use tofu_agent_runtime::session::RuntimeSessionBinding;
 
 fn record() -> Value {
@@ -56,6 +57,16 @@ fn a_well_formed_record_round_trips() {
         decoded
             .validate()
             .unwrap_or_else(|error| panic!("{field}: {error:?}"));
+        match field {
+            "environment_id" => assert_eq!(decoded.environment_id, "local"),
+            "workspace_id" => assert_eq!(decoded.workspace_id, ""),
+            "generation" => assert_eq!(decoded.generation, 1),
+            "last_committed_turn_id" => assert_eq!(decoded.last_committed_turn_id, ""),
+            "delivered_context_digest" => assert_eq!(decoded.delivered_context_digest, ""),
+            "handoff_record_id" => assert_eq!(decoded.handoff_record_id, ""),
+            "updated_at" => assert_eq!(decoded.updated_at, 0.0),
+            other => unreachable!("unexpected optional field {other}"),
+        }
     }
 }
 
@@ -92,11 +103,18 @@ fn malformed_records_are_rejected() {
         ),
     ];
     for (label, text) in cases {
-        let outcome = serde_json::from_str::<RuntimeSessionBinding>(&text);
-        assert!(outcome.is_err(), "{label} was accepted: {text}");
-        // The error is a governed decode error, never a panic.
-        let message = outcome.expect_err("rejected").to_string();
-        assert!(!message.is_empty(), "{label} produced an empty error");
+        let err = match serde_json::from_str::<RuntimeSessionBinding>(&text) {
+            Ok(decoded) => panic!("{label} was accepted: {text} -> {decoded:?}"),
+            Err(err) => err,
+        };
+        assert!(
+            err.is_syntax() || err.is_eof() || err.is_data(),
+            "{label} produced unexpected error category: {err:?}"
+        );
+        assert!(
+            !err.to_string().is_empty(),
+            "{label} produced an empty error"
+        );
     }
 
     // Invalid UTF-8 bytes are rejected rather than lossily decoded.
@@ -105,9 +123,13 @@ fn malformed_records_are_rejected() {
     bytes.extend_from_slice(
         br#"","owner_id":"o","runtime_instance_id":"r","external_session_id":"e"}"#,
     );
+    let utf8_err = match serde_json::from_slice::<RuntimeSessionBinding>(&bytes) {
+        Ok(decoded) => panic!("invalid UTF-8 was accepted: {decoded:?}"),
+        Err(err) => err,
+    };
     assert!(
-        serde_json::from_slice::<RuntimeSessionBinding>(&bytes).is_err(),
-        "invalid UTF-8 was accepted"
+        utf8_err.is_syntax() || utf8_err.is_data(),
+        "unexpected error for invalid UTF-8: {utf8_err:?}"
     );
 }
 
@@ -122,19 +144,23 @@ fn blank_identifiers_and_zero_generation_are_refused() {
         for blank in ["", "   ", "\n\t"] {
             let value: RuntimeSessionBinding =
                 serde_json::from_value(with(field, json!(blank))).expect("shape is valid");
-            assert!(
-                value.validate().is_err(),
-                "blank {field} ({blank:?}) was accepted"
+            assert_eq!(
+                value.validate(),
+                Err(RuntimeError::invalid(&format!("{field} is required"))),
+                "blank {field} ({blank:?}) must return exact RuntimeError::InvalidInput"
             );
         }
     }
     let zero: RuntimeSessionBinding =
         serde_json::from_value(with("generation", json!(0))).expect("shape is valid");
-    assert!(zero.validate().is_err(), "generation 0 was accepted");
+    assert_eq!(
+        zero.validate(),
+        Err(RuntimeError::invalid("generation must be positive"))
+    );
 
     let max: RuntimeSessionBinding =
         serde_json::from_value(with("generation", json!(u64::MAX))).expect("u64::MAX fits");
-    max.validate().expect("u64::MAX generation is usable");
+    assert_eq!(max.validate(), Ok(()));
 }
 
 #[test]

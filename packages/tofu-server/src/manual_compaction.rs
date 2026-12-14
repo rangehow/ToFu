@@ -7,6 +7,9 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::direct_model_price::DirectModelPrice;
+use crate::execution_host::compaction_worker::{
+    deliver_summary_delta, deliver_summary_done, deliver_summary_failed, deliver_summary_start,
+};
 use crate::execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
@@ -26,7 +29,7 @@ use tofu_core_rs::engine::{
     cancel::CancelToken,
     compaction::summary_verdict,
     context::{build_summary_prompt, estimate_messages_tokens},
-    ports::ProviderRequest,
+    ports::{ProviderRequest, StreamItem},
     provider_routing::{
         ModelRoutingStore, ResolvedProviderRoute, RouteLookup, StorageProviderResolver,
     },
@@ -35,6 +38,7 @@ use tofu_core_rs::engine::{
     },
     types::{Message, ProviderOutcome, Role},
 };
+use tofu_front_host::push::hub::PushHub;
 use tofu_front_host::routes::execution::{CompactionBilling, TaskExecutionFailure};
 use tofu_storage_client::{StorageError, StorageV2Client};
 use tofu_tasks::compaction_payload::build_turn_compaction_payload;
@@ -334,12 +338,54 @@ fn summarize_once(
     provider: &ResilientStreamingProvider<Arc<dyn StreamingTransportPort>>,
     model: String,
     prompt: Vec<Message>,
+    on_delta: &mut dyn FnMut(&str),
 ) -> (ProviderOutcome, u32) {
     provider.stream_with_stats(
         &ProviderRequest::new(model, prompt, 1, false),
-        &mut |_| {},
+        &mut |item| {
+            if let StreamItem::Text(chunk) = item {
+                if !chunk.is_empty() {
+                    on_delta(&chunk);
+                }
+            }
+        },
         &CancelToken::new(),
     )
+}
+
+fn failure_receipt(reason: &str) -> Map<String, Value> {
+    let mut receipt = Map::new();
+    receipt.insert("trigger".to_owned(), json!("manual"));
+    receipt.insert("status".to_owned(), json!("failed"));
+    receipt.insert("reason".to_owned(), json!(reason));
+    receipt
+}
+
+fn emit_publish_outcome(
+    push_hub: Option<&Arc<PushHub>>,
+    owner_scope: u64,
+    conversation: &str,
+    archive_id: &str,
+    result: &Result<Value, TaskExecutionFailure>,
+) {
+    let Some(hub) = push_hub else {
+        return;
+    };
+    match result {
+        Ok(payload) => {
+            deliver_summary_done(hub, owner_scope, conversation, payload);
+        }
+        Err(failure) => {
+            deliver_summary_failed(
+                hub,
+                owner_scope,
+                conversation,
+                Some(json!(archive_id)),
+                &failure.code,
+                Some(failure_receipt(&failure.code)),
+            );
+        }
+    }
 }
 
 fn summary_failed() -> TaskExecutionFailure {
@@ -454,6 +500,7 @@ fn settle_paid_response(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compact(
     storage: Option<&(Arc<StorageV2Client>, PathBuf)>,
     owner: i64,
@@ -462,6 +509,7 @@ pub(crate) fn compact(
     document: &Value,
     account: Option<&CompactionBilling>,
     network: Option<Arc<dyn StreamingTransportPort>>,
+    push_hub: Option<&Arc<PushHub>>,
 ) -> Result<Value, TaskExecutionFailure> {
     let owner_scope = u64::try_from(owner)
         .ok()
@@ -527,6 +575,15 @@ pub(crate) fn compact(
             record.held_micro,
         );
         let billable = settle_paid_response(&billing, owner_scope, &paid_request_id, &record)?;
+        let resume_archive_id = format!("manual-{paid_request_id}");
+        if let Some(hub) = push_hub {
+            deliver_summary_start(
+                hub,
+                owner_scope,
+                conversation,
+                Some(json!(resume_archive_id)),
+            );
+        }
         let result = publish_response(
             client,
             owner,
@@ -536,6 +593,13 @@ pub(crate) fn compact(
             &paid_request_id,
             response,
             billable,
+        );
+        emit_publish_outcome(
+            push_hub,
+            owner_scope,
+            conversation,
+            &resume_archive_id,
+            &result,
         );
         if result.is_ok() {
             record.response = None;
@@ -629,13 +693,40 @@ pub(crate) fn compact(
         }
         return Err(storage_failure(error));
     }
+    if let Some(hub) = push_hub {
+        deliver_summary_start(hub, owner_scope, conversation, Some(json!(archive_id)));
+    }
     let started = Instant::now();
-    let (outcome, attempts) = summarize_once(&provider, model.clone(), prompt);
+    let (outcome, attempts) = summarize_once(&provider, model.clone(), prompt, &mut |chunk| {
+        if let Some(hub) = push_hub {
+            deliver_summary_delta(
+                hub,
+                owner_scope,
+                conversation,
+                Some(json!(archive_id)),
+                chunk,
+            );
+        }
+    });
+    let emit_failed = |failure: TaskExecutionFailure| -> TaskExecutionFailure {
+        if let Some(hub) = push_hub {
+            deliver_summary_failed(
+                hub,
+                owner_scope,
+                conversation,
+                Some(json!(archive_id)),
+                &failure.code,
+                Some(failure_receipt(&failure.code)),
+            );
+        }
+        failure
+    };
     if attempts == 0 {
         if let Some((billing, record, _)) = &billing {
-            settle_paid_response(billing, owner_scope, &request_id, record)?;
+            settle_paid_response(billing, owner_scope, &request_id, record)
+                .map_err(&emit_failed)?;
         }
-        return Err(summary_failed());
+        return Err(emit_failed(summary_failed()));
     }
     let unknown_usage = || {
         if billing.is_some() {
@@ -645,10 +736,10 @@ pub(crate) fn compact(
         }
     };
     let ProviderOutcome::Completed { usage, .. } = &outcome else {
-        return Err(unknown_usage());
+        return Err(emit_failed(unknown_usage()));
     };
     if attempts != 1 {
-        return Err(unknown_usage());
+        return Err(emit_failed(unknown_usage()));
     }
     let quote = price
         .quote(
@@ -658,7 +749,7 @@ pub(crate) fn compact(
             account.map_or(0.0, |account| account.margin),
             dialect,
         )
-        .ok_or_else(unknown_usage)?;
+        .ok_or_else(|| emit_failed(unknown_usage()))?;
     let response = CompactionResponse {
         summary: summary_verdict(&outcome)
             .ok()
@@ -682,15 +773,18 @@ pub(crate) fn compact(
         record.response = Some(response);
         // Freeze the accepted response before any invoice or debit. A
         // resumed request never consults the provider for this revision.
-        let version = save_paid_record(client, &request_id, version, &record)?;
+        let version =
+            save_paid_record(client, &request_id, version, &record).map_err(&emit_failed)?;
         // Use the stored representation on both paths, including any
         // normalization performed by the command's write redactor.
-        let (stored_version, mut record) = read_paid_record(client, &request_id)?
-            .ok_or_else(|| pending_billing(&request_id, false))?;
+        let (stored_version, mut record) = read_paid_record(client, &request_id)
+            .map_err(&emit_failed)?
+            .ok_or_else(|| emit_failed(pending_billing(&request_id, false)))?;
         if stored_version != version || record.response.is_none() {
-            return Err(already_admitted());
+            return Err(emit_failed(already_admitted()));
         }
-        let billable = settle_paid_response(&billing, owner_scope, &request_id, &record)?;
+        let billable = settle_paid_response(&billing, owner_scope, &request_id, &record)
+            .map_err(&emit_failed)?;
         let result = publish_response(
             client,
             owner,
@@ -701,13 +795,14 @@ pub(crate) fn compact(
             record.response.as_ref().expect("response was stored"),
             billable,
         );
+        emit_publish_outcome(push_hub, owner_scope, conversation, &archive_id, &result);
         if result.is_ok() {
             record.response = None;
             let _ = save_paid_record(client, &request_id, version, &record);
         }
         return result;
     }
-    publish_response(
+    let result = publish_response(
         client,
         owner,
         conversation,
@@ -716,7 +811,9 @@ pub(crate) fn compact(
         &request_id,
         &response,
         0,
-    )
+    );
+    emit_publish_outcome(push_hub, owner_scope, conversation, &archive_id, &result);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]

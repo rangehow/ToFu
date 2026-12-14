@@ -1794,10 +1794,14 @@ mod tests {
 
     #[test]
     fn lane_remove_precheck_and_restore_status() {
-        assert!(ln_remove_precheck("feat", "refs/heads/main", "", None, false, 0, "").is_err());
+        let missing = ln_remove_precheck("feat", "refs/heads/main", "", None, false, 0, "")
+            .expect_err("missing branch tip must fail");
         assert!(
-            ln_remove_precheck("feat", "refs/heads/main", "abc", Some("/w"), true, 0, "").is_ok()
+            matches!(missing, ProjectError::Runtime(ref msg) if msg.contains("branch feat does not exist")),
+            "unexpected error: {missing:?}"
         );
+        ln_remove_precheck("feat", "refs/heads/main", "abc", Some("/w"), true, 0, "")
+            .expect("clean lane with 0 ahead commits passes precheck");
         let msg = ln_restore_status_message("abcdef1234567890", false, false, None);
         assert_eq!(msg["apply"], false);
         assert!(msg["message"].as_str().unwrap().contains("abcdef123456"));

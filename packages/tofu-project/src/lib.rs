@@ -78,3 +78,38 @@ pub mod workspace_meta;
 pub mod write_lease_arbiter;
 
 pub use error::{ProjectError, ProjectResult};
+
+#[cfg(test)]
+pub(crate) mod tempdir_guard {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
+            let pid = std::process::id();
+            loop {
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("{prefix}{pid}-{seq}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

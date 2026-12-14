@@ -266,7 +266,7 @@ fn prepared_message_identity_is_deterministic_and_body_bound() {
         json!({"content": "x", "idempotency_key": ""}),
         json!({"content": "x", "idempotency_key": "k", "kind": "bogus-kind"}),
     ] {
-        assert!(
+        assert_eq!(
             project_domain::prepare_submit_message(
                 "mb",
                 "s",
@@ -276,9 +276,11 @@ fn prepared_message_identity_is_deterministic_and_body_bound() {
                 0,
                 project_mailbox_write::limit("messageChars"),
                 project_mailbox_write::limit("messageBytes"),
-            )
-            .is_err(),
-            "must reject: {bad}"
+            ),
+            Err(tofu_turn_lifecycle::error::RpcError::project_message(
+                "Invalid message content, kind or idempotency identity"
+            )),
+            "must reject with exact project_message error: {bad}"
         );
     }
 }

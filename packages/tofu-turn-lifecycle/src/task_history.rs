@@ -1234,48 +1234,306 @@ mod tests {
     use super::*;
 
     #[test]
-    fn committed_history_keeps_legacy_board_task_identity() {
+    fn committed_history_keeps_legacy_board_task_identity_and_reconciles_deltas() {
         let head = json!({
-            "board":{"revision":1,"updatedAt":17,
-                "tasks":[{"title":"Legacy board title","status":"completed"}]},
+            "board": {
+                "revision": 2,
+                "updatedAt": 17,
+                "tasks": [{"title": "Legacy board title", "status": "completed"}]
+            },
+            "historyDelta": [
+                {"key": "k_old", "title": "Old", "status": "cancelled", "changedRevision": 2}
+            ]
         });
-        let records = committed_history_records(head.as_object().unwrap(), BTreeMap::new(), None);
-        let [(record, Some(task))] = records.as_slice() else {
-            panic!("{records:?}")
-        };
-        assert_eq!(record["key"], title_key("Legacy board title"));
-        assert_eq!(record["title"], task["title"]);
-        assert_eq!(record["changedAt"], 17);
+        let mut indexed = BTreeMap::new();
+        indexed.insert(
+            "k_future".to_owned(),
+            json!({"key": "k_future", "title": "Future", "changedRevision": 99}),
+        );
+        let records = committed_history_records(head.as_object().unwrap(), indexed, None);
+        // k_future (> board_revision) is dropped; k_old from historyDelta + legacy on-board task kept.
+        assert_eq!(records.len(), 2);
+        let delta_row = records.iter().find(|(r, _)| r["key"] == "k_old").unwrap();
+        assert!(delta_row.1.is_none());
+        let legacy_row = records
+            .iter()
+            .find(|(r, _)| r["key"] == title_key("Legacy board title"))
+            .unwrap();
+        assert_eq!(legacy_row.0["title"], "Legacy board title");
+        assert_eq!(legacy_row.1.unwrap()["status"], "completed");
+        assert_eq!(legacy_row.0["changedAt"], 17);
+
+        // is_indexed ignores translation-only differences and honors higher changedRevision.
+        let committed = json!({"key": "k1", "title": "A", "changedRevision": 3});
+        assert!(!is_indexed(None, &committed));
+        assert!(is_indexed(
+            Some(
+                &json!({"key": "k1", "title": "A", "changedRevision": 3, "translation": {"target": "zh"}})
+            ),
+            &committed
+        ));
+        assert!(is_indexed(
+            Some(&json!({"key": "k1", "changedRevision": 4})),
+            &committed
+        ));
+        assert!(!is_indexed(
+            Some(&json!({"key": "k1", "changedRevision": 2})),
+            &committed
+        ));
     }
 
     #[test]
-    fn sequence_matcher_rename_preserves_identity() {
+    fn sequence_matcher_rename_departure_and_returning_recreation_preserve_identity() {
         let scope =
             json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});
+        assert!(progress_head_key(1, "/p").starts_with("1:"));
+        assert!(scope_prefix(&scope).starts_with("1:"));
+
         let b1 = json!({
             "revision": 1,
             "updatedAt": 1000,
             "summary": "S",
             "tasks": [
                 {"title": "Keep A", "status": "completed"},
-                {"title": "Draft report", "status": "in_progress"},
-                {"title": "Keep C", "status": "pending"}
+                {"title": "Draft report", "status": "in_progress", "blocker": {"kind": "active_dispatch", "assignmentId": "a1"}},
+                {"title": "Keep C", "status": "pending"},
+                {"title": "Temp task", "status": "cancelled", "reason": "paused"}
             ]
         });
+        // Revision 2 renames "Draft report" -> "Finalize report" (bounded by Keep A & Keep C)
+        // and removes "Temp task" cleanly after Keep C.
         let b2 = json!({
             "revision": 2,
             "updatedAt": 2000,
             "summary": "S",
             "tasks": [
                 {"title": "Keep A", "status": "completed"},
-                {"title": "Finalize report", "status": "in_progress"},
+                {"title": "Finalize report", "status": "completed", "due": "2026-12-01T00:00:00Z"},
                 {"title": "Keep C", "status": "pending"}
             ]
         });
-        let (records, keys) = fold_boards(&scope, &[b1, b2]).unwrap();
+        // Revision 3 recreates "Temp task" -> returning_key restores its departed identity!
+        let b3 = json!({
+            "revision": 3,
+            "updatedAt": 3000,
+            "summary": "S",
+            "tasks": [
+                {"title": "Keep A", "status": "completed"},
+                {"title": "Finalize report", "status": "completed"},
+                {"title": "Keep C", "status": "pending"},
+                {"title": "Temp task", "status": "pending"}
+            ]
+        });
+        let (records, keys) = fold_boards(&scope, &[b1, b2, b3]).unwrap();
         let keys = keys.unwrap();
         assert_eq!(keys[1], title_key("Draft report"));
         assert_eq!(records[&keys[1]]["title"], "Finalize report");
         assert_eq!(records[&keys[1]]["formerTitles"], json!(["Draft report"]));
+        assert_eq!(records[&keys[1]]["lastAssignmentId"], "a1");
+        assert_eq!(records[&keys[1]]["completedAt"], 2000);
+        // Returned task reuses original key and clears departedAt/departedRevision.
+        assert_eq!(keys[3], title_key("Temp task"));
+        assert!(records[&keys[3]].get("departedAt").is_none());
+        assert_eq!(records[&keys[3]]["status"], "pending");
+
+        // Ambiguous 2-to-1 contiguous replacement must NOT guess which old task was renamed.
+        let amb_prev = json!({
+            "revision": 1,
+            "tasks": [
+                {"title": "Old1", "status": "in_progress"},
+                {"title": "Old2", "status": "in_progress"}
+            ]
+        });
+        let amb_next = json!({
+            "revision": 2,
+            "tasks": [{"title": "Combined", "status": "in_progress"}]
+        });
+        let amb_matched = plan_transition_match_existing(
+            &amb_prev,
+            &[title_key("Old1"), title_key("Old2")],
+            &amb_next,
+        );
+        assert_eq!(amb_matched, vec![None]);
+
+        // Duplicate identical titles get distinct keys (first gets title_key, second gets unique_key).
+        let dup_board = json!({
+            "revision": 1,
+            "updatedAt": 100,
+            "summary": "S",
+            "tasks": [
+                {"title": "Repeat", "status": "pending"},
+                {"title": "Repeat", "status": "pending"}
+            ]
+        });
+        let (_, dup_keys) = fold_boards(&scope, &[dup_board]).unwrap();
+        let dup_keys = dup_keys.unwrap();
+        assert_eq!(dup_keys[0], title_key("Repeat"));
+        assert_eq!(dup_keys[1], unique_key("Repeat", 1, 1));
+        assert_ne!(dup_keys[0], dup_keys[1]);
+    }
+
+    #[test]
+    fn boards_from_rounds_translations_due_outcome_history_page_and_report_links() {
+        // Replay update_task_progress + todo_write + reset on rev==1 + post-commit committed error.
+        let rounds = vec![
+            json!({
+                "toolName": "update_task_progress",
+                "tEnd": 100,
+                "toolArgs": {"summary": "S1", "tasks": [{"title": "T1", "status": "pending"}]},
+                "toolContent": {"changed": true, "revision": 1}
+            }),
+            json!({
+                "toolName": "update_task_progress",
+                "tEnd": 200,
+                "toolArgs": {"changes": [{"title": "T1", "status": "in_progress"}]},
+                "toolContent": {"code": "task_board_post_commit_failure", "details": {"committed": true}},
+                "results": [{"coordinatorProgress": {"revision": 2}}]
+            }),
+            json!({
+                "toolName": "todo_write",
+                "tEnd": 300,
+                "toolArgs": {"todos": [{"content": "T1", "status": "completed"}], "explanation": "done"},
+                "results": [{"coordinatorProgress": {"revision": 3}}]
+            }),
+        ];
+        let replayed = boards_from_rounds_candidates(&rounds);
+        assert_eq!(replayed.len(), 3);
+        assert_eq!(replayed[1]["tasks"][0]["status"], "in_progress");
+        assert_eq!(replayed[2]["tasks"][0]["status"], "completed");
+
+        // carry_translation merges stored + board translations and clears when target absent.
+        let mut rec = json!({"title": "Build", "progress": "Half", "reason": "Wait"});
+        assert_eq!(task_texts(&rec), vec!["Build", "Half", "Wait"]);
+        carry_translation(
+            &mut rec,
+            Some(&json!({"target": "zh", "texts": [{"source": "Build", "text": "构建"}]})),
+            Some(&json!({"target": "zh", "texts": [{"source": "Half", "text": "一半"}]})),
+            Some("zh"),
+        );
+        assert_eq!(rec["translation"]["texts"].as_array().unwrap().len(), 2);
+
+        // due_outcome covers met, missed, withdrawn, open.
+        assert_eq!(
+            due_outcome(&json!({"dueAt": 100, "status": "cancelled"}), 200),
+            Some("withdrawn")
+        );
+        assert_eq!(
+            due_outcome(
+                &json!({"dueAt": 100, "status": "completed", "completedAt": 90}),
+                200
+            ),
+            Some("met")
+        );
+        assert_eq!(
+            due_outcome(
+                &json!({"dueAt": 100, "status": "completed", "completedAt": 110}),
+                200
+            ),
+            Some("missed")
+        );
+        assert_eq!(
+            due_outcome(&json!({"dueAt": 100, "status": "pending"}), 50),
+            Some("open")
+        );
+        assert_eq!(
+            due_outcome(&json!({"dueAt": 100, "status": "pending"}), 150),
+            Some("missed")
+        );
+
+        // build_history_entry, validate_history_query, and paginated build_history_page.
+        let k1 = title_key("Alpha");
+        let k2 = title_key("Beta");
+        let e1 = build_history_entry(
+            &json!({"key": k1, "title": "Alpha", "status": "in_progress", "changedAt": 200, "dueAt": 500}),
+            Some(&json!({"updatedAt": 250})),
+            Some(&json!({"title": "Alpha", "status": "in_progress", "progress": "working"})),
+            300,
+        )
+        .unwrap();
+        assert_eq!(e1["onBoard"], true);
+        assert_eq!(e1["dropped"], false);
+        assert_eq!(e1["dueOutcome"], "open");
+
+        let e2 = build_history_entry(
+            &json!({"key": k2, "title": "Beta", "formerTitles": ["Old Beta"], "status": "pending", "changedAt": 100}),
+            None,
+            None,
+            300,
+        )
+        .unwrap();
+        assert_eq!(e2["onBoard"], false);
+        assert_eq!(e2["dropped"], true);
+
+        let groups = vec!["in_progress".to_owned(), "dropped".to_owned()];
+        assert_eq!(
+            validate_history_query(&groups, Some("bogus"), &json!(""), &Value::Null),
+            Err(RpcError::value("group must be one of in_progress, dropped"))
+        );
+        assert_eq!(
+            validate_history_query(&groups, None, &json!(123), &Value::Null),
+            Err(RpcError::value("q must be text"))
+        );
+
+        let page1 = build_history_page(
+            &groups,
+            1,
+            "/repo",
+            &json!("c1"),
+            &json!(1),
+            true,
+            None,
+            vec![e1.clone(), e2.clone()],
+            None,
+            "",
+            None,
+        );
+        assert_eq!(page1["coverage"], "page");
+        assert_eq!(page1["counts"], json!({"in_progress": 1, "dropped": 1}));
+        let cur = page1["nextCursor"].as_str().unwrap();
+        let validated = validate_history_query(&groups, None, &json!(""), &json!(cur)).unwrap();
+        let after_arr = validated["after"].as_array().unwrap();
+        let after_tuple = (
+            after_arr[0].as_i64().unwrap(),
+            after_arr[1].as_i64().unwrap(),
+            after_arr[2].as_str().unwrap().to_owned(),
+        );
+        let page2 = build_history_page(
+            &groups,
+            1,
+            "/repo",
+            &json!("c1"),
+            &json!(1),
+            true,
+            None,
+            vec![e1.clone(), e2.clone()],
+            None,
+            "",
+            Some(after_tuple),
+        );
+        assert_eq!(page2["coverage"], "complete");
+        assert_eq!(page2["tasks"][0]["title"], "Beta");
+
+        // Cursor for a different query needle is rejected.
+        assert_eq!(
+            validate_history_query(&groups, None, &json!("beta"), &json!(cur)),
+            Err(RpcError::value(
+                "cursor does not belong to this history query"
+            ))
+        );
+
+        // report_links_prefix & resolve_report_tasks_pure matches current, former, case/ws-normalized, and reports missing.
+        assert!(report_links_prefix(1, "/p", "c1").starts_with("1:"));
+        let (found, missing) = resolve_report_tasks_pure(
+            &[e1, e2],
+            &[
+                "alpha".to_owned(),
+                "old  beta".to_owned(),
+                "Nonexistent".to_owned(),
+            ],
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0]["title"], "Alpha");
+        assert_eq!(found[1]["title"], "Beta");
+        assert_eq!(missing, vec!["Nonexistent".to_owned()]);
     }
 }

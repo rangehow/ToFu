@@ -3,7 +3,7 @@ use tofu_agent_runtime::context::{
     build_handoff_record, project_context, HandoffSummary, PreparedContext,
 };
 use tofu_agent_runtime::contracts::{
-    ContextAuthority, RuntimeCapabilities, RuntimeSession, RuntimeUsage, TurnStatus,
+    ContextAuthority, RuntimeCapabilities, RuntimeError, RuntimeSession, RuntimeUsage, TurnStatus,
 };
 use tofu_agent_runtime::routing::{require_runtime_for_purpose, ExecutionPurpose};
 use tofu_agent_runtime::session::{MemorySessionStore, RuntimeSessionBinding, RuntimeSessionStore};
@@ -57,10 +57,51 @@ fn capabilities_round_trip_and_model_round_gate() {
     let encoded = serde_json::to_value(&caps).unwrap();
     let decoded: RuntimeCapabilities = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded, caps);
-    assert!(require_runtime_for_purpose(&caps, ExecutionPurpose::ModelRound).is_err());
-    assert!(require_runtime_for_purpose(&caps, ExecutionPurpose::SupportTask).is_err());
-    assert!(require_runtime_for_purpose(&caps, ExecutionPurpose::AgentTurn).is_ok());
-    assert!(caps.require("supports_native_resume").is_ok());
+    assert_eq!(
+        require_runtime_for_purpose(&caps, ExecutionPurpose::ModelRound),
+        Err(RuntimeError::unsupported("supports_model_round"))
+    );
+    assert_eq!(
+        require_runtime_for_purpose(&caps, ExecutionPurpose::SupportTask),
+        Err(RuntimeError::unsupported("supports_model_round"))
+    );
+    assert_eq!(
+        require_runtime_for_purpose(&caps, ExecutionPurpose::MultiAgentWorker),
+        Err(RuntimeError::unsupported("supports_background_execution"))
+    );
+    assert_eq!(
+        require_runtime_for_purpose(&caps, ExecutionPurpose::AgentTurn),
+        Ok(())
+    );
+    assert_eq!(caps.require("supports_native_resume"), Ok(()));
+    assert_eq!(
+        caps.require("supports_native_fork"),
+        Err(RuntimeError::unsupported("supports_native_fork"))
+    );
+    let bg_caps = RuntimeCapabilities {
+        supports_background_execution: true,
+        ..caps.clone()
+    };
+    assert_eq!(
+        require_runtime_for_purpose(&bg_caps, ExecutionPurpose::MultiAgentWorker),
+        Ok(())
+    );
+    let model_caps = RuntimeCapabilities {
+        supports_model_round: true,
+        ..caps
+    };
+    assert_eq!(
+        require_runtime_for_purpose(&model_caps, ExecutionPurpose::ModelRound),
+        Ok(())
+    );
+    assert_eq!(
+        require_runtime_for_purpose(&model_caps, ExecutionPurpose::SupportTask),
+        Ok(())
+    );
+    assert_eq!(
+        require_runtime_for_purpose(&model_caps, ExecutionPurpose::MultiAgentWorker),
+        Ok(())
+    );
 }
 
 #[test]
@@ -133,10 +174,13 @@ fn handoff_record_is_content_addressed_and_tamper_visible() {
         None,
     );
     let record = build_handoff_record("conv-1", &session, &projection, 10.0);
-    assert!(record.verify().is_ok());
+    assert_eq!(record.verify(), Ok(()));
     let mut tampered = record.clone();
     tampered.covered_turn_ids = vec!["tampered".to_string()];
-    assert!(tampered.verify().is_err());
+    assert_eq!(
+        tampered.verify(),
+        Err("handoff_id does not match its content".to_string())
+    );
     let encoded = serde_json::to_value(&record).unwrap();
     let decoded: tofu_agent_runtime::context::ContextHandoffRecord =
         serde_json::from_value(encoded).unwrap();
@@ -184,5 +228,15 @@ fn usage_never_invents_unknown_values() {
         ..RuntimeUsage::default()
     };
     assert!(usage.is_known());
-    assert_eq!(TurnStatus::Completed, TurnStatus::Completed);
+    for (status, expected_wire) in [
+        (TurnStatus::Completed, "\"completed\""),
+        (TurnStatus::Failed, "\"failed\""),
+        (TurnStatus::Interrupted, "\"interrupted\""),
+        (TurnStatus::Cancelled, "\"cancelled\""),
+    ] {
+        let wire = serde_json::to_string(&status).unwrap();
+        assert_eq!(wire, expected_wire);
+        let decoded: TurnStatus = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, status);
+    }
 }

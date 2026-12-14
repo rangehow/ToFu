@@ -94,8 +94,13 @@ fn assert_no_panic<T>(label: &str, mut body: impl FnMut(&str) -> T) {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             body(&input);
         }));
-        if outcome.is_err() {
-            failures.push(format!("{name} ({} bytes)", input.len()));
+        if let Err(payload) = outcome {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("<non-string panic>");
+            failures.push(format!("{name} ({} bytes): {detail}", input.len()));
         }
     }
     assert!(
@@ -109,31 +114,163 @@ fn assert_no_panic<T>(label: &str, mut body: impl FnMut(&str) -> T) {
 #[test]
 fn shell_structure_parser_never_panics_on_external_text() {
     assert_no_panic("parse_shell_structure", |input| {
-        let _ = parse_shell_structure(input);
+        let char_len = input.chars().count();
+        match parse_shell_structure(input) {
+            Ok(items) => {
+                let encoded = serde_json::to_value(&items).expect("shell items serialize");
+                let decoded: Vec<ShellItem> =
+                    serde_json::from_value(encoded).expect("shell items deserialize");
+                assert_eq!(items, decoded, "round-trip diverged for {input:?}");
+                assert_eq!(
+                    parse_shell_structure(input),
+                    Ok(items),
+                    "parse_shell_structure not deterministic for {input:?}"
+                );
+            }
+            Err(ProjectError::ShellStructureUnknown { reason, offset }) => {
+                assert!(!reason.is_empty(), "empty reason for {input:?}");
+                assert!(
+                    offset <= char_len,
+                    "offset {offset} > char_len {char_len} for {input:?}"
+                );
+            }
+            Err(other) => panic!("unexpected error variant for {input:?}: {other:?}"),
+        }
     });
-    assert_no_panic("drop_continuations", drop_continuations);
-    assert_no_panic("command_admission_view", command_admission_view);
-    assert_no_panic("literal_heredoc_body_view", literal_heredoc_body_view);
+    assert_no_panic("drop_continuations", |input| {
+        let out = drop_continuations(input);
+        assert!(out.len() <= input.len(), "grew input: {input:?} -> {out:?}");
+        assert!(
+            !out.contains("\\\n"),
+            "continuation remained for {input:?}: {out:?}"
+        );
+        assert_eq!(drop_continuations(input), out, "non-deterministic");
+    });
+    assert_no_panic("command_admission_view", |input| {
+        let out = command_admission_view(input);
+        assert_eq!(
+            out.chars().count(),
+            input.chars().count(),
+            "char length changed for {input:?}"
+        );
+        assert_eq!(command_admission_view(input), out, "non-deterministic");
+    });
+    assert_no_panic("literal_heredoc_body_view", |input| {
+        let out = literal_heredoc_body_view(input);
+        assert_eq!(
+            out.chars().count(),
+            input.chars().count(),
+            "char length changed for {input:?}"
+        );
+        assert_eq!(literal_heredoc_body_view(input), out, "non-deterministic");
+    });
     assert_no_panic("command_rewrite_text", |input| {
-        let _ = command_rewrite_text(input);
+        let char_len = input.chars().count();
+        let out = command_rewrite_text(input);
+        if let Some(ref rw) = out {
+            assert_eq!(
+                rw.view.chars().count(),
+                char_len,
+                "rewrite view char count diverged for {input:?}"
+            );
+            for &(start, end) in &rw.ranges {
+                assert!(
+                    start <= end && end <= char_len,
+                    "rewrite range ({start}, {end}) out of bounds ({char_len}) for {input:?}"
+                );
+            }
+        }
+        assert_eq!(command_rewrite_text(input), out, "non-deterministic");
     });
     assert_no_panic("command_stdin_intent_view", |input| {
-        let _ = command_stdin_intent_view(input);
+        let (view, children) = command_stdin_intent_view(input);
+        assert_eq!(
+            view.chars().count(),
+            input.chars().count(),
+            "intent view char count diverged for {input:?}"
+        );
+        for (body, _) in &children {
+            assert!(
+                body.len() <= input.len(),
+                "extracted stdin body larger than source for {input:?}"
+            );
+        }
+        assert_eq!(
+            command_stdin_intent_view(input),
+            (view, children),
+            "non-deterministic"
+        );
     });
-    assert_no_panic("scan_shell_words", |input| {
-        let _ = scan(input, true);
+    assert_no_panic("scan_shell_words", |input| match scan(input, true) {
+        Ok(tokens) => {
+            let total_bytes: usize = tokens.iter().map(|(w, s)| w.len() + s.len()).sum();
+            assert!(
+                total_bytes <= input.len(),
+                "scanned word bytes {total_bytes} > {} for {input:?}",
+                input.len()
+            );
+            assert_eq!(scan(input, true), Ok(tokens), "non-deterministic");
+        }
+        Err(ProjectError::Value(msg)) => {
+            assert!(!msg.is_empty(), "empty Value error for {input:?}");
+        }
+        Err(other) => panic!("unexpected scan(true) error for {input:?}: {other:?}"),
     });
-    assert_no_panic("scan_shell_fragments", |input| {
-        let _ = scan(input, false);
+    assert_no_panic("scan_shell_fragments", |input| match scan(input, false) {
+        Ok(tokens) => {
+            let total_bytes: usize = tokens.iter().map(|(w, s)| w.len() + s.len()).sum();
+            assert!(
+                total_bytes <= input.len(),
+                "scanned fragment bytes {total_bytes} > {} for {input:?}",
+                input.len()
+            );
+            assert_eq!(scan(input, false), Ok(tokens), "non-deterministic");
+        }
+        Err(ProjectError::Value(msg)) => {
+            assert!(!msg.is_empty(), "empty Value error for {input:?}");
+        }
+        Err(other) => panic!("unexpected scan(false) error for {input:?}: {other:?}"),
     });
     assert_no_panic("literal_loop_values", |input| {
-        let _ = literal_loop_values(input);
+        let vals = literal_loop_values(input);
+        if let Some(ref items) = vals {
+            for item in items {
+                assert!(
+                    item.len() <= input.len(),
+                    "loop item {item:?} exceeds input length for {input:?}"
+                );
+            }
+        }
+        assert_eq!(literal_loop_values(input), vals, "non-deterministic");
     });
     assert_no_panic("substitution_end_at_end", |input| {
-        let _ = substitution_end(input, input.len().saturating_sub(2));
+        let start = input.len().saturating_sub(2);
+        match substitution_end(input, start) {
+            Ok(end) => {
+                assert!(
+                    start < end && end <= input.len() && input.is_char_boundary(end),
+                    "invalid substitution_end {end} from {start} for {input:?}"
+                );
+            }
+            Err(ProjectError::Value(msg)) => {
+                assert_eq!(msg, "Unclosed substitution", "unexpected msg for {input:?}");
+            }
+            Err(other) => panic!("unexpected substitution_end error for {input:?}: {other:?}"),
+        }
     });
     assert_no_panic("substitute_loop_reference", |input| {
-        let _ = substitute_loop_reference(input, "v", "x", &|_| true);
+        let out = substitute_loop_reference(input, "v", "x", &|_| true);
+        assert_eq!(
+            substitute_loop_reference(input, "v", "x", &|_| true),
+            out,
+            "non-deterministic"
+        );
+        if let Some(ref replaced) = out {
+            assert!(
+                replaced.len() <= input.len(),
+                "replacing $v with single char x should not grow length for {input:?}"
+            );
+        }
     });
 }
 
@@ -296,10 +433,11 @@ fn dag_compile_rejects_semantic_boundaries_with_string_error() {
         }),
     ];
     for (label, specs) in cases {
-        let result = compile_dag_plan(1, None, specs);
+        let err = compile_dag_plan(1, None, specs)
+            .expect_err(&format!("{label} must be rejected by compile_dag_plan"));
         assert!(
-            result.is_err(),
-            "{label} was accepted by compile_dag_plan: {result:?}"
+            !err.trim().is_empty(),
+            "{label} produced empty error message"
         );
     }
 }
@@ -473,7 +611,10 @@ fn dag_rpc_node_arrays_keeps_distinct_nodes_and_rejects_duplicate_ids() {
         "now_ms": 1
     });
     match dag_rpc::step_heartbeat(&duplicate) {
-        Err(_) => {}
+        Err(ProjectError::Value(msg)) => {
+            assert!(!msg.is_empty(), "empty error message for duplicate node_id");
+        }
+        Err(other) => panic!("expected ProjectError::Value for duplicate node_id, got {other:?}"),
         Ok(value) => {
             let step_count = value["nodes"]["a"]["state"]["step_count"].as_u64();
             panic!(
@@ -492,7 +633,13 @@ fn dag_rpc_node_arrays_keeps_distinct_nodes_and_rejects_duplicate_ids() {
         "now_ms": 1
     });
     match dag_rpc::step_heartbeat(&mismatch) {
-        Err(_) => {}
+        Err(ProjectError::Value(msg)) => {
+            assert!(
+                !msg.is_empty(),
+                "empty error message for key/node_id mismatch"
+            );
+        }
+        Err(other) => panic!("expected ProjectError::Value for key mismatch, got {other:?}"),
         Ok(value) => panic!("key/node_id mismatch accepted: {value}"),
     }
 }
@@ -511,7 +658,13 @@ fn dag_rpc_rejects_out_of_range_step_counters() {
             "now_ms": 1
         });
         match dag_rpc::step_heartbeat(&payload) {
-            Err(_) => {}
+            Err(ProjectError::Value(msg)) => {
+                assert!(
+                    !msg.is_empty(),
+                    "empty error message for out-of-range delta {delta}"
+                );
+            }
+            Err(other) => panic!("unexpected error for delta {delta}: {other:?}"),
             Ok(value) => {
                 let touched = value["nodes"]["a"]["state"]["touched_files_count"]
                     .as_u64()
@@ -657,10 +810,20 @@ fn record_line_parsers_never_panic_and_round_trip() {
         "\u{1}\u{2}\0",
         &"9".repeat(4096),
     ] {
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let (rec, disp) = catch_unwind(AssertUnwindSafe(|| {
             (parse_record_line(input), parse_display_match(input))
-        }));
-        assert!(outcome.is_ok(), "record line parsers panicked on {input:?}");
+        }))
+        .unwrap_or_else(|_| panic!("record line parsers panicked on {input:?}"));
+        assert_eq!(
+            rec, disp,
+            "parse_record_line and parse_display_match diverged on {input:?}"
+        );
+        if let Some(ref payload) = rec.0 {
+            assert!(
+                payload.len() <= input.len(),
+                "parsed payload exceeded input len on {input:?}"
+            );
+        }
     }
     // Accepted records re-parse to the same line number.
     let (path, line) = parse_record_line("12:payload");
@@ -685,15 +848,27 @@ fn argv_parsers_never_panic_and_reject_unknown_shapes() {
         (0..64).map(|_| "-r".to_string()).collect(),
     ];
     for argv in &arrays {
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let (plan_sources, grep_out) = catch_unwind(AssertUnwindSafe(|| {
             let plan = parse_cp_argv(argv);
             let grep = parse_grep_for_rg("rg", "grep", argv, ".", &[]);
             (
                 plan.map(|p| p.sources),
                 grep.map(|g| (g.translated_patterns, g.resolved_operands)),
             )
-        }));
-        assert!(result.is_ok(), "argv parser panicked on {argv:?}");
+        }))
+        .unwrap_or_else(|_| panic!("argv parser panicked on {argv:?}"));
+        if let Some(sources) = plan_sources {
+            assert!(
+                sources.len() <= argv.len(),
+                "cp sources exceeded argv len for {argv:?}"
+            );
+        }
+        if let Some((patterns, operands)) = grep_out {
+            assert!(
+                patterns.len() + operands.len() <= argv.len() + 1,
+                "grep translation unexpectedly exploded for {argv:?}"
+            );
+        }
     }
 
     // A positional-only argv must stay a valid copy plan with both operands.
@@ -723,10 +898,15 @@ fn ssh_output_parser_is_lossless_for_hostname_lines() {
         "hostname",
         &"hostname a\n".repeat(256),
     ] {
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let (host, port, _proxied) = catch_unwind(AssertUnwindSafe(|| {
             parse_ssh_g_output(stdout, "fallback", Some(22))
-        }));
-        assert!(outcome.is_ok(), "parse_ssh_g_output panicked on {stdout:?}");
+        }))
+        .unwrap_or_else(|_| panic!("parse_ssh_g_output panicked on {stdout:?}"));
+        assert!(
+            !host.is_empty() && host == host.to_ascii_lowercase(),
+            "unexpected host {host:?} for {stdout:?}"
+        );
+        assert_eq!(port, 22, "port should remain fallback 22 for {stdout:?}");
     }
 }
 
@@ -744,11 +924,14 @@ fn gitignore_dir_names_drop_wildcards_and_traversal() {
         );
     }
     for text in ["", "\0", "\u{65e5}/", &"/".repeat(1024)] {
-        let outcome = catch_unwind(AssertUnwindSafe(|| parse_gitignore_dir_names(text)));
-        assert!(
-            outcome.is_ok(),
-            "parse_gitignore_dir_names panicked on {text:?}"
-        );
+        let parsed = catch_unwind(AssertUnwindSafe(|| parse_gitignore_dir_names(text)))
+            .unwrap_or_else(|_| panic!("parse_gitignore_dir_names panicked on {text:?}"));
+        for name in &parsed {
+            assert!(
+                !name.is_empty() && !name.contains('/') && !name.contains('*') && name != "..",
+                "invalid dir name {name:?} from {text:?}"
+            );
+        }
     }
 }
 
@@ -767,6 +950,12 @@ fn dag_payloads_survive_deeply_nested_json() {
         "now_ms": 1,
         "specs": nested,
     });
-    let outcome = catch_unwind(AssertUnwindSafe(|| dag_rpc::compile_and_pump(&payload)));
-    assert!(outcome.is_ok(), "deeply nested payload panicked");
+    let result = catch_unwind(AssertUnwindSafe(|| dag_rpc::compile_and_pump(&payload)))
+        .expect("deeply nested payload must not panic");
+    match result {
+        Err(ProjectError::Value(msg)) => {
+            assert!(!msg.is_empty(), "empty error for deeply nested specs");
+        }
+        other => panic!("expected ProjectError::Value for deeply nested specs, got {other:?}"),
+    }
 }

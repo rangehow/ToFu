@@ -840,15 +840,39 @@ fn cleanup_child(child: &mut Child, unit: Option<&str>, scope_env: &ScopeEnviron
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    /// Materialize an executable shell script through a short-lived `/bin/sh`
+    /// child so this multi-threaded test process never opens the executable
+    /// inode for writing (preventing concurrent `fork()`/`execve()` `ETXTBSY`).
     fn write_fixture_script(dir: &Path, body: &str) -> PathBuf {
         let script = dir.join("fake-claude.sh");
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        let content = format!("#!/bin/sh\n{body}\n");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                script.to_str().expect("utf8 script path"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh to write fixture script");
+        {
+            let mut stdin = child.stdin.take().expect("script writer stdin");
+            stdin
+                .write_all(content.as_bytes())
+                .expect("write fixture script bytes");
+        }
+        let output = child.wait_with_output().expect("wait for script writer");
+        assert!(
+            output.status.success(),
+            "failed to materialize fixture script {}: {}",
+            script.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
         script
     }
 

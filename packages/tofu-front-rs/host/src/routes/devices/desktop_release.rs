@@ -1,0 +1,584 @@
+use crate::auth::AuthContext;
+use crate::routes::{
+    now_millis, now_seconds, parse_json_body, query_param, require_owner_id,
+    serve_conditional_file, tenant_id_str, v4_bad_request, v4_conditional_read_response,
+    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    RouteStorageError,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self};
+use std::path::{Path, PathBuf};
+
+use super::node_registry::*;
+use super::policy::*;
+use super::{dispatch, distribution};
+
+pub(super) fn desktop_dist_dir(routes: &NativeRoutes) -> PathBuf {
+    if let Ok(raw) = std::env::var("TOFU_DESKTOP_DIST_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    routes.data_dir().join("desktop_dist")
+}
+
+pub(super) fn load_desktop_dist_manifest(dist_dir: &Path) -> Map<String, Value> {
+    let manifest_path = dist_dir.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return Map::new();
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(obj)) => obj,
+        _ => Map::new(),
+    }
+}
+
+pub(super) async fn handle_desktop_build(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let dist_dir = desktop_dist_dir(routes);
+    let data = tokio::task::spawn_blocking(move || {
+        let manifest = load_desktop_dist_manifest(&dist_dir);
+        let linux = manifest
+            .get("build")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({"state": "idle"}));
+        let windows = manifest
+            .get("winbuild")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({"state": "idle"}));
+        json!({
+            "linux": linux,
+            "windows": windows,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| json!({"linux": {"state": "idle"}, "windows": {"state": "idle"}}));
+
+    v4_conditional_read_response(method, headers, &data, request_id)
+}
+
+pub(super) async fn handle_desktop_build_start(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    let parsed = match parse_json_body(body, headers, false, true, None) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let raw_os = match parsed.get("os") {
+        None | Some(Value::Null) => "linux".to_owned(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                "linux".to_owned()
+            } else {
+                trimmed
+            }
+        }
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "os must be one of: linux, windows",
+                path,
+                request_id,
+            )
+        }
+    };
+    if !matches!(raw_os.as_str(), "linux" | "windows") {
+        return v4_bad_request(
+            method,
+            "os must be one of: linux, windows",
+            path,
+            request_id,
+        );
+    }
+    let kind = if raw_os == "linux" {
+        "full".to_owned()
+    } else {
+        match parsed.get("kind") {
+            None | Some(Value::Null) => "full".to_owned(),
+            Some(Value::String(s)) => {
+                let trimmed = s.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    "full".to_owned()
+                } else {
+                    trimmed
+                }
+            }
+            Some(_) => {
+                return v4_bad_request(method, "kind must be one of: full", path, request_id)
+            }
+        }
+    };
+    if kind != "full" {
+        return v4_bad_request(method, "kind must be one of: full", path, request_id);
+    }
+
+    let dist_dir = desktop_dist_dir(routes);
+    let version = routes.server_build().to_owned();
+    let manifest_key = if raw_os == "windows" {
+        "winbuild"
+    } else {
+        "build"
+    };
+    let build_state = json!({
+        "state": "queued",
+        "os": raw_os,
+        "kind": kind,
+        "version": version,
+        "reason": "api",
+        "started_at": now_millis() as f64 / 1000.0,
+    });
+    let state_clone = build_state.clone();
+    let manifest_path = dist_dir.join("manifest.json");
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ =
+            crate::routes::update_json_file_atomic(&manifest_path, json!({}), false, |current| {
+                let mut obj = current.as_object().cloned().unwrap_or_default();
+                obj.insert(manifest_key.to_owned(), state_clone);
+                Ok::<(Option<Value>, ()), String>((Some(Value::Object(obj)), ()))
+            });
+    })
+    .await;
+
+    v4_json_response(method, StatusCode::ACCEPTED, &build_state, request_id)
+}
+
+pub(super) fn is_safe_dist_artifact_name(filename: &str) -> bool {
+    if filename.is_empty() || filename != filename.trim() || filename.len() > 240 {
+        return false;
+    }
+    let lower = filename.to_ascii_lowercase();
+    if filename == "."
+        || filename == ".."
+        || lower == "manifest.json"
+        || lower == "manifest.json.lock"
+        || lower.ends_with(".part")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains(':')
+        || filename.bytes().any(|b| b < 32)
+    {
+        return false;
+    }
+    Path::new(filename).file_name().and_then(|s| s.to_str()) == Some(filename)
+}
+
+pub(super) fn resolve_dist_artifact(dist_dir: &Path, filename: &str) -> Option<(PathBuf, u64)> {
+    if !is_safe_dist_artifact_name(filename) {
+        return None;
+    }
+    let target = dist_dir.join(filename);
+    let metadata = fs::symlink_metadata(&target).ok()?;
+    metadata.is_file().then_some((target, metadata.len()))
+}
+
+pub(super) async fn handle_desktop_download(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    filename: &str,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    if require_owner_id(principal).is_none() {
+        return v4_unauthorized(method, path, request_id);
+    }
+    if !is_safe_dist_artifact_name(filename) {
+        return v4_not_found(method, "not_found", path, request_id);
+    }
+    let dist_dir = desktop_dist_dir(routes);
+    let fname = filename.to_owned();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let manifest = load_desktop_dist_manifest(&dist_dir);
+        let has_entry = manifest
+            .get("artifacts")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get(&fname))
+            .is_some_and(|v| !v.is_null());
+        if !has_entry {
+            return None;
+        }
+        resolve_dist_artifact(&dist_dir, &fname).map(|(target, _)| target)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(file_path) = resolved else {
+        return v4_not_found(method, "not_found", path, request_id);
+    };
+    let mime = crate::routes::guess_mime_type(filename);
+    let extra = vec![(
+        http::header::CONTENT_DISPOSITION,
+        crate::routes::attachment_content_disposition(filename),
+    )];
+    serve_conditional_file(
+        method,
+        headers,
+        &file_path,
+        mime,
+        "private, no-cache",
+        &extra,
+        "not_found",
+        path,
+        request_id,
+    )
+    .await
+}
+
+pub(super) fn detect_visitor_os(ua: &str) -> &'static str {
+    let lower = ua.to_ascii_lowercase();
+    if lower.is_empty() {
+        return "";
+    }
+    if lower.contains("android")
+        || lower.contains("iphone")
+        || lower.contains("ipad")
+        || lower.contains("ipod")
+    {
+        return "";
+    }
+    if lower.contains("windows") {
+        return "windows";
+    }
+    if lower.contains("mac os x") || lower.contains("macintosh") {
+        return "macos";
+    }
+    if lower.contains("linux") || lower.contains("x11") {
+        return "linux";
+    }
+    ""
+}
+
+pub(super) fn server_bind_class() -> &'static str {
+    let raw = std::env::var("_TOFU_RUNTIME_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("BIND_HOST").ok())
+        .unwrap_or_else(|| "0.0.0.0".to_owned());
+    let host = raw.trim().to_ascii_lowercase();
+    if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        "loopback"
+    } else if matches!(host.as_str(), "" | "0.0.0.0" | "::") {
+        "all"
+    } else {
+        "specific"
+    }
+}
+
+pub(super) fn host_reachability(host_header: &str) -> &'static str {
+    let stripped = host_header.trim();
+    let h = if let Some(rest) = stripped.strip_prefix('[') {
+        rest.split(']')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    } else {
+        stripped
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    if matches!(h.as_str(), "" | "localhost" | "localhost.localdomain") {
+        return "loopback";
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        if ip.is_loopback() {
+            return "loopback";
+        }
+        match ip {
+            std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                return "private";
+            }
+            std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => {
+                return "private";
+            }
+            _ => return "public",
+        }
+    }
+    "public"
+}
+
+pub(super) fn desktop_download_url() -> String {
+    let repo = std::env::var("TOFU_UPDATE_REPO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rangehow/ToFu".to_owned());
+    format!("https://github.com/{repo}/releases/latest")
+}
+
+pub(super) fn read_server_version(routes: &NativeRoutes) -> String {
+    let version_file = crate::routes::site_packs::repo_root_dir(routes).join("VERSION");
+    fs::read_to_string(version_file)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0.0.0-dev".to_owned())
+}
+
+pub(super) struct DesktopPresence {
+    pub(super) nodes: Vec<Value>,
+    pub(super) agents: Vec<Value>,
+    pub(super) credentials: Vec<Map<String, Value>>,
+    pub(super) pending_commands: usize,
+    pub(super) observed_at: f64,
+}
+
+pub(super) async fn read_desktop_presence(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+) -> Result<DesktopPresence, RouteStorageError> {
+    let credentials = list_bridge_credentials(routes, owner, tenant).await?;
+    let credential_rows = credentials
+        .iter()
+        .filter_map(|credential| {
+            let id = credential.get("id")?.as_str()?;
+            Some((
+                id,
+                json!({
+                    "id": id,
+                    "name": credential.get("name"),
+                    "created_at": credential.get("created_at"),
+                }),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
+    let records = list_node_records(routes, owner).await?;
+    // The retained node record is owner-keyed. Its current bridge credential
+    // is the tenant boundary, including for offline and pending nodes.
+    let records = records
+        .iter()
+        .filter(|record| {
+            record["credentialId"]
+                .as_str()
+                .is_some_and(|id| credential_rows.contains_key(id))
+        })
+        .collect::<Vec<_>>();
+    let observed_at = now_seconds();
+    let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
+    let engine = &routes.desktop_commands.engine;
+    let mut by_binding = engine
+        .list_agents(observed_at, Some(&owner_scope))
+        .into_iter()
+        .filter_map(|agent| Some((agent["agent_id"].as_str()?.to_owned(), agent)))
+        .collect::<HashMap<_, _>>();
+
+    let mut live_by_node = HashMap::new();
+    let mut bindings = HashSet::new();
+    for record in &records {
+        if record["state"] != "active"
+            || record
+                .get("conflict")
+                .is_some_and(|conflict| !conflict.is_null())
+        {
+            continue;
+        }
+        let node = record["nodeId"].as_str().expect("validated node identity");
+        let credential = record["credentialId"]
+            .as_str()
+            .expect("validated node credential");
+        let binding = dispatch::CommandBinding::new(owner, tenant, node, credential);
+        if let Some(mut agent) = by_binding
+            .remove(&binding.agent_key)
+            .filter(|agent| agent["key_id"] == credential)
+        {
+            agent["agent_id"] = json!(node);
+            agent["user_id"] = json!(owner.to_string());
+            live_by_node.insert(node, agent);
+        }
+        bindings.insert(binding.agent_key);
+    }
+    let by_id = records
+        .iter()
+        .map(|record| {
+            (
+                record["nodeId"].as_str().expect("validated node identity"),
+                *record,
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut bound_credentials = HashSet::new();
+    let mut nodes = Vec::with_capacity(records.len());
+    let mut agents = Vec::new();
+    for record in records {
+        let node = record["nodeId"].as_str().expect("validated node identity");
+        let credential = record["credentialId"]
+            .as_str()
+            .expect("validated node credential");
+        bound_credentials.insert(credential);
+        if let Some(replacement) = record
+            .get("replacement")
+            .and_then(|replacement| replacement["credentialId"].as_str())
+        {
+            bound_credentials.insert(replacement);
+        }
+        let predecessor = record
+            .get("predecessor")
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                by_id.get(id).map(|record| {
+                    json!({"node_id":id,"name":record.get("name"),
+                    "online":live_by_node.get(id).is_some_and(|agent| agent["online"] == true)})
+                })
+            });
+        let mut row = node_row_from_record(record, credential_rows.get(credential), predecessor);
+        if let Some(agent) = live_by_node.get(node) {
+            for field in ["online", "last_seen", "version", "system", "share_roots"] {
+                row[field] = agent[field].clone();
+            }
+            if agent["platform"]
+                .as_str()
+                .is_some_and(|platform| !platform.is_empty())
+            {
+                row["platform"] = agent["platform"].clone();
+            }
+            agents.push(agent.clone());
+        }
+        nodes.push(row);
+    }
+    for credential in &credentials {
+        let Some(id) = credential.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if bound_credentials.insert(id) {
+            nodes.push(node_row_from_unbound_credential(&credential_rows[id]));
+        }
+    }
+
+    Ok(DesktopPresence {
+        nodes,
+        agents,
+        credentials,
+        pending_commands: engine.pending_commands_for_agents(&owner_scope, &bindings),
+        observed_at,
+    })
+}
+
+pub(super) async fn handle_desktop_status(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let ua = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let visitor_os = detect_visitor_os(ua);
+    let arch_query = query_param(query, "arch").unwrap_or_default();
+    let arch_hint = if arch_query.trim().is_empty() {
+        headers
+            .get("sec-ch-ua-arch")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    } else {
+        &arch_query
+    };
+    let visitor_arch = distribution::visitor_arch(ua, arch_hint);
+
+    let tenant_id = tenant_id_str(principal);
+    if let Err(error) = read_device_policy(routes, owner).await {
+        return Some(v4_storage_problem(method, &error, path, request_id, false));
+    }
+    let presence = match read_desktop_presence(routes, owner, &tenant_id).await {
+        Ok(presence) => presence,
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+    let connected = presence.agents.iter().any(|agent| agent["online"] == true);
+    let last_poll = presence
+        .agents
+        .iter()
+        .filter_map(|agent| agent["last_seen"].as_f64())
+        .reduce(f64::max);
+    let seconds_ago =
+        last_poll.map(|last| ((presence.observed_at - last).max(0.0) * 10.0).round() / 10.0);
+
+    let host = headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| *s == "http" || *s == "https")
+        .unwrap_or("http");
+    let server_url = format!("{scheme}://{host}");
+    let reachability = host_reachability(host);
+    let server_version = read_server_version(routes);
+    let dist_dir = desktop_dist_dir(routes);
+    let download_base = server_url.clone();
+    let download_version = server_version.clone();
+    let downloads = tokio::task::spawn_blocking(move || {
+        distribution::downloads(
+            &dist_dir,
+            visitor_os,
+            visitor_arch,
+            &download_base,
+            &download_version,
+        )
+    })
+    .await
+    .unwrap_or_default();
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "connected": connected,
+            "last_poll": last_poll.unwrap_or(0.0),
+            "visitor_os": visitor_os,
+            "secondsAgo": seconds_ago,
+            "pending_commands": presence.pending_commands,
+            "agents": presence.agents,
+            "nodes": presence.nodes,
+            "setup_state": if connected { "connected" } else { "pair" },
+            "download_url": desktop_download_url(),
+            "downloads": downloads,
+            "server_version": server_version,
+            "installers_refreshing": false,
+            "server_url": server_url,
+            "server_url_reachability": reachability,
+            "bridge_tokens_issued": presence.credentials.len(),
+            "server_bind": server_bind_class(),
+        }),
+        request_id,
+    ))
+}

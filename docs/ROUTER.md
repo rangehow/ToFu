@@ -17,7 +17,7 @@ session, not a third coordinator kind.
 | Home binding, owner operations, office facts | `packages/tofu-channels-router/src/router/mod.rs`, `owner_ops.rs`, `office_facts.rs`; conversation binding in `packages/tofu-turn-lifecycle/` |
 | Scoped directives and decision gate | `packages/tofu-channels-router/src/router/scoped_directive.rs`, `decision_gate.rs` |
 | Project dispatch DAG, write lease, topology | `packages/tofu-project/src/write_lease_arbiter.rs`, `topology_tracker.rs`, `dag_pump.rs` |
-| Router HTTP surface | `packages/tofu-front-rs/host/src/routes/router.rs` |
+| Router HTTP surface | `packages/tofu-front-rs/host/src/routes/router/` |
 | Tool role ceilings | `packages/tofu-core-rs/src/engine/tools/tool_role_policy.rs` |
 | Conversation/Turn durability | `packages/tofu-turn-lifecycle/`, `packages/tofu-storage-client/` |
 | Channels and outbox | `packages/tofu-channels-router/src/channels/` |
@@ -432,7 +432,7 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     `packages/tofu-front-rs/host/src/routes/router/office_payroll.rs` and
     `packages/tofu-front-rs/host/src/routes/daily_report.rs`.
     (2) Replaced serial loops with batched `query_many` and concurrent `tokio::join!` /
-    `futures_util::future::join_all` across `packages/tofu-front-rs/host/src/routes/router.rs`,
+    `futures_util::future::join_all` across `packages/tofu-front-rs/host/src/routes/router/`,
     `packages/tofu-front-rs/host/src/routes/projects/coordination_read.rs`, and
     `packages/tofu-front-rs/host/src/routes/projects/history_and_continuity.rs`.
     (3) Added zero-clone `*_in_place` projection passes in `packages/tofu-core-utils/src/turn_projection.rs`

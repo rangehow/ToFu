@@ -202,6 +202,14 @@ impl RouteLookup {
 }
 
 /// Resolved, authorized outbound provider endpoint and credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthRouteContext {
+    pub owner_user_id: u64,
+    pub tenant_id: String,
+    pub secret_reference: String,
+    pub provider_kind: OAuthProviderKind,
+}
+
 #[derive(Clone)]
 pub struct ResolvedProviderRoute {
     pub provider_id: String,
@@ -224,6 +232,16 @@ pub struct ResolvedProviderRoute {
     pub context_window: Option<u64>,
     explicit_zero_price: bool,
     pub revision: u64,
+    /// Canonical subscription identifier when billed against a subscription pool
+    /// (e.g. `"codex"`, `"claude"`, `"kimi"`, `"gemini"`, `"opencode_go"`).
+    pub subscription_provider: String,
+    /// Stable linked subscription/OAuth account identifier (e.g. `oa_...` or provider account id).
+    pub account_id: String,
+    /// Safe human-readable account label/alias (never secrets/tokens).
+    pub account_label: String,
+    /// Present for OAuth-authenticated routes so runtime 401 recovery can trigger
+    /// singleflight `force_refresh_access_token` on the exact account secret.
+    pub oauth_context: Option<OAuthRouteContext>,
 }
 
 impl fmt::Debug for ResolvedProviderRoute {
@@ -245,6 +263,8 @@ impl fmt::Debug for ResolvedProviderRoute {
             .field("max_output_tokens", &self.max_output_tokens)
             .field("context_window", &self.context_window)
             .field("revision", &self.revision)
+            .field("subscription_provider", &self.subscription_provider)
+            .field("account_id", &self.account_id)
             .finish()
     }
 }
@@ -1057,6 +1077,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             .collect();
         let deployments = collect_objects(document.get("deployments"));
         let credentials = collect_objects(document.get("credentials"));
+        let subscription_accounts = collect_objects(document.get("subscription_accounts"));
+        let plan_subscription_ids =
+            tofu_model_routing::subscriptions::known_plan_subscription_ids();
         let revocations = index_revocations(document.get("revocation_history"));
 
         type ResolvedTargets<'a> = (Option<(String, String)>, Vec<&'a Map<String, Value>>);
@@ -1490,10 +1513,28 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .map(str::trim)
                 .unwrap_or("");
 
-            let mut oauth_bearer = false;
+            struct MaterializedAuth {
+                oauth_bearer: bool,
+                api_key: String,
+                secret_headers: Vec<(String, String)>,
+                subscription_provider: String,
+                account_id: String,
+                account_label: String,
+                oauth_context: Option<OAuthRouteContext>,
+            }
+
             let keyless_local = kind == "local_identity" && secret_reference.is_empty();
-            let (api_key, secret_headers) = if keyless_local {
-                (String::new(), Vec::new())
+            let mut materialized: Vec<MaterializedAuth> = Vec::new();
+            if keyless_local {
+                materialized.push(MaterializedAuth {
+                    oauth_bearer: false,
+                    api_key: String::new(),
+                    secret_headers: Vec::new(),
+                    subscription_provider: String::new(),
+                    account_id: String::new(),
+                    account_label: String::new(),
+                    oauth_context: None,
+                });
             } else {
                 if secret_reference.is_empty() {
                     first_error.get_or_insert_with(|| {
@@ -1548,65 +1589,195 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         });
                         continue;
                     };
-                    let fallback_provider = OAuthProviderKind::parse(&candidate.provider_id)
-                        .or(match candidate.dialect {
-                            ProviderDialect::Anthropic => Some(OAuthProviderKind::Claude),
-                            ProviderDialect::Gemini => Some(OAuthProviderKind::Gemini),
-                            ProviderDialect::Responses => Some(OAuthProviderKind::Codex),
-                            ProviderDialect::Chat => Some(OAuthProviderKind::Kimi),
+                    let fallback_provider = OAuthProviderKind::parse(
+                        candidate
+                            .provider_id
+                            .strip_prefix("oauth_")
+                            .unwrap_or(&candidate.provider_id),
+                    )
+                    .or(match candidate.dialect {
+                        ProviderDialect::Anthropic => Some(OAuthProviderKind::Claude),
+                        ProviderDialect::Gemini => Some(OAuthProviderKind::Gemini),
+                        ProviderDialect::Responses => Some(OAuthProviderKind::Codex),
+                        ProviderDialect::Chat => Some(OAuthProviderKind::Kimi),
+                    })
+                    .unwrap_or(OAuthProviderKind::Codex);
+
+                    // Expand all linked `subscription_accounts[]` for this OAuth provider
+                    // (default account ranked first, healthy sibling accounts preserved for
+                    // zero-downtime exact-reset failover).
+                    let mut linked_accounts: Vec<&Map<String, Value>> = subscription_accounts
+                        .iter()
+                        .copied()
+                        .filter(|acct| {
+                            acct.get("provider")
+                                .and_then(Value::as_str)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(fallback_provider.as_str()))
                         })
-                        .unwrap_or(OAuthProviderKind::Codex);
-                    match oauth_mgr.resolve_access_token(
-                        lookup.owner_user_id,
-                        &lookup.tenant_id,
-                        secret_reference,
-                        fallback_provider,
-                        Some(&plaintext),
-                    ) {
-                        Ok(tok) => {
-                            oauth_bearer = true;
-                            let headers = tok.model_headers();
-                            (tok.access_token, headers)
+                        .collect();
+                    linked_accounts.sort_by(|a, b| {
+                        let a_def = if a.get("is_default").and_then(Value::as_bool) == Some(true) {
+                            0u8
+                        } else {
+                            1u8
+                        };
+                        let b_def = if b.get("is_default").and_then(Value::as_bool) == Some(true) {
+                            0u8
+                        } else {
+                            1u8
+                        };
+                        let a_id = a.get("account_id").and_then(Value::as_str).unwrap_or("");
+                        let b_id = b.get("account_id").and_then(Value::as_str).unwrap_or("");
+                        (a_def, a_id).cmp(&(b_def, b_id))
+                    });
+
+                    let mut seen_refs: HashSet<(String, String)> = HashSet::new();
+                    for acct in linked_accounts {
+                        let acct_id = acct
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let acct_alias = acct
+                            .get("alias")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let acct_secret_ref = acct
+                            .get("secret_reference")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(secret_reference);
+                        let existing_pt = if acct_secret_ref == secret_reference {
+                            Some(plaintext.as_str())
+                        } else {
+                            None
+                        };
+                        match oauth_mgr.resolve_access_token(
+                            lookup.owner_user_id,
+                            &lookup.tenant_id,
+                            acct_secret_ref,
+                            fallback_provider,
+                            existing_pt,
+                        ) {
+                            Ok(tok) => {
+                                let resolved_acct_id = if !acct_id.is_empty() {
+                                    acct_id
+                                } else {
+                                    tok.account_id.clone()
+                                };
+                                let resolved_label = if !acct_alias.is_empty() {
+                                    acct_alias
+                                } else {
+                                    resolved_acct_id.clone()
+                                };
+                                let dedup_key =
+                                    (acct_secret_ref.to_owned(), resolved_acct_id.clone());
+                                if !seen_refs.insert(dedup_key) {
+                                    continue;
+                                }
+                                let headers = tok.model_headers();
+                                let provider_kind = tok.provider;
+                                materialized.push(MaterializedAuth {
+                                    oauth_bearer: true,
+                                    api_key: tok.access_token,
+                                    secret_headers: headers,
+                                    subscription_provider: provider_kind.as_str().to_owned(),
+                                    account_id: resolved_acct_id,
+                                    account_label: resolved_label,
+                                    oauth_context: Some(OAuthRouteContext {
+                                        owner_user_id: lookup.owner_user_id,
+                                        tenant_id: lookup.tenant_id.clone(),
+                                        secret_reference: acct_secret_ref.to_owned(),
+                                        provider_kind,
+                                    }),
+                                });
+                            }
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                            }
                         }
-                        Err(err) => {
-                            first_error.get_or_insert(err);
-                            continue;
+                    }
+
+                    // Fallback to the primary credential secret when no `subscription_accounts`
+                    // rows exist or none could be materialized.
+                    if materialized.is_empty() {
+                        match oauth_mgr.resolve_access_token(
+                            lookup.owner_user_id,
+                            &lookup.tenant_id,
+                            secret_reference,
+                            fallback_provider,
+                            Some(&plaintext),
+                        ) {
+                            Ok(tok) => {
+                                let headers = tok.model_headers();
+                                let provider_kind = tok.provider;
+                                let resolved_acct_id = if !tok.account_id.trim().is_empty() {
+                                    tok.account_id.trim().to_owned()
+                                } else if provider_kind == OAuthProviderKind::Codex {
+                                    tofu_oauth::jwt::codex_access_token_account_id(
+                                        &tok.access_token,
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                materialized.push(MaterializedAuth {
+                                    oauth_bearer: true,
+                                    api_key: tok.access_token,
+                                    secret_headers: headers,
+                                    subscription_provider: provider_kind.as_str().to_owned(),
+                                    account_id: resolved_acct_id.clone(),
+                                    account_label: resolved_acct_id,
+                                    oauth_context: Some(OAuthRouteContext {
+                                        owner_user_id: lookup.owner_user_id,
+                                        tenant_id: lookup.tenant_id.clone(),
+                                        secret_reference: secret_reference.to_owned(),
+                                        provider_kind,
+                                    }),
+                                });
+                            }
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                                continue;
+                            }
                         }
                     }
                 } else {
                     match decode_credential_secret(&plaintext, kind) {
-                        Ok((key, headers)) => (key, headers),
+                        Ok((key, headers)) => {
+                            let (role, sub_id) =
+                                tofu_model_routing::subscriptions::classify_provider(
+                                    &candidate.provider_id,
+                                    &plan_subscription_ids,
+                                );
+                            let subscription_provider = if matches!(
+                                role,
+                                tofu_model_routing::subscriptions::ProviderRole::SubscriptionPrimary
+                            ) {
+                                sub_id.unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            materialized.push(MaterializedAuth {
+                                oauth_bearer: false,
+                                api_key: key,
+                                secret_headers: headers,
+                                subscription_provider,
+                                account_id: String::new(),
+                                account_label: String::new(),
+                                oauth_context: None,
+                            });
+                        }
                         Err(err) => {
                             first_error.get_or_insert(err);
                             continue;
                         }
                     }
                 }
-            };
-
-            // Require either non-empty API key or explicit credential headers
-            // for `api_key` credentials so an empty/cleared secret fails closed.
-            if kind == "api_key" && api_key.is_empty() && secret_headers.is_empty() {
-                first_error.get_or_insert_with(|| {
-                    RouteResolveError::new(
-                        RouteResolveErrorKind::CredentialSecretInvalid,
-                        "api_key credential secret contains neither api_key nor extra_headers",
-                    )
-                });
-                continue;
             }
-
-            let extra_headers = match merge_route_headers(
-                candidate.connection.get("extra_headers"),
-                candidate.deployment.get("extra_headers"),
-                &secret_headers,
-            ) {
-                Ok(h) => h,
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    continue;
-                }
-            };
 
             let model_obj = models_by_ref
                 .get(&(
@@ -1635,49 +1806,83 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .get("actual_pricing")
                 .and_then(tofu_contracts::direct_model_pricing::usd_rates)
                 == Some([0.0; 4]);
+            let offering_id = candidate
+                .offering
+                .get("offering_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let deployment_id = candidate
+                .deployment
+                .get("deployment_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let connection_id = candidate
+                .connection
+                .get("connection_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let credential_id = candidate
+                .credential
+                .get("credential_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
 
-            resolved.push(ResolvedProviderRoute {
-                provider_id: candidate.provider_id,
-                offering_id: candidate
-                    .offering
-                    .get("offering_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                deployment_id: candidate
-                    .deployment
-                    .get("deployment_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                connection_id: candidate
-                    .connection
-                    .get("connection_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                credential_id: candidate
-                    .credential
-                    .get("credential_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                creator_id: candidate.creator_id,
-                logical_model_id: candidate.logical_model_id,
-                wire_model_id: candidate.wire_model_id,
-                base_url,
-                dialect: candidate.dialect,
-                vendor,
-                keyless_local,
-                oauth_bearer,
-                api_key,
-                extra_headers,
-                inference_profile,
-                max_output_tokens,
-                context_window,
-                explicit_zero_price,
-                revision: row_rev,
-            });
+            for auth in materialized {
+                // Require either non-empty API key or explicit credential headers
+                // for `api_key` credentials so an empty/cleared secret fails closed.
+                if kind == "api_key" && auth.api_key.is_empty() && auth.secret_headers.is_empty() {
+                    first_error.get_or_insert_with(|| {
+                        RouteResolveError::new(
+                            RouteResolveErrorKind::CredentialSecretInvalid,
+                            "api_key credential secret contains neither api_key nor extra_headers",
+                        )
+                    });
+                    continue;
+                }
+
+                let extra_headers = match merge_route_headers(
+                    candidate.connection.get("extra_headers"),
+                    candidate.deployment.get("extra_headers"),
+                    &auth.secret_headers,
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                        continue;
+                    }
+                };
+
+                resolved.push(ResolvedProviderRoute {
+                    provider_id: candidate.provider_id.clone(),
+                    offering_id: offering_id.clone(),
+                    deployment_id: deployment_id.clone(),
+                    connection_id: connection_id.clone(),
+                    credential_id: credential_id.clone(),
+                    creator_id: candidate.creator_id.clone(),
+                    logical_model_id: candidate.logical_model_id.clone(),
+                    wire_model_id: candidate.wire_model_id.clone(),
+                    base_url: base_url.clone(),
+                    dialect: candidate.dialect,
+                    vendor,
+                    keyless_local,
+                    oauth_bearer: auth.oauth_bearer,
+                    api_key: auth.api_key,
+                    extra_headers,
+                    inference_profile: inference_profile.clone(),
+                    max_output_tokens,
+                    context_window,
+                    explicit_zero_price,
+                    revision: row_rev,
+                    subscription_provider: auth.subscription_provider,
+                    account_id: auth.account_id,
+                    account_label: auth.account_label,
+                    oauth_context: auth.oauth_context,
+                });
+            }
         }
 
         if !resolved.is_empty() {

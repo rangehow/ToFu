@@ -740,6 +740,36 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
         } else {
             Vec::new()
         };
+        let reasoning_blocks = obj
+            .get("reasoning_blocks")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|block| {
+                        let block_obj = block.as_object()?;
+                        Some(super::types::ReasoningBlock {
+                            text: block_obj
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            signature: block_obj
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            redacted_data: block_obj
+                                .get("redacted_data")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            provider_hint: block_obj
+                                .get("provider_hint")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         messages.push(Message {
             retained_user_history,
             images,
@@ -748,6 +778,7 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
             content,
             tool_calls,
             tool_call_id,
+            reasoning_blocks,
             ..Message::default()
         });
     }

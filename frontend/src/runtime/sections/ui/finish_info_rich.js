@@ -253,8 +253,13 @@ function _cacheBreakCulprits(cb) {
 
 function _buildCostPopover(ctx) {
   const { rounds, numRounds, u, thk, mid, pid, taskId, toolRounds } = ctx;
+  const isSubTurn = Boolean(ctx.isSubscription);
   const costInfo = ctx.costInfo || {};
-  const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : (n || 0).toString());
+  const fmt = (n) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return v >= 1000000 ? (v / 1000000).toFixed(1) + "m" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toString();
+  };
   const tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
   const fCny = (v) => typeof v !== 'number' || !Number.isFinite(v)
     ? t('finishInfo.pendingValue')
@@ -359,11 +364,18 @@ function _buildCostPopover(ctx) {
         rdLabel = t("toolPanel.roundTag", { n: i + 1 - _compactionCallIndex });
       }
       if (rd.tag && rd.tag.includes("FALLBACK")) rdLabel += t('finishInfo.fallbackSuffix');
-      // API key that served this round (from dispatch metadata).
+      // API key / OAuth account that served this round (from dispatch metadata).
       const _disp = ru._dispatch || {};
+      const _subProv = String(rd.subscriptionProvider || _disp.subscription_provider || '').trim();
+      const _acctLabel = String(_disp.account_label || rd.accountId || _disp.account_id || '').trim();
+      const _rdPid = String(rd.provider_id || rd.providerId || _disp.provider_id || pid || '').trim();
+      const _isRdSub = Boolean(_subProv) || _rdPid.startsWith('oauth_') || _rdPid.startsWith('local_cli:');
       const _keyTail = _disp.key_tail;
-      const _keyStr = _keyTail ? ('••' + _keyTail) : (_disp.key || '');
+      const _keyStr = _keyTail ? ('••' + _keyTail) : (_acctLabel || _disp.key || '');
       const _model = _disp.model || rd.model || '';
+      const _rdCostDisplay = _isRdSub && rdCnyStr && rdCnyStr.startsWith('¥')
+        ? `${t('finishInfo.quotaPrefix')} ≈${rdCnyStr}`
+        : rdCnyStr;
       // Cache-break reason stamped by the backend onto this round.
       const cbReason = _cacheBreakReason(rd.cacheBreak);
       // New structured reasons carry evidence, not provider causality.
@@ -374,7 +386,7 @@ function _buildCostPopover(ctx) {
       html += `<div class="cp-round">`;
       html += `<div class="cp-round-head">`;
       html += `<span class="cp-round-label">${escapeHtml(rdLabel)}</span>`;
-      html += `<span class="cp-round-cost">${escapeHtml(rdCnyStr)}</span>`;
+      html += `<span class="cp-round-cost">${escapeHtml(_rdCostDisplay)}</span>`;
       html += `</div>`;
       html += `<div class="cp-round-tokens">`;
       html += `<span>${escapeHtml(t('finishInfo.inputSplit', {
@@ -554,7 +566,8 @@ function _buildCostPopover(ctx) {
   html += `</div>`;
 
   // ── Total ──
-  html += `<div class="cp-total-row"><span>Total</span><span class="cp-total-val">${escapeHtml(fCny(costInfo.costCny))}</span></div>`;
+  const _totalLabel = isSubTurn ? `${t('finishInfo.quotaPrefix')} · Total (≈)` : 'Total';
+  html += `<div class="cp-total-row"><span>${escapeHtml(_totalLabel)}</span><span class="cp-total-val">${escapeHtml(fCny(costInfo.costCny))}</span></div>`;
 
   // ── Task ID (the whole user→assistant turn, across ALL tool rounds) ──
   //   Always shown (not debug-gated): this is the single id the user quotes

@@ -221,6 +221,49 @@ if (typeof document !== 'undefined' && document.addEventListener) document.addEv
   else _stopWaitingBlockPoll(details);
 }, true);
 
+function _isSubscriptionRouteProvider(providerId, subProvider) {
+  if (typeof subProvider === 'string' && subProvider.trim()) return true;
+  const pid = String(providerId || '').trim().toLowerCase();
+  if (!pid) return false;
+  if (pid.startsWith('oauth_') || pid.startsWith('local_cli:')) return true;
+  return [
+    'ark_coding_plan', 'bailian_coding_plan', 'bailian_token_plan',
+    'baidu_token_plan', 'glm_coding_plan', 'tencent_coding_plan',
+    'minimax_mplan', 'opencode_go', 'command_code', 'opendesign', 'kimi_code',
+  ].includes(pid);
+}
+
+function _turnSubscriptionMeta(msg, providerId) {
+  const rounds = Array.isArray(msg?.apiRounds) ? msg.apiRounds : [];
+  let subProvider = '';
+  let accountLabel = '';
+  let subRounds = 0;
+  let totalRounds = 0;
+  for (const rd of rounds) {
+    if (!rd || typeof rd !== 'object') continue;
+    totalRounds += 1;
+    const disp = (rd.usage && typeof rd.usage === 'object' && rd.usage._dispatch) || {};
+    const rdSub = String(rd.subscriptionProvider || disp.subscription_provider || '').trim();
+    const rdPid = String(rd.providerId || rd.provider_id || disp.provider_id || providerId || '').trim();
+    if (_isSubscriptionRouteProvider(rdPid, rdSub)) {
+      subRounds += 1;
+      if (rdSub) subProvider = rdSub;
+    }
+    const acct = String(disp.account_label || rd.accountId || disp.account_id || '').trim();
+    if (acct) accountLabel = acct;
+  }
+  const uDisp = (msg?.usage && typeof msg.usage === 'object' && msg.usage._dispatch) || {};
+  if (!subProvider) subProvider = String(uDisp.subscription_provider || '').trim();
+  if (!accountLabel) accountLabel = String(uDisp.account_label || uDisp.account_id || '').trim();
+  const isSubscription = totalRounds > 0
+    ? subRounds === totalRounds
+    : _isSubscriptionRouteProvider(providerId, subProvider);
+  const shortAccount = accountLabel.length > 18
+    ? `${accountLabel.slice(0, 8)}…${accountLabel.slice(-6)}`
+    : accountLabel;
+  return { subProvider, accountLabel: shortAccount, fullAccount: accountLabel, isSubscription };
+}
+
 function renderFinishInfo(msg, turnId) {
   // A recovery command is pending locally but the authoritative ACK has not
   // arrived yet. Keep the same bubble visibly active and never flash its old
@@ -236,7 +279,11 @@ function renderFinishInfo(msg, turnId) {
   const u = msg.usage || {};
   const _settledCost = msg.cost || null;
   const _tokens = normalizeTokenUsage(u, _settledCost);
-  const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : n.toString());
+  const fmt = (n) => {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return '0';
+    return v >= 1000000 ? (v / 1000000).toFixed(1) + "m" : v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toString();
+  };
   const thk = _tokens.thinkingTokens ?? 0;
 
   // Model tag — auto-detect brand from model_id
@@ -248,10 +295,13 @@ function renderFinishInfo(msg, turnId) {
     : { model: _mid, providerId: _pid, keyName: '', keyTail: '' };
   const _realModel = _route.model || _mid;
   const _realProvider = _route.providerId || _pid;
+  const _subMeta = typeof _turnSubscriptionMeta === 'function'
+    ? _turnSubscriptionMeta(msg, _realProvider)
+    : { subProvider: '', accountLabel: '', fullAccount: '', isSubscription: false };
   // Friendly key display: prefer the last 4 chars of the real API key
-  //   (rendered as ••1234), else fall back to the raw slot name.
+  //   (rendered as ••1234), else account identifier for OAuth, else raw slot name.
   const _keyTail = _route.keyTail;
-  const _keyDisplay = _keyTail ? ('••' + _keyTail) : _route.keyName || "";
+  const _keyDisplay = _keyTail ? ('••' + _keyTail) : (_subMeta.accountLabel || _route.keyName || "");
 
   if (_realModel) {
     const _brandModel = _route.brandModel || _realModel;
@@ -499,7 +549,7 @@ function renderFinishInfo(msg, turnId) {
     const _costModel = _realModel || _mid || msg._conversationModel || "";
     const _costProvider = _realProvider || _pid || msg._conversationProviderId || "";
     const costInfo = _settledCost || calcCostCny(u, _costModel, _costProvider);
-    if (costInfo && costInfo.costCny > 0) {
+    if (costInfo && Number.isFinite(Number(costInfo.costCny)) && costInfo.costCny > 0) {
       /* Epic-E sub-8: the popover builds LAZILY on first open — the
        * builder lives in ui/finish_info_rich.js and the feature bridge
        * prepares its lazy ESM domain before dispatching _toggleCostPopover.
@@ -508,9 +558,12 @@ function renderFinishInfo(msg, turnId) {
         costInfo, rounds, numRounds, u, inp, out, cw, cr, thk,
         mid: _costModel, pid: _costProvider, taskId: msg._taskId || '',
         toolRounds: msg.toolRounds || [],
+        isSubscription: _subMeta.isSubscription,
+        subscriptionProvider: _subMeta.subProvider,
+        accountLabel: _subMeta.accountLabel,
       });
       let savingsHtml = "";
-      if (costInfo.cacheSavingsCny > 0)
+      if (Number.isFinite(Number(costInfo.cacheSavingsCny)) && costInfo.cacheSavingsCny > 0)
         savingsHtml = ` <span class="cost-savings">↓${(costInfo.cacheSavingsCny >= 0.01 ? "¥" + costInfo.cacheSavingsCny.toFixed(3) : "¥" + costInfo.cacheSavingsCny.toFixed(4))}</span>`;
       // At-a-glance cache-miss marker: if any round had a cache break,
       //   surface a small warning glyph on the COLLAPSED tag so the user
@@ -531,10 +584,13 @@ function renderFinishInfo(msg, turnId) {
           : t('finishInfo.cacheBreakSummaryPlain', { n: _brokenRounds.length });
         breakHtml = ` <span class="cost-cache-warn" title="${escapeHtml(_tip)}">${_CP_WARN_SVG}</span>`;
       }
+      const _subPrefixHtml = _subMeta.isSubscription
+        ? `<span class="cost-sub-badge">${escapeHtml(t('finishInfo.quotaPrefix'))} · ≈</span>`
+        : '';
       parts.push(
-        `<span class="cost-tag cost-tag-detail${_brokenRounds.length ? ' cost-tag-warn' : ''}" tabindex="0" role="button" ` +
+        `<span class="cost-tag cost-tag-detail${_brokenRounds.length ? ' cost-tag-warn' : ''}${_subMeta.isSubscription ? ' cost-tag-subscription' : ''}" tabindex="0" role="button" ` +
         `data-tofu-action="_toggleCostPopover(event,this)">` +
-        `${formatCny(costInfo.costCny)}${savingsHtml}${breakHtml}` +
+        `${_subPrefixHtml}${formatCny(costInfo.costCny)}${savingsHtml}${breakHtml}` +
         `<span class="cost-popover-data" hidden></span>` +
         `</span>`,
       );

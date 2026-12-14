@@ -628,6 +628,77 @@
 }
 
 /* ── Proxy editor v3: compact list, one deliberate edit surface ── */
+#settingsTab_network .stg-remote-access-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--s-white);
+}
+#settingsTab_network .stg-remote-access-card[data-active="true"] {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+#settingsTab_network .stg-remote-access-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+#settingsTab_network .stg-remote-access-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+#settingsTab_network .stg-remote-access-dot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--text-tertiary);
+  flex-shrink: 0;
+}
+#settingsTab_network .stg-remote-access-card[data-active="true"] .stg-remote-access-dot {
+  background: var(--success-text);
+}
+#settingsTab_network .stg-remote-access-desc {
+  margin: 0;
+}
+#settingsTab_network .stg-remote-access-url {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+#settingsTab_network .stg-remote-access-url[hidden] {
+  display: none;
+}
+#settingsTab_network .stg-remote-access-url code {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--s-cream);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+#settingsTab_network .stg-remote-access-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+@media (max-width: 620px) {
+  #settingsTab_network .stg-remote-access-card {
+    flex-direction: column;
+  }
+}
+
 #settingsTab_network .proxy-pool-group { gap: 0; }
 .proxy-pool-toolbar {
   display: flex;

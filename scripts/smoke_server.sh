@@ -14,7 +14,8 @@
 # served bundle the way a browser would and refuses a fallback shell:
 #
 #   GET /static/vite/manifest.json        200, JSON, >= 1 entry, an entry chunk
-#   GET /static/vite/<entry chunk>        200, > 1024 bytes, JavaScript
+#   GET /static/vite/<entry graph>        200, valid JavaScript (entry + direct
+#                                         imports/dynamicImports > 1 KiB combined)
 #   GET /                                every module script src it carries is
 #                                        named by that manifest, and the manifest
 #                                        says EXACTLY ONE entry chunk
@@ -160,8 +161,28 @@ const fail = (message) => {
   if (entries === 0) fail("it names no entries");
   const entry = modulo.entryChunk(manifest);
   if (!entry) fail("it names no entry chunk (no 'frontend/src/main.ts' and no entry with isEntry=true)");
+  const entryNormalised = String(entry).replace(/^\/+/, "");
   const named = new Set(modulo.referencedFiles(manifest));
-  if (!named.has(String(entry).replace(/^\/+/, ""))) fail(`its entry chunk '${entry}' is not one of its own files`);
+  if (!named.has(entryNormalised)) fail(`its entry chunk '${entry}' is not one of its own files`);
+  const entryRecord =
+    (manifest["frontend/src/main.ts"] && typeof manifest["frontend/src/main.ts"] === "object"
+      ? manifest["frontend/src/main.ts"]
+      : Object.values(manifest).find(
+          (item) => item && typeof item === "object" && String(item.file || "").replace(/^\/+/, "") === entryNormalised
+        )) || {};
+  const entryDeps = new Set();
+  for (const field of ["imports", "dynamicImports"]) {
+    const list = Array.isArray(entryRecord[field]) ? entryRecord[field] : [];
+    for (const key of list) {
+      const target = manifest[key];
+      if (target && typeof target === "object" && typeof target.file === "string") {
+        const depFile = target.file.replace(/^\/+/, "");
+        if (depFile && depFile !== entryNormalised && /\.m?js$/i.test(depFile)) {
+          entryDeps.add(depFile);
+        }
+      }
+    }
+  }
 
   let html = "";
   try {
@@ -192,7 +213,10 @@ const fail = (message) => {
   if (!served.some((source) => source.normalised === expected)) {
     fail(`the shell does not load the served manifest's entry chunk '${expected}' (it loads ${served.map((source) => source.raw).join(", ")})`);
   }
-  process.stdout.write(`entry\t${String(entry).replace(/^\/+/, "")}\n`);
+  process.stdout.write(`entry\t${entryNormalised}\n`);
+  for (const dep of entryDeps) {
+    process.stdout.write(`entrydep\t${dep}\n`);
+  }
   for (const source of served) {
     process.stdout.write(`scriptsrc\t${source.normalised.slice("static/vite/".length)}\n`);
   }
@@ -206,6 +230,7 @@ fi
 
 if [ "$FRONTEND_READY" -eq 1 ]; then
     FRONTEND_ENTRY=""
+    ENTRY_GRAPH_BYTES=0
     while IFS=$'\t' read -r kind value; do
         case "$kind" in
             error)
@@ -213,22 +238,26 @@ if [ "$FRONTEND_READY" -eq 1 ]; then
                 FRONTEND_READY=0
                 ;;
             entry) FRONTEND_ENTRY="$value" ;;
+            entrydep) printf '%s\n' "$value" >>"$WORK/vite-entry-deps" ;;
             scriptsrc) printf '%s\n' "$value" >>"$WORK/vite-scripts" ;;
         esac
     done <<<"$FRONTEND_VERDICT"
 
     # The entry chunk first: it is the file whose absence produced a 500 on `/`
-    # in production, and its size is what "the build wrote real output" means.
-    check_bundle_script() { # relative-path label
-        local relative="$1" label="$2" status size first
+    # in production. Code-split builds may keep the entry bootstrapper under
+    # 1 KiB while dynamically importing the application chunk, so verify each
+    # chunk in the entry graph is served JavaScript and require the combined
+    # served entry graph to exceed 1 KiB.
+    check_bundle_script() { # relative-path label [accumulate-entry-graph]
+        local relative="$1" label="$2" accumulate="${3:-0}" status size first
         status="$(request "/static/vite/$relative" "$WORK/bundle-script")"
         if [ "$status" != "200" ]; then
             fail "GET /static/vite/$relative -> HTTP $status ($label)"
             return 0
         fi
         size="$(wc -c <"$WORK/bundle-script" | tr -d ' ')"
-        if [ "$size" -le 1024 ]; then
-            fail "GET /static/vite/$relative -> $size bytes ($label; a real chunk is larger than 1 KiB)"
+        if [ "$size" -eq 0 ]; then
+            fail "GET /static/vite/$relative -> 0 bytes ($label; empty JavaScript chunk)"
             return 0
         fi
         first="$(head -c 64 "$WORK/bundle-script" | tr -d '[:space:]' | cut -c1)"
@@ -238,15 +267,30 @@ if [ "$FRONTEND_READY" -eq 1 ]; then
         fi
         if ! grep -Eq '(function|=>|const |let |var |export |import |class )' "$WORK/bundle-script"; then
             fail "GET /static/vite/$relative is not JavaScript ($label)"
+            return 0
+        fi
+        if [ "$accumulate" = "1" ]; then
+            ENTRY_GRAPH_BYTES=$((ENTRY_GRAPH_BYTES + size))
+        elif [ "$size" -le 1024 ]; then
+            fail "GET /static/vite/$relative -> $size bytes ($label; a real chunk is larger than 1 KiB)"
         fi
     }
     if [ -n "$FRONTEND_ENTRY" ]; then
-        check_bundle_script "$FRONTEND_ENTRY" "the manifest entry chunk"
+        check_bundle_script "$FRONTEND_ENTRY" "the manifest entry chunk" 1
+        if [ -f "$WORK/vite-entry-deps" ]; then
+            while IFS= read -r relative; do
+                [ -z "$relative" ] && continue
+                check_bundle_script "$relative" "a manifest entry import" 1
+            done <"$WORK/vite-entry-deps"
+        fi
+        if [ "$FAILED" -eq 0 ] && [ "$ENTRY_GRAPH_BYTES" -le 1024 ]; then
+            fail "GET /static/vite/$FRONTEND_ENTRY -> $ENTRY_GRAPH_BYTES bytes (the manifest entry chunk; a real entry graph is larger than 1 KiB)"
+        fi
     fi
     if [ -f "$WORK/vite-scripts" ]; then
         while IFS= read -r relative; do
             [ "$relative" = "$FRONTEND_ENTRY" ] && continue
-            check_bundle_script "$relative" "a module script the shell loads"
+            check_bundle_script "$relative" "a module script the shell loads" 0
         done <"$WORK/vite-scripts"
     fi
 fi

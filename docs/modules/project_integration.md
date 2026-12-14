@@ -435,6 +435,65 @@ Queue retention follows the durable intent rows; there is no per-attempt
 in-memory retry budget. A failed publication leaves the source and its evidence
 in place.
 
+### Deterministic Delivery Harness & Coalesced Release Train (2026-12-14)
+
+- **Problem**: Requiring an LLM agent to decide step-by-step when to rebuild a
+  stale `tofu-project-cli`, merge `main`, re-run generators, run minimal gates,
+  land via `tofu-project-cli land`, remove worktrees, and execute `make ship`
+  spends reasoning tokens on purely mechanical work, risks forgotten cleanups
+  or duplicate overlapping deploys across concurrent sessions, and cannot be
+  reused cleanly across external projects managed by ToFu.
+- **Decision**:
+  1. Define a single-authority declarative manifest schema in
+     `contracts/delivery_manifest_v1.schema.json` (generated via
+     `make contracts` into `packages/tofu-contracts/src/generated_delivery_manifest.rs`
+     and `frontend/src/api/delivery-manifest.generated.ts`) and commit ToFu's
+     own root manifest `tofu.delivery.json`. Any repository (ToFu or an
+     external project) declares `landBranch`, `generators`, `verifyCmd`,
+     `shipCmd`, `postLandPolicy` (`coalesced_ship` | `verify_only` | `manual`),
+     `cleanupWorktree`, `toolRebuildCmd`, `resolverHook`, and `probes`.
+  2. Implement `packages/tofu-project/src/delivery_manifest.rs` and
+     `packages/tofu-project/src/delivery_harness.rs` reusing `LandingQueue`
+     (`tofu-merge-queue.json`), `publication::land_delivered_verified`,
+     `landing_source_pin::verify_for_operation`, and `state_file`
+     (`tofu-delivery-state.json`). Expose four CLI commands on
+     `tofu-project-cli`: `deliver`, `drain-delivery`, `delivery-status`, and
+     `validate-delivery-manifest`.
+  3. **Deterministic happy path (zero LLM tokens)**:
+     - On `ToolStale`, execute `toolRebuildCmd` once and re-exec the fresh
+       binary with `TOFU_DELIVERY_SELF_REBUILT=1`; a second stale observation
+       refuses with `ResolverKind::ToolRebuildFailed` instead of looping.
+     - Enqueue branch intent into `LandingQueue`. If another driver holds
+       `tofu-merge-queue.driver.lock`, return `status: "queued", driverActive: true`
+       immediately.
+     - Under the exclusive driver lease, merge each ready branch against
+       `landBranch` inside an isolated temporary candidate worktree, execute
+       declared `generators` (committing refreshed outputs if changed), run
+       `verifyCmd`, publish atomically via `publication::land_delivered_verified`
+       with ancestry verification, and safely remove clean linked writer
+       worktrees plus merged branches (`git branch -d`).
+     - **Coalesced Release Train (zero debounce timers or magic constants)**:
+       trigger `shipCmd` strictly on the exact queue-drained state predicate
+       (`readyQueueCount == 0 && head != lastShippedHead` when
+       `postLandPolicy == "coalesced_ship"`). Immediately after `shipCmd`
+       succeeds, re-check `LandingQueue` for branches that arrived during
+       shipping; exit only after a linearizable `driver_lock -> state_lock`
+       re-check releases `driver_lock` before `state_lock`.
+  4. **On-demand LLM exception handler**: *only* on genuine 3-way merge
+     conflict (`merge_conflict`), generator/verification failure
+     (`verify_failed`), live deploy rollback (`ship_rollback`, which preserves
+     `lastShippedHead`), or failed self-rebuild (`tool_rebuild_failed`) emit a
+     structured `ResolverPacketV1` (both sides' commit intents, conflict diff
+     or command/rollback receipt, and exact `resumeCommand`), persist it in
+     `tofu-delivery-state.json`, and invoke `resolverHook` (stdin JSON) if
+     configured.
+- **Alternatives considered**: Debounce windows or sleep timers before running
+  `shipCmd` (rejected: violates no-tuning-hyperparameters and adds fixed
+  latency even when one branch lands); separate merge/deploy queue outside
+  `LandingQueue` (rejected: duplicates durable locking, pinning, and crash
+  recovery); invoking an LLM turn on every landing (rejected: wastes tokens and
+  latency when merges, generators, gates, and live probes succeed).
+
 ## Repository hygiene
 
 - Generated frontend/runtime artifacts are rebuilt from merged sources. A stale

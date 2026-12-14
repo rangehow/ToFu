@@ -936,7 +936,9 @@ mod tests {
         }))
         .expect("open decision question");
         assert!(!non_blocking_q.blocking);
-        assert!(!has_blocking_pending_question(&[non_blocking_q.clone()]));
+        assert!(!has_blocking_pending_question(std::slice::from_ref(
+            &non_blocking_q
+        )));
         assert_eq!(
             classify_run_state(&RunStateInputs {
                 has_pending_question: has_blocking_pending_question(&[non_blocking_q]),

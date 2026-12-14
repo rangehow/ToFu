@@ -492,6 +492,10 @@ fn portfolio_instructions_and_watchdog_fault_auto_resolve_preserve_channel_fault
 
 #[test]
 fn emit_watchdog_fault_signal_skips_ephemeral_probe_conversations() {
+    use super::watchdog_signals::is_ephemeral_probe_conversation_id;
+    use super::WATCHDOG_SIGNALS_NAMESPACE;
+    use crate::engine::tools::coordination_runtime::record_list_all;
+
     assert!(is_ephemeral_probe_conversation_id("live-e2e-1765700000"));
     assert!(is_ephemeral_probe_conversation_id("probe-smoke-1"));
     assert!(is_ephemeral_probe_conversation_id("ag-auto-99"));

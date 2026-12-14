@@ -17,7 +17,8 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 const PRICING_TABLES_JSON: &str = include_str!("pricing_tables.json");
@@ -27,6 +28,43 @@ const ANTHROPIC_CACHE_WRITE_1H_MUL: f64 = 2.0;
 pub(crate) fn pricing_tables() -> &'static Value {
     static TABLES: OnceLock<Value> = OnceLock::new();
     TABLES.get_or_init(|| serde_json::from_str(PRICING_TABLES_JSON).unwrap_or_else(|_| json!({})))
+}
+
+fn pricing_tables_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut h = Sha256::new();
+        h.update(PRICING_TABLES_JSON.as_bytes());
+        h.finalize().into()
+    })
+}
+
+/// Exact SHA-256 fingerprint of the compiled-in static pricing tables combined
+/// with the active owner/global pricing overrides (`pricing_cache/pricing`).
+/// Any change to `pricing_tables.json` or persisted pricing overrides produces
+/// a distinct digest so durable cost projections invalidate immediately.
+pub(crate) fn pricing_config_hash(pricing_data: &Map<String, Value>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(pricing_tables_digest());
+    for key in [
+        "inputPrice",
+        "outputPrice",
+        "cacheWriteMul",
+        "cacheReadMul",
+        "usdToCny",
+    ] {
+        hasher.update(b"\0");
+        hasher.update(key.as_bytes());
+        hasher.update(b"=");
+        if let Some(val) = pricing_data.get(key) {
+            if let Some(f) = val.as_f64().filter(|f| f.is_finite()) {
+                hasher.update(f.to_bits().to_le_bytes());
+            } else {
+                hasher.update(val.to_string().as_bytes());
+            }
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 fn default_pricing_data() -> Map<String, Value> {
@@ -305,7 +343,14 @@ fn normalize_pricing(model_id: &str, info: Option<&Map<String, Value>>) -> Map<S
 }
 
 /// Mirror `packages/tofu-core-utils/src/pricing`.
-pub(crate) fn build_rate_card() -> Value {
+/// Cached once in `OnceLock<Value>` since it derives purely from compiled-in
+/// `PRICING_TABLES_JSON`.
+pub(crate) fn build_rate_card() -> &'static Value {
+    static RATE_CARD: OnceLock<Value> = OnceLock::new();
+    RATE_CARD.get_or_init(build_rate_card_uncached)
+}
+
+fn build_rate_card_uncached() -> Value {
     let tables = pricing_tables();
     let model_table = tables.get("model_pricing").and_then(Value::as_object);
     let qwen_table = tables.get("qwen_pricing_cny").and_then(Value::as_object);
@@ -415,136 +460,491 @@ pub(crate) fn build_rate_card() -> Value {
     json!({"models": models, "providers": providers})
 }
 
-fn peak_multiplier(info: &Map<String, Value>, at: f64) -> f64 {
-    let Some(peak) = info.get("peak").and_then(Value::as_object) else {
-        return 1.0;
-    };
-    let effective_from = peak
-        .get("effective_from")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    if effective_from == 0.0 || at < effective_from {
-        return 1.0;
-    }
-    let tz_offset = peak.get("tz_offset").and_then(Value::as_f64).unwrap_or(0.0);
-    let local = at + tz_offset * 3600.0;
-    if let Some(weekdays) = peak.get("weekdays").and_then(Value::as_array) {
-        // Unix epoch 1970-01-01 was Thursday (weekday 3 in Python Mon=0..Sun=6).
-        let days = (local / 86400.0).floor() as i64;
-        let weekday = (days + 3).rem_euclid(7);
-        let allowed = weekdays
-            .iter()
-            .filter_map(Value::as_i64)
-            .any(|d| d == weekday);
-        if !allowed {
-            return 1.0;
+#[derive(Clone, Debug)]
+struct CompiledTier {
+    id: String,
+    max_prompt_tokens: i64,
+    input: f64,
+    output: f64,
+    currency: String,
+    is_cny: bool,
+    cache_write_mul: Option<f64>,
+    cache_read_mul: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct CompiledPeak {
+    effective_from: f64,
+    tz_offset_secs: f64,
+    weekday_mask: Option<u8>,
+    windows: Vec<(f64, f64)>,
+    mul: f64,
+}
+
+impl CompiledPeak {
+    fn from_value(peak: &Map<String, Value>) -> Self {
+        let effective_from = peak
+            .get("effective_from")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let tz_offset_secs = peak.get("tz_offset").and_then(Value::as_f64).unwrap_or(0.0) * 3600.0;
+        let weekday_mask = peak.get("weekdays").and_then(Value::as_array).map(|arr| {
+            let mut mask = 0u8;
+            for d in arr.iter().filter_map(Value::as_i64) {
+                if (0..7).contains(&d) {
+                    mask |= 1u8 << (d as u8);
+                }
+            }
+            mask
+        });
+        let mut windows = Vec::new();
+        if let Some(arr) = peak.get("windows").and_then(Value::as_array) {
+            for win in arr {
+                if let Some(pair) = win.as_array() {
+                    if pair.len() == 2 {
+                        if let (Some(start), Some(end)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                            windows.push((start, end));
+                        }
+                    }
+                }
+            }
+        }
+        let raw_mul = peak.get("mul").and_then(Value::as_f64).unwrap_or(1.0);
+        let mul = if raw_mul == 0.0 { 1.0 } else { raw_mul };
+        Self {
+            effective_from,
+            tz_offset_secs,
+            weekday_mask,
+            windows,
+            mul,
         }
     }
-    let local_hour = local.rem_euclid(86400.0) / 3600.0;
-    if let Some(windows) = peak.get("windows").and_then(Value::as_array) {
-        for win in windows {
-            if let Some(arr) = win.as_array() {
-                if arr.len() == 2 {
-                    if let (Some(start), Some(end)) = (arr[0].as_f64(), arr[1].as_f64()) {
-                        if start <= local_hour && local_hour < end {
-                            let mul = peak.get("mul").and_then(Value::as_f64).unwrap_or(1.0);
-                            return if mul == 0.0 { 1.0 } else { mul };
+
+    fn multiplier(&self, at: f64) -> f64 {
+        if self.effective_from == 0.0 || at < self.effective_from {
+            return 1.0;
+        }
+        let local = at + self.tz_offset_secs;
+        if let Some(mask) = self.weekday_mask {
+            let days = (local / 86400.0).floor() as i64;
+            let weekday = (days + 3).rem_euclid(7) as u8;
+            if (mask & (1u8 << weekday)) == 0 {
+                return 1.0;
+            }
+        }
+        let local_hour = local.rem_euclid(86400.0) / 3600.0;
+        for &(start, end) in &self.windows {
+            if start <= local_hour && local_hour < end {
+                return self.mul;
+            }
+        }
+        1.0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompiledModelRow {
+    input: f64,
+    output: f64,
+    currency: String,
+    is_cny: bool,
+    cache_write_mul: f64,
+    cache_read_mul: f64,
+    cache_write_1h_mul: Option<f64>,
+    peak: Option<CompiledPeak>,
+    /// Context tiers declared directly on this row, pre-sorted by `max_prompt_tokens`.
+    own_tiers: Vec<CompiledTier>,
+    /// Effective tiers for an exact `model_id` hit (either `own_tiers` or pre-baked
+    /// legacy Qwen CNY tiers).
+    exact_tiers: Vec<CompiledTier>,
+}
+
+struct CompiledPricingTable {
+    models: HashMap<String, CompiledModelRow>,
+    providers: HashMap<String, HashMap<String, CompiledModelRow>>,
+    qwen_tiers: HashMap<String, Vec<CompiledTier>>,
+    qwen_default_tiers: Vec<CompiledTier>,
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn starts_with_ascii_ignore_case(haystack: &str, prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn compile_qwen_row(row: &Map<String, Value>) -> Vec<CompiledTier> {
+    let mut by_limit: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
+    for (is_output, side) in [(false, "input"), (true, "output")] {
+        if let Some(pairs) = row.get(side).and_then(Value::as_array) {
+            for pair in pairs {
+                if let Some(arr) = pair.as_array() {
+                    if arr.len() == 2 {
+                        if let (Some(limit), Some(price)) = (arr[0].as_i64(), arr[1].as_f64()) {
+                            let entry = by_limit.entry(limit).or_insert((None, None));
+                            if is_output {
+                                entry.1 = Some(price);
+                            } else {
+                                entry.0 = Some(price);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    1.0
+    let cw_declared = row.get("cacheWriteMul").and_then(Value::as_f64);
+    let cr_declared = row.get("cacheReadMul").and_then(Value::as_f64);
+    let mut last_in = 0.0f64;
+    let mut last_out = 0.0f64;
+    let mut tiers = Vec::with_capacity(by_limit.len());
+    for (limit, (inp, out)) in by_limit {
+        if let Some(v) = inp {
+            last_in = v;
+        }
+        if let Some(v) = out {
+            last_out = v;
+        }
+        if limit <= 0 {
+            continue;
+        }
+        tiers.push(CompiledTier {
+            id: format!("ctx_{limit}"),
+            max_prompt_tokens: limit,
+            input: last_in,
+            output: last_out,
+            currency: "CNY".to_owned(),
+            is_cny: true,
+            cache_write_mul: cw_declared,
+            cache_read_mul: cr_declared,
+        });
+    }
+    tiers
 }
 
-fn lookup_pricing(
+fn compile_model_row(
+    model_id: &str,
+    row: &Map<String, Value>,
+    qwen_tiers: &HashMap<String, Vec<CompiledTier>>,
+    qwen_default_tiers: &[CompiledTier],
+) -> CompiledModelRow {
+    let currency = row
+        .get("currency")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("USD")
+        .to_ascii_uppercase();
+    let is_cny = currency == "CNY";
+    let input = row.get("input").and_then(Value::as_f64).unwrap_or(0.0);
+    let output = row.get("output").and_then(Value::as_f64).unwrap_or(0.0);
+    let cache_write_mul = row
+        .get("cacheWriteMul")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.25);
+    let cache_read_mul = row
+        .get("cacheReadMul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.10);
+    let cache_write_1h_mul = row.get("cacheWrite1hMul").and_then(Value::as_f64);
+    let peak = row
+        .get("peak")
+        .and_then(Value::as_object)
+        .map(CompiledPeak::from_value);
+
+    let mut own_tiers: Vec<CompiledTier> = Vec::new();
+    if let Some(arr) = row.get("contextTiers").and_then(Value::as_array) {
+        for raw in arr {
+            let Some(obj) = raw.as_object() else {
+                continue;
+            };
+            let limit_val = obj.get("maxPromptTokens").or_else(|| obj.get("threshold"));
+            let Some(limit) = limit_val.and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            }) else {
+                continue;
+            };
+            if limit <= 0 {
+                continue;
+            }
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("ctx_{limit}"));
+            let tier_currency = obj
+                .get("currency")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_else(|| currency.clone());
+            let tier_is_cny = tier_currency == "CNY";
+            own_tiers.push(CompiledTier {
+                id,
+                max_prompt_tokens: limit,
+                input: obj.get("input").and_then(Value::as_f64).unwrap_or(0.0),
+                output: obj.get("output").and_then(Value::as_f64).unwrap_or(0.0),
+                currency: tier_currency,
+                is_cny: tier_is_cny,
+                cache_write_mul: Some(
+                    obj.get("cacheWriteMul")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(cache_write_mul),
+                ),
+                cache_read_mul: Some(
+                    obj.get("cacheReadMul")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(cache_read_mul),
+                ),
+            });
+        }
+        own_tiers.sort_by_key(|t| t.max_prompt_tokens);
+    }
+
+    let exact_tiers = if !own_tiers.is_empty() {
+        own_tiers.clone()
+    } else {
+        let legacy = qwen_tiers.get(model_id).map(Vec::as_slice).or_else(|| {
+            if contains_ascii_ignore_case(model_id, b"qwen") {
+                Some(qwen_default_tiers)
+            } else {
+                None
+            }
+        });
+        match legacy {
+            Some(tiers) if !tiers.is_empty() => tiers
+                .iter()
+                .map(|t| CompiledTier {
+                    id: t.id.clone(),
+                    max_prompt_tokens: t.max_prompt_tokens,
+                    input: t.input,
+                    output: t.output,
+                    currency: t.currency.clone(),
+                    is_cny: t.is_cny,
+                    cache_write_mul: Some(t.cache_write_mul.unwrap_or(cache_write_mul)),
+                    cache_read_mul: Some(t.cache_read_mul.unwrap_or(cache_read_mul)),
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+
+    CompiledModelRow {
+        input,
+        output,
+        currency,
+        is_cny,
+        cache_write_mul,
+        cache_read_mul,
+        cache_write_1h_mul,
+        peak,
+        own_tiers,
+        exact_tiers,
+    }
+}
+
+fn compiled_pricing_table() -> &'static CompiledPricingTable {
+    static COMPILED: OnceLock<CompiledPricingTable> = OnceLock::new();
+    COMPILED.get_or_init(|| {
+        let tables = pricing_tables();
+        let mut qwen_tiers = HashMap::new();
+        let mut qwen_default_tiers = Vec::new();
+        if let Some(qt) = tables.get("qwen_pricing_cny").and_then(Value::as_object) {
+            for (k, v) in qt {
+                if let Some(obj) = v.as_object() {
+                    let compiled = compile_qwen_row(obj);
+                    if k == "_default" {
+                        qwen_default_tiers = compiled;
+                    } else {
+                        qwen_tiers.insert(k.clone(), compiled);
+                    }
+                }
+            }
+        }
+        let mut models = HashMap::new();
+        if let Some(mt) = tables.get("model_pricing").and_then(Value::as_object) {
+            models.reserve(mt.len());
+            for (mid, v) in mt {
+                if let Some(obj) = v.as_object() {
+                    models.insert(
+                        mid.clone(),
+                        compile_model_row(mid, obj, &qwen_tiers, &qwen_default_tiers),
+                    );
+                }
+            }
+        }
+        let mut providers = HashMap::new();
+        if let Some(pt) = tables.get("provider_pricing").and_then(Value::as_object) {
+            providers.reserve(pt.len());
+            for (pid, rows_val) in pt {
+                if let Some(rows_map) = rows_val.as_object() {
+                    let mut pmap = HashMap::with_capacity(rows_map.len());
+                    for (mid, v) in rows_map {
+                        if let Some(obj) = v.as_object() {
+                            pmap.insert(
+                                mid.clone(),
+                                compile_model_row(mid, obj, &qwen_tiers, &qwen_default_tiers),
+                            );
+                        }
+                    }
+                    providers.insert(pid.clone(), pmap);
+                }
+            }
+        }
+        CompiledPricingTable {
+            models,
+            providers,
+            qwen_tiers,
+            qwen_default_tiers,
+        }
+    })
+}
+
+struct ResolvedPricing<'a> {
+    base_in: f64,
+    out_p: f64,
+    cw_mul: f64,
+    cr_mul: f64,
+    cw_1h_mul_explicit: Option<f64>,
+    peak_mul: Option<f64>,
+    pricing_source: &'static str,
+    currency: &'a str,
+    is_cny: bool,
+    selected_tier: Option<&'a CompiledTier>,
+}
+
+fn select_tier(tiers: &[CompiledTier], prompt_tokens: i64) -> Option<&CompiledTier> {
+    if tiers.is_empty() {
+        return None;
+    }
+    let prompt = prompt_tokens.max(0);
+    tiers
+        .iter()
+        .find(|t| prompt <= t.max_prompt_tokens)
+        .or_else(|| tiers.last())
+}
+
+fn lookup_compiled_pricing<'a>(
+    table: &'a CompiledPricingTable,
     model_id: &str,
     provider_id: Option<&str>,
     prompt_tokens: i64,
     at: f64,
-) -> Option<Map<String, Value>> {
-    let mut info: Option<Map<String, Value>> = None;
-    let mut source = "";
+) -> Option<ResolvedPricing<'a>> {
+    let mut row_hit: Option<(&'a CompiledModelRow, &'static str, bool)> = None;
     if let Some(pid) = provider_id.filter(|s| !s.is_empty()) {
-        if let Some(row) = pricing_tables()
-            .get("provider_pricing")
-            .and_then(Value::as_object)
-            .and_then(|pt| pt.get(pid))
-            .and_then(Value::as_object)
-            .and_then(|pm| pm.get(model_id))
-            .and_then(Value::as_object)
-        {
-            info = Some(row.clone());
-            source = "provider_override";
+        if let Some(row) = table.providers.get(pid).and_then(|pm| pm.get(model_id)) {
+            row_hit = Some((row, "provider_override", true));
         }
     }
-    if info.is_none() {
-        if let Some(row) = pricing_for_model(model_id) {
-            info = Some(row.clone());
-            source = "model_table";
-        }
-    }
-    if info.is_none() && !legacy_context_tiers(model_id).is_empty() {
-        info = Some(Map::new());
-        let in_qwen = pricing_tables()
-            .get("qwen_pricing_cny")
-            .and_then(Value::as_object)
-            .is_some_and(|q| q.contains_key(model_id));
-        source = if in_qwen {
-            "model_table"
+    if row_hit.is_none() {
+        let canonical = if model_id == "deepseek-v4-1-flash" {
+            "deepseek-v4.1-flash"
         } else {
-            "qwen_default_estimate"
+            model_id
         };
-    }
-    let mut resolved = normalize_pricing(model_id, info.as_ref());
-    info.as_ref()?;
-    if let Some(tiers) = resolved.get("contextTiers").and_then(Value::as_array) {
-        if !tiers.is_empty() {
-            let prompt = prompt_tokens.max(0);
-            let chosen = tiers
-                .iter()
-                .find(|t| {
-                    t.get("maxPromptTokens")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|lim| prompt <= lim)
-                })
-                .or_else(|| tiers.last())
-                .cloned();
-            if let Some(tier_val) = chosen {
-                if let Some(tier_obj) = tier_val.as_object() {
-                    for k in [
-                        "input",
-                        "output",
-                        "cacheWriteMul",
-                        "cacheReadMul",
-                        "currency",
-                    ] {
-                        if let Some(v) = tier_obj.get(k) {
-                            resolved.insert(k.to_owned(), v.clone());
-                        }
-                    }
+        if let Some(row) = table.models.get(canonical) {
+            row_hit = Some((row, "model_table", canonical == model_id));
+        } else {
+            let folded = strip_dated_suffix(canonical);
+            if folded != canonical {
+                if let Some(row) = table.models.get(folded) {
+                    row_hit = Some((row, "model_table", false));
                 }
-                resolved.insert("selectedTier".to_owned(), tier_val);
             }
         }
     }
-    resolved.insert(
-        "_pricingSource".to_owned(),
-        Value::String(source.to_owned()),
-    );
-    let mult = peak_multiplier(&resolved, at);
-    if (mult - 1.0).abs() > f64::EPSILON {
-        let inp = resolved.get("input").and_then(Value::as_f64).unwrap_or(0.0);
-        let out = resolved
-            .get("output")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        resolved.insert("input".to_owned(), json!(inp * mult));
-        resolved.insert("output".to_owned(), json!(out * mult));
-        resolved.insert("peakMul".to_owned(), json!(mult));
+
+    if let Some((row, source, exact_key)) = row_hit {
+        let tiers: &'a [CompiledTier] = if exact_key {
+            row.exact_tiers.as_slice()
+        } else if !row.own_tiers.is_empty() {
+            row.own_tiers.as_slice()
+        } else if let Some(qt) = table.qwen_tiers.get(model_id) {
+            qt.as_slice()
+        } else if contains_ascii_ignore_case(model_id, b"qwen") {
+            table.qwen_default_tiers.as_slice()
+        } else {
+            &[]
+        };
+
+        let (mut base_in, mut out_p, cw_mul, cr_mul, currency, is_cny, selected_tier) =
+            if let Some(tier) = select_tier(tiers, prompt_tokens) {
+                (
+                    tier.input,
+                    tier.output,
+                    tier.cache_write_mul.unwrap_or(row.cache_write_mul),
+                    tier.cache_read_mul.unwrap_or(row.cache_read_mul),
+                    tier.currency.as_str(),
+                    tier.is_cny,
+                    Some(tier),
+                )
+            } else {
+                (
+                    row.input,
+                    row.output,
+                    row.cache_write_mul,
+                    row.cache_read_mul,
+                    row.currency.as_str(),
+                    row.is_cny,
+                    None,
+                )
+            };
+
+        let mult = row.peak.as_ref().map_or(1.0, |p| p.multiplier(at));
+        let peak_mul = if (mult - 1.0).abs() > f64::EPSILON {
+            base_in *= mult;
+            out_p *= mult;
+            Some(mult)
+        } else {
+            None
+        };
+
+        return Some(ResolvedPricing {
+            base_in,
+            out_p,
+            cw_mul,
+            cr_mul,
+            cw_1h_mul_explicit: row.cache_write_1h_mul,
+            peak_mul,
+            pricing_source: source,
+            currency,
+            is_cny,
+            selected_tier,
+        });
     }
-    Some(resolved)
+
+    // Legacy qwen_pricing_cny-only model (or unknown qwen* using _default).
+    let (legacy_tiers, source): (&'a [CompiledTier], &'static str) = if let Some(qt) =
+        table.qwen_tiers.get(model_id)
+    {
+        (qt.as_slice(), "model_table")
+    } else if contains_ascii_ignore_case(model_id, b"qwen") && !table.qwen_default_tiers.is_empty()
+    {
+        (table.qwen_default_tiers.as_slice(), "qwen_default_estimate")
+    } else {
+        return None;
+    };
+    let tier = select_tier(legacy_tiers, prompt_tokens)?;
+    Some(ResolvedPricing {
+        base_in: tier.input,
+        out_p: tier.output,
+        cw_mul: tier.cache_write_mul.unwrap_or(1.25),
+        cr_mul: tier.cache_read_mul.unwrap_or(0.10),
+        cw_1h_mul_explicit: None,
+        peak_mul: None,
+        pricing_source: source,
+        currency: tier.currency.as_str(),
+        is_cny: tier.is_cny,
+        selected_tier: Some(tier),
+    })
 }
 
 fn value_as_i64_lossy(val: &Value) -> Option<i64> {
@@ -684,8 +1084,12 @@ fn usage_cache_convention(usage: &Map<String, Value>) -> &'static str {
     "openai"
 }
 
-fn split_input_tokens(usage: &Map<String, Value>) -> (i64, i64) {
-    let (inp, _, cw, cr, _) = normalize_usage(usage);
+fn split_input_tokens_normalized(
+    usage: &Map<String, Value>,
+    inp: i64,
+    cw: i64,
+    cr: i64,
+) -> (i64, i64) {
     if cw == 0 && cr == 0 {
         return (inp, inp);
     }
@@ -709,12 +1113,11 @@ fn py_round(value: f64, places: i32) -> f64 {
 }
 
 fn is_claude_model(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    lower.contains("claude")
-        || lower.starts_with("anthropic/")
-        || lower.starts_with("opus")
-        || lower.starts_with("sonnet")
-        || lower.starts_with("haiku")
+    contains_ascii_ignore_case(model_id, b"claude")
+        || starts_with_ascii_ignore_case(model_id, b"anthropic/")
+        || starts_with_ascii_ignore_case(model_id, b"opus")
+        || starts_with_ascii_ignore_case(model_id, b"sonnet")
+        || starts_with_ascii_ignore_case(model_id, b"haiku")
 }
 
 fn cache_write_1h_tokens(usage: &Map<String, Value>, cache_write: i64) -> i64 {
@@ -733,13 +1136,60 @@ fn cache_write_1h_tokens(usage: &Map<String, Value>, cache_write: i64) -> i64 {
     n.unwrap_or(0).clamp(0, cache_write.max(0))
 }
 
-/// Mirror `packages/tofu-core-utils/src/cost_engine.rs`. Returns `None` when nothing to charge.
-pub(crate) fn compute_cost(
+/// Typed zero-allocation output of the single cost engine, consumed directly by
+/// hot aggregate loops (`office_payroll`, `daily_report`) without constructing
+/// intermediate 20-key JSON maps per API round.
+#[derive(Clone, Debug)]
+pub(crate) struct ComputedCost {
+    pub(crate) cost_usd: f64,
+    pub(crate) cost_cny: f64,
+    pub(crate) pricing_source: &'static str,
+    pub(crate) currency: &'static str,
+    pub(crate) input_tokens: i64,
+    pub(crate) output_tokens: i64,
+    pub(crate) total_input_tokens: i64,
+    pub(crate) cache_write_tokens: i64,
+    pub(crate) cache_write_1h_tokens: i64,
+    pub(crate) cache_read_tokens: i64,
+    pub(crate) thinking_tokens: i64,
+    pub(crate) input_cost_cny: f64,
+    pub(crate) output_cost_cny: f64,
+    pub(crate) cache_write_cost_cny: f64,
+    pub(crate) cache_read_cost_cny: f64,
+    pub(crate) input_cost_usd: f64,
+    pub(crate) output_cost_usd: f64,
+    pub(crate) cache_write_cost_usd: f64,
+    pub(crate) cache_read_cost_usd: f64,
+    pub(crate) cache_savings_cny: f64,
+    pub(crate) cache_savings_usd: f64,
+    pub(crate) base_in: f64,
+    pub(crate) out_p: f64,
+    pub(crate) cw_mul: f64,
+    pub(crate) cr_mul: f64,
+    pub(crate) cw_1h_mul: Option<f64>,
+    pub(crate) peak_multiplier: Option<f64>,
+    pub(crate) tier_id: Option<&'static str>,
+    pub(crate) tier_max_prompt_tokens: Option<i64>,
+}
+
+/// Typed cost computation sharing the compiled `OnceLock` pricing tables and
+/// single-pass `normalize_usage` extraction. Returns `None` when nothing to charge.
+pub(crate) fn compute_cost_struct(
     usage: &Map<String, Value>,
     model_id: &str,
     provider_id: Option<&str>,
     pricing_data: &Map<String, Value>,
-) -> Option<Value> {
+) -> Option<ComputedCost> {
+    compute_cost_struct_at(usage, model_id, provider_id, pricing_data, now_seconds())
+}
+
+fn compute_cost_struct_at(
+    usage: &Map<String, Value>,
+    model_id: &str,
+    provider_id: Option<&str>,
+    pricing_data: &Map<String, Value>,
+    at: f64,
+) -> Option<ComputedCost> {
     if usage.is_empty() {
         return None;
     }
@@ -755,71 +1205,76 @@ pub(crate) fn compute_cost(
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0 && v.is_finite())
         .unwrap_or(DEFAULT_USD_CNY_RATE);
-    let (_, total_input_initial) = split_input_tokens(usage);
+    let (uncached, total_input) =
+        split_input_tokens_normalized(usage, inp, cache_write, cache_read);
     let mp = if !model_id.is_empty() {
-        lookup_pricing(model_id, provider_id, total_input_initial, now_seconds())
+        lookup_compiled_pricing(
+            compiled_pricing_table(),
+            model_id,
+            provider_id,
+            total_input,
+            at,
+        )
     } else {
         None
     };
 
-    let (base_in, out_p, cw_mul, cr_mul, peak_mul, pricing_source, currency, selected_tier) =
-        if let Some(ref m) = mp {
-            (
-                m.get("input").and_then(Value::as_f64).unwrap_or(0.0),
-                m.get("output").and_then(Value::as_f64).unwrap_or(0.0),
-                m.get("cacheWriteMul")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.25),
-                m.get("cacheReadMul")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.10),
-                m.get("peakMul").and_then(Value::as_f64),
-                m.get("_pricingSource")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("resolved_price")
-                    .to_owned(),
-                m.get("currency")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("USD")
-                    .to_ascii_uppercase(),
-                m.get("selectedTier").and_then(Value::as_object).cloned(),
-            )
-        } else {
-            (
-                pricing_data
-                    .get("inputPrice")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                pricing_data
-                    .get("outputPrice")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0),
-                pricing_data
-                    .get("cacheWriteMul")
-                    .and_then(Value::as_f64)
-                    .filter(|&v| v != 0.0)
-                    .unwrap_or(1.25),
-                pricing_data
-                    .get("cacheReadMul")
-                    .and_then(Value::as_f64)
-                    .filter(|&v| v != 0.0)
-                    .unwrap_or(0.10),
-                None,
-                "default_estimate".to_owned(),
-                "USD".to_owned(),
-                None,
-            )
-        };
+    let (
+        base_in,
+        out_p,
+        cw_mul,
+        cr_mul,
+        cw_1h_mul_explicit,
+        peak_mul,
+        pricing_source,
+        currency,
+        is_cny,
+        selected_tier,
+    ) = if let Some(m) = mp {
+        (
+            m.base_in,
+            m.out_p,
+            m.cw_mul,
+            m.cr_mul,
+            m.cw_1h_mul_explicit,
+            m.peak_mul,
+            m.pricing_source,
+            m.currency,
+            m.is_cny,
+            m.selected_tier,
+        )
+    } else {
+        (
+            pricing_data
+                .get("inputPrice")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            pricing_data
+                .get("outputPrice")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            pricing_data
+                .get("cacheWriteMul")
+                .and_then(Value::as_f64)
+                .filter(|&v| v != 0.0)
+                .unwrap_or(1.25),
+            pricing_data
+                .get("cacheReadMul")
+                .and_then(Value::as_f64)
+                .filter(|&v| v != 0.0)
+                .unwrap_or(0.10),
+            None,
+            None,
+            "default_estimate",
+            "USD",
+            false,
+            None,
+        )
+    };
 
     let cache_write_1h = cache_write_1h_tokens(usage, cache_write);
     let cw_1h_mul = if cache_write_1h > 0 {
-        let explicit = mp
-            .as_ref()
-            .and_then(|m| m.get("cacheWrite1hMul"))
-            .and_then(Value::as_f64);
-        Some(match explicit {
+        Some(match cw_1h_mul_explicit {
             Some(v) => v,
             None => {
                 let official_schedule = (cw_mul - 1.25).abs() <= 1e-9;
@@ -834,122 +1289,253 @@ pub(crate) fn compute_cost(
         None
     };
 
-    let unit_to_usd = if currency == "CNY" { 1.0 / rate } else { 1.0 };
+    let unit_to_usd = if is_cny { 1.0 / rate } else { 1.0 };
     let base_in_usd = base_in * unit_to_usd;
     let out_p_usd = out_p * unit_to_usd;
     let output_cost_usd = (out as f64 * out_p_usd) / 1e6;
 
-    let (uncached, total_input, input_cost_usd, cw_cost_usd, cr_cost_usd) =
-        if cache_write > 0 || cache_read > 0 {
-            let (u, t) = split_input_tokens(usage);
-            let ic = (u as f64 * base_in_usd) / 1e6;
-            let cwc = (((cache_write - cache_write_1h) as f64) * base_in_usd * cw_mul
-                + (cache_write_1h as f64) * base_in_usd * cw_1h_mul.unwrap_or(0.0))
-                / 1e6;
-            let crc = (cache_read as f64 * base_in_usd * cr_mul) / 1e6;
-            (u, t, ic, cwc, crc)
-        } else {
-            (inp, inp, (inp as f64 * base_in_usd) / 1e6, 0.0, 0.0)
-        };
+    let (input_cost_usd, cw_cost_usd, cr_cost_usd) = if cache_write > 0 || cache_read > 0 {
+        let ic = (uncached as f64 * base_in_usd) / 1e6;
+        let cwc = (((cache_write - cache_write_1h) as f64) * base_in_usd * cw_mul
+            + (cache_write_1h as f64) * base_in_usd * cw_1h_mul.unwrap_or(0.0))
+            / 1e6;
+        let crc = (cache_read as f64 * base_in_usd * cr_mul) / 1e6;
+        (ic, cwc, crc)
+    } else {
+        ((inp as f64 * base_in_usd) / 1e6, 0.0, 0.0)
+    };
 
     let cost_usd = input_cost_usd + cw_cost_usd + cr_cost_usd + output_cost_usd;
     let no_cache_input_usd = (total_input as f64 * base_in_usd) / 1e6;
-    let cache_savings_usd = no_cache_input_usd - (input_cost_usd + cw_cost_usd + cr_cost_usd);
+    let cache_savings_usd_raw = no_cache_input_usd - (input_cost_usd + cw_cost_usd + cr_cost_usd);
 
-    let mut rates = Map::new();
-    rates.insert("input".to_owned(), json!(base_in));
-    rates.insert("output".to_owned(), json!(out_p));
-    rates.insert("cacheWriteMul".to_owned(), json!(cw_mul));
-    rates.insert("cacheReadMul".to_owned(), json!(cr_mul));
-    if let Some(m1h) = cw_1h_mul {
+    Some(ComputedCost {
+        cost_usd: py_round(cost_usd, 4),
+        cost_cny: py_round(cost_usd * rate, 4),
+        pricing_source,
+        currency,
+        input_tokens: uncached,
+        output_tokens: out,
+        total_input_tokens: total_input,
+        cache_write_tokens: cache_write,
+        cache_write_1h_tokens: cache_write_1h,
+        cache_read_tokens: cache_read,
+        thinking_tokens: think_tok,
+        input_cost_cny: py_round(input_cost_usd * rate, 6),
+        output_cost_cny: py_round(output_cost_usd * rate, 6),
+        cache_write_cost_cny: py_round(cw_cost_usd * rate, 6),
+        cache_read_cost_cny: py_round(cr_cost_usd * rate, 6),
+        input_cost_usd: py_round(input_cost_usd, 9),
+        output_cost_usd: py_round(output_cost_usd, 9),
+        cache_write_cost_usd: py_round(cw_cost_usd, 9),
+        cache_read_cost_usd: py_round(cr_cost_usd, 9),
+        cache_savings_cny: py_round(
+            if cache_savings_usd_raw > 0.0 {
+                cache_savings_usd_raw * rate
+            } else {
+                0.0
+            },
+            6,
+        ),
+        cache_savings_usd: py_round(
+            if cache_savings_usd_raw > 0.0 {
+                cache_savings_usd_raw
+            } else {
+                0.0
+            },
+            6,
+        ),
+        base_in,
+        out_p,
+        cw_mul,
+        cr_mul,
+        cw_1h_mul,
+        peak_multiplier: peak_mul,
+        tier_id: selected_tier.map(|t| t.id.as_str()),
+        tier_max_prompt_tokens: selected_tier.map(|t| t.max_prompt_tokens),
+    })
+}
+
+/// Mirror `packages/tofu-core-utils/src/cost_engine.rs`. Returns `None` when nothing to charge.
+pub(crate) fn compute_cost(
+    usage: &Map<String, Value>,
+    model_id: &str,
+    provider_id: Option<&str>,
+    pricing_data: &Map<String, Value>,
+) -> Option<Value> {
+    let c = compute_cost_struct(usage, model_id, provider_id, pricing_data)?;
+
+    let mut rates = Map::with_capacity(5);
+    rates.insert("input".to_owned(), json!(c.base_in));
+    rates.insert("output".to_owned(), json!(c.out_p));
+    rates.insert("cacheWriteMul".to_owned(), json!(c.cw_mul));
+    rates.insert("cacheReadMul".to_owned(), json!(c.cr_mul));
+    if let Some(m1h) = c.cw_1h_mul {
         rates.insert("cacheWrite1hMul".to_owned(), json!(m1h));
     }
 
-    let mut result = Map::new();
-    result.insert("costUsd".to_owned(), json!(py_round(cost_usd, 4)));
-    result.insert("costCny".to_owned(), json!(py_round(cost_usd * rate, 4)));
+    let mut result = Map::with_capacity(22);
+    result.insert("costUsd".to_owned(), json!(c.cost_usd));
+    result.insert("costCny".to_owned(), json!(c.cost_cny));
     result.insert(
         "pricingSource".to_owned(),
-        Value::String(pricing_source.clone()),
+        Value::String(c.pricing_source.to_owned()),
     );
     result.insert(
         "pricingSnapshot".to_owned(),
         json!({
             "model": model_id,
             "provider": provider_id,
-            "source": pricing_source,
-            "currency": currency,
-            "selectedPromptTokens": total_input,
-            "tierId": selected_tier.as_ref().and_then(|t| t.get("id")).cloned().unwrap_or(Value::Null),
-            "maxPromptTokens": selected_tier.as_ref().and_then(|t| t.get("maxPromptTokens")).cloned().unwrap_or(Value::Null),
+            "source": c.pricing_source,
+            "currency": c.currency,
+            "selectedPromptTokens": c.total_input_tokens,
+            "tierId": c.tier_id.map(|s| Value::String(s.to_owned())).unwrap_or(Value::Null),
+            "maxPromptTokens": c.tier_max_prompt_tokens.map(Value::from).unwrap_or(Value::Null),
             "rates": Value::Object(rates),
         }),
     );
-    result.insert("inputTokens".to_owned(), Value::from(uncached));
-    result.insert("outputTokens".to_owned(), Value::from(out));
-    result.insert("totalInputTokens".to_owned(), Value::from(total_input));
-    result.insert("cacheWriteTokens".to_owned(), Value::from(cache_write));
-    if cache_write_1h > 0 {
-        result.insert("cacheWrite1hTokens".to_owned(), Value::from(cache_write_1h));
+    result.insert("inputTokens".to_owned(), Value::from(c.input_tokens));
+    result.insert("outputTokens".to_owned(), Value::from(c.output_tokens));
+    result.insert(
+        "totalInputTokens".to_owned(),
+        Value::from(c.total_input_tokens),
+    );
+    result.insert(
+        "cacheWriteTokens".to_owned(),
+        Value::from(c.cache_write_tokens),
+    );
+    if c.cache_write_1h_tokens > 0 {
+        result.insert(
+            "cacheWrite1hTokens".to_owned(),
+            Value::from(c.cache_write_1h_tokens),
+        );
     }
-    result.insert("cacheReadTokens".to_owned(), Value::from(cache_read));
-    result.insert("thinkingTokens".to_owned(), Value::from(think_tok));
     result.insert(
-        "inputCostCny".to_owned(),
-        json!(py_round(input_cost_usd * rate, 6)),
+        "cacheReadTokens".to_owned(),
+        Value::from(c.cache_read_tokens),
     );
-    result.insert(
-        "outputCostCny".to_owned(),
-        json!(py_round(output_cost_usd * rate, 6)),
-    );
+    result.insert("thinkingTokens".to_owned(), Value::from(c.thinking_tokens));
+    result.insert("inputCostCny".to_owned(), json!(c.input_cost_cny));
+    result.insert("outputCostCny".to_owned(), json!(c.output_cost_cny));
     result.insert(
         "cacheWriteCostCny".to_owned(),
-        json!(py_round(cw_cost_usd * rate, 6)),
+        json!(c.cache_write_cost_cny),
     );
-    result.insert(
-        "cacheReadCostCny".to_owned(),
-        json!(py_round(cr_cost_usd * rate, 6)),
-    );
-    result.insert(
-        "inputCostUsd".to_owned(),
-        json!(py_round(input_cost_usd, 9)),
-    );
-    result.insert(
-        "outputCostUsd".to_owned(),
-        json!(py_round(output_cost_usd, 9)),
-    );
+    result.insert("cacheReadCostCny".to_owned(), json!(c.cache_read_cost_cny));
+    result.insert("inputCostUsd".to_owned(), json!(c.input_cost_usd));
+    result.insert("outputCostUsd".to_owned(), json!(c.output_cost_usd));
     result.insert(
         "cacheWriteCostUsd".to_owned(),
-        json!(py_round(cw_cost_usd, 9)),
+        json!(c.cache_write_cost_usd),
     );
-    result.insert(
-        "cacheReadCostUsd".to_owned(),
-        json!(py_round(cr_cost_usd, 9)),
-    );
-    result.insert(
-        "cacheSavingsCny".to_owned(),
-        json!(py_round(
-            if cache_savings_usd > 0.0 {
-                cache_savings_usd * rate
-            } else {
-                0.0
-            },
-            6
-        )),
-    );
-    result.insert(
-        "cacheSavingsUsd".to_owned(),
-        json!(py_round(
-            if cache_savings_usd > 0.0 {
-                cache_savings_usd
-            } else {
-                0.0
-            },
-            6
-        )),
-    );
-    if let Some(pm) = peak_mul {
+    result.insert("cacheReadCostUsd".to_owned(), json!(c.cache_read_cost_usd));
+    result.insert("cacheSavingsCny".to_owned(), json!(c.cache_savings_cny));
+    result.insert("cacheSavingsUsd".to_owned(), json!(c.cache_savings_usd));
+    if let Some(pm) = c.peak_multiplier {
         result.insert("peakMultiplier".to_owned(), json!(pm));
     }
     Some(Value::Object(result))
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+
+    #[ignore]
+    #[test]
+    fn bench_p2_pricing_compute_cost_and_rate_card() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let pricing_data = default_pricing_data();
+        let cases: Vec<(&str, Map<String, Value>)> = vec![
+            (
+                "claude-sonnet-4-5",
+                json!({
+                    "input_tokens": 25_000,
+                    "output_tokens": 4_000,
+                    "cache_read_input_tokens": 120_000,
+                    "cache_creation_input_tokens": 10_000
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            (
+                "claude-opus-4-6",
+                json!({
+                    "input_tokens": 12_000,
+                    "output_tokens": 3_000,
+                    "cache_creation_input_tokens": 20_000,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 8_000},
+                    "cache_read_input_tokens": 150_000
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            (
+                "gpt-5.5",
+                json!({
+                    "prompt_tokens": 320_000,
+                    "completion_tokens": 8_000,
+                    "prompt_tokens_details": {"cached_tokens": 200_000},
+                    "completion_tokens_details": {"reasoning_tokens": 3_000}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            (
+                "qwen3.5-plus",
+                json!({
+                    "prompt_tokens": 180_000,
+                    "completion_tokens": 5_000,
+                    "cached_tokens": 90_000
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            (
+                "deepseek-v4-flash",
+                json!({
+                    "prompt_tokens": 60_000,
+                    "completion_tokens": 2_000,
+                    "prompt_cache_hit_tokens": 40_000
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        ];
+
+        let t0 = Instant::now();
+        let mut acc = 0.0f64;
+        for i in 0..10_000usize {
+            let (model, usage) = &cases[i % cases.len()];
+            if let Some(val) = compute_cost(usage, model, None, &pricing_data) {
+                acc += val["costCny"].as_f64().unwrap_or(0.0);
+            }
+        }
+        let cost_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(acc);
+
+        let t1 = Instant::now();
+        let mut card_len = 0usize;
+        for _ in 0..500usize {
+            let card = build_rate_card();
+            card_len += card["models"].as_object().map(|m| m.len()).unwrap_or(0);
+        }
+        let card_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        black_box(card_len);
+
+        println!(
+            "BENCH_P2_PRICING compute_cost_10k_ms={:.3} ({:.1} ns/call) | build_rate_card_500_ms={:.3} ({:.1} us/call)",
+            cost_ms,
+            cost_ms * 100.0,
+            card_ms,
+            card_ms * 2.0
+        );
+    }
 }

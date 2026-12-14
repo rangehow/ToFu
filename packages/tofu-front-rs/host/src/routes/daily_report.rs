@@ -19,6 +19,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::oauth_accounts::TURN_USAGE_BATCH_SIZE;
+use crate::routes::router::office_payroll;
 use crate::routes::usage::{
     load_owner_namespace_usage_records, PersistedUsageRecord, COMPACTION_USAGE_NAMESPACE,
     TRANSLATION_USAGE_NAMESPACE,
@@ -31,10 +32,11 @@ use crate::routes::{
     JsonFileError, NativeRoutes,
 };
 use crate::BoxBody;
+use futures_util::future::join_all;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 fn daily_report_jobs() -> &'static Mutex<HashMap<(i64, String), Value>> {
@@ -87,6 +89,10 @@ async fn synthesize_daily_report(
     let day_end_ms = local_midnight_ms(ny, nm, nd);
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("updated_at_gte".to_owned(), Value::from(day_start_ms));
+    payload.insert("created_at_lt".to_owned(), Value::from(day_end_ms));
+    payload.insert("include_messages".to_owned(), Value::Bool(false));
+    payload.insert("settings_keys".to_owned(), json!([]));
     payload.insert("limit".to_owned(), Value::from(200));
     let convs = match routes.query("conversation.list", payload).await {
         Ok(Value::Object(obj)) => obj
@@ -447,20 +453,23 @@ fn local_midnight_ms(y: i32, m: u32, d: u32) -> i64 {
     (wall_secs - refined_off) * 1000
 }
 
-fn report_file_path(routes: &NativeRoutes, owner_id: i64, date_str: &str) -> PathBuf {
-    routes
-        .config_dir()
+fn report_file_path_in(config_dir: &Path, owner_id: i64, date_str: &str) -> PathBuf {
+    config_dir
         .join("daily_reports")
         .join(owner_id.to_string())
         .join(format!("{date_str}.json"))
 }
 
-fn load_normalized_report(
-    routes: &NativeRoutes,
+fn report_file_path(routes: &NativeRoutes, owner_id: i64, date_str: &str) -> PathBuf {
+    report_file_path_in(&routes.config_dir(), owner_id, date_str)
+}
+
+fn load_normalized_report_in(
+    config_dir: &Path,
     owner_id: i64,
     date_str: &str,
 ) -> Option<Map<String, Value>> {
-    let path = report_file_path(routes, owner_id, date_str);
+    let path = report_file_path_in(config_dir, owner_id, date_str);
     let text = std::fs::read_to_string(path).ok()?;
     let Value::Object(mut report) = serde_json::from_str::<Value>(&text).ok()? else {
         return None;
@@ -492,6 +501,14 @@ fn load_normalized_report(
         }
     }
     Some(report)
+}
+
+fn load_normalized_report(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    date_str: &str,
+) -> Option<Map<String, Value>> {
+    load_normalized_report_in(&routes.config_dir(), owner_id, date_str)
 }
 
 fn json_truthy(v: Option<&Value>) -> bool {
@@ -802,18 +819,15 @@ async fn handle_cached_report(
     ))
 }
 
-fn scan_month_report_days(
-    routes: &NativeRoutes,
+fn scan_month_report_days_in(
+    config_dir: &Path,
     owner_id: i64,
     year: i32,
     month: u32,
 ) -> Map<String, Value> {
     let mut days = Map::new();
     let prefix = format!("{year:04}-{month:02}-");
-    let reports_dir = routes
-        .config_dir()
-        .join("daily_reports")
-        .join(owner_id.to_string());
+    let reports_dir = config_dir.join("daily_reports").join(owner_id.to_string());
     let Ok(entries) = std::fs::read_dir(&reports_dir) else {
         return days;
     };
@@ -829,7 +843,7 @@ fn scan_month_report_days(
             continue;
         };
         let date_key = format!("{prefix}{day_num:02}");
-        let Some(report) = load_normalized_report(routes, owner_id, &date_key) else {
+        let Some(report) = load_normalized_report_in(config_dir, owner_id, &date_key) else {
             continue;
         };
         let has_streams = report.contains_key("streams");
@@ -1084,16 +1098,14 @@ impl TodayTokenCostAcc {
         };
         let mut quotes: Vec<(f64, String, String)> = Vec::new();
         for (model_id, row) in model_table {
-            let Some(priced) = pricing::compute_cost(&usage, model_id, None, pricing_data) else {
+            let Some(priced) = pricing::compute_cost_struct(&usage, model_id, None, pricing_data)
+            else {
                 continue;
             };
-            let Some(obj) = priced.as_object() else {
-                continue;
-            };
-            let est = cost_json_f64(obj.get("inputCostCny")).max(0.0)
-                + cost_json_f64(obj.get("outputCostCny")).max(0.0)
-                + cost_json_f64(obj.get("cacheReadCostCny")).max(0.0)
-                + cost_json_f64(obj.get("cacheWriteCostCny")).max(0.0);
+            let est = priced.input_cost_cny.max(0.0)
+                + priced.output_cost_cny.max(0.0)
+                + priced.cache_read_cost_cny.max(0.0)
+                + priced.cache_write_cost_cny.max(0.0);
             let name = row
                 .get("name")
                 .and_then(Value::as_str)
@@ -1150,27 +1162,27 @@ impl TodayTokenCostAcc {
     }
 }
 
-fn fold_priced_cost(
+fn fold_priced_cost_struct(
     day: u32,
-    cost_obj: &Map<String, Value>,
+    c: &pricing::ComputedCost,
     day_costs: &mut BTreeMap<u32, DayCostAcc>,
     today_day: Option<u32>,
     today_acc: &mut TodayTokenCostAcc,
 ) {
-    let in_tok = cost_json_u64(cost_obj.get("inputTokens"));
-    let out_tok = cost_json_u64(cost_obj.get("outputTokens"));
-    let cr_tok = cost_json_u64(cost_obj.get("cacheReadTokens"));
-    let cw_tok = cost_json_u64(cost_obj.get("cacheWriteTokens"));
-    let cw_1h = cost_json_u64(cost_obj.get("cacheWrite1hTokens"));
-    let in_cny = cost_json_f64(cost_obj.get("inputCostCny")).max(0.0);
-    let out_cny = cost_json_f64(cost_obj.get("outputCostCny")).max(0.0);
-    let cr_cny = cost_json_f64(cost_obj.get("cacheReadCostCny")).max(0.0);
-    let cw_cny = cost_json_f64(cost_obj.get("cacheWriteCostCny")).max(0.0);
+    let in_tok = c.input_tokens.max(0) as u64;
+    let out_tok = c.output_tokens.max(0) as u64;
+    let cr_tok = c.cache_read_tokens.max(0) as u64;
+    let cw_tok = c.cache_write_tokens.max(0) as u64;
+    let cw_1h = c.cache_write_1h_tokens.max(0) as u64;
+    let in_cny = c.input_cost_cny.max(0.0);
+    let out_cny = c.output_cost_cny.max(0.0);
+    let cr_cny = c.cache_read_cost_cny.max(0.0);
+    let cw_cny = c.cache_write_cost_cny.max(0.0);
     let component_sum = in_cny + out_cny + cr_cny + cw_cny;
     let total_cny = if component_sum > 0.0 {
         component_sum
     } else {
-        cost_json_f64(cost_obj.get("costCny")).max(0.0)
+        c.cost_cny.max(0.0)
     };
     let has_tokens = in_tok > 0 || out_tok > 0 || cr_tok > 0 || cw_tok > 0;
     if !has_tokens && total_cny <= 0.0 {
@@ -1195,7 +1207,57 @@ fn fold_priced_cost(
         } else if total_cny > 0.0 {
             today_acc.input_cost_cny += total_cny;
         }
-        if cost_obj.get("pricingSource").and_then(Value::as_str) == Some("default_estimate") {
+        if c.pricing_source == "default_estimate" {
+            today_acc.used_fallback_rates = true;
+        }
+    }
+}
+
+fn fold_conv_day_totals(
+    day: u32,
+    totals: &office_payroll::ConvDayTotals,
+    day_costs: &mut BTreeMap<u32, DayCostAcc>,
+    today_day: Option<u32>,
+    today_acc: &mut TodayTokenCostAcc,
+) {
+    let comp = totals.component_cost_cny();
+    let total_cny = if comp > 0.0 {
+        comp
+    } else {
+        totals.cost_cny.max(0.0)
+    };
+    let has_tokens = totals.total_tokens() > 0;
+    if !has_tokens && total_cny <= 0.0 {
+        return;
+    }
+    let entry = day_costs.entry(day).or_default();
+    entry.cost_cny += total_cny;
+    entry.has_evidence = true;
+    if today_day == Some(day) {
+        today_acc.input_tokens = today_acc
+            .input_tokens
+            .saturating_add(totals.input_tokens.max(0) as u64);
+        today_acc.output_tokens = today_acc
+            .output_tokens
+            .saturating_add(totals.output_tokens.max(0) as u64);
+        today_acc.cache_read_tokens = today_acc
+            .cache_read_tokens
+            .saturating_add(totals.cache_read_tokens.max(0) as u64);
+        today_acc.cache_write_tokens = today_acc
+            .cache_write_tokens
+            .saturating_add(totals.cache_write_tokens.max(0) as u64);
+        today_acc.cache_write_1h_tokens = today_acc
+            .cache_write_1h_tokens
+            .saturating_add(totals.cache_write_1h_tokens.max(0) as u64);
+        if comp > 0.0 {
+            today_acc.input_cost_cny += totals.input_cost_cny.max(0.0);
+            today_acc.output_cost_cny += totals.output_cost_cny.max(0.0);
+            today_acc.cache_read_cost_cny += totals.cache_read_cost_cny.max(0.0);
+            today_acc.cache_write_cost_cny += totals.cache_write_cost_cny.max(0.0);
+        } else if total_cny > 0.0 {
+            today_acc.input_cost_cny += total_cny;
+        }
+        if totals.used_fallback_rates {
             today_acc.used_fallback_rates = true;
         }
     }
@@ -1262,10 +1324,13 @@ fn fold_persisted_usage_records(
         };
         let usage_map = rec.to_pricing_usage_map();
         let model = resolve_legacy_preset_model(&rec.model);
-        if let Some(Value::Object(cost_obj)) =
-            pricing::compute_cost(&usage_map, model, rec.provider_id.as_deref(), pricing_data)
-        {
-            fold_priced_cost(day, &cost_obj, day_costs, today_day, today_acc);
+        if let Some(cost) = pricing::compute_cost_struct(
+            &usage_map,
+            model,
+            rec.provider_id.as_deref(),
+            pricing_data,
+        ) {
+            fold_priced_cost_struct(day, &cost, day_costs, today_day, today_acc);
         } else if rec.cost_cny.is_some() || rec.cost_usd.is_some() {
             let mut recorded = Map::new();
             if let Some(cny) = rec.cost_cny {
@@ -1317,6 +1382,7 @@ async fn compute_month_cost_overview(
 
     let is_current_month = year == today.year && month == today.month;
     let today_day = is_current_month.then_some(today.day);
+    let max_persist_day = if is_current_month { today.day } else { ndays };
 
     let list_payload = Map::from_iter([
         ("user_id".to_owned(), Value::from(owner_id)),
@@ -1337,9 +1403,10 @@ async fn compute_month_cost_overview(
         ),
     ]);
 
-    let (pricing_data, list_res, comp_res, trans_res) = tokio::join!(
+    let (pricing_data, list_res, persisted_month_opt, comp_res, trans_res) = tokio::join!(
         pricing::load_pricing_data(routes),
         routes.query("conversation.list", list_payload),
+        office_payroll::list_month_day_projections(routes, owner_id, year, month),
         load_owner_namespace_usage_records(routes, owner_id, COMPACTION_USAGE_NAMESPACE),
         load_owner_namespace_usage_records(routes, owner_id, TRANSLATION_USAGE_NAMESPACE),
     );
@@ -1348,6 +1415,28 @@ async fn compute_month_cost_overview(
         .and_then(Value::as_f64)
         .filter(|&v| v > 0.0 && v.is_finite())
         .unwrap_or(pricing::DEFAULT_USD_CNY_RATE);
+    let pricing_hash = pricing::pricing_config_hash(&pricing_data);
+
+    let mut persisted_versions: BTreeMap<u32, i64> = BTreeMap::new();
+    let mut valid_day_projections: BTreeMap<u32, office_payroll::PersistedDayProjection> =
+        BTreeMap::new();
+    let can_persist = persisted_month_opt.is_some();
+    if let Some(month_map) = persisted_month_opt {
+        for (day, (ver, maybe_doc)) in month_map {
+            if day < 1 || day > ndays {
+                continue;
+            }
+            persisted_versions.insert(day, ver);
+            let date_str = format!("{year:04}-{month:02}-{day:02}");
+            let d_start = boundaries[(day - 1) as usize];
+            let d_end = boundaries[day as usize];
+            if let Some(doc) = maybe_doc {
+                if doc.matches_scope(owner_id, &date_str, d_start, d_end, &pricing_hash) {
+                    valid_day_projections.insert(day, doc);
+                }
+            }
+        }
+    }
 
     let mut day_costs: BTreeMap<u32, DayCostAcc> = BTreeMap::new();
     let mut today_acc = TodayTokenCostAcc::default();
@@ -1370,11 +1459,20 @@ async fn compute_month_cost_overview(
                 any_scan_partial = true;
             }
             struct ConvCandidate {
+                conv_id: String,
+                stamp: Option<office_payroll::RevisionStamp>,
+                candidate_days: Vec<u32>,
                 fallback_model: String,
                 fallback_ts_ms: i64,
                 req: Map<String, Value>,
             }
             let mut candidates = Vec::new();
+            let mut live_ids_by_day: BTreeMap<u32, HashSet<String>> = BTreeMap::new();
+            let mut dirty_entries_by_day: BTreeMap<
+                u32,
+                BTreeMap<String, office_payroll::PersistedConvEntry>,
+            > = BTreeMap::new();
+
             for row in rows {
                 let meta = row
                     .get("metadata")
@@ -1383,14 +1481,6 @@ async fn compute_month_cost_overview(
                 let Some(meta) = meta else {
                     continue;
                 };
-                let msg_count = row
-                    .get("msgCount")
-                    .or_else(|| row.get("message_count"))
-                    .or_else(|| meta.get("msgCount").or_else(|| meta.get("message_count")))
-                    .and_then(Value::as_u64);
-                if msg_count == Some(0) {
-                    continue;
-                }
                 let Some(conv_id) = row
                     .get("id")
                     .or_else(|| meta.get("id"))
@@ -1399,6 +1489,94 @@ async fn compute_month_cost_overview(
                 else {
                     continue;
                 };
+                let stamp = office_payroll::extract_revision_stamp(row);
+                let updated_at = cost_json_i64(
+                    row.get("updatedAt")
+                        .or_else(|| row.get("updated_at"))
+                        .or_else(|| meta.get("updatedAt"))
+                        .or_else(|| meta.get("updated_at")),
+                );
+                let created_at = cost_json_i64(
+                    row.get("createdAt")
+                        .or_else(|| row.get("created_at"))
+                        .or_else(|| meta.get("createdAt"))
+                        .or_else(|| meta.get("created_at")),
+                );
+                let candidate_days: Vec<u32> = if updated_at > 0 {
+                    (1..=ndays)
+                        .filter(|&d| {
+                            let d_start = boundaries[(d - 1) as usize];
+                            let d_end = boundaries[d as usize];
+                            updated_at >= d_start && (created_at <= 0 || created_at < d_end)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for &d in &candidate_days {
+                    live_ids_by_day
+                        .entry(d)
+                        .or_default()
+                        .insert(conv_id.to_owned());
+                }
+
+                if office_payroll::row_is_provably_empty(row) {
+                    if let Some(st) = stamp {
+                        for &d in &candidate_days {
+                            if d <= max_persist_day {
+                                let already = valid_day_projections
+                                    .get(&d)
+                                    .and_then(|doc| doc.entries.get(conv_id))
+                                    .is_some_and(|e| {
+                                        e.r == st.rev && e.u == st.updated_at && e.t.is_none()
+                                    });
+                                if !already {
+                                    dirty_entries_by_day.entry(d).or_default().insert(
+                                        conv_id.to_owned(),
+                                        office_payroll::PersistedConvEntry {
+                                            r: st.rev,
+                                            u: st.updated_at,
+                                            t: None,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Exact-invalidation projection hit: every candidate day for this
+                // conversation already has a validated persisted witness with matching
+                // `(rev, updated_at)` and `pricingHash`.
+                if let Some(st) = stamp {
+                    if !candidate_days.is_empty()
+                        && candidate_days.iter().all(|d| {
+                            valid_day_projections
+                                .get(d)
+                                .and_then(|doc| doc.entries.get(conv_id))
+                                .is_some_and(|e| e.r == st.rev && e.u == st.updated_at)
+                        })
+                    {
+                        for &d in &candidate_days {
+                            if let Some(totals) = valid_day_projections
+                                .get(&d)
+                                .and_then(|doc| doc.entries.get(conv_id))
+                                .and_then(|e| e.t.as_ref())
+                            {
+                                fold_conv_day_totals(
+                                    d,
+                                    totals,
+                                    &mut day_costs,
+                                    today_day,
+                                    &mut today_acc,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+
                 let settings = row
                     .get("settings")
                     .or_else(|| meta.get("settings"))
@@ -1407,12 +1585,6 @@ async fn compute_month_cost_overview(
                     .and_then(|s| non_empty_field(s, &["model", "preset"]))
                     .unwrap_or("")
                     .to_owned();
-                let fallback_ts_ms = cost_json_i64(
-                    row.get("updatedAt")
-                        .or_else(|| row.get("updated_at"))
-                        .or_else(|| meta.get("updatedAt"))
-                        .or_else(|| meta.get("updated_at")),
-                );
                 let req = Map::from_iter([
                     ("user_id".to_owned(), Value::from(owner_id)),
                     ("conv_id".to_owned(), Value::String(conv_id.to_owned())),
@@ -1421,8 +1593,11 @@ async fn compute_month_cost_overview(
                     ("title_fallback_characters".to_owned(), Value::from(0)),
                 ]);
                 candidates.push(ConvCandidate {
+                    conv_id: conv_id.to_owned(),
+                    stamp,
+                    candidate_days,
                     fallback_model,
-                    fallback_ts_ms,
+                    fallback_ts_ms: updated_at,
                     req,
                 });
             }
@@ -1449,6 +1624,10 @@ async fn compute_month_cost_overview(
                                     .and_then(Value::as_array)
                                     .map(Vec::as_slice)
                                     .unwrap_or(&[]);
+                                let mut per_day_totals: BTreeMap<
+                                    u32,
+                                    office_payroll::ConvDayTotals,
+                                > = BTreeMap::new();
                                 for turn in turns {
                                     let Some(turn_obj) = turn.as_object() else {
                                         continue;
@@ -1468,6 +1647,7 @@ async fn compute_month_cost_overview(
                                         }
                                     };
                                     let mut turn_counted = false;
+                                    let mut turn_counted_days: HashSet<u32> = HashSet::new();
                                     if let Some(rounds) =
                                         turn_obj.get("apiRounds").and_then(Value::as_array)
                                     {
@@ -1506,21 +1686,26 @@ async fn compute_month_cost_overview(
                                                 .and_then(Value::as_object)
                                                 .filter(|u| !u.is_empty())
                                                 .and_then(|usage| {
-                                                    pricing::compute_cost(
+                                                    pricing::compute_cost_struct(
                                                         usage,
                                                         model,
                                                         provider,
                                                         &pricing_data,
                                                     )
                                                 });
-                                            if let Some(Value::Object(cost_obj)) = priced {
-                                                fold_priced_cost(
+                                            if let Some(cost) = priced {
+                                                fold_priced_cost_struct(
                                                     day,
-                                                    &cost_obj,
+                                                    &cost,
                                                     &mut day_costs,
                                                     today_day,
                                                     &mut today_acc,
                                                 );
+                                                let dt = per_day_totals.entry(day).or_default();
+                                                office_payroll::add_priced_cost_struct(
+                                                    dt, model, &cost,
+                                                );
+                                                turn_counted_days.insert(day);
                                                 turn_counted = true;
                                             } else if let Some(recorded) =
                                                 round_obj.get("cost").and_then(Value::as_object)
@@ -1533,6 +1718,11 @@ async fn compute_month_cost_overview(
                                                     today_day,
                                                     &mut today_acc,
                                                 ) {
+                                                    let dt = per_day_totals.entry(day).or_default();
+                                                    office_payroll::add_fallback_recorded_cost(
+                                                        dt, model, recorded, usd_to_cny,
+                                                    );
+                                                    turn_counted_days.insert(day);
                                                     turn_counted = true;
                                                 }
                                             }
@@ -1547,23 +1737,47 @@ async fn compute_month_cost_overview(
                                                 .and_then(Value::as_object)
                                                 .filter(|u| !u.is_empty())
                                             {
-                                                if let Some(Value::Object(cost_obj)) =
-                                                    pricing::compute_cost(
-                                                        usage,
-                                                        turn_model,
-                                                        turn_provider,
-                                                        &pricing_data,
-                                                    )
-                                                {
-                                                    fold_priced_cost(
+                                                if let Some(cost) = pricing::compute_cost_struct(
+                                                    usage,
+                                                    turn_model,
+                                                    turn_provider,
+                                                    &pricing_data,
+                                                ) {
+                                                    fold_priced_cost_struct(
                                                         day,
-                                                        &cost_obj,
+                                                        &cost,
                                                         &mut day_costs,
                                                         today_day,
                                                         &mut today_acc,
                                                     );
+                                                    let dt = per_day_totals.entry(day).or_default();
+                                                    office_payroll::add_priced_cost_struct(
+                                                        dt, turn_model, &cost,
+                                                    );
+                                                    turn_counted_days.insert(day);
                                                 }
                                             }
+                                        }
+                                    }
+                                    for day in turn_counted_days {
+                                        if let Some(dt) = per_day_totals.get_mut(&day) {
+                                            dt.turns = dt.turns.saturating_add(1);
+                                        }
+                                    }
+                                }
+                                if let Some(st) = cand.stamp {
+                                    for &d in &cand.candidate_days {
+                                        if d <= max_persist_day {
+                                            let totals = per_day_totals.remove(&d);
+                                            let t = totals.filter(|tot| !tot.is_empty());
+                                            dirty_entries_by_day.entry(d).or_default().insert(
+                                                cand.conv_id.clone(),
+                                                office_payroll::PersistedConvEntry {
+                                                    r: st.rev,
+                                                    u: st.updated_at,
+                                                    t,
+                                                },
+                                            );
                                         }
                                     }
                                 }
@@ -1577,6 +1791,44 @@ async fn compute_month_cost_overview(
                 if turn_batches_ok > 0 {
                     any_source_ok = true;
                 }
+            }
+
+            if can_persist && !any_scan_partial && !dirty_entries_by_day.is_empty() {
+                let mut persist_futs = Vec::new();
+                for (day, updates) in dirty_entries_by_day {
+                    let date_str = format!("{year:04}-{month:02}-{day:02}");
+                    let d_start = boundaries[(day - 1) as usize];
+                    let d_end = boundaries[day as usize];
+                    let expected_ver = persisted_versions.get(&day).copied().unwrap_or(0);
+                    let mut entries = valid_day_projections
+                        .remove(&day)
+                        .map(|doc| doc.entries)
+                        .unwrap_or_default();
+                    if let Some(live_ids) = live_ids_by_day.get(&day) {
+                        entries.retain(|cid, _| live_ids.contains(cid));
+                    }
+                    for (cid, entry) in updates {
+                        entries.insert(cid, entry);
+                    }
+                    let doc = office_payroll::PersistedDayProjection {
+                        v: 1,
+                        owner_id,
+                        date: date_str,
+                        day_start_ms: d_start,
+                        day_end_ms: d_end,
+                        pricing_hash: pricing_hash.clone(),
+                        entries,
+                    };
+                    persist_futs.push(async move {
+                        let _ = office_payroll::save_persisted_day_projection(
+                            routes,
+                            &doc,
+                            expected_ver,
+                        )
+                        .await;
+                    });
+                }
+                let _ = join_all(persist_futs).await;
             }
         }
         Err(_) => {
@@ -1660,12 +1912,16 @@ async fn handle_calendar(
     }
     let today = local_now();
     let month_u32 = month as u32;
-    let (conv_days, cost_overview) = tokio::join!(
+    let config_dir = routes.config_dir();
+    let (conv_days, cost_overview, days_res) = tokio::join!(
         month_conv_days(routes, owner_id, year, month_u32),
         compute_month_cost_overview(routes, owner_id, year, month_u32, &today),
+        tokio::task::spawn_blocking(move || {
+            scan_month_report_days_in(&config_dir, owner_id, year, month_u32)
+        }),
     );
     let conv_days = conv_days.unwrap_or_default();
-    let days = scan_month_report_days(routes, owner_id, year, month_u32);
+    let days = days_res.unwrap_or_default();
     let mut payload = json!({
         "year": year,
         "month": month,

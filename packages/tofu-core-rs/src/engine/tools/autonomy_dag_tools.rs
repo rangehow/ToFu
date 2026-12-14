@@ -1519,6 +1519,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::GlobalRouterL0,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };
@@ -1558,6 +1559,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::ProjectCoordinatorL1,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };
@@ -1582,6 +1584,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::TaskWorkerL2,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };
@@ -1598,6 +1601,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::GlobalRouterL0,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };
@@ -1676,6 +1680,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::GlobalRouterL0,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };
@@ -1715,6 +1720,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::ProjectCoordinatorL1,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };
@@ -1792,6 +1798,7 @@ mod tests {
             data_root: Some(&db.root),
             role: SessionRole::GlobalRouterL0,
             registry: None,
+            human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
         };

@@ -92,12 +92,12 @@
   - **Action**: Split `tofudb_ir.rs` (schema model, Rust IR codegen, validation, tests) and `ship.rs` (planner, verify-live harness, ship execution/rollback, probes, tests) into clean semantic submodules.
   - **Verify**: `cargo test --locked --offline -p tofu-xtask && make contracts-check && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-11: Extract massive inline `#[cfg(test)]` blocks across L0–L2 files whose prod code is already <=800 LOC**
+- [x] **[DONE] `155d8e5fd` P1-11: Extract 36 massive inline `#[cfg(test)]` blocks across 18 crates whose prod code is <=800 LOC**
   - **Target**: ~20+ files across `tofu-channels-router`, `tofu-node`, `tofu-oauth`, `tofu-tasks`, `tofu-runtime-ops`, `tofu-cli`, `tofu-mcp`, `tofu-resource-fabric`, `tofu-db` (excluding peer-contended files)
   - **Action**: Move inline `#[cfg(test)] mod tests { ... }` (>250 LOC) into sibling `tests.rs` files (`#[cfg(test)] mod tests;`) so production source files fit cleanly in <=800 LOC for single-read LLM comprehension.
   - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-oauth -p tofu-tasks -p tofu-runtime-ops -p tofu-cli -p tofu-mcp -p tofu-resource-fabric -p tofu-db && make architecture-check`
 
-- [ ] **[TODO] P1-12: Decompose `packages/tofu-db/src/semantic_executor/compile_domains.rs` (8,080 LOC — #1 largest prod file, L2)**
+- [ ] **[IN_PROGRESS] P1-12: Decompose `packages/tofu-db/src/semantic_executor/compile_domains.rs` (8,080 LOC — #1 largest prod file, L2)**
   - **Target**: `packages/tofu-db/src/semantic_executor/compile_domains/`
   - **Action**: Split into per-domain submodules (`mod.rs`, `artifacts.rs`, `records.rs`, `projects_logs.rs`, `paper.rs`, `research_knowledge.rs`, `scheduler_timers.rs`, `orchestration_swarm.rs`, and remaining domain compilers in lines 4500–8080) keeping each module cohesive and <800 LOC.
   - **Verify**: `make test-tofudb && make architecture-check`

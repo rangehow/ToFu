@@ -1999,4 +1999,95 @@ mod tests {
             Some("staged_restore")
         );
     }
+
+    #[test]
+    fn cwd_changes_metadata_modes_and_git_command_scopes_track_checkouts_accurately() {
+        assert_eq!(
+            shell_cwd_change("cd /tmp/work && echo hi"),
+            Some(CwdChange {
+                target: None,
+                certain: false,
+            })
+        );
+        assert_eq!(shell_cwd_change("echo hi"), None);
+        assert_eq!(
+            leading_cd_directory("cd sub/dir && git status", "/repo"),
+            "/repo/sub/dir"
+        );
+        assert_eq!(leading_cd_directory("git status", "/repo"), "/repo");
+
+        // git_metadata_mutation_mode refuses non-soft resets and restores without --
+        assert_eq!(
+            git_metadata_mutation_mode("reset", &["--hard".into()]),
+            None
+        );
+        assert_eq!(
+            git_metadata_mutation_mode("restore", &["--staged".into(), "a.py".into()]),
+            None
+        );
+        assert_eq!(
+            git_metadata_mutation_mode(
+                "restore",
+                &[
+                    "-S".into(),
+                    "--source=HEAD".into(),
+                    "--".into(),
+                    "a.py".into()
+                ]
+            ),
+            Some("staged_restore")
+        );
+
+        let dir = crate::tempdir_guard::TempDirGuard::new("git-scope-").unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let base_s = base.to_string_lossy().into_owned();
+        let sub_s = sub.to_string_lossy().into_owned();
+        let env: HashMap<String, String> = HashMap::new();
+
+        // Chained cd updates execution_cwds and paths for subsequent git commands
+        let scopes = git_command_scopes(
+            "cd sub && git status && git -C .. reset --hard HEAD",
+            &base_s,
+            &env,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].subcommand, "status");
+        assert_eq!(scopes[0].classification.as_deref(), Some("readonly"));
+        assert_eq!(scopes[0].execution_cwds, vec![sub_s.clone()]);
+        assert_eq!(scopes[1].subcommand, "reset");
+        assert_eq!(scopes[1].classification.as_deref(), Some("tree_destroying"));
+        assert!(
+            scopes[1].paths.iter().any(|p| p == &base_s),
+            "{:?}",
+            scopes[1].paths
+        );
+
+        // Quoted heredoc containing `git reset --hard` must not produce a scope
+        let heredoc_scopes = git_command_scopes(
+            "cat <<'EOF'\ngit reset --hard HEAD\nEOF",
+            &base_s,
+            &env,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(heredoc_scopes.is_empty(), "{heredoc_scopes:?}");
+
+        // Dynamic target variable marks target_unresolved = true
+        let dynamic_scopes = git_command_scopes(
+            "git -C \"$TARGET_REPO\" reset --hard HEAD",
+            &base_s,
+            &env,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dynamic_scopes.len(), 1);
+        assert!(dynamic_scopes[0].target_unresolved);
+    }
 }

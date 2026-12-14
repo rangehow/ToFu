@@ -91,6 +91,7 @@
   --conversation-process-shell-inset:var(--space-0);
   --conversation-reading-inset:var(--space-0);
   --conversation-inspector-width:440px;
+  --conv-dock-w:336px;
   /* Tool rows: ONE role vocabulary for every tool family's call row.
      23-reading-tool-summary.css draws each row from these roles and
      23-reading-tool-panel.css only adds the card, so a retune here reaches

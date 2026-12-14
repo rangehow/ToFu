@@ -990,3 +990,173 @@ pub fn mr_build_manifest(
     }
     Value::Object(data)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn path_classification_ancestors_outermost_and_credential_patterns() {
+        assert_eq!(ancestors("a/b/c.rs"), vec!["a", "a/b"]);
+        assert!(ancestors("root.rs").is_empty());
+
+        let out = outermost(&[
+            "data/sub/x".into(),
+            "data".into(),
+            "data-2/file".into(),
+            "build/a".into(),
+        ]);
+        assert_eq!(out, vec!["build/a", "data", "data-2/file"]);
+
+        assert_eq!(anchored_pattern("a/b"), Some("/a/b".into()));
+        assert_eq!(anchored_pattern("a/*.rs "), Some("/a/\\*.rs\\ ".into()));
+        assert_eq!(anchored_pattern("a\nb"), None);
+        assert_eq!(anchored_pattern(""), None);
+        assert!(source_file("src/lib.rs"));
+        assert!(source_file("dir/Makefile"));
+        assert!(!source_file("weights/model.bin"));
+
+        assert!(safe_relative_str("a/b/c.txt"));
+        assert!(!safe_relative_str(""));
+        assert!(!safe_relative_str("/abs/path"));
+        assert!(!safe_relative_str("a/../b"));
+        assert!(!safe_relative_str("a/\0b"));
+
+        let forbidden_parts: HashSet<String> = ["node_modules".into()].into_iter().collect();
+        let forbidden_roots: HashSet<String> = ["logs".into()].into_iter().collect();
+        assert!(runtime_path(
+            "logs/app.log",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+        assert!(runtime_path(
+            "web/node_modules/x",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+        assert!(runtime_path(
+            "src/a.pyc",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+        assert!(!runtime_path(
+            "src/main.rs",
+            ".tofu",
+            &forbidden_parts,
+            &forbidden_roots
+        ));
+
+        let creds = checkpoint_credential_patterns(
+            &[
+                ".env".into(),
+                "config/.env.local".into(),
+                ".tofu-work/.env".into(),
+                "README.md".into(),
+            ],
+            &["*.log".into()],
+            ".tofu",
+        );
+        assert_eq!(creds, vec!["*.log", "!/.env", "!/config/.env.local"]);
+    }
+
+    #[test]
+    fn manifest_repo_layout_exclude_and_shared_folder_validation_enforced() {
+        let manifest = mr_build_manifest(
+            &["datasets".into()],
+            &["big.bin".into()],
+            "deadbeef",
+            10_000_000,
+            500,
+            Some("shared"),
+            &["datasets".into()],
+        );
+        assert!(validate_manifest(&manifest));
+        let mut bad_ver = manifest.clone();
+        bad_ver["version"] = json!(2);
+        assert!(!validate_manifest(&bad_ver));
+        let mut bad_np = manifest.clone();
+        bad_np["nestedProjects"] = json!("bogus");
+        assert!(!validate_manifest(&bad_np));
+        let mut bad_path = manifest;
+        bad_path["shared"] = json!(["../escape"]);
+        assert!(!validate_manifest(&bad_path));
+
+        assert_eq!(
+            mr_validate_repo_layout("/repo/sub", "/repo", "/repo/.git", false)["code"],
+            "inside_other_repository"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/wt", "/wt", "/main/.git", false)["code"],
+            "linked_worktree"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/repo", "/repo", "/external/gitdir", false)["code"],
+            "external_git_data"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/repo", "/repo", "/repo/.git", true)["code"],
+            "staged_without_commits"
+        );
+        assert_eq!(
+            mr_validate_repo_layout("/repo", "/repo", "/repo/.git", false)["ok"],
+            true
+        );
+
+        // write_exclude replaces only the managed section and preserves user lines
+        let dir = TempDirGuard::new("managed-repo-").unwrap();
+        let git_dir = dir.path().join(".git");
+        let exclude = git_dir.join("info/exclude");
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, "# user keep\n*.tmp\n").unwrap();
+        write_exclude(
+            git_dir.to_str().unwrap(),
+            &["datasets".into()],
+            &["big.bin".into()],
+            ".tofu",
+            ".tofu*",
+            &["node_modules".into()],
+            &["logs".into()],
+        )
+        .unwrap();
+        let first = fs::read_to_string(&exclude).unwrap();
+        assert!(first.contains("# user keep"));
+        assert!(first.contains("/datasets"));
+        assert!(first.contains("/big.bin"));
+        // Updating replaces the generated section cleanly without duplicating markers
+        write_exclude(
+            git_dir.to_str().unwrap(),
+            &["models".into()],
+            &[],
+            ".tofu",
+            ".tofu*",
+            &[],
+            &[],
+        )
+        .unwrap();
+        let second = fs::read_to_string(&exclude).unwrap();
+        assert!(second.contains("# user keep"));
+        assert!(!second.contains("/datasets"));
+        assert!(second.contains("/models"));
+        assert_eq!(second.matches(SECTION_BEGIN).count(), 1);
+
+        // validate_shared_folders rejects traversal and accepts real subdirectories
+        fs::create_dir_all(dir.path().join("shared_data")).unwrap();
+        let ok_sf =
+            validate_shared_folders(dir.path().to_str().unwrap(), &["shared_data".into()]).unwrap();
+        assert_eq!(
+            ok_sf,
+            json!({"ok": true, "folders": ["shared_data"]}),
+            "{ok_sf}"
+        );
+        let bad_sf = validate_shared_folders(dir.path().to_str().unwrap(), &["../outside".into()])
+            .unwrap_err();
+        assert!(
+            matches!(bad_sf, ProjectError::Value(ref msg) if msg.contains("relative path inside the project")),
+            "unexpected error for traversal shared folder: {bad_sf:?}"
+        );
+    }
+}

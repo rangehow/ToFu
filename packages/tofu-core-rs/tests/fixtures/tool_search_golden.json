@@ -21231,8 +21231,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
-   "payload_len": 51434,
+   "payload_sha256": "ad8feb53d45b11e67472624015c70434c3a50746858554fa6b89972c98205ae5",
+   "payload_len": 51397,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21613,8 +21613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c29bacad588aa93389784bc628806f10444f7d796f8f7d2fb20469bc6b2ee590",
-   "payload_len": 104784,
+   "payload_sha256": "103b08ed091d2952d6f1d9469cc9b2c2b38867e0674bd21a5bd6c921bf76d4de",
+   "payload_len": 104747,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22021,8 +22021,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b34f7ec2d76c485dd03e4ba9f0ea127dcea1439180fdf108d12ff419b8b71860",
-   "payload_len": 108833,
+   "payload_sha256": "3e36965bba4c093281b416cf9eeb30a66355b30cc72ed96253353b9f6b2ed36d",
+   "payload_len": 108796,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22438,8 +22438,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
-   "payload_len": 51434,
+   "payload_sha256": "ad8feb53d45b11e67472624015c70434c3a50746858554fa6b89972c98205ae5",
+   "payload_len": 51397,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22826,8 +22826,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "da31e6f2c77bc8c5422454a26fbb0c035ab7f6e0c7744085d403a43a5e9797f1",
-   "payload_len": 52678,
+   "payload_sha256": "169b860b17e9de20d4cae04b4f77a7fa2ffb1d755fd3b21dfe08900e127b70bc",
+   "payload_len": 52641,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23223,8 +23223,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "891c1e465f83a8443b05f8dd410431712a7e99a5c94a7606f81da185c33d271a",
-   "payload_len": 62367,
+   "payload_sha256": "01f4a694d7361dbc232308603b10aff541ec192232275e34645690b38810232f",
+   "payload_len": 62330,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23613,8 +23613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
-   "payload_len": 51434,
+   "payload_sha256": "ad8feb53d45b11e67472624015c70434c3a50746858554fa6b89972c98205ae5",
+   "payload_len": 51397,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23995,8 +23995,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "dda9e7ed4cf50ffed6bb38181f3ef91a02206bd23c298c63ada2b82975b532c7",
-   "payload_len": 50591,
+   "payload_sha256": "f8c8d06e675066216ff8b8029f6700d348e14d2a1e66c07ffc61212e5cdd0caf",
+   "payload_len": 50554,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24311,8 +24311,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "eec6bad1fb21f0576c703c1583f332155a45b7fcd59da32743b7c67950615395",
-   "payload_len": 13406,
+   "payload_sha256": "fb7a1ec730390ce25048a95fe6f06e0f41c18e1feb491d41d7a80d66af37fa87",
+   "payload_len": 13369,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -26172,8 +26172,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "2880063280adb4ed64e830e37fb073c8d6ec518d0dccba20beda455212d23dd2",
+   "payload_len": 51414,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26252,7 +26252,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -26519,8 +26519,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4ba72863c0adfe60a224a46118321b488c723480c77c647d6db62218bcb0242b",
-   "payload_len": 104819,
+   "payload_sha256": "7f50f05bd66ce2d6845497bf4d7df827c93a63819675073342db8e0b58f9e555",
+   "payload_len": 104816,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26599,7 +26599,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -26892,8 +26892,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c6f0aa7be9017f5faf6cbfd3b7d318d406b37099a435736122888562e4b94db6",
-   "payload_len": 108872,
+   "payload_sha256": "f21c971fda6ac1c5d05480b14f7f79b3cb845ee9fb46de1ee87eae99b4018fd3",
+   "payload_len": 108869,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26972,7 +26972,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -27274,8 +27274,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "2880063280adb4ed64e830e37fb073c8d6ec518d0dccba20beda455212d23dd2",
+   "payload_len": 51414,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27354,7 +27354,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -27621,8 +27621,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "2880063280adb4ed64e830e37fb073c8d6ec518d0dccba20beda455212d23dd2",
+   "payload_len": 51414,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27701,7 +27701,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",
@@ -27968,8 +27968,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
-   "payload_len": 51417,
+   "payload_sha256": "2880063280adb4ed64e830e37fb073c8d6ec518d0dccba20beda455212d23dd2",
+   "payload_len": 51414,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -28048,7 +28048,7 @@
      {
       "type": "function_call_output",
       "call_id": "toolu_3",
-      "output": "[{\"type\": \"text\", \"text\": \"B\"}]"
+      "output": "[{\"type\":\"text\",\"text\":\"B\"}]"
      },
      {
       "type": "function_call",

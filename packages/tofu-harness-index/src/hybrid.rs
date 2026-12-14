@@ -215,26 +215,31 @@ impl HybridIndex {
     ) -> Result<(), IndexError> {
         validate_doc_id(&doc.id)?;
 
-        // Pre-validate vector constraints before touching BM25 keys.
-        if let Some(ref emb) = doc.embedding {
+        // Pre-validate vector constraints before touching BM25 keys, caching `vmeta`
+        // so `upsert_vector_validated` never re-validates or re-reads `vmeta`.
+        let initial_vmeta = if let Some(ref emb) = doc.embedding {
             validate_vector(emb)?;
-            if let Some(vmeta) = self.vector.metadata(kv)? {
-                if vmeta.dim as usize != emb.len() {
+            let vmeta = self.vector.metadata(kv)?;
+            if let Some(existing) = vmeta {
+                if existing.dim as usize != emb.len() {
                     return Err(IndexError::DimensionMismatch {
-                        expected: vmeta.dim as usize,
+                        expected: existing.dim as usize,
                         actual: emb.len(),
                     });
                 }
-                if vmeta.metric != self.vector.metric() {
+                if existing.metric != self.vector.metric() {
                     return Err(IndexError::MetricMismatch {
-                        expected: vmeta.metric,
+                        expected: existing.metric,
                         actual: self.vector.metric(),
                     });
                 }
             }
-        }
+            vmeta
+        } else {
+            None
+        };
 
-        self.bm25.upsert_document_with_namespace(
+        self.bm25.upsert_document_with_namespace_validated(
             kv,
             &doc.id,
             &doc.text,
@@ -245,7 +250,8 @@ impl HybridIndex {
 
         match doc.embedding {
             Some(ref emb) => {
-                self.vector.upsert_vector(kv, &doc.id, emb)?;
+                self.vector
+                    .upsert_vector_validated(kv, &doc.id, emb, initial_vmeta)?;
             }
             None => {
                 // If an updated document drops its embedding, remove any stale vector node.

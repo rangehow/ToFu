@@ -390,6 +390,12 @@
         <span class="net-bars"></span>
         <span class="net-ms">—</span>
       </span>
+      <!-- Always-accessible right-hand Conversation Context & Execution Dock toggle. -->
+      <button type="button" class="topbar-tool-btn conv-dock-toggle-btn" id="convDockToggleBtn" data-tofu-action="toggleConversationDock()" aria-controls="convDock" aria-expanded="false" data-i18n-title="convDock.toggleTitle" data-i18n-aria-label="convDock.toggleTitle" title="Toggle session context dock (⌘\)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+        <span class="topbar-tool-label" data-i18n="convDock.toggleLabel">Context</span>
+        <span class="conv-dock-toggle-badge" data-conv-dock-badge hidden></span>
+      </button>
     </div>
   </div>
   <!-- APPLICATION_SHELL_FRAGMENT:paper_workspace -->
@@ -517,6 +523,8 @@
       </div>
       <div class="ri-turn-jump" id="riTurnJump" hidden></div>
     </div>
+    <div class="conv-dock-backdrop" id="convDockBackdrop" hidden></div>
+    <aside class="conv-dock" id="convDock" data-i18n-aria-label="convDock.title" aria-label="Session Context" hidden></aside>
     <div class="input-area">
       <div class="input-inner">
         <div class="image-previews" id="imagePreviews"></div>

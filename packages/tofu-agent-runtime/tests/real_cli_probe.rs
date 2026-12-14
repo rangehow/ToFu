@@ -30,10 +30,9 @@ fn find(name: &str) -> Option<PathBuf> {
 #[test]
 #[ignore = "requires installed opencode CLI; opens a scratch session, sends no prompt"]
 fn real_opencode_acp_handshake_and_session_operations() {
-    let Some(executable) = find("opencode") else {
-        eprintln!("opencode not installed; skipped");
-        return;
-    };
+    let executable = find("opencode").unwrap_or_else(|| {
+        panic!("opencode CLI must be installed on PATH when running --ignored real_cli_probe")
+    });
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let workspace = tmp.path().join("workspace");
@@ -80,10 +79,9 @@ fn real_opencode_acp_handshake_and_session_operations() {
 #[test]
 #[ignore = "requires installed codex CLI; scratch CODEX_HOME, no login or turn"]
 fn real_codex_app_server_handshake_and_model_catalog() {
-    let Some(executable) = find("codex") else {
-        eprintln!("codex not installed; skipped");
-        return;
-    };
+    let executable = find("codex").unwrap_or_else(|| {
+        panic!("codex CLI must be installed on PATH when running --ignored real_cli_probe")
+    });
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let codex_home = tmp.path().join("codex-home");
@@ -116,10 +114,9 @@ fn real_codex_app_server_handshake_and_model_catalog() {
 #[test]
 #[ignore = "requires installed agy CLI; handshake only, no login or turn"]
 fn real_antigravity_acp_handshake() {
-    let Some(executable) = find("agy") else {
-        eprintln!("agy not installed; skipped");
-        return;
-    };
+    let executable = find("agy").unwrap_or_else(|| {
+        panic!("agy CLI must be installed on PATH when running --ignored real_cli_probe")
+    });
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let workspace = tmp.path().join("workspace");

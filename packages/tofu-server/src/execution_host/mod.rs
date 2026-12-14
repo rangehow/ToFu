@@ -1,10 +1,9 @@
 //! `execution_host`: the resident Rust execution owner inside `tofu-server`.
 //!
-//! Responsibility: accept owner-scoped start/steer/abort operations, run each
-//! accepted Turn on the `tofu-core-rs` agent loop in its own OS thread, and
-//! expose a typed boundary for the HTTP front and other native owners.
-//! Background-command handoff, task-scoped external events and scheduler
-//! triggers are explicit typed gaps; nothing spawns the Python execution host.
+//! Responsibility: accept owner-scoped start/steer/abort/background-command/event
+//! operations, run each accepted Turn on the `tofu-core-rs` agent loop in its own
+//! OS thread, and expose a typed boundary for the HTTP front and other native
+//! owners. Nothing spawns any external interpreter host.
 //!
 //! Entry points:
 //! - [`NativeExecutionHost`] / [`ExecutionHostPort`]: admission, live steer,
@@ -31,17 +30,20 @@ pub mod engine;
 pub mod error;
 pub mod host;
 pub mod ops;
+pub mod push_sink;
 pub mod storage;
 pub mod task;
 
 pub use compaction_worker::{
-    ClientCompactionStorage, CompactionEventHook, CompactionStorage, CompactionSummarizer,
-    LedgerStorageConfig, NoModelSummarizer, ProviderCompactionSummarizer, ResidentCompactionWorker,
-    StorageLedgerPort, COMPACTION_WORKER_THREADS,
+    deliver_summary_delta, deliver_summary_done, deliver_summary_failed, deliver_summary_start,
+    push_compaction_event_hook, ClientCompactionStorage, CompactionEventHook, CompactionStorage,
+    CompactionSummarizer, LedgerStorageConfig, NoModelSummarizer, ProviderCompactionSummarizer,
+    ResidentCompactionWorker, StorageLedgerPort, COMPACTION_PUSH_CHANNEL,
+    COMPACTION_WORKER_THREADS,
 };
 pub use engine::{
-    ControlEventSink, CoreSessionLauncher, EnginePorts, EnginePortsFactory, NullEventSink,
-    PreparedLaunch, SessionLauncher, TeeSink,
+    ControlEventSink, CoreSessionLauncher, EmbeddedApprovalGate, EnginePorts, EnginePortsFactory,
+    NullEventSink, PreparedLaunch, SessionLauncher, TeeSink,
 };
 pub use error::{HostError, OWNER};
 pub use host::{wait_for_terminal, NativeExecutionHost, TaskRemoval, HOST_REASON};
@@ -49,6 +51,10 @@ pub use ops::{
     is_supported, AbortReceipt, AbortRequest, BackgroundCommandRequest, EventRequest,
     ExecutionHostPort, HostCapability, Operation, StartReceipt, StartRequest, SteerReceipt,
     SteerRequest, TaskIdentity, TaskSnapshot, FORMAT,
+};
+pub use push_sink::{
+    deliver_swarm_autocontinue_started, deliver_swarm_complete, deliver_swarm_started,
+    PushHubEventSink, CHAT_PUSH_CHANNEL, SWARM_PUSH_CHANNEL,
 };
 pub use storage::{FnEnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory};
 pub use task::{SessionReport, TaskControl, TaskStatus, ToolCallReport};

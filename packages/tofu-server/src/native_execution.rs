@@ -6,9 +6,11 @@
 //! - [`TaskExecutionPort`], which serves `POST /api/v4/tasks/start` and
 //!   `POST /api/v4/tasks/{id}/abort`.
 //!
-//! Supported start bodies use `kind: "native-turn"` and the already-resolved
-//! Turn identity/input. Retained Python task kinds are refused with a typed
-//! `execution_operation_unsupported`; they are never proxied or spawned.
+//! Supported start bodies use `kind: "native-turn"` (with explicit resolved
+//! Turn identity/input) as well as standalone deliverable kinds
+//! (`"longform-report"`, `"slides-deck"`, `"research"`, and
+//! `"research-action"`). Unknown or retired task kinds are refused with a typed
+//! `execution_operation_unsupported`.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -19,14 +21,17 @@ use crate::execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
 };
 use crate::execution_host::{
+    deliver_swarm_autocontinue_started, deliver_swarm_complete, deliver_swarm_started,
     AbortRequest, ExecutionHostPort, HostError, Message, NativeExecutionHost, ReasoningBlock, Role,
-    StartRequest, TaskIdentity, TaskRemoval, ToolCall,
+    StartReceipt, StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use http::{Method, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::Digest as _;
+use tofu_core_rs::engine::provider_routing::ModelRoutingStore;
 use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
 use tofu_front_host::auth::AuthContext;
+use tofu_front_host::push::hub::PushHub;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand,
@@ -48,6 +53,7 @@ pub struct NativeExecution {
     host: Arc<NativeExecutionHost>,
     commands: Option<Arc<ActiveTurnRegistry>>,
     human_gates: Option<Arc<PendingHumanGateRegistry>>,
+    push_hub: Option<Arc<PushHub>>,
     resident_control: Option<PathBuf>,
     compaction_storage: Option<(Arc<tofu_storage_client::StorageV2Client>, PathBuf)>,
     compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
@@ -89,6 +95,7 @@ impl NativeExecution {
             host,
             commands: None,
             human_gates: None,
+            push_hub: None,
             resident_control: None,
             compaction_storage: None,
             compaction_network: Mutex::new(None),
@@ -102,6 +109,11 @@ impl NativeExecution {
 
     pub(crate) fn with_human_gates(mut self, human_gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(human_gates);
+        self
+    }
+
+    pub(crate) fn with_push_hub(mut self, push_hub: Arc<PushHub>) -> Self {
+        self.push_hub = Some(push_hub);
         self
     }
 
@@ -580,9 +592,8 @@ impl ExecutionPort for NativeExecution {
         Err(ExecutionError::UnsupportedOperation {
             endpoint,
             owner: ExecutionOwner::NativeCore,
-            reason: "start, abort and client-tool callbacks are native; \
-                     orchestration, channel outbox, motion and project dispatch, \
-                     and research resume still need native execution bindings",
+            reason: "only POST task-start, abort, client-tool, command, guidance, \
+                     and swarm-control callbacks are routed through the native execution gate",
         })
     }
 
@@ -608,24 +619,22 @@ impl ExecutionPort for NativeExecution {
                     code: "invalid_request".to_owned(),
                     detail: "start requires a JSON body".to_owned(),
                 })?;
-            let start = to_start_request(owner_user_id, body).map_err(|failure| {
-                ExecutionError::NativeRefusal {
+            let (_, start) = self
+                .build_start_request(owner_user_id, body)
+                .map_err(|failure| ExecutionError::NativeRefusal {
                     endpoint: endpoint.clone(),
                     status: failure.status,
                     code: failure.code,
                     detail: failure.detail,
-                }
-            })?;
-            let receipt =
-                self.host
-                    .start(start)
-                    .map_err(|error| ExecutionError::NativeRefusal {
-                        endpoint: endpoint.clone(),
-                        status: StatusCode::from_u16(error.status_code())
-                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                        code: error.code().to_owned(),
-                        detail: error.detail(),
-                    })?;
+                })?;
+            let receipt = self
+                .start_and_notify(owner_user_id, body, start)
+                .map_err(|failure| ExecutionError::NativeRefusal {
+                    endpoint: endpoint.clone(),
+                    status: failure.status,
+                    code: failure.code,
+                    detail: failure.detail,
+                })?;
             return Ok(ExecutionReceipt {
                 task_id: receipt.task_id,
                 accepted: receipt.accepted,
@@ -876,6 +885,9 @@ impl NativeExecution {
                         "Swarm not found",
                         "Swarm not found",
                     ));
+                }
+                if let Some(hub) = &self.push_hub {
+                    deliver_swarm_complete(hub, owner, swarm, Some(swarm), Some("aborted"));
                 }
                 Ok(json!({"message": "Swarm abort requested"}))
             }
@@ -2004,6 +2016,7 @@ impl TaskExecutionPort for NativeExecution {
             document,
             billing,
             self.compaction_transport(),
+            self.push_hub.as_ref(),
         )
     }
 
@@ -2293,11 +2306,12 @@ impl TaskExecutionPort for NativeExecution {
                     "resident execution requires an authenticated positive owner",
                 )
             })?;
-        let start = to_start_request(owner_user_id, body)?;
-        let receipt = self.host.start(start).map_err(Self::failure)?;
+        let (kind, start) = self.build_start_request(owner_user_id, body)?;
+        let receipt = self.start_and_notify(owner_user_id, body, start)?;
         Ok(json!({
             "taskId": receipt.task_id,
-            "kind": "native-turn",
+            "task_id": receipt.task_id,
+            "kind": kind,
             "deduped": receipt.duplicate,
         }))
     }
@@ -2602,10 +2616,61 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn snapshot_tasks(&self, owner_user_id: i64) -> Value {
-        let Ok(owner_user_id) = u64::try_from(owner_user_id) else {
+        let Some(owner_user_id) = u64::try_from(owner_user_id).ok().filter(|id| *id > 0) else {
             return json!([]);
         };
-        self.host.snapshot_owned(owner_user_id)
+        let mut rows = self
+            .host
+            .snapshot_owned(owner_user_id)
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut seen: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| {
+                row.get("task_id")
+                    .or_else(|| row.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect();
+        if let Some(path) = &self.resident_control {
+            if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
+                if let Ok(snapshot) =
+                    CommandControlClient::list_active_tasks(&endpoint, owner_user_id, true)
+                {
+                    if let Some(remote_tasks) = snapshot.get("tasks").and_then(Value::as_array) {
+                        for remote in remote_tasks {
+                            let Some(task_id) = remote
+                                .get("id")
+                                .or_else(|| remote.get("task_id"))
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                            else {
+                                continue;
+                            };
+                            if !seen.insert(task_id.to_owned()) {
+                                continue;
+                            }
+                            rows.push(project_resident_task_row(task_id, remote));
+                        }
+                    }
+                }
+            }
+        }
+        // Preserve active-first ordering across merged local + resident rows.
+        let mut active_rows = Vec::with_capacity(rows.len());
+        let mut settled_rows = Vec::new();
+        for row in rows {
+            if is_active_task_row(&row) {
+                active_rows.push(row);
+            } else {
+                settled_rows.push(row);
+            }
+        }
+        active_rows.extend(settled_rows);
+        Value::Array(active_rows)
     }
 
     fn remove_task(
@@ -2613,11 +2678,12 @@ impl TaskExecutionPort for NativeExecution {
         owner_user_id: i64,
         task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner =
-            u64::try_from(owner_user_id).map_err(|_| TaskExecutionFailure::not_found(task_id))?;
+        let owner = u64::try_from(owner_user_id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| TaskExecutionFailure::not_found(task_id))?;
         match self.host.remove_owned_task(owner, task_id) {
             TaskRemoval::Removed => Ok(json!({"taskId": task_id, "status": "deleted"})),
-            TaskRemoval::Missing => Err(TaskExecutionFailure::not_found(task_id)),
             TaskRemoval::Active => Err(TaskExecutionFailure::new(
                 StatusCode::CONFLICT,
                 "task_active",
@@ -2630,6 +2696,37 @@ impl TaskExecutionPort for NativeExecution {
                 "Task is still settling",
                 "Retry deletion after terminal settlement.",
             )),
+            TaskRemoval::Missing => {
+                if let Some(path) = &self.resident_control {
+                    if let Ok(Some(endpoint)) = ControlEndpoint::probe_current_service_state(path) {
+                        if let Ok(result) =
+                            CommandControlClient::remove_settled_task(&endpoint, owner, task_id)
+                        {
+                            if result["removed"] == true {
+                                return Ok(json!({"taskId": task_id, "status": "deleted"}));
+                            }
+                            if result["removed"] == false {
+                                let reason = result["reason"].as_str().unwrap_or("");
+                                if reason == "task_still_active" {
+                                    return Err(TaskExecutionFailure::new(
+                                        StatusCode::CONFLICT,
+                                        "task_active",
+                                        "Task is still active",
+                                        "Cancellation was requested. Delete the task after it reaches a terminal state.",
+                                    ));
+                                }
+                                return Err(TaskExecutionFailure::new(
+                                    StatusCode::CONFLICT,
+                                    "task_settling",
+                                    "Task is still settling",
+                                    "Retry deletion after terminal settlement.",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(TaskExecutionFailure::not_found(task_id))
+            }
         }
     }
 }
@@ -2676,87 +2773,595 @@ fn chat_abort_task_id(path: &str) -> Option<String> {
     Some(task_id.to_owned())
 }
 
+impl NativeExecution {
+    fn resolve_default_model(&self, owner_user_id: u64) -> Option<String> {
+        if let Some((client, _)) = self
+            .compaction_storage
+            .as_ref()
+            .filter(|(client, _)| client.owner_id() == owner_user_id)
+        {
+            let tenant = client
+                .tenant_id()
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            if let Ok(Some(authority)) = client.get_authority(owner_user_id, &tenant) {
+                if let Some(default_chat) = authority
+                    .pointer("/document/defaults/chat")
+                    .or_else(|| authority.pointer("/document/default_model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(default_chat.to_owned());
+                }
+                if let Some(offerings) = authority
+                    .pointer("/document/offerings")
+                    .and_then(Value::as_array)
+                {
+                    for offering in offerings {
+                        if offering.get("identity_state").and_then(Value::as_str)
+                            == Some("pending_identity")
+                        {
+                            continue;
+                        }
+                        if let Some(model_id) = offering
+                            .pointer("/model/model_id")
+                            .or_else(|| offering.get("logical_model_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(model_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        std::env::var("TOFU_NATIVE_DEFAULT_MODEL")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn build_start_request(
+        &self,
+        owner_user_id: u64,
+        body: &Value,
+    ) -> Result<(&'static str, StartRequest), TaskExecutionFailure> {
+        let default_model = self.resolve_default_model(owner_user_id);
+        parse_start_request(owner_user_id, body, default_model.as_deref())
+    }
+
+    fn start_and_notify(
+        &self,
+        owner_user_id: u64,
+        body: &Value,
+        start: StartRequest,
+    ) -> Result<StartReceipt, TaskExecutionFailure> {
+        let conversation_id = start.identity.conversation_id.clone();
+        let receipt = self.host.start(start).map_err(Self::failure)?;
+        if receipt.accepted && !receipt.duplicate {
+            if let Some(hub) = &self.push_hub {
+                let autocontinue = body
+                    .get("swarmAutoContinue")
+                    .or_else(|| body.get("swarm_autocontinue"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if autocontinue {
+                    deliver_swarm_autocontinue_started(
+                        hub,
+                        owner_user_id,
+                        &conversation_id,
+                        &receipt.task_id,
+                    );
+                }
+                if let Some(swarm_id) = body
+                    .get("swarmId")
+                    .or_else(|| body.get("swarm_id"))
+                    .or_else(|| body.get("swarmRunId"))
+                    .or_else(|| body.get("swarm_run_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    deliver_swarm_started(hub, owner_user_id, &conversation_id, Some(swarm_id));
+                }
+            }
+        }
+        Ok(receipt)
+    }
+}
+
+fn project_resident_task_row(task_id: &str, remote: &Value) -> Value {
+    let kind = remote
+        .get("kind")
+        .and_then(Value::as_str)
+        .or_else(|| remote.pointer("/workUnit/kind").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("native-turn");
+    let status = remote
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("running");
+    let created_at = remote
+        .get("startedAtMs")
+        .or_else(|| remote.get("created_at"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let finished_at = remote
+        .get("finishedAtMs")
+        .or_else(|| remote.get("finished_at"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut meta = Map::new();
+    if let Some(conv_id) = remote
+        .get("conversationId")
+        .or_else(|| remote.get("conversation_id"))
+        .and_then(Value::as_str)
+    {
+        meta.insert("conversation_id".to_owned(), json!(conv_id));
+    }
+    if let Some(turn_id) = remote
+        .get("turnId")
+        .or_else(|| remote.get("turn_id"))
+        .and_then(Value::as_str)
+    {
+        meta.insert("turn_id".to_owned(), json!(turn_id));
+    }
+    if let Some(attempt_id) = remote
+        .get("attemptId")
+        .or_else(|| remote.get("attempt_id"))
+        .and_then(Value::as_str)
+    {
+        meta.insert("attempt_id".to_owned(), json!(attempt_id));
+    }
+    if let Some(aborted) = remote.get("aborted").and_then(Value::as_bool) {
+        meta.insert("aborted".to_owned(), json!(aborted));
+    }
+    if let Some(reason) = remote.get("abortReason").filter(|v| !v.is_null()) {
+        meta.insert("abort_reason".to_owned(), reason.clone());
+    }
+    if let Some(steers) = remote.get("pendingSteers").and_then(Value::as_u64) {
+        meta.insert("pending_steers".to_owned(), json!(steers));
+    }
+    if let Some(work_unit) = remote.get("workUnit").filter(|v| !v.is_null()) {
+        meta.insert("work_unit".to_owned(), work_unit.clone());
+    }
+    meta.insert("source".to_owned(), json!("resident"));
+    let mut row = json!({
+        "id": task_id,
+        "task_id": task_id,
+        "kind": kind,
+        "status": status,
+        "created_at": created_at,
+        "finished_at": finished_at,
+        "meta": Value::Object(meta),
+    });
+    if let Some(active) = remote.get("active").and_then(Value::as_bool) {
+        row["active"] = json!(active);
+    }
+    if let Some(settled) = remote.get("settled").and_then(Value::as_bool) {
+        row["settled"] = json!(settled);
+    }
+    row
+}
+
+fn is_active_task_row(row: &Value) -> bool {
+    if let Some(active) = row.get("active").and_then(Value::as_bool) {
+        return active;
+    }
+    matches!(
+        row.get("status").and_then(Value::as_str),
+        Some("pending" | "running" | "cancelling" | "waiting_human")
+    )
+}
+
 fn to_start_request(
     owner_user_id: u64,
     body: &Value,
 ) -> Result<StartRequest, TaskExecutionFailure> {
-    if body.get("headlessCheckpoint").is_some()
-        || body
-            .get(tofu_core_rs::engine::storage_v2::PAID_CONTEXT)
-            .is_some()
+    parse_start_request(owner_user_id, body, None).map(|(_, request)| request)
+}
+
+fn parse_start_request(
+    owner_user_id: u64,
+    body: &Value,
+    default_model: Option<&str>,
+) -> Result<(&'static str, StartRequest), TaskExecutionFailure> {
+    let Some(obj) = body.as_object() else {
+        return Err(invalid("body", "start payload must be a JSON object"));
+    };
+    if obj.contains_key("headlessCheckpoint")
+        || obj.contains_key(tofu_core_rs::engine::storage_v2::PAID_CONTEXT)
     {
         return Err(invalid(
             "headlessCheckpoint",
             "Only the agent route can admit a headless task.",
         ));
     }
-    let kind = body
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if kind != "native-turn" {
-        return Err(NativeExecution::unsupported(
-            "start",
-            &format!(
-                "kind {kind:?} is not a native task kind; this owner executes only \
-                 `native-turn` and never proxies or spawns the retained Python task starters"
-            ),
+    let kind_raw = match obj.get("kind") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(text)) => text.trim(),
+        Some(_) => return Err(invalid("kind", "`kind` must be a non-empty string")),
+    };
+    if kind_raw.is_empty() {
+        return Err(invalid(
+            "kind",
+            "`kind` is required and must be a non-empty string",
         ));
     }
-    let field = |name: &str| -> Result<String, TaskExecutionFailure> {
-        body.get(name)
+    let kind: &'static str = match kind_raw {
+        "native-turn" => "native-turn",
+        "longform-report" => "longform-report",
+        "slides-deck" => "slides-deck",
+        "research" => "research",
+        "research-action" => "research-action",
+        _ => {
+            return Err(NativeExecution::unsupported(
+                "start",
+                &format!(
+                    "kind {kind_raw:?} is not a supported native task kind; supported kinds: \
+                     ['native-turn', 'longform-report', 'slides-deck', 'research', 'research-action']"
+                ),
+            ));
+        }
+    };
+
+    if kind == "native-turn" {
+        let field = |name: &str| -> Result<String, TaskExecutionFailure> {
+            obj.get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    TaskExecutionFailure::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Invalid execution request",
+                        format!("`{name}` is required and must be a non-empty string"),
+                    )
+                })
+        };
+        let identity = TaskIdentity {
+            owner_user_id,
+            task_id: field("taskId")?,
+            conversation_id: field("conversationId")?,
+            turn_id: field("turnId")?,
+            attempt_id: field("attemptId")?,
+        };
+        let messages = parse_messages(body)?;
+        let content = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let base_revision = obj.get("baseRevision").and_then(Value::as_u64).unwrap_or(0);
+        let fallback_model = obj
+            .get("fallbackModel")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                TaskExecutionFailure::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Invalid execution request",
-                    format!("`{name}` is required and must be a non-empty string"),
-                )
-            })
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
+        let auto_turn_retry_max = obj
+            .get("autoTurnRetryMax")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(1);
+        return Ok((
+            kind,
+            StartRequest {
+                identity,
+                model: field("model")?,
+                fallback_model,
+                auto_turn_retry_max,
+                messages,
+                content,
+                base_revision,
+                context: body.clone(),
+            },
+        ));
+    }
+
+    // Standalone deliverable kinds: longform-report, slides-deck, research, research-action.
+    let optional_nonempty = |keys: &[&str],
+                             field_name: &str,
+                             max_chars: usize|
+     -> Result<Option<String>, TaskExecutionFailure> {
+        for &key in keys {
+            if let Some(value) = obj.get(key) {
+                if value.is_null() {
+                    continue;
+                }
+                let text = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        invalid(
+                            field_name,
+                            &format!("`{field_name}` must be a non-empty string"),
+                        )
+                    })?;
+                if text.chars().count() > max_chars {
+                    return Err(invalid(
+                        field_name,
+                        &format!("`{field_name}` exceeds {max_chars} characters"),
+                    ));
+                }
+                return Ok(Some(text.to_owned()));
+            }
+        }
+        Ok(None)
     };
-    let identity = TaskIdentity {
-        owner_user_id,
-        task_id: field("taskId")?,
-        conversation_id: field("conversationId")?,
-        turn_id: field("turnId")?,
-        attempt_id: field("attemptId")?,
+
+    let required_input_key = match kind {
+        "longform-report" | "slides-deck" => "topic",
+        "research" | "research-action" => "direction",
+        _ => unreachable!(),
     };
-    let messages = parse_messages(body)?;
-    let content = body
+    let primary_input = obj
+        .get(required_input_key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            invalid(
+                required_input_key,
+                &format!(
+                    "'{required_input_key}' is required and must be a non-empty string for kind='{kind}'"
+                ),
+            )
+        })?;
+
+    let lang = optional_nonempty(&["lang"], "lang", 64)?;
+    let creative_mode = if kind == "slides-deck" {
+        match obj.get("creative_mode") {
+            None | Some(Value::Null) => Some("director".to_owned()),
+            Some(Value::String(mode)) => {
+                let norm = mode.trim();
+                if matches!(norm, "director" | "standard") {
+                    Some(norm.to_owned())
+                } else {
+                    return Err(invalid(
+                        "creative_mode",
+                        "`creative_mode` must be 'director' or 'standard'",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "creative_mode",
+                    "`creative_mode` must be 'director' or 'standard'",
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
+    let research_action = if kind == "research-action" {
+        match obj.get("action") {
+            None | Some(Value::Null) => Some("experiment".to_owned()),
+            Some(Value::String(action)) => {
+                let norm = action.trim();
+                if matches!(
+                    norm,
+                    "experiment" | "analyze" | "manuscript" | "compile" | "publish"
+                ) {
+                    Some(norm.to_owned())
+                } else {
+                    return Err(invalid(
+                        "action",
+                        "`action` must be one of 'experiment', 'analyze', 'manuscript', 'compile', or 'publish'",
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "action",
+                    "`action` must be a valid research-action string",
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
+    if matches!(kind, "research" | "research-action") {
+        if let Some(budget) = obj.get("logical_budget").filter(|v| !v.is_null()) {
+            let Some(budget_obj) = budget.as_object() else {
+                return Err(invalid(
+                    "logical_budget",
+                    "`logical_budget` must be an object with optional non-negative integer fields `token_budget` and `dispatch_budget`",
+                ));
+            };
+            for (k, v) in budget_obj {
+                if !matches!(k.as_str(), "token_budget" | "dispatch_budget") {
+                    return Err(invalid(
+                        "logical_budget",
+                        &format!("unexpected field `{k}` in `logical_budget`"),
+                    ));
+                }
+                if v.as_u64().is_none() {
+                    return Err(invalid(
+                        "logical_budget",
+                        &format!("`logical_budget.{k}` must be a non-negative integer"),
+                    ));
+                }
+            }
+        }
+        if let Some(confirm) = obj.get("confirm_external_writes").filter(|v| !v.is_null()) {
+            if !confirm.is_boolean() {
+                return Err(invalid(
+                    "confirm_external_writes",
+                    "`confirm_external_writes` must be a boolean",
+                ));
+            }
+        }
+    }
+    if kind == "research-action" {
+        if let Some(rev) = obj.get("expected_revision").filter(|v| !v.is_null()) {
+            if rev.as_u64().is_none() {
+                return Err(invalid(
+                    "expected_revision",
+                    "`expected_revision` must be a non-negative integer",
+                ));
+            }
+        }
+    }
+
+    let generated_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let task_id = optional_nonempty(&["taskId", "task_id"], "taskId", 256)?
+        .unwrap_or_else(|| format!("{kind}-{generated_suffix}"));
+    let conversation_id = optional_nonempty(&["conversationId", "conv_id"], "conversationId", 256)?
+        .unwrap_or_else(|| format!("conv-{task_id}"));
+    let turn_id = optional_nonempty(&["turnId", "turn_id"], "turnId", 256)?
+        .unwrap_or_else(|| format!("turn-{task_id}"));
+    let attempt_id = optional_nonempty(&["attemptId", "attempt_id"], "attemptId", 128)?
+        .unwrap_or_else(|| format!("att-{generated_suffix}"));
+    let model = optional_nonempty(&["model"], "model", 256)?
+        .or_else(|| default_model.map(str::to_owned))
+        .unwrap_or_else(|| "default".to_owned());
+
+    let messages = if obj.contains_key("messages") || obj.contains_key("prompt") {
+        parse_messages(body)?
+    } else {
+        synthesize_deliverable_messages(
+            kind,
+            &primary_input,
+            lang.as_deref(),
+            creative_mode.as_deref(),
+            research_action.as_deref(),
+            obj,
+        )
+    };
+    let content = obj
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let base_revision = body
+    let base_revision = obj
         .get("baseRevision")
+        .or_else(|| obj.get("expected_revision"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let fallback_model = body
-        .get("fallbackModel")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned);
-    let auto_turn_retry_max = body
+    let fallback_model = optional_nonempty(&["fallbackModel"], "fallbackModel", 256)?;
+    let auto_turn_retry_max = obj
         .get("autoTurnRetryMax")
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
         .unwrap_or(1);
-    Ok(StartRequest {
-        identity,
-        model: field("model")?,
-        fallback_model,
-        auto_turn_retry_max,
-        messages,
-        content,
-        base_revision,
-        context: body.clone(),
-    })
+
+    let mut context = obj.clone();
+    context.insert("kind".to_owned(), json!(kind));
+    context.insert("taskKind".to_owned(), json!(kind));
+    context.insert("deliverableMode".to_owned(), json!(kind));
+    if let Some(mode) = &creative_mode {
+        context.insert("creative_mode".to_owned(), json!(mode));
+    }
+    if let Some(action) = &research_action {
+        context.insert("action".to_owned(), json!(action));
+    }
+
+    Ok((
+        kind,
+        StartRequest {
+            identity: TaskIdentity {
+                owner_user_id,
+                task_id,
+                conversation_id,
+                turn_id,
+                attempt_id,
+            },
+            model,
+            fallback_model,
+            auto_turn_retry_max,
+            messages,
+            content,
+            base_revision,
+            context: Value::Object(context),
+        },
+    ))
+}
+
+fn synthesize_deliverable_messages(
+    kind: &str,
+    primary_input: &str,
+    lang: Option<&str>,
+    creative_mode: Option<&str>,
+    research_action: Option<&str>,
+    obj: &Map<String, Value>,
+) -> Vec<Message> {
+    let lang_hint = lang
+        .map(|l| format!(" Write in language `{l}`."))
+        .unwrap_or_default();
+    let (system_prompt, user_prompt) = match kind {
+        "longform-report" => (
+            format!(
+                "You are executing a standalone `longform-report` deliverable task. \
+                 Produce a well-structured, comprehensive, evidence-grounded longform report.{lang_hint}"
+            ),
+            format!("Create a comprehensive longform report on the topic:\n{primary_input}"),
+        ),
+        "slides-deck" => {
+            let mode = creative_mode.unwrap_or("director");
+            (
+                format!(
+                    "You are executing a standalone `slides-deck` deliverable task using \
+                     creative_mode=`{mode}`. Plan and author a cohesive presentation deck.{lang_hint}"
+                ),
+                format!("Create a slides deck on the topic:\n{primary_input}"),
+            )
+        }
+        "research" => {
+            let mut constraints = String::new();
+            if let Some(budget) = obj.get("logical_budget").filter(|v| v.is_object()) {
+                constraints.push_str(&format!(" Respect logical_budget={budget}."));
+            }
+            if obj.get("confirm_external_writes").and_then(Value::as_bool) == Some(true) {
+                constraints.push_str(" External write-class actions are explicitly confirmed.");
+            }
+            (
+                format!(
+                    "You are executing a standalone `research` discovery task. Mine literature, \
+                     synthesize findings, and produce verifiable research outputs.{lang_hint}{constraints}"
+                ),
+                format!("Advance research on the direction:\n{primary_input}"),
+            )
+        }
+        "research-action" => {
+            let action = research_action.unwrap_or("experiment");
+            let mut constraints = String::new();
+            if let Some(rev) = obj.get("expected_revision").and_then(Value::as_u64) {
+                constraints.push_str(&format!(" Expected workspace revision: {rev}."));
+            }
+            if let Some(budget) = obj.get("logical_budget").filter(|v| v.is_object()) {
+                constraints.push_str(&format!(" Respect logical_budget={budget}."));
+            }
+            if obj.get("confirm_external_writes").and_then(Value::as_bool) == Some(true) {
+                constraints.push_str(" External write-class actions are explicitly confirmed.");
+            }
+            (
+                format!(
+                    "You are executing a standalone `research-action` task for action=`{action}`.{lang_hint}{constraints}"
+                ),
+                format!(
+                    "Execute research action `{action}` for direction:\n{primary_input}"
+                ),
+            )
+        }
+        _ => (
+            format!("Execute task kind `{kind}`.{lang_hint}"),
+            primary_input.to_owned(),
+        ),
+    };
+    vec![
+        Message::text(Role::System, system_prompt),
+        Message::text(Role::User, user_prompt),
+    ]
 }
 
 fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
@@ -3916,11 +4521,18 @@ mod tests {
     fn a_python_task_kind_is_a_typed_unsupported_start() {
         let execution = execution();
         let failure = execution
-            .start_task(7, &json!({"kind": "longform-report", "topic": "a topic"}))
+            .start_task(
+                7,
+                &json!({"kind": "retired-python-task", "topic": "a topic"}),
+            )
             .unwrap_err();
         assert_eq!(failure.status, StatusCode::NOT_IMPLEMENTED);
         assert_eq!(failure.code, "execution_operation_unsupported");
-        assert!(failure.detail.contains("never proxies"));
+        assert!(failure.detail.contains("not a supported native task kind"));
+
+        let missing_kind = execution.start_task(7, &json!({})).unwrap_err();
+        assert_eq!(missing_kind.status, StatusCode::BAD_REQUEST);
+        assert_eq!(missing_kind.code, "invalid_request");
     }
 
     #[test]
@@ -4543,5 +5155,515 @@ done
         drop(client);
         drop(lease);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn start_task_dispatches_and_validates_standalone_deliverable_kinds() {
+        use crate::execution_host::{
+            CancelToken, EventSink, SessionLauncher, SessionReport, TaskControl,
+        };
+
+        struct CapturingLauncher {
+            requests: Arc<Mutex<Vec<StartRequest>>>,
+        }
+        impl SessionLauncher for CapturingLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                self.requests.lock().unwrap().push(task.clone());
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: format!("deliverable done for {}", task.identity.task_id),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 1,
+                    tools: Vec::new(),
+                    published_events: 1,
+                })
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(CapturingLauncher {
+            requests: Arc::clone(&captured),
+        })));
+        let exec = NativeExecution::new(Arc::clone(&host));
+
+        // 1. Validation failures return typed 400 invalid_request (never 501).
+        for bad in [
+            json!({}),
+            json!({"kind": ""}),
+            json!({"kind": "longform-report"}),
+            json!({"kind": "longform-report", "topic": "   "}),
+            json!({"kind": "slides-deck"}),
+            json!({"kind": "slides-deck", "topic": "AI", "creative_mode": "invalid"}),
+            json!({"kind": "research"}),
+            json!({"kind": "research", "direction": "ML", "logical_budget": {"token_budget": -5}}),
+            json!({"kind": "research", "direction": "ML", "logical_budget": {"extra": 1}}),
+            json!({"kind": "research", "direction": "ML", "confirm_external_writes": "yes"}),
+            json!({"kind": "research-action"}),
+            json!({"kind": "research-action", "direction": "ML", "action": "bogus"}),
+            json!({"kind": "research-action", "direction": "ML", "expected_revision": -1}),
+        ] {
+            let err = exec.start_task(7, &bad).unwrap_err();
+            assert_eq!(
+                err.status,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for payload {bad}, got {err:?}"
+            );
+            assert_eq!(err.code, "invalid_request", "payload {bad}");
+        }
+
+        // Unauthenticated owner is 401.
+        assert_eq!(
+            exec.start_task(0, &json!({"kind": "longform-report", "topic": "x"}))
+                .unwrap_err()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Unknown / retired kind is 501 execution_operation_unsupported.
+        let retired = exec
+            .start_task(7, &json!({"kind": "retired-legacy-kind", "topic": "x"}))
+            .unwrap_err();
+        assert_eq!(retired.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(retired.code, "execution_operation_unsupported");
+
+        // 2. All 4 standalone deliverable kinds dispatch with proper owner scoping & metadata.
+        let cases = [
+            (
+                "longform-report",
+                json!({"kind": "longform-report", "topic": "Rust Systems", "lang": "en", "taskId": "deliv-report-1", "attemptId": "att-1"}),
+            ),
+            (
+                "slides-deck",
+                json!({"kind": "slides-deck", "topic": "Q4 Roadmap", "creative_mode": "standard", "taskId": "deliv-slides-1", "attemptId": "att-1"}),
+            ),
+            (
+                "research",
+                json!({"kind": "research", "direction": "Efficient KV Caching", "logical_budget": {"token_budget": 100000, "dispatch_budget": 4}, "taskId": "deliv-research-1", "attemptId": "att-1"}),
+            ),
+            (
+                "research-action",
+                json!({"kind": "research-action", "direction": "Efficient KV Caching", "action": "analyze", "expected_revision": 3, "confirm_external_writes": false, "taskId": "deliv-action-1", "attemptId": "att-1"}),
+            ),
+        ];
+
+        for (expected_kind, payload) in &cases {
+            let receipt = exec
+                .start_task(7, payload)
+                .unwrap_or_else(|e| panic!("start failed for {expected_kind}: {e:?}"));
+            assert_eq!(receipt["kind"], *expected_kind);
+            assert_eq!(receipt["deduped"], false);
+            assert_eq!(receipt["taskId"], payload["taskId"]);
+            assert_eq!(receipt["task_id"], payload["taskId"]);
+
+            // Idempotent replay with same taskId + attemptId deduplicates.
+            let replay = exec.start_task(7, payload).unwrap();
+            assert_eq!(replay["deduped"], true);
+            assert_eq!(replay["kind"], *expected_kind);
+
+            // Foreign owner cannot attach to owner 7's task.
+            let foreign = exec.start_task(8, payload).unwrap_err();
+            assert_eq!(foreign.status, StatusCode::NOT_FOUND);
+        }
+
+        // Wait for all 4 tasks to settle.
+        for (_, payload) in &cases {
+            let tid = payload["taskId"].as_str().unwrap();
+            let report = crate::execution_host::wait_for_terminal(
+                host.as_ref(),
+                7,
+                tid,
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+            .expect("deliverable task settled");
+            assert_eq!(report.terminal, "done");
+        }
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|r| r.identity.owner_user_id == 7));
+        assert!(requests.iter().all(|r| r.messages.len() >= 2));
+
+        // snapshot_tasks surfaces each deliverable with its exact kind & metadata, strictly owner-scoped.
+        let snap7 = exec.snapshot_tasks(7);
+        let rows7 = snap7.as_array().unwrap();
+        assert_eq!(rows7.len(), 4);
+        for (expected_kind, payload) in &cases {
+            let tid = payload["taskId"].as_str().unwrap();
+            let row = rows7
+                .iter()
+                .find(|r| r["task_id"] == tid)
+                .unwrap_or_else(|| panic!("missing {tid} in snapshot: {rows7:?}"));
+            assert_eq!(row["kind"], *expected_kind);
+        }
+        assert!(
+            exec.snapshot_tasks(8).as_array().unwrap().is_empty(),
+            "foreign owner must see zero tasks"
+        );
+    }
+
+    #[test]
+    fn split_process_snapshot_tasks_and_remove_task_enforce_owner_isolation_over_resident_control()
+    {
+        use crate::execution_host::{
+            CancelToken, EventSink, SessionLauncher, SessionReport, TaskControl,
+        };
+        use tofu_core_rs::engine::resident::{
+            ActiveTurnRegistration, CommandControlServer, ResidentControlHandler,
+        };
+
+        struct InstantLauncher;
+        impl SessionLauncher for InstantLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: "done".into(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 1,
+                    tools: Vec::new(),
+                    published_events: 1,
+                })
+            }
+        }
+
+        let resident_registry = ActiveTurnRegistry::new();
+        let live7_guard = resident_registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "res-7-live".into(),
+                conversation_id: "conv-res-7-live".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "att-1".into(),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+                pid: None,
+            })
+            .unwrap();
+        {
+            let _settled7_guard = resident_registry
+                .register(ActiveTurnRegistration {
+                    owner_user_id: 7,
+                    task_id: "res-7-done".into(),
+                    conversation_id: "conv-res-7-done".into(),
+                    turn_id: "turn-2".into(),
+                    attempt_id: "att-2".into(),
+                    status: "completed".into(),
+                    cancel: CancelToken::new(),
+                    pid: None,
+                })
+                .unwrap();
+            // Dropping guard moves res-7-done into resident settled_turns.
+        }
+        let live9_guard = resident_registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 9,
+                task_id: "res-9-live".into(),
+                conversation_id: "conv-res-9-live".into(),
+                turn_id: "turn-9".into(),
+                attempt_id: "att-9".into(),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+                pid: None,
+            })
+            .unwrap();
+        {
+            let _settled9_guard = resident_registry
+                .register(ActiveTurnRegistration {
+                    owner_user_id: 9,
+                    task_id: "res-9-done".into(),
+                    conversation_id: "conv-res-9-done".into(),
+                    turn_id: "turn-9b".into(),
+                    attempt_id: "att-9b".into(),
+                    status: "completed".into(),
+                    cancel: CancelToken::new(),
+                    pid: None,
+                })
+                .unwrap();
+        }
+
+        let handler = ResidentControlHandler::new(Arc::clone(&resident_registry));
+        let control = CommandControlServer::start("split-task-vis-svc", handler, None).unwrap();
+        let endpoint = control.endpoint().clone();
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let start = stat.rfind(')').unwrap();
+        let ticks: u64 = stat[start + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("execution-service.json");
+        std::fs::write(
+            &state,
+            json!({
+                "format": "tofu.execution-service/v1",
+                "state": "ready",
+                "serviceId": endpoint.service_id,
+                "pid": std::process::id(),
+                "processStartTime": ticks,
+                "commandControl": endpoint.to_json(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(InstantLauncher)));
+        let exec = NativeExecution::new(Arc::clone(&host)).with_resident_control(state);
+
+        // Also run a local task for owner 7 so we prove local + resident merge.
+        exec.start_task(
+            7,
+            &json!({
+                "kind": "longform-report",
+                "topic": "Local report",
+                "taskId": "local-7-done",
+                "attemptId": "att-local-7"
+            }),
+        )
+        .unwrap();
+        crate::execution_host::wait_for_terminal(
+            host.as_ref(),
+            7,
+            "local-7-done",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .expect("local task settled");
+
+        // Owner 7 observes local + resident tasks (active first), zero owner 9 tasks.
+        let snap7 = exec.snapshot_tasks(7);
+        let ids7: Vec<&str> = snap7
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["task_id"].as_str())
+            .collect();
+        assert_eq!(
+            ids7[0], "res-7-live",
+            "active resident task must appear first: {ids7:?}"
+        );
+        assert!(ids7.contains(&"res-7-done"), "{ids7:?}");
+        assert!(ids7.contains(&"local-7-done"), "{ids7:?}");
+        assert!(!ids7.contains(&"res-9-live"), "cross-owner leak: {ids7:?}");
+        assert!(!ids7.contains(&"res-9-done"), "cross-owner leak: {ids7:?}");
+
+        // Owner 9 observes only owner 9 tasks.
+        let snap9 = exec.snapshot_tasks(9);
+        let ids9: Vec<&str> = snap9
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["task_id"].as_str())
+            .collect();
+        assert_eq!(ids9, vec!["res-9-live", "res-9-done"]);
+
+        // remove_task refuses active resident task with 409 task_active.
+        let err_active = exec.remove_task(7, "res-7-live").unwrap_err();
+        assert_eq!(err_active.status, StatusCode::CONFLICT);
+        assert_eq!(err_active.code, "task_active");
+
+        // remove_task refuses cross-owner removal with 404 task_not_found.
+        let err_foreign = exec.remove_task(9, "res-7-done").unwrap_err();
+        assert_eq!(err_foreign.status, StatusCode::NOT_FOUND);
+
+        // remove_task forwards removal of owner 7's settled resident task and deletes it.
+        let removed = exec.remove_task(7, "res-7-done").unwrap();
+        assert_eq!(removed["status"], "deleted");
+        assert_eq!(removed["taskId"], "res-7-done");
+        let after7: Vec<String> = exec
+            .snapshot_tasks(7)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["task_id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(!after7.contains(&"res-7-done".to_owned()), "{after7:?}");
+        assert!(after7.contains(&"res-7-live".to_owned()));
+        assert!(after7.contains(&"local-7-done".to_owned()));
+
+        // Without resident_control, snapshot_tasks falls back cleanly to local tasks.
+        let local_only = NativeExecution::new(Arc::clone(&host));
+        let local_ids: Vec<String> = local_only
+            .snapshot_tasks(7)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["task_id"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(local_ids, vec!["local-7-done"]);
+
+        drop(live7_guard);
+        drop(live9_guard);
+        drop(control);
+    }
+
+    #[test]
+    fn swarm_lifecycle_transitions_deliver_contracted_swarm_push_frames() {
+        use crate::execution_host::{
+            CancelToken, EventSink, SessionLauncher, SessionReport, TaskControl,
+        };
+        use tofu_contracts::generated_events_v1::ContractedPushFrame;
+        use tofu_core_rs::engine::resident::{
+            CommandControlServer, ResidentControlHandler, SwarmAgentState, SwarmSessionState,
+        };
+        use tofu_front_host::push::client::{Outgoing, PushClient};
+
+        struct InstantLauncher;
+        impl SessionLauncher for InstantLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: "ok".into(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 1,
+                    tools: Vec::new(),
+                    published_events: 0,
+                })
+            }
+        }
+
+        let hub = Arc::new(PushHub::new());
+        let client7 = Arc::new(PushClient::new("7".into(), "swarm-7".into(), 64));
+        let client8 = Arc::new(PushClient::new("8".into(), "swarm-8".into(), 64));
+        let sid7 = hub
+            .register(Arc::clone(&client7), hub.generation())
+            .unwrap();
+        let sid8 = hub
+            .register(Arc::clone(&client8), hub.generation())
+            .unwrap();
+        hub.subscribe(sid7, "swarm", "*");
+        hub.subscribe(sid8, "swarm", "*");
+
+        let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
+        handler.swarms.register(SwarmSessionState {
+            owner_user_id: 7,
+            swarm_id: "conv-swarm-7".into(),
+            swarm_run_id: "run-swarm-7".into(),
+            active: true,
+            task_aliases: vec!["conv-swarm-7".into()],
+            terminated: false,
+            awaiting_continue: false,
+            cancel: CancelToken::new(),
+            agents: vec![SwarmAgentState {
+                agent_id: "a1".into(),
+                role: "researcher".into(),
+                status: "running".into(),
+                cancel: CancelToken::new(),
+            }],
+        });
+        let control = CommandControlServer::start("swarm-push-svc", handler, None).unwrap();
+        let endpoint = control.endpoint().clone();
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let start = stat.rfind(')').unwrap();
+        let ticks: u64 = stat[start + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("execution-service.json");
+        std::fs::write(
+            &state,
+            json!({
+                "format": "tofu.execution-service/v1",
+                "state": "ready",
+                "serviceId": endpoint.service_id,
+                "pid": std::process::id(),
+                "processStartTime": ticks,
+                "commandControl": endpoint.to_json(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(InstantLauncher)));
+        let exec = NativeExecution::new(Arc::clone(&host))
+            .with_push_hub(Arc::clone(&hub))
+            .with_resident_control(state);
+
+        exec.start_task(
+            7,
+            &json!({
+                "kind": "native-turn",
+                "taskId": "task-swarm-auto-1",
+                "conversationId": "conv-swarm-7",
+                "turnId": "turn-1",
+                "attemptId": "att-1",
+                "model": "m",
+                "prompt": "continue swarm",
+                "swarmAutoContinue": true,
+                "swarmId": "run-swarm-7"
+            }),
+        )
+        .unwrap();
+
+        exec.send_swarm_control(7, "conv-swarm-7", None).unwrap();
+
+        let mut frames7 = Vec::new();
+        while let Some(Outgoing::Text(text)) = client7.try_next() {
+            frames7.push(serde_json::from_str::<Value>(&text).unwrap());
+        }
+        assert!(
+            client8.try_next().is_none(),
+            "foreign owner must receive zero swarm frames"
+        );
+        let parsed: Vec<ContractedPushFrame> = frames7
+            .iter()
+            .map(|f| {
+                assert_eq!(f["channel"], "swarm");
+                serde_json::from_value(f.clone())
+                    .unwrap_or_else(|e| panic!("invalid swarm push frame {f}: {e}"))
+            })
+            .collect();
+        assert!(parsed.iter().any(|f| matches!(
+            f,
+            ContractedPushFrame::SwarmAutocontinueStarted(a)
+                if a.conv_id == "conv-swarm-7" && a.new_task_id == "task-swarm-auto-1"
+        )));
+        assert!(parsed.iter().any(|f| matches!(
+            f,
+            ContractedPushFrame::SwarmStarted(s) if s.swarm_id.as_deref() == Some("run-swarm-7")
+        )));
+        assert!(parsed.iter().any(|f| matches!(
+            f,
+            ContractedPushFrame::SwarmComplete(c) if c.status.as_deref() == Some("aborted")
+        )));
+
+        drop(control);
     }
 }

@@ -2058,14 +2058,8 @@ fn execute_conversation_attempt(
                 .client
                 .query_many(&[baseline_req, disclosure_req], None)
                 .into_iter();
-            let baseline_row = results
-                .next()
-                .and_then(Result::ok)
-                .filter(|v| !v.is_null());
-            let disclosure_row = results
-                .next()
-                .and_then(Result::ok)
-                .filter(|v| !v.is_null());
+            let baseline_row = results.next().and_then(Result::ok).filter(|v| !v.is_null());
+            let disclosure_row = results.next().and_then(Result::ok).filter(|v| !v.is_null());
             (baseline_row, disclosure_row)
         } else {
             (None, None)

@@ -1250,8 +1250,8 @@ impl Accumulator {
                 idx
             }
         };
-        if !self.tool_calls.contains_key(&idx) {
-            self.tool_calls.insert(idx, new_slot("", ""));
+        if let std::collections::btree_map::Entry::Vacant(e) = self.tool_calls.entry(idx) {
+            e.insert(new_slot("", ""));
             self.recheck_all_tool_slots = true;
         }
         let mut slot_id_before = slot_str(&self.tool_calls[&idx], "id").to_owned();

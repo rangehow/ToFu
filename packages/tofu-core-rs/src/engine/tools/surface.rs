@@ -4655,12 +4655,13 @@ mod tests {
         );
 
         let build_attended = |with_browser: bool| -> (Vec<Value>, usize) {
-            let mut specs = Vec::new();
-            specs.push(super::super::command_background::poll_specification());
-            specs.push(super::super::command_background::kill_specification());
-            specs.push(tofu_contracts::timer_management::specification());
-            specs.push(tofu_contracts::timer_management::create_specification());
-            specs.push(super::super::device_wait::specification().clone());
+            let mut specs = vec![
+                super::super::command_background::poll_specification(),
+                super::super::command_background::kill_specification(),
+                tofu_contracts::timer_management::specification(),
+                tofu_contracts::timer_management::create_specification(),
+                super::super::device_wait::specification().clone(),
+            ];
             super::super::working_facts::project_specifications(&mut specs);
             specs.push(super::super::response_documents::specification());
             specs.push(super::super::file_effect_inspection::specification());
@@ -4802,7 +4803,7 @@ mod tests {
                     )
                 })
                 .collect();
-            per_tool.sort_by(|a, b| b.0.cmp(&a.0));
+            per_tool.sort_by_key(|a| std::cmp::Reverse(a.0));
             let top: Vec<String> = per_tool
                 .iter()
                 .take(10)
@@ -4858,12 +4859,13 @@ mod tests {
             "_conversationExecutionIdentity".into(),
             json!({"version": 1, "attended": true}),
         );
-        let mut specs = Vec::new();
-        specs.push(super::super::command_background::poll_specification());
-        specs.push(super::super::command_background::kill_specification());
-        specs.push(tofu_contracts::timer_management::specification());
-        specs.push(tofu_contracts::timer_management::create_specification());
-        specs.push(super::super::device_wait::specification().clone());
+        let mut specs = vec![
+            super::super::command_background::poll_specification(),
+            super::super::command_background::kill_specification(),
+            tofu_contracts::timer_management::specification(),
+            tofu_contracts::timer_management::create_specification(),
+            super::super::device_wait::specification().clone(),
+        ];
         super::super::working_facts::project_specifications(&mut specs);
         specs.push(super::super::response_documents::specification());
         specs.push(super::super::file_effect_inspection::specification());

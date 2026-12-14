@@ -631,7 +631,7 @@ fn bench_r2a_streaming_tool_args_and_run_command() {
     .to_string();
     assert!(full_args.len() >= 32 * 1024, "args len {}", full_args.len());
     let n_deltas = 1500usize;
-    let step = (full_args.len() + n_deltas - 1) / n_deltas;
+    let step = full_args.len().div_ceil(n_deltas);
 
     let mut openai_frames: Vec<Vec<u8>> = Vec::with_capacity(n_deltas + 3);
     openai_frames.push(

@@ -102,12 +102,12 @@
   - **Action**: Split into per-domain submodules (`mod.rs`, `artifacts.rs`, `records.rs`, `projects_logs.rs`, `paper.rs`, `research_knowledge.rs`, `scheduler_timers.rs`, `orchestration_swarm.rs`, and remaining domain compilers in lines 4500–8080) keeping each module cohesive and <800 LOC.
   - **Verify**: `make test-tofudb && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-13: Decompose `tofu-channels-router/src/channels/outbox.rs` (3,107 LOC), `tofu-node/src/commands/project.rs` (3,823 LOC), and `tofu-cli/src/ctl.rs` (2,982 LOC) (L2)**
+- [x] **[DONE] `32b57daa9` P1-13: Decompose `tofu-channels-router/src/channels/outbox.rs` (3,107 -> 7 modules <=717 LOC), `tofu-node/src/commands/project.rs` (3,823 -> 9 modules <=716 LOC), and `tofu-cli/src/ctl.rs` (2,982 -> 7 modules <=721 LOC) (L2)**
   - **Target**: `packages/tofu-channels-router/src/channels/outbox/`, `packages/tofu-node/src/commands/project/`, `packages/tofu-cli/src/ctl/`
   - **Action**: Split each monolith into semantic domain submodules plus sibling `tests.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-cli && make architecture-check`
 
-- [ ] **[TODO] P1-14: Decompose `tofu-sql-authority/src/maintenance_deep_clean.rs` (3,607 LOC) and `tofu-manager/src/http.rs` (3,134 LOC) (L1–L2)**
+- [ ] **[IN_PROGRESS] P1-14: Decompose `tofu-sql-authority/src/maintenance_deep_clean.rs` (3,607 LOC) and `tofu-manager/src/http.rs` (3,134 LOC) (L1–L2)**
   - **Target**: `packages/tofu-sql-authority/src/maintenance_deep_clean/`, `packages/tofu-manager/src/http/`
   - **Action**: Split into semantic submodules (planning/scan, SQLite/Postgres execution, verification/reporting; HTTP router, health/status, restart/reload, certification/admin endpoints, tests).
   - **Verify**: `make test-sql-authority && cargo test --locked --offline -p tofu-manager && make architecture-check`

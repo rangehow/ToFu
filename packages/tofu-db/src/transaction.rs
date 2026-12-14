@@ -491,14 +491,23 @@ impl TransactionEnvelope {
     /// land at its own hash-derived id — never the referenced one — and
     /// block reads verify content hashes before returning bytes.
     pub fn decode_with_carried(bytes: &[u8]) -> io::Result<DecodedCarriedEnvelope> {
-        Self::decode_carried_impl(bytes, true, None)
+        let mut ranges = Vec::new();
+        let (envelope, authority_range) =
+            Self::decode_carried_ranges_impl(bytes, Some(&mut ranges), None)?;
+        let carried = ranges
+            .into_iter()
+            .map(|slot| slot.map(|(start, end)| bytes[start..end].to_vec()))
+            .collect();
+        let authority_state_carried =
+            authority_range.map(|(start, end)| bytes[start..end].to_vec());
+        Ok((envelope, carried, authority_state_carried))
     }
 
     /// Parses version 2 and version 3 envelopes without copying carried
     /// payload bytes; the exact logged bytes are retained separately by the
     /// caller, so only the parsed header is needed.
     pub fn decode_skipping_carried(bytes: &[u8]) -> io::Result<Self> {
-        let (envelope, _, _) = Self::decode_carried_impl(bytes, false, None)?;
+        let (envelope, _) = Self::decode_carried_ranges_impl(bytes, None, None)?;
         Ok(envelope)
     }
 
@@ -509,23 +518,176 @@ impl TransactionEnvelope {
         bytes: &[u8],
         visitor: &mut CarriedVisitor<'_>,
     ) -> io::Result<Self> {
-        let (envelope, _, _) = Self::decode_carried_impl(bytes, false, Some(visitor))?;
+        let (envelope, _) = Self::decode_carried_ranges_impl(bytes, None, Some(visitor))?;
         Ok(envelope)
     }
 
-    fn decode_carried_impl(
+    /// Parses version 2 and version 3 envelopes recording `(start, end)` byte
+    /// ranges into `bytes` for carried payloads (zero payload heap copies and
+    /// reusable slot storage across records).
+    pub(crate) fn decode_with_carried_ranges(
         bytes: &[u8],
-        collect: bool,
+        carried_ranges: &mut Vec<Option<(usize, usize)>>,
+    ) -> io::Result<(Self, Option<(usize, usize)>)> {
+        Self::decode_carried_ranges_impl(bytes, Some(carried_ranges), None)
+    }
+
+    /// Zero-copy scan of a version 2 or version 3 envelope's referenced block
+    /// IDs for recovery ID selection: validates framing completely before
+    /// visiting any ID and avoids allocating `block_ids`, carried vectors, or
+    /// copying `inline_payload`. The callback receives `(block_id, is_carried_or_root)`.
+    pub(crate) fn visit_recovery_ids(
+        bytes: &[u8],
+        mut on_id: impl FnMut(BlockId, bool),
+    ) -> io::Result<()> {
+        if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
+            return Err(invalid_data("transaction envelope magic mismatch"));
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let block_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let inline_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        if inline_len > MAX_INLINE_BYTES {
+            return Err(invalid_data(
+                "unsupported or unbounded transaction envelope",
+            ));
+        }
+        let authority_state_update = match bytes[20] {
+            0 if bytes[21..53] == [0; 32] => None,
+            1 if bytes[21..53] == [0; 32] => Some(None),
+            2 => Some(Some(BlockId(bytes[21..53].try_into().unwrap()))),
+            _ => return Err(invalid_data("invalid transaction authority state update")),
+        };
+        let block_bytes = block_count
+            .checked_mul(32)
+            .ok_or_else(|| invalid_data("transaction block length overflow"))?;
+        let ids_end = HEADER_BYTES
+            .checked_add(block_bytes)
+            .ok_or_else(|| invalid_data("transaction block length overflow"))?;
+        if version == ENVELOPE_VERSION {
+            let expected = ids_end
+                .checked_add(inline_len)
+                .ok_or_else(|| invalid_data("transaction envelope length overflow"))?;
+            if expected != bytes.len() {
+                return Err(invalid_data("transaction envelope length mismatch"));
+            }
+            for chunk in bytes[HEADER_BYTES..ids_end].as_chunks::<32>().0 {
+                on_id(BlockId(*chunk), false);
+            }
+            if let Some(Some(root)) = authority_state_update {
+                on_id(root, true);
+            }
+            return Ok(());
+        }
+        if version != ENVELOPE_VERSION_CARRIED {
+            return Err(invalid_data(
+                "unsupported or unbounded transaction envelope",
+            ));
+        }
+        if bytes.len() < ids_end + (block_count + 1) * 4 + inline_len {
+            return Err(invalid_data("transaction envelope length mismatch"));
+        }
+        // Pass 1: validate framing completely before emitting any ID.
+        let mut offset = ids_end;
+        let mut carried_total = 0usize;
+        let mut carried_any = false;
+        for _ in 0..block_count {
+            let length_bytes = bytes
+                .get(offset..offset + 4)
+                .ok_or_else(|| invalid_data("transaction carried slot is truncated"))?;
+            let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
+            offset += 4;
+            if length == CARRIED_ABSENT {
+                continue;
+            }
+            let length = length as usize;
+            carried_total = carried_total
+                .checked_add(length)
+                .ok_or_else(|| invalid_data("transaction carried length overflow"))?;
+            if carried_total > MAX_CARRIED_PAYLOAD_BYTES {
+                return Err(invalid_data("transaction carried payload exceeds 2 MiB"));
+            }
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| invalid_data("transaction carried length overflow"))?;
+            if end > bytes.len() {
+                return Err(invalid_data("transaction envelope length mismatch"));
+            }
+            offset = end;
+            carried_any = true;
+        }
+        {
+            let length_bytes = bytes
+                .get(offset..offset + 4)
+                .ok_or_else(|| invalid_data("transaction authority carried slot is truncated"))?;
+            let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
+            offset += 4;
+            if length != CARRIED_ABSENT {
+                if !matches!(authority_state_update, Some(Some(_))) {
+                    return Err(invalid_data("authority state carried without root"));
+                }
+                let length = length as usize;
+                carried_total = carried_total
+                    .checked_add(length)
+                    .ok_or_else(|| invalid_data("transaction carried length overflow"))?;
+                if carried_total > MAX_CARRIED_PAYLOAD_BYTES {
+                    return Err(invalid_data("transaction carried payload exceeds 2 MiB"));
+                }
+                let end = offset
+                    .checked_add(length)
+                    .ok_or_else(|| invalid_data("transaction carried length overflow"))?;
+                if end > bytes.len() {
+                    return Err(invalid_data("transaction envelope length mismatch"));
+                }
+                offset = end;
+                carried_any = true;
+            }
+        }
+        if !carried_any {
+            return Err(invalid_data("carried envelope embeds no payload"));
+        }
+        let end = offset
+            .checked_add(inline_len)
+            .ok_or_else(|| invalid_data("transaction envelope length overflow"))?;
+        if end != bytes.len() {
+            return Err(invalid_data("transaction envelope length mismatch"));
+        }
+        // Pass 2: emit validated IDs with exact carried flags.
+        let mut slot_offset = ids_end;
+        for chunk in bytes[HEADER_BYTES..ids_end].as_chunks::<32>().0 {
+            let length =
+                u32::from_le_bytes(bytes[slot_offset..slot_offset + 4].try_into().unwrap());
+            slot_offset += 4;
+            if length == CARRIED_ABSENT {
+                on_id(BlockId(*chunk), false);
+            } else {
+                on_id(BlockId(*chunk), true);
+                slot_offset += length as usize;
+            }
+        }
+        if let Some(Some(root)) = authority_state_update {
+            on_id(root, true);
+        }
+        Ok(())
+    }
+
+    fn decode_carried_ranges_impl(
+        bytes: &[u8],
+        mut carried_ranges: Option<&mut Vec<Option<(usize, usize)>>>,
         mut visitor: Option<&mut CarriedVisitor<'_>>,
-    ) -> io::Result<DecodedCarriedEnvelope> {
+    ) -> io::Result<(Self, Option<(usize, usize)>)> {
+        if let Some(ranges) = carried_ranges.as_deref_mut() {
+            ranges.clear();
+        }
         if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
             return Err(invalid_data("transaction envelope magic mismatch"));
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         if version == ENVELOPE_VERSION {
             let envelope = Self::decode(bytes)?;
-            let slots = vec![None; envelope.block_ids.len()];
-            return Ok((envelope, slots, None));
+            if let Some(ranges) = carried_ranges {
+                ranges.resize(envelope.block_ids.len(), None);
+            }
+            return Ok((envelope, None));
         }
         if version != ENVELOPE_VERSION_CARRIED {
             return Err(invalid_data(
@@ -563,7 +725,9 @@ impl TransactionEnvelope {
         }
         let mut carried_total = 0usize;
         let mut carried_any = false;
-        let mut carried = Vec::with_capacity(block_count);
+        if let Some(ranges) = carried_ranges.as_deref_mut() {
+            ranges.reserve(block_count);
+        }
         for &block_id in &block_ids {
             let length_bytes = bytes
                 .get(offset..offset + 4)
@@ -571,7 +735,9 @@ impl TransactionEnvelope {
             let length = u32::from_le_bytes(length_bytes.try_into().unwrap());
             offset += 4;
             if length == CARRIED_ABSENT {
-                carried.push(None);
+                if let Some(ranges) = carried_ranges.as_deref_mut() {
+                    ranges.push(None);
+                }
                 continue;
             }
             let length = length as usize;
@@ -590,10 +756,8 @@ impl TransactionEnvelope {
             if let Some(visit) = visitor.as_deref_mut() {
                 visit(block_id, offset, &bytes[offset..end])?;
             }
-            if collect {
-                carried.push(Some(bytes[offset..end].to_vec()));
-            } else {
-                carried.push(None);
+            if let Some(ranges) = carried_ranges.as_deref_mut() {
+                ranges.push(Some((offset, end)));
             }
             offset = end;
             carried_any = true;
@@ -629,10 +793,10 @@ impl TransactionEnvelope {
                         .ok_or_else(|| invalid_data("authority state carried without root"))?;
                     visit(root, offset, &bytes[offset..end])?;
                 }
+                let range = (offset, end);
                 carried_any = true;
-                let payload = collect.then(|| bytes[offset..end].to_vec());
                 offset = end;
-                payload
+                Some(range)
             }
         };
         if !carried_any {
@@ -650,7 +814,6 @@ impl TransactionEnvelope {
                 inline_payload: bytes[offset..end].to_vec(),
                 authority_state_update,
             },
-            carried,
             authority_state_carried,
         ))
     }

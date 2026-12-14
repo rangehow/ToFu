@@ -41,6 +41,7 @@ allocator-diagnostics = ["embedded-mimalloc"]
 recovery-profile = []
 
 [dependencies]
+tofu-compaction = { path = "../tofu-compaction" }
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-harness-index = { path = "../tofu-harness-index" }
 tofu-runtime = { path = "../tofu-runtime", optional = true, default-features = false }

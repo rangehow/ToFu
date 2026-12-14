@@ -3,6 +3,7 @@
  * and a right-docked Sources Drawer driven solely by TurnProjection.evidenceLedger
  * (zero remote metadata/favicon fetches; owner-scoped asset delivery only).
  */
+import '../styles/application/03-rich-citations.css';
 import { createButton, createDialog, createDrawer } from '../ui';
 import { request } from '../api/transport';
 import type {

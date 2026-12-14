@@ -1,5 +1,5 @@
-//! `tofu-fabric` — the JSON boundary between the Rust fabric and the Home's
-//! Python glue.
+//! `tofu-fabric` — standalone CLI and SSH remote `workspace-transport-v1`
+//! helper for the pure-Rust Resource Fabric.
 //!
 //! Every command reads one JSON object and writes one JSON object. Failures
 //! are `{"ok":false,"error":{"code","message","reasons"}}` with exit code 2;

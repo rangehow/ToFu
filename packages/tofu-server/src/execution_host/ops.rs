@@ -141,7 +141,7 @@ pub struct AbortRequest {
     pub reason: String,
 }
 
-/// A background-command handoff operation (typed unsupported today).
+/// A foreground-to-background command handoff operation.
 #[derive(Clone, Debug)]
 pub struct BackgroundCommandRequest {
     pub owner_user_id: u64,
@@ -150,7 +150,7 @@ pub struct BackgroundCommandRequest {
     pub payload: Value,
 }
 
-/// A task-scoped event operation (typed unsupported today).
+/// A task-scoped external event (`tool_result`, `human-response`, `stdin-response`).
 #[derive(Clone, Debug)]
 pub struct EventRequest {
     pub owner_user_id: u64,
@@ -241,6 +241,10 @@ pub trait ExecutionHostPort: Send + Sync {
 pub const fn is_supported(operation: Operation) -> bool {
     matches!(
         operation,
-        Operation::Start | Operation::Steer | Operation::Abort
+        Operation::Start
+            | Operation::Steer
+            | Operation::Abort
+            | Operation::BackgroundCommand
+            | Operation::Event
     )
 }

@@ -740,8 +740,11 @@ pub fn paginate_deliverables(
 mod tests {
     use super::*;
 
+    const TASK_KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TASK_KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
     #[test]
-    fn report_item_and_cursor_work() {
+    fn report_item_receipts_artifact_and_completion_project_fields_and_translations() {
         let turn = json!({
             "turnId": "t1",
             "conversationId": "c1",
@@ -749,12 +752,254 @@ mod tests {
             "kind": "coordinator_report.delivery",
             "actor": "assistant",
             "createdAt": 100,
-            "projection": {"content": "Title\n\nBody text"}
+            "projection": {
+                "content": "Title\n\nBody text",
+                "translatedContent": "标题\n\n正文"
+            }
         });
         let item = report_item(&turn, "/p", &[], &[], &["delivery".to_owned()], 120, 400);
         assert_eq!(item["id"], "report:t1");
         assert_eq!(item["reportKind"], "delivery");
         assert_eq!(item["title"], "Title");
         assert_eq!(item["summary"], "Body text");
+        assert_eq!(
+            item["translation"],
+            json!({"title": "标题", "summary": "正文"})
+        );
+
+        // User-actor turns are never classified as coordinator report kinds.
+        let user_turn = json!({"kind": "coordinator_report.delivery", "actor": "user"});
+        assert_eq!(report_kind(&user_turn, &["delivery".to_owned()]), "");
+
+        // report_receipts parses both tool_use segments (stringified JSON) and toolRounds (object), filtering bad entries.
+        let projection = json!({
+            "segments": [{
+                "type": "tool_use",
+                "name": "report_to_user",
+                "result": {
+                    "content": serde_json::to_string(&json!({
+                        "turnId": "t1",
+                        "files": [
+                            {"artifactId": "art-1", "filename": "slides.pptx", "kind": "deck", "sizeBytes": 123},
+                            {"artifactId": "art-bad", "filename": "x.bin", "kind": "invalid"}
+                        ],
+                        "tasks": [
+                            {"key": TASK_KEY_A, "title": "Task A"},
+                            {"key": "not-32-hex", "title": "Bad"},
+                            {"key": TASK_KEY_B, "title": "   "}
+                        ]
+                    })).unwrap()
+                }
+            }],
+            "toolRounds": [{
+                "toolName": "report_to_user",
+                "toolContent": {"turnId": "t2", "files": [], "tasks": [{"key": TASK_KEY_B, "title": "Task B"}]}
+            }]
+        });
+        let receipts = report_receipts(&projection);
+        assert_eq!(receipts["t1"]["files"].as_array().unwrap().len(), 1);
+        assert_eq!(receipts["t1"]["files"][0]["artifactId"], "art-1");
+        assert_eq!(
+            receipts["t1"]["tasks"],
+            json!([{"key": TASK_KEY_A, "title": "Task A"}])
+        );
+        assert_eq!(
+            receipts["t2"]["tasks"],
+            json!([{"key": TASK_KEY_B, "title": "Task B"}])
+        );
+
+        // artifact_item classifies deck vs file vs document and ignores non-deliverable sources.
+        let src = source_ref("c1", &turn);
+        let deck = artifact_item(
+            &json!({"id": "a1", "source": "response_file", "meta": {"responseFile": {"filename": "Q4.PPTX"}}, "created_at": 50}),
+            "/p",
+            &src,
+            100,
+        )
+        .unwrap();
+        assert_eq!(deck["kind"], "deck");
+        assert_eq!(deck["title"], "Q4.PPTX");
+        let doc = artifact_item(
+            &json!({"id": "a2", "source": "longform-report", "title": "Spec", "format": "markdown", "created_at": 60}),
+            "/p",
+            &src,
+            100,
+        )
+        .unwrap();
+        assert_eq!(doc["kind"], "document");
+        assert!(
+            artifact_item(&json!({"id": "a3", "source": "scratch"}), "/p", &src, 100).is_none()
+        );
+
+        // scan_turn_projection walks nested objects & arrays.
+        let mut aids = Vec::new();
+        let mut texts = Vec::new();
+        scan_turn_projection(
+            &json!({"a": {"artifactId": "art-9", "text": "hello"}, "list": ["world"]}),
+            &mut aids,
+            &mut texts,
+        );
+        assert_eq!(aids, vec!["art-9".to_owned()]);
+        assert_eq!(texts, vec!["hello".to_owned(), "world".to_owned()]);
+
+        // completion_item maps progress and translations.
+        let comp = completion_item(
+            &json!({
+                "key": TASK_KEY_B,
+                "title": "Task B",
+                "progress": "Shipped B",
+                "completedAt": 250,
+                "translation": {"texts": [{"source": "Shipped B", "text": "已发布B"}]}
+            }),
+            "/p",
+            100,
+            200,
+        );
+        assert_eq!(comp["id"], format!("completion:{TASK_KEY_B}"));
+        assert_eq!(comp["title"], "Shipped B");
+        assert_eq!(
+            comp["translation"],
+            json!({"title": "已发布B", "summary": "已发布B"})
+        );
+    }
+
+    #[test]
+    fn validate_finalize_summarize_and_paginate_deliverables_end_to_end() {
+        // Query validation accepts null, "other", valid 32-hex key & cursor; refuses invalid ones.
+        assert_eq!(
+            validate_deliverables_query(&Value::Null, &Value::Null),
+            Ok(None)
+        );
+        assert_eq!(
+            validate_deliverables_query(&json!("other"), &json!("500:0123456789abcdef")),
+            Ok(Some((-500, "0123456789abcdef".to_owned())))
+        );
+        assert_eq!(
+            validate_deliverables_query(&json!("bad-key"), &Value::Null),
+            Err(RpcError::value("Invalid deliverables task filter"))
+        );
+        assert_eq!(
+            validate_deliverables_query(&json!(TASK_KEY_A), &json!("not-a-cursor")),
+            Err(RpcError::value("Invalid deliverables cursor"))
+        );
+        assert_eq!(
+            validate_deliverables_query(&json!(TASK_KEY_A), &json!(123)),
+            Err(RpcError::value("Invalid deliverables cursor"))
+        );
+
+        let report = report_item(
+            &json!({
+                "turnId": "t1",
+                "conversationId": "c1",
+                "kind": "coordinator_report.delivery",
+                "actor": "assistant",
+                "createdAt": 300,
+                "projection": {"content": "Delivered A\n\nAll green"}
+            }),
+            "/repo",
+            &[],
+            &[],
+            &["delivery".to_owned()],
+            120,
+            400,
+        );
+        let mut receipts = Map::new();
+        receipts.insert(
+            "t1".to_owned(),
+            json!({
+                "files": [{"artifactId": "art-attached", "filename": "out.pdf", "kind": "file"}],
+                "tasks": [{"key": TASK_KEY_A, "title": "Task A"}]
+            }),
+        );
+        let mut links = Map::new();
+        links.insert(
+            "t1".to_owned(),
+            json!([{"key": TASK_KEY_A, "title": "Task A"}]), // duplicate must not be doubled
+        );
+        let board_tasks = vec![
+            json!({"key": TASK_KEY_A, "title": "Task A", "status": "completed", "onBoard": true}),
+            json!({
+                "key": TASK_KEY_B,
+                "title": "Task B",
+                "status": "completed",
+                "completedAt": 200,
+                "onBoard": false,
+                "dropped": false
+            }),
+        ];
+        let artifacts = vec![
+            json!({"id": "art-attached", "source": "response_file", "title": "out.pdf", "created_at": 300}),
+            json!({"id": "art-standalone", "source": "rich_response", "title": "Notes", "created_at": 100}),
+        ];
+        let finalized = finalize_deliverables_projection(
+            "c1",
+            "/repo",
+            vec![report],
+            &receipts,
+            &links,
+            &board_tasks,
+            &artifacts,
+            &Map::new(),
+            120,
+            400,
+        );
+        // Expected items sorted desc by createdAt: report:t1 (300), completion:B (200), artifact:art-standalone (100).
+        // Task A already had a delivery report so no duplicate completion:A; art-attached is attached so not standalone.
+        let ids: Vec<&str> = finalized
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "report:t1",
+                &format!("completion:{TASK_KEY_B}"),
+                "artifact:art-standalone"
+            ]
+        );
+        assert_eq!(finalized[0]["tasks"].as_array().unwrap().len(), 1);
+
+        // Paginate with page_size=2 and advance with returned cursor.
+        let page1 = paginate_deliverables(
+            "c1",
+            "/repo",
+            finalized.clone(),
+            &board_tasks,
+            None,
+            None,
+            2,
+        );
+        assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page1["otherCount"], 1);
+        assert_eq!(page1["tasks"].as_array().unwrap().len(), 2);
+        let cursor_str = page1["nextCursor"].as_str().unwrap();
+        let after = validate_deliverables_query(&Value::Null, &json!(cursor_str))
+            .unwrap()
+            .unwrap();
+        let page2 = paginate_deliverables(
+            "c1",
+            "/repo",
+            finalized.clone(),
+            &board_tasks,
+            None,
+            Some(after),
+            2,
+        );
+        assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["items"][0]["id"], "artifact:art-standalone");
+        assert!(page2["nextCursor"].is_null());
+
+        // Filter by "other" returns only unlinked items.
+        let other_page = paginate_deliverables(
+            "c1",
+            "/repo",
+            finalized,
+            &board_tasks,
+            Some(OTHER_TASKS),
+            None,
+            10,
+        );
+        assert_eq!(other_page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(other_page["items"][0]["id"], "artifact:art-standalone");
     }
 }

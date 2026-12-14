@@ -1,6 +1,8 @@
 /** One demand-scoped WorkUnit observer/poller. Mounted cards share requests; server snapshots alone settle work.
  * Entries die with their last DOM owner. In-flight receipts are fenced by entry and authenticated-owner identity.
  */
+import '../../../styles/application/09-workunit.css';
+import '../../../styles/application/09-workunit-outline.css';
 import { createLifecycleScope, type LifecycleScope } from '../../../lifecycle';
 import { createWorkUnitView } from './view';
 import { renderWorkUnitShell } from './shell';

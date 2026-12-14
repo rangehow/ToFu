@@ -48,18 +48,15 @@ object ExecChecks {
     const val PROOT_VERSION = "proot-version"
     const val PROOT_TRUE = "proot-true"
     const val PROOT_SH = "proot-sh"
-    const val PROOT_PYTHON = "proot-python"
     const val PROOT_GIT = "proot-git"
     const val DIRECT_EXEC = "direct-exec"
-    val UNDER_PROOT_IDS = setOf(PROOT_TRUE, PROOT_SH, PROOT_PYTHON, PROOT_GIT)
+    val UNDER_PROOT_IDS = setOf(PROOT_TRUE, PROOT_SH, PROOT_GIT)
 
     const val DENIED = "denied"
     const val PERMITTED = "permitted"
     const val PERMITTED_INTERPRETER_MISSING = "permitted_interpreter_missing"
     const val ERROR = "error"
 
-    /** The payload's interpreter: python-build-standalone under `python/` (android/runtime/README.md, payload layout). */
-    const val PAYLOAD_PYTHON = "${GuestPaths.PAYLOAD}/python/bin/python3"
     /** The userland's git (runtime contract: Ubuntu 24.04 arm64 with git). */
     const val ROOTFS_GIT = "/usr/bin/git"
     const val DIRECT_EXEC_TARGET = "usr/bin/true"
@@ -110,9 +107,6 @@ object ExecChecks {
         val checks = listOf(
             Spec(PROOT_TRUE, listOf("/bin/true"), "exit 0") { it.exitStatus == 0 },
             Spec(PROOT_SH, listOf("/bin/sh", "-c", "echo ok"), "exit 0 and stdout ok") { it.exitStatus == 0 && it.stdout.trim() == "ok" },
-            Spec(PROOT_PYTHON, listOf(PAYLOAD_PYTHON, "-V"), "exit 0 and stdout Python 3.x", needsPayload = true) {
-                it.exitStatus == 0 && it.stdout.trim().startsWith("Python 3")
-            },
             Spec(PROOT_GIT, listOf(ROOTFS_GIT, "--version"), "exit 0 and stdout git version …") {
                 it.exitStatus == 0 && it.stdout.trim().startsWith("git version")
             },

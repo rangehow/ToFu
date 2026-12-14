@@ -11,7 +11,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::canonical::{normalize_text_blocks, Error, Result, Unsupported};
-use crate::pyjson::{compact, dumps_spaced, public_fields, py_blank, py_lstrip, truthy};
+use crate::pyjson::{compact, compact_string, py_blank, py_lstrip, truthy};
 use crate::reasoning::{native_reasoning_effort, resolve_wire_effort};
 use crate::route::{
     add_cache_breakpoints, gateway_trait, honors_cache_markers, is_claude, merge_affinity_headers,
@@ -98,11 +98,22 @@ fn all_plain_text(content: &[Value]) -> bool {
         })
 }
 
-fn to_chat(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
-    let messages = body["messages"].as_array().expect("canonical messages");
-    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-    let preserve_text_parts = honors_cache_markers(model, route.inference_profile, "openai");
-    let mut projected = public_fields(body);
+fn to_chat(body: Msg, route: &RouteSpec<'_>) -> Result<Msg> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let preserve_text_parts = honors_cache_markers(&model, route.inference_profile, "openai");
+    let prompt_cache_key = body
+        .get("_prompt_cache_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut projected: Msg = body
+        .into_iter()
+        .filter(|(k, _)| !k.starts_with('_'))
+        .collect();
     // OpenAI Responses-style `allowed_tools` tool_choice is rejected by many
     // OpenAI-compatible Chat Completions gateways; omit it cleanly on Chat wire
     // while keeping soft-revocation + `<tool_catalog_delta>` active.
@@ -115,31 +126,28 @@ fn to_chat(body: &Msg, route: &RouteSpec<'_>) -> Result<Msg> {
         projected.shift_remove("tool_choice");
     }
     if !projected.contains_key("prompt_cache_key") {
-        if let Some(key) = body
-            .get("_prompt_cache_key")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            projected.insert("prompt_cache_key".to_owned(), json!(key));
+        if let Some(key) = prompt_cache_key {
+            projected.insert("prompt_cache_key".to_owned(), Value::String(key));
         }
     }
-    let wire: Vec<Value> = messages
-        .iter()
-        .map(|message| {
-            let mut clean = public_fields(message.as_object().expect("canonical message"));
-            if let Some(Value::Array(parts)) = clean.get("content") {
-                if !preserve_text_parts && all_plain_text(parts) {
-                    let joined: String = parts
-                        .iter()
-                        .map(|part| part["text"].as_str().unwrap_or(""))
-                        .collect();
-                    clean.insert("content".to_owned(), Value::String(joined));
+    if let Some(Value::Array(messages)) = projected.get_mut("messages") {
+        for message in messages.iter_mut() {
+            if let Value::Object(clean) = message {
+                clean.retain(|key, _| !key.starts_with('_'));
+                if !preserve_text_parts {
+                    if let Some(Value::Array(parts)) = clean.get("content") {
+                        if all_plain_text(parts) {
+                            let joined: String = parts
+                                .iter()
+                                .map(|part| part["text"].as_str().unwrap_or(""))
+                                .collect();
+                            clean.insert("content".to_owned(), Value::String(joined));
+                        }
+                    }
                 }
             }
-            Value::Object(clean)
-        })
-        .collect();
-    projected.insert("messages".to_owned(), Value::Array(wire));
+        }
+    }
     Ok(projected)
 }
 
@@ -388,8 +396,7 @@ fn convert_responses_tool_choice(choice: &Value) -> Result<Value> {
     Ok(choice.clone())
 }
 
-fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
-    let messages = body["messages"].as_array().expect("canonical messages");
+fn to_anthropic(mut body: Msg, owned_images: bool) -> Result<Msg> {
     for key in [
         "parallel_tool_calls",
         "response_format",
@@ -400,20 +407,25 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
             return unsupported(key);
         }
     }
+    let messages = match body.shift_remove("messages") {
+        Some(Value::Array(messages)) => messages,
+        _ => panic!("canonical messages"),
+    };
     let mut out = Msg::new();
     out.insert(
         "model".to_owned(),
-        body.get("model").cloned().unwrap_or(json!("")),
+        body.shift_remove("model").unwrap_or_else(|| json!("")),
     );
     out.insert(
         "max_tokens".to_owned(),
-        body.get("max_tokens").cloned().unwrap_or(json!(4096)),
+        body.shift_remove("max_tokens")
+            .unwrap_or_else(|| json!(4096)),
     );
     if truthy(body.get("stream")) {
         out.insert("stream".to_owned(), json!(true));
     }
-    if let Some(choice) = body.get("tool_choice") {
-        if let Some(converted) = convert_anthropic_tool_choice(choice) {
+    if let Some(choice) = body.shift_remove("tool_choice") {
+        if let Some(converted) = convert_anthropic_tool_choice(&choice) {
             out.insert("tool_choice".to_owned(), converted);
         }
     }
@@ -424,44 +436,54 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
         "stop_sequences",
         "thinking",
     ] {
-        if let Some(value) = body.get(key) {
-            out.insert(key.to_owned(), value.clone());
+        if let Some(value) = body.shift_remove(key) {
+            out.insert(key.to_owned(), value);
         }
     }
     // Messages carries both effort spellings as `output_config.effort`.
-    if let Some(effort) = body.get("effort").or_else(|| body.get("reasoning_effort")) {
+    if let Some(effort) = body
+        .shift_remove("effort")
+        .or_else(|| body.shift_remove("reasoning_effort"))
+    {
         out.insert("output_config".to_owned(), json!({"effort": effort}));
     }
-    if let Some(Value::Array(tools)) = body.get("tools") {
-        let mut converted = Vec::new();
+    if let Some(Value::Array(tools)) = body.shift_remove("tools") {
+        let mut converted = Vec::with_capacity(tools.len());
         for tool in tools {
-            let Some(function) = tool.get("function").filter(|f| truthy(Some(f))) else {
+            let Value::Object(mut tool_map) = tool else {
+                continue;
+            };
+            let Some(Value::Object(mut function)) = tool_map
+                .shift_remove("function")
+                .filter(|f| truthy(Some(f)))
+            else {
                 continue;
             };
             let mut at = Msg::new();
             at.insert(
                 "name".to_owned(),
-                function.get("name").cloned().unwrap_or(json!("")),
+                function.shift_remove("name").unwrap_or_else(|| json!("")),
             );
             at.insert(
                 "description".to_owned(),
-                function.get("description").cloned().unwrap_or(json!("")),
+                function
+                    .shift_remove("description")
+                    .unwrap_or_else(|| json!("")),
             );
             at.insert(
                 "input_schema".to_owned(),
                 function
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or(json!({"type": "object", "properties": {}})),
+                    .shift_remove("parameters")
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
             );
-            if let Some(strict) = function.get("strict") {
-                at.insert("strict".to_owned(), strict.clone());
+            if let Some(strict) = function.shift_remove("strict") {
+                at.insert("strict".to_owned(), strict);
             }
-            if truthy(function.get("cache_control")) {
-                at.insert(
-                    "cache_control".to_owned(),
-                    function["cache_control"].clone(),
-                );
+            if let Some(cc) = function
+                .shift_remove("cache_control")
+                .filter(|v| truthy(Some(v)))
+            {
+                at.insert("cache_control".to_owned(), cc);
             }
             converted.push(Value::Object(at));
         }
@@ -471,13 +493,20 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
     }
     let mut system: Vec<Value> = Vec::new();
     // Each entry is a message, or a tool-result batch still being filled.
-    let mut wire: Vec<(Value, bool)> = Vec::new();
+    let mut wire: Vec<(Value, bool)> = Vec::with_capacity(messages.len());
     for message in messages {
-        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = message.get("content");
-        match role {
+        let Value::Object(mut msg_map) = message else {
+            continue;
+        };
+        let role = msg_map
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let content = msg_map.shift_remove("content");
+        match role.as_str() {
             "system" | "developer" => {
-                let blocks = match content {
+                let blocks = match content.as_ref() {
                     Some(value) if truthy(Some(value)) => {
                         anthropic_content_blocks(Some(value), false)?
                     }
@@ -486,11 +515,11 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
                 system.extend(blocks);
             }
             "tool" => {
-                let marker = block_cache_control(content);
+                let marker = block_cache_control(content.as_ref());
                 let tool_content = match content {
-                    Some(Value::String(text)) => json!(text),
+                    Some(Value::String(text)) => Value::String(text),
                     other => {
-                        let mut blocks = anthropic_content_blocks(other, false)?;
+                        let mut blocks = anthropic_content_blocks(other.as_ref(), false)?;
                         if blocks.is_empty() {
                             json!("")
                         } else {
@@ -503,7 +532,7 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
                 };
                 let mut block = json!({
                     "type": "tool_result",
-                    "tool_use_id": message.get("tool_call_id").cloned().unwrap_or(json!("")),
+                    "tool_use_id": msg_map.shift_remove("tool_call_id").unwrap_or_else(|| json!("")),
                     "content": tool_content,
                 });
                 if let Some(marker) = marker {
@@ -515,21 +544,27 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
                 }
             }
             "assistant" => {
-                let marker =
-                    block_cache_control(content).or_else(|| message.get("cache_control").cloned());
-                let text = match content {
-                    Some(value) if truthy(Some(value)) => value.clone(),
-                    _ => json!(""),
-                };
+                let marker = block_cache_control(content.as_ref())
+                    .or_else(|| msg_map.shift_remove("cache_control"));
+                let text = content
+                    .filter(|v| truthy(Some(v)))
+                    .unwrap_or_else(|| json!(""));
                 let mut blocks = anthropic_content_blocks(Some(&text), false)?;
-                if let Some(Value::Array(calls)) = message.get("tool_calls") {
+                if let Some(Value::Array(calls)) = msg_map.shift_remove("tool_calls") {
                     for call in calls {
-                        let function = call.get("function").cloned().unwrap_or(json!({}));
+                        let Value::Object(mut call_map) = call else {
+                            continue;
+                        };
+                        let mut function = match call_map.shift_remove("function") {
+                            Some(Value::Object(f)) => f,
+                            _ => Msg::new(),
+                        };
+                        let input = object_arguments(function.get("arguments"))?;
                         blocks.push(json!({
                             "type": "tool_use",
-                            "id": call.get("id").filter(|id| truthy(Some(id))).cloned().unwrap_or(json!("")),
-                            "name": function.get("name").cloned().unwrap_or(json!("")),
-                            "input": object_arguments(Some(function.get("arguments").unwrap_or(&json!("{}"))))?,
+                            "id": call_map.shift_remove("id").filter(|id| truthy(Some(id))).unwrap_or_else(|| json!("")),
+                            "name": function.shift_remove("name").unwrap_or_else(|| json!("")),
+                            "input": input,
                         }));
                     }
                 }
@@ -544,10 +579,9 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
                 wire.push((json!({"role": "assistant", "content": blocks}), false));
             }
             "user" => {
-                let text = match content {
-                    Some(value) if truthy(Some(value)) => value.clone(),
-                    _ => json!(""),
-                };
+                let text = content
+                    .filter(|v| truthy(Some(v)))
+                    .unwrap_or_else(|| json!(""));
                 let mut blocks = anthropic_content_blocks(Some(&text), owned_images)?;
                 if blocks.is_empty() {
                     blocks.push(json!({"type": "text", "text": "[empty message]"}));
@@ -559,10 +593,13 @@ fn to_anthropic(body: &Msg, owned_images: bool) -> Result<Msg> {
     }
     if !system.is_empty() {
         if system.len() == 1 && !truthy(system[0].get("cache_control")) {
-            out.insert(
-                "system".to_owned(),
-                system[0].get("text").cloned().unwrap_or(json!("")),
-            );
+            let text = match system.into_iter().next() {
+                Some(Value::Object(mut block)) => {
+                    block.shift_remove("text").unwrap_or_else(|| json!(""))
+                }
+                _ => json!(""),
+            };
+            out.insert("system".to_owned(), text);
         } else {
             out.insert("system".to_owned(), Value::Array(system));
         }
@@ -636,9 +673,38 @@ fn is_codex_responses_route(route: &RouteSpec<'_>) -> bool {
         == Some("codex")
 }
 
-fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result<Msg> {
-    let messages = body["messages"].as_array().expect("canonical messages");
-    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+fn responses_prompt_cache_retention<'a>(
+    body: &'a Msg,
+    route: &'a RouteSpec<'_>,
+) -> Option<&'a str> {
+    if let Some(retention) = route
+        .inference_profile
+        .and_then(|p| p.pointer("/responses/prompt_cache_retention"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(retention);
+    }
+    if route
+        .inference_profile
+        .and_then(|p| p.pointer("/features/prompt_cache_retention_24h"))
+        .and_then(Value::as_str)
+        == Some("supported")
+    {
+        return Some("24h");
+    }
+    body.get("prompt_cache_retention")
+        .or_else(|| body.get("_prompt_cache_retention"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result<Msg> {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     let is_codex = is_codex_responses_route(route);
     // Without a selected route, the GPT-5.6 family opens stateful legacy
     // gates (prompt-cache key, breakpoints, compaction) this port lacks.
@@ -663,44 +729,57 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
             return unsupported(key);
         }
     }
+    let effort = responses_effort(&body, route)?;
+    let retention = responses_prompt_cache_retention(&body, route).map(str::to_owned);
+    let messages = match body.shift_remove("messages") {
+        Some(Value::Array(messages)) => messages,
+        _ => panic!("canonical messages"),
+    };
     let mut out = Msg::new();
     out.insert(
         "model".to_owned(),
-        body.get("model").cloned().unwrap_or(json!("")),
+        body.shift_remove("model").unwrap_or_else(|| json!("")),
     );
     out.insert("store".to_owned(), json!(false));
     out.insert("stream".to_owned(), json!(true));
     out.insert("parallel_tool_calls".to_owned(), json!(true));
     if let Some(key) = body
-        .get("prompt_cache_key")
-        .or_else(|| body.get("_prompt_cache_key"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .shift_remove("prompt_cache_key")
+        .or_else(|| body.shift_remove("_prompt_cache_key"))
+        .and_then(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s),
+            _ => None,
+        })
     {
-        out.insert("prompt_cache_key".to_owned(), json!(key));
+        out.insert("prompt_cache_key".to_owned(), Value::String(key));
     }
-    if let Some(choice) = body.get("tool_choice") {
+    if let Some(retention) = retention {
+        out.insert(
+            "prompt_cache_retention".to_owned(),
+            Value::String(retention),
+        );
+    }
+    if let Some(choice) = body.shift_remove("tool_choice") {
         out.insert(
             "tool_choice".to_owned(),
-            convert_responses_tool_choice(choice)?,
+            convert_responses_tool_choice(&choice)?,
         );
     }
     if !is_codex {
         for key in ["temperature", "top_p"] {
-            if let Some(value) = body.get(key) {
-                out.insert(key.to_owned(), value.clone());
+            if let Some(value) = body.shift_remove(key) {
+                out.insert(key.to_owned(), value);
             }
         }
-        if let Some(value) = body.get("max_tokens") {
-            out.insert("max_output_tokens".to_owned(), value.clone());
+        if let Some(value) = body.shift_remove("max_tokens") {
+            out.insert("max_output_tokens".to_owned(), value);
         }
     }
-    let effort = responses_effort(body, route)?;
     // A selected route declares no `responses_reasoning_summary` binding the
     // port accepts, and without one the generic face keeps omission.
     let mut reasoning = Msg::new();
     if let Some(effort) = effort.filter(|effort| !effort.is_empty()) {
-        reasoning.insert("effort".to_owned(), json!(effort));
+        reasoning.insert("effort".to_owned(), Value::String(effort));
     }
     if replay {
         reasoning.insert("context".to_owned(), json!("all_turns"));
@@ -711,12 +790,19 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
     if replay {
         out.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
     }
-    let mut input: Vec<Value> = Vec::new();
+    let mut input: Vec<Value> = Vec::with_capacity(messages.len());
     let mut codex_instructions: Vec<String> = Vec::new();
     for message in messages {
-        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = message.get("content");
-        if is_codex && matches!(role, "system" | "developer") {
+        let Value::Object(mut msg_map) = message else {
+            continue;
+        };
+        let role = msg_map
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let content = msg_map.shift_remove("content");
+        if is_codex && matches!(role.as_str(), "system" | "developer") {
             let text = match content {
                 Some(Value::String(s)) => s.trim().to_owned(),
                 Some(Value::Array(blocks)) => blocks
@@ -735,9 +821,12 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
         }
         let mut calls = Vec::new();
         if role == "assistant" {
-            if let Some(Value::Array(tool_calls)) = message.get("tool_calls") {
+            if let Some(Value::Array(tool_calls)) = msg_map.shift_remove("tool_calls") {
                 for call in tool_calls {
-                    if call
+                    let Value::Object(mut call_map) = call else {
+                        continue;
+                    };
+                    if call_map
                         .get("type")
                         .and_then(Value::as_str)
                         .unwrap_or("function")
@@ -745,19 +834,30 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
                     {
                         continue;
                     }
-                    let function = call.get("function").cloned().unwrap_or(json!({}));
-                    let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+                    let mut function = match call_map.shift_remove("function") {
+                        Some(Value::Object(f)) => f,
+                        _ => Msg::new(),
+                    };
+                    let name = function
+                        .shift_remove("name")
+                        .and_then(|v| match v {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
                     if name.chars().count() > 64 {
                         return unsupported("tool-name aliasing");
                     }
-                    let arguments = match function.get("arguments") {
-                        None => json!("{}"),
-                        Some(Value::String(text)) => json!(text),
-                        Some(other) => json!(dumps_spaced(&object_arguments(Some(other))?)),
+                    let arguments = match function.shift_remove("arguments") {
+                        None => Value::String("{}".to_owned()),
+                        Some(Value::String(text)) => Value::String(text),
+                        Some(other) => {
+                            Value::String(compact_string(&object_arguments(Some(&other))?))
+                        }
                     };
                     calls.push(json!({
                         "type": "function_call",
-                        "call_id": call.get("id").cloned().unwrap_or(json!("")),
+                        "call_id": call_map.shift_remove("id").unwrap_or_else(|| json!("")),
                         "name": name,
                         "arguments": arguments,
                     }));
@@ -765,7 +865,7 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
             }
         }
         if role == "tool" {
-            if let Some(Value::Array(blocks)) = content {
+            if let Some(Value::Array(ref blocks)) = content {
                 if blocks
                     .iter()
                     .any(|b| b.get("type").and_then(Value::as_str) == Some("image_url"))
@@ -774,18 +874,22 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
                 }
             }
             let output = match content {
-                Some(Value::String(text)) => json!(text),
-                None | Some(Value::Null) => json!(dumps_spaced(&json!(""))),
-                Some(other) => json!(dumps_spaced(other)),
+                Some(Value::String(text)) => Value::String(text),
+                None | Some(Value::Null) => Value::String(String::new()),
+                Some(other) => Value::String(compact_string(&other)),
             };
             input.push(json!({
                 "type": "function_call_output",
-                "call_id": message.get("tool_call_id").filter(|id| truthy(Some(id))).cloned().unwrap_or(json!("")),
+                "call_id": msg_map.shift_remove("tool_call_id").filter(|id| truthy(Some(id))).unwrap_or_else(|| json!("")),
                 "output": output,
             }));
             continue;
         }
-        let api_role = if role == "system" { "developer" } else { role };
+        let api_role = if role == "system" {
+            "developer"
+        } else {
+            role.as_str()
+        };
         let part_type = if role == "assistant" {
             "output_text"
         } else {
@@ -798,13 +902,17 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
             }
             Some(Value::Array(blocks)) => {
                 for block in blocks {
-                    match block.get("type").and_then(Value::as_str) {
+                    let Value::Object(mut block_map) = block else {
+                        continue;
+                    };
+                    match block_map.get("type").and_then(Value::as_str) {
                         Some("text") => parts.push(json!({
                             "type": part_type,
-                            "text": block.get("text").cloned().unwrap_or(json!("")),
+                            "text": block_map.shift_remove("text").unwrap_or_else(|| json!("")),
                         })),
                         Some("image_url") if role == "user" && owned_images => {
-                            parts.push(json!({"type":"input_image","image_url":owned_image_url(block.get("image_url"))?}));
+                            let url = owned_image_url(block_map.get("image_url"))?.to_owned();
+                            parts.push(json!({"type":"input_image","image_url":url}));
                         }
                         Some("image_url") if role == "user" => return unsupported("image input"),
                         _ => {}
@@ -821,37 +929,54 @@ fn to_responses(body: &Msg, route: &RouteSpec<'_>, owned_images: bool) -> Result
     if is_codex {
         out.insert(
             "instructions".to_owned(),
-            json!(codex_instructions.join("\n\n")),
+            Value::String(codex_instructions.join("\n\n")),
         );
     }
     out.insert("input".to_owned(), Value::Array(input));
-    if let Some(Value::Array(tools)) = body.get("tools").filter(|tools| truthy(Some(tools))) {
-        let mut converted = Vec::new();
+    if let Some(Value::Array(tools)) = body
+        .shift_remove("tools")
+        .filter(|tools| truthy(Some(tools)))
+    {
+        let mut converted = Vec::with_capacity(tools.len());
         for tool in tools {
-            if !tool.is_object() {
+            let Value::Object(mut tool_map) = tool else {
+                continue;
+            };
+            if tool_map.get("type").and_then(Value::as_str) != Some("function") {
+                converted.push(Value::Object(tool_map));
                 continue;
             }
-            if tool.get("type").and_then(Value::as_str) != Some("function") {
-                converted.push(tool.clone());
-                continue;
-            }
-            let function = tool.get("function").cloned().unwrap_or(json!({}));
-            let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+            let mut function = match tool_map.shift_remove("function") {
+                Some(Value::Object(f)) => f,
+                _ => Msg::new(),
+            };
+            let name = function
+                .shift_remove("name")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_default();
             if name.chars().count() > 64 {
                 return unsupported("tool-name aliasing");
             }
             let mut converted_tool = Msg::new();
             converted_tool.insert("type".to_owned(), json!("function"));
-            converted_tool.insert("name".to_owned(), json!(name));
-            if truthy(function.get("description")) {
-                converted_tool.insert("description".to_owned(), function["description"].clone());
+            converted_tool.insert("name".to_owned(), Value::String(name));
+            if let Some(desc) = function
+                .shift_remove("description")
+                .filter(|d| truthy(Some(d)))
+            {
+                converted_tool.insert("description".to_owned(), desc);
             }
-            if let Some(parameters) = function.get("parameters") {
-                converted_tool.insert("parameters".to_owned(), parameters.clone());
+            if let Some(parameters) = function.shift_remove("parameters") {
+                converted_tool.insert("parameters".to_owned(), parameters);
             }
             converted_tool.insert(
                 "strict".to_owned(),
-                function.get("strict").cloned().unwrap_or(json!(false)),
+                function
+                    .shift_remove("strict")
+                    .unwrap_or_else(|| json!(false)),
             );
             converted.push(Value::Object(converted_tool));
         }
@@ -1246,7 +1371,7 @@ fn prepare_scoped_with_hook(
     }
     add_cache_breakpoints(&mut body, route, protocol.name());
     let mut extra: Vec<(String, String)> = Vec::new();
-    if is_claude(&model) && route.extended_cache_ttl {
+    if protocol == Protocol::Anthropic && is_claude(&model) && route.extended_cache_ttl {
         extra.push((
             "anthropic-beta".to_owned(),
             "extended-cache-ttl-2025-04-11".to_owned(),
@@ -1262,7 +1387,7 @@ fn prepare_scoped_with_hook(
             ];
             headers.extend(extra);
             let url = tofu_core_utils::provider_endpoint::openai_chat(route.base_url);
-            (to_chat(&body, route)?, url, headers)
+            (to_chat(body, route)?, url, headers)
         }
         Protocol::Anthropic => {
             let url = if base.ends_with("/messages") {
@@ -1272,7 +1397,7 @@ fn prepare_scoped_with_hook(
             } else {
                 format!("{base}/v1/messages")
             };
-            let mut payload = to_anthropic(&body, owned_media)?;
+            let mut payload = to_anthropic(body, owned_media)?;
             apply_gateway_anthropic_shape(&mut payload, route);
             let mut headers = vec![
                 ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -1310,7 +1435,7 @@ fn prepare_scoped_with_hook(
             }
             headers.extend(extra);
             (
-                to_responses(&body, route, owned_media)?,
+                to_responses(body, route, owned_media)?,
                 format!("{base}/responses"),
                 headers,
             )
@@ -1472,5 +1597,78 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("x-codex-routing-hint") && v == "model=gpt-5.5"));
+    }
+
+    #[test]
+    fn extended_cache_ttl_beta_header_is_strictly_anthropic_protocol_only() {
+        let make_body = || -> Msg {
+            serde_json::from_value(json!({
+                "model": "claude-sonnet-4",
+                "max_tokens": 128,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+            }))
+            .unwrap()
+        };
+        let mut route = RouteSpec::plain("https://api.example.com/v1", "sk-test");
+        route.extended_cache_ttl = true;
+
+        let anthropic = prepare(make_body(), Protocol::Anthropic, &route).unwrap();
+        assert!(anthropic
+            .headers
+            .iter()
+            .any(|(k, v)| k == "anthropic-beta" && v == "extended-cache-ttl-2025-04-11"));
+        let anthropic_wire: Value = serde_json::from_slice(&anthropic.payload).unwrap();
+        assert!(anthropic_wire["tools"][0].get("cache_control").is_some());
+
+        let openai = prepare(make_body(), Protocol::OpenAi, &route).unwrap();
+        assert!(
+            !openai.headers.iter().any(|(k, _)| k == "anthropic-beta"),
+            "OpenAI wire must never send anthropic-beta header"
+        );
+        let openai_wire: Value = serde_json::from_slice(&openai.payload).unwrap();
+        assert!(
+            openai_wire["tools"][0]["function"]
+                .get("cache_control")
+                .is_none(),
+            "OpenAI wire must never stamp cache_control on tools[].function"
+        );
+    }
+
+    #[test]
+    fn responses_emits_compact_json_empty_null_output_and_declared_retention() {
+        let profile = json!({
+            "responses": {"prompt_cache_retention": "24h"}
+        });
+        let mut route = RouteSpec::plain("https://api.openai.com/v1", "sk-test");
+        route.inference_profile = Some(&profile);
+        let body: Msg = serde_json::from_value(json!({
+            "model": "gpt-5.4",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "check"},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": {"b": 2, "a": 1}}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": null},
+                {"role": "assistant", "tool_calls": [
+                    {"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": {"x": "y"}}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "ok"}]}
+            ]
+        }))
+        .unwrap();
+        let sealed = prepare(body, Protocol::Responses, &route).unwrap();
+        let wire: Value = serde_json::from_slice(&sealed.payload).unwrap();
+        assert_eq!(wire["prompt_cache_retention"], "24h");
+        let items = wire["input"].as_array().unwrap();
+        assert_eq!(items[1]["type"], "function_call");
+        assert_eq!(items[1]["arguments"], "{\"b\":2,\"a\":1}");
+        assert_eq!(items[2]["type"], "function_call_output");
+        assert_eq!(items[2]["output"], "");
+        assert_eq!(items[4]["type"], "function_call_output");
+        assert_eq!(items[4]["output"], "[{\"type\":\"text\",\"text\":\"ok\"}]");
     }
 }

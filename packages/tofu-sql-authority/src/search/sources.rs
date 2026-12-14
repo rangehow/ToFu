@@ -73,7 +73,7 @@ fn public_fields(projection: &Value) -> OpResult<Value> {
     }
     let mut fields = Map::new();
     for key in FIELDS {
-        fields.insert(key.into(), Value::String(field_text(projection.get(key))));
+        fields.insert(key.into(), Value::String(field_text(projection.get(key)).into_owned()));
     }
     Ok(Value::Object(fields))
 }
@@ -210,6 +210,7 @@ pub fn history_page(session: &Session<'_>, owner: i64, conv: &str, cursor: &str)
     let mut reasons: BTreeMap<&'static str, i64> = BTreeMap::new();
     let mut used = 0i64;
     let mut remaining = true;
+    let mut cached_count: Option<(i64, String, i64)> = None;
     for _ in 0..8 {
         let (where_, params): (&str, Vec<SqlValue>) = if kind == 0 {
             (
@@ -223,25 +224,37 @@ pub fn history_page(session: &Session<'_>, owner: i64, conv: &str, cursor: &str)
                 params![owner, conv, source.as_str()].to_vec(),
             )
         };
-        let count_expr = "CASE WHEN json_type(messages_json)='array' THEN json_array_length(messages_json) ELSE -1 END";
-        let counted = (|| -> OpResult<i64> {
-            let count = one(session, &format!("SELECT {count_expr} AS n{where_}"), &params)?;
-            let n = match count {
-                Some(count) => count.get("n").as_int().ok_or_else(|| Failure::Internal("int(None)".into()))?,
-                None => 0,
-            };
-            if n < 0 {
-                return Err(value_error("malformed_source"));
+        let n = match &cached_count {
+            Some((cached_kind, cached_source, cached_n)) if *cached_kind == kind && cached_source == &source => {
+                *cached_n
             }
-            Ok(n)
-        })();
-        let n = match counted {
-            Ok(n) => n,
-            Err(failure) if value_error_reason(&failure).is_some() => {
-                *reasons.entry("malformed_source").or_default() += 1;
-                0
+            _ => {
+                let count_expr =
+                    "CASE WHEN json_type(messages_json)='array' THEN json_array_length(messages_json) ELSE -1 END";
+                let counted = (|| -> OpResult<i64> {
+                    let count = one(session, &format!("SELECT {count_expr} AS n{where_}"), &params)?;
+                    let n = match count {
+                        Some(count) => count.get("n").as_int().ok_or_else(|| Failure::Internal("int(None)".into()))?,
+                        None => 0,
+                    };
+                    if n < 0 {
+                        return Err(value_error("malformed_source"));
+                    }
+                    Ok(n)
+                })();
+                match counted {
+                    Ok(n) => {
+                        cached_count = Some((kind, source.clone(), n));
+                        n
+                    }
+                    Err(failure) if value_error_reason(&failure).is_some() => {
+                        *reasons.entry("malformed_source").or_default() += 1;
+                        cached_count = None;
+                        0
+                    }
+                    Err(failure) => return Err(failure),
+                }
             }
-            Err(failure) => return Err(failure),
         };
         if index >= n {
             let next_source = one(

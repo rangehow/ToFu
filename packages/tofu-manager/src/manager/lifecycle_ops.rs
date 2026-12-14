@@ -6,7 +6,6 @@ use super::{
 };
 use crate::certification;
 use crate::envpolicy::{self, Env};
-use crate::front_door::FrontDoorSpec;
 use crate::json::{Object, ObjectExt};
 use crate::lockstatus::port_accepts;
 use crate::mlog;
@@ -442,9 +441,6 @@ impl LifecycleManager {
             );
         }
         let (mut ok, killed, mut message) = self.terminate(s, &status);
-        if ok {
-            self.stop_front_door(s);
-        }
         if ok && !keep_desired_running {
             if let Err(error) = self.stop_resident_services(s) {
                 ok = false;
@@ -618,20 +614,6 @@ impl LifecycleManager {
                 );
             }
         };
-        if let Some(Err(error)) = FrontDoorSpec::from_env(
-            &self.project,
-            &self.source_root,
-            launch_port,
-            &composition.environment,
-        ) {
-            let mut s = self.lock();
-            return self.refuse_restart(
-                &mut s,
-                "validation",
-                &format!("front door configuration invalid: {error}"),
-                Object::new(),
-            );
-        }
         let operation = format!("manager {source} before shutdown");
         let preparation_started = Instant::now();
         self.record_restart_preparation("compiling", started);
@@ -1111,99 +1093,6 @@ impl LifecycleManager {
                 observed = "degraded".into();
             }
         }
-        let mut front_door_status: Option<Value> = None;
-        let mut front_door_error = String::new();
-        if s.front_door.is_some() || self.front_door_configured(s) {
-            let (fd_running, fd_pid, fd_listen, fd_upstream, fd_ready, fd_err) =
-                if let Some(child) = s.front_door.as_mut() {
-                    let alive = child.is_alive();
-                    let listen = child.spec.listen.to_string();
-                    let upstream = child.spec.upstream.clone();
-                    let pid = child.pid;
-                    if !alive {
-                        (
-                            false,
-                            Some(pid),
-                            listen,
-                            upstream,
-                            json!(false),
-                            format!("front door pid={pid} is not running"),
-                        )
-                    } else if probe_health {
-                        match child.probe() {
-                            Ok(_) => (
-                                true,
-                                Some(pid),
-                                listen,
-                                upstream,
-                                json!(true),
-                                String::new(),
-                            ),
-                            Err(err) => (
-                                true,
-                                Some(pid),
-                                listen,
-                                upstream,
-                                json!(false),
-                                format!("front door health probe failed: {err}"),
-                            ),
-                        }
-                    } else {
-                        (
-                            true,
-                            Some(pid),
-                            listen,
-                            upstream,
-                            Value::Null,
-                            String::new(),
-                        )
-                    }
-                } else {
-                    let env = self.current_front_door_env(s);
-                    let listen = env.get("TOFU_FRONT_LISTEN").cloned().unwrap_or_default();
-                    let upstream = env
-                        .get("TOFU_FRONT_UPSTREAM")
-                        .cloned()
-                        .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port(s)));
-                    let err = if desired == "running" {
-                        "front door is not running".to_owned()
-                    } else {
-                        String::new()
-                    };
-                    (
-                        false,
-                        None,
-                        listen,
-                        upstream,
-                        if probe_health {
-                            json!(false)
-                        } else {
-                            Value::Null
-                        },
-                        err,
-                    )
-                };
-            if probe_health && desired == "running" && !fd_err.is_empty() {
-                front_door_error = fd_err.clone();
-                ready = json!(false);
-                if last_error.is_empty() {
-                    last_error = fd_err.clone();
-                }
-                if !matches!(observed.as_str(), "conflict" | "stopping" | "crashloop") {
-                    observed = "degraded".into();
-                }
-            }
-            front_door_status = Some(json!({
-                "enabled": true,
-                "running": fd_running,
-                "pid": fd_pid,
-                "listen": fd_listen,
-                "upstream": fd_upstream,
-                "ready": fd_ready,
-                "error": fd_err,
-                "log": self.front_door_log.to_string_lossy(),
-            }));
-        }
         let pick = |record: &Object, keys: &[&str]| -> Value {
             let picked: Object = record
                 .iter()
@@ -1280,14 +1169,7 @@ impl LifecycleManager {
             )
             .status_projection(),
         });
-        let mut out = merge(low, obj(fields));
-        if let Some(fd) = front_door_status {
-            out.insert("frontDoor".into(), fd);
-        }
-        if !front_door_error.is_empty() && out.str_of("readinessError").is_empty() {
-            out.insert("readinessError".into(), json!(front_door_error));
-        }
-        out
+        merge(low, obj(fields))
     }
 }
 

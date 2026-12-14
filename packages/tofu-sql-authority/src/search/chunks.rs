@@ -1,6 +1,8 @@
 //! `turn_search_chunks`: search-only chunk extraction and the disposable
 //! trigram index; no authority writes.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::text::lower;
@@ -20,19 +22,31 @@ pub const CHUNK_SCHEMA: [&str; 2] = [
 pub const FIELDS: [&str; 4] = ["originalContent", "content", "translatedContent", "thinking"];
 
 /// `field_text(value)`: only public text parts.
-pub fn field_text(value: Option<&Value>) -> String {
+pub fn field_text(value: Option<&Value>) -> Cow<'_, str> {
     match value {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| match part {
-                Value::Object(map) if map.get("type") == Some(&Value::String("text".into())) => {
+        Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
+        Some(Value::Array(parts)) => {
+            let mut text_parts = parts.iter().filter_map(|part| match part {
+                Value::Object(map) if map.get("type").and_then(Value::as_str) == Some("text") => {
                     map.get("text").and_then(Value::as_str)
                 }
                 _ => None,
-            })
-            .collect(),
-        _ => String::new(),
+            });
+            let Some(first) = text_parts.next() else {
+                return Cow::Borrowed("");
+            };
+            let Some(second) = text_parts.next() else {
+                return Cow::Borrowed(first);
+            };
+            let mut out = String::with_capacity(first.len() + second.len());
+            out.push_str(first);
+            out.push_str(second);
+            for part in text_parts {
+                out.push_str(part);
+            }
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(""),
     }
 }
 
@@ -45,34 +59,66 @@ pub struct Chunk {
     pub folded: String,
 }
 
+const CHUNK_WINDOW_CHARS: usize = 4096;
+const CHUNK_STRIDE_CHARS: usize = 3584;
+
 /// `chunks(projection, actor)`.
 pub fn chunks(projection: &Value, actor: &str) -> Vec<Chunk> {
     let Value::Object(projection) = projection else { return Vec::new() };
-    let role = match projection.get("role") {
-        Some(Value::String(role)) if role == "user" || role == "assistant" => role.clone(),
+    let role: &str = match projection.get("role") {
+        Some(Value::String(role)) if role == "user" || role == "assistant" => role.as_str(),
         _ => {
             if matches!(actor, "human" | "critic" | "virtual_user" | "user") {
-                "user".into()
+                "user"
             } else {
-                "assistant".into()
+                "assistant"
             }
         }
     };
     let mut result = Vec::new();
     let mut index = 0i64;
     for field in FIELDS {
-        let value: Vec<char> = field_text(projection.get(field)).chars().collect();
-        let mut start = 0usize;
-        while start < value.len() {
-            let end = (start + 4096).min(value.len());
-            let text: String = value[start..end].iter().collect();
-            let folded = lower(&text);
-            result.push(Chunk { index, role: role.clone(), field, text, folded });
-            index += 1;
-            if start + 4096 >= value.len() {
-                break;
+        let raw = field_text(projection.get(field));
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.is_ascii() {
+            let mut start = 0usize;
+            while start < raw.len() {
+                let end = (start + CHUNK_WINDOW_CHARS).min(raw.len());
+                let slice = &raw[start..end];
+                let folded = slice.to_ascii_lowercase();
+                result.push(Chunk { index, role: role.to_owned(), field, text: slice.to_owned(), folded });
+                index += 1;
+                if start + CHUNK_WINDOW_CHARS >= raw.len() {
+                    break;
+                }
+                start += CHUNK_STRIDE_CHARS;
             }
-            start += 3584;
+        } else {
+            let mut start_byte = 0usize;
+            while start_byte < raw.len() {
+                let mut next_start_byte: Option<usize> = None;
+                let mut end_byte = raw.len();
+                let mut has_more = false;
+                for (count, (rel, _)) in raw[start_byte..].char_indices().enumerate() {
+                    if count == CHUNK_STRIDE_CHARS {
+                        next_start_byte = Some(start_byte + rel);
+                    } else if count == CHUNK_WINDOW_CHARS {
+                        end_byte = start_byte + rel;
+                        has_more = true;
+                        break;
+                    }
+                }
+                let slice = &raw[start_byte..end_byte];
+                let folded = lower(slice);
+                result.push(Chunk { index, role: role.to_owned(), field, text: slice.to_owned(), folded });
+                index += 1;
+                if !has_more {
+                    break;
+                }
+                start_byte = next_start_byte.expect("stride < window");
+            }
         }
     }
     result
@@ -113,4 +159,34 @@ pub fn install_fts(session: &Session<'_>) -> OpResult<()> {
         &[],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chunks_streaming_windows_match_char_reference() {
+        for len in [0usize, 1, 3584, 4095, 4096, 4097, 7680, 7681] {
+            for sample in ["A".repeat(len), "验".repeat(len)] {
+                let projection = json!({"role": "user", "content": sample});
+                let got = chunks(&projection, "human");
+                let chars: Vec<char> = sample.chars().collect();
+                let mut expected: Vec<String> = Vec::new();
+                let mut start = 0usize;
+                while start < chars.len() {
+                    let end = (start + 4096).min(chars.len());
+                    expected.push(chars[start..end].iter().collect());
+                    if start + 4096 >= chars.len() {
+                        break;
+                    }
+                    start += 3584;
+                }
+                let got_texts: Vec<&str> = got.iter().map(|c| c.text.as_str()).collect();
+                let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+                assert_eq!(got_texts, expected_refs, "mismatch at len={len}");
+            }
+        }
+    }
 }

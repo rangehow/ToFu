@@ -60,8 +60,23 @@ function roomSpaces(zone: ZoneLayout) {
 
 type Piece = { kind: DecorKind; x: number; y: number; w: number; h: number; variant: number };
 
+const roomFurnitureCache = new WeakMap<ZoneLayout, { sig: string; pieces: Piece[] }>();
+
+function zoneGeometrySignature(zone: ZoneLayout): string {
+  const desk = zone.lead.desk;
+  let sig = `${zone.key}|${zone.x}|${zone.y}|${zone.w}|${zone.h}|${desk.x}|${desk.y}|${desk.w}|${desk.h}`;
+  for (let i = 0; i < zone.pods.length; i += 1) {
+    const pod = zone.pods[i];
+    sig += `|${pod.x},${pod.y},${pod.w},${pod.h}`;
+  }
+  return sig;
+}
+
 /** The furniture a room has room for, placed by the room's own geometry and seeded by its key. */
 export function roomFurniture(zone: ZoneLayout): Piece[] {
+  const sig = zoneGeometrySignature(zone);
+  const cached = roomFurnitureCache.get(zone);
+  if (cached && cached.sig === sig) return cached.pieces;
   const seed = stableHash(zone.key);
   const space = roomSpaces(zone);
   const pieces: Piece[] = [];
@@ -97,6 +112,7 @@ export function roomFurniture(zone: ZoneLayout): Piece[] {
     pieces.push({ kind: 'plant', x: cx - 106, y: top - 6, w: 24, h: 32, variant: seed + 1 });
     pieces.push({ kind: 'plant', x: cx + 82, y: top - 6, w: 24, h: 32, variant: seed + 2 });
   }
+  roomFurnitureCache.set(zone, { sig, pieces });
   return pieces;
 }
 

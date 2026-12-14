@@ -13,7 +13,8 @@ mod reads;
 
 #[path = "agent_machine_tokens.generated.rs"]
 mod agent_machine_tokens;
-pub(crate) mod context_compiler;
+#[cfg(test)]
+pub(crate) use tofu_compaction::context_ledger::context_compiler;
 #[path = "../conversation_diagnostic.rs"]
 pub(crate) mod diagnostic;
 pub(crate) mod dispatchable_index;
@@ -21,8 +22,8 @@ pub(crate) mod dispatchable_index;
 mod effect_interruption;
 pub(crate) mod event_retirement;
 pub(crate) mod execution_frame;
-pub(crate) mod fallback_seal;
-pub(crate) mod l1_skeleton;
+#[cfg(test)]
+pub(crate) use tofu_compaction::context_ledger::l1_skeleton;
 pub(crate) mod ledger_ops;
 mod metadata_read;
 mod metadata_summary;
@@ -31,10 +32,11 @@ pub(crate) mod project_birth;
 pub(crate) mod projection_page;
 pub(crate) mod projection_residency;
 pub(crate) mod projection_slim;
-pub(crate) mod reconcile_watermarks;
+#[cfg(test)]
+pub(crate) use tofu_compaction::context_ledger::reconcile_watermarks;
 mod recovery_index;
 mod snapshot_phase;
-pub(crate) mod span_ledger;
+pub(crate) use tofu_compaction::context_ledger::span_ledger;
 mod sync_attempt_reference;
 mod text_tail;
 pub(crate) mod usage_projection;
@@ -623,8 +625,16 @@ mod lane_state_tests {
             empty_tail
         );
         // Garbage is rejected, never coerced.
-        assert!(decode_lane_state(b"\xff\x00", "bad").is_err());
-        assert!(decode_lane_state(&encoded[..encoded.len() - 1], "truncated").is_err());
+        assert_eq!(
+            decode_lane_state(b"\xff\x00", "bad").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            decode_lane_state(&encoded[..encoded.len() - 1], "truncated")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
 

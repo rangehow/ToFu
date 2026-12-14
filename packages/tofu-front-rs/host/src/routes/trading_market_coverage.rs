@@ -13,7 +13,7 @@ use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Number};
 use std::collections::{BTreeMap, BTreeSet};
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     TradingCoverageCount, TradingCoverageDates, TradingCoverageIntel, TradingCoveragePrice,
     TradingCoverageReport, TradingCoverageReportSource,
 };

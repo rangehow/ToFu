@@ -1061,3 +1061,686 @@ fn cancelled_result(session: &RuntimeSession) -> RuntimeTurnResult {
         metadata: BTreeMap::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval::ApprovalDecision;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(unix)]
+    fn write_mock_codex(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let script = dir.join(name);
+        let content = format!("#!/bin/sh\n{body}\n");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"tmp="$1.tmp.$$"; cat > "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$1""#,
+                "_",
+                script.to_str().expect("utf8 script path"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh to write mock codex script");
+        {
+            let mut stdin = child.stdin.take().expect("script writer stdin");
+            stdin
+                .write_all(content.as_bytes())
+                .expect("write mock codex script bytes");
+        }
+        let output = child.wait_with_output().expect("wait for script writer");
+        assert!(
+            output.status.success(),
+            "failed to materialize mock codex script {}: {}",
+            script.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        script
+    }
+
+    fn make_binding(
+        executable: &Path,
+        cwd: &Path,
+        options: BTreeMap<String, Value>,
+    ) -> RuntimeBinding {
+        RuntimeBinding {
+            runtime_instance_id: "codex-test".to_string(),
+            driver: DRIVER.to_string(),
+            environment_id: "local".to_string(),
+            executable: executable.to_string_lossy().into_owned(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            model_provider: "openai".to_string(),
+            options,
+        }
+    }
+
+    #[test]
+    fn constructor_capabilities_and_pure_helpers_enforce_contracts() {
+        let bad_driver = CodexRuntime::new(RuntimeBinding {
+            runtime_instance_id: "rt-1".into(),
+            driver: "acp".into(),
+            environment_id: "local".into(),
+            executable: String::new(),
+            cwd: String::new(),
+            model_provider: String::new(),
+            options: BTreeMap::new(),
+        });
+        assert_eq!(
+            bad_driver.err(),
+            Some(RuntimeError::invalid("expected codex_app_server driver"))
+        );
+
+        let caps_no_mcp = capabilities(false);
+        assert_eq!(caps_no_mcp.context_authority, ContextAuthority::External);
+        assert!(!caps_no_mcp.supports_model_round);
+        assert!(caps_no_mcp.supports_native_resume);
+        assert!(caps_no_mcp.supports_native_fork);
+        assert!(caps_no_mcp.supports_native_compaction);
+        assert!(caps_no_mcp.supports_steering);
+        assert!(!caps_no_mcp.supports_mcp);
+        assert!(capabilities(true).supports_mcp);
+
+        assert_eq!(
+            thread_id(&json!({"thread": {"id": "thr-9"}})),
+            Ok("thr-9".to_string())
+        );
+        assert_eq!(
+            thread_id(&json!({"thread": {"id": ""}})),
+            Err(RuntimeError::protocol("Codex did not return a thread id"))
+        );
+        assert_eq!(
+            thread_id(&json!({})),
+            Err(RuntimeError::protocol("Codex did not return a thread id"))
+        );
+
+        assert_eq!(
+            safe_error_code(
+                &json!({"error": {"codexErrorInfo": {"RateLimitExceeded": {"retryAfter": 5}}}})
+            ),
+            "RateLimitExceeded"
+        );
+        assert_eq!(
+            safe_error_code(&json!({"error": {"message": "secret"}})),
+            ""
+        );
+
+        assert_eq!(parse_usage(&json!({"tokenUsage": {"last": {}}})), None);
+        let usage = parse_usage(&json!({
+            "tokenUsage": {
+                "last": {
+                    "inputTokens": 100,
+                    "outputTokens": 25,
+                    "totalTokens": 125,
+                    "cachedInputTokens": 40,
+                    "reasoningOutputTokens": 10
+                }
+            }
+        }))
+        .expect("known usage");
+        assert_eq!(usage.input_tokens, Some(100));
+        assert_eq!(usage.output_tokens, Some(25));
+        assert_eq!(usage.total_tokens, Some(125));
+        assert_eq!(usage.cached_input_tokens, Some(40));
+        assert_eq!(usage.reasoning_output_tokens, Some(10));
+        assert_eq!(usage.source, "codex:thread/tokenUsage/updated:last");
+
+        // Verify item_event maps every known item type and falls back to Warning for unknown.
+        assert_eq!(
+            item_event(
+                &json!({"type": "agentMessage", "id": "i1", "text": "hi"}),
+                "t1",
+                1
+            )
+            .kind,
+            EventKind::AgentMessage
+        );
+        assert_eq!(
+            item_event(&json!({"type": "reasoning"}), "t1", 2).kind,
+            EventKind::Reasoning
+        );
+        let cmd_ev = item_event(
+            &json!({"type": "commandExecution", "id": "c1", "status": "completed", "exitCode": 0, "durationMs": 12}),
+            "t1",
+            3,
+        );
+        assert_eq!(cmd_ev.kind, EventKind::Command);
+        assert_eq!(cmd_ev.payload["exit_code"], json!(0));
+        assert_eq!(
+            item_event(
+                &json!({"type": "fileChange", "id": "f1", "status": "ok"}),
+                "t1",
+                4
+            )
+            .kind,
+            EventKind::FileChange
+        );
+        assert_eq!(
+            item_event(
+                &json!({"type": "mcpToolCall", "id": "m1", "status": "ok"}),
+                "t1",
+                5
+            )
+            .kind,
+            EventKind::ToolCall
+        );
+        assert_eq!(
+            item_event(
+                &json!({"type": "dynamicToolCall", "id": "d1", "status": "ok"}),
+                "t1",
+                6
+            )
+            .kind,
+            EventKind::ToolCall
+        );
+        assert_eq!(
+            item_event(&json!({"type": "plan"}), "t1", 7).kind,
+            EventKind::Plan
+        );
+        assert_eq!(
+            item_event(&json!({"type": "mystery"}), "t1", 8).kind,
+            EventKind::Warning
+        );
+    }
+
+    #[test]
+    fn probe_reports_missing_cli_and_invalid_cwd_and_sanitizes_child_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = CodexRuntime::new(make_binding(
+            &dir.path().join("no-such-codex"),
+            dir.path(),
+            BTreeMap::from([
+                ("home".into(), json!("/custom/home")),
+                ("codex_home".into(), json!("/custom/codex")),
+                ("env".into(), json!({"EXTRA_FLAG": "yes", "NUM": 5})),
+            ]),
+        ))
+        .unwrap();
+        let probe = missing.probe();
+        assert_eq!(probe.state, "missing_cli");
+        assert_eq!(probe.driver, DRIVER);
+        assert_eq!(probe.issue, "codex_command_missing");
+        assert!(probe.capabilities.is_none());
+
+        let env = missing.child_environment();
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/custom/home"));
+        assert_eq!(
+            env.get("CODEX_HOME").map(String::as_str),
+            Some("/custom/codex")
+        );
+        assert_eq!(env.get("EXTRA_FLAG").map(String::as_str), Some("yes"));
+        assert!(!env.contains_key("NUM"));
+        for secret in SECRET_ENV {
+            assert!(
+                !env.contains_key(*secret),
+                "secret env {secret} must never leak to child"
+            );
+        }
+
+        // Existing executable but nonexistent relative cwd fails with runtime_invalid_input.
+        let dummy = dir.path().join("dummy");
+        std::fs::write(&dummy, b"").unwrap();
+        let bad_cwd = CodexRuntime::new(make_binding(
+            &dummy,
+            Path::new("relative/missing/dir"),
+            BTreeMap::new(),
+        ))
+        .unwrap();
+        let cwd_probe = bad_cwd.probe();
+        assert_eq!(cwd_probe.state, "unavailable");
+        assert_eq!(cwd_probe.issue, "runtime_invalid_input");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_mock_app_server_lifecycle_streaming_resume_fork_steer_compact_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("requests.jsonl");
+        let script = write_mock_codex(
+            dir.path(),
+            "fake-codex-full.sh",
+            &format!(
+                r#"while IFS= read -r line; do
+    printf '%s\n' "$line" >> "{log}"
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"id":%s,"result":{{"userAgent":"mock-codex/2.0"}}}}\n' "$id"
+            ;;
+        *'"method":"initialized"'*)
+            ;;
+        *'"method":"model/list"'*)
+            printf '{{"id":%s,"result":{{"data":[{{"model":"gpt-5.4","displayName":"GPT 5.4","isDefault":true,"hidden":false}},{{"id":"gpt-5-mini","hidden":true}}]}}}}\n' "$id"
+            ;;
+        *'"method":"thread/start"'*)
+            printf '{{"id":%s,"result":{{"thread":{{"id":"thr-1"}},"model":"gpt-5.4","modelProvider":"openai"}}}}\n' "$id"
+            ;;
+        *'"method":"turn/start"'*)
+            case "$line" in
+                *'"text":"fail me"'*)
+                    printf '{{"id":%s,"result":{{"turn":{{"id":"turn-fail"}}}}}}\n' "$id"
+                    printf '{{"method":"error","params":{{"threadId":"thr-1","turnId":"turn-fail","willRetry":false,"error":{{"codexErrorInfo":{{"UpstreamError":{{}}}}}}}}}}\n'
+                    printf '{{"method":"turn/completed","params":{{"threadId":"thr-1","turnId":"turn-fail","turn":{{"id":"turn-fail","status":"failed","error":{{"message":"upstream boom"}}}}}}}}\n'
+                    ;;
+                *'"text":"interrupt me"'*)
+                    printf '{{"id":%s,"result":{{"turn":{{"id":"turn-int"}}}}}}\n' "$id"
+                    printf '{{"method":"turn/completed","params":{{"threadId":"thr-1","turnId":"turn-int","turn":{{"id":"turn-int","status":"interrupted"}}}}}}\n'
+                    ;;
+                *)
+                    printf '{{"id":%s,"result":{{"turn":{{"id":"turn-1"}}}}}}\n' "$id"
+                    # Stray notifications for another thread/turn must be ignored.
+                    printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-other","turnId":"turn-1","delta":"WRONG_THREAD"}}}}\n'
+                    printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-1","turnId":"turn-other","delta":"WRONG_TURN"}}}}\n'
+                    printf '{{"method":"turn/started","params":{{"threadId":"thr-1","turnId":"turn-1"}}}}\n'
+                    printf '{{"method":"item/started","params":{{"threadId":"thr-1","turnId":"turn-1","item":{{"type":"reasoning","id":"r1"}}}}}}\n'
+                    printf '{{"method":"item/completed","params":{{"threadId":"thr-1","turnId":"turn-1","item":{{"type":"commandExecution","id":"c1","status":"completed","exitCode":0,"durationMs":15}}}}}}\n'
+                    printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-1","turnId":"turn-1","delta":"Hello "}}}}\n'
+                    printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-1","turnId":"turn-1","delta":"Codex"}}}}\n'
+                    printf '{{"method":"thread/tokenUsage/updated","params":{{"threadId":"thr-1","turnId":"turn-1","tokenUsage":{{"last":{{"inputTokens":50,"outputTokens":12,"totalTokens":62}}}}}}}}\n'
+                    printf '{{"method":"thread/compacted","params":{{"threadId":"thr-1","turnId":"turn-1"}}}}\n'
+                    printf '{{"method":"warning","params":{{"threadId":"thr-1","turnId":"turn-1"}}}}\n'
+                    printf '{{"method":"item/completed","params":{{"threadId":"thr-1","turnId":"turn-1","item":{{"type":"agentMessage","id":"m1","text":"Hello Codex!"}}}}}}\n'
+                    printf '{{"method":"turn/completed","params":{{"threadId":"thr-1","turnId":"turn-1","turn":{{"id":"turn-1","status":"completed"}}}}}}\n'
+                    ;;
+            esac
+            ;;
+        *'"method":"thread/read"'*)
+            case "$line" in
+                *'"threadId":"thr-missing"'*)
+                    printf '{{"id":%s,"error":{{"code":-32004,"message":"not found"}}}}\n' "$id"
+                    ;;
+                *)
+                    printf '{{"id":%s,"result":{{"thread":{{"id":"thr-1"}}}}}}\n' "$id"
+                    ;;
+            esac
+            ;;
+        *'"method":"thread/resume"'*)
+            printf '{{"id":%s,"result":{{"thread":{{"id":"thr-1"}}}}}}\n' "$id"
+            ;;
+        *'"method":"thread/fork"'*)
+            printf '{{"id":%s,"result":{{"thread":{{"id":"thr-2"}}}}}}\n' "$id"
+            ;;
+        *'"method":"thread/compact/start"'*)
+            printf '{{"id":%s,"result":{{"started":true}}}}\n' "$id"
+            ;;
+        *'"method":"turn/steer"'*)
+            printf '{{"id":%s,"result":{{"accepted":true}}}}\n' "$id"
+            ;;
+        *'"method":"thread/list"'*)
+            printf '{{"id":%s,"result":{{"threads":[{{"id":"thr-1"}}]}}}}\n' "$id"
+            ;;
+        *'"method":"thread/unsubscribe"'*)
+            printf '{{"id":%s,"result":{{}}}}\n' "$id"
+            ;;
+    esac
+done"#,
+                log = log_file.display()
+            ),
+        );
+
+        let opts = BTreeMap::from([(
+            "mcp_servers".to_string(),
+            json!({"docs": {"command": "echo"}}),
+        )]);
+        let runtime = CodexRuntime::new(make_binding(&script, dir.path(), opts)).unwrap();
+        assert!(!runtime.is_process_running());
+        assert!(runtime.capabilities().supports_mcp);
+
+        let probe = runtime.probe();
+        assert_eq!(probe.state, "ready");
+        assert_eq!(probe.models.len(), 2);
+        assert_eq!(probe.models[0].id, "gpt-5.4");
+        assert_eq!(probe.models[0].name, "GPT 5.4");
+        assert!(probe.models[0].is_default);
+        assert_eq!(probe.models[1].id, "gpt-5-mini");
+        assert!(probe.models[1].hidden);
+        assert!(runtime.is_process_running());
+
+        let meta = BTreeMap::from([
+            ("ephemeral".into(), json!(true)),
+            ("model".into(), json!("gpt-5.4")),
+            ("system_prompt".into(), json!("Follow strict tests.")),
+        ]);
+        let session = runtime
+            .open_session("conv-1", dir.path().to_str().unwrap(), &meta)
+            .unwrap();
+        assert_eq!(session.external_session_id, "thr-1");
+        assert_eq!(session.generation, 1);
+
+        // Wrong runtime_instance_id session is refused before hitting transport.
+        let foreign = RuntimeSession {
+            runtime_instance_id: "other-rt".into(),
+            ..session.clone()
+        };
+        let req = TurnRequest {
+            text: "Say hello".into(),
+            model: "gpt-5.4".into(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "never".into(),
+            metadata: BTreeMap::new(),
+        };
+        assert_eq!(
+            runtime.run_turn(&foreign, &req, &mut |_| {}),
+            Err(RuntimeError::protocol(
+                "session belongs to another runtime instance"
+            ))
+        );
+
+        // Completed turn with rich event stream and cross-thread/turn filtering.
+        let mut events = Vec::new();
+        let res = runtime
+            .run_turn(&session, &req, &mut |ev| events.push(ev.clone()))
+            .unwrap();
+        assert_eq!(res.status, TurnStatus::Completed);
+        assert_eq!(res.turn_id, "turn-1");
+        assert_eq!(res.text, "Hello Codex!");
+        assert_eq!(res.usage.as_ref().and_then(|u| u.total_tokens), Some(62));
+        let kinds: Vec<EventKind> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                EventKind::TurnStarted,
+                EventKind::Reasoning,
+                EventKind::Command,
+                EventKind::AgentMessageDelta,
+                EventKind::AgentMessageDelta,
+                EventKind::Usage,
+                EventKind::Compaction,
+                EventKind::Warning,
+                EventKind::AgentMessage,
+                EventKind::TurnCompleted,
+            ]
+        );
+
+        // Failed turn surfaces error_code metadata and detail.
+        let fail_req = TurnRequest {
+            text: "fail me".into(),
+            ..req.clone()
+        };
+        let fail_res = runtime.run_turn(&session, &fail_req, &mut |_| {}).unwrap();
+        assert_eq!(fail_res.status, TurnStatus::Failed);
+        assert_eq!(fail_res.error, "Codex turn failed: upstream boom");
+        assert_eq!(
+            fail_res.metadata.get("error_code"),
+            Some(&json!("UpstreamError"))
+        );
+
+        // Interrupted turn maps to TurnStatus::Interrupted.
+        let int_req = TurnRequest {
+            text: "interrupt me".into(),
+            ..req.clone()
+        };
+        let int_res = runtime.run_turn(&session, &int_req, &mut |_| {}).unwrap();
+        assert_eq!(int_res.status, TurnStatus::Interrupted);
+
+        // Resume existing thread vs missing thread.
+        let resumed = runtime.resume(&session).unwrap();
+        assert_eq!(resumed.external_session_id, "thr-1");
+        let missing_session = RuntimeSession {
+            external_session_id: "thr-missing".into(),
+            ..session.clone()
+        };
+        assert_eq!(
+            runtime.resume(&missing_session),
+            Err(RuntimeError::unavailable("codex_thread_missing"))
+        );
+
+        // Fork increments generation; compact/steer/list/close_session work.
+        let forked = runtime.fork(&session).unwrap();
+        assert_eq!(forked.external_session_id, "thr-2");
+        assert_eq!(forked.generation, 2);
+        assert_eq!(runtime.compact(&session), Ok(true));
+        assert_eq!(
+            runtime.steer(&session, "turn-1", "   "),
+            Err(RuntimeError::invalid("steer text must be non-empty"))
+        );
+        assert_eq!(
+            runtime.steer(&session, "turn-1", "focus on tests"),
+            Ok(json!({"accepted": true}))
+        );
+        assert_eq!(
+            runtime.list_sessions(json!({})),
+            Ok(json!({"threads": [{"id": "thr-1"}]}))
+        );
+        assert_eq!(runtime.close_session(&session), Ok(()));
+        runtime.close();
+        assert!(!runtime.is_process_running());
+
+        // Verify wire requests carried developerInstructions and mcp_servers.
+        let recorded = std::fs::read_to_string(&log_file).unwrap();
+        assert!(recorded.contains("\"developerInstructions\":\"Follow strict tests.\""));
+        assert!(recorded.contains("\"mcp_servers\""));
+        assert!(recorded.contains("\"method\":\"thread/unsubscribe\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approval_forwarding_cancellation_malformed_refusal_and_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Approval forwarding: server sends item/commandExecution/requestApproval & applyPatchApproval.
+        let approval_script = write_mock_codex(
+            dir.path(),
+            "fake-codex-approval.sh",
+            r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"id":%s,"result":{"userAgent":"mock"}}\n' "$id"
+            ;;
+        *'"method":"initialized"'*) ;;
+        *'"method":"thread/start"'*)
+            printf '{"id":%s,"result":{"thread":{"id":"thr-ap"}}}\n' "$id"
+            ;;
+        *'"method":"turn/start"'*)
+            printf '{"id":%s,"result":{"turn":{"id":"turn-ap"}}}\n' "$id"
+            printf '{"id":501,"method":"item/commandExecution/requestApproval","params":{"threadId":"thr-ap","turnId":"turn-ap","itemId":"cmd-1"}}\n'
+            ;;
+        *'"id":501'*)
+            dec1=$(printf '%s' "$line" | sed -n 's/.*"decision":"\([^"]*\)".*/\1/p')
+            printf '{"id":502,"method":"applyPatchApproval","params":{"threadId":"thr-ap","turnId":"turn-ap","itemId":"patch-1"}}\n'
+            ;;
+        *'"id":502'*)
+            dec2=$(printf '%s' "$line" | sed -n 's/.*"decision":"\([^"]*\)".*/\1/p')
+            printf '{"method":"item/agentMessage/delta","params":{"threadId":"thr-ap","turnId":"turn-ap","delta":"%s|%s"}}\n' "$dec1" "$dec2"
+            printf '{"method":"turn/completed","params":{"threadId":"thr-ap","turnId":"turn-ap","turn":{"id":"turn-ap","status":"completed"}}}\n'
+            ;;
+    esac
+done"#,
+        );
+        let rt = CodexRuntime::new(make_binding(
+            &approval_script,
+            dir.path(),
+            BTreeMap::from([("approval_mode".into(), json!("forward"))]),
+        ))
+        .unwrap();
+        let session = rt
+            .open_session("conv-ap", dir.path().to_str().unwrap(), &BTreeMap::new())
+            .unwrap();
+        let cancel_handle = rt.cancel_handle().expect("cancel handle available");
+        let req = TurnRequest {
+            text: "run command".into(),
+            model: String::new(),
+            workspace: dir.path().to_string_lossy().into_owned(),
+            approval_policy: "on-request".into(),
+            metadata: BTreeMap::new(),
+        };
+        let mut approval_methods = Vec::new();
+        let res = rt
+            .run_turn(&session, &req, &mut |ev| {
+                if ev.kind == EventKind::ApprovalRequested {
+                    let aid = ev.payload["approval_id"].as_u64().unwrap();
+                    let method = ev.payload["method"].as_str().unwrap().to_string();
+                    let decision = if method == "item/commandExecution/requestApproval" {
+                        ApprovalDecision::AllowForSession
+                    } else {
+                        ApprovalDecision::Deny
+                    };
+                    approval_methods.push(method);
+                    assert!(cancel_handle.resolve_approval(aid, decision));
+                }
+            })
+            .unwrap();
+        assert_eq!(res.status, TurnStatus::Completed);
+        assert_eq!(res.text, "acceptForSession|denied");
+        assert_eq!(
+            approval_methods,
+            vec![
+                "item/commandExecution/requestApproval".to_string(),
+                "applyPatchApproval".to_string()
+            ]
+        );
+        rt.close();
+
+        // 2. Cancellation sends turn/interrupt and returns TurnStatus::Cancelled.
+        let interrupt_log = dir.path().join("interrupt.log");
+        let cancel_script = write_mock_codex(
+            dir.path(),
+            "fake-codex-cancel.sh",
+            &format!(
+                r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"id":%s,"result":{{"userAgent":"mock"}}}}\n' "$id"
+            ;;
+        *'"method":"initialized"'*) ;;
+        *'"method":"thread/start"'*)
+            printf '{{"id":%s,"result":{{"thread":{{"id":"thr-c"}}}}}}\n' "$id"
+            ;;
+        *'"method":"turn/start"'*)
+            printf '{{"id":%s,"result":{{"turn":{{"id":"turn-c"}}}}}}\n' "$id"
+            printf '{{"method":"turn/started","params":{{"threadId":"thr-c","turnId":"turn-c"}}}}\n'
+            ;;
+        *'"method":"turn/interrupt"'*)
+            printf '%s\n' "$line" > "{}"
+            printf '{{"id":%s,"result":{{}}}}\n' "$id"
+            ;;
+    esac
+done"#,
+                interrupt_log.display()
+            ),
+        );
+        let cancel_rt = Arc::new(
+            CodexRuntime::new(make_binding(&cancel_script, dir.path(), BTreeMap::new())).unwrap(),
+        );
+        let cancel_sess = cancel_rt
+            .open_session("conv-c", dir.path().to_str().unwrap(), &BTreeMap::new())
+            .unwrap();
+        let trigger = Arc::clone(&cancel_rt);
+        let cancel_res = cancel_rt
+            .run_turn(&cancel_sess, &req, &mut |ev| {
+                if ev.kind == EventKind::TurnStarted {
+                    trigger.request_cancel();
+                }
+            })
+            .unwrap();
+        assert_eq!(cancel_res.status, TurnStatus::Cancelled);
+        let interrupt_frame = std::fs::read_to_string(&interrupt_log).unwrap();
+        assert!(interrupt_frame.contains("\"turnId\":\"turn-c\""));
+        cancel_rt.close();
+
+        // 3. Malformed JSON-RPC during turn fails with Protocol error, and subsequent open_session recovers!
+        let crash_marker = dir.path().join("crashed-once");
+        let recovery_script = write_mock_codex(
+            dir.path(),
+            "fake-codex-recover.sh",
+            &format!(
+                r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{{"id":%s,"result":{{"userAgent":"mock"}}}}\n' "$id"
+            ;;
+        *'"method":"initialized"'*) ;;
+        *'"method":"thread/start"'*)
+            if [ ! -f "{marker}" ]; then
+                printf '{{"id":%s,"result":{{"thread":{{"id":"thr-pre-crash"}}}}}}\n' "$id"
+            else
+                printf '{{"id":%s,"result":{{"thread":{{"id":"thr-recovered"}}}}}}\n' "$id"
+            fi
+            ;;
+        *'"method":"turn/start"'*)
+            if [ ! -f "{marker}" ]; then
+                : > "{marker}"
+                printf '{{"id":%s,"result":{{"turn":{{"id":"turn-bad"}}}}}}\n' "$id"
+                printf 'CORRUPT_JSON_FRAME\n'
+                exit 1
+            else
+                printf '{{"id":%s,"result":{{"turn":{{"id":"turn-ok"}}}}}}\n' "$id"
+                printf '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr-recovered","turnId":"turn-ok","delta":"back online"}}}}\n'
+                printf '{{"method":"turn/completed","params":{{"threadId":"thr-recovered","turnId":"turn-ok","turn":{{"id":"turn-ok","status":"completed"}}}}}}\n'
+            fi
+            ;;
+    esac
+done"#,
+                marker = crash_marker.display()
+            ),
+        );
+        let rec_rt =
+            CodexRuntime::new(make_binding(&recovery_script, dir.path(), BTreeMap::new())).unwrap();
+        let s1 = rec_rt
+            .open_session("conv-rec", dir.path().to_str().unwrap(), &BTreeMap::new())
+            .unwrap();
+        assert_eq!(s1.external_session_id, "thr-pre-crash");
+        let err = rec_rt.run_turn(&s1, &req, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RuntimeError::Protocol { .. } | RuntimeError::Unavailable { .. }
+            ),
+            "malformed frame / crash must fail with Protocol or Unavailable, got {err:?}"
+        );
+        assert!(!rec_rt.is_process_running());
+
+        // Recovery: open_session respawns a fresh app-server cleanly.
+        let s2 = rec_rt
+            .open_session("conv-rec", dir.path().to_str().unwrap(), &BTreeMap::new())
+            .unwrap();
+        assert_eq!(s2.external_session_id, "thr-recovered");
+        assert!(rec_rt.is_process_running());
+        let ok_res = rec_rt.run_turn(&s2, &req, &mut |_| {}).unwrap();
+        assert_eq!(ok_res.status, TurnStatus::Completed);
+        assert_eq!(ok_res.text, "back online");
+        rec_rt.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_or_invalid_model_catalog_and_failed_initialize_map_to_unavailable_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_init = write_mock_codex(
+            dir.path(),
+            "bad-init.sh",
+            r#"IFS= read -r line
+id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+printf '{"id":%s,"error":{"code":-32603,"message":"init failed"}}\n' "$id""#,
+        );
+        let rt_init =
+            CodexRuntime::new(make_binding(&bad_init, dir.path(), BTreeMap::new())).unwrap();
+        let p_init = rt_init.probe();
+        assert_eq!(p_init.state, "unavailable");
+        assert_eq!(p_init.issue, "runtime_unavailable");
+
+        let empty_models = write_mock_codex(
+            dir.path(),
+            "empty-models.sh",
+            r#"while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+        *'"method":"initialized"'*) ;;
+        *'"method":"model/list"'*) printf '{"id":%s,"result":{"data":[]}}\n' "$id" ;;
+    esac
+done"#,
+        );
+        let rt_models =
+            CodexRuntime::new(make_binding(&empty_models, dir.path(), BTreeMap::new())).unwrap();
+        let p_models = rt_models.probe();
+        assert_eq!(p_models.state, "unavailable");
+        assert_eq!(p_models.issue, "runtime_protocol_error");
+        rt_models.close();
+    }
+}

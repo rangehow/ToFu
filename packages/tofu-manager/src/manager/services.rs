@@ -1,8 +1,7 @@
-//! Resident storage/execution service coordination and optional front-door child lifecycle.
+//! Resident storage and execution service coordination.
 
 use super::{Inner, LifecycleManager, Prepared, SpawnError, RETAINED_ENGINE_ENVIRONMENT};
-use crate::envpolicy::{self, Env};
-use crate::front_door::{self, FrontDoorChild, FrontDoorSpec};
+use crate::envpolicy::Env;
 use crate::json::ObjectExt;
 use crate::mlog;
 use crate::native_engine;
@@ -175,95 +174,6 @@ impl LifecycleManager {
         }
         self.storage
             .replacement_refusal(prepared.storage_plan.as_ref(), storage_changes)
-    }
-
-    // ── optional front-door child lifecycle (TOFU_FRONT_LISTEN) ───────
-
-    pub(super) fn current_front_door_env(&self, s: &Inner) -> Env {
-        let mut env = envpolicy::process_environment();
-        env.extend(self.read_project_dotenv());
-        env.extend(Self::server_env(s));
-        let storage_conn = self.storage.record().str_of("connectionFile").to_owned();
-        if !storage_conn.is_empty()
-            && !env
-                .get("TOFU_STORAGE_CONNECTION_FILE")
-                .is_some_and(|value| !value.trim().is_empty())
-        {
-            env.insert("TOFU_STORAGE_CONNECTION_FILE".into(), storage_conn);
-        }
-        env
-    }
-
-    pub(super) fn front_door_configured(&self, s: &Inner) -> bool {
-        let env = self.current_front_door_env(s);
-        env.get("TOFU_FRONT_LISTEN")
-            .is_some_and(|value| !value.trim().is_empty())
-    }
-
-    pub(super) fn stop_front_door(&self, s: &mut Inner) {
-        if let Some(mut child) = s.front_door.take() {
-            let pid = child.pid;
-            let listen = child.spec.listen;
-            if let Err(error) = child.stop(front_door::FRONT_DOOR_STOP_GRACE_SECS) {
-                mlog!(Warning, "front door pid={pid} stop warning: {error}");
-            } else {
-                mlog!(Info, "front door pid={pid} on {listen} stopped cleanly");
-            }
-        }
-        let remembered = s.state.obj_of("frontDoor");
-        if !remembered.is_empty() {
-            front_door::stop_remembered(&remembered, front_door::FRONT_DOOR_STOP_GRACE_SECS);
-            s.state.remove("frontDoor");
-        }
-    }
-
-    pub(super) fn reconcile_front_door(&self, s: &mut Inner) -> String {
-        let env = self.current_front_door_env(s);
-        let port = self.port(s);
-        match FrontDoorSpec::from_env(&self.project, &self.source_root, port, &env) {
-            None => {
-                self.stop_front_door(s);
-                String::new()
-            }
-            Some(Err(error)) => error,
-            Some(Ok(spec)) => {
-                if let Some(child) = s.front_door.as_mut() {
-                    if child.is_alive() && child.spec == spec {
-                        return match child.probe() {
-                            Ok(_) => String::new(),
-                            Err(error) => format!("front door health probe failed: {error}"),
-                        };
-                    }
-                    mlog!(
-                        Warning,
-                        "front door pid={} exited or changed configuration; replacing on {}",
-                        child.pid,
-                        spec.listen
-                    );
-                }
-                self.stop_front_door(s);
-                match FrontDoorChild::spawn(
-                    spec,
-                    &self.project,
-                    &self.front_door_log,
-                    front_door::FRONT_DOOR_READY_TIMEOUT_SECS,
-                ) {
-                    Ok(child) => {
-                        mlog!(
-                            Info,
-                            "front door spawned pid={} listen={} upstream={}",
-                            child.pid,
-                            child.spec.listen,
-                            child.spec.upstream
-                        );
-                        s.state.insert("frontDoor".into(), child.state_record());
-                        s.front_door = Some(child);
-                        String::new()
-                    }
-                    Err(error) => format!("front door recovery failed: {error}"),
-                }
-            }
-        }
     }
 }
 
@@ -446,8 +356,8 @@ mod tests {
     }
 
     #[test]
-    fn note_unclean_close_attributes_only_in_progress_restarts_and_front_door_env_composes() {
-        let fx = ScratchManager::new("unclean-and-front-door");
+    fn note_unclean_close_attributes_only_in_progress_restarts() {
+        let fx = ScratchManager::new("unclean-close-restarts");
         let mut s = fx.mgr.lock();
 
         // In-progress restart records unclean closes.
@@ -475,54 +385,5 @@ mod tests {
                 .len(),
             2
         );
-
-        // Front-door env inherits connectionFile from storage record only when unset.
-        crate::json::write_private_atomic(
-            &fx.mgr.storage.state_path,
-            &json!({
-                "format": fx.mgr.storage.record_format(),
-                "projectPath": fx.mgr.project.to_string_lossy(),
-                "connectionFile": fx.mgr.storage.connection_path().to_string_lossy(),
-                "state": "ready",
-            }),
-        )
-        .expect("write storage record");
-        assert!(!fx.mgr.front_door_configured(&s));
-        let env_inherited = fx.mgr.current_front_door_env(&s);
-        assert_eq!(
-            env_inherited
-                .get("TOFU_STORAGE_CONNECTION_FILE")
-                .map(String::as_str),
-            Some(fx.mgr.storage.connection_path().to_string_lossy().as_ref())
-        );
-
-        // Malformed TOFU_FRONT_LISTEN surfaces explicit error from reconcile_front_door.
-        s.state.insert(
-            "serverEnv".into(),
-            json!({
-                "TOFU_FRONT_LISTEN": "bad-addr",
-                "TOFU_STORAGE_CONNECTION_FILE": "/explicit/conn.json",
-            }),
-        );
-        assert!(fx.mgr.front_door_configured(&s));
-        let env_explicit = fx.mgr.current_front_door_env(&s);
-        assert_eq!(
-            env_explicit
-                .get("TOFU_STORAGE_CONNECTION_FILE")
-                .map(String::as_str),
-            Some("/explicit/conn.json")
-        );
-        let fd_err = fx.mgr.reconcile_front_door(&mut s);
-        assert!(
-            fd_err.contains("TOFU_FRONT_LISTEN"),
-            "expected TOFU_FRONT_LISTEN error, got: {fd_err}"
-        );
-
-        // Clearing TOFU_FRONT_LISTEN clears remembered frontDoor record.
-        s.state.insert("serverEnv".into(), json!({}));
-        s.state
-            .insert("frontDoor".into(), json!({"pid": 999_999_999}));
-        assert_eq!(fx.mgr.reconcile_front_door(&mut s), "");
-        assert!(s.state.get("frontDoor").is_none());
     }
 }

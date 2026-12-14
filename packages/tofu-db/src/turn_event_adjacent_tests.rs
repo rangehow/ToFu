@@ -22,7 +22,6 @@ fn seed_adjacent(database: &mut AuthorityDatabase) -> u64 {
 }
 
 #[test]
-#[ignore = "isolated process-wide materialization counters; run with --test-threads=1"]
 fn adjacent_event_records_materialize_a_checkpoint_once() {
     let directory = tempfile::tempdir().unwrap();
     let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
@@ -30,18 +29,18 @@ fn adjacent_event_records_materialize_a_checkpoint_once() {
     let command = |count| nested_events(revision, count);
     // Measure in-transaction adjacency alone, from the durable head.
     database.resident_projections().forget_all();
-    let before = crate::fsync_stats::counters().projection_checkpoint_bytes;
+    let before = database.projection_checkpoint_bytes();
     let single =
         prepare_transaction_ir_with_deadline(&mut database, &command(1), Duration::from_secs(30))
             .unwrap();
-    let one_read = crate::fsync_stats::counters().projection_checkpoint_bytes - before;
+    let one_read = database.projection_checkpoint_bytes() - before;
     assert!(one_read > 0);
     drop(single); // Roll back; both observations start at the same durable revision.
-    let before = crate::fsync_stats::counters().projection_checkpoint_bytes;
+    let before = database.projection_checkpoint_bytes();
     let batch =
         prepare_transaction_ir_with_deadline(&mut database, &command(3), Duration::from_secs(30))
             .unwrap();
-    let batch_reads = crate::fsync_stats::counters().projection_checkpoint_bytes - before;
+    let batch_reads = database.projection_checkpoint_bytes() - before;
     assert_eq!(
         batch_reads, one_read,
         "adjacent ordinary records must carry their current projection through the transaction"
@@ -153,7 +152,18 @@ fn adjacent_events_keep_revision_scope_and_whole_batch_rollback() {
                 false
             );
         } else {
-            assert!(result.is_err(), "{invalid}");
+            let error = result.err().expect("invalid adjacent step must fail");
+            match invalid {
+                "revision" => assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}"),
+                "attempt" | "terminal" => {
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+                    assert!(
+                        error.to_string().contains("diverged"),
+                        "expected diverged batch error for {invalid}, got: {error}"
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
         assert_eq!(state(&database), before, "{invalid}");
         assert_eq!(

@@ -281,6 +281,10 @@ pub(crate) struct CarriedRecoveryLookup {
 }
 
 impl CarriedRecoveryLookup {
+    pub(crate) fn is_witnessed(&self) -> bool {
+        self.witnessed
+    }
+
     pub(crate) fn witnessed_present(&self, id: BlockId) -> bool {
         self.witnessed && self.locations.contains_key(&id)
     }
@@ -390,7 +394,7 @@ fn hex_nibble(value: u8) -> io::Result<u8> {
 /// resource budget on long-lived authorities.
 const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Byte-bounded exact LRU over verified block payloads. Population happens
+/// Byte-bounded CLOCK cache over verified block payloads. Population happens
 /// only after the full on-disk verification path (magic, version, CRC32C,
 /// content hash) has run, never at write time, so a corruption test that
 /// rewrites a block behind the store still observes the failure on its next
@@ -398,31 +402,25 @@ const DEFAULT_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 ///
 /// Each entry is charged its payload's allocated capacity plus a fixed
 /// metadata overhead (slot, index entry, shared-vector header), so the one
-/// launch-derived byte budget bounds small and zero-byte payloads too. A
-/// separate count cap left a multi-GiB budget unreachable: typical blocks are
-/// 2-4 KiB, so 65,536 entries used about 1-2% of it and a larger working set
-/// thrashed. Recency is an intrusive doubly linked list over a slot slab:
-/// access, insertion and eviction are constant time, with no recency records
-/// to compact.
+/// launch-derived byte budget bounds small and zero-byte payloads too.
+/// Concurrent readers acquire only `RwLock::read()` and flip an entry's atomic
+/// `referenced` bit (read-before-write to avoid shared cache-line bouncing);
+/// eviction on miss runs under `RwLock::write()` in O(1) amortized time with
+/// exact byte-budget accounting. Each entry carries a monotonic generation so
+/// lazy removal tombstones in the CLOCK ring never alias a later reinsertion.
 struct BlockPayloadCache {
-    index: HashMap<BlockId, u32>,
-    slots: Vec<CacheSlot>,
-    free_slots: Vec<u32>,
-    newest: u32,
-    oldest: u32,
+    entries: HashMap<BlockId, CacheEntry>,
+    clock: VecDeque<(BlockId, u64)>,
+    next_generation: u64,
     resident_bytes: usize,
     capacity_bytes: usize,
 }
 
-const NO_SLOT: u32 = u32::MAX;
-
-struct CacheSlot {
-    id: BlockId,
-    payload: Option<Arc<Vec<u8>>>,
-    /// Toward the most recently used end; `NO_SLOT` for the newest entry.
-    newer: u32,
-    /// Toward the least recently used end; `NO_SLOT` for the oldest entry.
-    older: u32,
+struct CacheEntry {
+    payload: Arc<Vec<u8>>,
+    charge: usize,
+    generation: u64,
+    referenced: AtomicBool,
 }
 
 fn cache_charge(payload: &Vec<u8>) -> usize {
@@ -434,27 +432,28 @@ fn cache_charge(payload: &Vec<u8>) -> usize {
 impl BlockPayloadCache {
     fn new(capacity_bytes: usize) -> Self {
         Self {
-            index: HashMap::new(),
-            slots: Vec::new(),
-            free_slots: Vec::new(),
-            newest: NO_SLOT,
-            oldest: NO_SLOT,
+            entries: HashMap::new(),
+            clock: VecDeque::new(),
+            next_generation: 0,
             resident_bytes: 0,
             capacity_bytes,
         }
     }
 
-    fn get(&mut self, id: BlockId) -> Option<Arc<Vec<u8>>> {
-        let slot = *self.index.get(&id)?;
-        self.move_to_newest(slot);
-        self.slots[slot as usize].payload.clone()
+    fn get(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
+        let entry = self.entries.get(&id)?;
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(Arc::clone(&entry.payload))
     }
 
     /// Read-only lookup for probe paths: a hit skips the recency update a
     /// full `get` would perform, and a miss never needed it.
     fn peek_shared(&self, id: BlockId) -> Option<Arc<Vec<u8>>> {
-        let slot = *self.index.get(&id)?;
-        self.slots[slot as usize].payload.clone()
+        self.entries
+            .get(&id)
+            .map(|entry| Arc::clone(&entry.payload))
     }
 
     fn insert_shared(&mut self, id: BlockId, payload: Arc<Vec<u8>>) {
@@ -462,42 +461,33 @@ impl BlockPayloadCache {
         if self.capacity_bytes == 0 || charge > self.capacity_bytes {
             return;
         }
-        if let Some(&slot) = self.index.get(&id) {
-            let previous = self.slots[slot as usize].payload.replace(payload);
-            self.resident_bytes -= previous.as_deref().map_or(0, cache_charge);
+        if let Some(existing) = self.entries.get_mut(&id) {
+            self.resident_bytes -= existing.charge;
+            existing.payload = payload;
+            existing.charge = charge;
+            existing.referenced.store(true, Ordering::Relaxed);
             self.resident_bytes += charge;
-            self.move_to_newest(slot);
         } else {
-            // Evict before admitting so neither the budget nor the slab ever
-            // exceeds its bound, even transiently.
-            while self.oldest != NO_SLOT
-                && (self.resident_bytes.saturating_add(charge) > self.capacity_bytes
-                    || (self.free_slots.is_empty() && self.slots.len() >= NO_SLOT as usize))
+            // Evict before admitting so the budget never overflows even transiently.
+            while !self.entries.is_empty()
+                && self.resident_bytes.saturating_add(charge) > self.capacity_bytes
             {
-                self.evict_oldest();
+                if !self.evict_one() {
+                    break;
+                }
             }
-            let slot = match self.free_slots.pop() {
-                Some(slot) => {
-                    self.slots[slot as usize] = CacheSlot {
-                        id,
-                        payload: Some(payload),
-                        newer: NO_SLOT,
-                        older: NO_SLOT,
-                    };
-                    slot
-                }
-                None => {
-                    self.slots.push(CacheSlot {
-                        id,
-                        payload: Some(payload),
-                        newer: NO_SLOT,
-                        older: NO_SLOT,
-                    });
-                    (self.slots.len() - 1) as u32
-                }
-            };
-            self.link_newest(slot);
-            self.index.insert(id, slot);
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.entries.insert(
+                id,
+                CacheEntry {
+                    payload,
+                    charge,
+                    generation,
+                    referenced: AtomicBool::new(false),
+                },
+            );
+            self.clock.push_back((id, generation));
             self.resident_bytes += charge;
         }
         self.evict_to_budget();
@@ -516,28 +506,32 @@ impl BlockPayloadCache {
     }
 
     fn remove(&mut self, id: BlockId) {
-        if let Some(slot) = self.index.remove(&id) {
-            self.release_slot(slot);
+        if let Some(removed) = self.entries.remove(&id) {
+            self.resident_bytes -= removed.charge;
+            if self.entries.is_empty() {
+                self.clock.clear();
+            } else if self.clock.len() > self.entries.len().saturating_mul(2) {
+                let entries = &self.entries;
+                self.clock.retain(|(candidate, generation)| {
+                    entries
+                        .get(candidate)
+                        .is_some_and(|entry| entry.generation == *generation)
+                });
+            }
         }
     }
 
     fn clear(&mut self) {
-        self.index.clear();
-        self.slots.clear();
-        self.free_slots.clear();
-        self.newest = NO_SLOT;
-        self.oldest = NO_SLOT;
+        self.entries.clear();
+        self.clock.clear();
         self.resident_bytes = 0;
     }
 
     fn set_capacity_bytes(&mut self, capacity_bytes: usize) {
         self.capacity_bytes = capacity_bytes;
         if capacity_bytes == 0 {
-            self.index = HashMap::new();
-            self.slots = Vec::new();
-            self.free_slots = Vec::new();
-            self.newest = NO_SLOT;
-            self.oldest = NO_SLOT;
+            self.entries = HashMap::new();
+            self.clock = VecDeque::new();
             self.resident_bytes = 0;
             return;
         }
@@ -545,85 +539,32 @@ impl BlockPayloadCache {
     }
 
     fn evict_to_budget(&mut self) {
-        while self.resident_bytes > self.capacity_bytes && self.oldest != NO_SLOT {
-            self.evict_oldest();
-        }
+        while self.resident_bytes > self.capacity_bytes && self.evict_one() {}
     }
 
-    fn evict_oldest(&mut self) {
-        let slot = self.oldest;
-        if slot == NO_SLOT {
-            return;
+    fn evict_one(&mut self) -> bool {
+        while let Some((candidate, generation)) = self.clock.pop_front() {
+            let Some(entry) = self
+                .entries
+                .get(&candidate)
+                .filter(|entry| entry.generation == generation)
+            else {
+                continue;
+            };
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.clock.push_back((candidate, generation));
+            } else if let Some(removed) = self.entries.remove(&candidate) {
+                self.resident_bytes -= removed.charge;
+                return true;
+            }
         }
-        let id = self.slots[slot as usize].id;
-        self.index.remove(&id);
-        self.release_slot(slot);
-    }
-
-    /// Unlinks an already de-indexed slot and returns it to the free list.
-    fn release_slot(&mut self, slot: u32) {
-        self.unlink(slot);
-        let released = self.slots[slot as usize].payload.take();
-        self.resident_bytes -= released.as_deref().map_or(0, cache_charge);
-        self.free_slots.push(slot);
-    }
-
-    fn unlink(&mut self, slot: u32) {
-        let (newer, older) = {
-            let entry = &self.slots[slot as usize];
-            (entry.newer, entry.older)
-        };
-        if newer == NO_SLOT {
-            self.newest = older;
-        } else {
-            self.slots[newer as usize].older = older;
-        }
-        if older == NO_SLOT {
-            self.oldest = newer;
-        } else {
-            self.slots[older as usize].newer = newer;
-        }
-        let entry = &mut self.slots[slot as usize];
-        entry.newer = NO_SLOT;
-        entry.older = NO_SLOT;
-    }
-
-    fn link_newest(&mut self, slot: u32) {
-        let previous = self.newest;
-        {
-            let entry = &mut self.slots[slot as usize];
-            entry.newer = NO_SLOT;
-            entry.older = previous;
-        }
-        if previous == NO_SLOT {
-            self.oldest = slot;
-        } else {
-            self.slots[previous as usize].newer = slot;
-        }
-        self.newest = slot;
-    }
-
-    fn move_to_newest(&mut self, slot: u32) {
-        if self.newest != slot {
-            self.unlink(slot);
-            self.link_newest(slot);
-        }
+        false
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    #[cfg(test)]
-    fn oldest_first(&self) -> Vec<BlockId> {
-        let mut order = Vec::with_capacity(self.index.len());
-        let mut slot = self.oldest;
-        while slot != NO_SLOT {
-            order.push(self.slots[slot as usize].id);
-            slot = self.slots[slot as usize].newer;
-        }
-        order
+        self.entries.len()
     }
 }
 
@@ -757,6 +698,10 @@ impl PendingBlocks {
     /// rotation-draining prefix. Feeds the packer's defer-under-load gate.
     fn total_staged_bytes(&self) -> u64 {
         self.staged_bytes
+    }
+
+    fn payload_count(&self) -> usize {
+        self.payloads.len() + self.rotation_draining.len()
     }
 
     fn remove(&mut self, id: BlockId) {
@@ -1028,7 +973,14 @@ pub struct BlockStore {
     /// it once no reader holds it, so the published table and this spare
     /// alternate as the two allocations every derivation reuses.
     retired_catalog_locations: Mutex<Option<Arc<CatalogLocationTable>>>,
+    /// Event-driven wakeup callback registered by the maintenance drain driver
+    /// so catalog updates trigger location derivation without idle polling.
+    catalog_location_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pending: Mutex<PendingBlocks>,
+    /// Exact count of `pending.payloads.len() + pending.rotation_draining.len()`
+    /// updated under `pending` lock (`Ordering::Release`) so concurrent readers
+    /// skip `self.pending.lock()` with one `Ordering::Acquire` load whenever empty.
+    pending_count: AtomicUsize,
     background_pack: Mutex<BackgroundPackSlots>,
     background_pack_signal: Condvar,
     background_pack_revision: AtomicU64,
@@ -1943,7 +1895,9 @@ impl BlockStore {
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
             retired_catalog_locations: Mutex::new(None),
+            catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
+            pending_count: AtomicUsize::new(0),
             background_pack: Mutex::new(BackgroundPackSlots::default()),
             background_pack_signal: Condvar::new(),
             background_pack_revision: AtomicU64::new(0),
@@ -2045,7 +1999,9 @@ impl BlockStore {
             installed_payload_catalog_publication: AtomicU64::new(0),
             catalog_locations: RwLock::new(None),
             retired_catalog_locations: Mutex::new(None),
+            catalog_location_wake: Mutex::new(None),
             pending: Mutex::new(PendingBlocks::default()),
+            pending_count: AtomicUsize::new(0),
             background_pack: Mutex::new(BackgroundPackSlots::default()),
             background_pack_signal: Condvar::new(),
             background_pack_revision: AtomicU64::new(0),
@@ -2492,10 +2448,14 @@ impl BlockStore {
                     if existing? != payload {
                         return Err(invalid_data("content-addressed block collision"));
                     }
-                    self.pending
-                        .lock()
-                        .map_err(|_| io::Error::other("pending block set poisoned"))?
-                        .remove(id);
+                    {
+                        let mut pending = self
+                            .pending
+                            .lock()
+                            .map_err(|_| io::Error::other("pending block set poisoned"))?;
+                        pending.remove(id);
+                        self.sync_pending_count(&pending);
+                    }
                     self.note_relink(id);
                     return Ok(id);
                 }
@@ -2512,10 +2472,14 @@ impl BlockStore {
         sync_directory_barrier(self.vfs.as_ref(), &directory)?;
         self.blocks_written.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(encoded_len, Ordering::Relaxed);
-        self.pending
-            .lock()
-            .map_err(|_| io::Error::other("pending block set poisoned"))?
-            .remove(id);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            pending.remove(id);
+            self.sync_pending_count(&pending);
+        }
         Ok(id)
     }
 
@@ -2579,7 +2543,7 @@ impl BlockStore {
     ) -> io::Result<(BlockId, bool)> {
         let _timer = crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_PUT_DEFERRED);
         let id = payload.id();
-        {
+        if self.pending_count.load(Ordering::Acquire) != 0 {
             let pending = self
                 .pending
                 .lock()
@@ -2629,12 +2593,16 @@ impl BlockStore {
             // bloom filter would reference a block that may not exist.
             DedupeProbe::Missing => {}
         }
-        let stage_probe = std::time::Instant::now();
-        self.stage_pending_input(id, payload)?;
-        crate::fsync_stats::note_stage_elapsed(
-            crate::fsync_stats::STAGE_PUT_STAGE,
-            stage_probe.elapsed().as_nanos() as u64,
-        );
+        if crate::request_profile::enabled() {
+            let stage_probe = std::time::Instant::now();
+            self.stage_pending_input(id, payload)?;
+            crate::fsync_stats::note_stage_elapsed(
+                crate::fsync_stats::STAGE_PUT_STAGE,
+                stage_probe.elapsed().as_nanos() as u64,
+            );
+        } else {
+            self.stage_pending_input(id, payload)?;
+        }
         Ok((id, true))
     }
 
@@ -2709,8 +2677,13 @@ impl BlockStore {
     /// step publishes a complete replacement. The WAL record that supplied
     /// the payload is already durable, so nothing is lost if the process
     /// crashes before that checkpoint.
+    #[cfg(test)]
     pub(crate) fn restore_loose(&self, payload: &[u8]) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
+        self.restore_loose_with_id(id, payload)
+    }
+
+    fn restore_loose_with_id(&self, id: BlockId, payload: &[u8]) -> io::Result<BlockId> {
         self.stage_pending_payload(id, Cow::Borrowed(payload))?;
         Ok(id)
     }
@@ -2719,6 +2692,7 @@ impl BlockStore {
     /// copy on every reopen. Only catalogued segments are probed; loose-file
     /// misses still stage directly from WAL, avoiding per-block loose I/O.
     /// Membership filters alone never authorize dropping the recovery copy.
+    #[cfg(test)]
     pub(crate) fn restore_carried(&self, payload: &[u8]) -> io::Result<BlockId> {
         let id = BlockId::for_payload(payload);
         match self.get_from_history(id) {
@@ -2732,6 +2706,10 @@ impl BlockStore {
                 ) => {}
             Err(error) => return Err(error),
         }
+        self.restore_carried_packed_or_loose(id, payload)
+    }
+
+    fn restore_carried_packed_or_loose(&self, id: BlockId, payload: &[u8]) -> io::Result<BlockId> {
         if self.packed_filter_may_contain(id)? {
             match self.get_from_payload_segments(id) {
                 Ok(Some(existing)) => {
@@ -2749,7 +2727,7 @@ impl BlockStore {
                 Err(error) => return Err(error),
             }
         }
-        self.restore_loose(payload)
+        self.restore_loose_with_id(id, payload)
     }
 
     fn payload_catalog_snapshot(&self) -> io::Result<(Option<PayloadManifest>, u64)> {
@@ -2900,6 +2878,16 @@ impl BlockStore {
         lookup: &mut CarriedRecoveryLookup,
         should_stop: &dyn Fn() -> bool,
     ) -> io::Result<()> {
+        let ids: Vec<BlockId> = lookup.locations.keys().copied().collect();
+        self.prepare_history_recovery_for_ids_until(lookup, ids.into_iter(), should_stop)
+    }
+
+    pub(crate) fn prepare_history_recovery_for_ids_until(
+        &self,
+        lookup: &mut CarriedRecoveryLookup,
+        ids: impl Iterator<Item = BlockId>,
+        should_stop: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
         let catalog = self
             .history_payloads
             .read()
@@ -2907,11 +2895,7 @@ impl BlockStore {
             .clone();
         lookup.history = match catalog {
             Some(catalog) => {
-                let prepared = catalog.prepare_recovery_lookup(
-                    self,
-                    lookup.locations.keys().copied(),
-                    should_stop,
-                )?;
+                let prepared = catalog.prepare_recovery_lookup(self, ids, should_stop)?;
                 Some((catalog, prepared))
             }
             None => None,
@@ -2952,7 +2936,7 @@ impl BlockStore {
             Err(error) => return Err(error),
         }
         let Some((location, verified)) = lookup.locations.get_mut(&id) else {
-            return self.restore_carried(payload);
+            return self.restore_carried_packed_or_loose(id, payload);
         };
         if let Some((reference, position)) = *location {
             match self.read_recovery_location(id, &reference, position) {
@@ -2971,12 +2955,12 @@ impl BlockStore {
                     ) => {}
                 Err(error) => return Err(error),
             }
-        } else if !lookup.complete {
-            let restored = self.restore_carried(payload)?;
+        } else if !lookup.complete && !lookup.witnessed {
+            let restored = self.restore_carried_packed_or_loose(id, payload)?;
             *verified = true;
             return Ok(restored);
         }
-        let restored = self.restore_loose(payload)?;
+        let restored = self.restore_loose_with_id(id, payload)?;
         *verified = true;
         Ok(restored)
     }
@@ -3052,6 +3036,12 @@ impl BlockStore {
         self.stage_pending_input(id, DeferredBlockInput::Bytes(payload))
     }
 
+    #[inline]
+    fn sync_pending_count(&self, pending: &PendingBlocks) {
+        self.pending_count
+            .store(pending.payload_count(), Ordering::Release);
+    }
+
     fn stage_pending_input(&self, id: BlockId, payload: DeferredBlockInput<'_>) -> io::Result<()> {
         let mut pending = self
             .pending
@@ -3066,6 +3056,7 @@ impl BlockStore {
         }
         let payload_len = payload.len();
         if pending.insert_staged(id, payload.into_shared()) {
+            self.sync_pending_count(&pending);
             self.blocks_staged.fetch_add(1, Ordering::Relaxed);
             self.bytes_staged.fetch_add(
                 (HEADER_BYTES + payload_len + FOOTER_BYTES) as u64,
@@ -3119,6 +3110,13 @@ impl BlockStore {
                 }
             }
         }
+        if lookup.witnessed_present(id) {
+            // On a witnessed reopen, identifier-only refs are intentionally
+            // omitted from history recovery preparation to avoid opening cold
+            // routing pages; mark loose sync directly (missing loose files are
+            // skipped during checkpoint flush).
+            return self.stage_pending_loose_sync(id);
+        }
         self.stage_pending_sync(id)
     }
 
@@ -3154,6 +3152,9 @@ impl BlockStore {
         &self,
         id: BlockId,
     ) -> io::Result<Option<Arc<Vec<u8>>>> {
+        if self.pending_count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
         let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
             crate::fsync_stats::STAGE_BLOCK_PENDING_WAIT,
         );
@@ -3257,6 +3258,7 @@ impl BlockStore {
             ));
         }
         pending.rotation_draining = std::mem::take(&mut pending.payloads);
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -3270,6 +3272,7 @@ impl BlockStore {
         for (id, payload) in std::mem::take(&mut pending.rotation_draining) {
             pending.payloads.entry(id).or_insert(payload);
         }
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -3568,6 +3571,32 @@ impl BlockStore {
         self.background_pack_revision.load(Ordering::Acquire)
     }
 
+    /// Whether a completed background pack is currently waiting for adoption.
+    pub(crate) fn has_completed_background_pack(&self) -> bool {
+        self.background_pack.lock().is_ok_and(|background| {
+            matches!(background.active, Some(BackgroundPack::Completed { .. }))
+        })
+    }
+
+    /// Registers an event-driven wakeup callback notified whenever a catalog
+    /// publication updates so catalog location derivation runs without idle polling.
+    pub(crate) fn set_catalog_location_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.catalog_location_wake.lock() {
+            *slot = wake;
+        }
+    }
+
+    fn notify_catalog_location_wake(&self) {
+        let hook = self
+            .catalog_location_wake
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(wake) = hook {
+            wake();
+        }
+    }
+
     /// Signals new history work or shutdown. The revision changes under the
     /// wait mutex, so a notification between reservation and sleep is retained.
     pub(crate) fn wake_background_packer(&self) -> io::Result<()> {
@@ -3601,6 +3630,26 @@ impl BlockStore {
             .background_pack_signal
             .wait_timeout_while(background, timeout, |_| {
                 self.background_pack_revision() == observed
+            })
+            .map_err(|_| io::Error::other("background pack state poisoned"))?;
+        Ok(self.background_pack_revision() != observed)
+    }
+
+    /// Blocks event-driven until a background pack completes/changes or
+    /// `stopping` is set. Performs zero wakeups while idle.
+    pub(crate) fn wait_for_background_pack_change_until_stop(
+        &self,
+        observed: u64,
+        stopping: &AtomicBool,
+    ) -> io::Result<bool> {
+        let background = self
+            .background_pack
+            .lock()
+            .map_err(|_| io::Error::other("background pack state poisoned"))?;
+        let _background = self
+            .background_pack_signal
+            .wait_while(background, |_| {
+                !stopping.load(Ordering::Acquire) && self.background_pack_revision() == observed
             })
             .map_err(|_| io::Error::other("background pack state poisoned"))?;
         Ok(self.background_pack_revision() != observed)
@@ -3677,6 +3726,7 @@ impl BlockStore {
             .map_err(|_| io::Error::other("pending block set poisoned"))?;
         pending.retire_staged(ids);
         pending.sync_only.retain(|id| !ids.contains(id));
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -3819,38 +3869,31 @@ impl BlockStore {
         };
         let mut chunk_ids: Vec<BlockId> = Vec::new();
         let mut chunk_bytes = 0_u64;
-        let flush_chunk = |batch: &mut PackedSegmentBatch,
-                           chunk_ids: &mut Vec<BlockId>|
-         -> io::Result<()> {
-            if chunk_ids.is_empty() {
-                return Ok(());
-            }
-            let ids = std::mem::take(chunk_ids);
-            let segment_id = Uuid::new_v4();
-            {
-                let mut protected = self
-                    .external_protected_segments
-                    .lock()
-                    .map_err(|_| io::Error::other("external protected segments lock poisoned"))?;
-                protected.insert(segment_id);
-            }
-            batch.segment_ids.push(segment_id);
-            let segment = segment_store.create(segment_id, ids.clone(), |block_id| {
-                lookup
-                    .get(&block_id)
-                    .map(|bytes| bytes.as_ref().clone())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing spill block"))
-            })?;
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )?;
-            self.verify_payload_segment(&reference)?;
-            batch.packed_ids.extend(ids);
-            batch.references.push(reference);
-            Ok(())
-        };
+        let flush_chunk =
+            |batch: &mut PackedSegmentBatch, chunk_ids: &mut Vec<BlockId>| -> io::Result<()> {
+                if chunk_ids.is_empty() {
+                    return Ok(());
+                }
+                let ids = std::mem::take(chunk_ids);
+                let segment_id = Uuid::new_v4();
+                {
+                    let mut protected = self.external_protected_segments.lock().map_err(|_| {
+                        io::Error::other("external protected segments lock poisoned")
+                    })?;
+                    protected.insert(segment_id);
+                }
+                batch.segment_ids.push(segment_id);
+                let (reference, segment) =
+                    segment_store.create_verified(segment_id, ids.clone(), |block_id| {
+                        lookup.get(&block_id).cloned().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::NotFound, "missing spill block")
+                        })
+                    })?;
+                self.install_verified_payload_segment(&reference, segment)?;
+                batch.packed_ids.extend(ids);
+                batch.references.push(reference);
+                Ok(())
+            };
         for (id, bytes) in &payloads {
             let len = bytes.len() as u64;
             if !chunk_ids.is_empty()
@@ -3934,6 +3977,7 @@ impl BlockStore {
         // incremental checkpoint step defers it to a later batch.
         pending.retire_staged(&materialized);
         pending.sync_only.retain(|id| !flushed.contains(id));
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -4184,9 +4228,9 @@ impl BlockStore {
             let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
                 crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
             );
-            let mut cache = self
+            let cache = self
                 .cache
-                .write()
+                .read()
                 .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
             drop(waiting);
             let _access = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
@@ -4252,9 +4296,9 @@ impl BlockStore {
             let waiting = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
                 crate::fsync_stats::STAGE_BLOCK_CACHE_WAIT,
             );
-            let mut cache = self
+            let cache = self
                 .cache
-                .write()
+                .read()
                 .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
             drop(waiting);
             let _access = crate::fsync_stats::StageTimer::conditional::<MEASURE>(
@@ -4426,6 +4470,7 @@ impl BlockStore {
         for id in ids {
             pending.remove(*id);
         }
+        self.sync_pending_count(&pending);
         Ok(())
     }
 
@@ -4669,27 +4714,23 @@ impl BlockStore {
         // Staged payloads are the freshest copy of a not-yet-materialized
         // block; content addressing pins them to the same identifier the
         // durable paths below would resolve.
-        let pending_probe = std::time::Instant::now();
-        let pending_hit = self.pending_payload(id)?;
-        crate::fsync_stats::note_stage_elapsed(
-            crate::fsync_stats::STAGE_GET_PENDING,
-            pending_probe.elapsed().as_nanos() as u64,
-        );
+        let pending_hit = {
+            let _pending =
+                crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_GET_PENDING);
+            self.pending_payload(id)?
+        };
         if let Some(payload) = pending_hit {
             return Ok((*payload).clone());
         }
-        let cache_probe = std::time::Instant::now();
         let cache_hit = {
-            let mut cache = self
+            let _cache =
+                crate::fsync_stats::StageTimer::diagnostic(crate::fsync_stats::STAGE_GET_CACHE);
+            let cache = self
                 .cache
-                .write()
+                .read()
                 .map_err(|_| io::Error::other("block cache lock was poisoned"))?;
             cache.get(id)
         };
-        crate::fsync_stats::note_stage_elapsed(
-            crate::fsync_stats::STAGE_GET_CACHE,
-            cache_probe.elapsed().as_nanos() as u64,
-        );
         if let Some(payload) = cache_hit {
             return Ok((*payload).clone());
         }
@@ -4925,6 +4966,9 @@ impl BlockStore {
             if let Ok(mut retired) = self.retired_catalog_locations.lock() {
                 *retired = Some(replaced.table);
             }
+        }
+        if publication != installed {
+            self.notify_catalog_location_wake();
         }
         crate::engine_log::info(
             "catalog_locations",
@@ -5394,7 +5438,7 @@ impl BlockStore {
         }
         Ok(self
             .cache
-            .write()
+            .read()
             .map_err(|_| io::Error::other("block cache lock was poisoned"))?
             .get(id))
     }
@@ -6244,6 +6288,7 @@ impl BlockStore {
                     published.live_publication = publication;
                 }
             }
+            self.notify_catalog_location_wake();
         }
         // Coverage bookkeeping only; a poisoned lock fails every later probe.
         let replaced_meanwhile = match self.packed_filter.write() {
@@ -6370,6 +6415,33 @@ impl BlockStore {
         self.verify_covering_payload_segment(reference, None)
     }
 
+    /// Installs an already post-fsync read-back verified segment (returned by
+    /// `PayloadSegmentStore::create_verified`) without repeating `open_segment`
+    /// (full index read + CRC32C + BLAKE3 + bloom build).
+    pub(crate) fn install_verified_payload_segment(
+        &self,
+        reference: &PayloadSegmentReference,
+        segment: Arc<PayloadSegment>,
+    ) -> io::Result<()> {
+        self.install_covering_payload_segment(reference, &segment, None)
+    }
+
+    /// `install_verified_payload_segment` for a full-catalog merge's output.
+    pub(crate) fn install_verified_merged_payload_segment(
+        &self,
+        reference: &PayloadSegmentReference,
+        segment: Arc<PayloadSegment>,
+        base_reference: &PayloadSegmentReference,
+        base: &PayloadSegment,
+        added: &[BlockId],
+    ) -> io::Result<()> {
+        self.install_covering_payload_segment(
+            reference,
+            &segment,
+            Some((base_reference, base, added)),
+        )
+    }
+
     /// `verify_payload_segment` for a full-catalog merge's output, which holds
     /// exactly the blocks of `base` (the segment it replaces) plus `added`.
     /// While the filter covers `base`, its IDs are already in the bits, so only
@@ -6378,6 +6450,7 @@ impl BlockStore {
     /// random bit-sets each). One sequential pass over the three sorted ID
     /// lists confirms the merged index is exactly that union; any other
     /// content, or an uncovered `base`, is covered whole.
+    #[allow(dead_code)]
     pub(crate) fn verify_merged_payload_segment(
         &self,
         reference: &PayloadSegmentReference,
@@ -6397,10 +6470,22 @@ impl BlockStore {
             invalid_data("payload segment directory is unavailable for compaction")
         })?;
         let segment = store.open_segment(reference.segment_id)?;
-        validate_open_segment(&segment, reference)?;
+        self.install_covering_payload_segment(reference, &segment, merged_from)
+    }
+
+    fn install_covering_payload_segment(
+        &self,
+        reference: &PayloadSegmentReference,
+        segment: &PayloadSegment,
+        merged_from: Option<(&PayloadSegmentReference, &PayloadSegment, &[BlockId])>,
+    ) -> io::Result<()> {
+        let store = self.payload_segments.as_ref().ok_or_else(|| {
+            invalid_data("payload segment directory is unavailable for compaction")
+        })?;
+        validate_open_segment(segment, reference)?;
         // The verified index also yields the negative witness that keeps cold
         // reads of other blocks from re-reading this index.
-        let _ = store.remember_segment_membership(&segment);
+        let _ = store.remember_segment_membership(segment);
         // Every publisher verifies each segment it adds, so the install that
         // publishes it finds it covered and keeps negative answers current.
         // A poisoned lock only leaves the segment for that install to read.
@@ -6731,6 +6816,7 @@ impl BlockStore {
             for block_id in block_ids {
                 pending.remove(*block_id);
             }
+            self.sync_pending_count(&pending);
         }
         let mut by_shard: BTreeMap<u8, Vec<BlockId>> = BTreeMap::new();
         for block_id in block_ids {
@@ -6777,10 +6863,14 @@ impl BlockStore {
         id: BlockId,
         absent: &mut Vec<BlockId>,
     ) -> io::Result<LooseRemoval> {
-        self.pending
-            .lock()
-            .map_err(|_| io::Error::other("pending block set poisoned"))?
-            .remove(id);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| io::Error::other("pending block set poisoned"))?;
+            pending.remove(id);
+            self.sync_pending_count(&pending);
+        }
         self.unlink_loose_noting_absent(id, absent)
     }
 

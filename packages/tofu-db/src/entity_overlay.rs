@@ -594,13 +594,27 @@ pub(crate) const BACKGROUND_SOFT_ENTRIES: usize = 4_096;
 /// watermark, and the driver drains that window's backlog off the mutex, in
 /// one pass per window. Without a live driver (no maintenance scheduler, or
 /// a stopped one) the commit-path backstop merges as before.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct OverlayDrainSignal {
     driver_alive: AtomicBool,
     /// One past the newest active-WAL generation a commit saw past the merge
     /// watermark; zero before the first.
     pressure_window: AtomicU64,
     pressure_pass: Mutex<PressurePass>,
+    /// Event-driven wakeup callback registered by the maintenance drain driver
+    /// so overlay soft-threshold crossings and new WAL pressure windows wake
+    /// the driver without idle polling.
+    wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for OverlayDrainSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayDrainSignal")
+            .field("driver_alive", &self.driver_alive)
+            .field("pressure_window", &self.pressure_window)
+            .field("pressure_pass", &self.pressure_pass)
+            .finish()
+    }
 }
 
 /// The one drain pass a WAL window under pressure owes. It covers the deltas
@@ -626,10 +640,26 @@ impl OverlayDrainSignal {
         self.driver_alive.store(alive, Ordering::Release);
     }
 
+    pub(crate) fn set_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.wake_hook.lock() {
+            *slot = hook;
+        }
+    }
+
+    pub(crate) fn notify_drain_needed(&self) {
+        let hook = self.wake_hook.lock().ok().and_then(|slot| slot.clone());
+        if let Some(wake) = hook {
+            wake();
+        }
+    }
+
     /// A commit saw the active WAL of `generation` past its merge watermark.
     pub(crate) fn note_wal_pressure(&self, generation: u64) {
-        self.pressure_window
-            .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
+        let next = generation.saturating_add(1);
+        let prev = self.pressure_window.fetch_max(next, Ordering::AcqRel);
+        if prev < next {
+            self.notify_drain_needed();
+        }
     }
 
     /// Whether any commit has reported WAL pressure.

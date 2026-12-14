@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tofu_contracts::generated_api_v1::Operation;
+use tofu_api_contracts::generated_api_v1::Operation;
 use tofu_storage_client::StorageV2Client;
 use tokio::sync::{watch, Semaphore};
 

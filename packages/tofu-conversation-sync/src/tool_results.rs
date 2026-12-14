@@ -78,14 +78,10 @@ fn safe_command(round_record: &Map<String, Value>) -> bool {
         }
     }
     if let Some(content) = round_record.get("toolContent").and_then(Value::as_str) {
-        // Last 2048 Python characters (Unicode scalar values).
-        let tail: String = {
-            let total = content.chars().count();
-            if total > 2048 {
-                content.chars().skip(total - 2048).collect()
-            } else {
-                content.to_owned()
-            }
+        // Last 2048 Python characters (Unicode scalar values), zero-alloc slice.
+        let tail = match content.char_indices().rev().nth(2047) {
+            Some((idx, _)) => &content[idx..],
+            None => content,
         };
         if tail.contains("[Command timed out]") || tail.contains("[Command interrupted by") {
             return false;
@@ -348,6 +344,175 @@ pub fn turns_with_lazy_tool_results(
         }
     }
     Value::Array(replaced)
+}
+
+/// Zero-clone in-place counterpart of [`turns_with_lazy_tool_results`].
+/// Checks cheap predicates (tool name, status, size) before mutating or allocating.
+pub fn turns_with_lazy_tool_results_in_place(
+    turns: &mut [Value],
+    conversation_id: &str,
+    owner_scope: &str,
+) {
+    if owner_scope.is_empty() {
+        return;
+    }
+    for turn in turns.iter_mut() {
+        let Some(turn_obj) = turn.as_object_mut() else {
+            continue;
+        };
+        if turn_obj.get("status").and_then(Value::as_str) != Some("completed") {
+            continue;
+        }
+        let revision = match turn_obj.get("projectionRevision") {
+            Some(Value::Number(n)) if !n.is_f64() => n.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        if revision < 1 {
+            continue;
+        }
+        let turn_id_val = turn_obj.get("turnId").cloned().unwrap_or(Value::Null);
+        let Some(projection) = turn_obj
+            .get_mut("projection")
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        if !projection.get("toolRounds").is_some_and(Value::is_array) {
+            continue;
+        }
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        if let Some(rounds) = projection.get("toolRounds").and_then(Value::as_array) {
+            for r in rounds {
+                if let Some(ro) = r.as_object() {
+                    let cid = value_as_nonempty_str(ro.get("toolCallId"));
+                    *counts.entry(cid).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut nonreferenced_ids: HashSet<String> = HashSet::new();
+        if let Some(segments) = projection.get("segments").and_then(Value::as_array) {
+            for seg in segments {
+                if let Some(so) = seg.as_object() {
+                    if so.get("type").and_then(Value::as_str) == Some("tool_use")
+                        && so.get("roundRef") != so.get("id")
+                    {
+                        nonreferenced_ids.insert(value_as_nonempty_str(so.get("id")));
+                    }
+                }
+            }
+        }
+
+        let Some(rounds) = projection
+            .get_mut("toolRounds")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for (index, round_value) in rounds.iter_mut().enumerate() {
+            let Some(round_record) = round_value.as_object_mut() else {
+                continue;
+            };
+            round_record.remove(REFERENCE_FIELD);
+
+            if round_record.get("status").and_then(Value::as_str) != Some("done") {
+                continue;
+            }
+            let tool_name = round_record
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let is_read = LAZY_READ_TOOLS.contains(&tool_name);
+            let command = !is_read && COMMAND_TOOLS.contains(&tool_name);
+            if !is_read && !command {
+                continue;
+            }
+            let Some(content_str) = round_record.get("toolContent").and_then(Value::as_str) else {
+                continue;
+            };
+            // Fast byte-length lower bound: chars().count() <= len().
+            let content_len_may_exceed = content_str.len() > MIN_LAZY_CHARS;
+            if !command && !content_len_may_exceed {
+                continue;
+            }
+            let call_id = value_as_nonempty_str(round_record.get("toolCallId"));
+            if call_id.is_empty()
+                || counts.get(&call_id).copied().unwrap_or(0) != 1
+                || nonreferenced_ids.contains(&call_id)
+            {
+                continue;
+            }
+            let output_chars: usize = if command {
+                round_record
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                item.as_object()
+                                    .and_then(|o| o.get("output"))
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.chars().count())
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let content_chars = content_str.chars().count();
+            let max_chars = content_chars.max(output_chars);
+            if max_chars <= MIN_LAZY_CHARS {
+                continue;
+            }
+            if command && !safe_command(round_record) {
+                continue;
+            }
+
+            let removed_content = round_record.remove("toolContent");
+            let content_owned = removed_content
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if command {
+                if let Some(Value::Array(res_arr)) = round_record.get_mut("results") {
+                    for item in res_arr.iter_mut() {
+                        if let Value::Object(m) = item {
+                            m.remove("output");
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Object(res_map)) = round_record.get_mut("result") {
+                if res_map.get("content").and_then(Value::as_str) == Some(content_owned) {
+                    res_map.remove("content");
+                }
+            }
+            let preview = utf16_preview(content_owned);
+            drop(removed_content);
+
+            let mut reference = Map::new();
+            reference.insert(
+                "conversationId".to_owned(),
+                Value::String(conversation_id.to_owned()),
+            );
+            reference.insert("turnId".to_owned(), turn_id_val.clone());
+            reference.insert("toolCallId".to_owned(), Value::String(call_id));
+            reference.insert("roundIndex".to_owned(), Value::from(index as i64));
+            reference.insert("projectionRevision".to_owned(), Value::from(revision));
+            reference.insert(
+                "ownerScope".to_owned(),
+                Value::String(owner_scope.to_owned()),
+            );
+            reference.insert("preview".to_owned(), Value::String(preview));
+            reference.insert("chars".to_owned(), Value::from(max_chars as i64));
+            if command {
+                reference.insert("fields".to_owned(), json!(["toolContent", "results"]));
+            }
+            round_record.insert(REFERENCE_FIELD.to_owned(), Value::Object(reference));
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -875,5 +1040,81 @@ mod tests {
                 "taskIdMismatch": false
             })
         );
+    }
+
+    #[test]
+    fn lazy_tool_results_in_place_matches_allocating_version_exactly() {
+        let large_read = "line of read output 0123456789\n".repeat(200);
+        let large_cmd = "stdout line 0123456789\n".repeat(250);
+        let turns = json!([
+            {
+                "turnId": "t1",
+                "status": "completed",
+                "projectionRevision": 4,
+                "projection": {
+                    "segments": [
+                        {"type": "tool_use", "id": "c-read", "roundRef": "c-read"},
+                        {"type": "tool_use", "id": "c-cmd", "roundRef": "c-cmd"},
+                        {"type": "tool_use", "id": "c-nonref"},
+                        {"type": "tool_use", "id": "c-spoof", "roundRef": "c-spoof"}
+                    ],
+                    "toolRounds": [
+                        {
+                            "toolName": "read_files",
+                            "toolCallId": "c-read",
+                            "status": "done",
+                            "toolContent": large_read,
+                            "result": {"content": large_read, "ok": true}
+                        },
+                        {
+                            "toolName": "run_command",
+                            "toolCallId": "c-cmd",
+                            "status": "done",
+                            "toolContent": large_cmd,
+                            "results": [{"exitCode": 0, "output": large_cmd}],
+                            "result": {"content": large_cmd, "ok": true}
+                        },
+                        {
+                            "toolName": "read_files",
+                            "toolCallId": "c-nonref",
+                            "status": "done",
+                            "toolContent": large_read
+                        },
+                        {
+                            "toolName": "write_file",
+                            "toolCallId": "c-spoof",
+                            "status": "done",
+                            "toolContent": large_read,
+                            "_snapshotToolResult": {"spoofed": true}
+                        },
+                        {
+                            "toolName": "run_command",
+                            "toolCallId": "c-unsafe",
+                            "status": "done",
+                            "toolContent": format!("{large_cmd}[Command timed out]"),
+                            "results": [{"exitCode": 0, "output": large_cmd}]
+                        }
+                    ]
+                }
+            },
+            {
+                "turnId": "t2",
+                "status": "running",
+                "projectionRevision": 4,
+                "projection": {
+                    "toolRounds": [{
+                        "toolName": "read_files",
+                        "toolCallId": "c-live",
+                        "status": "done",
+                        "toolContent": large_read
+                    }]
+                }
+            }
+        ]);
+
+        let expected = turns_with_lazy_tool_results(&turns, "conv-1", "owner-scope");
+        let mut actual = turns.as_array().unwrap().clone();
+        turns_with_lazy_tool_results_in_place(&mut actual, "conv-1", "owner-scope");
+        assert_eq!(Value::Array(actual), expected);
     }
 }

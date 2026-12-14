@@ -1140,7 +1140,13 @@ fn lineage_ignores_partial_reads_errors_and_non_resource_calls() {
     );
     assert_eq!(
         derive_lineage_key("edit_file", r#"{"path":"a.rs"}"#, false),
-        LineageKey::None
+        file_lineage("a.rs"),
+        "single-path edit_file invalidates prior full reads of the same file"
+    );
+    assert_eq!(
+        derive_lineage_key("edit_file", r#"{"path":"a.rs"}"#, true),
+        LineageKey::None,
+        "an errored edit_file never invalidates prior reads"
     );
 }
 

@@ -241,6 +241,67 @@ fn blank_tool_call_content(content: Option<&Value>) -> bool {
     }
 }
 
+/// Consuming variant of [`normalize_text_blocks`] avoiding per-block deep clones.
+fn normalize_text_blocks_owned(blocks: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(blocks.len());
+    let mut pending: Vec<String> = Vec::new();
+    let mut previous_plain = false;
+    let fold_left = |out: &mut Vec<Value>, pending: &mut Vec<String>, previous_plain: bool| {
+        if !pending.is_empty() && previous_plain {
+            if let Some(Value::Object(last)) = out.last_mut() {
+                if let Some(Value::String(text)) = last.get_mut("text") {
+                    for piece in pending.iter() {
+                        text.push_str(piece);
+                    }
+                } else {
+                    last.insert("text".to_owned(), Value::String(pending.concat()));
+                }
+            }
+        }
+        pending.clear();
+    };
+    for mut block in blocks {
+        if !is_plain_text_block(&block) {
+            fold_left(&mut out, &mut pending, previous_plain);
+            previous_plain = false;
+            if !is_blank_text_block(&block) {
+                out.push(block);
+            }
+            continue;
+        }
+        let is_blank = block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_none_or(py_blank);
+        if is_blank {
+            if let Some(Value::String(text)) =
+                block.as_object_mut().and_then(|map| map.get_mut("text"))
+            {
+                if !text.is_empty() {
+                    pending.push(std::mem::take(text));
+                }
+            }
+            continue;
+        }
+        if previous_plain {
+            fold_left(&mut out, &mut pending, previous_plain);
+        } else if !pending.is_empty() {
+            let mut prefix = pending.concat();
+            if let Some(Value::String(text)) =
+                block.as_object_mut().and_then(|map| map.get_mut("text"))
+            {
+                prefix.push_str(text);
+                *text = prefix;
+            }
+            pending.clear();
+        }
+        out.push(block);
+        previous_plain = true;
+    }
+    fold_left(&mut out, &mut pending, previous_plain);
+    out
+}
+
 fn strip_empty_text_blocks(messages: &mut [Msg]) {
     for message in messages.iter_mut() {
         if truthy(message.get("tool_calls"))
@@ -250,18 +311,31 @@ fn strip_empty_text_blocks(messages: &mut [Msg]) {
             message.shift_remove("content");
             continue;
         }
-        let Some(Value::Array(content)) = message.get("content") else {
-            continue;
+        let needs_normalize = match message.get("content") {
+            Some(Value::Array(content)) if !content.is_empty() => {
+                content.iter().any(is_blank_text_block)
+            }
+            _ => false,
         };
-        if content.is_empty() {
+        if !needs_normalize {
             continue;
         }
-        let kept = normalize_text_blocks(content);
-        if kept.len() == content.len() {
+        let content = match message.get_mut("content") {
+            Some(Value::Array(content)) => std::mem::take(content),
+            _ => continue,
+        };
+        let orig_len = content.len();
+        let kept = normalize_text_blocks_owned(content);
+        if kept.len() == orig_len {
+            if let Some(Value::Array(slot)) = message.get_mut("content") {
+                *slot = kept;
+            }
             continue;
         }
         if !kept.is_empty() {
-            message.insert("content".to_owned(), Value::Array(kept));
+            if let Some(Value::Array(slot)) = message.get_mut("content") {
+                *slot = kept;
+            }
         } else if truthy(message.get("tool_calls")) {
             message.shift_remove("content");
         } else {
@@ -734,17 +808,17 @@ const MESSAGE_ORDER: [&str; 9] = [
     "extra_content",
 ];
 
-fn canonicalize_owned(message: Msg) -> Msg {
+fn canonicalize(message: Msg) -> Msg {
     let mut out = reorder_owned(message, &MESSAGE_ORDER);
     if let Some(Value::Array(calls)) = out.get_mut("tool_calls") {
         for call in calls.iter_mut() {
             if let Value::Object(call_map) = call {
-                let taken = std::mem::take(call_map);
-                let mut reordered =
-                    reorder_owned(taken, &["id", "type", "function", "extra_content"]);
-                if let Some(Value::Object(fn_map)) = reordered.get_mut("function") {
-                    let fn_taken = std::mem::take(fn_map);
-                    *fn_map = reorder_owned(fn_taken, &["name", "arguments"]);
+                let mut reordered = reorder_owned(
+                    std::mem::take(call_map),
+                    &["id", "type", "function", "extra_content"],
+                );
+                if let Some(Value::Object(function)) = reordered.get_mut("function") {
+                    *function = reorder_owned(std::mem::take(function), &["name", "arguments"]);
                 }
                 *call_map = reordered;
             }
@@ -1080,7 +1154,7 @@ fn build_body_inner(
     }
     let messages: Vec<Value> = clean
         .into_iter()
-        .map(|message| Value::Object(canonicalize_owned(message)))
+        .map(|message| Value::Object(canonicalize(message)))
         .collect();
     body.insert("messages".to_owned(), Value::Array(messages));
     Ok(body)

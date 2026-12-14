@@ -6,8 +6,10 @@ import { disposeUsageRecoveryNotice } from './renderers/usage-recovery-notice';
  * Compose typed conversation block renderers for ConversationSurface. Owns
  * dispatch and block disposal only; content policy belongs to renderers/.
  */
-import { disposeRichMarkdown } from '../../rich-response/markdown';
-import { disposeRichResponse } from '../../rich-response/renderer';
+import {
+  disposeRichMarkdownIfLoaded,
+  disposeRichResponseIfLoaded,
+} from '../../rich-response/detect';
 import type { ConversationSurfaceRenderers } from './surface-contracts';
 import { disposeLazyToolResult } from './lazy-tool-result';
 import type { ClassicConversationRendererPorts } from './renderers/ports';
@@ -86,8 +88,8 @@ export function createClassicConversationRenderers(
       disposeToolEffectNotice(node);
 
       const body = node.querySelector<HTMLElement>('.md-content');
-      if (body) disposeRichMarkdown(body);
-      node.querySelectorAll<HTMLElement>('[data-tool-rich-response]').forEach(disposeRichResponse);
+      if (body) disposeRichMarkdownIfLoaded(body);
+      node.querySelectorAll<HTMLElement>('[data-tool-rich-response]').forEach(disposeRichResponseIfLoaded);
       disposeLazyToolResult(node);
       disposeToolBody(node);
       disposeThinkingBody(node);

@@ -1618,24 +1618,151 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glob_and_narrative_and_provision() {
+    fn glob_work_items_checkers_narratives_and_recovery_cursor_work() {
         assert!(fnmatch_glob("src/foo/bar.rs", "src/*.rs"));
         assert!(fnmatch_glob("a.py", "[ab].py"));
         assert!(!fnmatch_glob("c.py", "[ab].py"));
         assert!(fnmatch_glob("c.py", "[!ab].py"));
+        assert!(fnmatch_glob("m.rs", "[a-z].rs"));
+        assert!(fnmatch_glob("ab", "a?"));
+        assert!(fnmatch_glob("[x", "[x")); // unclosed '[' treated literally
+
+        let start = build_work_item_start(&json!({
+            "work_id": "pw_1",
+            "task_id": "t1",
+            "conversation_id": "c1",
+            "title": "Build",
+            "trigger": "user",
+            "now_ms": 1000,
+            "priority": 400
+        }));
+        assert_eq!(start["status"], "active");
+        assert_eq!(start["startedAt"], 1000);
+        assert_eq!(start["_titlePriority"], 400);
+
+        let paths = extract_changed_paths_raw(&json!({
+            "fn_name": "edit_file",
+            "write_tools": ["edit_file"],
+            "meta": {"fileChanges": [{"path": "a.rs"}]},
+            "fn_args": {"path": "b.rs", "edits": [{"path": "c.rs"}]}
+        }));
+        assert_eq!(paths, vec!["a.rs", "b.rs", "c.rs"]);
+        let readonly_paths = extract_changed_paths_raw(&json!({
+            "fn_name": "read_file",
+            "write_tools": ["edit_file"],
+            "fn_args": {"path": "ignored.rs"}
+        }));
+        assert!(readonly_paths.is_empty());
+
+        assert_eq!(
+            compose_settled_work_summary(
+                &json!({"summary": "Done", "delivery_summary": "Merged", "max_bytes": 100})
+            ),
+            "Done\nMerged"
+        );
+        assert_eq!(
+            compose_settled_work_summary(&json!({"summary": "Done only", "delivery_summary": ""})),
+            "Done only"
+        );
+
+        let chk_ok = build_checker_result(
+            &json!({"checker_id": "lint", "version": 2, "exit_code": 0, "duration_ms": -5}),
+        );
+        assert_eq!(chk_ok["ok"], true);
+        assert_eq!(chk_ok["summary"], "passed");
+        assert_eq!(chk_ok["durationMs"], 0);
+        let chk_fail =
+            build_checker_result(&json!({"checker_id": "lint", "version": 2, "exit_code": 1}));
+        assert_eq!(chk_fail["ok"], false);
+        assert_eq!(chk_fail["summary"], "exit code 1");
+        let chk_err = build_checker_result(
+            &json!({"checker_id": "lint", "version": 2, "timed_out": true, "error": "timeout"}),
+        );
+        assert_eq!(chk_err["ok"], false);
+        assert_eq!(chk_err["summary"], "timeout");
+
+        let matched = match_checker_globs(&json!({
+            "changed_paths": ["packages/a/src/lib.rs"],
+            "definitions": [
+                {"checkerId": "rust", "pathGlobs": ["*.rs"]},
+                {"checkerId": "docs", "pathGlobs": ["*.md"]}
+            ]
+        }));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0]["checkerId"], "rust");
 
         let nav = build_narrative_command(&json!({
-            "kind": "note",
+            "kind": "",
             "text": "hello world",
             "work_id": "w1",
             "conversation_id": "c1",
             "max_bytes": 720,
         }))
         .unwrap();
+        assert_eq!(nav["kind"], "note");
         assert!(nav["command_id"]
             .as_str()
             .unwrap()
             .starts_with("project-narrative:"));
+        assert_eq!(
+            build_narrative_command(&json!({"text": ""})),
+            Err(RpcError::value("narrative text is required"))
+        );
+
+        let fail_nav = build_integration_failure_narrative(&json!({"work_id": "w9", "reason": ""}));
+        assert!(fail_nav["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown failure"));
+        assert!(fail_nav["command_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("project-integration-narrative:w9:"));
+
+        let cancelled = extract_cancelled_recovery_candidates(&json!({
+            "snapshot": {"projects": [{"ownerUserId": 7, "projectKey": "/p", "cancelledWorkItems": [{"id": "w1"}]}]}
+        }));
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0]["owner_user_id"], 7);
+
+        assert_eq!(
+            validate_recovery_next_cursor(&json!({"snapshot": {"capped": false}})),
+            Ok(json!({"done": true, "next_cursor": null}))
+        );
+        assert_eq!(
+            validate_recovery_next_cursor(
+                &json!({"snapshot": {"capped": true, "nextCursor": {"k": 2}}, "cursor": {"k": 1}})
+            ),
+            Ok(json!({"done": false, "next_cursor": {"k": 2}}))
+        );
+        assert_eq!(
+            validate_recovery_next_cursor(
+                &json!({"snapshot": {"capped": true, "nextCursor": {"k": 1}}, "cursor": {"k": 1}})
+            ),
+            Err(RpcError::runtime(
+                "Project Brain capped recovery page has no advancing cursor"
+            ))
+        );
+    }
+
+    #[test]
+    fn coordination_provision_reports_workers_wait_and_continuation_render() {
+        assert_eq!(
+            build_coordination_public(&json!({"path": "/p", "row": null}))["availability"],
+            "unbound"
+        );
+        assert_eq!(
+            build_coordination_public(
+                &json!({"path": "/p", "row": {"version": 3, "value": {"conversationId": "c1"}}, "available": true})
+            )["availability"],
+            "available"
+        );
+        assert_eq!(
+            build_coordination_public(
+                &json!({"path": "/p", "row": {"version": 3, "value": {"conversationId": "c1"}}, "available": false})
+            )["availability"],
+            "unavailable"
+        );
 
         let prov = prepare_coordination_provision(&json!({
             "key": "k1",
@@ -1644,6 +1771,7 @@ mod tests {
             "title": "  Coord  ",
             "command_id": "cmd-1",
             "provision_setting": "_coordinatorProvision",
+            "settings": {"model": "gpt-5.4"}
         }))
         .unwrap();
         assert_eq!(prov["trimmed_title"], "Coord");
@@ -1651,19 +1779,105 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("coordinator-"));
-    }
+        assert_eq!(prov["create_settings"]["model"], "gpt-5.4");
+        assert_eq!(prov["create_settings"]["projectPath"], "/proj");
+        assert_eq!(
+            prepare_coordination_provision(&json!({"title": "   ", "command_id": "c"})),
+            Err(RpcError::value("title must contain 1–160 characters"))
+        );
+        assert_eq!(
+            prepare_coordination_provision(&json!({"title": "Ok", "command_id": ""})),
+            Err(RpcError::value("A provision command id is required"))
+        );
 
-    #[test]
-    fn attachments_and_wait_and_session() {
-        let att = parse_attachment_reference(&json!({
-            "reference": "worker:a1/src/main.rs",
+        assert_eq!(
+            validate_worker_thinking_depth(
+                &json!({"candidate": null, "valid_depths": ["low", "high"]})
+            ),
+            Ok(Value::Null)
+        );
+        assert_eq!(
+            validate_worker_thinking_depth(
+                &json!({"candidate": " high ", "valid_depths": ["low", "high"]})
+            ),
+            Ok(json!("high"))
+        );
+        assert_eq!(
+            validate_worker_thinking_depth(&json!({"candidate": "max", "valid_depths": ["low", "high"]})),
+            Err(RpcError::value(
+                "workerThinkingDepth must be one of high, low, or null to inherit the Coordinator thinkingDepth"
+            ))
+        );
+        assert!(build_binding_receipt_command_id("k", "c").starts_with("project-coordination:"));
+
+        // Reports validation & delivery matching & recovery cursor
+        assert_eq!(
+            validate_report_record_meta(&json!({
+                "owner": 1,
+                "project": "/p",
+                "definition": "reportHead",
+                "row": {"version": 1, "value": {"scope": {"owner": 1, "projectPath": "/p"}, "readOrdinal": 2, "latest": {"ordinal": 5}}}
+            })),
+            Ok(Value::Bool(true))
+        );
+        assert_eq!(
+            validate_report_record_meta(&json!({
+                "owner": 1,
+                "project": "/p",
+                "definition": "reportHead",
+                "row": {"version": 1, "value": {"scope": {"owner": 1, "projectPath": "/p"}, "readOrdinal": 6, "latest": {"ordinal": 5}}}
+            })),
+            Err(RpcError::storage_integrity(
+                "Invalid Coordinator report record"
+            ))
+        );
+        let delivered = validate_report_deliver_turn(&json!({
+            "scope": {"coordinatorId": "c1"},
+            "request": {"title": "Ship", "message": "Green", "kind": "delivery"},
+            "turn": {"conversationId": "c1", "actor": "assistant", "kind": "coordinator_report.delivery", "turnId": "t1", "ordinal": 4, "createdAt": 100, "projection": {"content": "Ship\n\nGreen"}}
         }))
         .unwrap();
-        assert_eq!(att["kind"], "worker");
-        assert_eq!(att["assignment_id"], "a1");
-        assert_eq!(att["relative"], "src/main.rs");
+        assert_eq!(delivered["matches"], true);
+        assert_eq!(delivered["pointer"]["turnId"], "t1");
+        assert_eq!(
+            validate_report_deliver_turn(&json!({"scope": null})),
+            Err(RpcError::value(
+                "Report idempotency key conflicts with its original message"
+            ))
+        );
+        assert_eq!(
+            validate_report_recovery_page(
+                &json!({"cursor": "a", "page_size": 2, "page": [{"key": "b"}, {"key": "c"}]})
+            ),
+            Ok(json!({"next_cursor": "c"}))
+        );
+        assert_eq!(
+            validate_report_recovery_page(
+                &json!({"cursor": "z", "page_size": 2, "page": [{"key": "a"}]})
+            ),
+            Err(RpcError::storage_integrity(
+                "Invalid report recovery cursor"
+            ))
+        );
 
-        assert!(parse_attachment_reference(&json!({"reference": "worker:bad"})).is_err());
+        // Worker slicing, instructions, wait news classification, and missing refusal.
+        let sliced = slice_request_workers(&json!({
+            "rows": [{"id": "w1"}, {"id": "w2"}, {"id": "w3"}],
+            "cursor": "w1",
+            "limit": 1
+        }))
+        .unwrap();
+        assert_eq!(sliced["start_index"], 1);
+        assert_eq!(sliced["next_cursor"], "w2");
+        assert_eq!(
+            slice_request_workers(&json!({"rows": [{"id": "w1"}], "cursor": "missing"})),
+            Err(RpcError::value("Worker cursor is not in this request"))
+        );
+        let instr = build_running_workers_instruction(
+            &json!({"running_len": 5, "shown_len": 2, "older": true, "has_loops": true}),
+        );
+        assert!(instr.contains("3 more running or starting Workers"));
+        assert!(instr.contains("review_loops"));
 
         let w = classify_wait_news_and_done(&json!({
             "rows": [
@@ -1675,11 +1889,261 @@ mod tests {
         }));
         assert_eq!(w["done"], true);
         assert_eq!(w["fresh_ids"], json!(["a1"]));
-
-        let ts = find_timestamp_boundary(&json!({
-            "since_ms": 500,
-            "timestamps": [100, 400, 600, 700],
+        let w_loop = classify_wait_news_and_done(&json!({
+            "rows": [{"assignment_id": "a1", "status": "completed", "attempt_id": "at2"}],
+            "named_ids": ["a1"],
+            "loop_attempts": {"a1": "at1"},
+            "mode": "any"
         }));
-        assert_eq!(ts, json!(1));
+        assert_eq!(w_loop["done"], true);
+        assert_eq!(
+            build_missing_assignment_refusal("a9")["status"],
+            "failed_to_start"
+        );
+
+        // render_continuation_sections renders board, limit note, questions, ownership, loops, and workers.
+        let rendered = render_continuation_sections(&json!({
+            "tasks": [
+                {"key": "k1", "title": "Limit task", "status": "pending", "blocker": {"kind": "needs_external_resource", "resource": "GPU", "unavailable": true, "limit": "skipped"}}
+            ],
+            "questions": [{"question": "Release?", "default": "wait", "turnId": "t3"}],
+            "ownership": {
+                "active": {"k1": ["a1"]},
+                "unknown": [{"key": "k2", "title": "Unowned"}],
+                "dropped": [{"key": "k3", "title": "Old", "historicalOnly": true}],
+                "dispatched": {},
+                "activeIds": ["a1"],
+                "assignmentIds": ["a1"],
+                "phases": {},
+                "revisions": {},
+                "endedAt": {}
+            },
+            "loops": [{"loop_id": "review-loop-1", "status": "reviewing", "round": 1, "workers": [{"assignment_id": "a1"}], "title": "Audit"}],
+            "workers": [["a1", "needs_review", "Fix bug"]]
+        }));
+        assert!(rendered.contains("Open tasks on your board:"));
+        assert!(rendered.contains("Your questions the owner has not answered:"));
+        assert!(rendered.contains("- [active_owner] k1: a1"));
+        assert!(rendered.contains("- [ownership_unknown] Unowned (task key k2)"));
+        assert!(rendered.contains("- [dropped] Old"));
+        assert!(rendered.contains("review-loop-1: reviewing, round 1"));
+        assert!(rendered.contains("- a1: result to review (review_project_work) — Fix bug"));
+    }
+
+    #[test]
+    fn session_control_review_loop_attachments_catalog_policy_and_births_enforced() {
+        // Session control validation matrix.
+        assert_eq!(
+            validate_control_session_args(&json!({"arguments": {"action": "set_model"}})),
+            Ok(json!({"action": "set_model"}))
+        );
+        assert_eq!(
+            validate_control_session_args(&json!({"arguments": {"action": "bogus"}})),
+            Err(RpcError::value("action must be continue, checkpoint_resume, regenerate, stop, hold, resume, follow_up or set_model"))
+        );
+        assert_eq!(
+            validate_control_session_args(
+                &json!({"arguments": {"action": "resume", "attachments": ["a"]}})
+            ),
+            Err(RpcError::value(
+                "attachments go with a follow_up instruction only"
+            ))
+        );
+        assert_eq!(
+            validate_control_session_fields(&json!({"action": "stop", "arguments": {"turn_id": "t1", "attempt_id": "a1", "idempotency_key": "k1"}}))
+                .unwrap()["turn_id"],
+            "t1"
+        );
+        assert_eq!(
+            validate_control_session_fields(
+                &json!({"action": "resume", "arguments": {"turn_id": "t1", "attempt_id": "a1", "idempotency_key": "k1", "expected_revision": 0}})
+            ),
+            Err(RpcError::value(
+                "expected_revision must be the observed Turn projectionRevision"
+            ))
+        );
+        assert_eq!(
+            validate_control_session_attempt(&json!({
+                "conversation_id": "c1",
+                "turn_id": "t1",
+                "principal_tenant_id": "ten-1",
+                "attempt": {"conversationId": "c1", "turnId": "t1", "config": {"_turnPrincipalTenantId": "ten-2"}}
+            })),
+            Err(RpcError::permission(
+                "Conversation execution belongs to another tenant"
+            ))
+        );
+        assert_eq!(
+            plan_hold_attempt(&json!({
+                "lead_hold_cause": "lead_hold",
+                "turn": {"status": "interrupted", "settlement": {"cause": "lead_hold"}},
+                "attempt": {"attemptId": "a1", "status": "interrupted"}
+            }))
+            .unwrap()["already_held"],
+            true
+        );
+        assert_eq!(
+            plan_hold_attempt(&json!({
+                "lead_hold_cause": "lead_hold",
+                "turn": {"status": "running"},
+                "attempt": {"attemptId": "a1", "status": "pending", "queueBinding": {"queueId": "q1"}}
+            })),
+            Err(RpcError::value(
+                "This Attempt is still queued; hold a Worker once its Attempt runs"
+            ))
+        );
+
+        // Review loop record validation & pending loop filtering.
+        let pfx = review_loop_prefix(1, "/p");
+        let scope = json!({"user_id": 1, "project_path": "/p", "conversation_id": "c1", "binding_revision": 2, "tenant_id": "t1"});
+        let good_row = json!({
+            "key": format!("{pfx}review-loop-1"),
+            "version": 3,
+            "value": {
+                "loopId": "review-loop-1",
+                "owner": 1,
+                "projectPath": "/p",
+                "coordinatorId": "c1",
+                "bindingRevision": 2,
+                "tenantId": "t1",
+                "title": "Audit",
+                "rounds": [],
+                "authorAssignmentId": "a1",
+                "createdAt": 100
+            }
+        });
+        assert_eq!(
+            validate_review_loop_record(
+                &json!({"row": good_row, "scope": scope, "loop_id": "review-loop-1"})
+            )
+            .unwrap()["version"],
+            3
+        );
+        let mut wrong_tenant = good_row.clone();
+        wrong_tenant["value"]["tenantId"] = json!("t2");
+        assert_eq!(
+            validate_review_loop_record(
+                &json!({"row": wrong_tenant, "scope": scope, "loop_id": "review-loop-1"})
+            ),
+            Err(RpcError::permission(
+                "review-loop-1 belongs to another tenant"
+            ))
+        );
+        let mut closed_row = good_row.clone();
+        closed_row["value"]["outcome"] = json!({"status": "passed"});
+        let pending = filter_pending_review_loops(
+            &json!({"rows": [good_row, closed_row, wrong_tenant], "scope": scope}),
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["loop_id"], "review-loop-1");
+
+        // Attachments & report file paths & message image URLs.
+        assert_eq!(
+            validate_report_file_paths(&json!({"paths": ["a.pdf", " a.pdf ", "b.pptx"]})),
+            Ok(vec!["a.pdf".to_owned(), "b.pptx".to_owned()])
+        );
+        assert_eq!(
+            validate_report_file_paths(&json!({"paths": [""]})),
+            Err(RpcError::value("files must be a list of file paths"))
+        );
+        assert_eq!(
+            build_report_file_entry(
+                &json!({"path": "d.pptx", "receipt": {"filename": "D.PPTX", "artifactId": "a1"}})
+            )["kind"],
+            "deck"
+        );
+        assert_eq!(
+            parse_attachment_reference(&json!({"reference": "att_media_xyz"})),
+            Ok(json!({"kind": "media", "attachment_id": "xyz"}))
+        );
+        assert_eq!(
+            parse_attachment_reference(&json!({"reference": "worker:a1/src/main.rs"})),
+            Ok(json!({"kind": "worker", "assignment_id": "a1", "relative": "src/main.rs"}))
+        );
+        assert_eq!(
+            parse_attachment_reference(&json!({"reference": "worker:bad"})),
+            Err(RpcError::attachment_refused(
+                "worker:bad: name a Worker file as worker:<assignment_id>/<path>"
+            ))
+        );
+        assert_eq!(
+            parse_attachment_reference(
+                &json!({"reference": "file://DATA:/dir/f.csv", "labels": {"data": "/mnt/data"}})
+            ),
+            Ok(json!({"kind": "labeled_workspace", "root": "/mnt/data", "relative": "dir/f.csv"}))
+        );
+        assert_eq!(
+            format_attachment_record(
+                &json!({"attachmentId": "1", "name": "", "mimeType": "image/png"})
+            ),
+            json!({"attachmentId": "1", "name": "attachment", "mimeType": "image/png"})
+        );
+        let urls = collect_message_image_urls(&json!({
+            "messages": [{
+                "images": [{"url": "u1", "preview": "p1"}],
+                "content": [{"type": "image_url", "image_url": {"url": "u2"}}]
+            }],
+            "steered_images": ["u3"]
+        }));
+        assert_eq!(urls, vec!["u1", "p1", "u2", "u3"]);
+
+        // Catalog, scan bounds, timestamp boundary, session policy, and birth rows.
+        assert_eq!(
+            validate_catalog_page_result(
+                &json!({"limit": 2, "result": {"items": [{}], "total_count": 3, "has_more": true}})
+            ),
+            Ok(json!({"total_count": 3, "has_more": true}))
+        );
+        assert_eq!(
+            validate_catalog_page_result(
+                &json!({"limit": 1, "result": {"items": [{}, {}], "total_count": 2, "has_more": false}})
+            ),
+            Err(RpcError::runtime("conversation catalog total is malformed"))
+        );
+        assert_eq!(
+            validate_scan_bounded_args(&json!({"max_batch": 10, "batch_size": 0})),
+            Err(RpcError::value(
+                "batch_size must be an integer between 1 and 10"
+            ))
+        );
+        assert_eq!(
+            find_timestamp_boundary(&json!({"since_ms": 500, "timestamps": [100, 400, 600, 700]})),
+            json!(1)
+        );
+        assert_eq!(
+            validate_catalog_query_init(
+                &json!({"max_limit": 10, "max_gather": 0.5, "max_active_gathers": 5, "gather_seconds": 0.25})
+            ),
+            Ok(json!({"max_active_gathers": 5, "gather_seconds": 0.25}))
+        );
+        assert_eq!(
+            validate_catalog_query_init(
+                &json!({"max_limit": 10, "max_gather": 0.5, "max_active_gathers": 5, "gather_seconds": 1.0})
+            ),
+            Err(RpcError::value("gather_seconds must be between 0 and 0.5"))
+        );
+
+        let policy = resolve_session_policy_plan(&json!({
+            "use_composer_model": true,
+            "current_model": "old",
+            "resolved": {"model": "gpt-5.4", "modelRef": {"model_id": "other-model"}},
+            "coord_resolved": {"thinkingDepth": "high", "thinkingEnabled": true}
+        }));
+        assert_eq!(policy["config_updates"]["model"], "gpt-5.4");
+        assert_eq!(policy["config_updates"]["thinkingDepth"], "high");
+        assert_eq!(policy["route"], json!({"preset": "gpt-5.4"}));
+
+        assert_eq!(
+            build_birth_row(
+                &json!({"assignment_id": "a1", "conversation_id": "c1", "title": "Work"})
+            )["status"],
+            "starting"
+        );
+        assert_eq!(
+            build_birth_row(
+                &json!({"assignment_id": "a1", "conversation_id": "c1", "title": "Work", "failure": {"msg": "boom"}})
+            )["status"],
+            "failed_to_start"
+        );
     }
 }

@@ -404,18 +404,16 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
         return dossier;
     }
 
+    let query_match = lexical::matching_text(query);
+    let compiled_facets: Vec<CompiledFacet<'_>> =
+        dossier.facets.iter().map(CompiledFacet::new).collect();
+
     let mut candidates: Vec<Candidate> = Vec::new();
     for page in pages {
         match page.text.as_deref() {
             Some(text) if !text.trim().is_empty() => {
                 dossier.pages_read += 1;
-                collect_candidates(
-                    page,
-                    text,
-                    &dossier.facets,
-                    &lexical::matching_text(query),
-                    &mut candidates,
-                );
+                collect_candidates(page, text, &compiled_facets, &query_match, &mut candidates);
             }
             _ => {}
         }
@@ -423,9 +421,9 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
     dossier.pages_failed = failed_pages(pages);
 
     let budget = max_chars.saturating_sub(HEADER_RESERVE_CHARS);
-    let selected = select_units(&candidates, dossier.facets.len(), budget);
+    let (selected, selected_mask) = select_units(&candidates, dossier.facets.len(), budget);
     let mut used_hosts: BTreeSet<String> = BTreeSet::new();
-    for index in selected {
+    for &index in &selected {
         let candidate = &candidates[index];
         used_hosts.insert(candidate.host.clone());
         dossier.units.push(candidate.unit.clone());
@@ -433,8 +431,8 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
     dossier.hosts = used_hosts.len();
 
     let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-    for candidate in &candidates {
-        if !dossier.units.iter().any(|u| u == &candidate.unit) {
+    for (idx, candidate) in candidates.iter().enumerate() {
+        if !selected_mask[idx] {
             continue;
         }
         for &facet in &candidate.facets {
@@ -446,13 +444,12 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
     // body passage does not repeat it.
     let mut title_counts: BTreeMap<usize, usize> = BTreeMap::new();
     for page in pages.iter().filter(|page| page.text.is_some()) {
-        let title_match = lexical::matching_text(&page.title);
+        let (title_terms, title_match) = lexical::tokenize_and_matching_text(&page.title);
         if title_match.trim().is_empty() {
             continue;
         }
-        let title_terms: HashSet<String> = lexical::tokenize(&page.title).into_iter().collect();
-        for (index, facet) in dossier.facets.iter().enumerate() {
-            if facet_supports(facet, &title_match, &title_terms) {
+        for (index, compiled) in compiled_facets.iter().enumerate() {
+            if compiled.supports(&title_match, &title_terms) {
                 *title_counts.entry(index).or_default() += 1;
             }
         }
@@ -478,7 +475,7 @@ pub fn build_dossier(query: &str, pages: &[EvidencePage], max_chars: usize) -> D
         .filter(|(_, count)| *count == 0)
         .map(|(label, _)| label.clone())
         .collect();
-    dossier.conflicts = find_conflicts(&candidates, &dossier.units, &dossier.facets);
+    dossier.conflicts = find_conflicts(&candidates, &selected_mask, &dossier.facets);
     dossier
 }
 
@@ -520,6 +517,66 @@ fn failed_pages(pages: &[EvidencePage]) -> Vec<(String, String)> {
         .collect()
 }
 
+struct CompiledFacet<'a> {
+    facet: &'a Facet,
+    match_label: String,
+    /// `(term, morphological_variants)` precomputed once per query for `FacetKind::Term`.
+    term_variants: Vec<(&'a str, Vec<String>)>,
+    is_section_id: bool,
+}
+
+impl<'a> CompiledFacet<'a> {
+    fn new(facet: &'a Facet) -> Self {
+        let match_label = match facet.kind {
+            FacetKind::Term => String::new(),
+            FacetKind::Quoted | FacetKind::Identifier | FacetKind::Article | FacetKind::Date => {
+                lexical::matching_text(&facet.label)
+            }
+        };
+        let term_variants = if facet.kind == FacetKind::Term {
+            facet
+                .terms
+                .iter()
+                .map(|term| {
+                    let mut variants = Vec::new();
+                    if term.chars().count() >= 3 {
+                        if let Some(singular) = term.strip_suffix('s') {
+                            if singular != term.as_str() {
+                                variants.push(singular.to_owned());
+                            }
+                        }
+                        variants.push(format!("{term}s"));
+                        variants.push(format!("{term}es"));
+                    }
+                    (term.as_str(), variants)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let is_section_id =
+            facet.kind == FacetKind::Identifier && is_section_identifier(&facet.label);
+        Self {
+            facet,
+            match_label,
+            term_variants,
+            is_section_id,
+        }
+    }
+
+    fn supports(&self, block_match: &str, block_terms: &HashSet<String>) -> bool {
+        match self.facet.kind {
+            FacetKind::Term => self.term_variants.iter().all(|(term, variants)| {
+                block_terms.contains(*term)
+                    || variants.iter().any(|variant| block_terms.contains(variant))
+            }),
+            FacetKind::Quoted | FacetKind::Identifier | FacetKind::Article | FacetKind::Date => {
+                !self.match_label.is_empty() && block_match.contains(&self.match_label)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
     unit: EvidenceUnit,
@@ -532,12 +589,64 @@ struct Candidate {
     heading_is_locator: bool,
     /// A followed source link is more specific than its parent's link text.
     deeper: bool,
+    quote_chars: usize,
+}
+
+fn collapse_whitespace_lower(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if chars::is_space(c) {
+            pending_space = !collapsed.is_empty();
+        } else {
+            if pending_space {
+                collapsed.push(' ');
+                pending_space = false;
+            }
+            collapsed.push(c);
+        }
+    }
+    chars::lower(&collapsed)
+}
+
+fn evaluate_heading(
+    effective_heading: &str,
+    facets: &[CompiledFacet<'_>],
+    page_has_locator: bool,
+    query_match: &str,
+) -> (usize, bool) {
+    if effective_heading.is_empty() {
+        return (0, false);
+    }
+    let (heading_terms, heading_match) = lexical::tokenize_and_matching_text(effective_heading);
+    let mut heading_hits = 0usize;
+    let mut heading_is_locator = false;
+    let mut heading_is_article = false;
+    for compiled in facets {
+        if compiled.supports(&heading_match, &heading_terms) {
+            heading_hits += 1;
+            if compiled.facet.kind == FacetKind::Article {
+                heading_is_article = true;
+                if page_has_locator {
+                    heading_is_locator = true;
+                }
+            } else if compiled.is_section_id {
+                heading_is_locator = true;
+            }
+        }
+    }
+    let heading_in_query =
+        heading_match.split_whitespace().count() >= 2 && query_match.contains(&heading_match);
+    if heading_in_query && !heading_is_article {
+        heading_is_locator = true;
+    }
+    (heading_hits, heading_is_locator)
 }
 
 fn collect_candidates(
     page: &EvidencePage,
     text: &str,
-    facets: &[Facet],
+    facets: &[CompiledFacet<'_>],
     query_match: &str,
     out: &mut Vec<Candidate>,
 ) {
@@ -546,16 +655,18 @@ fn collect_candidates(
     let mut position = 0;
     let mut current_heading = String::new();
     let page_context = format!("{} {}", page.title, page.url);
-    let page_terms: HashSet<String> = lexical::tokenize(&page_context).into_iter().collect();
-    let page_match = lexical::matching_text(&page_context);
-    let page_has_locator = facets.iter().any(|facet| {
-        matches!(facet.kind, FacetKind::Quoted | FacetKind::Identifier)
-            && facet_supports(facet, &page_match, &page_terms)
+    let (page_terms, page_match) = lexical::tokenize_and_matching_text(&page_context);
+    let page_has_locator = facets.iter().any(|compiled| {
+        matches!(
+            compiled.facet.kind,
+            FacetKind::Quoted | FacetKind::Identifier
+        ) && compiled.supports(&page_match, &page_terms)
     });
+    let mut cached_heading = String::new();
+    let mut cached_heading_eval = (0usize, false);
+
     for block in text_blocks(text) {
-        let key = chars::lower(&chars::collapse_whitespace(
-            &block.text.chars().collect::<Vec<_>>(),
-        ));
+        let key = collapse_whitespace_lower(&block.text);
         if key.is_empty() || !seen_blocks.insert(key) {
             continue;
         }
@@ -565,71 +676,54 @@ fn collect_candidates(
         if is_link_only_block(&block.text) {
             continue;
         }
-        let block_terms: HashSet<String> = lexical::tokenize(&block.text).into_iter().collect();
-        let block_match = lexical::matching_text(&block.text);
+        let (block_terms, block_match) = lexical::tokenize_and_matching_text(&block.text);
         if !block.heading.is_empty() {
             current_heading = block.heading.clone();
         }
         // The HTML-to-Markdown extractor does not always preserve an
         // `Article 50` heading. A block that is exactly an article label is a
         // section locator for the plain paragraphs that follow it.
-        if page_has_locator {
-            if let Some(label) = facets.iter().find_map(|facet| {
-                (facet.kind == FacetKind::Article
-                    && !block_match.is_empty()
-                    && lexical::matching_text(&facet.label) == block_match)
-                    .then(|| facet.label.clone())
+        if page_has_locator && !block_match.is_empty() {
+            if let Some(label) = facets.iter().find_map(|compiled| {
+                (compiled.facet.kind == FacetKind::Article && compiled.match_label == block_match)
+                    .then(|| compiled.facet.label.clone())
             }) {
-                current_heading = label.clone();
+                current_heading = label;
             }
         }
         let effective_heading = if current_heading.is_empty() {
-            block.heading.clone()
+            block.heading.as_str()
         } else {
-            current_heading.clone()
+            current_heading.as_str()
         };
-        let heading_terms: HashSet<String> =
-            lexical::tokenize(&effective_heading).into_iter().collect();
-        let heading_match = lexical::matching_text(&effective_heading);
+        if effective_heading != cached_heading.as_str() {
+            cached_heading.clear();
+            cached_heading.push_str(effective_heading);
+            cached_heading_eval =
+                evaluate_heading(effective_heading, facets, page_has_locator, query_match);
+        }
+        let (heading_hits, heading_is_locator) = cached_heading_eval;
+
         let mut matches: Vec<usize> = Vec::new();
         let mut density = 0;
-        let mut heading_hits = 0;
-        let mut heading_is_locator = false;
-        let heading_in_query =
-            heading_match.split_whitespace().count() >= 2 && query_match.contains(&heading_match);
-        for (index, facet) in facets.iter().enumerate() {
-            if facet_supports(facet, &block_match, &block_terms) {
+        for (index, compiled) in facets.iter().enumerate() {
+            if compiled.supports(&block_match, &block_terms) {
                 matches.push(index);
-                density += facet
+                density += compiled
+                    .facet
                     .terms
                     .iter()
                     .filter(|term| block_terms.contains(*term))
                     .count();
             }
-            if !effective_heading.is_empty()
-                && facet_supports(facet, &heading_match, &heading_terms)
-            {
-                heading_hits += 1;
-                if (facet.kind == FacetKind::Article && page_has_locator)
-                    || (facet.kind == FacetKind::Identifier && is_section_identifier(&facet.label))
-                {
-                    heading_is_locator = true;
-                }
-            }
-        }
-        let heading_is_article = facets.iter().any(|facet| {
-            facet.kind == FacetKind::Article
-                && facet_supports(facet, &heading_match, &heading_terms)
-        });
-        if heading_in_query && !heading_is_article {
-            heading_is_locator = true;
         }
         if matches.is_empty() && !heading_is_locator {
             position += 1;
             continue;
         }
         let quote = block.text.trim().to_string();
-        if quote.chars().count() < MIN_QUOTE_CHARS {
+        let quote_chars = quote.chars().count();
+        if quote_chars < MIN_QUOTE_CHARS {
             position += 1;
             continue;
         }
@@ -643,12 +737,12 @@ fn collect_candidates(
                 end: block.end,
                 facets: matches
                     .iter()
-                    .map(|&index| facets[index].label.clone())
+                    .map(|&index| facets[index].facet.label.clone())
                     .collect(),
                 via: page.via.clone(),
                 source: page.source.clone(),
                 archived: page.archived.clone(),
-                heading: effective_heading.clone(),
+                heading: effective_heading.to_owned(),
             },
             facets: matches,
             host: host.clone(),
@@ -657,6 +751,7 @@ fn collect_candidates(
             heading_hits,
             heading_is_locator,
             deeper: page.via.is_some(),
+            quote_chars,
         });
         position += 1;
     }
@@ -669,62 +764,30 @@ fn is_section_identifier(label: &str) -> bool {
     label.matches('.').count() >= 2
 }
 
-fn term_matches(term: &str, terms: &HashSet<String>) -> bool {
-    if terms.contains(term) {
-        return true;
-    }
-    if term.chars().count() < 3 {
-        return false;
-    }
-    let mut variants = Vec::new();
-    if let Some(singular) = term.strip_suffix('s') {
-        variants.push(singular.to_string());
-    }
-    variants.push(format!("{term}s"));
-    variants.push(format!("{term}es"));
-    variants
-        .into_iter()
-        .any(|variant| variant != term && terms.contains(&variant))
-}
-
-fn facet_supports(facet: &Facet, block_match: &str, block_terms: &HashSet<String>) -> bool {
-    match facet.kind {
-        FacetKind::Term => facet
-            .terms
-            .iter()
-            .all(|term| term_matches(term, block_terms)),
-        FacetKind::Quoted => {
-            let label = lexical::matching_text(&facet.label);
-            !label.is_empty() && block_match.contains(&label)
-        }
-        FacetKind::Identifier | FacetKind::Article | FacetKind::Date => {
-            // Version/act/article identifiers must appear as the identifier
-            // itself. Falling back to individual digits would let `2.2` match
-            // every section number that happens to contain a `2`.
-            let label = lexical::matching_text(&facet.label);
-            !label.is_empty() && block_match.contains(&label)
-        }
-    }
-}
-
 /// Greedy set cover over facets, then one corroborating passage from each
 /// additional host while the passage budget remains. Independent sources get a
 /// place only after the facet coverage is complete.
-fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> Vec<usize> {
+fn select_units(
+    candidates: &[Candidate],
+    facet_count: usize,
+    budget: usize,
+) -> (Vec<usize>, Vec<bool>) {
     let mut selected: Vec<usize> = Vec::new();
-    let mut uncovered: BTreeSet<usize> = (0..facet_count).collect();
+    let mut selected_mask = vec![false; candidates.len()];
+    let mut uncovered = vec![true; facet_count];
+    let mut uncovered_count = facet_count;
     let mut spent = 0usize;
 
-    while !uncovered.is_empty() {
+    while uncovered_count > 0 {
         let best = candidates
             .iter()
             .enumerate()
-            .filter(|(index, _)| !selected.contains(index))
+            .filter(|&(index, _)| !selected_mask[index])
             .filter_map(|(index, candidate)| {
                 let new_coverage = candidate
                     .facets
                     .iter()
-                    .filter(|facet| uncovered.contains(facet))
+                    .filter(|&&facet| uncovered[facet])
                     .count();
                 if new_coverage == 0 {
                     return None;
@@ -756,9 +819,13 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
         };
         let candidate = &candidates[index];
         selected.push(index);
+        selected_mask[index] = true;
         spent += passage_cost(candidate);
-        for facet in &candidate.facets {
-            uncovered.remove(facet);
+        for &facet in &candidate.facets {
+            if uncovered[facet] {
+                uncovered[facet] = false;
+                uncovered_count -= 1;
+            }
         }
     }
 
@@ -766,7 +833,7 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
     // heading even if their terms were already covered by another block. This
     // is what keeps a definition and its exception together.
     for (index, candidate) in candidates.iter().enumerate() {
-        if selected.contains(&index) || !candidate.heading_is_locator {
+        if selected_mask[index] || !candidate.heading_is_locator {
             continue;
         }
         let cost = passage_cost(candidate);
@@ -774,21 +841,22 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
             continue;
         }
         selected.push(index);
+        selected_mask[index] = true;
         spent += cost;
     }
 
-    let mut used_hosts: BTreeSet<String> = selected
+    let mut used_hosts: HashSet<&str> = selected
         .iter()
-        .map(|&index| candidates[index].host.clone())
+        .map(|&index| candidates[index].host.as_str())
         .collect();
     loop {
         let best = candidates
             .iter()
             .enumerate()
-            .filter(|(index, candidate)| {
-                !selected.contains(index)
+            .filter(|&(index, candidate)| {
+                !selected_mask[index]
                     && !candidate.facets.is_empty()
-                    && !used_hosts.contains(&candidate.host)
+                    && !used_hosts.contains(candidate.host.as_str())
             })
             .filter_map(|(index, candidate)| {
                 let cost = passage_cost(candidate);
@@ -812,30 +880,32 @@ fn select_units(candidates: &[Candidate], facet_count: usize, budget: usize) -> 
         };
         let candidate = &candidates[index];
         selected.push(index);
+        selected_mask[index] = true;
         spent += passage_cost(candidate);
-        used_hosts.insert(candidate.host.clone());
+        used_hosts.insert(candidate.host.as_str());
     }
 
-    selected
+    (selected, selected_mask)
 }
 
 fn passage_cost(candidate: &Candidate) -> usize {
-    candidate.unit.quote.chars().count() + 160
+    candidate.quote_chars + 160
 }
 
 fn find_conflicts(
     candidates: &[Candidate],
-    units: &[EvidenceUnit],
+    selected_mask: &[bool],
     facets: &[Facet],
 ) -> Vec<ValueConflict> {
     let mut by_value_set: BTreeMap<(Vec<String>, Vec<String>), ValueConflict> = BTreeMap::new();
     for (index, facet) in facets.iter().enumerate() {
         let supporting: Vec<&Candidate> = candidates
             .iter()
-            .filter(|candidate| {
-                candidate.facets.contains(&index)
-                    && units.iter().any(|unit| unit == &candidate.unit)
+            .enumerate()
+            .filter(|&(cand_idx, candidate)| {
+                selected_mask[cand_idx] && candidate.facets.contains(&index)
             })
+            .map(|(_, candidate)| candidate)
             .collect();
         if supporting.len() < 2 {
             continue;
@@ -1656,5 +1726,67 @@ mod tests {
         assert_eq!(dossier.pages_read, 0);
         assert_eq!(dossier.pages_failed.len(), 1);
         assert!(format_dossier(&dossier).contains("http_403"));
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_build_dossier_10x50kb() {
+        use std::time::Instant;
+
+        let mut pages = Vec::with_capacity(10);
+        for p in 0..10usize {
+            let mut text = String::with_capacity(55_000);
+            for sec in 0..25usize {
+                text.push_str(&format!(
+                    "# Section 2.5.{sec} Criterion Overview (Page {p})\n\n"
+                ));
+                if sec == 8 && p == 2 {
+                    text.push_str(
+                        "# 2.5.8 Target Size (Minimum)\n\n\
+                         For each interactive control, the target size is at least 24 by 24 CSS pixels \
+                         unless the spacing exception applies as of 12 September 2025.\n\n",
+                    );
+                }
+                for para in 0..6usize {
+                    text.push_str(&format!(
+                        "Paragraph {p}.{sec}.{para}: Specifications for accessibility compliance, \
+                         pointer targets, CSS pixels, spacing exceptions, and browser layout engines \
+                         require careful verification across independent documents (ref {p}-{sec}-{para}). \
+                         Additional technical discussion on rendering pipelines, DOM structures, and \
+                         layout heuristics fills out realistic page density for section {sec}.\n\n"
+                    ));
+                }
+            }
+            assert!(text.len() >= 48_000, "page len={}", text.len());
+            pages.push(EvidencePage {
+                url: format!("https://host{p}.example.org/spec/wcag-{p}"),
+                title: format!("WCAG 2.2 Specification Guide Part {p}"),
+                text: Some(text),
+                ..EvidencePage::default()
+            });
+        }
+
+        let query = "\"spacing exception\" WCAG 2.5.8 target size 24 CSS pixels 12 September 2025";
+        let iters = 10usize;
+        let start = Instant::now();
+        let mut last = Dossier::default();
+        for _ in 0..iters {
+            last = build_dossier(query, &pages, 12_000);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let formatted = format_dossier(&last);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in formatted.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        eprintln!(
+            "[BENCH] tofu-search::build_dossier (10 pages x ~50KB): {:.2} ms/call (units={}, gaps={}, hosts={}, fnv64={:016x})",
+            elapsed_ms,
+            last.units.len(),
+            last.gaps.len(),
+            last.hosts,
+            hash
+        );
     }
 }

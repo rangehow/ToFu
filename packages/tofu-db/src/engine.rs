@@ -767,20 +767,25 @@ impl Engine {
         profile.advance(Phase::RecoveryIds);
         check_cancelled()?;
         let mut recovery_ids = BTreeSet::new();
+        let mut history_recovery_ids = BTreeSet::new();
         let mut has_payload_references = false;
         recovery_ids.extend(state.history_manifest_block_id);
         recovery_ids.extend(state.authority_state_root.flatten());
+        history_recovery_ids.extend(state.history_manifest_block_id);
+        history_recovery_ids.extend(state.authority_state_root.flatten());
         for record in &recovery.records {
             check_cancelled()?;
             // Replay below remains the authority for malformed/ambiguous tails.
-            let Ok(envelope) = TransactionEnvelope::decode_skipping_carried(&record.payload) else {
+            if TransactionEnvelope::visit_recovery_ids(&record.payload, |id, is_carried_or_root| {
+                has_payload_references = true;
+                recovery_ids.insert(id);
+                if is_carried_or_root {
+                    history_recovery_ids.insert(id);
+                }
+            })
+            .is_err()
+            {
                 break;
-            };
-            has_payload_references |= !envelope.block_ids.is_empty()
-                || matches!(envelope.authority_state_update, Some(Some(_)));
-            recovery_ids.extend(envelope.block_ids);
-            if let Some(Some(root)) = envelope.authority_state_update {
-                recovery_ids.insert(root);
             }
         }
         profile.set_work(Work::SelectedRecoveryIds, recovery_ids.len() as u64);
@@ -832,25 +837,38 @@ impl Engine {
                 .transpose()?;
             blocks.install_history_payload_catalog(manifest, routing)?;
         }
-        blocks.prepare_history_recovery_until(&mut carried_recovery, should_stop)?;
+        if carried_recovery.is_witnessed() {
+            blocks.prepare_history_recovery_for_ids_until(
+                &mut carried_recovery,
+                history_recovery_ids.into_iter(),
+                should_stop,
+            )?;
+        } else {
+            blocks.prepare_history_recovery_until(&mut carried_recovery, should_stop)?;
+        }
 
         profile.advance(Phase::PayloadReplay);
         check_cancelled()?;
         let mut keep_records = recovery.records.len();
         let mut committed = Vec::with_capacity(recovery.records.len());
+        let mut carried_ranges: Vec<Option<(usize, usize)>> = Vec::new();
         for (index, record) in recovery.records.iter_mut().enumerate() {
             check_cancelled()?;
-            let (envelope, carried, authority_state_carried) =
-                TransactionEnvelope::decode_with_carried(&record.payload)?;
+            let (envelope, authority_state_carried) =
+                TransactionEnvelope::decode_with_carried_ranges(
+                    &record.payload,
+                    &mut carried_ranges,
+                )?;
             let mut truncate_here = false;
             for (slot, block_id) in envelope.block_ids.iter().enumerate() {
                 check_cancelled()?;
-                match carried.get(slot).and_then(Option::as_ref) {
+                match carried_ranges.get(slot).and_then(|slot| *slot) {
                     // Reuse a byte-verified published segment copy; otherwise
                     // stage the carried payload without probing loose files.
                     // Restaging an already packed copy would create another
                     // segment on every read-only daemon reopen.
-                    Some(payload) => {
+                    Some((start, end)) => {
+                        let payload = &record.payload[start..end];
                         let restored =
                             blocks.restore_carried_with_lookup(payload, &mut carried_recovery)?;
                         if restored != *block_id {
@@ -899,10 +917,11 @@ impl Engine {
                 break;
             }
             if let Some(Some(root)) = envelope.authority_state_update {
-                match authority_state_carried.as_ref() {
+                match authority_state_carried {
                     // Same catalog-aware recovery as ordinary block slots;
                     // loose-file reads stay off the carried recovery path.
-                    Some(payload) => {
+                    Some((start, end)) => {
+                        let payload = &record.payload[start..end];
                         let restored =
                             blocks.restore_carried_with_lookup(payload, &mut carried_recovery)?;
                         if restored != root {
@@ -2077,6 +2096,7 @@ impl Engine {
             self.async_publication_in_flight = false;
             self.close_publication_gc_window();
             let _ = self.blocks.fail_background_pack(segment_id);
+            self.notify_publication_lane_free();
         }
         result
     }
@@ -2168,6 +2188,7 @@ impl Engine {
         self.async_publication_in_flight = false;
         self.close_publication_gc_window();
         let _ = self.blocks.fail_background_pack(prepared.segment_id);
+        self.notify_publication_lane_free();
         match outcome {
             // Abandoned before any CONTROL write, by its driver's stop or by a
             // WAL cover the barrier worker had not synchronized by the barrier
@@ -2349,18 +2370,13 @@ impl Engine {
         let can_grow = plan.references.len() < MAX_PAYLOAD_SEGMENTS;
         if can_grow {
             let segment_id = self.next_checkpoint_segment_id();
-            let segment = self.blocks.payload_segment_store()?.create(
+            let (reference, segment) = self.blocks.payload_segment_store()?.create_verified(
                 segment_id,
                 chunk_ids.to_vec(),
-                |block_id| self.blocks.get(block_id),
+                |block_id| self.blocks.get_shared(block_id),
             )?;
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )?;
-            self.blocks.verify_payload_segment(&reference)?;
-            self.blocks.note_packed(chunk_ids)?;
+            self.blocks
+                .install_verified_payload_segment(&reference, segment)?;
             plan.references.push(reference);
             plan.packed.extend(chunk_ids.iter().copied());
             plan.changed = true;
@@ -2401,35 +2417,32 @@ impl Engine {
         // failing the seal on them.
         merged_ids.dedup();
         let segment_id = self.next_checkpoint_segment_id();
-        let segment =
-            self.blocks
-                .payload_segment_store()?
-                .create(segment_id, merged_ids, |block_id| {
-                    // A WAL-restaged overlap wins, preserving recovery's
-                    // repair semantics. Historical IDs already have an exact
-                    // verified segment: never search the whole catalog per ID.
-                    if self.blocks.pending_payload(block_id)?.is_some() {
-                        return self.blocks.get(block_id);
-                    }
-                    self.blocks
-                        .payload_segment_store()?
-                        .get_with_handle(&oldest_segment, block_id)?
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "checkpoint merge source block is missing",
-                            )
-                        })
-                })?;
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
+        let (reference, segment) = self.blocks.payload_segment_store()?.create_verified(
+            segment_id,
+            merged_ids,
+            |block_id| {
+                // A WAL-restaged overlap wins, preserving recovery's
+                // repair semantics. Historical IDs already have an exact
+                // verified segment: never search the whole catalog per ID.
+                if self.blocks.pending_payload(block_id)?.is_some() {
+                    return self.blocks.get(block_id);
+                }
+                self.blocks
+                    .payload_segment_store()?
+                    .get_with_handle(&oldest_segment, block_id)?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "checkpoint merge source block is missing",
+                        )
+                    })
+            },
         )?;
         // The merged-away segment's IDs are in the packed filter while it
         // covers that segment; only the chunk is new.
-        self.blocks.verify_merged_payload_segment(
+        self.blocks.install_verified_merged_payload_segment(
             &reference,
+            segment,
             &oldest,
             &oldest_segment,
             chunk_ids,
@@ -2895,18 +2908,13 @@ impl Engine {
         }
 
         let segment_id = Uuid::new_v4();
-        let segment = self.blocks.payload_segment_store()?.create(
+        let (reference, segment) = self.blocks.payload_segment_store()?.create_verified(
             segment_id,
             sorted_ids.clone(),
-            |block_id| self.blocks.get(block_id),
+            |block_id| self.blocks.get_shared(block_id),
         )?;
-        let reference = PayloadSegmentReference::new(
-            segment.metadata(),
-            segment.first_block_id(),
-            segment.last_block_id(),
-        )?;
-        self.blocks.verify_payload_segment(&reference)?;
-        self.blocks.note_packed(&sorted_ids)?;
+        self.blocks
+            .install_verified_payload_segment(&reference, Arc::clone(&segment))?;
         let mut references = existing_segments.to_vec();
         references.push(reference);
         let manifest = PayloadManifest::new(references)?;
@@ -2981,26 +2989,22 @@ impl Engine {
             (None, 0)
         } else {
             let replacement_id = Uuid::new_v4();
-            let replacement = self.blocks.payload_segment_store()?.create(
-                replacement_id,
-                retained_ids.clone(),
-                |block_id| {
+            let (replacement_reference, replacement) = self
+                .blocks
+                .payload_segment_store()?
+                .create_verified(replacement_id, retained_ids.clone(), |block_id| {
                     retired_segment.get(block_id)?.ok_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             "payload segment GC source block is missing",
                         )
                     })
-                },
-            )?;
-            let replacement_reference = PayloadSegmentReference::new(
-                replacement.metadata(),
-                replacement.first_block_id(),
-                replacement.last_block_id(),
-            )?;
-            self.blocks.verify_payload_segment(&replacement_reference)?;
+                })?;
+            let replacement_file_bytes = replacement.metadata().file_bytes;
+            self.blocks
+                .install_verified_payload_segment(&replacement_reference, replacement)?;
             references[position] = replacement_reference;
-            (Some(replacement_id), replacement.metadata().file_bytes)
+            (Some(replacement_id), replacement_file_bytes)
         };
         let manifest_block_id =
             self.publish_payload_manifest(PayloadManifest::new(references)?, &[])?;
@@ -4232,6 +4236,7 @@ impl Engine {
             // manifest's hash chain (integrity failure under load).
             self.rotation_in_flight = true;
             self.deferred_rotation = Some((snapshot, outcome));
+            self.signal_rotation_wakeup();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "background publication owns materialization; rotation deferred",
@@ -4567,6 +4572,26 @@ impl Engine {
         if let Some(wakeup) = &self.rotation_wakeup {
             wakeup.signal_install();
         }
+    }
+
+    /// Wakes any event-driven background driver (rotation or pack adoption)
+    /// that deferred while `async_publication_in_flight` owned the lane.
+    pub(crate) fn notify_publication_lane_free(&self) {
+        if self.rotation_work_pending() {
+            self.signal_rotation_wakeup();
+        }
+        if self.blocks.has_completed_background_pack() {
+            let _ = self.blocks.wake_background_packer();
+        }
+    }
+
+    /// Whether rotation work is currently pending or deferred (i.e. `Ok(None)`
+    /// from `take_prepared_rotation` means Busy rather than Idle).
+    pub(crate) fn rotation_work_pending(&self) -> bool {
+        self.deferred_rotation.is_some()
+            || self.pending_rotation.is_some()
+            || self.blocks.background_drain_requested()
+            || self.wal.len() >= self.rotation_threshold_bytes
     }
 
     /// Hands a prepared rotation to the daemon's rotation driver.
@@ -5626,7 +5651,7 @@ pub(crate) fn publish_prepared_pack_adoption(
             ids.sort_unstable();
             ids.dedup();
             let stop = prepared.stop.clone();
-            let merged = store.create(merge_id, ids, |id| {
+            let (reference, merged) = store.create_verified(merge_id, ids, |id| {
                 if stop
                     .as_ref()
                     .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire))
@@ -5642,12 +5667,9 @@ pub(crate) fn publish_prepared_pack_adoption(
                     )
                 })
             })?;
-            let reference = PayloadSegmentReference::new(
-                merged.metadata(),
-                merged.first_block_id(),
-                merged.last_block_id(),
-            )?;
-            prepared.blocks.verify_payload_segment(&reference)?;
+            prepared
+                .blocks
+                .install_verified_payload_segment(&reference, merged)?;
             let mut references = prepared.manifest.segments.clone();
             references[index] = reference;
             prepared.manifest = PayloadManifest::new(references)?;

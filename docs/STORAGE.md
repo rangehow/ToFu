@@ -124,7 +124,9 @@ effect. Distributed startup requires the documented preview/read-only mode
 until schema readiness is verified.
 
 Both backends implement the same operation catalog, error codes and owner
-scoping. Backend-specific SQL stays inside `tofu-sql-authority`.
+scoping (including all 8 unified context-ledger operations via the shared
+`tofu-compaction::context_ledger` engine; `NATIVE_ONLY_STORAGE_OPERATIONS` is
+empty). Backend-specific SQL stays inside `tofu-sql-authority`.
 
 ## Durable worker jobs
 

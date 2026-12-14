@@ -380,9 +380,28 @@ setRuntimeService('_loadTranslationRuntime', () => import('./runtime/translation
 /* File upload, image shrink, PDF/VLM, archive & video lazy runtime: loaded on
  * demand when a user attaches/drops/pastes media or restores a pending VLM job. */
 setRuntimeService('_loadUploadRuntime', () => import('./runtime/upload-runtime.generated.js'));
+setRuntimeService('_loadMobilePanelsRuntime', () => import('./runtime/mobile-panels-runtime.generated.js'));
+setRuntimeService('_loadSwarmRuntime', () => import('./runtime/swarm-runtime.generated.js'));
+setRuntimeService('_loadPresenceRuntime', () => import('./runtime/presence-runtime.generated.js'));
 /* Deliverable Studio / Cinema Director controller: lazy-loaded on demand so
  * ordinary chat startup pays zero bytes for multimedia studio interactions. */
 setRuntimeService('_loadCinemaDirector', () => import('./conversation/ui/cinema-director/controller'));
+/* Background agent dock & swarm projection bundle: lazy-loaded only when a
+ * conversation actually carries swarm turns or active background agents. */
+const loadAgentDockBundle = lazySingleton(async () => {
+  const [dockMod, projMod, msgMod] = await Promise.all([
+    import('./agent-sidebar-dock'),
+    import('./agent-sidebar-dock-projection'),
+    import('./conversation/presentation/swarm-messages-projection'),
+  ]);
+  return {
+    createAgentSidebarDock: dockMod.createAgentSidebarDock,
+    backgroundAgentContextHost: dockMod.backgroundAgentContextHost,
+    agentDockProjection: projMod.agentDockProjection,
+    swarmMessagesProjection: msgMod.swarmMessagesProjection,
+  };
+});
+setRuntimeService('_loadAgentDockBundle', loadAgentDockBundle);
 /* The Resource Hub (aliased as Devices for compatibility) is a deep-linkable workspace. */
 registerAction('openResources', () => goToWorkspace('resources'));
 registerAction('openDevices', () => goToWorkspace('resources'));
@@ -412,6 +431,117 @@ const openShortcutsHelpAction = (): void => {
 };
 setRuntimeService('openShortcutsHelp', openShortcutsHelpAction);
 registerAction('openShortcutsHelp', openShortcutsHelpAction);
+
+/* Conversation Context & Execution Dock: lazy lit-html right-hand cockpit (zero startup bytes). */
+const DOCK_OPEN_KEY = 'tofu_conv_dock_open';
+const DOCK_WIDTH_KEY = 'tofu_conv_dock_width';
+const loadConversationDock = lazySingleton(() => import('./surfaces/conversation-dock'));
+type ConvDockHandle = {
+  refresh(): { activityBadge: number; hasLiveWork: boolean };
+  setOpen(open: boolean): void;
+  isOpen(): boolean;
+  getModel(): { activityBadge: number; hasLiveWork: boolean };
+};
+let convDockController: ConvDockHandle | null = null;
+let convDockOpen = false;
+let convDockMountPromise: Promise<ConvDockHandle | null> | null = null;
+let convDockSyncRaf = 0;
+
+const updateConvDockToggleUi = (open: boolean, badge?: number, live?: boolean): void => {
+  const btn = document.getElementById('convDockToggleBtn');
+  if (!btn) return;
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (live !== undefined) btn.dataset.live = live ? 'true' : 'false';
+  const badgeEl = btn.querySelector<HTMLElement>('[data-conv-dock-badge]');
+  if (badgeEl && badge !== undefined) {
+    badgeEl.hidden = badge <= 0;
+    badgeEl.textContent = badge > 99 ? '99+' : String(badge);
+  }
+};
+
+const syncConvDockLayout = (): void => {
+  const mirror = getRuntimeService('_mirrorRailGeometry');
+  if (typeof mirror === 'function') (mirror as () => void)();
+};
+
+const ensureConvDockMounted = async () => {
+  if (convDockController) return convDockController;
+  if (!convDockMountPromise) {
+    convDockMountPromise = loadConversationDock().then((mod) => {
+      const host = document.getElementById('convDock');
+      if (!host) return null;
+      const ports = mod.createRuntimeDockHostPorts(
+        {
+          getService: (name) => getRuntimeService(name),
+          invokeAction: dispatchAppAction,
+        },
+        {
+          onClose: () => { void setConversationDockOpen(false, true); },
+          onWidthChange: () => { syncConvDockLayout(); },
+        },
+      );
+      convDockController = mod.mountConversationDock(host, ports);
+      return convDockController;
+    }).catch((error: unknown) => {
+      convDockMountPromise = null;
+      console.warn('[conv-dock] lazy load failed:', error);
+      return null;
+    });
+  }
+  return convDockMountPromise;
+};
+
+const setConversationDockOpen = async (next: boolean, persist = true): Promise<void> => {
+  convDockOpen = next;
+  if (persist) {
+    try { window.localStorage.setItem(DOCK_OPEN_KEY, next ? '1' : '0'); } catch { /* ignore */ }
+  }
+  const host = document.getElementById('convDock');
+  const backdrop = document.getElementById('convDockBackdrop');
+  document.body.classList.toggle('conv-dock-open', next);
+  if (host) host.hidden = !next;
+  if (backdrop) backdrop.hidden = !next;
+  updateConvDockToggleUi(next);
+  syncConvDockLayout();
+  if (next) {
+    const ctrl = await ensureConvDockMounted();
+    if (!ctrl || !convDockOpen) return;
+    ctrl.setOpen(true);
+    const model = ctrl.getModel();
+    updateConvDockToggleUi(true, model.activityBadge, model.hasLiveWork);
+  } else {
+    convDockController?.setOpen(false);
+  }
+};
+
+const syncConversationDockAction = (): void => {
+  if (convDockSyncRaf) return;
+  convDockSyncRaf = window.requestAnimationFrame(() => {
+    convDockSyncRaf = 0;
+    if (convDockOpen && convDockController) {
+      const model = convDockController.refresh();
+      updateConvDockToggleUi(true, model.activityBadge, model.hasLiveWork);
+    }
+  });
+};
+
+const toggleConversationDockAction = (): void => {
+  void setConversationDockOpen(!convDockOpen, true);
+};
+const openConversationDockAction = (): void => {
+  void setConversationDockOpen(true, true);
+};
+const closeConversationDockAction = (): void => {
+  void setConversationDockOpen(false, true);
+};
+
+setRuntimeService('toggleConversationDock', toggleConversationDockAction);
+setRuntimeService('openConversationDock', openConversationDockAction);
+setRuntimeService('closeConversationDock', closeConversationDockAction);
+setRuntimeService('syncConversationDock', syncConversationDockAction);
+registerAction('toggleConversationDock', toggleConversationDockAction);
+registerAction('openConversationDock', openConversationDockAction);
+registerAction('closeConversationDock', closeConversationDockAction);
 
 // The picker remains authoritative in i18n. Only explicit choices write the
 // owner mirror; startup creates it if absent and never overwrites another device.
@@ -470,6 +600,7 @@ const languageMirror = createLanguageMirror({
   },
 });
 window.addEventListener('tofu:language-change', event => {
+  syncConversationDockAction();
   const detail = (event as CustomEvent<{ language?: unknown; source?: string }>).detail;
   if (detail?.source !== 'user' || !isUiLanguage(detail.language)) return;
   explicitLanguageChoice = true;
@@ -611,6 +742,31 @@ export function startApplication(): Promise<void> {
   };
   return Promise.resolve(runtimeReady).then(() => {
     installIntentFeaturePreload();
+    try {
+      const savedDockW = Number(window.localStorage.getItem(DOCK_WIDTH_KEY));
+      if (Number.isFinite(savedDockW) && savedDockW >= 280 && savedDockW <= 480) {
+        document.documentElement.style.setProperty('--conv-dock-w', `${Math.round(savedDockW)}px`);
+      }
+    } catch { /* ignore */ }
+    document.getElementById('convDockBackdrop')?.addEventListener('click', () => {
+      if (convDockOpen) void setConversationDockOpen(false, true);
+    });
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && convDockOpen && window.innerWidth < 1100 && !document.querySelector('dialog[open]')) {
+        void setConversationDockOpen(false, true);
+      }
+    });
+    let initialDockOpen = false;
+    try {
+      const pref = window.localStorage.getItem(DOCK_OPEN_KEY);
+      if (pref === '1') initialDockOpen = true;
+      else if (pref === null && window.innerWidth >= 1280 && workspaceFromPath(workspacePath()) === 'chat') {
+        initialDockOpen = true;
+      }
+    } catch { /* ignore */ }
+    if (initialDockOpen) {
+      void setConversationDockOpen(true, false);
+    }
     if (!explicitLanguageChoice) {
       retryMirrorInitialization = true;
       languageMirror.initialize(_i18nLang);
@@ -620,6 +776,14 @@ export function startApplication(): Promise<void> {
         const exit = getFeatureBinding('exitPaperMode');
         if (typeof exit === 'function') (exit as () => void)();
         showWorkspace('chat');
+        if (!convDockOpen) {
+          try {
+            const pref = window.localStorage.getItem(DOCK_OPEN_KEY);
+            if (pref === '1' || (pref === null && window.innerWidth >= 1280)) {
+              void setConversationDockOpen(true, false);
+            }
+          } catch { /* ignore */ }
+        }
         return;
       }
       const name = page === 'world' ? 'openWorld' : page === 'devices' ? '_mountDevicesPage' : 'togglePaperMode';

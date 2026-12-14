@@ -4,6 +4,7 @@
 //! and `packages/tofu-memory/src` so both write-time refusal and read-time
 //! redaction execute natively in Rust with zero drift.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -65,42 +66,82 @@ pub fn secret_shape_findings(text: &str) -> Vec<(String, usize)> {
     findings
 }
 
+fn scan_text_secret_findings(
+    field: &str,
+    text: &str,
+    seen: &mut HashSet<String>,
+    findings: &mut Vec<String>,
+) {
+    let mut raw: Vec<(String, usize)> = Vec::new();
+    for m in BEARER_RE.find_iter(text) {
+        raw.push(("bearer".to_string(), m.start()));
+    }
+    if has_kv_separator(text) {
+        for cap in TEXT_SECRET_RE.captures_iter(text) {
+            if let Some(m) = cap.get(1) {
+                let key: String = m
+                    .as_str()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-'
+                    })
+                    .collect();
+                raw.push((key, m.start()));
+            }
+        }
+    }
+    if raw.is_empty() {
+        return;
+    }
+    raw.sort_by_key(|(_, byte_offset)| *byte_offset);
+    for (key, byte_offset) in raw {
+        let line = line_number_at_byte(text, byte_offset);
+        let label = format!("{field}: {key} (line {line})");
+        if seen.insert(label.clone()) {
+            findings.push(label);
+        }
+    }
+}
+
 /// Return deduplicated `field: key (line N)` findings in first-seen order.
 pub fn secret_findings(fields: &Map<String, Value>) -> Vec<String> {
     let mut findings: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for (field, value) in fields {
-        let texts: Vec<&str> = match value {
-            Value::String(s) => vec![s.as_str()],
-            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        for text in texts {
-            let mut raw: Vec<(String, usize)> = Vec::new();
-            for m in BEARER_RE.find_iter(text) {
-                raw.push(("bearer".to_string(), m.start()));
-            }
-            for cap in TEXT_SECRET_RE.captures_iter(text) {
-                if let Some(m) = cap.get(1) {
-                    let key: String = m
-                        .as_str()
-                        .to_lowercase()
-                        .chars()
-                        .filter(|c| {
-                            c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-'
-                        })
-                        .collect();
-                    raw.push((key, m.start()));
+        match value {
+            Value::String(s) => scan_text_secret_findings(field, s, &mut seen, &mut findings),
+            Value::Array(items) => {
+                for text in items.iter().filter_map(Value::as_str) {
+                    scan_text_secret_findings(field, text, &mut seen, &mut findings);
                 }
             }
-            raw.sort_by_key(|(_, byte_offset)| *byte_offset);
-            for (key, byte_offset) in raw {
-                let line = line_number_at_byte(text, byte_offset);
-                let label = format!("{field}: {key} (line {line})");
-                if seen.insert(label.clone()) {
-                    findings.push(label);
-                }
+            _ => {}
+        }
+    }
+    findings
+}
+
+/// Zero-copy slice variant of `secret_findings` + `bare_provider_secret_findings` for internal callers.
+pub(crate) fn all_secret_findings_slices(fields: &[(&str, &str)]) -> Vec<String> {
+    let mut findings: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for &(field, text) in fields {
+        if text.is_empty() {
+            continue;
+        }
+        scan_text_secret_findings(field, text, &mut seen, &mut findings);
+    }
+    for &(field, text) in fields {
+        if text.is_empty() {
+            continue;
+        }
+        for m in PROVIDER_KEY_RE.find_iter(text) {
+            let line = line_number_at_byte(text, m.start());
+            let label = format!("{field}: provider_secret (line {line})");
+            if seen.insert(label.clone()) {
+                findings.push(label);
             }
         }
     }
@@ -117,12 +158,29 @@ pub fn refusal_message(findings: &[String]) -> String {
     )
 }
 
+#[inline]
+fn has_kv_separator(text: &str) -> bool {
+    text.as_bytes().iter().any(|&b| b == b':' || b == b'=')
+}
+
 /// Replace every credential shape in `text` with `[redacted]`.
-pub fn redact_secret_shapes(text: &str) -> String {
-    let pass1 = BEARER_RE.replace_all(text, "Bearer [redacted]");
-    TEXT_SECRET_RE
-        .replace_all(&pass1, "${1}[redacted]")
-        .into_owned()
+/// Returns `Cow::Borrowed` without allocating when no credential shape matches.
+pub fn redact_secret_shapes(text: &str) -> Cow<'_, str> {
+    let pass1 = if BEARER_RE.is_match(text) {
+        BEARER_RE.replace_all(text, regex::NoExpand("Bearer [redacted]"))
+    } else {
+        Cow::Borrowed(text)
+    };
+    if !has_kv_separator(&pass1) || !TEXT_SECRET_RE.is_match(&pass1) {
+        return pass1;
+    }
+    match pass1 {
+        Cow::Borrowed(s) => TEXT_SECRET_RE.replace_all(s, "${1}[redacted]"),
+        Cow::Owned(s) => match TEXT_SECRET_RE.replace_all(&s, "${1}[redacted]") {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(redacted) => Cow::Owned(redacted),
+        },
+    }
 }
 
 /// Detect bare high-confidence provider API keys / PEM private key headers
@@ -132,30 +190,47 @@ pub fn bare_provider_secret_findings(fields: &Map<String, Value>) -> Vec<String>
     let mut findings: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (field, value) in fields {
-        let texts: Vec<&str> = match value {
-            Value::String(s) => vec![s.as_str()],
-            Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        for text in texts {
-            for m in PROVIDER_KEY_RE.find_iter(text) {
-                let line = line_number_at_byte(text, m.start());
-                let label = format!("{field}: provider_secret (line {line})");
-                if seen.insert(label.clone()) {
-                    findings.push(label);
+        match value {
+            Value::String(text) => {
+                for m in PROVIDER_KEY_RE.find_iter(text) {
+                    let line = line_number_at_byte(text, m.start());
+                    let label = format!("{field}: provider_secret (line {line})");
+                    if seen.insert(label.clone()) {
+                        findings.push(label);
+                    }
                 }
             }
+            Value::Array(items) => {
+                for text in items.iter().filter_map(Value::as_str) {
+                    for m in PROVIDER_KEY_RE.find_iter(text) {
+                        let line = line_number_at_byte(text, m.start());
+                        let label = format!("{field}: provider_secret (line {line})");
+                        if seen.insert(label.clone()) {
+                            findings.push(label);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     findings
 }
 
 /// Redact both `key: value` credential shapes and bare provider keys / PEM headers.
-pub fn redact_all_secrets(text: &str) -> String {
+/// Returns `Cow::Borrowed` without allocating when no secret matches.
+pub fn redact_all_secrets(text: &str) -> Cow<'_, str> {
     let pass1 = redact_secret_shapes(text);
-    PROVIDER_KEY_RE
-        .replace_all(&pass1, "[redacted]")
-        .into_owned()
+    if !PROVIDER_KEY_RE.is_match(&pass1) {
+        return pass1;
+    }
+    match pass1 {
+        Cow::Borrowed(s) => PROVIDER_KEY_RE.replace_all(s, regex::NoExpand("[redacted]")),
+        Cow::Owned(s) => match PROVIDER_KEY_RE.replace_all(&s, regex::NoExpand("[redacted]")) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(redacted) => Cow::Owned(redacted),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -185,7 +260,12 @@ mod tests {
             "the token budget is large",
             "plain lesson text",
         ] {
-            assert_eq!(redact_secret_shapes(safe), safe);
+            let shapes = redact_secret_shapes(safe);
+            assert_eq!(shapes, safe);
+            assert!(matches!(shapes, Cow::Borrowed(_)));
+            let all = redact_all_secrets(safe);
+            assert_eq!(all, safe);
+            assert!(matches!(all, Cow::Borrowed(_)));
             assert!(secret_shape_findings(safe).is_empty());
         }
     }
@@ -197,5 +277,26 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].0, "api_key");
         assert_eq!(findings[0].1, 5);
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_redact_all_secrets_clean() {
+        use std::time::Instant;
+        let sample = "Always run cargo test --locked --offline inside the unified root Cargo workspace before landing changes to main. ".repeat(5);
+        let iters = 10_000usize;
+        let start = Instant::now();
+        let mut total_len = 0usize;
+        for _ in 0..iters {
+            let out = redact_all_secrets(&sample);
+            total_len += out.len();
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[BENCH] tofu-memory::redact_all_secrets (10k clean x {}B): {:.2} ms (bytes={})",
+            sample.len(),
+            elapsed_ms,
+            total_len
+        );
     }
 }

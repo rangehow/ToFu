@@ -14,24 +14,138 @@ pub struct GraphNavigator {
     pub nodes: Map<String, Value>,
     pub fwd: Map<String, Value>,
     pub rev: Map<String, Value>,
+    id_to_idx: HashMap<String, usize>,
+    idx_to_id: Vec<String>,
+    /// Number of entries in `nodes` (`0..node_count` preserves `nodes.keys()` tie-break order).
+    node_count: usize,
+    fwd_adj: Vec<Vec<usize>>,
+    rev_adj: Vec<Vec<usize>>,
+    is_barrier: Vec<bool>,
 }
 
 impl GraphNavigator {
+    fn build_index(
+        nodes: &Map<String, Value>,
+        fwd: &Map<String, Value>,
+        rev: &Map<String, Value>,
+    ) -> (
+        HashMap<String, usize>,
+        Vec<String>,
+        usize,
+        Vec<Vec<usize>>,
+        Vec<Vec<usize>>,
+        Vec<bool>,
+    ) {
+        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+        let mut idx_to_id: Vec<String> = Vec::with_capacity(nodes.len());
+        let mut is_barrier: Vec<bool> = Vec::with_capacity(nodes.len());
+
+        for (id, node) in nodes {
+            let idx = idx_to_id.len();
+            id_to_idx.insert(id.clone(), idx);
+            idx_to_id.push(id.clone());
+            let barrier = node
+                .as_object()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                == Some("barrier");
+            is_barrier.push(barrier);
+        }
+        let node_count = idx_to_id.len();
+
+        let intern = |id: &str,
+                      id_to_idx: &mut HashMap<String, usize>,
+                      idx_to_id: &mut Vec<String>,
+                      is_barrier: &mut Vec<bool>|
+         -> usize {
+            if let Some(&idx) = id_to_idx.get(id) {
+                idx
+            } else {
+                let idx = idx_to_id.len();
+                id_to_idx.insert(id.to_owned(), idx);
+                idx_to_id.push(id.to_owned());
+                is_barrier.push(false);
+                idx
+            }
+        };
+
+        for map in [fwd, rev] {
+            for (src, arr) in map {
+                intern(src, &mut id_to_idx, &mut idx_to_id, &mut is_barrier);
+                if let Some(items) = arr.as_array() {
+                    for dst in items.iter().filter_map(Value::as_str) {
+                        intern(dst, &mut id_to_idx, &mut idx_to_id, &mut is_barrier);
+                    }
+                }
+            }
+        }
+
+        let total = idx_to_id.len();
+        let mut fwd_adj = vec![Vec::new(); total];
+        let mut rev_adj = vec![Vec::new(); total];
+        for (src, arr) in fwd {
+            if let (Some(&u), Some(items)) = (id_to_idx.get(src), arr.as_array()) {
+                fwd_adj[u].reserve(items.len());
+                for dst in items.iter().filter_map(Value::as_str) {
+                    if let Some(&v) = id_to_idx.get(dst) {
+                        fwd_adj[u].push(v);
+                    }
+                }
+            }
+        }
+        for (dst, arr) in rev {
+            if let (Some(&u), Some(items)) = (id_to_idx.get(dst), arr.as_array()) {
+                rev_adj[u].reserve(items.len());
+                for src in items.iter().filter_map(Value::as_str) {
+                    if let Some(&v) = id_to_idx.get(src) {
+                        rev_adj[u].push(v);
+                    }
+                }
+            }
+        }
+        (
+            id_to_idx, idx_to_id, node_count, fwd_adj, rev_adj, is_barrier,
+        )
+    }
+
     pub fn from_adjacency(
         nodes: Map<String, Value>,
         fwd: Map<String, Value>,
         rev: Map<String, Value>,
     ) -> Self {
-        Self { nodes, fwd, rev }
+        let (id_to_idx, idx_to_id, node_count, fwd_adj, rev_adj, is_barrier) =
+            Self::build_index(&nodes, &fwd, &rev);
+        Self {
+            nodes,
+            fwd,
+            rev,
+            id_to_idx,
+            idx_to_id,
+            node_count,
+            fwd_adj,
+            rev_adj,
+            is_barrier,
+        }
     }
 
     pub fn from_edges(nodes: Map<String, Value>, edges: &[Value]) -> Self {
-        let mut fwd_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut rev_lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for node_id in nodes.keys() {
-            fwd_lists.insert(node_id.clone(), Vec::new());
-            rev_lists.insert(node_id.clone(), Vec::new());
+        let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+        let mut idx_to_id: Vec<String> = Vec::with_capacity(nodes.len());
+        let mut is_barrier: Vec<bool> = Vec::with_capacity(nodes.len());
+        for (id, node) in &nodes {
+            let idx = idx_to_id.len();
+            id_to_idx.insert(id.clone(), idx);
+            idx_to_id.push(id.clone());
+            let barrier = node
+                .as_object()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                == Some("barrier");
+            is_barrier.push(barrier);
         }
+        let node_count = idx_to_id.len();
+        let mut fwd_adj = vec![Vec::new(); node_count];
+        let mut rev_adj = vec![Vec::new(); node_count];
         for edge in edges {
             let Some(edge_obj) = edge.as_object() else {
                 continue;
@@ -42,46 +156,63 @@ impl GraphNavigator {
             let Some(target) = edge_obj.get("to").and_then(Value::as_str) else {
                 continue;
             };
-            if nodes.contains_key(source) && nodes.contains_key(target) {
-                fwd_lists
-                    .entry(source.to_string())
-                    .or_default()
-                    .push(target.to_string());
-                rev_lists
-                    .entry(target.to_string())
-                    .or_default()
-                    .push(source.to_string());
+            if let (Some(&u), Some(&v)) = (id_to_idx.get(source), id_to_idx.get(target)) {
+                fwd_adj[u].push(v);
+                rev_adj[v].push(u);
             }
         }
-        let mut fwd = Map::new();
-        let mut rev = Map::new();
-        for node_id in nodes.keys() {
+        let mut fwd = Map::with_capacity(node_count);
+        let mut rev = Map::with_capacity(node_count);
+        for (u, node_id) in idx_to_id.iter().enumerate() {
             fwd.insert(
                 node_id.clone(),
-                json!(fwd_lists.get(node_id).cloned().unwrap_or_default()),
+                Value::Array(
+                    fwd_adj[u]
+                        .iter()
+                        .map(|&v| Value::String(idx_to_id[v].clone()))
+                        .collect(),
+                ),
             );
             rev.insert(
                 node_id.clone(),
-                json!(rev_lists.get(node_id).cloned().unwrap_or_default()),
+                Value::Array(
+                    rev_adj[u]
+                        .iter()
+                        .map(|&v| Value::String(idx_to_id[v].clone()))
+                        .collect(),
+                ),
             );
         }
-        Self { nodes, fwd, rev }
+        Self {
+            nodes,
+            fwd,
+            rev,
+            id_to_idx,
+            idx_to_id,
+            node_count,
+            fwd_adj,
+            rev_adj,
+            is_barrier,
+        }
     }
 
-    fn fwd_of(&self, node_id: &str) -> Vec<&str> {
-        self.fwd
-            .get(node_id)
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default()
+    #[inline]
+    fn fwd_of_idx(&self, idx: usize) -> &[usize] {
+        &self.fwd_adj[idx]
     }
 
-    fn rev_of(&self, node_id: &str) -> Vec<&str> {
-        self.rev
-            .get(node_id)
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default()
+    #[inline]
+    fn rev_of_idx(&self, idx: usize) -> &[usize] {
+        &self.rev_adj[idx]
+    }
+
+    #[inline]
+    fn node_order(&self, idx: usize) -> usize {
+        if idx < self.node_count {
+            idx
+        } else {
+            usize::MAX
+        }
     }
 
     pub fn node_label(&self, node_id: &str) -> String {
@@ -98,7 +229,10 @@ impl GraphNavigator {
     }
 
     pub fn single_next(&self, node_id: &str) -> Option<String> {
-        self.fwd_of(node_id).first().map(|s| (*s).to_string())
+        let &u = self.id_to_idx.get(node_id)?;
+        self.fwd_of_idx(u)
+            .first()
+            .map(|&v| self.idx_to_id[v].clone())
     }
 
     pub fn find_start(&self) -> Result<String, String> {
@@ -112,8 +246,8 @@ impl GraphNavigator {
                 return Ok(node_id.clone());
             }
         }
-        for node_id in self.nodes.keys() {
-            if self.rev_of(node_id).is_empty() {
+        for (idx, node_id) in self.idx_to_id[..self.node_count].iter().enumerate() {
+            if self.rev_of_idx(idx).is_empty() {
                 return Ok(node_id.clone());
             }
         }
@@ -125,38 +259,64 @@ impl GraphNavigator {
     }
 
     fn reachable_before(&self, start: &str, boundary: Option<&str>) -> BTreeSet<String> {
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut stack: Vec<String> = vec![start.to_string()];
-        while let Some(node_id) = stack.pop() {
-            if boundary == Some(node_id.as_str()) || !seen.insert(node_id.clone()) {
+        if boundary == Some(start) {
+            return BTreeSet::new();
+        }
+        let Some(&start_idx) = self.id_to_idx.get(start) else {
+            let mut single = BTreeSet::new();
+            single.insert(start.to_owned());
+            return single;
+        };
+        let boundary_idx = boundary.and_then(|b| self.id_to_idx.get(b).copied());
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut stack = vec![start_idx];
+        let mut seen = BTreeSet::new();
+        while let Some(u) = stack.pop() {
+            if boundary_idx == Some(u) || visited[u] {
                 continue;
             }
-            for succ in self.fwd_of(&node_id) {
-                stack.push(succ.to_string());
+            visited[u] = true;
+            seen.insert(self.idx_to_id[u].clone());
+            for &v in self.fwd_of_idx(u) {
+                if !visited[v] && boundary_idx != Some(v) {
+                    stack.push(v);
+                }
             }
         }
         seen
     }
 
     pub fn can_reach(&self, start: &str, target: &str, avoid: &str) -> bool {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut stack: Vec<String> = vec![start.to_string()];
-        while let Some(node_id) = stack.pop() {
-            if node_id == target {
+        if start == target {
+            return true;
+        }
+        let Some(&start_idx) = self.id_to_idx.get(start) else {
+            return false;
+        };
+        let Some(&target_idx) = self.id_to_idx.get(target) else {
+            return false;
+        };
+        let avoid_idx = if avoid.is_empty() {
+            None
+        } else {
+            self.id_to_idx.get(avoid).copied()
+        };
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut stack = vec![start_idx];
+        while let Some(u) = stack.pop() {
+            if u == target_idx {
                 return true;
             }
-            if seen.contains(&node_id)
-                || (!avoid.is_empty() && node_id == avoid && node_id != start)
-            {
+            if visited[u] || (avoid_idx == Some(u) && u != start_idx) {
                 continue;
             }
-            seen.insert(node_id.clone());
-            for succ in self.fwd_of(&node_id) {
-                if succ == target {
+            visited[u] = true;
+            for &v in self.fwd_of_idx(u) {
+                if v == target_idx {
                     return true;
                 }
-                if avoid.is_empty() || succ != avoid {
-                    stack.push(succ.to_string());
+                if !visited[v] && avoid_idx != Some(v) {
+                    stack.push(v);
                 }
             }
         }
@@ -168,20 +328,34 @@ impl GraphNavigator {
     }
 
     fn distance_before(&self, start: &str, target: &str, boundary: Option<&str>) -> i64 {
-        let mut queue: VecDeque<(String, i64)> = VecDeque::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        queue.push_back((start.to_string(), 0));
-        seen.insert(start.to_string());
-        while let Some((node_id, dist)) = queue.pop_front() {
-            if boundary == Some(node_id.as_str()) {
+        if boundary == Some(start) {
+            return 1 << 30;
+        }
+        if start == target {
+            return 0;
+        }
+        let Some(&start_idx) = self.id_to_idx.get(start) else {
+            return 1 << 30;
+        };
+        let Some(&target_idx) = self.id_to_idx.get(target) else {
+            return 1 << 30;
+        };
+        let boundary_idx = boundary.and_then(|b| self.id_to_idx.get(b).copied());
+        let mut visited = vec![false; self.idx_to_id.len()];
+        let mut queue = VecDeque::new();
+        visited[start_idx] = true;
+        queue.push_back((start_idx, 0_i64));
+        while let Some((u, dist)) = queue.pop_front() {
+            if boundary_idx == Some(u) {
                 continue;
             }
-            if node_id == target {
+            if u == target_idx {
                 return dist;
             }
-            for succ in self.fwd_of(&node_id) {
-                if seen.insert(succ.to_string()) {
-                    queue.push_back((succ.to_string(), dist + 1));
+            for &v in self.fwd_of_idx(u) {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back((v, dist + 1));
                 }
             }
         }
@@ -189,36 +363,37 @@ impl GraphNavigator {
     }
 
     pub fn loop_parts(&self, loop_id: &str) -> (Option<String>, Option<String>) {
-        let successors: Vec<String> = self
-            .fwd_of(loop_id)
-            .into_iter()
-            .map(ToString::to_string)
-            .collect();
-        let mut body: Option<String> = None;
-        let mut exit_node: Option<String> = None;
-        for succ in &successors {
-            if self.can_reach(succ, loop_id, loop_id) {
+        let Some(&loop_idx) = self.id_to_idx.get(loop_id) else {
+            return (None, None);
+        };
+        let successors = self.fwd_of_idx(loop_idx);
+        let mut body: Option<usize> = None;
+        let mut exit_node: Option<usize> = None;
+        for &succ in successors {
+            if self.can_reach(&self.idx_to_id[succ], loop_id, loop_id) {
                 if body.is_none() {
-                    body = Some(succ.clone());
+                    body = Some(succ);
                 }
             } else if exit_node.is_none() {
-                exit_node = Some(succ.clone());
+                exit_node = Some(succ);
             }
         }
         if body.is_none() {
-            body = successors.first().cloned();
+            body = successors.first().copied();
         }
         if exit_node.is_none() {
-            exit_node = successors
-                .iter()
-                .find(|s| Some(*s) != body.as_ref())
-                .cloned();
+            exit_node = successors.iter().copied().find(|&s| Some(s) != body);
         }
-        (body, exit_node)
+        (
+            body.map(|i| self.idx_to_id[i].clone()),
+            exit_node.map(|i| self.idx_to_id[i].clone()),
+        )
     }
 
     pub fn find_loop_planner(&self, loop_id: &str, body_entry: Option<&str>) -> Option<String> {
-        for pred in self.rev_of(loop_id) {
+        let &loop_idx = self.id_to_idx.get(loop_id)?;
+        for &pred_idx in self.rev_of_idx(loop_idx) {
+            let pred = self.idx_to_id[pred_idx].as_str();
             let is_role = self
                 .nodes
                 .get(pred)
@@ -244,6 +419,8 @@ impl GraphNavigator {
     }
 
     /// Rank common nodes without following feedback into another iteration.
+    /// Computes single-source BFS distances from `branches[0]` once and
+    /// intersects remaining branches with integer reachability sweeps.
     pub(crate) fn find_common_barrier_before(
         &self,
         branches: &[String],
@@ -252,46 +429,96 @@ impl GraphNavigator {
         if branches.is_empty() {
             return None;
         }
-        let mut iter = branches
-            .iter()
-            .map(|branch| self.reachable_before(branch, boundary));
-        let mut common = iter.next().unwrap_or_default();
-        for set in iter {
-            common = common.intersection(&set).cloned().collect();
-        }
-        let barriers: Vec<String> = common
-            .iter()
-            .filter(|id| {
-                self.nodes
-                    .get(*id)
-                    .and_then(Value::as_object)
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str)
-                    == Some("barrier")
-            })
-            .cloned()
-            .collect();
-        let candidates: Vec<String> = if !barriers.is_empty() {
-            barriers
-        } else {
-            common.into_iter().collect()
-        };
-        if candidates.is_empty() {
+        let first_branch = &branches[0];
+        if boundary == Some(first_branch.as_str()) {
             return None;
         }
-        let order: HashMap<&str, usize> = self
-            .nodes
-            .keys()
-            .enumerate()
-            .map(|(idx, k)| (k.as_str(), idx))
-            .collect();
-        let first_branch = &branches[0];
-        candidates.into_iter().min_by_key(|node_id| {
-            (
-                self.distance_before(first_branch, node_id, boundary),
-                *order.get(node_id.as_str()).unwrap_or(&usize::MAX),
-            )
-        })
+        let Some(&first_idx) = self.id_to_idx.get(first_branch.as_str()) else {
+            // Unindexed branch only reaches itself; common iff every branch equals it.
+            return branches
+                .iter()
+                .all(|b| b == first_branch)
+                .then(|| first_branch.clone());
+        };
+        let boundary_idx = boundary.and_then(|b| self.id_to_idx.get(b).copied());
+        let total = self.idx_to_id.len();
+
+        // Single BFS from `first_branch` yields both its reachable set AND
+        // exact shortest-path distances to every reachable candidate.
+        let mut dist_from_first = vec![1_i64 << 30; total];
+        let mut common_count = vec![0usize; total];
+        let mut queue = VecDeque::new();
+        dist_from_first[first_idx] = 0;
+        common_count[first_idx] = 1;
+        queue.push_back(first_idx);
+        let mut first_reachable: Vec<usize> = Vec::new();
+        while let Some(u) = queue.pop_front() {
+            first_reachable.push(u);
+            let next_dist = dist_from_first[u] + 1;
+            for &v in self.fwd_of_idx(u) {
+                if boundary_idx != Some(v) && common_count[v] == 0 {
+                    common_count[v] = 1;
+                    dist_from_first[v] = next_dist;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        // Reuse one stamp array and one stack across all remaining branches.
+        let mut stamp_seen = vec![0usize; total];
+        let mut stack: Vec<usize> = Vec::new();
+        for (offset, branch) in branches[1..].iter().enumerate() {
+            if boundary == Some(branch.as_str()) {
+                return None;
+            }
+            let &b_idx = self.id_to_idx.get(branch.as_str())?;
+            let stamp = offset + 1;
+            let expected_prev = stamp;
+            let mut survivors = 0usize;
+            stack.clear();
+            stack.push(b_idx);
+            while let Some(u) = stack.pop() {
+                if boundary_idx == Some(u) || stamp_seen[u] == stamp {
+                    continue;
+                }
+                stamp_seen[u] = stamp;
+                if common_count[u] == expected_prev {
+                    common_count[u] = expected_prev + 1;
+                    survivors += 1;
+                }
+                for &v in self.fwd_of_idx(u) {
+                    if boundary_idx != Some(v) && stamp_seen[v] != stamp {
+                        stack.push(v);
+                    }
+                }
+            }
+            if survivors == 0 {
+                return None;
+            }
+        }
+
+        let target_count = branches.len();
+        let mut best_barrier: Option<(i64, usize, usize)> = None;
+        let mut best_any: Option<(i64, usize, usize)> = None;
+        for u in first_reachable {
+            if common_count[u] != target_count {
+                continue;
+            }
+            let key = (dist_from_first[u], self.node_order(u), u);
+            if self.is_barrier[u] {
+                if best_barrier.is_none_or(|best| (key.0, key.1) < (best.0, best.1)) {
+                    best_barrier = Some(key);
+                }
+            } else if best_barrier.is_none()
+                && best_any.is_none_or(|best| (key.0, key.1) < (best.0, best.1))
+            {
+                best_any = Some(key);
+            }
+        }
+
+        best_barrier
+            .or(best_any)
+            .map(|(_, _, idx)| self.idx_to_id[idx].clone())
     }
 }
 
@@ -876,4 +1103,52 @@ pub fn validate_fanout_expansion_specs(text: &str) -> Result<Value, String> {
     }
 
     Ok(Value::Array(specs))
+}
+
+#[cfg(test)]
+mod graph_perf_tests {
+    use super::*;
+
+    #[test]
+    fn navigator_1000_node_fanout_common_barrier_parity_and_speed() {
+        let mut nodes = Map::new();
+        let mut edges = Vec::new();
+        nodes.insert("start".into(), json!({"id": "start", "kind": "start"}));
+        let mut branches = Vec::with_capacity(500);
+        // 500 parallel branches, each 2 hops long -> 1,002 nodes converging on barrier_near -> barrier_far.
+        for i in 0..500usize {
+            let b = format!("b_{i:04}");
+            let m = format!("m_{i:04}");
+            nodes.insert(b.clone(), json!({"id": b, "kind": "step"}));
+            nodes.insert(m.clone(), json!({"id": m, "kind": "step"}));
+            edges.push(json!({"from": "start", "to": b}));
+            edges.push(json!({"from": b, "to": m}));
+            edges.push(json!({"from": m, "to": "barrier_near"}));
+            branches.push(b);
+        }
+        nodes.insert(
+            "barrier_near".into(),
+            json!({"id": "barrier_near", "kind": "barrier"}),
+        );
+        nodes.insert(
+            "barrier_far".into(),
+            json!({"id": "barrier_far", "kind": "barrier"}),
+        );
+        edges.push(json!({"from": "barrier_near", "to": "barrier_far"}));
+
+        let nav = GraphNavigator::from_edges(nodes, &edges);
+        let started = std::time::Instant::now();
+        let common = nav.find_common_barrier(&branches);
+        let elapsed = started.elapsed();
+
+        assert_eq!(common.as_deref(), Some("barrier_near"));
+        assert_eq!(nav.distance("b_0000", "barrier_near"), 2);
+        assert_eq!(nav.distance("b_0000", "barrier_far"), 3);
+        assert!(nav.can_reach("start", "barrier_far", ""));
+        assert!(!nav.can_reach("start", "barrier_far", "barrier_near"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "1,000-node fanout common barrier took {elapsed:?}"
+        );
+    }
 }

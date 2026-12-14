@@ -48,6 +48,7 @@ pub mod media_provider_exec;
 pub mod media_studio_tools;
 pub mod os_sandbox;
 pub(crate) mod paper_build;
+mod paper_domain;
 pub mod paper_studio;
 #[cfg(unix)]
 pub(crate) mod project_files;
@@ -201,7 +202,8 @@ pub struct ProductionToolPort {
     pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
-    read_files_seen: Mutex<std::collections::HashSet<PathBuf>>,
+    read_files_seen: Mutex<fs_ops::ReadFileTracker>,
+    compaction_epoch: AtomicU64,
     seen_agents_md: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
@@ -283,7 +285,8 @@ impl ProductionToolPort {
             disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ptc_enabled: true,
             enforce_read_before_edit: false,
-            read_files_seen: Mutex::new(std::collections::HashSet::new()),
+            read_files_seen: Mutex::new(fs_ops::ReadFileTracker::default()),
+            compaction_epoch: AtomicU64::new(0),
             seen_agents_md: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
             read_only_roots: Vec::new(),
@@ -980,6 +983,10 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn on_context_compacted(&self) {
+        self.compaction_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn attended_tool_limit(&self) -> Option<u64> {
         self.attended_tool_limit
     }
@@ -1493,7 +1500,7 @@ impl ProductionToolPort {
         let mut resolved_paths = Vec::with_capacity(touched.len());
         for (rel, resolved) in touched {
             if let Ok(mut seen) = self.read_files_seen.lock() {
-                seen.insert(resolved.clone());
+                seen.mark_seen_and_invalidate(resolved.clone());
             }
             if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
                 output.push('\n');
@@ -1824,12 +1831,19 @@ impl ProductionToolPort {
                 }
                 "motion_video_env_check"
                 | "motion_video_storyboard_check"
-                | "motion_video_check" => {
+                | "motion_video_check"
+                | "motion_video_render"
+                | "motion_video_probe"
+                | "motion_video_concat"
+                | "motion_video_narrate"
+                | "motion_video_mux" => {
                     let deliverable_ws = self.deliverable_workspace();
-                    match media_studio_tools::run_motion_video_tool(
+                    match media_studio_tools::run_motion_video_tool_with_media(
                         &deliverable_ws,
+                        self.owner_user_id,
                         &call.name,
                         args,
+                        self.media_provider.as_deref(),
                     ) {
                         Ok(output) => ToolRun::Finished {
                             output,
@@ -1998,17 +2012,19 @@ impl ProductionToolPort {
                         };
                     }
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (mut output, is_error) =
-                        fs_ops::tool_read_file_with(root, args, |uri, max_bytes| {
-                            self.read_workspace_file(uri, max_bytes, cancel)
-                        });
+                    let dedup = fs_ops::ReadDedupContext {
+                        tracker: &self.read_files_seen,
+                        call_id: &call.id,
+                        compaction_epoch: self.compaction_epoch.load(Ordering::Acquire),
+                    };
+                    let (mut output, is_error) = fs_ops::tool_read_file_with_dedup(
+                        root,
+                        args,
+                        Some(&dedup),
+                        |uri, max_bytes| self.read_workspace_file(uri, max_bytes, cancel),
+                    );
                     if !is_error {
                         let paths = fs_ops::collect_read_paths(root, args);
-                        if let Ok(mut seen) = self.read_files_seen.lock() {
-                            for p in &paths {
-                                seen.insert(p.clone());
-                            }
-                        }
                         if let Some(nested_guides) = self.discover_nested_agents_md(&paths) {
                             output.push('\n');
                             output.push_str(&nested_guides);
@@ -2060,7 +2076,7 @@ impl ProductionToolPort {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         for (rel, resolved) in &edit_paths {
-                            if !seen.contains(resolved) {
+                            if !seen.contains_path(resolved) {
                                 return ToolRun::Finished {
                                     output: format!(
                                         "Error editing {rel}: read {rel} with read_file/read_files before editing it so your target matches current file contents."
@@ -2086,6 +2102,19 @@ impl ProductionToolPort {
                     }
                     let (output, is_error) =
                         fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, args);
+                    if !is_error {
+                        if let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("Path"))
+                            .and_then(Value::as_str)
+                        {
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                                if let Ok(mut seen) = self.read_files_seen.lock() {
+                                    seen.invalidate_path(&resolved);
+                                }
+                            }
+                        }
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "move_file" => {
@@ -2097,6 +2126,17 @@ impl ProductionToolPort {
                     }
                     let (output, is_error) =
                         fs_ops::tool_move_file(&self.workspace, &self.file_mutex, args);
+                    if !is_error {
+                        if let Ok(mut seen) = self.read_files_seen.lock() {
+                            for key in ["source", "destination"] {
+                                if let Some(rel) = args.get(key).and_then(Value::as_str) {
+                                    if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                                        seen.invalidate_path(&resolved);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "apply_patch" => {
@@ -2142,6 +2182,59 @@ impl ProductionToolPort {
                             ToolRun::Finished { output: receipt.to_string(), is_error: false }
                         }
                         Err(error) => ToolRun::Finished { output: error.to_string(), is_error: true },
+                    }
+                }
+                "integration_submit" => {
+                    let Some(summary) = args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "integration_submit requires a non-empty 'summary'".into(),
+                        };
+                    };
+                    let Some(owner) = i64::try_from(self.owner_user_id).ok()
+                        .filter(|owner| *owner > 0 && self.storage_client.is_some())
+                    else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "integration_submit requires an owned conversation".into(),
+                        };
+                    };
+                    let env: HashMap<String, String> = std::env::vars().collect();
+                    let outcome = if let Some(explicit_branch) = args
+                        .get("branch")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        tofu_project::git_landing_engine::queue::LandingQueue::open(
+                            &self.workspace,
+                            env,
+                        )
+                        .and_then(|queue| queue.submit(explicit_branch, &self.conversation_id, owner))
+                    } else {
+                        tofu_project::git_landing_engine::queue::LandingQueue::checkpoint(
+                            &self.workspace,
+                            &self.conversation_id,
+                            owner,
+                            env,
+                        )
+                    };
+                    match outcome {
+                        Ok(mut receipt) => {
+                            receipt["summary"] = json!(summary);
+                            receipt["submitted"] = json!(true);
+                            ToolRun::Finished {
+                                output: receipt.to_string(),
+                                is_error: false,
+                            }
+                        }
+                        Err(error) => ToolRun::Finished {
+                            output: error.to_string(),
+                            is_error: true,
+                        },
                     }
                 }
                 "list_dir" | "list_files" => {
@@ -2386,6 +2479,20 @@ impl ProductionToolPort {
                 "knowledge_list" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_knowledge_list(ctx, args, cancel)
                 }),
+                "orchestration_status" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_orchestration_status(ctx, args, cancel)
+                }),
+                "orchestration_run" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_orchestration_run(ctx, args, cancel)
+                }),
+                "update_search_settings" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_update_search_settings(
+                        ctx,
+                        self.web_config.fetch_quality_settings.as_deref(),
+                        args,
+                        cancel,
+                    )
+                }),
                 #[cfg(unix)]
                 "read_working_facts" | "record_working_fact" => {
                     let Some(scope) = &self.working_files else {
@@ -2500,7 +2607,7 @@ impl ProductionToolPort {
                     match &self.native_swarm {
                         Some(launch) => launch.spawn(call, args, cancel),
                         None => ToolRun::RefusedBeforeEntry {
-                            reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
+                            reason: "Native Swarm requires an admitted model route for this Turn".into(),
                         },
                     }
                 }),
@@ -2854,19 +2961,52 @@ impl ProductionToolPort {
                 }
                 sanitize_external_tool_run(&call.name, run)
             }
-            ToolRoute::Browser => match &self.browser {
-                Some(browser) => {
-                    let run = browser.run_with_image_sink(
-                        self.owner_user_id,
-                        &call.name,
+            ToolRoute::Browser => match call.name.as_str() {
+                "browser_preview_page" => {
+                    let run = browser::run_browser_preview_page(
+                        &self.workspace,
+                        &self.web_config,
                         args,
                         cancel,
                         |caption, img| self.stage_tool_image(caption, img),
                     );
                     sanitize_external_tool_run(&call.name, run)
                 }
-                None => ToolRun::RefusedBeforeEntry {
-                    reason: "Browser tools are unavailable for this Turn.".into(),
+                "browser_site" => {
+                    let run = browser::run_browser_site(
+                        self.owner_user_id,
+                        self.browser.as_ref(),
+                        self.storage_client.as_ref(),
+                        args,
+                        cancel,
+                    );
+                    sanitize_external_tool_run(&call.name, run)
+                }
+                "browser_download_url_to_server" => {
+                    let run = browser::run_browser_download_url_to_server(
+                        &self.workspace,
+                        self.owner_user_id,
+                        &self.web_config,
+                        self.browser.as_ref(),
+                        args,
+                        cancel,
+                    );
+                    sanitize_external_tool_run(&call.name, run)
+                }
+                _ => match &self.browser {
+                    Some(browser) => {
+                        let run = browser.run_with_image_sink(
+                            self.owner_user_id,
+                            &call.name,
+                            args,
+                            cancel,
+                            |caption, img| self.stage_tool_image(caption, img),
+                        );
+                        sanitize_external_tool_run(&call.name, run)
+                    }
+                    None => ToolRun::RefusedBeforeEntry {
+                        reason: "Browser tools are unavailable for this Turn.".into(),
+                    },
                 },
             },
             ToolRoute::Interactive => self.run_interactive(call, args, cancel),
@@ -2893,7 +3033,14 @@ impl ProductionToolPort {
                     DomainKind::MediaStudio | DomainKind::Research => self.deliverable_workspace(),
                     _ => self.workspace.clone(),
                 };
-                if matches!(domain, DomainKind::MediaStudio | DomainKind::Research) {
+                if matches!(
+                    domain,
+                    DomainKind::MediaStudio
+                        | DomainKind::Research
+                        | DomainKind::Paper
+                        | DomainKind::KnowledgeStudio
+                ) {
+                    let skip_path_confinement = resolved_op == "paper_scaffold";
                     for path_key in [
                         "out_path",
                         "path",
@@ -2905,7 +3052,18 @@ impl ProductionToolPort {
                         "narration_path",
                         "bgm_path",
                         "subtitle_path",
+                        "job_dir",
+                        "cite_file",
+                        "tex_file",
+                        "archive_path",
+                        "skill_root",
+                        "dest_dir",
+                        "target_dir",
+                        "skills_dir",
                     ] {
+                        if skip_path_confinement && path_key == "path" {
+                            continue;
+                        }
                         if let Some(raw) = payload
                             .get(path_key)
                             .and_then(Value::as_str)
@@ -2950,6 +3108,66 @@ impl ProductionToolPort {
                     .entry("tool_name".to_owned())
                     .or_insert_with(|| json!(call.name));
                 let run = pool.run_tool(domain, resolved_op, &Value::Object(payload), cancel);
+                if domain == DomainKind::KnowledgeStudio && resolved_op == "knowledge_upsert" {
+                    if let ToolRun::Finished {
+                        output,
+                        is_error: false,
+                    } = run
+                    {
+                        if self.storage_client.is_some() {
+                            if let Ok(mut prepared) = serde_json::from_str::<Value>(&output) {
+                                let scope = args
+                                    .get("scope")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("library");
+                                let mut persisted = false;
+                                let mut storage_receipt = Value::Null;
+                                let mut persist_error = None;
+                                let _ = self.run_storage_tool(call, |ctx| {
+                                    if let Err(refused) = ctx.verify_owner() {
+                                        persist_error = Some(format!("{refused:?}"));
+                                        return refused;
+                                    }
+                                    match storage_tools::persist_knowledge_document_upsert(
+                                        ctx, &prepared, scope,
+                                    ) {
+                                        Ok(receipt) => {
+                                            persisted = true;
+                                            storage_receipt = receipt;
+                                            ToolRun::Finished {
+                                                output: "ok".into(),
+                                                is_error: false,
+                                            }
+                                        }
+                                        Err(err) => {
+                                            persist_error = Some(err.to_string());
+                                            ToolRun::Finished {
+                                                output: err.to_string(),
+                                                is_error: true,
+                                            }
+                                        }
+                                    }
+                                });
+                                if let Some(obj) = prepared.as_object_mut() {
+                                    obj.insert("persisted".into(), json!(persisted));
+                                    obj.insert("storage_receipt".into(), storage_receipt);
+                                    if let Some(err) = persist_error {
+                                        obj.insert("persist_error".into(), json!(err));
+                                    }
+                                }
+                                return ToolRun::Finished {
+                                    output: prepared.to_string(),
+                                    is_error: false,
+                                };
+                            }
+                        }
+                        return ToolRun::Finished {
+                            output,
+                            is_error: false,
+                        };
+                    }
+                    return run;
+                }
                 if domain == DomainKind::MediaStudio {
                     if let ToolRun::Finished {
                         output,
@@ -3016,6 +3234,7 @@ impl ProductionToolPort {
                             is_error: false,
                         };
                     }
+                    return run;
                 }
                 run
             }

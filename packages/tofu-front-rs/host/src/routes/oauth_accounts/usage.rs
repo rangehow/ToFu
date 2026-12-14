@@ -55,8 +55,7 @@ fn extract_revision_stamp(row: &Value) -> Option<RevisionStamp> {
         .get("rev")
         .or_else(|| row.get("revision"))
         .or_else(|| meta.and_then(|m| m.get("rev").or_else(|| m.get("revision"))))
-        .and_then(Value::as_u64)
-        .filter(|&r| r > 0)?;
+        .and_then(Value::as_u64)?;
     let updated_at = row
         .get("updatedAt")
         .or_else(|| row.get("updated_at"))
@@ -69,9 +68,16 @@ fn extract_revision_stamp(row: &Value) -> Option<RevisionStamp> {
 fn row_is_provably_empty(row: &Value) -> bool {
     let meta = row.get("metadata").and_then(Value::as_object);
     let count = row
-        .get("msgCount")
+        .get("msg_count")
+        .or_else(|| row.get("msgCount"))
         .or_else(|| row.get("message_count"))
-        .or_else(|| meta.and_then(|m| m.get("msgCount").or_else(|| m.get("message_count"))))
+        .or_else(|| {
+            meta.and_then(|m| {
+                m.get("msg_count")
+                    .or_else(|| m.get("msgCount"))
+                    .or_else(|| m.get("message_count"))
+            })
+        })
         .and_then(Value::as_u64);
     count == Some(0)
 }

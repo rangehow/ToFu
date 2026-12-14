@@ -2077,6 +2077,7 @@ impl Engine {
             self.async_publication_in_flight = false;
             self.close_publication_gc_window();
             let _ = self.blocks.fail_background_pack(segment_id);
+            self.notify_publication_lane_free();
         }
         result
     }
@@ -2168,6 +2169,7 @@ impl Engine {
         self.async_publication_in_flight = false;
         self.close_publication_gc_window();
         let _ = self.blocks.fail_background_pack(prepared.segment_id);
+        self.notify_publication_lane_free();
         match outcome {
             // Abandoned before any CONTROL write, by its driver's stop or by a
             // WAL cover the barrier worker had not synchronized by the barrier
@@ -4232,6 +4234,7 @@ impl Engine {
             // manifest's hash chain (integrity failure under load).
             self.rotation_in_flight = true;
             self.deferred_rotation = Some((snapshot, outcome));
+            self.signal_rotation_wakeup();
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "background publication owns materialization; rotation deferred",
@@ -4567,6 +4570,26 @@ impl Engine {
         if let Some(wakeup) = &self.rotation_wakeup {
             wakeup.signal_install();
         }
+    }
+
+    /// Wakes any event-driven background driver (rotation or pack adoption)
+    /// that deferred while `async_publication_in_flight` owned the lane.
+    pub(crate) fn notify_publication_lane_free(&self) {
+        if self.rotation_work_pending() {
+            self.signal_rotation_wakeup();
+        }
+        if self.blocks.has_completed_background_pack() {
+            let _ = self.blocks.wake_background_packer();
+        }
+    }
+
+    /// Whether rotation work is currently pending or deferred (i.e. `Ok(None)`
+    /// from `take_prepared_rotation` means Busy rather than Idle).
+    pub(crate) fn rotation_work_pending(&self) -> bool {
+        self.deferred_rotation.is_some()
+            || self.pending_rotation.is_some()
+            || self.blocks.background_drain_requested()
+            || self.wal.len() >= self.rotation_threshold_bytes
     }
 
     /// Hands a prepared rotation to the daemon's rotation driver.

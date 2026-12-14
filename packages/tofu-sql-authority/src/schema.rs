@@ -236,6 +236,12 @@ pub fn initialize_schema(session: &Session<'_>) -> OpResult<()> {
              WHERE namespace IN ('project.dispatch.documents.v2','project.dispatch.heads.v2')",
             &[],
         )?;
+        session.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turn_ledger_record_range \
+             ON storage_records(namespace, record_key COLLATE \"C\") \
+             WHERE namespace LIKE 'turn.ledger.%'",
+            &[],
+        )?;
     }
     Ok(())
 }

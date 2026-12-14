@@ -759,3 +759,183 @@ pub fn lane_format_queue(rows: &[Value]) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn radar_records_refs_path_markers_and_atomic_notice_delivery() {
+        let dir = TempDirGuard::new("radar-core-").unwrap();
+        let common = dir.path().join(".git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::create_dir_all(common.join("tofu-radar/writers")).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let main_sha = "1".repeat(40);
+        let packed_sha = "2".repeat(40);
+        fs::write(common.join("refs/heads/main"), format!("{main_sha}\n")).unwrap();
+        fs::write(
+            common.join("packed-refs"),
+            format!("# comment\n{packed_sha} refs/heads/packed\n"),
+        )
+        .unwrap();
+
+        let common_str = common.to_str().unwrap();
+        assert_eq!(radar_trunk_ref(common_str), "refs/heads/main");
+        assert_eq!(radar_resolve_ref(common_str, "refs/heads/main"), main_sha);
+        assert_eq!(
+            radar_resolve_ref(common_str, "refs/heads/packed"),
+            packed_sha
+        );
+        assert_eq!(radar_head_of(common_str, common_str), main_sha);
+        assert_eq!(radar_branch_of(common_str), "main");
+
+        // radar_safe keeps clean short ids and hashes unsafe/long names deterministically
+        assert_eq!(radar_safe("conv_123-abc"), "conv_123-abc");
+        let unsafe_name = radar_safe("a/b:c");
+        assert!(unsafe_name.starts_with("a_b_c-"), "{unsafe_name}");
+        assert_eq!(radar_checkout_key("/repo").len(), 16);
+
+        // Writer record + path markers + lookup + retire
+        let rec_path = common.join("tofu-radar/writers/w1.json");
+        fs::write(
+            &rec_path,
+            json!({
+                "version": 1,
+                "conversation": "conv-1",
+                "title": "Feature A",
+                "checkout": "/repo/wt-a",
+                "paths": {"src/lib.rs": 1000}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let all = radar_read_all_records(common_str);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0]["writer"], "conv-1");
+
+        radar_mark_paths(common_str, "w1.json", &["src/lib.rs".into()]);
+        let hits = radar_records_naming(common_str, &["src/lib.rs".into()]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["title"], "Feature A");
+
+        radar_retire(
+            rec_path.to_str().unwrap(),
+            common_str,
+            &["src/lib.rs".into()],
+        );
+        assert!(radar_read_all_records(common_str).is_empty());
+
+        // Notices are appended and atomically drained exactly once
+        radar_append_notice(common_str, "conv-1", "first notice", 1000);
+        radar_append_notice(common_str, "conv-1", "second notice", 2000);
+        let drained = radar_take_notices(&[common_str.to_owned()], "conv-1");
+        assert_eq!(drained, vec!["first notice", "second notice"]);
+        assert!(radar_take_notices(&[common_str.to_owned()], "conv-1").is_empty());
+    }
+
+    #[test]
+    fn merge_queue_classification_fingerprints_repair_and_lane_formatters() {
+        assert_eq!(radar_format_age(100_000, 90_000), "just now");
+        assert_eq!(
+            radar_format_age(1_000_000, 1_000_000 - 300_000),
+            "5 min ago"
+        );
+        assert_eq!(
+            radar_format_age(20_000_000, 20_000_000 - 10_800_000),
+            "3 h ago"
+        );
+        assert_eq!(radar_where_root("/repo", "/repo"), "the shared checkout");
+        assert_eq!(radar_where_root("/repo/wt/a", "/repo"), "wt/a");
+
+        assert_eq!(
+            mq_classify(&json!({"verification": {"status": "regressed"}})),
+            "verification"
+        );
+        assert_eq!(
+            mq_classify(&json!({"reason": "branch conflicts with the current branch"})),
+            "conflict"
+        );
+        assert_eq!(mq_classify(&json!({"reason": "index.lock exists"})), "busy");
+        assert_eq!(
+            mq_classify(&json!({"reason": "checkout has staged changes"})),
+            "checkout_busy"
+        );
+        assert_eq!(
+            mq_classify(&json!({"reason": "fatal bad ref"})),
+            "permanent"
+        );
+
+        assert!(mq_repair_accepted(
+            &json!({"repair": {"disposition": "queued"}})
+        ));
+        assert!(!mq_repair_accepted(
+            &json!({"repair": {"disposition": "rejected"}})
+        ));
+
+        assert_eq!(
+            mq_fingerprint("aaa", "bbb", "/repo"),
+            mq_fingerprint("aaa", "bbb", "/repo")
+        );
+        assert_ne!(
+            mq_fingerprint("aaa", "bbb", "/repo"),
+            mq_fingerprint("aaa", "ccc", "/repo")
+        );
+
+        let bounded = mq_bounded_paths(&["a.rs".into(), "b.rs".into(), "c.rs".into()], 2, 100);
+        assert_eq!(bounded, vec!["a.rs", "b.rs"]);
+
+        let conflict_msg = mq_repair_text(
+            &json!({"branch": "feat/x", "reason": "conflict", "paths": ["src/a.rs"]}),
+            "main",
+            10,
+            256,
+        );
+        assert!(conflict_msg.contains("git merge main"));
+        assert!(conflict_msg.contains("src/a.rs"));
+
+        let verif_msg = mq_repair_text(
+            &json!({"branch": "feat/x", "reason": "verification", "verification": {"regressions": ["test_auth"]}}),
+            "main",
+            10,
+            256,
+        );
+        assert!(verif_msg.contains("regressed tests: test_auth"));
+
+        assert_eq!(lane_format_lanes(&[], ""), vec!["no lanes"]);
+        let lanes = lane_format_lanes(
+            &[
+                json!({"branch": "feat", "checkout": "/wt/feat", "ahead": 2, "behind": 0, "uncommitted": 1, "landing": "queued"}),
+            ],
+            "/wt/feat",
+        );
+        assert!(
+            lanes[0].starts_with("* feat") || lanes[0].contains("feat  ahead=2"),
+            "{lanes:?}"
+        );
+        assert!(lanes[0].contains("landing=queued"));
+
+        assert_eq!(
+            lane_format_cleanup(&json!({"busy": true})),
+            vec!["lane cleanup: another sweep is running; nothing changed"]
+        );
+        assert_eq!(
+            lane_format_cleanup(&json!({})),
+            vec!["lane cleanup: nothing to clean"]
+        );
+        assert_eq!(lane_format_queue(&[]), vec!["merge queue: empty"]);
+        let q = lane_format_queue(&[json!({
+            "state": "processing",
+            "branch": "feat/1",
+            "owner": "agent-a",
+            "elapsedSeconds": 12,
+            "attempts": 2,
+            "paths": ["a.rs", "b.rs"]
+        })]);
+        assert!(
+            q[0].contains("elapsed=12s attempts=2") && q[0].contains("a.rs, b.rs"),
+            "{q:?}"
+        );
+    }
+}

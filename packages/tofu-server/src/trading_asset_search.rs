@@ -4,7 +4,7 @@ use crate::resource_network::ResourceNetwork;
 use reqwest::Url;
 use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     TradingAssetMarket as Market, TradingAssetMatch as Asset, TradingAssetSearch,
     TradingAssetSearchUnavailableSourcesItem as Source,
 };

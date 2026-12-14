@@ -203,6 +203,39 @@ struct TextInput<'a> {
     videos: Option<&'a Value>,
     folder_id: Option<&'a Value>,
     origin: Option<&'a Value>,
+    context_snapshot: Option<Value>,
+}
+
+fn normalize_submitted_context(input: &Map<String, Value>) -> Option<Value> {
+    if let Some(current) = input.get("contextSnapshot").and_then(Value::as_object) {
+        if let Some(snapshot) = current.get("snapshot").and_then(Value::as_object) {
+            if !snapshot.is_empty() {
+                let block_id = current
+                    .get("blockId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("turn-context");
+                return Some(json!({
+                    "blockId": block_id,
+                    "snapshot": Value::Object(snapshot.clone()),
+                }));
+            }
+        }
+    }
+    if let Some(legacy) = input
+        .get("ctx")
+        .or_else(|| input.get("_ctx"))
+        .and_then(Value::as_object)
+    {
+        if !legacy.is_empty() {
+            return Some(json!({
+                "blockId": "turn-context",
+                "snapshot": Value::Object(legacy.clone()),
+            }));
+        }
+    }
+    None
 }
 
 fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
@@ -223,12 +256,14 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             videos: None,
             folder_id: None,
             origin: None,
+            context_snapshot: None,
         })
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
-            "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "ctx" | "_ctx"
-            | "replyQuotes" | "convRefs" | "attachments" | "videos" => false,
+            "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "replyQuotes"
+            | "convRefs" | "attachments" | "videos" => false,
+            "ctx" | "_ctx" | "contextSnapshot" => !value.is_null() && !value.is_object(),
             "origin" => !value.is_null() && !value.is_object(),
             "role" => value != "user",
             "type" => value != "text" && value != "message",
@@ -262,6 +297,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             videos: input.get("videos"),
             folder_id: input.get("folderId").filter(|folder| !folder.is_null()),
             origin: input.get("origin").filter(|origin| origin.is_object()),
+            context_snapshot: normalize_submitted_context(input),
         })
     }
 }
@@ -789,6 +825,7 @@ pub(super) async fn submit(
         videos,
         folder_id,
         origin: input_origin,
+        context_snapshot,
     }) = text_input(&parsed)
     else {
         return unsupported("This Turn input requires its declared execution owner");
@@ -1434,6 +1471,9 @@ pub(super) async fn submit(
     if let Some(origin) = &turn_origin {
         input_projection["origin"] = origin.clone();
     }
+    if let Some(context_snapshot) = context_snapshot {
+        input_projection["contextSnapshot"] = context_snapshot;
+    }
     if let Some(quotes) = quotes.filter(|quotes| meaningful(quotes)) {
         input_projection["replyQuotes"] = quotes.clone();
     }
@@ -2005,6 +2045,10 @@ mod tests {
         assert_eq!(payload["dispatch_worker"], true);
         assert_eq!(payload["input_projection"]["content"], "Hello");
         assert_eq!(payload["input_projection"]["_msgId"], "send-7");
+        assert_eq!(
+            payload["input_projection"]["contextSnapshot"],
+            json!({"blockId": "turn-context", "snapshot": {"roots": [], "model": "mock-model"}})
+        );
         assert_eq!(payload["dispatch_principal"]["subject_id"], "account-seven");
         assert_eq!(payload["dispatch_principal"]["tenant_id"], "37");
         let config = &payload["config"];

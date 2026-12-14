@@ -518,7 +518,14 @@ mod tests {
         commit("Common history");
         let previous_candidate = command(&["rev-parse", "HEAD"]);
         command(&["symbolic-ref", CANDIDATE, "refs/heads/main"]);
-        assert!(CandidateTransaction::open(root).is_err());
+        let sym_err = match CandidateTransaction::open(root) {
+            Ok(_) => panic!("symbolic candidate ref must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(sym_err, ProjectError::Runtime(ref msg) | ProjectError::Value(ref msg) if !msg.is_empty()),
+            "unexpected error for symbolic candidate ref: {sym_err:?}"
+        );
         command(&["symbolic-ref", "--delete", CANDIDATE]);
         command(&["update-ref", CANDIDATE, &previous_candidate]);
         fs::write(
@@ -609,7 +616,13 @@ mod tests {
             panic!("checkpoint B should prepare cleanly");
         };
         // Unlocked snapshots must fail closed if publish() is ever called directly.
-        assert!(reader_a.publish(&target_a).is_err());
+        let no_lease_err = reader_a
+            .publish(&target_a)
+            .expect_err("unlocked read snapshot must refuse publish");
+        assert!(
+            matches!(no_lease_err, ProjectError::Runtime(ref msg) | ProjectError::WorkspaceBusy(ref msg) if !msg.is_empty()),
+            "unexpected error for unlocked publish: {no_lease_err:?}"
+        );
 
         // Publication acquires the short lease, publishes A, and explicitly unlocks on drop.
         let pub_a = CandidateTransaction::open_blocking(root).unwrap();
@@ -621,7 +634,13 @@ mod tests {
         let pub_b = CandidateTransaction::open(root).unwrap();
         assert_eq!(pub_b.base, target_a);
         // target_b was built on the stale base and must be rejected.
-        assert!(pub_b.publish(&target_b).is_err());
+        let stale_err = pub_b
+            .publish(&target_b)
+            .expect_err("stale base target must be rejected");
+        assert!(
+            matches!(stale_err, ProjectError::Runtime(ref msg) | ProjectError::Value(ref msg) if !msg.is_empty()),
+            "unexpected error for stale candidate publish: {stale_err:?}"
+        );
         drop(pub_b);
         drop(dup_fd);
     }

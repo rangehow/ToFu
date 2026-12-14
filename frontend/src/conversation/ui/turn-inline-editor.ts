@@ -10,6 +10,8 @@
  * only reports submit/cancel intents and never mutates conversation state.
  */
 
+import '../../styles/application/23-reading-editor.css';
+
 export interface TurnInlineEditorSubmit {
   readonly text: string;
   readonly resend: boolean;

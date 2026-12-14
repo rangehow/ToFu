@@ -4,8 +4,9 @@
 //! Rows are ordered column maps like `dict(sqlite3.Row)`; parameters bind
 //! like Python's `sqlite3` adapters (`str`→TEXT, `bytes`→BLOB, `bool`→INTEGER).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use rusqlite::types::{ToSqlOutput, Value as SqliteValue, ValueRef};
 use rusqlite::{Connection, ToSql};
@@ -220,27 +221,91 @@ macro_rules! params {
     ($($value:expr),+ $(,)?) => { [$($crate::session::SqlValue::from($value)),+] };
 }
 
+#[derive(Clone, Debug)]
+enum RowRepr {
+    Shared { names: Arc<[Box<str>]>, values: Vec<SqlValue> },
+    Owned(Vec<(String, SqlValue)>),
+}
+
+impl Default for RowRepr {
+    fn default() -> Self {
+        RowRepr::Owned(Vec::new())
+    }
+}
+
 /// One result row: ordered `(column, value)` pairs like `dict(sqlite3.Row)`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Row {
-    columns: Vec<(String, SqlValue)>,
+    repr: RowRepr,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Self) -> bool {
+        let mut a = self.columns();
+        let mut b = other.columns();
+        loop {
+            match (a.next(), b.next()) {
+                (Some((na, va)), Some((nb, vb))) => {
+                    if na != nb || va != vb {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
 }
 
 static NULL: SqlValue = SqlValue::Null;
 
+pub enum RowColumnsIter<'a> {
+    Shared { names: &'a [Box<str>], values: &'a [SqlValue], idx: usize },
+    Owned(std::slice::Iter<'a, (String, SqlValue)>),
+}
+
+impl<'a> Iterator for RowColumnsIter<'a> {
+    type Item = (&'a str, &'a SqlValue);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            RowColumnsIter::Shared { names, values, idx } => {
+                if *idx < names.len() {
+                    let i = *idx;
+                    *idx = i + 1;
+                    Some((names[i].as_ref(), &values[i]))
+                } else {
+                    None
+                }
+            }
+            RowColumnsIter::Owned(iter) => iter.next().map(|(name, value)| (name.as_str(), value)),
+        }
+    }
+}
+
 impl Row {
+    fn find_value(&self, column: &str) -> Option<&SqlValue> {
+        match &self.repr {
+            RowRepr::Shared { names, values } => {
+                names.iter().position(|name| name.as_ref() == column).map(|idx| &values[idx])
+            }
+            RowRepr::Owned(columns) => columns.iter().find(|(name, _)| name == column).map(|(_, value)| value),
+        }
+    }
+
     pub fn get(&self, column: &str) -> &SqlValue {
-        self.columns.iter().find(|(name, _)| name == column).map(|(_, value)| value).unwrap_or(&NULL)
+        self.find_value(column).unwrap_or(&NULL)
     }
 
     pub fn contains(&self, column: &str) -> bool {
-        self.columns.iter().any(|(name, _)| name == column)
+        self.find_value(column).is_some()
     }
 
     /// Python `row[column]`: a missing column is a KeyError.
     pub fn require(&self, column: &str) -> OpResult<&SqlValue> {
-        match self.columns.iter().find(|(name, _)| name == column) {
-            Some((_, value)) => Ok(value),
+        match self.find_value(column) {
+            Some(value) => Ok(value),
             None => internal(format!("KeyError: {column}")),
         }
     }
@@ -261,26 +326,48 @@ impl Row {
     }
 
     pub fn first(&self) -> &SqlValue {
-        self.columns.first().map(|(_, value)| value).unwrap_or(&NULL)
+        match &self.repr {
+            RowRepr::Shared { values, .. } => values.first().unwrap_or(&NULL),
+            RowRepr::Owned(columns) => columns.first().map(|(_, value)| value).unwrap_or(&NULL),
+        }
     }
 
-    pub fn columns(&self) -> impl Iterator<Item = (&str, &SqlValue)> {
-        self.columns.iter().map(|(name, value)| (name.as_str(), value))
+    pub fn columns(&self) -> RowColumnsIter<'_> {
+        match &self.repr {
+            RowRepr::Shared { names, values } => RowColumnsIter::Shared { names, values, idx: 0 },
+            RowRepr::Owned(columns) => RowColumnsIter::Owned(columns.iter()),
+        }
     }
 
     pub fn set(&mut self, column: &str, value: SqlValue) {
-        if let Some(slot) = self.columns.iter_mut().find(|(name, _)| name == column) {
-            slot.1 = value;
-        } else {
-            self.columns.push((column.to_owned(), value));
+        match &mut self.repr {
+            RowRepr::Shared { names, values } => {
+                if let Some(idx) = names.iter().position(|name| name.as_ref() == column) {
+                    values[idx] = value;
+                } else {
+                    let mut owned = Vec::with_capacity(names.len() + 1);
+                    for (name, val) in names.iter().zip(std::mem::take(values)) {
+                        owned.push((name.as_ref().to_owned(), val));
+                    }
+                    owned.push((column.to_owned(), value));
+                    self.repr = RowRepr::Owned(owned);
+                }
+            }
+            RowRepr::Owned(columns) => {
+                if let Some(slot) = columns.iter_mut().find(|(name, _)| name == column) {
+                    slot.1 = value;
+                } else {
+                    columns.push((column.to_owned(), value));
+                }
+            }
         }
     }
 
     /// `dict(row)` as a JSON object; BLOB columns are an error like orjson's.
     pub fn to_json(&self) -> OpResult<Value> {
         let mut map = serde_json::Map::new();
-        for (name, value) in &self.columns {
-            map.insert(name.clone(), value.to_json()?);
+        for (name, value) in self.columns() {
+            map.insert(name.to_owned(), value.to_json()?);
         }
         Ok(Value::Object(map))
     }
@@ -322,6 +409,7 @@ pub struct Session<'c> {
     pub turn_projection_cache: Option<&'c TurnProjectionCache>,
     logical_mutations: RefCell<Option<Vec<Value>>>,
     checkpoint_steps: RefCell<Option<Vec<Value>>>,
+    utf8_udf_registered: Cell<bool>,
 }
 
 fn wire_sql_value(value: &SqlValue) -> OpResult<Value> {
@@ -344,13 +432,13 @@ fn normalize_observation_row(row: &Row, params: &[SqlValue]) -> OpResult<Value> 
 
     let headers_in_params = params.iter().any(|param| param.as_str() == Some(HEADERS_NS));
     let mut map = Map::new();
-    for (key, item) in &row.columns {
+    for (key, item) in row.columns() {
         if key == PASSIVE_COLUMN {
             continue;
         }
-        let value = if JSON_COLUMNS.contains(&key.as_str()) && !item.is_null() {
+        let value = if JSON_COLUMNS.contains(&key) && !item.is_null() {
             let mut decoded = crate::codec::load(item)?;
-            if matches!(key.as_str(), "value_json" | "header_json") && headers_in_params {
+            if matches!(key, "value_json" | "header_json") && headers_in_params {
                 if let Value::Object(obj) = &decoded {
                     if obj.get("format").and_then(Value::as_str) == Some(PASSIVE_ENVELOPE_FORMAT) {
                         if obj.len() != 5
@@ -378,7 +466,7 @@ fn normalize_observation_row(row: &Row, params: &[SqlValue]) -> OpResult<Value> 
         } else {
             wire_sql_value(item)?
         };
-        map.insert(key.clone(), value);
+        map.insert(key.to_owned(), value);
     }
     Ok(Value::Object(map))
 }
@@ -404,6 +492,7 @@ impl<'c> Session<'c> {
             turn_projection_cache: None,
             logical_mutations: RefCell::new(None),
             checkpoint_steps: RefCell::new(None),
+            utf8_udf_registered: Cell::new(false),
         }
     }
 
@@ -423,6 +512,7 @@ impl<'c> Session<'c> {
             turn_projection_cache: None,
             logical_mutations: RefCell::new(None),
             checkpoint_steps: RefCell::new(None),
+            utf8_udf_registered: Cell::new(false),
         }
     }
 
@@ -433,6 +523,10 @@ impl<'c> Session<'c> {
 
     pub fn begin_logical_capture(&self) {
         *self.logical_mutations.borrow_mut() = Some(Vec::new());
+    }
+
+    pub fn is_logical_capturing(&self) -> bool {
+        self.logical_mutations.borrow().is_some()
     }
 
     pub fn finish_logical_capture(&self) -> Vec<Value> {
@@ -503,16 +597,19 @@ impl<'c> Session<'c> {
     pub fn utf8_bytes_sql(&self, column: &str) -> OpResult<String> {
         match &self.connection {
             SessionConn::Sqlite(conn) => {
-                conn.create_scalar_function(
-                    "tofu_utf8_bytes",
-                    1,
-                    rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                        | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                    |ctx| {
-                        let text: String = ctx.get(0)?;
-                        Ok(text.into_bytes())
-                    },
-                )?;
+                if !self.utf8_udf_registered.get() {
+                    conn.create_scalar_function(
+                        "tofu_utf8_bytes",
+                        1,
+                        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+                        |ctx| {
+                            let text: String = ctx.get(0)?;
+                            Ok(text.into_bytes())
+                        },
+                    )?;
+                    self.utf8_udf_registered.set(true);
+                }
                 Ok(format!("tofu_utf8_bytes({column})"))
             }
             SessionConn::Postgres(_) => Ok(format!("convert_to({column}, 'UTF8')")),
@@ -724,10 +821,7 @@ impl<'c> Session<'c> {
         if rows.is_empty() {
             return Ok(0);
         }
-        let mut affected = 0usize;
-        for params in rows {
-            affected += self.execute(sql, params)?;
-        }
+        let affected = self.execute_many(sql, rows)?;
         if affected != rows.len() {
             return fail("database_conflict", "Bulk mutation did not affect every expected row");
         }
@@ -736,26 +830,63 @@ impl<'c> Session<'c> {
 
     /// `executemany` with the summed rowcount.
     pub fn execute_many(&self, sql: &str, rows: &[Vec<SqlValue>]) -> OpResult<usize> {
-        let mut affected = 0usize;
-        for params in rows {
-            affected += self.execute(sql, params)?;
+        if rows.is_empty() {
+            return Ok(0);
         }
-        Ok(affected)
+        match &self.connection {
+            SessionConn::Sqlite(connection) => {
+                self.validate_logical_statement(sql)?;
+                let mut affected = 0usize;
+                if sql.len() != sql.trim_end().len() {
+                    let mut statement = connection.prepare(sql)?;
+                    let readonly = statement.readonly();
+                    for params in rows {
+                        let mut cursor = statement.query(rusqlite::params_from_iter(params.iter()))?;
+                        while cursor.next()?.is_some() {}
+                        drop(cursor);
+                        let step = if readonly { 0 } else { connection.changes() as usize };
+                        self.record_logical_mutation(sql, params, step)?;
+                        affected += step;
+                    }
+                } else {
+                    let mut statement = connection.prepare_cached(sql)?;
+                    let readonly = statement.readonly();
+                    for params in rows {
+                        let mut cursor = statement.query(rusqlite::params_from_iter(params.iter()))?;
+                        while cursor.next()?.is_some() {}
+                        drop(cursor);
+                        let step = if readonly { 0 } else { connection.changes() as usize };
+                        self.record_logical_mutation(sql, params, step)?;
+                        affected += step;
+                    }
+                }
+                Ok(affected)
+            }
+            SessionConn::Postgres(_) => {
+                let mut affected = 0usize;
+                for params in rows {
+                    affected += self.execute(sql, params)?;
+                }
+                Ok(affected)
+            }
+        }
     }
 
     fn fetch_all_raw(&self, sql: &str, params: &[SqlValue]) -> OpResult<Vec<Row>> {
         match &self.connection {
             SessionConn::Sqlite(connection) => {
                 let mut statement = connection.prepare_cached(sql)?;
-                let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
+                let col_count = statement.column_count();
+                let names: Arc<[Box<str>]> =
+                    statement.column_names().iter().map(|name| Box::<str>::from(*name)).collect();
                 let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
                 let mut result = Vec::new();
                 while let Some(row) = rows.next()? {
-                    let mut columns = Vec::with_capacity(names.len());
-                    for (index, name) in names.iter().enumerate() {
-                        columns.push((name.clone(), SqlValue::from(row.get_ref(index)?)));
+                    let mut values = Vec::with_capacity(col_count);
+                    for index in 0..col_count {
+                        values.push(SqlValue::from(row.get_ref_unwrap(index)));
                     }
-                    result.push(Row { columns });
+                    result.push(Row { repr: RowRepr::Shared { names: Arc::clone(&names), values } });
                 }
                 Ok(result)
             }
@@ -770,16 +901,19 @@ impl<'c> Session<'c> {
         match &self.connection {
             SessionConn::Sqlite(connection) => {
                 let mut statement = connection.prepare_cached(sql)?;
-                let names: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
+                let col_count = statement.column_count();
                 let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
                 let Some(row) = rows.next()? else {
                     return Ok(None);
                 };
-                let mut columns = Vec::with_capacity(names.len());
-                for (index, name) in names.iter().enumerate() {
-                    columns.push((name.clone(), SqlValue::from(row.get_ref(index)?)));
+                let mut values = Vec::with_capacity(col_count);
+                for index in 0..col_count {
+                    values.push(SqlValue::from(row.get_ref(index)?));
                 }
-                Ok(Some(Row { columns }))
+                drop(rows);
+                let names: Arc<[Box<str>]> =
+                    statement.column_names().iter().map(|name| Box::<str>::from(*name)).collect();
+                Ok(Some(Row { repr: RowRepr::Shared { names, values } }))
             }
             SessionConn::Postgres(conn) => {
                 let translated = crate::pg_backend::translate_sql_for_postgres(sql);
@@ -919,5 +1053,91 @@ mod logical_capture_tests {
         assert!(matches!(error, crate::error::Failure::Storage(e) if e.code == "database_protocol_error"));
         assert!(session.finish_logical_capture().is_empty());
         assert!(session.fetch_one("SELECT name FROM sqlite_master WHERE name='refused'", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_row_equality_mutation_and_execute_many_capture_match_contract() {
+        let connection = Connection::open_in_memory().unwrap();
+        let session = Session::new(&connection, "test", None, true);
+        session.execute("CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER)", &[]).unwrap();
+        session.begin_logical_capture();
+        let rows_in = vec![params!["a", 1i64].to_vec(), params!["b", 2i64].to_vec(), params!["c", 3i64].to_vec()];
+        assert_eq!(session.execute_many_exact("INSERT INTO kv(k,v) VALUES (?,?)", &rows_in).unwrap(), 3);
+        let mutations = session.finish_logical_capture();
+        assert_eq!(mutations.len(), 3);
+
+        let mut fetched = session.fetch_all("SELECT k, v FROM kv ORDER BY k", &[]).unwrap();
+        assert_eq!(fetched.len(), 3);
+        let mut owned = Row::default();
+        owned.set("k", SqlValue::Text("a".into()));
+        owned.set("v", SqlValue::Integer(1));
+        assert_eq!(fetched[0], owned);
+
+        // Mutating an existing column stays equal, adding a new column transitions cleanly.
+        fetched[0].set("v", SqlValue::Integer(10));
+        assert_eq!(fetched[0].int("v").unwrap(), 10);
+        fetched[0].set("extra", SqlValue::Text("ok".into()));
+        assert_eq!(fetched[0].text("extra"), "ok");
+        assert_eq!(fetched[0].text("k"), "a");
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_fetch_all_5000x16() {
+        use std::time::Instant;
+
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE bench_rows (
+                    c00 INTEGER, c01 TEXT, c02 TEXT, c03 INTEGER,
+                    c04 REAL, c05 TEXT, c06 TEXT, c07 INTEGER,
+                    c08 TEXT, c09 TEXT, c10 INTEGER, c11 REAL,
+                    c12 TEXT, c13 TEXT, c14 INTEGER, c15 TEXT
+                );",
+            )
+            .unwrap();
+        connection.execute_batch("BEGIN").unwrap();
+        {
+            let mut stmt =
+                connection.prepare("INSERT INTO bench_rows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").unwrap();
+            for i in 0..5000i64 {
+                stmt.execute(rusqlite::params![
+                    i,
+                    format!("id-{i:05}"),
+                    "library",
+                    i * 10,
+                    (i as f64) * 1.5,
+                    "active",
+                    format!("title-{i}"),
+                    i % 7,
+                    "main",
+                    format!("conv-{}", i % 100),
+                    i * 1000,
+                    0.25,
+                    "text/plain",
+                    "utf-8",
+                    1i64,
+                    "ok"
+                ])
+                .unwrap();
+            }
+        }
+        connection.execute_batch("COMMIT").unwrap();
+
+        let session = Session::new(&connection, "bench", None, false);
+        let iters = 10usize;
+        let start = Instant::now();
+        let mut checksum = 0i64;
+        for _ in 0..iters {
+            let rows = session.fetch_all("SELECT * FROM bench_rows", &[]).unwrap();
+            assert_eq!(rows.len(), 5000);
+            checksum += rows[0].int("c00").unwrap() + rows[4999].int("c03").unwrap();
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "[BENCH] tofu-sql-authority::Session::fetch_all (5000 rows x 16 cols): {:.3} ms/call (checksum={})",
+            elapsed_ms, checksum
+        );
     }
 }

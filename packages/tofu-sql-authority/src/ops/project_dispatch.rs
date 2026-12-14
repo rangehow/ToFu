@@ -18,7 +18,7 @@ use crate::error::{fail, OpResult, StorageError};
 use crate::json as pyjson;
 use crate::params;
 use crate::payload::{char_len, get, integer, required_text, Payload};
-use crate::session::Session;
+use crate::session::{Session, SqlValue};
 
 // `packages/tofu-storage-client/src`.
 const FORMAT: &str = "tofu.project-dispatch-storage/v2";
@@ -128,6 +128,25 @@ fn document_size(value: &Value, maximum: usize) -> OpResult<usize> {
     Ok(size)
 }
 
+/// Validate object shape + transport size bound while returning the already-encoded
+/// sorted JSON bytes when the value does not require the turn projection codec, so
+/// `commit` avoids serializing multi-MB dispatch payloads twice.
+fn encode_dispatch_document(value: &Value, maximum: usize) -> OpResult<(usize, Option<Vec<u8>>)> {
+    if !value.is_object() {
+        return Err(invalid_message("Dispatch document must be an object").into());
+    }
+    let bytes = pyjson::dumps_sorted(value);
+    let size = bytes.len();
+    if size > maximum {
+        return Err(invalid_message("Dispatch document exceeds transport bound").into());
+    }
+    if codec::is_projection_shape(value) {
+        Ok((size, None))
+    } else {
+        Ok((size, Some(bytes)))
+    }
+}
+
 // private port of packages/tofu-sql-authority/src; shared owner: core
 pub(super) fn record_get(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<Value> {
     check_record_key(key)?;
@@ -161,6 +180,17 @@ pub(super) fn record_put(
 ) -> OpResult<Value> {
     check_record_key(key)?;
     let encoded = codec::dump_param(value)?;
+    record_put_encoded(session, namespace, key, expected, encoded)
+}
+
+fn record_put_encoded(
+    session: &Session<'_>,
+    namespace: &str,
+    key: &str,
+    expected: i64,
+    encoded: SqlValue,
+) -> OpResult<Value> {
+    check_record_key(key)?;
     let now = now_ms();
     session.lock_key("record", &format!("{namespace}:{key}"));
     let current = session.fetch_one(
@@ -325,7 +355,8 @@ struct Prepared {
     deleting: bool,
     key: String,
     expected_version: i64,
-    value: Value,
+    encoded: Option<Vec<u8>>,
+    value: Option<Value>,
 }
 
 /// `_require_turn_witnesses`: validate the whole set before observing rows,
@@ -454,16 +485,21 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         if headless && (collection == "indexes" || revision(change, "expected_version")? == 0) {
             return Err(invalid_message("A document commit updates existing evidence only").into());
         }
-        if deleting {
+        let (encoded, raw_value) = if deleting {
             if headless || collection != "indexes" || change.contains_key("value") {
                 return Err(invalid_message("Only reconstructible dispatch indexes can be deleted").into());
             }
+            (None, None)
         } else if change.contains_key("delete") {
             return Err(invalid().into());
         } else {
             let maximum = if collection == "indexes" { INDEX_BYTES } else { DOCUMENT_BYTES };
-            size += document_size(get(change, "value"), maximum)?;
-        }
+            let doc_value = get(change, "value");
+            let (doc_size, pre_encoded) = encode_dispatch_document(doc_value, maximum)?;
+            size += doc_size;
+            let fallback_value = if pre_encoded.is_none() { Some(doc_value.clone()) } else { None };
+            (pre_encoded, fallback_value)
+        };
         if size > COMMIT_BYTES {
             return Err(invalid_message("Dispatch commit exceeds transport bound").into());
         }
@@ -471,7 +507,8 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
             deleting,
             key: child_key,
             expected_version: revision(change, "expected_version")?,
-            value: get(change, "value").clone(),
+            encoded,
+            value: raw_value,
         });
     }
 
@@ -501,11 +538,10 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         let envelope = json!({"format": FORMAT, "owner": owner, "projectPath": project, "state": head});
         record_put(session, HEADS, &key, expected, &envelope)?
     };
-    let first_key = prepared[0..].first().map(|row| row.key.clone());
-    let mut order: Vec<&Prepared> = prepared.iter().collect();
-    order.sort_by(|left, right| left.key.cmp(&right.key));
+    let first_key = prepared.first().map(|row| row.key.clone());
+    prepared.sort_by(|left, right| left.key.cmp(&right.key));
     let mut receipts: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-    for row in order {
+    for row in prepared {
         if row.deleting {
             let current = record_get(session, DOCUMENTS, &row.key)?;
             let current_version = match &current {
@@ -517,8 +553,19 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
             }
             record_delete(session, DOCUMENTS, &row.key, row.expected_version)?;
         } else {
-            let receipt = record_put(session, DOCUMENTS, &row.key, row.expected_version, &row.value)?;
-            receipts.insert(row.key.clone(), receipt);
+            let receipt = match row.encoded {
+                Some(bytes) => {
+                    record_put_encoded(session, DOCUMENTS, &row.key, row.expected_version, SqlValue::JsonBytes(bytes))?
+                }
+                None => record_put(
+                    session,
+                    DOCUMENTS,
+                    &row.key,
+                    row.expected_version,
+                    row.value.as_ref().unwrap_or(&Value::Null),
+                )?,
+            };
+            receipts.insert(row.key, receipt);
         }
     }
     if headless {

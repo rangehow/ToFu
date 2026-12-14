@@ -6,6 +6,7 @@ import { request, resolvePath, type RequestOptions } from './transport';
 
 export const CONVERSATION_SYNC_CONTRACT_ID = "tofu.conversation-sync/v3" as const;
 export const CONVERSATION_SYNC_STREAM_POLICY = {
+  "capacityStopStatus": 204,
   "cursor": "opaque",
   "cursorLineage": {
     "names": [
@@ -19,29 +20,28 @@ export const CONVERSATION_SYNC_STREAM_POLICY = {
       "withoutLineage": "protocol_mismatch"
     }
   },
-  "ordering": "conversation-scoped-monotonic",
+  "eventSource": "/api/v4/conversations/{conversationId}/events",
+  "gapEvent": "sync.reset_required",
   "heartbeatIntervalMs": 15000,
+  "multiplexedEventSource": "/api/v4/conversation-events",
+  "ordering": "conversation-scoped-monotonic",
   "reconnectGraceMs": 37500,
   "replayRetentionMs": 86400000,
-  "eventSource": "/api/v4/conversations/{conversationId}/events",
-  "multiplexedEventSource": "/api/v4/conversation-events",
-  "streamClosedEvent": "stream.closed",
-  "gapEvent": "sync.reset_required",
   "streamClientIdQuery": "streamClientId",
-  "streamGenerationQuery": "streamGeneration",
-  "capacityStopStatus": 204
+  "streamClosedEvent": "stream.closed",
+  "streamGenerationQuery": "streamGeneration"
 } as const;
 export const CONVERSATION_SYNC_COMMAND_RETRY_POLICY = {
-  "maxAttempts": 3,
   "baseDelayMs": 250,
-  "minDelayMs": 50,
-  "maxDelayMs": 2000,
-  "jitterRatio": 0.2,
   "httpStatuses": [
     502,
     503,
     504
   ],
+  "jitterRatio": 0.2,
+  "maxAttempts": 3,
+  "maxDelayMs": 2000,
+  "minDelayMs": 50,
   "storageCodes": [
     "database_busy",
     "database_unavailable",
@@ -50,6638 +50,6 @@ export const CONVERSATION_SYNC_COMMAND_RETRY_POLICY = {
   "transportCodes": [
     "network"
   ]
-} as const;
-export const CONVERSATION_SYNC_SCHEMAS = {
-  "AbortAttemptResponse": {
-    "additionalProperties": true,
-    "properties": {
-      "ok": {
-        "const": true
-      }
-    },
-    "required": [
-      "ok"
-    ],
-    "type": "object"
-  },
-  "ActiveAttemptPhase": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "phase": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "projectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "turnId",
-      "attemptId",
-      "projectionRevision",
-      "phase"
-    ],
-    "type": "object"
-  },
-  "AppendSettledTurnRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "$ref": "#/components/schemas/TurnActor"
-      },
-      "commandId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "conversation": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "createdAt": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "kind": {
-        "type": "string"
-      },
-      "laneId": {
-        "type": "string"
-      },
-      "projection": {
-        "$ref": "#/components/schemas/TurnProjection"
-      },
-      "runId": {
-        "type": "string"
-      },
-      "settlement": {
-        "$ref": "#/components/schemas/AppendSettledTurnSettlement"
-      },
-      "status": {
-        "enum": [
-          "completed",
-          "interrupted",
-          "truncated",
-          "failed"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "commandId",
-      "actor",
-      "projection"
-    ],
-    "type": "object"
-  },
-  "AppendSettledTurnSettlement": {
-    "additionalProperties": false,
-    "properties": {
-      "cause": {
-        "type": "string"
-      },
-      "continuation": {
-        "$ref": "#/components/schemas/TurnContinuation"
-      },
-      "error": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/JsonObject"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "evidence": {
-        "$ref": "#/components/schemas/TurnTerminationEvidence"
-      },
-      "finishReason": {
-        "oneOf": [
-          {
-            "maxLength": 64,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "x-tofu-fixture-skip": true
-      },
-      "outcome": {
-        "$ref": "#/components/schemas/TurnOutcome"
-      },
-      "providerFinishReason": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "resumeOptions": {
-        "items": {
-          "$ref": "#/components/schemas/TurnResumeOption"
-        },
-        "type": "array"
-      },
-      "retryChain": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRetryReceipt"
-        },
-        "maxItems": 8,
-        "type": "array"
-      },
-      "streamState": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/ProviderStreamState"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "usage": {
-        "$ref": "#/components/schemas/JsonObject",
-        "x-tofu-fixture-skip": true
-      }
-    },
-    "type": "object"
-  },
-  "AttemptEvent": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "payload": {
-        "additionalProperties": true,
-        "properties": {
-          "attempts": {
-            "items": {
-              "$ref": "#/components/schemas/AttemptRecord"
-            },
-            "type": "array"
-          },
-          "dispatchState": {
-            "enum": [
-              "queued",
-              "running"
-            ],
-            "type": "string"
-          },
-          "event": {
-            "additionalProperties": true,
-            "properties": {
-              "type": {
-                "maxLength": 128,
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "type": "object"
-          },
-          "phase": {},
-          "projection": {
-            "$ref": "#/components/schemas/TurnProjection"
-          },
-          "projectionPatch": {
-            "$ref": "#/components/schemas/ProjectionPatch"
-          },
-          "removedQueueIds": {
-            "items": {
-              "maxLength": 256,
-              "minLength": 1,
-              "type": "string"
-            },
-            "maxItems": 256,
-            "type": "array"
-          },
-          "request": {},
-          "settlement": {
-            "$ref": "#/components/schemas/TurnSettlement"
-          },
-          "status": {
-            "$ref": "#/components/schemas/TurnStatus"
-          },
-          "turnState": {
-            "$ref": "#/components/schemas/TurnRuntimeStateChange"
-          },
-          "turns": {
-            "items": {
-              "$ref": "#/components/schemas/TurnRecord"
-            },
-            "type": "array"
-          }
-        },
-        "type": "object"
-      },
-      "projectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "seq": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "turnId": {
-        "type": "string"
-      },
-      "type": {
-        "enum": [
-          "projection_updated",
-          "interaction_request",
-          "status_changed",
-          "terminal_settlement"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "conversationId",
-      "turnId",
-      "attemptId",
-      "seq",
-      "projectionRevision",
-      "type",
-      "payload"
-    ],
-    "type": "object"
-  },
-  "AttemptOperation": {
-    "enum": [
-      "generate",
-      "continue",
-      "checkpoint_resume",
-      "regenerate",
-      "answer_guidance",
-      "ingest"
-    ],
-    "type": "string"
-  },
-  "AttemptRecord": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "baseProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "commandId": {
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "createdAt": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "operation": {
-        "$ref": "#/components/schemas/AttemptOperation"
-      },
-      "queueBinding": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/QueueBinding"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "resumeAnchor": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "settledAt": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "startedAt": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "status": {
-        "$ref": "#/components/schemas/AttemptStatus"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "attemptId",
-      "conversationId",
-      "turnId",
-      "commandId",
-      "taskId",
-      "operation",
-      "status",
-      "baseProjectionRevision",
-      "resumeAnchor",
-      "createdAt"
-    ],
-    "type": "object"
-  },
-  "AttemptStatus": {
-    "enum": [
-      "pending",
-      "running",
-      "completed",
-      "interrupted",
-      "truncated",
-      "failed",
-      "superseded"
-    ],
-    "type": "string"
-  },
-  "BackgroundCommandCompletion": {
-    "additionalProperties": false,
-    "properties": {
-      "command": {
-        "maxLength": 2000,
-        "type": "string"
-      },
-      "commandId": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "exitCode": {
-        "type": "integer"
-      },
-      "interrupted": {
-        "type": "boolean"
-      },
-      "resultPreview": {
-        "maxLength": 2000,
-        "type": "string"
-      },
-      "resultTruncated": {
-        "type": "boolean"
-      },
-      "status": {
-        "enum": [
-          "completed"
-        ],
-        "type": "string"
-      },
-      "timedOut": {
-        "type": "boolean"
-      }
-    },
-    "required": [
-      "commandId",
-      "status",
-      "command",
-      "resultPreview",
-      "resultTruncated"
-    ],
-    "type": "object"
-  },
-  "BranchLaneDescriptor": {
-    "additionalProperties": true,
-    "properties": {
-      "anchorText": {
-        "type": "string"
-      },
-      "icon": {
-        "type": "string"
-      },
-      "kind": {
-        "type": "string"
-      },
-      "label": {
-        "type": "string"
-      },
-      "laneId": {
-        "type": "string"
-      },
-      "parentSelection": {
-        "type": "string"
-      },
-      "title": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "laneId"
-    ],
-    "type": "object"
-  },
-  "ConnectionHealth": {
-    "additionalProperties": false,
-    "properties": {
-      "generation": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "lastFrameAt": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "observedAt": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "reason": {
-        "type": "string"
-      },
-      "retryCount": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "state": {
-        "$ref": "#/components/schemas/ConnectionHealthState"
-      },
-      "transport": {
-        "enum": [
-          "conversation-sse",
-          "task-sse",
-          "push-websocket"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "state",
-      "transport",
-      "observedAt",
-      "generation"
-    ],
-    "type": "object"
-  },
-  "ConnectionHealthState": {
-    "enum": [
-      "idle",
-      "connecting",
-      "live",
-      "recovering",
-      "degraded",
-      "offline",
-      "closed"
-    ],
-    "type": "string"
-  },
-  "ConversationChange": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "contract": {
-        "const": "tofu.conversation-sync.event/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "occurredAt": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "payload": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "syncSeq": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "turnId": {
-        "type": "string"
-      },
-      "type": {
-        "$ref": "#/components/schemas/ConversationChangeType"
-      }
-    },
-    "required": [
-      "contract",
-      "type",
-      "conversationId",
-      "syncSeq",
-      "occurredAt",
-      "payload"
-    ],
-    "type": "object"
-  },
-  "ConversationChangeType": {
-    "enum": [
-      "turn.upsert",
-      "turn.patch",
-      "turn.deleted",
-      "attempt.event",
-      "conversation.activity"
-    ],
-    "type": "string"
-  },
-  "ConversationEventSubscription": {
-    "additionalProperties": false,
-    "properties": {
-      "after": {
-        "type": "string"
-      },
-      "conversationId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "cursorSource": {
-        "enum": [
-          "snapshot"
-        ],
-        "type": "string"
-      },
-      "streamGeneration": {
-        "maximum": 2147483647,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "windowBytes": {
-        "maximum": 16777216,
-        "minimum": 65536,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "conversationId",
-      "streamGeneration"
-    ],
-    "type": "object"
-  },
-  "ConversationEventSubscriptions": {
-    "items": {
-      "$ref": "#/components/schemas/ConversationEventSubscription"
-    },
-    "minItems": 1,
-    "type": "array"
-  },
-  "ConversationInvalidation": {
-    "additionalProperties": false,
-    "properties": {
-      "channel": {
-        "const": "notify"
-      },
-      "contract": {
-        "const": "tofu.conversation-sync.invalidation/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "cursorHint": {
-        "type": "string"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "type": {
-        "const": "conversation.invalidated"
-      },
-      "userId": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "integer"
-          }
-        ]
-      }
-    },
-    "required": [
-      "channel",
-      "taskId",
-      "contract",
-      "type",
-      "conversationId",
-      "cursorHint",
-      "userId"
-    ],
-    "type": "object"
-  },
-  "ConversationQueueItem": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "backgroundCommand": {
-        "$ref": "#/components/schemas/BackgroundCommandCompletion"
-      },
-      "fromConv": {
-        "type": "string"
-      },
-      "hasAttachments": {
-        "type": "boolean"
-      },
-      "hasImages": {
-        "type": "boolean"
-      },
-      "hasPdfs": {
-        "type": "boolean"
-      },
-      "hasQuotes": {
-        "type": "boolean"
-      },
-      "hasRefs": {
-        "type": "boolean"
-      },
-      "inputTurnId": {
-        "type": "string"
-      },
-      "isPeerHuman": {
-        "type": "boolean"
-      },
-      "isPeerMessage": {
-        "type": "boolean"
-      },
-      "kind": {
-        "type": "string"
-      },
-      "outputTurnId": {
-        "type": "string"
-      },
-      "position": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "priority": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "queueId": {
-        "type": "string"
-      },
-      "sourceMessageId": {
-        "type": "string"
-      },
-      "steerFallback": {
-        "type": "boolean"
-      },
-      "text": {
-        "type": "string"
-      },
-      "timestamp": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "queueId",
-      "position",
-      "kind",
-      "priority",
-      "timestamp",
-      "text"
-    ],
-    "type": "object"
-  },
-  "ConversationRoundDirectory": {
-    "additionalProperties": false,
-    "properties": {
-      "activeRound": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "entries": {
-        "items": {
-          "$ref": "#/components/schemas/ConversationRoundEntry"
-        },
-        "maxItems": 100,
-        "type": "array"
-      },
-      "laneId": {
-        "type": "string"
-      },
-      "nextOffset": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "offset": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "ok": {
-        "const": true
-      },
-      "ownerId": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "stale": {
-        "type": "boolean"
-      },
-      "syncSeq": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "totalRounds": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "ownerId",
-      "conversationId",
-      "laneId",
-      "syncSeq",
-      "stale",
-      "totalRounds",
-      "offset",
-      "entries"
-    ],
-    "type": "object"
-  },
-  "ConversationRoundEntry": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "enum": [
-          "human",
-          "critic",
-          "virtual_user"
-        ],
-        "type": "string"
-      },
-      "ordinal": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "roundNumber": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "turnId",
-      "ordinal",
-      "actor",
-      "roundNumber"
-    ],
-    "type": "object"
-  },
-  "ConversationStreamClosed": {
-    "additionalProperties": false,
-    "properties": {
-      "code": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "contract": {
-        "const": "tofu.conversation-sync.stream-closed/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "status": {
-        "maximum": 599,
-        "minimum": 200,
-        "type": "integer"
-      },
-      "type": {
-        "const": "stream.closed"
-      }
-    },
-    "required": [
-      "contract",
-      "type",
-      "conversationId",
-      "status",
-      "code"
-    ],
-    "type": "object"
-  },
-  "ConversationSyncEvent": {
-    "oneOf": [
-      {
-        "$ref": "#/components/schemas/ConversationChange"
-      },
-      {
-        "$ref": "#/components/schemas/SyncHeartbeat"
-      },
-      {
-        "$ref": "#/components/schemas/SyncResetRequired"
-      }
-    ]
-  },
-  "ConversationSyncMultiplexedEvent": {
-    "oneOf": [
-      {
-        "$ref": "#/components/schemas/ConversationSyncEvent"
-      },
-      {
-        "$ref": "#/components/schemas/ConversationStreamClosed"
-      }
-    ]
-  },
-  "ConversationSyncSnapshot": {
-    "additionalProperties": false,
-    "properties": {
-      "activeAttemptPhase": {
-        "$ref": "#/components/schemas/ActiveAttemptPhase"
-      },
-      "attempts": {
-        "items": {
-          "$ref": "#/components/schemas/AttemptRecord"
-        },
-        "type": "array"
-      },
-      "contract": {
-        "const": "tofu.conversation-sync.snapshot/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "conversationRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "cursor": {
-        "type": "string"
-      },
-      "hasArtifacts": {
-        "type": "boolean"
-      },
-      "heartbeatIntervalMs": {
-        "minimum": 1000,
-        "type": "integer"
-      },
-      "ok": {
-        "const": true
-      },
-      "pushWithheld": {
-        "type": "boolean"
-      },
-      "queueItems": {
-        "items": {
-          "$ref": "#/components/schemas/ConversationQueueItem"
-        },
-        "type": "array"
-      },
-      "scope": {
-        "$ref": "#/components/schemas/ThreadScope"
-      },
-      "serverBootId": {
-        "type": "string"
-      },
-      "settings": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "sharedToolDocuments": {
-        "$ref": "#/components/schemas/SnapshotSharedToolDocuments"
-      },
-      "snapshotProjectionRefs": {
-        "$ref": "#/components/schemas/SnapshotProjectionReferences"
-      },
-      "syncSeq": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "turnWindow": {
-        "$ref": "#/components/schemas/ConversationTurnWindow"
-      },
-      "turns": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRecord"
-        },
-        "type": "array"
-      }
-    },
-    "required": [
-      "ok",
-      "contract",
-      "scope",
-      "conversationId",
-      "conversationRevision",
-      "syncSeq",
-      "cursor",
-      "serverBootId",
-      "heartbeatIntervalMs",
-      "settings",
-      "turns",
-      "attempts",
-      "queueItems"
-    ],
-    "type": "object"
-  },
-  "ConversationToolEffectInspection": {
-    "additionalProperties": false,
-    "properties": {
-      "contract": {
-        "const": "tofu.conversation-sync.tool-effect-inspection/v1",
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "ok": {
-        "const": true,
-        "type": "boolean"
-      },
-      "operationId": {
-        "pattern": "^[a-f0-9]{32}$",
-        "type": "string"
-      },
-      "outcome": {
-        "$ref": "#/components/schemas/ToolEffectInspectionOutcome"
-      },
-      "reason": {
-        "$ref": "#/components/schemas/ToolEffectInspectionReason"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "contract",
-      "conversationId",
-      "turnId",
-      "operationId",
-      "outcome",
-      "reason"
-    ],
-    "type": "object"
-  },
-  "ConversationTurnPage": {
-    "additionalProperties": false,
-    "properties": {
-      "attempts": {
-        "items": {
-          "$ref": "#/components/schemas/AttemptRecord"
-        },
-        "maxItems": 256,
-        "type": "array"
-      },
-      "beforeOrdinal": {
-        "maximum": 9223372036854775807,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "contract": {
-        "const": "tofu.conversation-sync.turn-page/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "conversationRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "cursor": {
-        "type": "string"
-      },
-      "hasMore": {
-        "type": "boolean"
-      },
-      "laneId": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "nextBeforeOrdinal": {
-        "oneOf": [
-          {
-            "maximum": 9223372036854775807,
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "ok": {
-        "const": true
-      },
-      "sharedToolDocuments": {
-        "$ref": "#/components/schemas/SnapshotSharedToolDocuments"
-      },
-      "snapshotProjectionRefs": {
-        "$ref": "#/components/schemas/SnapshotProjectionReferences"
-      },
-      "syncSeq": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "totalTurns": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "turns": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRecord"
-        },
-        "maxItems": 256,
-        "type": "array"
-      }
-    },
-    "required": [
-      "ok",
-      "contract",
-      "conversationId",
-      "conversationRevision",
-      "syncSeq",
-      "cursor",
-      "laneId",
-      "beforeOrdinal",
-      "nextBeforeOrdinal",
-      "hasMore",
-      "totalTurns",
-      "turns",
-      "attempts"
-    ],
-    "type": "object"
-  },
-  "ConversationTurnRead": {
-    "additionalProperties": false,
-    "properties": {
-      "contract": {
-        "const": "tofu.conversation-sync.turn-read/v1",
-        "type": "string"
-      },
-      "ok": {
-        "const": true,
-        "type": "boolean"
-      },
-      "turn": {
-        "$ref": "#/components/schemas/TurnRecord"
-      }
-    },
-    "required": [
-      "ok",
-      "contract",
-      "turn"
-    ],
-    "type": "object"
-  },
-  "ConversationTurnToolResult": {
-    "additionalProperties": false,
-    "properties": {
-      "contract": {
-        "const": "tofu.conversation-sync.tool-result/v1",
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "ok": {
-        "const": true,
-        "type": "boolean"
-      },
-      "projectionRevision": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "results": {
-        "items": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/TurnToolDisplayMetadata"
-            },
-            {
-              "type": "string"
-            },
-            {
-              "type": "number"
-            },
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "type": "array"
-      },
-      "roundIndex": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "toolCallId": {
-        "type": "string"
-      },
-      "toolContent": {
-        "type": "string"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "contract",
-      "conversationId",
-      "turnId",
-      "toolCallId",
-      "roundIndex",
-      "projectionRevision",
-      "toolContent"
-    ],
-    "type": "object"
-  },
-  "ConversationTurnWindow": {
-    "additionalProperties": false,
-    "properties": {
-      "hasMore": {
-        "type": "boolean"
-      },
-      "laneId": {
-        "const": "main"
-      },
-      "nextBeforeOrdinal": {
-        "oneOf": [
-          {
-            "maximum": 9223372036854775807,
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "totalTurns": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "laneId",
-      "nextBeforeOrdinal",
-      "hasMore",
-      "totalTurns"
-    ],
-    "type": "object"
-  },
-  "ConversationUsageRecovery": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "$ref": "#/components/schemas/UsageRecoveryBudget"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "ok": {
-        "const": true
-      },
-      "reason": {
-        "enum": [
-          "ready",
-          "not_applicable",
-          "operation_unconfirmed",
-          "configuration_unavailable",
-          "budget_insufficient"
-        ],
-        "type": "string"
-      },
-      "sourceProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "sourceTurnId": {
-        "type": "string"
-      },
-      "state": {
-        "enum": [
-          "ready",
-          "blocked"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "conversationId",
-      "sourceTurnId",
-      "sourceProjectionRevision",
-      "state",
-      "reason",
-      "budget"
-    ],
-    "type": "object"
-  },
-  "CoordinatorWorkerObservation": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "deliveryStatus": {
-        "oneOf": [
-          {
-            "maxLength": 64,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "resultRevision": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "attemptId",
-      "resultRevision",
-      "deliveryStatus"
-    ],
-    "type": "object"
-  },
-  "CreateAttemptRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "commandId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "config": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "discardLaterTurnIds": {
-        "items": {
-          "maxLength": 128,
-          "minLength": 1,
-          "type": "string"
-        },
-        "type": "array",
-        "uniqueItems": true
-      },
-      "expectedInputProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "expectedProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "guidanceId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "humanResponse": {
-        "maxLength": 32768,
-        "minLength": 1,
-        "type": "string"
-      },
-      "inputUpdate": {},
-      "operation": {
-        "$ref": "#/components/schemas/TurnResumeOperation"
-      },
-      "resumeAnchor": {
-        "$ref": "#/components/schemas/JsonObject"
-      }
-    },
-    "required": [
-      "commandId",
-      "operation",
-      "expectedProjectionRevision",
-      "config"
-    ],
-    "type": "object"
-  },
-  "CreateLaneRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "anchorText": {
-        "type": "string"
-      },
-      "expectedProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "kind": {
-        "type": "string"
-      },
-      "parentSelection": {
-        "type": "string"
-      },
-      "title": {
-        "maxLength": 500,
-        "type": "string"
-      }
-    },
-    "required": [
-      "expectedProjectionRevision"
-    ],
-    "type": "object"
-  },
-  "CreateTurnRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "$ref": "#/components/schemas/TurnActor"
-      },
-      "commandId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "config": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "conversation": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "injectMode": {
-        "enum": [
-          "steer",
-          "queue"
-        ],
-        "type": "string"
-      },
-      "inputTurn": {},
-      "kind": {
-        "type": "string"
-      },
-      "laneId": {
-        "type": "string"
-      },
-      "message": {},
-      "parentTurnId": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "runId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "commandId",
-      "config"
-    ],
-    "type": "object"
-  },
-  "DeleteTurnsRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "turnIds": {
-        "items": {
-          "type": "string"
-        },
-        "maxItems": 2000,
-        "type": "array"
-      }
-    },
-    "required": [
-      "turnIds"
-    ],
-    "type": "object"
-  },
-  "ExecutePlanRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "commandId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "config": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "contextMode": {
-        "enum": [
-          "current",
-          "fresh"
-        ],
-        "type": "string"
-      },
-      "expectedProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "planId": {
-        "$ref": "#/components/schemas/PlanId"
-      }
-    },
-    "required": [
-      "commandId",
-      "expectedProjectionRevision",
-      "planId",
-      "contextMode",
-      "config"
-    ],
-    "type": "object"
-  },
-  "FileChangesCommandRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "commandId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "expectedProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "commandId",
-      "expectedProjectionRevision"
-    ],
-    "type": "object"
-  },
-  "FlowUsageAccounting": {
-    "additionalProperties": false,
-    "properties": {
-      "complete": {
-        "type": "boolean"
-      },
-      "completeInvocations": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "costCompleteness": {
-        "enum": [
-          "empty",
-          "missing",
-          "partial",
-          "complete"
-        ],
-        "type": "string"
-      },
-      "invocations": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "pricedInvocations": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "recordedApiRounds": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "reportedInvocations": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "usageCompleteness": {
-        "enum": [
-          "empty",
-          "missing",
-          "partial",
-          "complete"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "invocations",
-      "reportedInvocations",
-      "completeInvocations",
-      "pricedInvocations",
-      "recordedApiRounds",
-      "usageCompleteness",
-      "costCompleteness",
-      "complete"
-    ],
-    "type": "object"
-  },
-  "InspectorRef": {
-    "additionalProperties": false,
-    "properties": {
-      "roundNum": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "taskId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "turn": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "taskId",
-      "roundNum",
-      "turn"
-    ],
-    "type": "object"
-  },
-  "InvocationToolEffectInspection": {
-    "additionalProperties": false,
-    "properties": {
-      "contract": {
-        "const": "tofu.invocation.tool-effect-inspection/v1",
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "invocationId": {
-        "type": "string"
-      },
-      "ok": {
-        "const": true,
-        "type": "boolean"
-      },
-      "operationId": {
-        "pattern": "^[a-f0-9]{32}$",
-        "type": "string"
-      },
-      "outcome": {
-        "$ref": "#/components/schemas/ToolEffectInspectionOutcome"
-      },
-      "reason": {
-        "$ref": "#/components/schemas/ToolEffectInspectionReason"
-      }
-    },
-    "required": [
-      "ok",
-      "contract",
-      "conversationId",
-      "invocationId",
-      "operationId",
-      "outcome",
-      "reason"
-    ],
-    "type": "object"
-  },
-  "InvocationToolEffectInspectionReference": {
-    "additionalProperties": false,
-    "properties": {
-      "conversationId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "invocationId": {
-        "maxLength": 512,
-        "minLength": 1,
-        "type": "string"
-      },
-      "operationId": {
-        "pattern": "^[a-f0-9]{32}$",
-        "type": "string"
-      },
-      "ownerScope": {
-        "pattern": "^[a-f0-9]{24}$",
-        "type": "string"
-      }
-    },
-    "required": [
-      "conversationId",
-      "invocationId",
-      "operationId",
-      "ownerScope"
-    ],
-    "type": "object"
-  },
-  "JsonObject": {
-    "additionalProperties": true,
-    "type": "object"
-  },
-  "LaterTurnSummary": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "$ref": "#/components/schemas/TurnActor"
-      },
-      "createdAt": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "kind": {
-        "type": "string"
-      },
-      "laneId": {
-        "type": "string"
-      },
-      "preview": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "status": {
-        "type": "string"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "turnId",
-      "laneId",
-      "actor",
-      "kind",
-      "status",
-      "createdAt",
-      "preview"
-    ],
-    "type": "object"
-  },
-  "LaterTurnsClosure": {
-    "additionalProperties": false,
-    "properties": {
-      "count": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "turnIds": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "turns": {
-        "items": {
-          "$ref": "#/components/schemas/LaterTurnSummary"
-        },
-        "type": "array"
-      }
-    },
-    "required": [
-      "count",
-      "turnIds",
-      "turns"
-    ],
-    "type": "object"
-  },
-  "LaterTurnsRefusal": {
-    "additionalProperties": true,
-    "properties": {
-      "error": {
-        "additionalProperties": true,
-        "properties": {
-          "kind": {
-            "enum": [
-              "later_turns_unacknowledged",
-              "later_turns_changed"
-            ],
-            "type": "string"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "message"
-        ],
-        "type": "object"
-      },
-      "laterTurns": {
-        "$ref": "#/components/schemas/LaterTurnsClosure"
-      },
-      "ok": {
-        "const": false
-      }
-    },
-    "required": [
-      "ok",
-      "error",
-      "laterTurns"
-    ],
-    "type": "object"
-  },
-  "PlanId": {
-    "pattern": "^plan_[0-9a-f]{24}$",
-    "type": "string"
-  },
-  "ProjectFileWriteReconciliation": {
-    "additionalProperties": false,
-    "properties": {
-      "basePath": {
-        "minLength": 1,
-        "type": "string"
-      },
-      "changeId": {
-        "pattern": "^[a-f0-9]{32}$",
-        "type": "string"
-      },
-      "kind": {
-        "const": "project_file_write",
-        "type": "string"
-      },
-      "path": {
-        "minLength": 1,
-        "type": "string"
-      },
-      "postBytes": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "postDigest": {
-        "pattern": "^[a-f0-9]{64}$",
-        "type": "string"
-      },
-      "rootIdentity": {
-        "items": {
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxItems": 2,
-        "minItems": 2,
-        "type": "array"
-      },
-      "taskId": {
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "kind",
-      "changeId",
-      "basePath",
-      "path",
-      "taskId",
-      "rootIdentity",
-      "postDigest",
-      "postBytes"
-    ],
-    "type": "object"
-  },
-  "ProjectionPatch": {
-    "additionalProperties": false,
-    "properties": {
-      "baseRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "operations": {
-        "items": {
-          "$ref": "#/components/schemas/ProjectionPatchOperation"
-        },
-        "maxItems": 20000,
-        "type": "array"
-      },
-      "targetRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "version": {
-        "const": 1
-      }
-    },
-    "required": [
-      "version",
-      "baseRevision",
-      "targetRevision",
-      "operations"
-    ],
-    "type": "object"
-  },
-  "ProjectionPatchOperation": {
-    "oneOf": [
-      {
-        "additionalProperties": false,
-        "properties": {
-          "op": {
-            "const": "set"
-          },
-          "path": {
-            "$ref": "#/components/schemas/ProjectionPatchPath"
-          },
-          "value": {}
-        },
-        "required": [
-          "op",
-          "path",
-          "value"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "op": {
-            "const": "remove"
-          },
-          "path": {
-            "$ref": "#/components/schemas/ProjectionPatchPath"
-          }
-        },
-        "required": [
-          "op",
-          "path"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "op": {
-            "const": "append"
-          },
-          "path": {
-            "$ref": "#/components/schemas/ProjectionPatchPath"
-          },
-          "value": {
-            "items": {},
-            "type": "array"
-          }
-        },
-        "required": [
-          "op",
-          "path",
-          "value"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "length": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "op": {
-            "const": "truncate"
-          },
-          "path": {
-            "$ref": "#/components/schemas/ProjectionPatchPath"
-          }
-        },
-        "required": [
-          "op",
-          "path",
-          "length"
-        ],
-        "type": "object"
-      },
-      {
-        "additionalProperties": false,
-        "properties": {
-          "op": {
-            "const": "append_text"
-          },
-          "path": {
-            "$ref": "#/components/schemas/ProjectionPatchPath"
-          },
-          "value": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "op",
-          "path",
-          "value"
-        ],
-        "type": "object"
-      }
-    ]
-  },
-  "ProjectionPatchPath": {
-    "items": {
-      "oneOf": [
-        {
-          "type": "string"
-        },
-        {
-          "minimum": 0,
-          "type": "integer"
-        }
-      ]
-    },
-    "type": "array"
-  },
-  "ProviderStreamState": {
-    "enum": [
-      "provider_finished",
-      "client_aborted",
-      "premature_close",
-      "malformed_stream",
-      "semantic_progress_timeout",
-      "no_actionable_output",
-      "empty_response",
-      "tool_payload_missing",
-      "unknown"
-    ],
-    "type": "string"
-  },
-  "QueueBinding": {
-    "additionalProperties": false,
-    "properties": {
-      "queueId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "state": {
-        "const": "pending"
-      }
-    },
-    "required": [
-      "queueId",
-      "state"
-    ],
-    "type": "object"
-  },
-  "QueueCancelResponse": {
-    "additionalProperties": false,
-    "properties": {
-      "cancelled": {
-        "type": "boolean"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "conversationRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "deletedTurnIds": {
-        "items": {
-          "type": "string"
-        },
-        "maxItems": 2,
-        "type": "array"
-      },
-      "inputTurn": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/TurnRecord"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "ok": {
-        "const": true
-      },
-      "queueId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "conversationId",
-      "conversationRevision",
-      "queueId",
-      "cancelled",
-      "deletedTurnIds"
-    ],
-    "type": "object"
-  },
-  "RawArchiveRef": {
-    "additionalProperties": false,
-    "properties": {
-      "archiveId": {
-        "type": "string"
-      },
-      "byteCount": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "integrity": {
-        "enum": [
-          "complete",
-          "partial"
-        ],
-        "type": "string"
-      },
-      "sha256": {
-        "pattern": "^[0-9a-f]{64}$",
-        "type": "string"
-      },
-      "summary": {
-        "type": "string"
-      },
-      "truncationReason": {
-        "enum": [
-          "attempt_limit",
-          "quota_exhausted",
-          "secret_scrubbed",
-          "transport_interrupted"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "summary",
-      "byteCount",
-      "sha256",
-      "integrity"
-    ],
-    "type": "object"
-  },
-  "RecordPerceptionRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "clientDroppedBefore": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "clientId": {
-        "maxLength": 64,
-        "minLength": 1,
-        "type": "string"
-      },
-      "detailKey": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "durationMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "generation": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "healthState": {
-        "$ref": "#/components/schemas/ConnectionHealthState"
-      },
-      "kind": {
-        "enum": [
-          "phase_painted",
-          "terminal_painted",
-          "transport_degraded",
-          "transport_recovered"
-        ],
-        "type": "string"
-      },
-      "observationId": {
-        "maxLength": 160,
-        "minLength": 1,
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:~-]*$",
-        "type": "string"
-      },
-      "observedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "paintedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "phase": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "projectionRevision": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "reason": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "receivedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "retryCount": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "serverEmittedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "visibility": {
-        "enum": [
-          "visible",
-          "hidden"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "observationId",
-      "attemptId",
-      "kind",
-      "clientId"
-    ],
-    "type": "object"
-  },
-  "RecoverUsageRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "$ref": "#/components/schemas/UsageRecoveryBudget"
-      },
-      "commandId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "confirmed": {
-        "const": true
-      },
-      "expectedProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "commandId",
-      "expectedProjectionRevision",
-      "confirmed",
-      "budget"
-    ],
-    "type": "object"
-  },
-  "RouteModelRef": {
-    "additionalProperties": false,
-    "properties": {
-      "creator_id": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "model_id": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "creator_id",
-      "model_id"
-    ],
-    "type": "object"
-  },
-  "RouteProviderOfferingRef": {
-    "additionalProperties": false,
-    "properties": {
-      "offering_id": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "provider_id": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "provider_id",
-      "offering_id"
-    ],
-    "type": "object"
-  },
-  "RouteSnapshot": {
-    "additionalProperties": false,
-    "properties": {
-      "actual_model": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/RouteModelRef"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "connection_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "contract_version": {
-        "const": "tofu.route-snapshot/v2"
-      },
-      "credential": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/RouteSnapshotCredential"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "degradation_reasons": {
-        "items": {
-          "maxLength": 256,
-          "type": "string"
-        },
-        "maxItems": 16,
-        "type": "array"
-      },
-      "deployment_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "legacy": {
-        "type": "boolean"
-      },
-      "offering_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "preferred_provider_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "provider_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "provider_scoped_selection": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/RouteProviderOfferingRef"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "recorded_at": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "selected_model": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/RouteModelRef"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "transitions": {
-        "items": {
-          "$ref": "#/components/schemas/RouteSnapshotTransition"
-        },
-        "maxItems": 32,
-        "type": "array"
-      },
-      "wire_model_id": {
-        "maxLength": 256,
-        "type": "string"
-      }
-    },
-    "required": [
-      "contract_version",
-      "selected_model",
-      "provider_scoped_selection",
-      "preferred_provider_id",
-      "actual_model",
-      "provider_id",
-      "offering_id",
-      "deployment_id",
-      "connection_id",
-      "credential",
-      "wire_model_id",
-      "transitions",
-      "degradation_reasons",
-      "recorded_at"
-    ],
-    "type": "object"
-  },
-  "RouteSnapshotCredential": {
-    "additionalProperties": false,
-    "properties": {
-      "credential_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "key_hint": {
-        "maxLength": 64,
-        "type": "string"
-      },
-      "kind": {
-        "maxLength": 64,
-        "type": "string"
-      }
-    },
-    "required": [
-      "credential_id",
-      "kind",
-      "key_hint"
-    ],
-    "type": "object"
-  },
-  "RouteSnapshotTransition": {
-    "additionalProperties": false,
-    "properties": {
-      "cause": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "from": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/RouteTransitionEndpoint"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "kind": {
-        "enum": [
-          "initial",
-          "provider_failover",
-          "model_fallback"
-        ],
-        "type": "string"
-      },
-      "reason": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "to": {
-        "$ref": "#/components/schemas/RouteTransitionEndpoint"
-      }
-    },
-    "required": [
-      "kind",
-      "from",
-      "to",
-      "reason"
-    ],
-    "type": "object"
-  },
-  "RouteTransitionEndpoint": {
-    "additionalProperties": false,
-    "properties": {
-      "deployment_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "offering_id": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "provider_id": {
-        "maxLength": 256,
-        "type": "string"
-      }
-    },
-    "required": [
-      "provider_id",
-      "offering_id",
-      "deployment_id"
-    ],
-    "type": "object"
-  },
-  "SnapshotDocumentKey": {
-    "pattern": "^sha256:[0-9a-f]{64}$",
-    "type": "string"
-  },
-  "SnapshotDocumentReferences": {
-    "additionalProperties": false,
-    "maxProperties": 2,
-    "minProperties": 1,
-    "properties": {
-      "results": {
-        "$ref": "#/components/schemas/SnapshotDocumentKey"
-      },
-      "toolContent": {
-        "$ref": "#/components/schemas/SnapshotDocumentKey"
-      }
-    },
-    "type": "object"
-  },
-  "SnapshotProjectionReferences": {
-    "additionalProperties": {
-      "$ref": "#/components/schemas/SnapshotTurnProjectionReferences"
-    },
-    "maxProperties": 4096,
-    "minProperties": 1,
-    "type": "object"
-  },
-  "SnapshotRoundThinkingReferences": {
-    "additionalProperties": {
-      "minLength": 1,
-      "type": "string"
-    },
-    "maxProperties": 4096,
-    "minProperties": 1,
-    "type": "object"
-  },
-  "SnapshotSharedToolDocuments": {
-    "additionalProperties": {},
-    "maxProperties": 256,
-    "minProperties": 1,
-    "propertyNames": {
-      "$ref": "#/components/schemas/SnapshotDocumentKey"
-    },
-    "type": "object"
-  },
-  "SnapshotToolResultReference": {
-    "additionalProperties": false,
-    "properties": {
-      "chars": {
-        "minimum": 4097,
-        "type": "integer"
-      },
-      "conversationId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "fields": {
-        "items": {
-          "enum": [
-            "toolContent",
-            "results"
-          ],
-          "type": "string"
-        },
-        "minItems": 1,
-        "type": "array",
-        "uniqueItems": true
-      },
-      "ownerScope": {
-        "pattern": "^[0-9a-f]{24}$",
-        "type": "string"
-      },
-      "preview": {
-        "maxLength": 240,
-        "type": "string"
-      },
-      "projectionRevision": {
-        "maximum": 9223372036854775807,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "roundIndex": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "toolCallId": {
-        "minLength": 1,
-        "type": "string"
-      },
-      "turnId": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "conversationId",
-      "turnId",
-      "toolCallId",
-      "roundIndex",
-      "projectionRevision",
-      "ownerScope",
-      "preview",
-      "chars"
-    ],
-    "type": "object"
-  },
-  "SnapshotTurnProjectionReferences": {
-    "additionalProperties": false,
-    "maxProperties": 2,
-    "minProperties": 1,
-    "properties": {
-      "content": {
-        "minLength": 1,
-        "type": "string"
-      },
-      "roundThinking": {
-        "$ref": "#/components/schemas/SnapshotRoundThinkingReferences"
-      }
-    },
-    "type": "object"
-  },
-  "SyncHeartbeat": {
-    "additionalProperties": false,
-    "properties": {
-      "contract": {
-        "const": "tofu.conversation-sync.event/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "cursor": {
-        "type": "string"
-      },
-      "degraded": {
-        "type": "boolean"
-      },
-      "pushWithheld": {
-        "type": "boolean"
-      },
-      "serverBootId": {
-        "type": "string"
-      },
-      "type": {
-        "const": "sync.heartbeat"
-      }
-    },
-    "required": [
-      "contract",
-      "type",
-      "conversationId",
-      "cursor",
-      "serverBootId",
-      "degraded"
-    ],
-    "type": "object"
-  },
-  "SyncResetRequired": {
-    "additionalProperties": false,
-    "properties": {
-      "contract": {
-        "const": "tofu.conversation-sync.event/v1"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "cursor": {
-        "type": "string"
-      },
-      "reason": {
-        "enum": [
-          "cursor_expired",
-          "cursor_invalid",
-          "server_restarted",
-          "protocol_mismatch",
-          "replay_exceeds_window"
-        ],
-        "type": "string"
-      },
-      "type": {
-        "const": "sync.reset_required"
-      }
-    },
-    "required": [
-      "contract",
-      "type",
-      "conversationId",
-      "cursor",
-      "reason"
-    ],
-    "type": "object"
-  },
-  "ThreadScope": {
-    "additionalProperties": false,
-    "properties": {
-      "kind": {
-        "enum": [
-          "conversation",
-          "diagnostic",
-          "paper_report"
-        ],
-        "type": "string"
-      },
-      "ownerId": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "integer"
-          }
-        ]
-      },
-      "threadId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "kind",
-      "ownerId",
-      "threadId"
-    ],
-    "type": "object"
-  },
-  "ToolEffectInspectionOutcome": {
-    "enum": [
-      "file_published",
-      "file_not_published",
-      "unknown"
-    ],
-    "type": "string"
-  },
-  "ToolEffectInspectionReason": {
-    "enum": [
-      "undo_committed",
-      "prepared_file_applied",
-      "prepared_file_unpublished",
-      "checkpoint_batch_unentered",
-      "unsupported",
-      "missing_evidence",
-      "evidence_conflict",
-      "evidence_unavailable",
-      "writer_active",
-      "acknowledged"
-    ],
-    "type": "string"
-  },
-  "ToolEffectInspectionReference": {
-    "additionalProperties": false,
-    "properties": {
-      "conversationId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "operationId": {
-        "pattern": "^[a-f0-9]{32}$",
-        "type": "string"
-      },
-      "ownerScope": {
-        "pattern": "^[a-f0-9]{24}$",
-        "type": "string"
-      },
-      "turnId": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "conversationId",
-      "turnId",
-      "operationId",
-      "ownerScope"
-    ],
-    "type": "object"
-  },
-  "ToolExecutionEffect": {
-    "additionalProperties": false,
-    "properties": {
-      "inspection": {
-        "$ref": "#/components/schemas/ToolEffectInspectionReference"
-      },
-      "invocationInspection": {
-        "$ref": "#/components/schemas/InvocationToolEffectInspectionReference"
-      },
-      "operationId": {
-        "pattern": "^[a-f0-9]{32}$",
-        "type": "string"
-      },
-      "reconciliation": {
-        "$ref": "#/components/schemas/ProjectFileWriteReconciliation"
-      },
-      "recovery": {
-        "enum": [
-          "read_only",
-          "idempotent",
-          "reconcile"
-        ],
-        "type": "string"
-      },
-      "scope": {
-        "enum": [
-          "attempt",
-          "invocation",
-          "process"
-        ],
-        "type": "string"
-      },
-      "state": {
-        "enum": [
-          "entered",
-          "returned",
-          "unknown",
-          "not_started"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "operationId",
-      "state",
-      "recovery",
-      "scope"
-    ],
-    "type": "object"
-  },
-  "ToolResultEvidence": {
-    "additionalProperties": false,
-    "properties": {
-      "artifactRef": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "contractVersion": {
-        "enum": [
-          "tofu.tool-result-evidence/v1"
-        ],
-        "type": "string"
-      },
-      "cursor": {
-        "maxLength": 2048,
-        "type": "string"
-      },
-      "envelopeBytes": {
-        "maximum": 1000000000,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "error": {
-        "additionalProperties": false,
-        "properties": {
-          "code": {
-            "maxLength": 96,
-            "type": "string"
-          },
-          "message": {
-            "maxLength": 500,
-            "type": "string"
-          },
-          "next_action": {
-            "maxLength": 300,
-            "type": "string"
-          },
-          "retryable": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "code",
-          "retryable",
-          "next_action",
-          "message"
-        ],
-        "type": "object"
-      },
-      "evidenceId": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "executionStatus": {
-        "enum": [
-          "ok",
-          "success",
-          "done",
-          "error",
-          "failed",
-          "rejected",
-          "aborted",
-          "cancelled",
-          "partial",
-          "unknown"
-        ],
-        "type": "string"
-      },
-      "freshness": {
-        "additionalProperties": false,
-        "properties": {
-          "observedAtMs": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "worldVersion": {
-            "maxLength": 256,
-            "type": "string"
-          }
-        },
-        "required": [
-          "observedAtMs",
-          "worldVersion"
-        ],
-        "type": "object"
-      },
-      "projectionKind": {
-        "enum": [
-          "text",
-          "json_value",
-          "summary_items",
-          "partial",
-          "error"
-        ],
-        "type": "string"
-      },
-      "rawBytes": {
-        "maximum": 1000000000,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "resultContractVersion": {
-        "enum": [
-          "tofu.tool-result/v2",
-          "tofu.tool-result/l0"
-        ],
-        "type": "string"
-      },
-      "resultId": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "retentionCoverage": {
-        "enum": [
-          "complete",
-          "partial",
-          "unavailable",
-          "unknown"
-        ],
-        "type": "string"
-      },
-      "sourceCoverage": {
-        "enum": [
-          "complete",
-          "partial",
-          "unknown"
-        ],
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "ok",
-          "partial",
-          "error"
-        ],
-        "type": "string"
-      },
-      "truncated": {
-        "type": "boolean"
-      },
-      "viewCoverage": {
-        "enum": [
-          "complete",
-          "partial",
-          "unknown"
-        ],
-        "type": "string"
-      },
-      "visibleBytes": {
-        "maximum": 1000000000,
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "contractVersion",
-      "resultContractVersion",
-      "status",
-      "projectionKind",
-      "truncated",
-      "rawBytes",
-      "visibleBytes",
-      "envelopeBytes",
-      "evidenceId"
-    ],
-    "type": "object"
-  },
-  "TurnActivityEntry": {
-    "additionalProperties": false,
-    "properties": {
-      "action": {
-        "maxLength": 48,
-        "type": "string"
-      },
-      "anchorBlockId": {
-        "maxLength": 320,
-        "type": "string"
-      },
-      "anchorPosition": {
-        "enum": [
-          "before",
-          "after",
-          "producer-start"
-        ],
-        "type": "string"
-      },
-      "anchorToolRoundNum": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "archiveId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "attempt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "attemptId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "attemptScope": {
-        "maxLength": 24,
-        "type": "string"
-      },
-      "count": {
-        "maximum": 2147483647,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "detail": {
-        "maxLength": 400,
-        "type": "string"
-      },
-      "detailArgs": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "detailKey": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "durationMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "endedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "envelopeKind": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "failureStage": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "fromModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "id": {
-        "maxLength": 160,
-        "minLength": 1,
-        "type": "string"
-      },
-      "keyHint": {
-        "maxLength": 64,
-        "type": "string"
-      },
-      "kind": {
-        "enum": [
-          "model",
-          "tool",
-          "status",
-          "error",
-          "system"
-        ],
-        "type": "string"
-      },
-      "llmRound": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "messagesAfter": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "messagesBefore": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "model": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "occurredAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "parentSpanId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "phase": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "providerId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "reasonCode": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "reductionPercent": {
-        "maximum": 100,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "requestLevel": {
-        "maxLength": 24,
-        "type": "string"
-      },
-      "requestTag": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "roundNum": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "routeDecision": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "routeId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "routeMode": {
-        "maxLength": 24,
-        "type": "string"
-      },
-      "seq": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "severity": {
-        "enum": [
-          "info",
-          "warning",
-          "error"
-        ],
-        "type": "string"
-      },
-      "spanId": {
-        "maxLength": 160,
-        "minLength": 1,
-        "type": "string"
-      },
-      "startedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "status": {
-        "enum": [
-          "started",
-          "running",
-          "waiting",
-          "succeeded",
-          "failed",
-          "skipped",
-          "switched",
-          "aborted",
-          "superseded"
-        ],
-        "type": "string"
-      },
-      "statusCode": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "summary": {
-        "maxLength": 180,
-        "type": "string"
-      },
-      "summaryArgs": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "summaryCalls": {
-        "items": {
-          "$ref": "#/components/schemas/JsonObject"
-        },
-        "maxItems": 16,
-        "type": "array"
-      },
-      "summaryKey": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "summaryModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "summaryProviderId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "summarySelectedModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "taskId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "taskModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "timingMode": {
-        "maxLength": 24,
-        "type": "string"
-      },
-      "toModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "tokenCountKind": {
-        "maxLength": 24,
-        "type": "string"
-      },
-      "tokensAfter": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tokensBefore": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "toolCallId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "toolName": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "trigger": {
-        "maxLength": 80,
-        "type": "string"
-      }
-    },
-    "required": [
-      "id",
-      "spanId",
-      "seq",
-      "occurredAt",
-      "kind",
-      "status",
-      "severity",
-      "count"
-    ],
-    "type": "object"
-  },
-  "TurnActivityTimeline": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "const": "activity-timeline"
-      },
-      "droppedCount": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "entries": {
-        "items": {
-          "$ref": "#/components/schemas/TurnActivityEntry"
-        },
-        "maxItems": 128,
-        "type": "array"
-      },
-      "version": {
-        "const": 1
-      }
-    },
-    "required": [
-      "blockId",
-      "version",
-      "entries"
-    ],
-    "type": "object"
-  },
-  "TurnActor": {
-    "enum": [
-      "human",
-      "assistant",
-      "planner",
-      "critic",
-      "virtual_user"
-    ],
-    "type": "string"
-  },
-  "TurnBrainDispatch": {
-    "additionalProperties": false,
-    "properties": {
-      "answered": {
-        "type": "boolean"
-      },
-      "epicId": {
-        "type": "string"
-      },
-      "epicTitle": {
-        "type": "string"
-      },
-      "method": {
-        "type": "string"
-      },
-      "originatorConv": {
-        "type": "string"
-      },
-      "originatorTitle": {
-        "type": "string"
-      },
-      "route": {
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnChannelOrigin": {
-    "additionalProperties": false,
-    "properties": {
-      "channel": {
-        "type": "string"
-      },
-      "eventIds": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "thread": {
-        "type": "string"
-      },
-      "title": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "channel",
-      "thread"
-    ],
-    "type": "object"
-  },
-  "TurnClientPerceptionObservation": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "clientDroppedBefore": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "clientId": {
-        "maxLength": 64,
-        "type": "string"
-      },
-      "clockSkewSuspected": {
-        "type": "boolean"
-      },
-      "detailKey": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "durationMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "generation": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "healthState": {
-        "$ref": "#/components/schemas/ConnectionHealthState"
-      },
-      "kind": {
-        "enum": [
-          "phase_painted",
-          "terminal_painted",
-          "transport_degraded",
-          "transport_recovered"
-        ],
-        "type": "string"
-      },
-      "observationId": {
-        "maxLength": 160,
-        "minLength": 1,
-        "type": "string"
-      },
-      "observedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "paintedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "phase": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "projectionRevision": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "reason": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "receivedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "recordedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "renderMs": {
-        "maximum": 600000,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "retryCount": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "serverEmittedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "taskId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "transportMs": {
-        "maximum": 86400000,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "visibility": {
-        "enum": [
-          "visible",
-          "hidden"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "observationId",
-      "kind",
-      "taskId",
-      "attemptId",
-      "clientId",
-      "recordedAt"
-    ],
-    "type": "object"
-  },
-  "TurnCommandResponse": {
-    "additionalProperties": true,
-    "properties": {
-      "aborted": {
-        "type": "boolean"
-      },
-      "attempt": {
-        "$ref": "#/components/schemas/AttemptRecord"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "conversationRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "cursor": {
-        "type": "string"
-      },
-      "deletedTurnIds": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "idempotentReplay": {
-        "type": "boolean"
-      },
-      "injectionId": {
-        "type": "string"
-      },
-      "latestTurn": {
-        "$ref": "#/components/schemas/TurnRecord"
-      },
-      "ok": {
-        "const": true
-      },
-      "position": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "queueId": {
-        "type": "string"
-      },
-      "queueItem": {
-        "$ref": "#/components/schemas/ConversationQueueItem"
-      },
-      "queued": {
-        "type": "boolean"
-      },
-      "steerFallback": {
-        "type": "boolean"
-      },
-      "steered": {
-        "type": "boolean"
-      },
-      "submittedTurn": {
-        "$ref": "#/components/schemas/TurnRecord"
-      },
-      "turn": {
-        "$ref": "#/components/schemas/TurnRecord"
-      }
-    },
-    "required": [
-      "ok",
-      "conversationId",
-      "conversationRevision"
-    ],
-    "type": "object"
-  },
-  "TurnCompaction": {
-    "additionalProperties": false,
-    "properties": {
-      "archiveId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "estimatedPromptTokens": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "foldedToolRounds": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "messagesAfter": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "messagesBefore": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "reductionPercent": {
-        "maximum": 100,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "timestamp": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tokensAfter": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tokensBefore": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "trigger": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId"
-    ],
-    "type": "object"
-  },
-  "TurnContentSegment": {
-    "oneOf": [
-      {
-        "$ref": "#/components/schemas/TurnTextSegment"
-      },
-      {
-        "$ref": "#/components/schemas/TurnThinkingSegment"
-      },
-      {
-        "$ref": "#/components/schemas/TurnToolUseSegment"
-      },
-      {
-        "$ref": "#/components/schemas/TurnSystemNoteSegment"
-      }
-    ]
-  },
-  "TurnContextSnapshot": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "type": "string"
-      },
-      "snapshot": {
-        "$ref": "#/components/schemas/JsonObject"
-      }
-    },
-    "required": [
-      "blockId",
-      "snapshot"
-    ],
-    "type": "object"
-  },
-  "TurnContinuation": {
-    "additionalProperties": false,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "turnId",
-      "attemptId"
-    ],
-    "type": "object"
-  },
-  "TurnConversationReference": {
-    "additionalProperties": true,
-    "properties": {
-      "id": {
-        "type": "string"
-      },
-      "title": {
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnDocumentAttachment": {
-    "additionalProperties": true,
-    "properties": {
-      "archivePath": {
-        "maxLength": 4096,
-        "type": "string"
-      },
-      "isScanned": {
-        "type": "boolean"
-      },
-      "kind": {
-        "maxLength": 32,
-        "type": "string"
-      },
-      "method": {
-        "type": "string"
-      },
-      "name": {
-        "type": "string"
-      },
-      "pages": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "sizeBytes": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "text": {
-        "type": "string"
-      },
-      "textLength": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "workspacePath": {
-        "maxLength": 4096,
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnEvidenceLedger": {
-    "additionalProperties": false,
-    "properties": {
-      "media": {
-        "items": {
-          "$ref": "#/components/schemas/TurnEvidenceMedia"
-        },
-        "type": "array"
-      },
-      "sources": {
-        "items": {
-          "$ref": "#/components/schemas/TurnEvidenceSource"
-        },
-        "type": "array"
-      },
-      "version": {
-        "const": 1
-      }
-    },
-    "required": [
-      "version",
-      "sources",
-      "media"
-    ],
-    "type": "object"
-  },
-  "TurnEvidenceMedia": {
-    "additionalProperties": false,
-    "properties": {
-      "alt": {
-        "maxLength": 1000,
-        "minLength": 1,
-        "type": "string"
-      },
-      "assetId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "caption": {
-        "maxLength": 1000,
-        "type": "string"
-      },
-      "height": {
-        "maximum": 65536,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "id": {
-        "pattern": "^M[1-9][0-9]{0,5}$",
-        "type": "string"
-      },
-      "kind": {
-        "enum": [
-          "image"
-        ],
-        "type": "string"
-      },
-      "mime": {
-        "maxLength": 64,
-        "type": "string"
-      },
-      "sourceId": {
-        "pattern": "^S[1-9][0-9]{0,5}$",
-        "type": "string"
-      },
-      "toolCallId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "url": {
-        "maxLength": 2048,
-        "type": "string"
-      },
-      "width": {
-        "maximum": 65536,
-        "minimum": 1,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "id",
-      "kind",
-      "alt"
-    ],
-    "type": "object"
-  },
-  "TurnEvidenceSource": {
-    "additionalProperties": false,
-    "properties": {
-      "domain": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "excerpt": {
-        "maxLength": 4000,
-        "type": "string"
-      },
-      "fetched": {
-        "type": "boolean"
-      },
-      "id": {
-        "pattern": "^S[1-9][0-9]{0,5}$",
-        "type": "string"
-      },
-      "published": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "publisher": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "source": {
-        "maxLength": 128,
-        "type": "string"
-      },
-      "title": {
-        "maxLength": 1000,
-        "minLength": 1,
-        "type": "string"
-      },
-      "toolCallId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "url": {
-        "maxLength": 2048,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "id",
-      "url",
-      "title"
-    ],
-    "type": "object"
-  },
-  "TurnFileChange": {
-    "additionalProperties": true,
-    "properties": {
-      "action": {
-        "type": "string"
-      },
-      "changeId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "count": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "mainFile": {
-        "maxLength": 512,
-        "type": "string"
-      },
-      "mcpServer": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "ok": {
-        "type": "boolean"
-      },
-      "path": {
-        "type": "string"
-      },
-      "pending": {
-        "type": "boolean"
-      },
-      "projectId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "root": {
-        "type": "string"
-      },
-      "rootPath": {
-        "maxLength": 4096,
-        "type": "string"
-      },
-      "source": {
-        "enum": [
-          "local",
-          "overleaf"
-        ],
-        "type": "string"
-      },
-      "sourceHash": {
-        "maxLength": 64,
-        "type": "string"
-      },
-      "sourceRevision": {
-        "maxLength": 40,
-        "type": "string"
-      },
-      "undoAvailable": {
-        "type": "boolean"
-      }
-    },
-    "required": [
-      "path"
-    ],
-    "type": "object"
-  },
-  "TurnFileChangesBlock": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "type": "string"
-      },
-      "commandId": {
-        "type": "string"
-      },
-      "count": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "effect": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "error": {},
-      "files": {
-        "items": {
-          "$ref": "#/components/schemas/TurnFileChange"
-        },
-        "type": "array"
-      },
-      "state": {
-        "enum": [
-          "applied",
-          "undoing",
-          "undone",
-          "redoing",
-          "error"
-        ],
-        "type": "string"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "truncated": {
-        "type": "boolean"
-      },
-      "undoAvailable": {
-        "type": "boolean"
-      }
-    },
-    "required": [
-      "blockId",
-      "count",
-      "files"
-    ],
-    "type": "object"
-  },
-  "TurnForwardedFrom": {
-    "additionalProperties": false,
-    "properties": {
-      "conversationId": {
-        "type": "string"
-      },
-      "excerpt": {
-        "maxLength": 64,
-        "type": "string"
-      },
-      "instructionId": {
-        "type": "string"
-      },
-      "question": {
-        "type": "string"
-      },
-      "questionId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "steerId": {
-        "type": "string"
-      },
-      "turnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "conversationId",
-      "turnId"
-    ],
-    "type": "object"
-  },
-  "TurnImageAttachment": {
-    "additionalProperties": true,
-    "properties": {
-      "attachmentId": {
-        "type": "string"
-      },
-      "caption": {
-        "type": "string"
-      },
-      "mimeType": {
-        "type": "string"
-      },
-      "name": {
-        "type": "string"
-      },
-      "pdfImageSource": {
-        "type": "string"
-      },
-      "pdfName": {
-        "type": "string"
-      },
-      "pdfPage": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "pdfTotal": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "preview": {
-        "type": "string"
-      },
-      "sizeKB": {
-        "oneOf": [
-          {
-            "type": "number"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "sourceTool": {
-        "type": "string"
-      },
-      "toolCallId": {
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnImageGeneration": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "type": "string"
-      },
-      "error": {},
-      "mode": {
-        "enum": [
-          "generate",
-          "edit",
-          "batch"
-        ],
-        "type": "string"
-      },
-      "results": {
-        "items": {
-          "$ref": "#/components/schemas/TurnImageGenerationResult"
-        },
-        "type": "array"
-      },
-      "status": {
-        "enum": [
-          "running",
-          "completed",
-          "failed",
-          "cancelled"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId",
-      "mode",
-      "status",
-      "results"
-    ],
-    "type": "object"
-  },
-  "TurnImageGenerationResult": {
-    "additionalProperties": false,
-    "properties": {
-      "aspectRatio": {
-        "type": "string"
-      },
-      "elapsedSeconds": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "error": {
-        "type": "string"
-      },
-      "errorType": {
-        "type": "string"
-      },
-      "fileSize": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "imageUrl": {
-        "type": "string"
-      },
-      "model": {
-        "type": "string"
-      },
-      "ok": {
-        "type": "boolean"
-      },
-      "prompt": {
-        "type": "string"
-      },
-      "providerId": {
-        "type": "string"
-      },
-      "remoteImageUrl": {
-        "type": "string"
-      },
-      "resolution": {
-        "type": "string"
-      },
-      "responseText": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "ok",
-      "prompt",
-      "model"
-    ],
-    "type": "object"
-  },
-  "TurnInjectionPreview": {
-    "additionalProperties": true,
-    "properties": {
-      "agentId": {
-        "type": "string"
-      },
-      "backgroundCommand": {
-        "$ref": "#/components/schemas/BackgroundCommandCompletion"
-      },
-      "commandId": {
-        "type": "string"
-      },
-      "fromConv": {
-        "type": "string"
-      },
-      "queueId": {
-        "maxLength": 256,
-        "minLength": 1,
-        "type": "string"
-      },
-      "text": {
-        "type": "string"
-      },
-      "textTruncated": {
-        "type": "boolean"
-      }
-    },
-    "type": "object"
-  },
-  "TurnLastRoundUsage": {
-    "additionalProperties": false,
-    "properties": {
-      "keyName": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "keyTail": {
-        "maxLength": 32,
-        "type": "string"
-      },
-      "model": {
-        "maxLength": 512,
-        "type": "string"
-      },
-      "providerId": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "reasoningResolution": {
-        "$ref": "#/components/schemas/TurnReasoningResolution"
-      },
-      "resolvedModel": {
-        "maxLength": 512,
-        "type": "string"
-      },
-      "round": {
-        "oneOf": [
-          {
-            "maximum": 2147483647,
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "maxLength": 24,
-            "type": "string"
-          }
-        ]
-      },
-      "tag": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "tokensIn": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tokensOut": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "type": "object"
-  },
-  "TurnMediaAttachment": {
-    "additionalProperties": false,
-    "properties": {
-      "attachmentId": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "avgFrameBytes": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "durationSeconds": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "error": {
-        "maxLength": 2000,
-        "type": "string"
-      },
-      "frameCount": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "height": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "kind": {
-        "enum": [
-          "document",
-          "video"
-        ],
-        "type": "string"
-      },
-      "method": {
-        "type": "string"
-      },
-      "mimeType": {
-        "maxLength": 255,
-        "type": "string"
-      },
-      "name": {
-        "maxLength": 240,
-        "minLength": 1,
-        "type": "string"
-      },
-      "pages": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "previewUrl": {
-        "type": "string"
-      },
-      "sizeBytes": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "sourceUrl": {
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "processing",
-          "ready",
-          "failed",
-          "unavailable"
-        ],
-        "type": "string"
-      },
-      "textChars": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "transcriptStatus": {
-        "type": "string"
-      },
-      "width": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "attachmentId",
-      "kind",
-      "name",
-      "status"
-    ],
-    "type": "object"
-  },
-  "TurnMessageInjection": {
-    "additionalProperties": true,
-    "properties": {
-      "agentIds": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "author": {
-        "$ref": "#/components/schemas/TurnSteerAuthor"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "count": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "deliveryState": {
-        "enum": [
-          "pending",
-          "delivered",
-          "queued"
-        ],
-        "type": "string"
-      },
-      "previews": {
-        "items": {
-          "$ref": "#/components/schemas/TurnInjectionPreview"
-        },
-        "type": "array"
-      },
-      "queueId": {
-        "type": "string"
-      },
-      "round": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "blockId"
-    ],
-    "type": "object"
-  },
-  "TurnModelRoute": {
-    "additionalProperties": false,
-    "properties": {
-      "kind": {
-        "enum": [
-          "selected",
-          "role_tier"
-        ],
-        "type": "string"
-      },
-      "resolvedModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "role": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "selectedModel": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "tier": {
-        "enum": [
-          "light",
-          "standard",
-          "heavy"
-        ],
-        "type": "string"
-      }
-    },
-    "required": [
-      "selectedModel",
-      "resolvedModel",
-      "role",
-      "tier",
-      "kind"
-    ],
-    "type": "object"
-  },
-  "TurnMutationResponse": {
-    "additionalProperties": true,
-    "properties": {
-      "conversationRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "cursor": {
-        "type": "string"
-      },
-      "deletedTurnIds": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "ok": {
-        "const": true
-      },
-      "turn": {
-        "$ref": "#/components/schemas/TurnRecord"
-      },
-      "turns": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRecord"
-        },
-        "type": "array"
-      }
-    },
-    "required": [
-      "ok",
-      "conversationRevision"
-    ],
-    "type": "object"
-  },
-  "TurnOrchestration": {
-    "additionalProperties": false,
-    "properties": {
-      "approved": {
-        "type": "boolean"
-      },
-      "flowNodeId": {
-        "type": "string"
-      },
-      "flowRunId": {
-        "type": "string"
-      },
-      "goalRunId": {
-        "type": "string"
-      },
-      "iteration": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "modelRoute": {
-        "$ref": "#/components/schemas/TurnModelRoute"
-      },
-      "nextPhase": {
-        "type": "string"
-      },
-      "stuck": {
-        "type": "boolean"
-      },
-      "usageAccounting": {
-        "$ref": "#/components/schemas/FlowUsageAccounting"
-      }
-    },
-    "type": "object"
-  },
-  "TurnOrigin": {
-    "additionalProperties": false,
-    "properties": {
-      "autopilotRunId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "boardTaskId": {
-        "type": "string"
-      },
-      "brain": {
-        "$ref": "#/components/schemas/TurnBrainDispatch"
-      },
-      "channel": {
-        "$ref": "#/components/schemas/TurnChannelOrigin"
-      },
-      "forwardedFrom": {
-        "$ref": "#/components/schemas/TurnForwardedFrom"
-      },
-      "initiator": {
-        "enum": [
-          "human",
-          "autopilot",
-          "proactive",
-          "timer",
-          "brain",
-          "peer",
-          "operator",
-          "swarm",
-          "channel"
-        ],
-        "type": "string"
-      },
-      "peerHuman": {
-        "type": "boolean"
-      },
-      "scheduledTaskId": {
-        "type": "string"
-      },
-      "sourceConversationId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId",
-      "initiator"
-    ],
-    "type": "object"
-  },
-  "TurnOutcome": {
-    "enum": [
-      "completed",
-      "interrupted",
-      "truncated",
-      "failed"
-    ],
-    "type": "string"
-  },
-  "TurnPlanExecution": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "const": "plan-execution"
-      },
-      "contextMode": {
-        "enum": [
-          "current",
-          "fresh"
-        ],
-        "type": "string"
-      },
-      "planId": {
-        "$ref": "#/components/schemas/PlanId"
-      },
-      "planText": {
-        "maxLength": 64000,
-        "minLength": 1,
-        "type": "string"
-      },
-      "sourceProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "sourceTurnId": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId",
-      "planId",
-      "sourceTurnId",
-      "sourceProjectionRevision",
-      "contextMode",
-      "planText"
-    ],
-    "type": "object"
-  },
-  "TurnProjection": {
-    "additionalProperties": false,
-    "properties": {
-      "_autopilotRunId": {
-        "type": "string"
-      },
-      "_bgCommandInjects": {
-        "items": {
-          "$ref": "#/components/schemas/TurnMessageInjection"
-        },
-        "type": "array"
-      },
-      "_boardTaskId": {
-        "type": "string"
-      },
-      "_brainDispatch": {
-        "type": "boolean"
-      },
-      "_brainEpic": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "_branchLanes": {
-        "items": {
-          "$ref": "#/components/schemas/BranchLaneDescriptor"
-        },
-        "type": "array"
-      },
-      "_compactionArchiveId": {
-        "type": "string"
-      },
-      "_compactions": {
-        "items": {
-          "$ref": "#/components/schemas/JsonObject"
-        },
-        "type": "array"
-      },
-      "_ctx": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "_estimatedPromptTokens": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "_flowApproved": {
-        "type": "boolean"
-      },
-      "_flowIteration": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "_flowNextPhase": {
-        "type": "string"
-      },
-      "_flowNodeId": {
-        "type": "string"
-      },
-      "_flowPlannerIteration": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "_flowRunId": {
-        "type": "string"
-      },
-      "_foldedToolRounds": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "_fromConv": {
-        "type": "string"
-      },
-      "_inboxInjects": {
-        "items": {
-          "$ref": "#/components/schemas/TurnMessageInjection"
-        },
-        "type": "array"
-      },
-      "_initiator": {
-        "type": "string"
-      },
-      "_isCompactionSummary": {
-        "type": "boolean"
-      },
-      "_isFlowPlanner": {
-        "type": "boolean"
-      },
-      "_isFlowReview": {
-        "type": "boolean"
-      },
-      "_isStuck": {
-        "type": "boolean"
-      },
-      "_isVirtualUser": {
-        "type": "boolean"
-      },
-      "_peerHuman": {
-        "type": "boolean"
-      },
-      "_peerInjects": {
-        "items": {
-          "$ref": "#/components/schemas/TurnMessageInjection"
-        },
-        "type": "array"
-      },
-      "_peerMessage": {
-        "type": "boolean"
-      },
-      "_proactive": {
-        "type": "boolean"
-      },
-      "_proactiveTaskId": {
-        "type": "string"
-      },
-      "_showingTranslation": {
-        "type": "boolean"
-      },
-      "_stallNudges": {
-        "items": {
-          "$ref": "#/components/schemas/TurnStallInjection"
-        },
-        "type": "array"
-      },
-      "_swarmAutoContinue": {
-        "type": "boolean"
-      },
-      "_timer": {
-        "type": "boolean"
-      },
-      "_translateDone": {
-        "type": "boolean"
-      },
-      "_translateError": {},
-      "_translateFailed": {},
-      "_translateModel": {
-        "type": "string"
-      },
-      "_translatePartial": {
-        "type": "string"
-      },
-      "_translatePartialByRound": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "_translateSkippedReason": {
-        "type": "string"
-      },
-      "_translateStatus": {
-        "type": "string"
-      },
-      "_translateStatusKind": {
-        "type": "string"
-      },
-      "_translateTaskId": {
-        "type": "string"
-      },
-      "_userSteerInjects": {
-        "items": {
-          "$ref": "#/components/schemas/TurnMessageInjection"
-        },
-        "type": "array"
-      },
-      "activityTimeline": {
-        "$ref": "#/components/schemas/TurnActivityTimeline"
-      },
-      "apiRounds": {
-        "items": {
-          "$ref": "#/components/schemas/JsonObject"
-        },
-        "type": "array"
-      },
-      "attachments": {
-        "items": {
-          "$ref": "#/components/schemas/TurnMediaAttachment"
-        },
-        "type": "array"
-      },
-      "backgroundCommand": {
-        "$ref": "#/components/schemas/BackgroundCommandCompletion"
-      },
-      "boardTaskId": {
-        "type": "string"
-      },
-      "compaction": {
-        "$ref": "#/components/schemas/TurnCompaction"
-      },
-      "content": {
-        "type": "string"
-      },
-      "contextSnapshot": {
-        "$ref": "#/components/schemas/TurnContextSnapshot"
-      },
-      "convRefs": {
-        "items": {
-          "$ref": "#/components/schemas/TurnConversationReference"
-        },
-        "type": "array"
-      },
-      "cost": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "error": {},
-      "evidenceLedger": {
-        "$ref": "#/components/schemas/TurnEvidenceLedger"
-      },
-      "fallbackFrom": {
-        "type": "string"
-      },
-      "fallbackKind": {
-        "type": "string"
-      },
-      "fallbackModel": {
-        "type": "string"
-      },
-      "fallbackReason": {
-        "type": "string"
-      },
-      "fileChanges": {
-        "$ref": "#/components/schemas/TurnFileChangesBlock"
-      },
-      "imageGeneration": {
-        "$ref": "#/components/schemas/TurnImageGeneration"
-      },
-      "images": {
-        "items": {
-          "$ref": "#/components/schemas/TurnImageAttachment"
-        },
-        "type": "array"
-      },
-      "lastRoundUsage": {
-        "$ref": "#/components/schemas/TurnLastRoundUsage"
-      },
-      "model": {
-        "type": "string"
-      },
-      "modifiedFileList": {
-        "items": {
-          "$ref": "#/components/schemas/TurnFileChange"
-        },
-        "type": "array"
-      },
-      "modifiedFiles": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "modifiedFilesTruncated": {
-        "type": "boolean"
-      },
-      "orchestration": {
-        "$ref": "#/components/schemas/TurnOrchestration"
-      },
-      "origin": {
-        "$ref": "#/components/schemas/TurnOrigin"
-      },
-      "originalContent": {
-        "type": "string"
-      },
-      "pdfTexts": {
-        "items": {
-          "$ref": "#/components/schemas/TurnDocumentAttachment"
-        },
-        "type": "array"
-      },
-      "planExecution": {
-        "$ref": "#/components/schemas/TurnPlanExecution"
-      },
-      "preset": {
-        "type": "string"
-      },
-      "proposedPlan": {
-        "$ref": "#/components/schemas/TurnProposedPlan"
-      },
-      "provenance": {
-        "$ref": "#/components/schemas/TurnProvenance"
-      },
-      "providerId": {
-        "type": "string"
-      },
-      "provider_id": {
-        "type": "string"
-      },
-      "replyQuotes": {
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "rolledBack": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRolledBackEntry"
-        },
-        "maxItems": 4,
-        "type": "array"
-      },
-      "routeSnapshot": {
-        "$ref": "#/components/schemas/RouteSnapshot"
-      },
-      "segments": {
-        "items": {
-          "$ref": "#/components/schemas/TurnContentSegment"
-        },
-        "type": "array"
-      },
-      "thinking": {
-        "type": "string"
-      },
-      "thinkingDepth": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "number"
-          }
-        ]
-      },
-      "timestamp": {
-        "oneOf": [
-          {
-            "type": "number"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "timingTrace": {
-        "$ref": "#/components/schemas/TurnTimingTrace"
-      },
-      "todoState": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "toolRounds": {
-        "items": {
-          "$ref": "#/components/schemas/TurnToolRound"
-        },
-        "type": "array"
-      },
-      "translatedContent": {
-        "type": "string"
-      },
-      "translation": {
-        "$ref": "#/components/schemas/TurnTranslation"
-      },
-      "usage": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "usageComplete": {
-        "type": "boolean"
-      },
-      "usageRecovery": {
-        "additionalProperties": false,
-        "properties": {
-          "budget": {
-            "$ref": "#/components/schemas/UsageRecoveryBudget"
-          },
-          "sourceProjectionRevision": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "sourceTurnId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "sourceTurnId",
-          "sourceProjectionRevision",
-          "budget"
-        ],
-        "type": "object"
-      },
-      "videos": {
-        "items": {
-          "$ref": "#/components/schemas/TurnVideoAttachment"
-        },
-        "type": "array"
-      },
-      "waitingOn": {
-        "$ref": "#/components/schemas/JsonObject"
-      }
-    },
-    "type": "object"
-  },
-  "TurnProjectionChange": {
-    "additionalProperties": false,
-    "properties": {
-      "baseProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "projectionPatch": {
-        "$ref": "#/components/schemas/ProjectionPatch"
-      },
-      "targetProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "turnId": {
-        "type": "string"
-      },
-      "updatedAt": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "turnId",
-      "baseProjectionRevision",
-      "targetProjectionRevision",
-      "updatedAt",
-      "projectionPatch"
-    ],
-    "type": "object"
-  },
-  "TurnProposedPlan": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "const": "proposed-plan"
-      },
-      "format": {
-        "const": "markdown"
-      },
-      "planId": {
-        "$ref": "#/components/schemas/PlanId"
-      },
-      "revision": {
-        "const": 1
-      },
-      "text": {
-        "maxLength": 64000,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId",
-      "planId",
-      "revision",
-      "format",
-      "text"
-    ],
-    "type": "object"
-  },
-  "TurnProvenance": {
-    "additionalProperties": false,
-    "properties": {
-      "blockId": {
-        "type": "string"
-      },
-      "mcpLoginHint": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "mcpToolsDelta": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "memoryPrefetch": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "preferencesApplied": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "preferencesLearned": {
-        "items": {
-          "$ref": "#/components/schemas/JsonObject"
-        },
-        "type": "array"
-      },
-      "projectPathChange": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "relatedConversations": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "toolCatalogDelta": {
-        "$ref": "#/components/schemas/JsonObject"
-      }
-    },
-    "required": [
-      "blockId"
-    ],
-    "type": "object"
-  },
-  "TurnReasoningResolution": {
-    "additionalProperties": false,
-    "properties": {
-      "actualMode": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "actualValue": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "effective": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "reason": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "requested": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "requestedValue": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "source": {
-        "maxLength": 160,
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnRecord": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "$ref": "#/components/schemas/TurnActor"
-      },
-      "conversationId": {
-        "type": "string"
-      },
-      "createdAt": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "currentAttemptId": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "kind": {
-        "type": "string"
-      },
-      "laneId": {
-        "type": "string"
-      },
-      "modelContextRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "ordinal": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "parentTurnId": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "presentationId": {
-        "type": "string"
-      },
-      "projection": {
-        "$ref": "#/components/schemas/TurnProjection"
-      },
-      "projectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "runId": {
-        "type": "string"
-      },
-      "settlement": {
-        "$ref": "#/components/schemas/TurnSettlement"
-      },
-      "status": {
-        "$ref": "#/components/schemas/TurnStatus"
-      },
-      "turnId": {
-        "type": "string"
-      },
-      "updatedAt": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "turnId",
-      "presentationId",
-      "conversationId",
-      "laneId",
-      "ordinal",
-      "actor",
-      "kind",
-      "runId",
-      "status",
-      "projection",
-      "projectionRevision",
-      "settlement",
-      "createdAt",
-      "updatedAt"
-    ],
-    "type": "object"
-  },
-  "TurnResumeOperation": {
-    "enum": [
-      "continue",
-      "checkpoint_resume",
-      "regenerate",
-      "answer_guidance"
-    ],
-    "type": "string"
-  },
-  "TurnResumeOption": {
-    "additionalProperties": false,
-    "properties": {
-      "anchor": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "operation": {
-        "$ref": "#/components/schemas/TurnResumeOperation"
-      }
-    },
-    "required": [
-      "operation",
-      "anchor"
-    ],
-    "type": "object"
-  },
-  "TurnRetryReceipt": {
-    "additionalProperties": false,
-    "properties": {
-      "at": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "attempt": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "backoff_s": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "detail": {
-        "maxLength": 300,
-        "type": "string"
-      },
-      "failureAttribution": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "kind": {
-        "maxLength": 64,
-        "type": "string"
-      }
-    },
-    "required": [
-      "attempt",
-      "kind",
-      "backoff_s",
-      "at"
-    ],
-    "type": "object"
-  },
-  "TurnRolledBackEntry": {
-    "additionalProperties": false,
-    "properties": {
-      "at": {
-        "minimum": 1,
-        "type": "integer"
-      },
-      "attemptId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "content": {
-        "type": "string"
-      },
-      "thinking": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId"
-    ],
-    "type": "object"
-  },
-  "TurnRuntimeStateChange": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "$ref": "#/components/schemas/TurnActor"
-      },
-      "currentAttemptId": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "kind": {
-        "type": "string"
-      },
-      "settlement": {
-        "$ref": "#/components/schemas/TurnSettlement"
-      },
-      "status": {
-        "$ref": "#/components/schemas/TurnStatus"
-      },
-      "turnId": {
-        "type": "string"
-      },
-      "updatedAt": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "turnId",
-      "status",
-      "currentAttemptId",
-      "settlement",
-      "updatedAt"
-    ],
-    "type": "object"
-  },
-  "TurnSettlement": {
-    "additionalProperties": false,
-    "properties": {
-      "cause": {
-        "type": "string"
-      },
-      "continuation": {
-        "$ref": "#/components/schemas/TurnContinuation"
-      },
-      "coordinatorWorkerObservations": {
-        "additionalProperties": {
-          "$ref": "#/components/schemas/CoordinatorWorkerObservation"
-        },
-        "minProperties": 1,
-        "propertyNames": {
-          "maxLength": 256,
-          "minLength": 1,
-          "type": "string"
-        },
-        "type": "object"
-      },
-      "error": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/JsonObject"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "evidence": {
-        "$ref": "#/components/schemas/TurnTerminationEvidence"
-      },
-      "finishReason": {
-        "oneOf": [
-          {
-            "maxLength": 64,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ],
-        "x-tofu-fixture-skip": true
-      },
-      "outcome": {
-        "$ref": "#/components/schemas/TurnOutcome"
-      },
-      "providerFinishReason": {
-        "oneOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "resumeOptions": {
-        "items": {
-          "$ref": "#/components/schemas/TurnResumeOption"
-        },
-        "type": "array"
-      },
-      "retryChain": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRetryReceipt"
-        },
-        "maxItems": 8,
-        "type": "array"
-      },
-      "streamState": {
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/ProviderStreamState"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "usage": {
-        "$ref": "#/components/schemas/JsonObject",
-        "x-tofu-fixture-skip": true
-      }
-    },
-    "type": "object"
-  },
-  "TurnStallInjection": {
-    "additionalProperties": true,
-    "properties": {
-      "badge": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "failedRound": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "max": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "prompt": {
-        "type": "string"
-      },
-      "round": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tool": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "blockId"
-    ],
-    "type": "object"
-  },
-  "TurnStatus": {
-    "enum": [
-      "pending",
-      "running",
-      "completed",
-      "interrupted",
-      "truncated",
-      "failed"
-    ],
-    "type": "string"
-  },
-  "TurnSteerAuthor": {
-    "additionalProperties": false,
-    "properties": {
-      "actor": {
-        "$ref": "#/components/schemas/TurnActor"
-      },
-      "origin": {
-        "$ref": "#/components/schemas/TurnOrigin"
-      },
-      "text": {
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "actor",
-      "text"
-    ],
-    "type": "object"
-  },
-  "TurnSystemNoteSegment": {
-    "additionalProperties": true,
-    "properties": {
-      "action": {
-        "default": "prompt",
-        "enum": [
-          "prompt",
-          "stop",
-          "tool-policy",
-          "continue"
-        ],
-        "type": "string"
-      },
-      "attemptId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "injectionId": {
-        "type": "string"
-      },
-      "llmRound": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "noteKind": {
-        "enum": [
-          "intent-stall",
-          "todo-continuation",
-          "system-intervention",
-          "context-injection",
-          "session-context",
-          "deliberate-silence"
-        ],
-        "type": "string"
-      },
-      "reason": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "text": {
-        "maxLength": 16384,
-        "type": "string"
-      },
-      "type": {
-        "const": "system_note"
-      }
-    },
-    "required": [
-      "type",
-      "blockId",
-      "text",
-      "noteKind"
-    ],
-    "type": "object"
-  },
-  "TurnTerminationEvidence": {
-    "enum": [
-      "provider_finish",
-      "legacy_finish",
-      "provider_limit",
-      "user_abort",
-      "provider_stream_failure",
-      "generation_error",
-      "missing_completion_evidence",
-      "external_authority",
-      "system_recovery"
-    ],
-    "type": "string"
-  },
-  "TurnTextSegment": {
-    "additionalProperties": true,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "deliverable": {
-        "type": "boolean"
-      },
-      "llmRound": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "modelText": {
-        "type": "string"
-      },
-      "resumable": {
-        "type": "boolean"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "terminal": {
-        "type": "boolean"
-      },
-      "text": {
-        "type": "string"
-      },
-      "translatedText": {
-        "type": "string"
-      },
-      "turn_display": {
-        "type": "boolean"
-      },
-      "type": {
-        "const": "text"
-      }
-    },
-    "required": [
-      "type",
-      "blockId",
-      "text"
-    ],
-    "type": "object"
-  },
-  "TurnThinkingSegment": {
-    "additionalProperties": true,
-    "properties": {
-      "attemptId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "deliverable": {
-        "type": "boolean"
-      },
-      "llmRound": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "signature": {
-        "type": "string"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "terminal": {
-        "type": "boolean"
-      },
-      "text": {
-        "type": "string"
-      },
-      "translatedText": {
-        "type": "string"
-      },
-      "type": {
-        "const": "thinking"
-      }
-    },
-    "required": [
-      "type",
-      "blockId",
-      "text"
-    ],
-    "type": "object"
-  },
-  "TurnThreadSnapshot": {
-    "additionalProperties": false,
-    "properties": {
-      "attempts": {
-        "items": {
-          "$ref": "#/components/schemas/AttemptRecord"
-        },
-        "type": "array"
-      },
-      "queueItems": {
-        "items": {
-          "$ref": "#/components/schemas/ConversationQueueItem"
-        },
-        "type": "array"
-      },
-      "scope": {
-        "$ref": "#/components/schemas/ThreadScope"
-      },
-      "turns": {
-        "items": {
-          "$ref": "#/components/schemas/TurnRecord"
-        },
-        "type": "array"
-      }
-    },
-    "required": [
-      "scope",
-      "turns",
-      "attempts",
-      "queueItems"
-    ],
-    "type": "object"
-  },
-  "TurnTimingGap": {
-    "additionalProperties": false,
-    "properties": {
-      "tEnd": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tStart": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "tStart",
-      "tEnd"
-    ],
-    "type": "object"
-  },
-  "TurnTimingOverBudgetSpan": {
-    "additionalProperties": false,
-    "properties": {
-      "budgetMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "elapsedMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "kind": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "name": {
-        "maxLength": 400,
-        "type": "string"
-      },
-      "spanId": {
-        "maxLength": 256,
-        "type": "string"
-      }
-    },
-    "required": [
-      "spanId",
-      "kind",
-      "name",
-      "elapsedMs",
-      "budgetMs"
-    ],
-    "type": "object"
-  },
-  "TurnTimingSpan": {
-    "additionalProperties": false,
-    "properties": {
-      "attrs": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "budgetMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "depth": {
-        "maximum": 64,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "kind": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "name": {
-        "maxLength": 400,
-        "type": "string"
-      },
-      "overBudget": {
-        "type": "boolean"
-      },
-      "parent": {
-        "oneOf": [
-          {
-            "maxLength": 256,
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "spanId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "running",
-          "done",
-          "error",
-          "aborted",
-          "unknown"
-        ],
-        "type": "string"
-      },
-      "tEnd": {
-        "oneOf": [
-          {
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "tStart": {
-        "oneOf": [
-          {
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "truncated": {
-        "type": "boolean"
-      }
-    },
-    "required": [
-      "spanId",
-      "parent",
-      "depth",
-      "kind",
-      "name",
-      "tStart",
-      "tEnd",
-      "status",
-      "attrs"
-    ],
-    "type": "object"
-  },
-  "TurnTimingStatusEntry": {
-    "additionalProperties": false,
-    "properties": {
-      "active": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "attempt": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "attention": {
-        "enum": [
-          "progress",
-          "wait",
-          "stall"
-        ],
-        "type": "string"
-      },
-      "bucket": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "capacity": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "count": {
-        "maximum": 2147483647,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "detail": {
-        "maxLength": 400,
-        "type": "string"
-      },
-      "detailArgs": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "detailKey": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "id": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "lastObservedAt": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "model": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "phase": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "queuePosition": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "queued": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "reason": {
-        "maxLength": 160,
-        "type": "string"
-      },
-      "roundNum": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "statusCode": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "tEnd": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "tStart": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "terminalBoundary": {
-        "type": "boolean"
-      },
-      "waitSeconds": {
-        "minimum": 0,
-        "type": "number"
-      }
-    },
-    "required": [
-      "id",
-      "phase",
-      "attention",
-      "tStart",
-      "lastObservedAt",
-      "count"
-    ],
-    "type": "object"
-  },
-  "TurnTimingSummary": {
-    "additionalProperties": false,
-    "properties": {
-      "admissionWaitMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "approvalWaitMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "compactionMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "failedAttemptMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "finalizeMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "flowStepMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "llmMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "orchestrationMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "overBudget": {
-        "items": {
-          "$ref": "#/components/schemas/TurnTimingOverBudgetSpan"
-        },
-        "maxItems": 256,
-        "type": "array"
-      },
-      "retryWaitMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "roundPrepMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "roundSettleMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "spawnWaitMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "startupMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "toolMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "totalMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "ttftMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "unattributedMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "waitMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "totalMs",
-      "llmMs",
-      "toolMs",
-      "waitMs",
-      "compactionMs",
-      "approvalWaitMs",
-      "unattributedMs",
-      "ttftMs",
-      "overBudget"
-    ],
-    "type": "object"
-  },
-  "TurnTimingTrace": {
-    "additionalProperties": false,
-    "properties": {
-      "clientObservationDroppedCount": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "clientObservations": {
-        "items": {
-          "$ref": "#/components/schemas/TurnClientPerceptionObservation"
-        },
-        "maxItems": 64,
-        "type": "array"
-      },
-      "clockSource": {
-        "enum": [
-          "server-monotonic",
-          "legacy-wall",
-          "mixed"
-        ],
-        "type": "string"
-      },
-      "compacted": {
-        "type": "boolean"
-      },
-      "coverage": {
-        "enum": [
-          "full",
-          "partial"
-        ],
-        "type": "string"
-      },
-      "coverageReason": {
-        "maxLength": 80,
-        "type": "string"
-      },
-      "detailCompacted": {
-        "type": "boolean"
-      },
-      "droppedGaps": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "droppedSpans": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "eventLogAvailable": {
-        "type": "boolean"
-      },
-      "eventsAvailable": {
-        "type": "boolean"
-      },
-      "gaps": {
-        "items": {
-          "$ref": "#/components/schemas/TurnTimingGap"
-        },
-        "maxItems": 128,
-        "type": "array"
-      },
-      "overBudgetDroppedCount": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "running": {
-        "type": "boolean"
-      },
-      "source": {
-        "enum": [
-          "event-log",
-          "live-projection",
-          "turn-snapshot",
-          "attempt-receipts"
-        ],
-        "type": "string"
-      },
-      "spans": {
-        "items": {
-          "$ref": "#/components/schemas/TurnTimingSpan"
-        },
-        "maxItems": 256,
-        "type": "array"
-      },
-      "status": {
-        "enum": [
-          "running",
-          "done",
-          "error",
-          "aborted"
-        ],
-        "type": "string"
-      },
-      "statusDroppedCount": {
-        "maximum": 2147483647,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "statusHistory": {
-        "items": {
-          "$ref": "#/components/schemas/TurnTimingStatusEntry"
-        },
-        "maxItems": 128,
-        "type": "array"
-      },
-      "summary": {
-        "$ref": "#/components/schemas/TurnTimingSummary"
-      },
-      "tEnd": {
-        "oneOf": [
-          {
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "tStart": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "taskId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "totalMs": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "version": {
-        "const": 1
-      }
-    },
-    "required": [
-      "version",
-      "taskId"
-    ],
-    "type": "object"
-  },
-  "TurnToolDisplayMetadata": {
-    "additionalProperties": true,
-    "properties": {
-      "tabTitle": {
-        "maxLength": 240,
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnToolRejection": {
-    "additionalProperties": true,
-    "properties": {
-      "attempted": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "kind": {
-        "maxLength": 128,
-        "minLength": 1,
-        "type": "string"
-      },
-      "reason": {
-        "maxLength": 4096,
-        "type": "string"
-      },
-      "retryable": {
-        "type": "boolean"
-      },
-      "suggestions": {
-        "items": {
-          "maxLength": 256,
-          "type": "string"
-        },
-        "maxItems": 16,
-        "type": "array"
-      },
-      "tool": {
-        "maxLength": 256,
-        "type": "string"
-      }
-    },
-    "required": [
-      "kind"
-    ],
-    "type": "object"
-  },
-  "TurnToolResult": {
-    "additionalProperties": true,
-    "properties": {
-      "_rejected": {
-        "$ref": "#/components/schemas/TurnToolRejection",
-        "deprecated": true
-      },
-      "content": {},
-      "rejected": {
-        "$ref": "#/components/schemas/TurnToolRejection",
-        "deprecated": true
-      },
-      "rejection": {
-        "$ref": "#/components/schemas/TurnToolRejection"
-      },
-      "status": {
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnToolRound": {
-    "additionalProperties": true,
-    "properties": {
-      "_programCallId": {
-        "type": "string"
-      },
-      "_programSynthetic": {
-        "type": "boolean"
-      },
-      "_rejected": {
-        "$ref": "#/components/schemas/TurnToolRejection",
-        "deprecated": true
-      },
-      "_snapshotDocumentRefs": {
-        "$ref": "#/components/schemas/SnapshotDocumentReferences"
-      },
-      "_snapshotToolResult": {
-        "$ref": "#/components/schemas/SnapshotToolResultReference"
-      },
-      "agentId": {
-        "type": "string"
-      },
-      "assistantContent": {
-        "type": "string"
-      },
-      "attemptId": {
-        "type": "string"
-      },
-      "attentionKind": {
-        "enum": [
-          "routine",
-          "important",
-          "interactive"
-        ],
-        "type": "string"
-      },
-      "childCallIds": {
-        "items": {
-          "type": "string"
-        },
-        "maxItems": 16,
-        "type": "array"
-      },
-      "childToolNames": {
-        "items": {
-          "type": "string"
-        },
-        "maxItems": 16,
-        "type": "array"
-      },
-      "deadlineRemainingMs": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "deadlineTs": {
-        "type": "number"
-      },
-      "execElapsedMs": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "execStartTs": {
-        "type": "number"
-      },
-      "execTimingAtMs": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "executionEffect": {
-        "$ref": "#/components/schemas/ToolExecutionEffect"
-      },
-      "inspectorRef": {
-        "$ref": "#/components/schemas/InspectorRef"
-      },
-      "llmRound": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "parentToolCallId": {
-        "maxLength": 256,
-        "type": "string"
-      },
-      "programBackend": {
-        "type": "string"
-      },
-      "programCode": {
-        "type": "string"
-      },
-      "programFingerprint": {
-        "type": "string"
-      },
-      "programLimits": {
-        "additionalProperties": true,
-        "type": "object"
-      },
-      "programResult": {},
-      "programSource": {
-        "type": "string"
-      },
-      "programStats": {
-        "additionalProperties": true,
-        "type": "object"
-      },
-      "programStatus": {
-        "type": "string"
-      },
-      "query": {
-        "type": "string"
-      },
-      "rejection": {
-        "$ref": "#/components/schemas/TurnToolRejection"
-      },
-      "result": {
-        "$ref": "#/components/schemas/TurnToolResult"
-      },
-      "results": {
-        "items": {
-          "anyOf": [
-            {
-              "$ref": "#/components/schemas/TurnToolDisplayMetadata"
-            },
-            {
-              "type": "string"
-            },
-            {
-              "type": "number"
-            },
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "type": "array"
-      },
-      "roundNum": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "status": {
-        "type": "string"
-      },
-      "tEnd": {
-        "type": "number"
-      },
-      "tStart": {
-        "type": "number"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "thinking": {
-        "type": "string"
-      },
-      "thinkingSignature": {
-        "type": "string"
-      },
-      "toolArgs": {},
-      "toolCallId": {
-        "type": "string"
-      },
-      "toolContent": {},
-      "toolModelContent": {
-        "items": {
-          "additionalProperties": true,
-          "type": "object"
-        },
-        "maxItems": 41,
-        "type": "array"
-      },
-      "toolName": {
-        "type": "string"
-      },
-      "toolResultEvidence": {
-        "$ref": "#/components/schemas/ToolResultEvidence"
-      }
-    },
-    "type": "object"
-  },
-  "TurnToolUseSegment": {
-    "additionalProperties": true,
-    "properties": {
-      "_round": {
-        "$ref": "#/components/schemas/TurnToolRound"
-      },
-      "attemptId": {
-        "type": "string"
-      },
-      "blockId": {
-        "type": "string"
-      },
-      "id": {
-        "type": "string"
-      },
-      "input": {},
-      "llmRound": {
-        "oneOf": [
-          {
-            "minimum": 0,
-            "type": "integer"
-          },
-          {
-            "type": "null"
-          }
-        ]
-      },
-      "name": {
-        "type": "string"
-      },
-      "result": {
-        "$ref": "#/components/schemas/TurnToolResult"
-      },
-      "roundNum": {
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      },
-      "roundRef": {
-        "type": "string"
-      },
-      "taskId": {
-        "type": "string"
-      },
-      "type": {
-        "const": "tool_use"
-      }
-    },
-    "required": [
-      "type",
-      "blockId",
-      "id",
-      "name",
-      "result"
-    ],
-    "type": "object"
-  },
-  "TurnTranslation": {
-    "additionalProperties": false,
-    "properties": {
-      "error": {},
-      "model": {
-        "type": "string"
-      },
-      "partial": {
-        "type": "string"
-      },
-      "partialByRound": {
-        "$ref": "#/components/schemas/JsonObject"
-      },
-      "sendFailure": {},
-      "skippedReason": {
-        "type": "string"
-      },
-      "status": {
-        "enum": [
-          "pending",
-          "completed",
-          "skipped",
-          "failed"
-        ],
-        "type": "string"
-      },
-      "statusKind": {
-        "type": "string"
-      },
-      "statusMessage": {
-        "type": "string"
-      },
-      "taskId": {
-        "type": "string"
-      }
-    },
-    "type": "object"
-  },
-  "TurnVideoAttachment": {
-    "additionalProperties": true,
-    "properties": {
-      "avg_frame_bytes": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "duration_s": {
-        "minimum": 0,
-        "type": "number"
-      },
-      "frame_count": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "frames": {
-        "items": {},
-        "type": "array"
-      },
-      "height": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "name": {
-        "type": "string"
-      },
-      "poster": {
-        "type": "string"
-      },
-      "storyboard": {
-        "type": "string"
-      },
-      "storyboard_model": {
-        "type": "string"
-      },
-      "transcript": {
-        "type": "string"
-      },
-      "transcript_model": {
-        "type": "string"
-      },
-      "transcript_status": {
-        "type": "string"
-      },
-      "video_id": {
-        "type": "string"
-      },
-      "video_url": {
-        "type": "string"
-      },
-      "width": {
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "type": "object"
-  },
-  "UpdateTurnRequest": {
-    "additionalProperties": false,
-    "properties": {
-      "expectedProjectionRevision": {
-        "minimum": 0,
-        "type": "integer"
-      },
-      "projection": {
-        "$ref": "#/components/schemas/TurnProjection"
-      }
-    },
-    "required": [
-      "expectedProjectionRevision",
-      "projection"
-    ],
-    "type": "object"
-  },
-  "UsageRecoveryBudget": {
-    "additionalProperties": false,
-    "properties": {
-      "durationSeconds": {
-        "default": 900,
-        "maximum": 86400,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "maxTokens": {
-        "default": 100000,
-        "maximum": 9007199254740991,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "maxToolCalls": {
-        "default": 100,
-        "maximum": 9007199254740991,
-        "minimum": 0,
-        "type": "integer"
-      }
-    },
-    "required": [
-      "maxTokens",
-      "maxToolCalls",
-      "durationSeconds"
-    ],
-    "type": "object"
-  }
 } as const;
 
 export type JsonObject = {
@@ -8291,40 +1659,31 @@ export type AbortAttemptResponse = {
   [key: string]: unknown;
 };
 
-type ContractSchema = Record<string, unknown>;
+type ValidatorFn = (v: unknown, p?: string, e?: string[]) => boolean;
+
+const _has = Object.prototype.hasOwnProperty;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : null;
 }
 
-function schemaRefName(ref: string): string {
-  const prefix = '#/components/schemas/';
-  if (!ref.startsWith(prefix)) throw new Error(`Unsupported contract reference ${ref}`);
-  return ref.slice(prefix.length);
+function _err(e: string[] | undefined, p: string, msg: string): false {
+  if (e) e.push(`${p}: ${msg}`);
+  return false;
 }
 
-function jsonValuesEqual(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return Array.isArray(left) && Array.isArray(right)
-      && left.length === right.length
-      && left.every((item, index) => jsonValuesEqual(item, right[index]));
-  }
-  const leftObject = record(left);
-  const rightObject = record(right);
-  if (!leftObject || !rightObject) return false;
-  const fields = Object.keys(leftObject);
-  return fields.length === Object.keys(rightObject).length
-    && fields.every((field) => Object.prototype.hasOwnProperty.call(rightObject, field)
-      && jsonValuesEqual(leftObject[field], rightObject[field]));
-}
+const _any: ValidatorFn = () => true;
+const _null: ValidatorFn = (v, p = '$', e) => v === null || _err(e, p, 'expected null');
+const _b: ValidatorFn = (v, p = '$', e) => typeof v === 'boolean' || _err(e, p, 'expected boolean');
+const _s: ValidatorFn = (v, p = '$', e) => typeof v === 'string' || _err(e, p, 'expected string');
+const _i: ValidatorFn = (v, p = '$', e) => (typeof v === 'number' && Number.isInteger(v)) || _err(e, p, 'expected integer');
+const _n: ValidatorFn = (v, p = '$', e) => (typeof v === 'number' && Number.isFinite(v)) || _err(e, p, 'expected number');
+const _obj: ValidatorFn = (v, p = '$', e) => record(v) !== null || _err(e, p, 'expected object');
+const _arr: ValidatorFn = (v, p = '$', e) => Array.isArray(v) || _err(e, p, 'expected array');
 
-// JSON Schema lengths count code points, not UTF-16 units; avoid allocating an array.
-function stringLength(schema: ContractSchema, value: string): number {
-  if (typeof schema.minLength !== 'number' && typeof schema.maxLength !== 'number') {
-    return value.length;
-  }
+// JSON Schema lengths count code points, not UTF-16 units; skip scan when UTF-16 length proves bounds.
+function _cpLen(value: string): number {
   let length = 0;
   for (let index = 0; index < value.length; index += 1) {
     if (value.codePointAt(index)! > 0xffff) index += 1;
@@ -8333,205 +1692,766 @@ function stringLength(schema: ContractSchema, value: string): number {
   return length;
 }
 
-function isValidNode(schemaValue: unknown, value: unknown): boolean {
-  const schema = record(schemaValue) ?? {};
-  const ref = typeof schema.$ref === 'string' ? schema.$ref : '';
-  if (ref) {
-    const name = schemaRefName(ref);
-    const target = (CONVERSATION_SYNC_SCHEMAS as Record<string, unknown>)[name];
-    return target !== undefined && isValidNode(target, value);
-  }
-  if (Array.isArray(schema.oneOf)) {
-    let matches = 0;
-    for (const item of schema.oneOf) {
-      if (isValidNode(item, value)) {
-        matches += 1;
-        if (matches > 1) return false;
-      }
+function _sf(min?: number, max?: number, re?: RegExp): ValidatorFn {
+  return (v, p = '$', e) => {
+    if (typeof v !== 'string') return _err(e, p, 'expected string');
+    if ((min !== undefined && !(min <= 1 && v.length >= min)) || (max !== undefined && v.length > max)) {
+      const length = _cpLen(v);
+      if (min !== undefined && length < min) return _err(e, p, `string is shorter than ${min}`);
+      if (max !== undefined && length > max) return _err(e, p, `string is longer than ${max}`);
     }
-    return matches === 1;
-  }
-  if (Array.isArray(schema.anyOf)) {
-    return schema.anyOf.some((item) => isValidNode(item, value));
-  }
-  if (Object.prototype.hasOwnProperty.call(schema, 'const')
-      && !jsonValuesEqual(value, schema.const)) {
-    return false;
-  }
-  if (Array.isArray(schema.enum)
-      && !schema.enum.some((choice) => jsonValuesEqual(value, choice))) return false;
-
-  const kind = schema.type;
-  if (kind === 'null') return value === null;
-  if (kind === 'string') {
-    if (typeof value !== 'string') return false;
-    const length = stringLength(schema, value);
-    return (typeof schema.minLength !== 'number' || length >= schema.minLength)
-      && (typeof schema.maxLength !== 'number' || length <= schema.maxLength)
-      && (typeof schema.pattern !== 'string' || (new RegExp(schema.pattern)).test(value));
-  }
-  if (kind === 'integer' || kind === 'number') {
-    return typeof value === 'number'
-      && Number.isFinite(value)
-      && (kind !== 'integer' || Number.isInteger(value))
-      && (typeof schema.minimum !== 'number' || value >= schema.minimum)
-      && (typeof schema.maximum !== 'number' || value <= schema.maximum);
-  }
-  if (kind === 'boolean') return typeof value === 'boolean';
-  if (kind === 'array') {
-    if (!Array.isArray(value)) return false;
-    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
-      return false;
-    }
-    return value.every((item) => isValidNode(schema.items, item));
-  }
-  if (kind === 'object' || schema.properties) {
-    const object = record(value);
-    if (!object) return false;
-    const fields = Object.keys(object);
-    if (typeof schema.minProperties === 'number'
-        && fields.length < schema.minProperties) return false;
-    if (typeof schema.maxProperties === 'number'
-        && fields.length > schema.maxProperties) return false;
-
-    const propertyNames = record(schema.propertyNames);
-    if (propertyNames
-        && fields.some((field) => !isValidNode(propertyNames, field))) return false;
-    const required = Array.isArray(schema.required) ? schema.required : [];
-    for (const field of required) {
-      if (typeof field === 'string'
-          && !Object.prototype.hasOwnProperty.call(object, field)) return false;
-    }
-
-    const properties = record(schema.properties) ?? {};
-    const additionalSchema = record(schema.additionalProperties);
-    for (const field of fields) {
-      if (Object.prototype.hasOwnProperty.call(properties, field)) {
-        if (!isValidNode(properties[field], object[field])) return false;
-      } else if (schema.additionalProperties === false) {
-        return false;
-      } else if (additionalSchema && !isValidNode(additionalSchema, object[field])) {
-        return false;
-      }
-    }
+    if (re && !re.test(v)) return _err(e, p, 'string does not match the declared pattern');
     return true;
-  }
-  return true;
+  };
 }
 
-function validateNode(schemaValue: unknown, value: unknown, path: string): string[] {
-  const schema = record(schemaValue) ?? {};
-  const ref = typeof schema.$ref === 'string' ? schema.$ref : '';
-  if (ref) {
-    const name = schemaRefName(ref);
-    const target = (CONVERSATION_SYNC_SCHEMAS as Record<string, unknown>)[name];
-    return target ? validateNode(target, value, path) : [`${path}: unknown schema ${name}`];
+function _if(min?: number, max?: number): ValidatorFn {
+  return (v, p = '$', e) => {
+    if (typeof v !== 'number' || !Number.isInteger(v)) return _err(e, p, 'expected integer');
+    if (min !== undefined && v < min) return _err(e, p, `number is below ${min}`);
+    if (max !== undefined && v > max) return _err(e, p, `number is above ${max}`);
+    return true;
+  };
+}
+
+function _nf(min?: number, max?: number): ValidatorFn {
+  return (v, p = '$', e) => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return _err(e, p, 'expected number');
+    if (min !== undefined && v < min) return _err(e, p, `number is below ${min}`);
+    if (max !== undefined && v > max) return _err(e, p, `number is above ${max}`);
+    return true;
+  };
+}
+
+function _c(expected: unknown): ValidatorFn {
+  const label = `expected ${JSON.stringify(expected)}`;
+  return (v, p = '$', e) => v === expected || _err(e, p, label);
+}
+
+function _en(choices: readonly unknown[]): ValidatorFn {
+  const set = new Set<unknown>(choices);
+  return (v, p = '$', e) => set.has(v) || _err(e, p, 'value is outside the declared vocabulary');
+}
+
+function _u(name: string): ValidatorFn {
+  const label = `unknown schema ${name}`;
+  return (_v, p = '$', e) => _err(e, p, label);
+}
+
+function _af(itemFn?: ValidatorFn, maxItems?: number): ValidatorFn {
+  return (v, p = '$', e) => {
+    if (!Array.isArray(v)) return _err(e, p, 'expected array');
+    if (maxItems !== undefined && v.length > maxItems) {
+      return _err(e, p, `array exceeds ${maxItems} items`);
+    }
+    if (!itemFn) return true;
+    if (!e) {
+      for (let i = 0; i < v.length; i += 1) {
+        if (!itemFn(v[i], p)) return false;
+      }
+      return true;
+    }
+    let ok = true;
+    for (let i = 0; i < v.length; i += 1) {
+      if (!itemFn(v[i], `${p}[${i}]`, e)) ok = false;
+    }
+    return ok;
+  };
+}
+
+function _opt(fn: ValidatorFn): ValidatorFn {
+  return (v, p = '$', e) => (v === null || fn(v, p)) || _err(e, p, 'expected exactly one contract variant');
+}
+
+function _disj(fns: readonly ValidatorFn[]): ValidatorFn {
+  if (fns.length === 2) {
+    const a = fns[0], b = fns[1];
+    return (v, p = '$', e) => (a(v, p) || b(v, p)) || _err(e, p, 'expected exactly one contract variant');
   }
-  if (Array.isArray(schema.oneOf)) {
-    const matches = schema.oneOf.filter((item) => validateNode(item, value, path).length === 0);
-    return matches.length === 1 ? [] : [`${path}: expected exactly one contract variant`];
-  }
-  if (Array.isArray(schema.anyOf)) {
-    return schema.anyOf.some((item) => validateNode(item, value, path).length === 0)
-      ? [] : [`${path}: expected a contract variant`];
-  }
-  if (Object.prototype.hasOwnProperty.call(schema, 'const')
-      && !jsonValuesEqual(value, schema.const)) {
-    return [`${path}: expected ${JSON.stringify(schema.const)}`];
-  }
-  if (Array.isArray(schema.enum)
-      && !schema.enum.some((choice) => jsonValuesEqual(value, choice))) {
-    return [`${path}: value is outside the declared vocabulary`];
-  }
-  const kind = schema.type;
-  if (kind === 'null') return value === null ? [] : [`${path}: expected null`];
-  if (kind === 'string') {
-    if (typeof value !== 'string') return [`${path}: expected string`];
-    const length = stringLength(schema, value);
-    if (typeof schema.minLength === 'number' && length < schema.minLength) {
-      return [`${path}: string is shorter than ${schema.minLength}`];
+  return (v, p = '$', e) => {
+    for (let i = 0; i < fns.length; i += 1) {
+      if (fns[i](v, p)) return true;
     }
-    if (typeof schema.maxLength === 'number' && length > schema.maxLength) {
-      return [`${path}: string is longer than ${schema.maxLength}`];
-    }
-    if (typeof schema.pattern === 'string' && !(new RegExp(schema.pattern)).test(value)) {
-      return [`${path}: string does not match the declared pattern`];
-    }
-    return [];
-  }
-  if (kind === 'integer' || kind === 'number') {
-    if (typeof value !== 'number' || !Number.isFinite(value)
-        || (kind === 'integer' && !Number.isInteger(value))) {
-      return [`${path}: expected ${kind}`];
-    }
-    if (typeof schema.minimum === 'number' && value < schema.minimum) {
-      return [`${path}: number is below ${schema.minimum}`];
-    }
-    if (typeof schema.maximum === 'number' && value > schema.maximum) {
-      return [`${path}: number is above ${schema.maximum}`];
-    }
-    return [];
-  }
-  if (kind === 'boolean') return typeof value === 'boolean' ? [] : [`${path}: expected boolean`];
-  if (kind === 'array') {
-    if (!Array.isArray(value)) return [`${path}: expected array`];
-    if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
-      return [`${path}: array exceeds ${schema.maxItems} items`];
-    }
-    const errors: string[] = [];
-    value.forEach((item, index) => errors.push(...validateNode(schema.items, item, `${path}[${index}]`)));
-    return errors;
-  }
-  if (kind === 'object' || schema.properties) {
-    const object = record(value);
-    if (!object) return [`${path}: expected object`];
-    const properties = record(schema.properties) ?? {};
-    const required = Array.isArray(schema.required) ? schema.required : [];
-    const errors: string[] = [];
-    if (typeof schema.minProperties === 'number'
-        && Object.keys(object).length < schema.minProperties) {
-      errors.push(`${path}: object has too few properties`);
-    }
-    if (typeof schema.maxProperties === 'number'
-        && Object.keys(object).length > schema.maxProperties) {
-      errors.push(`${path}: object has too many properties`);
-    }
-    const propertyNames = record(schema.propertyNames);
-    if (propertyNames) {
-      for (const field of Object.keys(object)) {
-        errors.push(...validateNode(propertyNames, field, `${path}.${field}`));
+    return _err(e, p, 'expected exactly one contract variant');
+  };
+}
+
+function _disc(key: string, map: Record<string, ValidatorFn>): ValidatorFn {
+  const table: Record<string, ValidatorFn> = Object.assign(Object.create(null), map);
+  return (v, p = '$', e) => {
+    const o = record(v);
+    if (o) {
+      const tag = o[key];
+      if (typeof tag === 'string') {
+        const fn = table[tag];
+        if (fn && fn(v, p)) return true;
       }
     }
-    for (const field of required) {
-      if (typeof field === 'string' && !Object.prototype.hasOwnProperty.call(object, field)) {
-        errors.push(`${path}.${field}: required`);
+    return _err(e, p, 'expected exactly one contract variant');
+  };
+}
+
+function _oneOf(fns: readonly ValidatorFn[]): ValidatorFn {
+  return (v, p = '$', e) => {
+    let matches = 0;
+    for (let i = 0; i < fns.length; i += 1) {
+      if (fns[i](v, p)) {
+        matches += 1;
+        if (matches > 1) return _err(e, p, 'expected exactly one contract variant');
       }
     }
-    for (const [field, child] of Object.entries(properties)) {
-      if (Object.prototype.hasOwnProperty.call(object, field)) {
-        errors.push(...validateNode(child, object[field], `${path}.${field}`));
-      }
+    return matches === 1 || _err(e, p, 'expected exactly one contract variant');
+  };
+}
+
+function _anyOf(fns: readonly ValidatorFn[]): ValidatorFn {
+  return (v, p = '$', e) => {
+    for (let i = 0; i < fns.length; i += 1) {
+      if (fns[i](v, p)) return true;
     }
-    if (schema.additionalProperties === false) {
-      for (const field of Object.keys(object)) {
-        if (!Object.prototype.hasOwnProperty.call(properties, field)) {
-          errors.push(`${path}.${field}: undeclared field`);
+    return _err(e, p, 'expected a contract variant');
+  };
+}
+
+function _all(fns: readonly ValidatorFn[]): ValidatorFn {
+  return (v, p = '$', e) => {
+    for (let i = 0; i < fns.length; i += 1) {
+      if (!fns[i](v, p, e)) return false;
+    }
+    return true;
+  };
+}
+
+function _o(
+  props: Record<string, ValidatorFn> | null,
+  req?: readonly string[],
+  closed?: number,
+  add?: ValidatorFn,
+  minP?: number,
+  maxP?: number,
+  keyFn?: ValidatorFn,
+): ValidatorFn {
+  const map: Record<string, ValidatorFn> | null = props ? Object.assign(Object.create(null), props) : null;
+  if (!add && minP === undefined && maxP === undefined && !keyFn) {
+    return (v, p = '$', e) => {
+      const o = record(v);
+      if (!o) return _err(e, p, 'expected object');
+      if (!e) {
+        if (req) {
+          for (let i = 0; i < req.length; i += 1) {
+            if (!_has.call(o, req[i])) return false;
+          }
         }
+        for (const k in o) {
+          if (!_has.call(o, k)) continue;
+          const fn = map ? map[k] : undefined;
+          if (fn) {
+            if (!fn(o[k], p)) return false;
+          } else if (closed) {
+            return false;
+          }
+        }
+        return true;
       }
-    } else {
-      const additionalSchema = record(schema.additionalProperties);
-      if (additionalSchema) {
-        for (const [field, child] of Object.entries(object)) {
-          if (!Object.prototype.hasOwnProperty.call(properties, field)) {
-            errors.push(...validateNode(additionalSchema, child, `${path}.${field}`));
+      let ok = true;
+      if (req) {
+        for (let i = 0; i < req.length; i += 1) {
+          const k = req[i];
+          if (!_has.call(o, k)) {
+            e.push(`${p}.${k}: required`);
+            ok = false;
           }
         }
       }
-    }
-    return errors;
+      for (const k in o) {
+        if (!_has.call(o, k)) continue;
+        const q = `${p}.${k}`;
+        const fn = map ? map[k] : undefined;
+        if (fn) {
+          if (!fn(o[k], q, e)) ok = false;
+        } else if (closed) {
+          e.push(`${q}: undeclared field`);
+          ok = false;
+        }
+      }
+      return ok;
+    };
   }
-  return [];
+  return (v, p = '$', e) => {
+    const o = record(v);
+    if (!o) return _err(e, p, 'expected object');
+    let ok = true;
+    if (req) {
+      for (let i = 0; i < req.length; i += 1) {
+        const k = req[i];
+        if (!_has.call(o, k)) {
+          if (!e) return false;
+          e.push(`${p}.${k}: required`);
+          ok = false;
+        }
+      }
+    }
+    let n = 0;
+    for (const k in o) {
+      if (!_has.call(o, k)) continue;
+      n += 1;
+      if (!e && maxP !== undefined && n > maxP) return false;
+      const q = e ? `${p}.${k}` : p;
+      if (keyFn && !keyFn(k, q, e)) {
+        if (!e) return false;
+        ok = false;
+      }
+      const fn = map ? map[k] : undefined;
+      if (fn) {
+        if (!fn(o[k], q, e)) {
+          if (!e) return false;
+          ok = false;
+        }
+      } else if (closed) {
+        if (!e) return false;
+        e.push(`${q}: undeclared field`);
+        ok = false;
+      } else if (add && !add(o[k], q, e)) {
+        if (!e) return false;
+        ok = false;
+      }
+    }
+    if (minP !== undefined && n < minP) {
+      if (!e) return false;
+      e.push(`${p}: object has too few properties`);
+      ok = false;
+    }
+    if (maxP !== undefined && n > maxP) {
+      if (!e) return false;
+      e.push(`${p}: object has too many properties`);
+      ok = false;
+    }
+    return ok;
+  };
 }
+
+const _RE0 = new RegExp("^M[1-9][0-9]{0,5}$");
+const _RE1 = new RegExp("^S[1-9][0-9]{0,5}$");
+const _RE2 = new RegExp("^plan_[0-9a-f]{24}$");
+const _RE3 = new RegExp("^sha256:[0-9a-f]{64}$");
+const _RE4 = new RegExp("^[0-9a-f]{24}$");
+const _RE5 = new RegExp("^[a-f0-9]{32}$");
+const _RE6 = new RegExp("^[a-f0-9]{24}$");
+const _RE7 = new RegExp("^[a-f0-9]{64}$");
+const _RE8 = new RegExp("^[0-9a-f]{64}$");
+const _RE9 = new RegExp("^[A-Za-z0-9][A-Za-z0-9._:~-]*$");
+
+const _h0 = _c(true);
+const _v_AbortAttemptResponse: ValidatorFn = _o({ok: _h0}, ["ok"]);
+const _v_JsonObject: ValidatorFn = _obj;
+const _h1 = _if(0);
+const _v_ActiveAttemptPhase: ValidatorFn = _o({attemptId: _s, phase: _v_JsonObject, projectionRevision: _h1, turnId: _s}, ["turnId", "attemptId", "projectionRevision", "phase"], 1);
+const _v_TurnActor: ValidatorFn = _en(["human", "assistant", "planner", "critic", "virtual_user"]);
+const _h2 = _sf(1, 256);
+const _h3 = _af(_s);
+const _v_TurnBrainDispatch: ValidatorFn = _o({answered: _b, epicId: _s, epicTitle: _s, method: _s, originatorConv: _s, originatorTitle: _s, route: _s}, undefined, 1);
+const _v_TurnChannelOrigin: ValidatorFn = _o({channel: _s, eventIds: _h3, thread: _s, title: _s}, ["channel", "thread"], 1);
+const _h4 = _sf(undefined, 64);
+const _h5 = _sf(undefined, 256);
+const _v_TurnForwardedFrom: ValidatorFn = _o({conversationId: _s, excerpt: _h4, instructionId: _s, question: _s, questionId: _h5, steerId: _s, turnId: _s}, ["conversationId", "turnId"], 1);
+const _h6 = _en(["human", "autopilot", "proactive", "timer", "brain", "peer", "operator", "swarm", "channel"]);
+const _v_TurnOrigin: ValidatorFn = _o({autopilotRunId: _s, blockId: _s, boardTaskId: _s, brain: _v_TurnBrainDispatch, channel: _v_TurnChannelOrigin, forwardedFrom: _v_TurnForwardedFrom, initiator: _h6, peerHuman: _b, scheduledTaskId: _s, sourceConversationId: _s}, ["blockId", "initiator"], 1);
+const _h7 = _sf(1);
+const _v_TurnSteerAuthor: ValidatorFn = _o({actor: _v_TurnActor, origin: _v_TurnOrigin, text: _h7}, ["actor", "text"], 1);
+const _h8 = _en(["pending", "delivered", "queued"]);
+const _h9 = _sf(undefined, 2000);
+const _h10 = _sf(undefined, 128);
+const _h11 = _en(["completed"]);
+const _v_BackgroundCommandCompletion: ValidatorFn = _o({command: _h9, commandId: _h10, exitCode: _i, interrupted: _b, resultPreview: _h9, resultTruncated: _b, status: _h11, timedOut: _b}, ["commandId", "status", "command", "resultPreview", "resultTruncated"], 1);
+const _v_TurnInjectionPreview: ValidatorFn = _o({agentId: _s, backgroundCommand: _v_BackgroundCommandCompletion, commandId: _s, fromConv: _s, queueId: _h2, text: _s, textTruncated: _b});
+const _h12 = _af(_v_TurnInjectionPreview);
+const _v_TurnMessageInjection: ValidatorFn = _o({agentIds: _h3, author: _v_TurnSteerAuthor, blockId: _s, count: _h1, deliveryState: _h8, previews: _h12, queueId: _s, round: _h1}, ["blockId"]);
+const _h13 = _af(_v_TurnMessageInjection);
+const _v_BranchLaneDescriptor: ValidatorFn = _o({anchorText: _s, icon: _s, kind: _s, label: _s, laneId: _s, parentSelection: _s, title: _s}, ["laneId"]);
+const _h14 = _af(_v_BranchLaneDescriptor);
+const _h15 = _af(_v_JsonObject);
+const _h16 = _disj([_h1, _s]);
+const _v_TurnStallInjection: ValidatorFn = _o({badge: _s, blockId: _s, failedRound: _h1, max: _h1, prompt: _s, round: _h1, tool: _s}, ["blockId"]);
+const _h17 = _af(_v_TurnStallInjection);
+const _h18 = _c("activity-timeline");
+const _h19 = _if(0, 2147483647);
+const _h20 = _sf(undefined, 48);
+const _h21 = _sf(undefined, 320);
+const _h22 = _en(["before", "after", "producer-start"]);
+const _h23 = _if(0, 9007199254740991);
+const _h24 = _sf(undefined, 160);
+const _h25 = _sf(undefined, 24);
+const _h26 = _if(1, 2147483647);
+const _h27 = _sf(undefined, 400);
+const _h28 = _sf(undefined, 80);
+const _h29 = _sf(1, 160);
+const _h30 = _en(["model", "tool", "status", "error", "system"]);
+const _h31 = _if(0, 100);
+const _h32 = _en(["info", "warning", "error"]);
+const _h33 = _en(["started", "running", "waiting", "succeeded", "failed", "skipped", "switched", "aborted", "superseded"]);
+const _h34 = _sf(undefined, 180);
+const _h35 = _af(_v_JsonObject, 16);
+const _v_TurnActivityEntry: ValidatorFn = _o({action: _h20, anchorBlockId: _h21, anchorPosition: _h22, anchorToolRoundNum: _h23, archiveId: _h24, attempt: _h23, attemptId: _h5, attemptScope: _h25, count: _h26, detail: _h27, detailArgs: _v_JsonObject, detailKey: _h24, durationMs: _h23, endedAt: _h23, envelopeKind: _h24, failureStage: _h28, fromModel: _h24, id: _h29, keyHint: _h4, kind: _h30, llmRound: _h23, messagesAfter: _h23, messagesBefore: _h23, model: _h24, occurredAt: _h23, parentSpanId: _h24, phase: _h28, providerId: _h24, reasonCode: _h24, reductionPercent: _h31, requestLevel: _h25, requestTag: _h28, roundNum: _h23, routeDecision: _h28, routeId: _h24, routeMode: _h25, seq: _h23, severity: _h32, spanId: _h29, startedAt: _h23, status: _h33, statusCode: _h23, summary: _h34, summaryArgs: _v_JsonObject, summaryCalls: _h35, summaryKey: _h24, summaryModel: _h24, summaryProviderId: _h24, summarySelectedModel: _h24, taskId: _h5, taskModel: _h24, timingMode: _h25, toModel: _h24, tokenCountKind: _h25, tokensAfter: _h23, tokensBefore: _h23, toolCallId: _h24, toolName: _h24, trigger: _h28}, ["id", "spanId", "seq", "occurredAt", "kind", "status", "severity", "count"], 1);
+const _h36 = _af(_v_TurnActivityEntry, 128);
+const _h37 = _c(1);
+const _v_TurnActivityTimeline: ValidatorFn = _o({blockId: _h18, droppedCount: _h19, entries: _h36, version: _h37}, ["blockId", "version", "entries"], 1);
+const _h38 = _sf(1, 128);
+const _h39 = _nf(0);
+const _h40 = _en(["document", "video"]);
+const _h41 = _sf(undefined, 255);
+const _h42 = _sf(1, 240);
+const _h43 = _en(["processing", "ready", "failed", "unavailable"]);
+const _v_TurnMediaAttachment: ValidatorFn = _o({attachmentId: _h38, avgFrameBytes: _h1, durationSeconds: _h39, error: _h9, frameCount: _h1, height: _h1, kind: _h40, method: _s, mimeType: _h41, name: _h42, pages: _h1, previewUrl: _s, sizeBytes: _h1, sourceUrl: _s, status: _h43, textChars: _h1, transcriptStatus: _s, width: _h1}, ["attachmentId", "kind", "name", "status"], 1);
+const _h44 = _af(_v_TurnMediaAttachment);
+const _v_TurnCompaction: ValidatorFn = _o({archiveId: _s, blockId: _s, conversationId: _s, estimatedPromptTokens: _h1, foldedToolRounds: _h1, messagesAfter: _h1, messagesBefore: _h1, reductionPercent: _h31, timestamp: _h1, tokensAfter: _h1, tokensBefore: _h1, trigger: _s}, ["blockId"], 1);
+const _v_TurnContextSnapshot: ValidatorFn = _o({blockId: _s, snapshot: _v_JsonObject}, ["blockId", "snapshot"], 1);
+const _v_TurnConversationReference: ValidatorFn = _o({id: _s, title: _s});
+const _h45 = _af(_v_TurnConversationReference);
+const _h46 = _sf(1, 1000);
+const _h47 = _sf(undefined, 1000);
+const _h48 = _if(1, 65536);
+const _h49 = _sf(undefined, undefined, _RE0);
+const _h50 = _en(["image"]);
+const _h51 = _sf(undefined, undefined, _RE1);
+const _h52 = _sf(undefined, 2048);
+const _v_TurnEvidenceMedia: ValidatorFn = _o({alt: _h46, assetId: _h5, caption: _h47, height: _h48, id: _h49, kind: _h50, mime: _h4, sourceId: _h51, toolCallId: _h5, url: _h52, width: _h48}, ["id", "kind", "alt"], 1);
+const _h53 = _af(_v_TurnEvidenceMedia);
+const _h54 = _sf(undefined, 4000);
+const _h55 = _sf(1, 2048);
+const _v_TurnEvidenceSource: ValidatorFn = _o({domain: _h5, excerpt: _h54, fetched: _b, id: _h51, published: _h10, publisher: _h5, source: _h10, title: _h46, toolCallId: _h5, url: _h55}, ["id", "url", "title"], 1);
+const _h56 = _af(_v_TurnEvidenceSource);
+const _v_TurnEvidenceLedger: ValidatorFn = _o({media: _h53, sources: _h56, version: _h37}, ["version", "sources", "media"], 1);
+const _h57 = _sf(undefined, 512);
+const _h58 = _sf(undefined, 4096);
+const _h59 = _en(["local", "overleaf"]);
+const _h60 = _sf(undefined, 40);
+const _v_TurnFileChange: ValidatorFn = _o({action: _s, changeId: _h24, count: _h1, mainFile: _h57, mcpServer: _h24, ok: _b, path: _s, pending: _b, projectId: _h24, root: _s, rootPath: _h58, source: _h59, sourceHash: _h4, sourceRevision: _h60, undoAvailable: _b}, ["path"]);
+const _h61 = _af(_v_TurnFileChange);
+const _h62 = _en(["applied", "undoing", "undone", "redoing", "error"]);
+const _v_TurnFileChangesBlock: ValidatorFn = _o({blockId: _s, commandId: _s, count: _h1, effect: _v_JsonObject, error: _any, files: _h61, state: _h62, taskId: _s, truncated: _b, undoAvailable: _b}, ["blockId", "count", "files"], 1);
+const _h63 = _en(["generate", "edit", "batch"]);
+const _v_TurnImageGenerationResult: ValidatorFn = _o({aspectRatio: _s, elapsedSeconds: _h39, error: _s, errorType: _s, fileSize: _h1, imageUrl: _s, model: _s, ok: _b, prompt: _s, providerId: _s, remoteImageUrl: _s, resolution: _s, responseText: _s}, ["ok", "prompt", "model"], 1);
+const _h64 = _af(_v_TurnImageGenerationResult);
+const _h65 = _en(["running", "completed", "failed", "cancelled"]);
+const _v_TurnImageGeneration: ValidatorFn = _o({blockId: _s, error: _any, mode: _h63, results: _h64, status: _h65}, ["blockId", "mode", "status", "results"], 1);
+const _h66 = _if(1);
+const _h67 = _disj([_n, _s]);
+const _v_TurnImageAttachment: ValidatorFn = _o({attachmentId: _s, caption: _s, mimeType: _s, name: _s, pdfImageSource: _s, pdfName: _s, pdfPage: _h66, pdfTotal: _h66, preview: _s, sizeKB: _h67, sourceTool: _s, toolCallId: _s});
+const _h68 = _af(_v_TurnImageAttachment);
+const _h69 = _sf(undefined, 32);
+const _v_TurnReasoningResolution: ValidatorFn = _o({actualMode: _h24, actualValue: _h24, effective: _h24, reason: _h24, requested: _h24, requestedValue: _h24, source: _h24}, undefined, 1);
+const _h70 = _disj([_h19, _h25]);
+const _v_TurnLastRoundUsage: ValidatorFn = _o({keyName: _h24, keyTail: _h69, model: _h57, providerId: _h24, reasoningResolution: _v_TurnReasoningResolution, resolvedModel: _h57, round: _h70, tag: _h28, tokensIn: _h23, tokensOut: _h23}, undefined, 1);
+const _h71 = _en(["selected", "role_tier"]);
+const _h72 = _en(["light", "standard", "heavy"]);
+const _v_TurnModelRoute: ValidatorFn = _o({kind: _h71, resolvedModel: _h24, role: _h28, selectedModel: _h24, tier: _h72}, ["selectedModel", "resolvedModel", "role", "tier", "kind"], 1);
+const _h73 = _en(["empty", "missing", "partial", "complete"]);
+const _v_FlowUsageAccounting: ValidatorFn = _o({complete: _b, completeInvocations: _h1, costCompleteness: _h73, invocations: _h1, pricedInvocations: _h1, recordedApiRounds: _h1, reportedInvocations: _h1, usageCompleteness: _h73}, ["invocations", "reportedInvocations", "completeInvocations", "pricedInvocations", "recordedApiRounds", "usageCompleteness", "costCompleteness", "complete"], 1);
+const _v_TurnOrchestration: ValidatorFn = _o({approved: _b, flowNodeId: _s, flowRunId: _s, goalRunId: _s, iteration: _h16, modelRoute: _v_TurnModelRoute, nextPhase: _s, stuck: _b, usageAccounting: _v_FlowUsageAccounting}, undefined, 1);
+const _v_TurnDocumentAttachment: ValidatorFn = _o({archivePath: _h58, isScanned: _b, kind: _h69, method: _s, name: _s, pages: _h1, sizeBytes: _h1, text: _s, textLength: _h1, workspacePath: _h58});
+const _h74 = _af(_v_TurnDocumentAttachment);
+const _h75 = _c("plan-execution");
+const _h76 = _en(["current", "fresh"]);
+const _v_PlanId: ValidatorFn = _sf(undefined, undefined, _RE2);
+const _h77 = _sf(1, 64000);
+const _v_TurnPlanExecution: ValidatorFn = _o({blockId: _h75, contextMode: _h76, planId: _v_PlanId, planText: _h77, sourceProjectionRevision: _h1, sourceTurnId: _s}, ["blockId", "planId", "sourceTurnId", "sourceProjectionRevision", "contextMode", "planText"], 1);
+const _h78 = _c("proposed-plan");
+const _h79 = _c("markdown");
+const _v_TurnProposedPlan: ValidatorFn = _o({blockId: _h78, format: _h79, planId: _v_PlanId, revision: _h37, text: _h77}, ["blockId", "planId", "revision", "format", "text"], 1);
+const _v_TurnProvenance: ValidatorFn = _o({blockId: _s, mcpLoginHint: _v_JsonObject, mcpToolsDelta: _v_JsonObject, memoryPrefetch: _v_JsonObject, preferencesApplied: _v_JsonObject, preferencesLearned: _h15, projectPathChange: _v_JsonObject, relatedConversations: _v_JsonObject, toolCatalogDelta: _v_JsonObject}, ["blockId"], 1);
+const _v_TurnRolledBackEntry: ValidatorFn = _o({at: _h66, attemptId: _s, blockId: _s, content: _s, thinking: _s}, ["blockId"], 1);
+const _h80 = _af(_v_TurnRolledBackEntry, 4);
+const _v_RouteModelRef: ValidatorFn = _o({creator_id: _h2, model_id: _h2}, ["creator_id", "model_id"], 1);
+const _h81 = _opt(_v_RouteModelRef);
+const _h82 = _c("tofu.route-snapshot/v2");
+const _v_RouteSnapshotCredential: ValidatorFn = _o({credential_id: _h5, key_hint: _h4, kind: _h4}, ["credential_id", "kind", "key_hint"], 1);
+const _h83 = _opt(_v_RouteSnapshotCredential);
+const _h84 = _af(_h5, 16);
+const _v_RouteProviderOfferingRef: ValidatorFn = _o({offering_id: _h2, provider_id: _h2}, ["provider_id", "offering_id"], 1);
+const _h85 = _opt(_v_RouteProviderOfferingRef);
+const _v_RouteTransitionEndpoint: ValidatorFn = _o({deployment_id: _h5, offering_id: _h5, provider_id: _h5}, ["provider_id", "offering_id", "deployment_id"], 1);
+const _h86 = _opt(_v_RouteTransitionEndpoint);
+const _h87 = _en(["initial", "provider_failover", "model_fallback"]);
+const _v_RouteSnapshotTransition: ValidatorFn = _o({cause: _h10, from: _h86, kind: _h87, reason: _h5, to: _v_RouteTransitionEndpoint}, ["kind", "from", "to", "reason"], 1);
+const _h88 = _af(_v_RouteSnapshotTransition, 32);
+const _v_RouteSnapshot: ValidatorFn = _o({actual_model: _h81, connection_id: _h5, contract_version: _h82, credential: _h83, degradation_reasons: _h84, deployment_id: _h5, legacy: _b, offering_id: _h5, preferred_provider_id: _h5, provider_id: _h5, provider_scoped_selection: _h85, recorded_at: _h39, selected_model: _h81, transitions: _h88, wire_model_id: _h5}, ["contract_version", "selected_model", "provider_scoped_selection", "preferred_provider_id", "actual_model", "provider_id", "offering_id", "deployment_id", "connection_id", "credential", "wire_model_id", "transitions", "degradation_reasons", "recorded_at"], 1);
+const _h89 = _opt(_h1);
+const _h90 = _c("text");
+const _v_TurnTextSegment: ValidatorFn = _o({attemptId: _s, blockId: _s, deliverable: _b, llmRound: _h89, modelText: _s, resumable: _b, taskId: _s, terminal: _b, text: _s, translatedText: _s, turn_display: _b, type: _h90}, ["type", "blockId", "text"]);
+const _h91 = _c("thinking");
+const _v_TurnThinkingSegment: ValidatorFn = _o({attemptId: _s, blockId: _s, deliverable: _b, llmRound: _h89, signature: _s, taskId: _s, terminal: _b, text: _s, translatedText: _s, type: _h91}, ["type", "blockId", "text"]);
+const _v_TurnToolRejection: ValidatorFn = _o({attempted: _h5, kind: _h38, reason: _h58, retryable: _b, suggestions: _h84, tool: _h5}, ["kind"]);
+const _v_SnapshotDocumentKey: ValidatorFn = _sf(undefined, undefined, _RE3);
+const _v_SnapshotDocumentReferences: ValidatorFn = _o({results: _v_SnapshotDocumentKey, toolContent: _v_SnapshotDocumentKey}, undefined, 1, undefined, 1, 2);
+const _h92 = _if(4097);
+const _h93 = _en(["toolContent", "results"]);
+const _h94 = _af(_h93);
+const _h95 = _sf(undefined, undefined, _RE4);
+const _h96 = _sf(undefined, 240);
+const _h97 = _if(1, 9223372036854775807);
+const _v_SnapshotToolResultReference: ValidatorFn = _o({chars: _h92, conversationId: _h2, fields: _h94, ownerScope: _h95, preview: _h96, projectionRevision: _h97, roundIndex: _h19, toolCallId: _h7, turnId: _h38}, ["conversationId", "turnId", "toolCallId", "roundIndex", "projectionRevision", "ownerScope", "preview", "chars"], 1);
+const _h98 = _en(["routine", "important", "interactive"]);
+const _h99 = _af(_s, 16);
+const _h100 = _sf(undefined, undefined, _RE5);
+const _h101 = _sf(undefined, undefined, _RE6);
+const _v_ToolEffectInspectionReference: ValidatorFn = _o({conversationId: _h2, operationId: _h100, ownerScope: _h101, turnId: _h38}, ["conversationId", "turnId", "operationId", "ownerScope"], 1);
+const _h102 = _sf(1, 512);
+const _v_InvocationToolEffectInspectionReference: ValidatorFn = _o({conversationId: _h2, invocationId: _h102, operationId: _h100, ownerScope: _h101}, ["conversationId", "invocationId", "operationId", "ownerScope"], 1);
+const _h103 = _c("project_file_write");
+const _h104 = _sf(undefined, undefined, _RE7);
+const _h105 = _af(_h1, 2);
+const _v_ProjectFileWriteReconciliation: ValidatorFn = _o({basePath: _h7, changeId: _h100, kind: _h103, path: _h7, postBytes: _h1, postDigest: _h104, rootIdentity: _h105, taskId: _h7}, ["kind", "changeId", "basePath", "path", "taskId", "rootIdentity", "postDigest", "postBytes"], 1);
+const _h106 = _en(["read_only", "idempotent", "reconcile"]);
+const _h107 = _en(["attempt", "invocation", "process"]);
+const _h108 = _en(["entered", "returned", "unknown", "not_started"]);
+const _v_ToolExecutionEffect: ValidatorFn = _o({inspection: _v_ToolEffectInspectionReference, invocationInspection: _v_InvocationToolEffectInspectionReference, operationId: _h100, reconciliation: _v_ProjectFileWriteReconciliation, recovery: _h106, scope: _h107, state: _h108}, ["operationId", "state", "recovery", "scope"], 1);
+const _v_InspectorRef: ValidatorFn = _o({roundNum: _h66, taskId: _h2, turn: _h2}, ["taskId", "roundNum", "turn"], 1);
+const _v_TurnToolResult: ValidatorFn = _o({_rejected: _v_TurnToolRejection, rejected: _v_TurnToolRejection, rejection: _v_TurnToolRejection, status: _s});
+const _v_TurnToolDisplayMetadata: ValidatorFn = _o({tabTitle: _h96});
+const _h109 = _anyOf([_v_TurnToolDisplayMetadata, _s, _n, _b, _arr, _null]);
+const _h110 = _af(_h109);
+const _h111 = _af(_obj, 41);
+const _h112 = _en(["tofu.tool-result-evidence/v1"]);
+const _h113 = _if(0, 1000000000);
+const _h114 = _sf(undefined, 96);
+const _h115 = _sf(undefined, 500);
+const _h116 = _sf(undefined, 300);
+const _h117 = _en(["ok", "success", "done", "error", "failed", "rejected", "aborted", "cancelled", "partial", "unknown"]);
+const _h118 = _en(["text", "json_value", "summary_items", "partial", "error"]);
+const _h119 = _en(["tofu.tool-result/v2", "tofu.tool-result/l0"]);
+const _h120 = _en(["complete", "partial", "unavailable", "unknown"]);
+const _h121 = _en(["complete", "partial", "unknown"]);
+const _h122 = _en(["ok", "partial", "error"]);
+const _v_ToolResultEvidence: ValidatorFn = _o({artifactRef: _h5, contractVersion: _h112, cursor: _h52, envelopeBytes: _h113, error: _o({code: _h114, message: _h115, next_action: _h116, retryable: _b}, ["code", "retryable", "next_action", "message"], 1), evidenceId: _h10, executionStatus: _h117, freshness: _o({observedAtMs: _h1, worldVersion: _h5}, ["observedAtMs", "worldVersion"], 1), projectionKind: _h118, rawBytes: _h113, resultContractVersion: _h119, resultId: _h10, retentionCoverage: _h120, sourceCoverage: _h121, status: _h122, truncated: _b, viewCoverage: _h121, visibleBytes: _h113}, ["contractVersion", "resultContractVersion", "status", "projectionKind", "truncated", "rawBytes", "visibleBytes", "envelopeBytes", "evidenceId"], 1);
+const _v_TurnToolRound: ValidatorFn = _o({_programCallId: _s, _programSynthetic: _b, _rejected: _v_TurnToolRejection, _snapshotDocumentRefs: _v_SnapshotDocumentReferences, _snapshotToolResult: _v_SnapshotToolResultReference, agentId: _s, assistantContent: _s, attemptId: _s, attentionKind: _h98, childCallIds: _h99, childToolNames: _h99, deadlineRemainingMs: _h39, deadlineTs: _n, execElapsedMs: _h39, execStartTs: _n, execTimingAtMs: _h39, executionEffect: _v_ToolExecutionEffect, inspectorRef: _v_InspectorRef, llmRound: _h89, parentToolCallId: _h5, programBackend: _s, programCode: _s, programFingerprint: _s, programLimits: _obj, programSource: _s, programStats: _obj, programStatus: _s, query: _s, rejection: _v_TurnToolRejection, result: _v_TurnToolResult, results: _h110, roundNum: _h1, status: _s, tEnd: _n, tStart: _n, taskId: _s, thinking: _s, thinkingSignature: _s, toolCallId: _s, toolModelContent: _h111, toolName: _s, toolResultEvidence: _v_ToolResultEvidence});
+const _h123 = _c("tool_use");
+const _v_TurnToolUseSegment: ValidatorFn = _o({_round: _v_TurnToolRound, attemptId: _s, blockId: _s, id: _s, llmRound: _h89, name: _s, result: _v_TurnToolResult, roundNum: _h23, roundRef: _s, taskId: _s, type: _h123}, ["type", "blockId", "id", "name", "result"]);
+const _h124 = _en(["prompt", "stop", "tool-policy", "continue"]);
+const _h125 = _en(["intent-stall", "todo-continuation", "system-intervention", "context-injection", "session-context", "deliberate-silence"]);
+const _h126 = _sf(undefined, 16384);
+const _h127 = _c("system_note");
+const _v_TurnSystemNoteSegment: ValidatorFn = _o({action: _h124, attemptId: _s, blockId: _s, injectionId: _s, llmRound: _h89, noteKind: _h125, reason: _h24, taskId: _s, text: _h126, type: _h127}, ["type", "blockId", "text", "noteKind"]);
+const _v_TurnContentSegment: ValidatorFn = _disc("type", {text: _v_TurnTextSegment, thinking: _v_TurnThinkingSegment, tool_use: _v_TurnToolUseSegment, system_note: _v_TurnSystemNoteSegment});
+const _h128 = _af(_v_TurnContentSegment);
+const _h129 = _disj([_s, _n]);
+const _v_ConnectionHealthState: ValidatorFn = _en(["idle", "connecting", "live", "recovering", "degraded", "offline", "closed"]);
+const _h130 = _en(["phase_painted", "terminal_painted", "transport_degraded", "transport_recovered"]);
+const _h131 = _if(0, 600000);
+const _h132 = _if(0, 86400000);
+const _h133 = _en(["visible", "hidden"]);
+const _v_TurnClientPerceptionObservation: ValidatorFn = _o({attemptId: _h10, clientDroppedBefore: _h19, clientId: _h4, clockSkewSuspected: _b, detailKey: _h24, durationMs: _h23, generation: _h19, healthState: _v_ConnectionHealthState, kind: _h130, observationId: _h29, observedAt: _h23, paintedAt: _h23, phase: _h28, projectionRevision: _h23, reason: _h24, receivedAt: _h23, recordedAt: _h23, renderMs: _h131, retryCount: _h19, serverEmittedAt: _h23, taskId: _h5, transportMs: _h132, visibility: _h133}, ["observationId", "kind", "taskId", "attemptId", "clientId", "recordedAt"], 1);
+const _h134 = _af(_v_TurnClientPerceptionObservation, 64);
+const _h135 = _en(["server-monotonic", "legacy-wall", "mixed"]);
+const _h136 = _en(["full", "partial"]);
+const _v_TurnTimingGap: ValidatorFn = _o({tEnd: _h23, tStart: _h23}, ["tStart", "tEnd"], 1);
+const _h137 = _af(_v_TurnTimingGap, 128);
+const _h138 = _en(["event-log", "live-projection", "turn-snapshot", "attempt-receipts"]);
+const _h139 = _if(0, 64);
+const _h140 = _opt(_h5);
+const _h141 = _en(["running", "done", "error", "aborted", "unknown"]);
+const _h142 = _opt(_h23);
+const _v_TurnTimingSpan: ValidatorFn = _o({attrs: _v_JsonObject, budgetMs: _h23, depth: _h139, kind: _h28, name: _h27, overBudget: _b, parent: _h140, spanId: _h5, status: _h141, tEnd: _h142, tStart: _h142, truncated: _b}, ["spanId", "parent", "depth", "kind", "name", "tStart", "tEnd", "status", "attrs"], 1);
+const _h143 = _af(_v_TurnTimingSpan, 256);
+const _h144 = _en(["running", "done", "error", "aborted"]);
+const _h145 = _en(["progress", "wait", "stall"]);
+const _v_TurnTimingStatusEntry: ValidatorFn = _o({active: _h39, attempt: _h39, attention: _h145, bucket: _h28, capacity: _h39, count: _h26, detail: _h27, detailArgs: _v_JsonObject, detailKey: _h24, id: _h24, lastObservedAt: _h23, model: _h24, phase: _h28, queuePosition: _h39, queued: _h39, reason: _h24, roundNum: _h39, statusCode: _h39, tEnd: _h23, tStart: _h23, terminalBoundary: _b, waitSeconds: _h39}, ["id", "phase", "attention", "tStart", "lastObservedAt", "count"], 1);
+const _h146 = _af(_v_TurnTimingStatusEntry, 128);
+const _v_TurnTimingOverBudgetSpan: ValidatorFn = _o({budgetMs: _h23, elapsedMs: _h23, kind: _h28, name: _h27, spanId: _h5}, ["spanId", "kind", "name", "elapsedMs", "budgetMs"], 1);
+const _h147 = _af(_v_TurnTimingOverBudgetSpan, 256);
+const _v_TurnTimingSummary: ValidatorFn = _o({admissionWaitMs: _h23, approvalWaitMs: _h23, compactionMs: _h23, failedAttemptMs: _h23, finalizeMs: _h23, flowStepMs: _h23, llmMs: _h23, orchestrationMs: _h23, overBudget: _h147, retryWaitMs: _h23, roundPrepMs: _h23, roundSettleMs: _h23, spawnWaitMs: _h23, startupMs: _h23, toolMs: _h23, totalMs: _h23, ttftMs: _h23, unattributedMs: _h23, waitMs: _h23}, ["totalMs", "llmMs", "toolMs", "waitMs", "compactionMs", "approvalWaitMs", "unattributedMs", "ttftMs", "overBudget"], 1);
+const _v_TurnTimingTrace: ValidatorFn = _o({clientObservationDroppedCount: _h19, clientObservations: _h134, clockSource: _h135, compacted: _b, coverage: _h136, coverageReason: _h28, detailCompacted: _b, droppedGaps: _h19, droppedSpans: _h19, eventLogAvailable: _b, eventsAvailable: _b, gaps: _h137, overBudgetDroppedCount: _h19, running: _b, source: _h138, spans: _h143, status: _h144, statusDroppedCount: _h19, statusHistory: _h146, summary: _v_TurnTimingSummary, tEnd: _h142, tStart: _h23, taskId: _h5, totalMs: _h23, version: _h37}, ["version", "taskId"], 1);
+const _h148 = _af(_v_TurnToolRound);
+const _h149 = _en(["pending", "completed", "skipped", "failed"]);
+const _v_TurnTranslation: ValidatorFn = _o({error: _any, model: _s, partial: _s, partialByRound: _v_JsonObject, sendFailure: _any, skippedReason: _s, status: _h149, statusKind: _s, statusMessage: _s, taskId: _s}, undefined, 1);
+const _h150 = _if(1, 86400);
+const _h151 = _if(1, 9007199254740991);
+const _v_UsageRecoveryBudget: ValidatorFn = _o({durationSeconds: _h150, maxTokens: _h151, maxToolCalls: _h23}, ["maxTokens", "maxToolCalls", "durationSeconds"], 1);
+const _v_TurnVideoAttachment: ValidatorFn = _o({avg_frame_bytes: _h39, duration_s: _h39, frame_count: _h1, frames: _arr, height: _h1, name: _s, poster: _s, storyboard: _s, storyboard_model: _s, transcript: _s, transcript_model: _s, transcript_status: _s, video_id: _s, video_url: _s, width: _h1});
+const _h152 = _af(_v_TurnVideoAttachment);
+const _v_TurnProjection: ValidatorFn = _o({_autopilotRunId: _s, _bgCommandInjects: _h13, _boardTaskId: _s, _brainDispatch: _b, _brainEpic: _v_JsonObject, _branchLanes: _h14, _compactionArchiveId: _s, _compactions: _h15, _ctx: _v_JsonObject, _estimatedPromptTokens: _h1, _flowApproved: _b, _flowIteration: _h16, _flowNextPhase: _s, _flowNodeId: _s, _flowPlannerIteration: _h16, _flowRunId: _s, _foldedToolRounds: _h1, _fromConv: _s, _inboxInjects: _h13, _initiator: _s, _isCompactionSummary: _b, _isFlowPlanner: _b, _isFlowReview: _b, _isStuck: _b, _isVirtualUser: _b, _peerHuman: _b, _peerInjects: _h13, _peerMessage: _b, _proactive: _b, _proactiveTaskId: _s, _showingTranslation: _b, _stallNudges: _h17, _swarmAutoContinue: _b, _timer: _b, _translateDone: _b, _translateError: _any, _translateFailed: _any, _translateModel: _s, _translatePartial: _s, _translatePartialByRound: _v_JsonObject, _translateSkippedReason: _s, _translateStatus: _s, _translateStatusKind: _s, _translateTaskId: _s, _userSteerInjects: _h13, activityTimeline: _v_TurnActivityTimeline, apiRounds: _h15, attachments: _h44, backgroundCommand: _v_BackgroundCommandCompletion, boardTaskId: _s, compaction: _v_TurnCompaction, content: _s, contextSnapshot: _v_TurnContextSnapshot, convRefs: _h45, cost: _v_JsonObject, error: _any, evidenceLedger: _v_TurnEvidenceLedger, fallbackFrom: _s, fallbackKind: _s, fallbackModel: _s, fallbackReason: _s, fileChanges: _v_TurnFileChangesBlock, imageGeneration: _v_TurnImageGeneration, images: _h68, lastRoundUsage: _v_TurnLastRoundUsage, model: _s, modifiedFileList: _h61, modifiedFiles: _h1, modifiedFilesTruncated: _b, orchestration: _v_TurnOrchestration, origin: _v_TurnOrigin, originalContent: _s, pdfTexts: _h74, planExecution: _v_TurnPlanExecution, preset: _s, proposedPlan: _v_TurnProposedPlan, provenance: _v_TurnProvenance, providerId: _s, provider_id: _s, replyQuotes: _h3, rolledBack: _h80, routeSnapshot: _v_RouteSnapshot, segments: _h128, thinking: _s, thinkingDepth: _h129, timestamp: _h67, timingTrace: _v_TurnTimingTrace, todoState: _v_JsonObject, toolRounds: _h148, translatedContent: _s, translation: _v_TurnTranslation, usage: _v_JsonObject, usageComplete: _b, usageRecovery: _o({budget: _v_UsageRecoveryBudget, sourceProjectionRevision: _h1, sourceTurnId: _s}, ["sourceTurnId", "sourceProjectionRevision", "budget"], 1), videos: _h152, waitingOn: _v_JsonObject}, undefined, 1);
+const _v_TurnContinuation: ValidatorFn = _o({attemptId: _s, turnId: _s}, ["turnId", "attemptId"], 1);
+const _h153 = _disj([_null, _v_JsonObject, _s]);
+const _v_TurnTerminationEvidence: ValidatorFn = _en(["provider_finish", "legacy_finish", "provider_limit", "user_abort", "provider_stream_failure", "generation_error", "missing_completion_evidence", "external_authority", "system_recovery"]);
+const _h154 = _opt(_h4);
+const _v_TurnOutcome: ValidatorFn = _en(["completed", "interrupted", "truncated", "failed"]);
+const _h155 = _opt(_s);
+const _v_TurnResumeOperation: ValidatorFn = _en(["continue", "checkpoint_resume", "regenerate", "answer_guidance"]);
+const _v_TurnResumeOption: ValidatorFn = _o({anchor: _v_JsonObject, operation: _v_TurnResumeOperation}, ["operation", "anchor"], 1);
+const _h156 = _af(_v_TurnResumeOption);
+const _v_TurnRetryReceipt: ValidatorFn = _o({at: _h39, attempt: _h66, backoff_s: _h39, detail: _h116, failureAttribution: _v_JsonObject, kind: _h4}, ["attempt", "kind", "backoff_s", "at"], 1);
+const _h157 = _af(_v_TurnRetryReceipt, 8);
+const _v_ProviderStreamState: ValidatorFn = _en(["provider_finished", "client_aborted", "premature_close", "malformed_stream", "semantic_progress_timeout", "no_actionable_output", "empty_response", "tool_payload_missing", "unknown"]);
+const _h158 = _opt(_v_ProviderStreamState);
+const _v_AppendSettledTurnSettlement: ValidatorFn = _o({cause: _s, continuation: _v_TurnContinuation, error: _h153, evidence: _v_TurnTerminationEvidence, finishReason: _h154, outcome: _v_TurnOutcome, providerFinishReason: _h155, resumeOptions: _h156, retryChain: _h157, streamState: _h158, usage: _v_JsonObject}, undefined, 1);
+const _h159 = _en(["completed", "interrupted", "truncated", "failed"]);
+const _v_AppendSettledTurnRequest: ValidatorFn = _o({actor: _v_TurnActor, commandId: _h2, conversation: _v_JsonObject, createdAt: _h1, kind: _s, laneId: _s, projection: _v_TurnProjection, runId: _s, settlement: _v_AppendSettledTurnSettlement, status: _h159}, ["commandId", "actor", "projection"], 1);
+const _v_AttemptOperation: ValidatorFn = _en(["generate", "continue", "checkpoint_resume", "regenerate", "answer_guidance", "ingest"]);
+const _h160 = _c("pending");
+const _v_QueueBinding: ValidatorFn = _o({queueId: _h2, state: _h160}, ["queueId", "state"], 1);
+const _h161 = _opt(_v_QueueBinding);
+const _v_AttemptStatus: ValidatorFn = _en(["pending", "running", "completed", "interrupted", "truncated", "failed", "superseded"]);
+const _v_AttemptRecord: ValidatorFn = _o({attemptId: _s, baseProjectionRevision: _h1, commandId: _s, conversationId: _s, createdAt: _h1, operation: _v_AttemptOperation, queueBinding: _h161, resumeAnchor: _v_JsonObject, settledAt: _h89, startedAt: _h89, status: _v_AttemptStatus, taskId: _s, turnId: _s}, ["attemptId", "conversationId", "turnId", "commandId", "taskId", "operation", "status", "baseProjectionRevision", "resumeAnchor", "createdAt"], 1);
+const _h162 = _af(_v_AttemptRecord);
+const _h163 = _en(["queued", "running"]);
+const _h164 = _c("set");
+const _h165 = _disj([_s, _h1]);
+const _v_ProjectionPatchPath: ValidatorFn = _af(_h165);
+const _h166 = _c("remove");
+const _h167 = _c("append");
+const _h168 = _c("truncate");
+const _h169 = _c("append_text");
+const _v_ProjectionPatchOperation: ValidatorFn = _disc("op", {set: _o({op: _h164, path: _v_ProjectionPatchPath, value: _any}, ["op", "path", "value"], 1), remove: _o({op: _h166, path: _v_ProjectionPatchPath}, ["op", "path"], 1), append: _o({op: _h167, path: _v_ProjectionPatchPath, value: _arr}, ["op", "path", "value"], 1), truncate: _o({length: _h1, op: _h168, path: _v_ProjectionPatchPath}, ["op", "path", "length"], 1), append_text: _o({op: _h169, path: _v_ProjectionPatchPath, value: _s}, ["op", "path", "value"], 1)});
+const _h170 = _af(_v_ProjectionPatchOperation, 20000);
+const _v_ProjectionPatch: ValidatorFn = _o({baseRevision: _h1, operations: _h170, targetRevision: _h1, version: _h37}, ["version", "baseRevision", "targetRevision", "operations"], 1);
+const _h171 = _af(_h2, 256);
+const _v_CoordinatorWorkerObservation: ValidatorFn = _o({attemptId: _h2, deliveryStatus: _h154, resultRevision: _h1}, ["attemptId", "resultRevision", "deliveryStatus"], 1);
+const _v_TurnSettlement: ValidatorFn = _o({cause: _s, continuation: _v_TurnContinuation, coordinatorWorkerObservations: _o(null, undefined, 0, _v_CoordinatorWorkerObservation, 1, undefined, _h2), error: _h153, evidence: _v_TurnTerminationEvidence, finishReason: _h154, outcome: _v_TurnOutcome, providerFinishReason: _h155, resumeOptions: _h156, retryChain: _h157, streamState: _h158, usage: _v_JsonObject}, undefined, 1);
+const _v_TurnStatus: ValidatorFn = _en(["pending", "running", "completed", "interrupted", "truncated", "failed"]);
+const _v_TurnRuntimeStateChange: ValidatorFn = _o({actor: _v_TurnActor, currentAttemptId: _h155, kind: _s, settlement: _v_TurnSettlement, status: _v_TurnStatus, turnId: _s, updatedAt: _h1}, ["turnId", "status", "currentAttemptId", "settlement", "updatedAt"], 1);
+const _v_TurnRecord: ValidatorFn = _o({actor: _v_TurnActor, conversationId: _s, createdAt: _h1, currentAttemptId: _h155, kind: _s, laneId: _s, modelContextRevision: _h1, ordinal: _h1, parentTurnId: _h155, presentationId: _s, projection: _v_TurnProjection, projectionRevision: _h1, runId: _s, settlement: _v_TurnSettlement, status: _v_TurnStatus, turnId: _s, updatedAt: _h1}, ["turnId", "presentationId", "conversationId", "laneId", "ordinal", "actor", "kind", "runId", "status", "projection", "projectionRevision", "settlement", "createdAt", "updatedAt"], 1);
+const _h172 = _af(_v_TurnRecord);
+const _h173 = _en(["projection_updated", "interaction_request", "status_changed", "terminal_settlement"]);
+const _v_AttemptEvent: ValidatorFn = _o({attemptId: _s, conversationId: _s, payload: _o({attempts: _h162, dispatchState: _h163, event: _o({type: _h10}, ["type"]), projection: _v_TurnProjection, projectionPatch: _v_ProjectionPatch, removedQueueIds: _h171, settlement: _v_TurnSettlement, status: _v_TurnStatus, turnState: _v_TurnRuntimeStateChange, turns: _h172}), projectionRevision: _h1, seq: _h66, turnId: _s, type: _h173}, ["conversationId", "turnId", "attemptId", "seq", "projectionRevision", "type", "payload"], 1);
+const _h174 = _en(["conversation-sse", "task-sse", "push-websocket"]);
+const _v_ConnectionHealth: ValidatorFn = _o({generation: _h1, lastFrameAt: _h39, observedAt: _h39, reason: _s, retryCount: _h1, state: _v_ConnectionHealthState, transport: _h174}, ["state", "transport", "observedAt", "generation"], 1);
+const _h175 = _c("tofu.conversation-sync.event/v1");
+const _v_ConversationChangeType: ValidatorFn = _en(["turn.upsert", "turn.patch", "turn.deleted", "attempt.event", "conversation.activity"]);
+const _v_ConversationChange: ValidatorFn = _o({attemptId: _s, contract: _h175, conversationId: _s, occurredAt: _h1, payload: _v_JsonObject, syncSeq: _h66, turnId: _s, type: _v_ConversationChangeType}, ["contract", "type", "conversationId", "syncSeq", "occurredAt", "payload"], 1);
+const _h176 = _en(["snapshot"]);
+const _h177 = _if(65536, 16777216);
+const _v_ConversationEventSubscription: ValidatorFn = _o({after: _s, conversationId: _h2, cursorSource: _h176, streamGeneration: _h26, windowBytes: _h177}, ["conversationId", "streamGeneration"], 1);
+const _v_ConversationEventSubscriptions: ValidatorFn = _af(_v_ConversationEventSubscription);
+const _h178 = _c("notify");
+const _h179 = _c("tofu.conversation-sync.invalidation/v1");
+const _h180 = _c("conversation.invalidated");
+const _h181 = _disj([_s, _i]);
+const _v_ConversationInvalidation: ValidatorFn = _o({channel: _h178, contract: _h179, conversationId: _s, cursorHint: _s, taskId: _s, type: _h180, userId: _h181}, ["channel", "taskId", "contract", "type", "conversationId", "cursorHint", "userId"], 1);
+const _v_ConversationQueueItem: ValidatorFn = _o({attemptId: _s, backgroundCommand: _v_BackgroundCommandCompletion, fromConv: _s, hasAttachments: _b, hasImages: _b, hasPdfs: _b, hasQuotes: _b, hasRefs: _b, inputTurnId: _s, isPeerHuman: _b, isPeerMessage: _b, kind: _s, outputTurnId: _s, position: _h66, priority: _h1, queueId: _s, sourceMessageId: _s, steerFallback: _b, text: _s, timestamp: _h1}, ["queueId", "position", "kind", "priority", "timestamp", "text"], 1);
+const _h182 = _en(["human", "critic", "virtual_user"]);
+const _v_ConversationRoundEntry: ValidatorFn = _o({actor: _h182, ordinal: _h1, roundNumber: _h66, turnId: _s}, ["turnId", "ordinal", "actor", "roundNumber"], 1);
+const _h183 = _af(_v_ConversationRoundEntry, 100);
+const _v_ConversationRoundDirectory: ValidatorFn = _o({activeRound: _h66, conversationId: _s, entries: _h183, laneId: _s, nextOffset: _h1, offset: _h1, ok: _h0, ownerId: _h66, stale: _b, syncSeq: _h1, totalRounds: _h1}, ["ownerId", "conversationId", "laneId", "syncSeq", "stale", "totalRounds", "offset", "entries"], 1);
+const _h184 = _c("tofu.conversation-sync.stream-closed/v1");
+const _h185 = _if(200, 599);
+const _h186 = _c("stream.closed");
+const _v_ConversationStreamClosed: ValidatorFn = _o({code: _h38, contract: _h184, conversationId: _s, status: _h185, type: _h186}, ["contract", "type", "conversationId", "status", "code"], 1);
+const _h187 = _c("sync.heartbeat");
+const _v_SyncHeartbeat: ValidatorFn = _o({contract: _h175, conversationId: _s, cursor: _s, degraded: _b, pushWithheld: _b, serverBootId: _s, type: _h187}, ["contract", "type", "conversationId", "cursor", "serverBootId", "degraded"], 1);
+const _h188 = _en(["cursor_expired", "cursor_invalid", "server_restarted", "protocol_mismatch", "replay_exceeds_window"]);
+const _h189 = _c("sync.reset_required");
+const _v_SyncResetRequired: ValidatorFn = _o({contract: _h175, conversationId: _s, cursor: _s, reason: _h188, type: _h189}, ["contract", "type", "conversationId", "cursor", "reason"], 1);
+const _v_ConversationSyncEvent: ValidatorFn = _disc("type", {"turn.upsert": _v_ConversationChange, "turn.patch": _v_ConversationChange, "turn.deleted": _v_ConversationChange, "attempt.event": _v_ConversationChange, "conversation.activity": _v_ConversationChange, "sync.heartbeat": _v_SyncHeartbeat, "sync.reset_required": _v_SyncResetRequired});
+const _v_ConversationSyncMultiplexedEvent: ValidatorFn = _disc("type", {"turn.upsert": _v_ConversationChange, "turn.patch": _v_ConversationChange, "turn.deleted": _v_ConversationChange, "attempt.event": _v_ConversationChange, "conversation.activity": _v_ConversationChange, "sync.heartbeat": _v_SyncHeartbeat, "sync.reset_required": _v_SyncResetRequired, "stream.closed": _v_ConversationStreamClosed});
+const _h190 = _c("tofu.conversation-sync.snapshot/v1");
+const _h191 = _if(1000);
+const _h192 = _af(_v_ConversationQueueItem);
+const _h193 = _en(["conversation", "diagnostic", "paper_report"]);
+const _v_ThreadScope: ValidatorFn = _o({kind: _h193, ownerId: _h181, threadId: _h2}, ["kind", "ownerId", "threadId"], 1);
+const _v_SnapshotSharedToolDocuments: ValidatorFn = _o(null, undefined, 0, _any, 1, 256, _v_SnapshotDocumentKey);
+const _v_SnapshotRoundThinkingReferences: ValidatorFn = _o(null, undefined, 0, _h7, 1, 4096);
+const _v_SnapshotTurnProjectionReferences: ValidatorFn = _o({content: _h7, roundThinking: _v_SnapshotRoundThinkingReferences}, undefined, 1, undefined, 1, 2);
+const _v_SnapshotProjectionReferences: ValidatorFn = _o(null, undefined, 0, _v_SnapshotTurnProjectionReferences, 1, 4096);
+const _h194 = _c("main");
+const _h195 = _if(0, 9223372036854775807);
+const _h196 = _opt(_h195);
+const _v_ConversationTurnWindow: ValidatorFn = _o({hasMore: _b, laneId: _h194, nextBeforeOrdinal: _h196, totalTurns: _h1}, ["laneId", "nextBeforeOrdinal", "hasMore", "totalTurns"], 1);
+const _v_ConversationSyncSnapshot: ValidatorFn = _o({activeAttemptPhase: _v_ActiveAttemptPhase, attempts: _h162, contract: _h190, conversationId: _s, conversationRevision: _h1, cursor: _s, hasArtifacts: _b, heartbeatIntervalMs: _h191, ok: _h0, pushWithheld: _b, queueItems: _h192, scope: _v_ThreadScope, serverBootId: _s, settings: _v_JsonObject, sharedToolDocuments: _v_SnapshotSharedToolDocuments, snapshotProjectionRefs: _v_SnapshotProjectionReferences, syncSeq: _h1, turnWindow: _v_ConversationTurnWindow, turns: _h172}, ["ok", "contract", "scope", "conversationId", "conversationRevision", "syncSeq", "cursor", "serverBootId", "heartbeatIntervalMs", "settings", "turns", "attempts", "queueItems"], 1);
+const _h197 = _c("tofu.conversation-sync.tool-effect-inspection/v1");
+const _v_ToolEffectInspectionOutcome: ValidatorFn = _en(["file_published", "file_not_published", "unknown"]);
+const _v_ToolEffectInspectionReason: ValidatorFn = _en(["undo_committed", "prepared_file_applied", "prepared_file_unpublished", "checkpoint_batch_unentered", "unsupported", "missing_evidence", "evidence_conflict", "evidence_unavailable", "writer_active", "acknowledged"]);
+const _v_ConversationToolEffectInspection: ValidatorFn = _o({contract: _h197, conversationId: _s, ok: _h0, operationId: _h100, outcome: _v_ToolEffectInspectionOutcome, reason: _v_ToolEffectInspectionReason, turnId: _s}, ["ok", "contract", "conversationId", "turnId", "operationId", "outcome", "reason"], 1);
+const _h198 = _af(_v_AttemptRecord, 256);
+const _h199 = _c("tofu.conversation-sync.turn-page/v1");
+const _h200 = _af(_v_TurnRecord, 256);
+const _v_ConversationTurnPage: ValidatorFn = _o({attempts: _h198, beforeOrdinal: _h195, contract: _h199, conversationId: _s, conversationRevision: _h1, cursor: _s, hasMore: _b, laneId: _h38, nextBeforeOrdinal: _h196, ok: _h0, sharedToolDocuments: _v_SnapshotSharedToolDocuments, snapshotProjectionRefs: _v_SnapshotProjectionReferences, syncSeq: _h1, totalTurns: _h1, turns: _h200}, ["ok", "contract", "conversationId", "conversationRevision", "syncSeq", "cursor", "laneId", "beforeOrdinal", "nextBeforeOrdinal", "hasMore", "totalTurns", "turns", "attempts"], 1);
+const _h201 = _c("tofu.conversation-sync.turn-read/v1");
+const _v_ConversationTurnRead: ValidatorFn = _o({contract: _h201, ok: _h0, turn: _v_TurnRecord}, ["ok", "contract", "turn"], 1);
+const _h202 = _c("tofu.conversation-sync.tool-result/v1");
+const _v_ConversationTurnToolResult: ValidatorFn = _o({contract: _h202, conversationId: _s, ok: _h0, projectionRevision: _h66, results: _h110, roundIndex: _h1, toolCallId: _s, toolContent: _s, turnId: _s}, ["ok", "contract", "conversationId", "turnId", "toolCallId", "roundIndex", "projectionRevision", "toolContent"], 1);
+const _h203 = _en(["ready", "not_applicable", "operation_unconfirmed", "configuration_unavailable", "budget_insufficient"]);
+const _h204 = _en(["ready", "blocked"]);
+const _v_ConversationUsageRecovery: ValidatorFn = _o({budget: _v_UsageRecoveryBudget, conversationId: _s, ok: _h0, reason: _h203, sourceProjectionRevision: _h1, sourceTurnId: _s, state: _h204}, ["ok", "conversationId", "sourceTurnId", "sourceProjectionRevision", "state", "reason", "budget"], 1);
+const _h205 = _af(_h38);
+const _h206 = _sf(1, 32768);
+const _v_CreateAttemptRequest: ValidatorFn = _o({commandId: _h2, config: _v_JsonObject, discardLaterTurnIds: _h205, expectedInputProjectionRevision: _h1, expectedProjectionRevision: _h1, guidanceId: _h2, humanResponse: _h206, inputUpdate: _any, operation: _v_TurnResumeOperation, resumeAnchor: _v_JsonObject}, ["commandId", "operation", "expectedProjectionRevision", "config"], 1);
+const _v_CreateLaneRequest: ValidatorFn = _o({anchorText: _s, expectedProjectionRevision: _h1, kind: _s, parentSelection: _s, title: _h115}, ["expectedProjectionRevision"], 1);
+const _h207 = _en(["steer", "queue"]);
+const _v_CreateTurnRequest: ValidatorFn = _o({actor: _v_TurnActor, commandId: _h2, config: _v_JsonObject, conversation: _v_JsonObject, injectMode: _h207, inputTurn: _any, kind: _s, laneId: _s, message: _any, parentTurnId: _h155, runId: _s}, ["commandId", "config"], 1);
+const _h208 = _af(_s, 2000);
+const _v_DeleteTurnsRequest: ValidatorFn = _o({turnIds: _h208}, ["turnIds"], 1);
+const _v_ExecutePlanRequest: ValidatorFn = _o({commandId: _h2, config: _v_JsonObject, contextMode: _h76, expectedProjectionRevision: _h1, planId: _v_PlanId}, ["commandId", "expectedProjectionRevision", "planId", "contextMode", "config"], 1);
+const _v_FileChangesCommandRequest: ValidatorFn = _o({commandId: _h2, expectedProjectionRevision: _h1}, ["commandId", "expectedProjectionRevision"], 1);
+const _h209 = _c("tofu.invocation.tool-effect-inspection/v1");
+const _v_InvocationToolEffectInspection: ValidatorFn = _o({contract: _h209, conversationId: _s, invocationId: _s, ok: _h0, operationId: _h100, outcome: _v_ToolEffectInspectionOutcome, reason: _v_ToolEffectInspectionReason}, ["ok", "contract", "conversationId", "invocationId", "operationId", "outcome", "reason"], 1);
+const _v_LaterTurnSummary: ValidatorFn = _o({actor: _v_TurnActor, createdAt: _h1, kind: _s, laneId: _s, preview: _h24, status: _s, turnId: _s}, ["turnId", "laneId", "actor", "kind", "status", "createdAt", "preview"], 1);
+const _h210 = _af(_v_LaterTurnSummary);
+const _v_LaterTurnsClosure: ValidatorFn = _o({count: _h1, turnIds: _h3, turns: _h210}, ["count", "turnIds", "turns"], 1);
+const _h211 = _en(["later_turns_unacknowledged", "later_turns_changed"]);
+const _h212 = _c(false);
+const _v_LaterTurnsRefusal: ValidatorFn = _o({error: _o({kind: _h211, message: _s}, ["kind", "message"]), laterTurns: _v_LaterTurnsClosure, ok: _h212}, ["ok", "error", "laterTurns"]);
+const _h213 = _af(_s, 2);
+const _h214 = _opt(_v_TurnRecord);
+const _v_QueueCancelResponse: ValidatorFn = _o({cancelled: _b, conversationId: _s, conversationRevision: _h1, deletedTurnIds: _h213, inputTurn: _h214, ok: _h0, queueId: _s}, ["ok", "conversationId", "conversationRevision", "queueId", "cancelled", "deletedTurnIds"], 1);
+const _h215 = _en(["complete", "partial"]);
+const _h216 = _sf(undefined, undefined, _RE8);
+const _h217 = _en(["attempt_limit", "quota_exhausted", "secret_scrubbed", "transport_interrupted"]);
+const _v_RawArchiveRef: ValidatorFn = _o({archiveId: _s, byteCount: _h1, integrity: _h215, sha256: _h216, summary: _s, truncationReason: _h217}, ["summary", "byteCount", "sha256", "integrity"], 1);
+const _h218 = _sf(1, 64);
+const _h219 = _sf(1, 160, _RE9);
+const _v_RecordPerceptionRequest: ValidatorFn = _o({attemptId: _h38, clientDroppedBefore: _h19, clientId: _h218, detailKey: _h24, durationMs: _h23, generation: _h19, healthState: _v_ConnectionHealthState, kind: _h130, observationId: _h219, observedAt: _h23, paintedAt: _h23, phase: _h28, projectionRevision: _h23, reason: _h24, receivedAt: _h23, retryCount: _h19, serverEmittedAt: _h23, visibility: _h133}, ["observationId", "attemptId", "kind", "clientId"], 1);
+const _v_RecoverUsageRequest: ValidatorFn = _o({budget: _v_UsageRecoveryBudget, commandId: _h2, confirmed: _h0, expectedProjectionRevision: _h1}, ["commandId", "expectedProjectionRevision", "confirmed", "budget"], 1);
+const _v_TurnCommandResponse: ValidatorFn = _o({aborted: _b, attempt: _v_AttemptRecord, blockId: _s, conversationId: _s, conversationRevision: _h1, cursor: _s, deletedTurnIds: _h3, idempotentReplay: _b, injectionId: _s, latestTurn: _v_TurnRecord, ok: _h0, position: _h1, queueId: _s, queueItem: _v_ConversationQueueItem, queued: _b, steerFallback: _b, steered: _b, submittedTurn: _v_TurnRecord, turn: _v_TurnRecord}, ["ok", "conversationId", "conversationRevision"]);
+const _v_TurnMutationResponse: ValidatorFn = _o({conversationRevision: _h1, cursor: _s, deletedTurnIds: _h3, ok: _h0, turn: _v_TurnRecord, turns: _h172}, ["ok", "conversationRevision"]);
+const _v_TurnProjectionChange: ValidatorFn = _o({baseProjectionRevision: _h1, projectionPatch: _v_ProjectionPatch, targetProjectionRevision: _h1, turnId: _s, updatedAt: _h1}, ["turnId", "baseProjectionRevision", "targetProjectionRevision", "updatedAt", "projectionPatch"], 1);
+const _v_TurnThreadSnapshot: ValidatorFn = _o({attempts: _h162, queueItems: _h192, scope: _v_ThreadScope, turns: _h172}, ["scope", "turns", "attempts", "queueItems"], 1);
+const _v_UpdateTurnRequest: ValidatorFn = _o({expectedProjectionRevision: _h1, projection: _v_TurnProjection}, ["expectedProjectionRevision", "projection"], 1);
+
+const _VALIDATORS: Record<string, ValidatorFn> = {
+  AbortAttemptResponse: _v_AbortAttemptResponse,
+  ActiveAttemptPhase: _v_ActiveAttemptPhase,
+  AppendSettledTurnRequest: _v_AppendSettledTurnRequest,
+  AppendSettledTurnSettlement: _v_AppendSettledTurnSettlement,
+  AttemptEvent: _v_AttemptEvent,
+  AttemptOperation: _v_AttemptOperation,
+  AttemptRecord: _v_AttemptRecord,
+  AttemptStatus: _v_AttemptStatus,
+  BackgroundCommandCompletion: _v_BackgroundCommandCompletion,
+  BranchLaneDescriptor: _v_BranchLaneDescriptor,
+  ConnectionHealth: _v_ConnectionHealth,
+  ConnectionHealthState: _v_ConnectionHealthState,
+  ConversationChange: _v_ConversationChange,
+  ConversationChangeType: _v_ConversationChangeType,
+  ConversationEventSubscription: _v_ConversationEventSubscription,
+  ConversationEventSubscriptions: _v_ConversationEventSubscriptions,
+  ConversationInvalidation: _v_ConversationInvalidation,
+  ConversationQueueItem: _v_ConversationQueueItem,
+  ConversationRoundDirectory: _v_ConversationRoundDirectory,
+  ConversationRoundEntry: _v_ConversationRoundEntry,
+  ConversationStreamClosed: _v_ConversationStreamClosed,
+  ConversationSyncEvent: _v_ConversationSyncEvent,
+  ConversationSyncMultiplexedEvent: _v_ConversationSyncMultiplexedEvent,
+  ConversationSyncSnapshot: _v_ConversationSyncSnapshot,
+  ConversationToolEffectInspection: _v_ConversationToolEffectInspection,
+  ConversationTurnPage: _v_ConversationTurnPage,
+  ConversationTurnRead: _v_ConversationTurnRead,
+  ConversationTurnToolResult: _v_ConversationTurnToolResult,
+  ConversationTurnWindow: _v_ConversationTurnWindow,
+  ConversationUsageRecovery: _v_ConversationUsageRecovery,
+  CoordinatorWorkerObservation: _v_CoordinatorWorkerObservation,
+  CreateAttemptRequest: _v_CreateAttemptRequest,
+  CreateLaneRequest: _v_CreateLaneRequest,
+  CreateTurnRequest: _v_CreateTurnRequest,
+  DeleteTurnsRequest: _v_DeleteTurnsRequest,
+  ExecutePlanRequest: _v_ExecutePlanRequest,
+  FileChangesCommandRequest: _v_FileChangesCommandRequest,
+  FlowUsageAccounting: _v_FlowUsageAccounting,
+  InspectorRef: _v_InspectorRef,
+  InvocationToolEffectInspection: _v_InvocationToolEffectInspection,
+  InvocationToolEffectInspectionReference: _v_InvocationToolEffectInspectionReference,
+  JsonObject: _v_JsonObject,
+  LaterTurnSummary: _v_LaterTurnSummary,
+  LaterTurnsClosure: _v_LaterTurnsClosure,
+  LaterTurnsRefusal: _v_LaterTurnsRefusal,
+  PlanId: _v_PlanId,
+  ProjectFileWriteReconciliation: _v_ProjectFileWriteReconciliation,
+  ProjectionPatch: _v_ProjectionPatch,
+  ProjectionPatchOperation: _v_ProjectionPatchOperation,
+  ProjectionPatchPath: _v_ProjectionPatchPath,
+  ProviderStreamState: _v_ProviderStreamState,
+  QueueBinding: _v_QueueBinding,
+  QueueCancelResponse: _v_QueueCancelResponse,
+  RawArchiveRef: _v_RawArchiveRef,
+  RecordPerceptionRequest: _v_RecordPerceptionRequest,
+  RecoverUsageRequest: _v_RecoverUsageRequest,
+  RouteModelRef: _v_RouteModelRef,
+  RouteProviderOfferingRef: _v_RouteProviderOfferingRef,
+  RouteSnapshot: _v_RouteSnapshot,
+  RouteSnapshotCredential: _v_RouteSnapshotCredential,
+  RouteSnapshotTransition: _v_RouteSnapshotTransition,
+  RouteTransitionEndpoint: _v_RouteTransitionEndpoint,
+  SnapshotDocumentKey: _v_SnapshotDocumentKey,
+  SnapshotDocumentReferences: _v_SnapshotDocumentReferences,
+  SnapshotProjectionReferences: _v_SnapshotProjectionReferences,
+  SnapshotRoundThinkingReferences: _v_SnapshotRoundThinkingReferences,
+  SnapshotSharedToolDocuments: _v_SnapshotSharedToolDocuments,
+  SnapshotToolResultReference: _v_SnapshotToolResultReference,
+  SnapshotTurnProjectionReferences: _v_SnapshotTurnProjectionReferences,
+  SyncHeartbeat: _v_SyncHeartbeat,
+  SyncResetRequired: _v_SyncResetRequired,
+  ThreadScope: _v_ThreadScope,
+  ToolEffectInspectionOutcome: _v_ToolEffectInspectionOutcome,
+  ToolEffectInspectionReason: _v_ToolEffectInspectionReason,
+  ToolEffectInspectionReference: _v_ToolEffectInspectionReference,
+  ToolExecutionEffect: _v_ToolExecutionEffect,
+  ToolResultEvidence: _v_ToolResultEvidence,
+  TurnActivityEntry: _v_TurnActivityEntry,
+  TurnActivityTimeline: _v_TurnActivityTimeline,
+  TurnActor: _v_TurnActor,
+  TurnBrainDispatch: _v_TurnBrainDispatch,
+  TurnChannelOrigin: _v_TurnChannelOrigin,
+  TurnClientPerceptionObservation: _v_TurnClientPerceptionObservation,
+  TurnCommandResponse: _v_TurnCommandResponse,
+  TurnCompaction: _v_TurnCompaction,
+  TurnContentSegment: _v_TurnContentSegment,
+  TurnContextSnapshot: _v_TurnContextSnapshot,
+  TurnContinuation: _v_TurnContinuation,
+  TurnConversationReference: _v_TurnConversationReference,
+  TurnDocumentAttachment: _v_TurnDocumentAttachment,
+  TurnEvidenceLedger: _v_TurnEvidenceLedger,
+  TurnEvidenceMedia: _v_TurnEvidenceMedia,
+  TurnEvidenceSource: _v_TurnEvidenceSource,
+  TurnFileChange: _v_TurnFileChange,
+  TurnFileChangesBlock: _v_TurnFileChangesBlock,
+  TurnForwardedFrom: _v_TurnForwardedFrom,
+  TurnImageAttachment: _v_TurnImageAttachment,
+  TurnImageGeneration: _v_TurnImageGeneration,
+  TurnImageGenerationResult: _v_TurnImageGenerationResult,
+  TurnInjectionPreview: _v_TurnInjectionPreview,
+  TurnLastRoundUsage: _v_TurnLastRoundUsage,
+  TurnMediaAttachment: _v_TurnMediaAttachment,
+  TurnMessageInjection: _v_TurnMessageInjection,
+  TurnModelRoute: _v_TurnModelRoute,
+  TurnMutationResponse: _v_TurnMutationResponse,
+  TurnOrchestration: _v_TurnOrchestration,
+  TurnOrigin: _v_TurnOrigin,
+  TurnOutcome: _v_TurnOutcome,
+  TurnPlanExecution: _v_TurnPlanExecution,
+  TurnProjection: _v_TurnProjection,
+  TurnProjectionChange: _v_TurnProjectionChange,
+  TurnProposedPlan: _v_TurnProposedPlan,
+  TurnProvenance: _v_TurnProvenance,
+  TurnReasoningResolution: _v_TurnReasoningResolution,
+  TurnRecord: _v_TurnRecord,
+  TurnResumeOperation: _v_TurnResumeOperation,
+  TurnResumeOption: _v_TurnResumeOption,
+  TurnRetryReceipt: _v_TurnRetryReceipt,
+  TurnRolledBackEntry: _v_TurnRolledBackEntry,
+  TurnRuntimeStateChange: _v_TurnRuntimeStateChange,
+  TurnSettlement: _v_TurnSettlement,
+  TurnStallInjection: _v_TurnStallInjection,
+  TurnStatus: _v_TurnStatus,
+  TurnSteerAuthor: _v_TurnSteerAuthor,
+  TurnSystemNoteSegment: _v_TurnSystemNoteSegment,
+  TurnTerminationEvidence: _v_TurnTerminationEvidence,
+  TurnTextSegment: _v_TurnTextSegment,
+  TurnThinkingSegment: _v_TurnThinkingSegment,
+  TurnThreadSnapshot: _v_TurnThreadSnapshot,
+  TurnTimingGap: _v_TurnTimingGap,
+  TurnTimingOverBudgetSpan: _v_TurnTimingOverBudgetSpan,
+  TurnTimingSpan: _v_TurnTimingSpan,
+  TurnTimingStatusEntry: _v_TurnTimingStatusEntry,
+  TurnTimingSummary: _v_TurnTimingSummary,
+  TurnTimingTrace: _v_TurnTimingTrace,
+  TurnToolDisplayMetadata: _v_TurnToolDisplayMetadata,
+  TurnToolRejection: _v_TurnToolRejection,
+  TurnToolResult: _v_TurnToolResult,
+  TurnToolRound: _v_TurnToolRound,
+  TurnToolUseSegment: _v_TurnToolUseSegment,
+  TurnTranslation: _v_TurnTranslation,
+  TurnVideoAttachment: _v_TurnVideoAttachment,
+  UpdateTurnRequest: _v_UpdateTurnRequest,
+  UsageRecoveryBudget: _v_UsageRecoveryBudget,
+};
 
 export class ConversationSyncContractError extends Error {
   readonly schemaName: string;
@@ -8545,13 +2465,18 @@ export class ConversationSyncContractError extends Error {
   }
 }
 
-export function assertConversationSyncSchema<T>(schemaName: string, value: unknown): T {
-  const schema = (CONVERSATION_SYNC_SCHEMAS as Record<string, unknown>)[schemaName];
-  if (!schema) throw new ConversationSyncContractError(schemaName, ['schema is not registered']);
-  if (isValidNode(schema, value)) return value as T;
-  const violations = validateNode(schema, value, '$');
+function _assert<T>(schemaName: string, fn: ValidatorFn, value: unknown): T {
+  if (fn(value, '$')) return value as T;
+  const violations: string[] = [];
+  fn(value, '$', violations);
   if (violations.length) throw new ConversationSyncContractError(schemaName, violations);
   return value as T;
+}
+
+export function assertConversationSyncSchema<T>(schemaName: string, value: unknown): T {
+  const fn = _has.call(_VALIDATORS, schemaName) ? _VALIDATORS[schemaName] : undefined;
+  if (!fn) throw new ConversationSyncContractError(schemaName, ['schema is not registered']);
+  return _assert<T>(schemaName, fn, value);
 }
 
 function snapshotConversationCommand<T>(schemaName: string, value: unknown): T {
@@ -8562,13 +2487,13 @@ function snapshotConversationCommand<T>(schemaName: string, value: unknown): T {
 }
 
 export const decodeConversationSyncSnapshot = (value: unknown): ConversationSyncSnapshot =>
-  assertConversationSyncSchema<ConversationSyncSnapshot>('ConversationSyncSnapshot', value);
+  _assert<ConversationSyncSnapshot>('ConversationSyncSnapshot', _v_ConversationSyncSnapshot, value);
 
 export const decodeConversationSyncEvent = (value: unknown): ConversationSyncEvent =>
-  assertConversationSyncSchema<ConversationSyncEvent>('ConversationSyncEvent', value);
+  _assert<ConversationSyncEvent>('ConversationSyncEvent', _v_ConversationSyncEvent, value);
 
 export const decodeConversationInvalidation = (value: unknown): ConversationInvalidation =>
-  assertConversationSyncSchema<ConversationInvalidation>('ConversationInvalidation', value);
+  _assert<ConversationInvalidation>('ConversationInvalidation', _v_ConversationInvalidation, value);
 
 const RETRYABLE_COMMAND_HTTP_STATUSES = new Set<number>(
   CONVERSATION_SYNC_COMMAND_RETRY_POLICY.httpStatuses,

@@ -3344,7 +3344,7 @@ impl SessionTransport for SqlSession {
         if tofu_contracts::storage_protocol::native_only_storage_operation(operation).is_some() {
             return Ok(refusal(
                 "database_unsupported",
-                "Unified context ledger operations require the native TofuDB authority",
+                "Storage operation requires the native TofuDB authority",
             ));
         }
         let Some(kind) = kind else {
@@ -3535,7 +3535,10 @@ impl SessionTransport for SqlSession {
         let owner_user_id_operation = model_routing
             || operation.starts_with("provider.")
             || operation.starts_with("desktop.egress_agent.")
-            || operation.starts_with("browser.site_observation.");
+            || operation.starts_with("browser.site_observation.")
+            || operation.starts_with("turn.ledger.")
+            || operation.starts_with("turn.compaction.")
+            || matches!(operation, "turn.frame.fold" | "turn.rule_board.mutate");
         let tenant_escaped = automation_kind.is_none()
             && !account_command
             && !scoped_read

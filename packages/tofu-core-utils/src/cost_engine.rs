@@ -65,6 +65,15 @@ const USAGE_NESTED_ALIASES: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "cache_write",
+        &[
+            ("prompt_tokens_details", "cache_write_tokens"),
+            ("prompt_tokens_details", "cache_creation_input_tokens"),
+            ("input_tokens_details", "cache_write_tokens"),
+            ("input_tokens_details", "cache_creation_input_tokens"),
+        ],
+    ),
+    (
         "thinking",
         &[
             ("completion_tokens_details", "reasoning_tokens"),

@@ -15,98 +15,17 @@
 //   the API key that served each round, and the cache-invalidation reason.
 // ═══════════════════════════════════════════════════════════════════
 
-// Known cache-break reason keys stamped by the backend
-// (packages/tofu-tasks/src/cache_tracking.detect_cache_break). The human-readable label
-// for each resolves at render time via t('finishInfo.cb.<key>') so it follows
-// the current UI language (zh/en). Membership in this Set is the "is this a
-// known flag key?" predicate used by _cacheBreakReason. server_side /
-// no_cache_reuse / prefix_mutation carry a descriptive backend value that we
-// render verbatim (translated) instead of a fixed label.
-const _CACHE_BREAK_KEYS = new Set([
-  'system_prompt', 'tools', 'model', 'message_count',
-  'server_side', 'no_cache_reuse', 'prefix_mutation',
-]);
-
-// Verbose Chinese phrase rewrites (_CACHE_CAUSE_PHRASES / _translateCacheCause)
-// live in the lazy cost-popover bundle (ui/finish_info_rich.js) and are passed
-// into _cacheBreakReason(cb, _translateCacheCause) when the popover opens.
-
-// SVG glyph: warning triangle for the cache-invalidation line.
+// Warning triangle glyph for the collapsed cache-invalidation badge.
+// The full cache-break translation table and popover breakdown live in the
+// lazy `cost-popover` bundle (ui/finish_info_rich.js).
 const _CP_WARN_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
 
-/** Render the human-readable cache-break reason for one round, or ''.
- *
- * Display-only: the backend (packages/tofu-tasks/src/cache_tracking) is the single
- * source of truth for the CAUSE. For keys that carry a descriptive value
- * (server_side / no_cache_reuse / prefix_mutation) we render that backend
- * cause VERBATIM (translated word-for-word) and do NOT prepend a fixed
- * Chinese label — a hard label like '服务端缓存失效' used to CONTRADICT a
- * cause string that says eviction is unlikely. Flag-only keys
- * (system_prompt / tools / model / message_count) keep their concrete
- * label since the backend sends no free-form text for them. */
-function _cacheBreakReason(cb, translate) {
-  if (!cb || typeof cb !== 'object') return '';
-  const tx = typeof translate === 'function' ? translate : (s) => String(s || '');
-  const bits = [];
-  const covered = new Set();
-  for (const reason of (Array.isArray(cb.reasons) ? cb.reasons : [])) {
-    if (!reason || typeof reason !== 'object') continue;
-    const detail = typeof reason.detail === 'string' ? reason.detail : '';
-    if (!detail) continue;
-    const evidence = ['wire_verified', 'source_only', 'provider_usage', 'inferred'].includes(reason.evidence)
-      ? reason.evidence : 'inferred';
-    bits.push(escapeHtml(t('finishInfo.reasonEvidence', {
-      detail: tx(detail), evidence: t('finishInfo.evidence.' + evidence),
-    })));
-    covered.add(reason.code);
-  }
-  const _meta = new Set(['prev_read', 'read', 'gap_s', 'cold_gap_s']);
-  const _num = (v) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? String(n) : '';
-  };
-  for (const k of Object.keys(cb)) {
-    const val = cb[k];
-    if (_meta.has(k) || k === 'reasons' || covered.has(k)) continue;
-    if (k === 'server_side' || k === 'no_cache_reuse' || k === 'prefix_mutation') {
-      if (val) bits.push(escapeHtml(tx(val)));
-    } else if (k === 'turn_boundary_rebill') {
-      if (cb.prev_read !== undefined && cb.read !== undefined) {
-        bits.push(t('finishInfo.cb.turnBoundaryRebill', {
-          prev: _num(cb.prev_read), read: _num(cb.read), gap: _num(cb.gap_s),
-        }));
-      } else if (val) {
-        bits.push(escapeHtml(tx(val)));
-      }
-    } else if (k === 'cache_write_unsettled') {
-      if (cb.cold_gap_s !== undefined) {
-        bits.push(t('finishInfo.cb.cacheWriteUnsettled', {
-          coldGap: _num(cb.cold_gap_s), gap: _num(cb.gap_s),
-        }));
-      } else if (val) {
-        bits.push(escapeHtml(tx(val)));
-      }
-    } else if (k === 'codex_cache' && val && typeof val === 'object') {
-      if (val.status === 'implicit_breakpoint_fallback') {
-        const _drop = Number(val.drop_tokens) || 0;
-        bits.push(t('finishInfo.cb.codexCacheFallback', { drop: String(_drop) }));
-      } else {
-        bits.push(t('finishInfo.cb.codexCacheMiss'));
-      }
-    } else if (k === 'model' || k === 'message_count') {
-      bits.push(t('finishInfo.cbWithVal', { label: t('finishInfo.cb.' + k), val: escapeHtml(String(val)) }));
-    } else if (k === 'tools' && typeof val === 'string' && val.includes('changed:')) {
-      bits.push(`${t('finishInfo.cb.tools')}: ${escapeHtml(val.replace('changed:', '').trim())}`);
-    } else if (_CACHE_BREAK_KEYS.has(k)) {
-      bits.push(t('finishInfo.cb.' + k));
-    } else if (typeof val === 'string' && val) {
-      bits.push(escapeHtml(tx(val)));
-    }
-  }
-  return bits.join(t('finishInfo.listSep'));
-}
+/**
+ * Build the inner HTML of the cost popover for one assistant message.
+ * Returns an HTML string (already escaped where needed).
+ */
 
-/* ── cost-popover family + popover-only helpers (_cacheBreakState / _cacheBreakCulprits / _CP_KEY_SVG) live in ui/finish_info_rich.js (lazy ESM bundle). ── */
+/* ── cost-popover family MOVED to ui/finish_info_rich.js (the migrated lazy-module graph, Epic-E  sub-8, 2026-08-01) — the popover builds lazily on first open from the _costCtxByMsg stash; _toggleCostPopover is a feature-bridge entry point. ── */
 
 
 // ── Scroll branch panel to bottom ──
@@ -599,11 +518,14 @@ function renderFinishInfo(msg, turnId) {
       let breakHtml = "";
       const _brokenRounds = rounds.filter(rd => rd.cacheBreak);
       if (_brokenRounds.length) {
-        const _reasons = _brokenRounds
-          .map(rd => _cacheBreakReason(rd.cacheBreak)).filter(Boolean);
-        // Only assert a cause when the backend actually supplied one. If
-        // every broken round came back with an empty reason, state the
-        // round count plainly instead of inventing '未复用缓存'.
+        const _fmtReason = typeof runtimeScope._cacheBreakReason === 'function'
+          ? runtimeScope._cacheBreakReason : null;
+        const _reasons = _fmtReason
+          ? _brokenRounds.map(rd => _fmtReason(rd.cacheBreak)).filter(Boolean)
+          : [];
+        // Only assert a cause when the backend actually supplied one (and the
+        // lazy cost-popover breakdown dictionary is already loaded). Otherwise
+        // state the round count plainly and show full detail on click.
         const _tip = _reasons.length
           ? t('finishInfo.cacheBreakSummary', { n: _brokenRounds.length, reasons: _reasons.join(t('finishInfo.listSepSemi')) })
           : t('finishInfo.cacheBreakSummaryPlain', { n: _brokenRounds.length });

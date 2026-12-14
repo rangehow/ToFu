@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "packages/tofu-agent-runtime",
+    "packages/tofu-api-contracts",
     "packages/tofu-browser",
     "packages/tofu-business-domains",
     "packages/tofu-bytes-util",

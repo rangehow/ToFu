@@ -4,8 +4,9 @@
 //! Messages, Google Gemini, DeepSeek, Kimi, MiniMax, Qwen, and external
 //! runtimes via the single `tofu_core_utils::{cost_engine, pricing}` authority,
 //! emits contracted `round_usage` event payloads, and tracks cumulative Turn
-//! totals, `apiRounds`, `lastRoundUsage`, and settled `cost` persisted into
-//! the Turn projection and terminal settlement.
+//! totals (with `"SUMMARY"` compaction usage separated into `compactionUsage`),
+//! `apiRounds`, `lastRoundUsage`, and settled `cost` persisted into the Turn
+//! projection and terminal settlement.
 
 #![forbid(unsafe_code)]
 
@@ -15,7 +16,63 @@ use serde_json::{json, Map, Value};
 use tofu_core_utils::cost_engine::{
     fold_stored_quotes, normalize_usage, py_round, split_input_tokens,
 };
-use tofu_core_utils::pricing::{compute_model_cost, default_pricing_data};
+use tofu_core_utils::pricing::{compute_model_cost, default_pricing_data, lookup_pricing};
+
+/// Per-1M-token USD pricing table entry (`input`, `output`, `cache_read`, `cache_write`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    pub cache_read_per_million: f64,
+    pub cache_write_per_million: f64,
+}
+
+impl ModelPricing {
+    pub const ZERO: Self = Self {
+        input_per_million: 0.0,
+        output_per_million: 0.0,
+        cache_read_per_million: 0.0,
+        cache_write_per_million: 0.0,
+    };
+
+    /// Resolve USD per-1M-token pricing from the single authoritative pricing table.
+    pub fn for_model(model: &str) -> Self {
+        lookup_model_pricing(model, None).unwrap_or(Self::ZERO)
+    }
+
+    /// Resolve USD per-1M-token pricing at a specific prompt size (honoring >272K / >200K tiers).
+    pub fn for_model_with_prompt_tokens(model: &str, prompt_tokens: u64) -> Self {
+        lookup_model_pricing(model, Some(prompt_tokens)).unwrap_or(Self::ZERO)
+    }
+}
+
+/// Lookup USD per-1M-token pricing for `model` from the single authoritative
+/// `tofu_core_utils::pricing` catalog.
+/// Returns `None` when the model is not in the catalog.
+pub fn lookup_model_pricing(model: &str, total_prompt_tokens: Option<u64>) -> Option<ModelPricing> {
+    let prompt_i64 = total_prompt_tokens
+        .and_then(|v| i64::try_from(v).ok())
+        .unwrap_or(0);
+    let selected = lookup_pricing(model, None, prompt_i64, now_unix_secs())?;
+    let input = selected.get("input").and_then(Value::as_f64)?.max(0.0);
+    let output = selected.get("output").and_then(Value::as_f64)?.max(0.0);
+    let cr_mul = selected
+        .get("cacheReadMul")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.1)
+        .max(0.0);
+    let cw_mul = selected
+        .get("cacheWriteMul")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .max(0.0);
+    Some(ModelPricing {
+        input_per_million: input,
+        output_per_million: output,
+        cache_read_per_million: input * cr_mul,
+        cache_write_per_million: input * cw_mul,
+    })
+}
 
 /// Normalized token counts extracted from one provider round's usage object.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -98,6 +155,20 @@ pub fn extract_usage_counts(usage: &Value) -> RoundTokenCounts {
     }
 }
 
+/// Compute exact estimated USD cost for one raw provider usage payload via
+/// the single `tofu_core_utils::pricing` authority, honoring Anthropic 5m vs 1h
+/// cache writes, >272K/>200K context tiers, Responses details, and Gemini usage.
+pub fn estimate_raw_usage_cost_usd(model: &str, raw_usage: &Value) -> f64 {
+    let Some(usage_map) = raw_usage.as_object() else {
+        return 0.0;
+    };
+    let pdata = default_pricing_data();
+    compute_model_cost(usage_map, model, None, &pdata, now_unix_secs(), false)
+        .and_then(|c| c.get("costUsd").and_then(Value::as_f64))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
 /// Compute authoritative USD cost for one round from normalized counts and
 /// model pricing via `tofu_core_utils::pricing`.
 pub fn estimate_round_cost_usd(model: &str, counts: RoundTokenCounts) -> f64 {
@@ -122,6 +193,47 @@ pub fn estimate_round_cost_usd(model: &str, counts: RoundTokenCounts) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Separate cumulative usage & cost accumulator for `"SUMMARY"` compaction rounds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompactionUsageTotals {
+    pub rounds: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub thinking_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+impl CompactionUsageTotals {
+    pub fn record(&mut self, counts: RoundTokenCounts, round_cost: f64) {
+        self.rounds = self.rounds.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(counts.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(counts.output_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(counts.cache_read_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(counts.cache_write_tokens);
+        self.thinking_tokens = self.thinking_tokens.saturating_add(counts.thinking_tokens);
+        self.estimated_cost_usd = py_round(self.estimated_cost_usd + round_cost, 6);
+    }
+
+    pub fn to_projection_json(&self) -> Value {
+        json!({
+            "rounds": self.rounds,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "totalTokens": self.input_tokens.saturating_add(self.output_tokens),
+            "cacheReadTokens": self.cache_read_tokens,
+            "cacheWriteTokens": self.cache_write_tokens,
+            "thinkingTokens": self.thinking_tokens,
+            "estimatedCostUsd": self.estimated_cost_usd,
+        })
+    }
+}
+
 /// Cumulative usage, per-round ledger, and authoritative cost accumulator for
 /// one Turn attempt.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -139,9 +251,17 @@ pub struct TurnUsageTotals {
     pub last_model: Option<String>,
     pub last_provider_id: Option<String>,
     pub estimated: bool,
+    /// Separate accumulator for `"SUMMARY"` compaction rounds so compaction
+    /// spend is metered without distorting main turn prompt/round counters.
+    pub compaction: CompactionUsageTotals,
 }
 
 impl TurnUsageTotals {
+    /// Whether either main rounds or compaction rounds have recorded usage.
+    pub fn has_any_rounds(&self) -> bool {
+        self.rounds > 0 || self.compaction.rounds > 0
+    }
+
     /// Record one accepted model round and return the contracted `round_usage`
     /// event payload (`tofu_contracts::generated_events_v1::RoundUsageEvent`).
     pub fn record_round(
@@ -268,6 +388,9 @@ impl TurnUsageTotals {
             .saturating_add(counts.cache_write_tokens);
         self.thinking_tokens = self.thinking_tokens.saturating_add(counts.thinking_tokens);
         self.estimated_cost_usd = py_round(self.estimated_cost_usd + round_cost_usd, 6);
+        if tag.eq_ignore_ascii_case("SUMMARY") {
+            self.compaction.record(counts, round_cost_usd);
+        }
 
         usage_map.insert("estimated_cost_usd".into(), json!(round_cost_usd));
 
@@ -440,6 +563,12 @@ impl TurnUsageTotals {
         if self.llm_elapsed_ms > 0 {
             obj.insert("stream_elapsed_ms".into(), json!(self.llm_elapsed_ms));
         }
+        if self.compaction.rounds > 0 {
+            obj.insert(
+                "compactionUsage".into(),
+                self.compaction.to_projection_json(),
+            );
+        }
         Value::Object(obj)
     }
 }
@@ -559,5 +688,100 @@ mod tests {
             json!("gpt-5.6-sol")
         );
         assert_eq!(tracker.api_rounds[1]["kind"], json!("compaction"));
+    }
+
+    #[test]
+    fn prices_anthropic_1h_cache_writes_and_gt_272k_tiers_and_responses_details() {
+        // Anthropic 5m vs 1h cache write billing via tofu_core_utils::cost_engine
+        let usage_5m = json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 1_000_000,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 1_000_000,
+                "ephemeral_1h_input_tokens": 0
+            }
+        });
+        let usage_1h = json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 1_000_000,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 1_000_000
+            }
+        });
+        let cost_5m = estimate_raw_usage_cost_usd("claude-sonnet-4", &usage_5m);
+        let cost_1h = estimate_raw_usage_cost_usd("claude-sonnet-4", &usage_1h);
+        assert!(
+            (cost_5m - 3.75).abs() < 1e-6,
+            "expected $3.75, got {cost_5m}"
+        );
+        assert!(
+            (cost_1h - 6.0).abs() < 1e-6,
+            "expected $6.00, got {cost_1h}"
+        );
+
+        // >272K context tier on gpt-5.5 ($5/$30 <= 272K, $10/$45 > 272K)
+        let small_tier = estimate_raw_usage_cost_usd(
+            "gpt-5.5",
+            &json!({"prompt_tokens": 100_000, "completion_tokens": 0}),
+        );
+        let large_tier = estimate_raw_usage_cost_usd(
+            "gpt-5.5",
+            &json!({"prompt_tokens": 300_000, "completion_tokens": 0}),
+        );
+        assert!((small_tier - 0.5).abs() < 1e-6, "small={small_tier}");
+        assert!((large_tier - 3.0).abs() < 1e-6, "large={large_tier}");
+
+        // OpenAI Responses nested details + prompt_tokens_details.cache_write_tokens
+        let counts = extract_usage_counts(&json!({
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "input_tokens_details": {"cached_tokens": 800},
+            "prompt_tokens_details": {"cache_write_tokens": 150},
+            "output_tokens_details": {"reasoning_tokens": 90}
+        }));
+        assert_eq!(counts.input_tokens, 1200);
+        assert_eq!(counts.output_tokens, 300);
+        assert_eq!(counts.cache_read_tokens, 800);
+        assert_eq!(counts.cache_write_tokens, 150);
+        assert_eq!(counts.thinking_tokens, 90);
+    }
+
+    #[test]
+    fn splits_summary_compaction_usage_from_main_turn_totals() {
+        let mut tracker = TurnUsageTotals::default();
+        tracker.record_round(
+            1,
+            "claude-sonnet-4",
+            "R1",
+            &json!({"prompt_tokens": 2000, "completion_tokens": 400}),
+        );
+        tracker.record_round(
+            1,
+            "deepseek-v4.1-flash",
+            "SUMMARY",
+            &json!({
+                "prompt_tokens": 8000,
+                "completion_tokens": 500,
+                "prompt_cache_hit_tokens": 2000,
+            }),
+        );
+        assert_eq!(tracker.rounds, 2);
+        assert_eq!(tracker.input_tokens, 10_000);
+        assert_eq!(tracker.output_tokens, 900);
+        assert_eq!(tracker.compaction.rounds, 1);
+        assert_eq!(tracker.compaction.input_tokens, 8000);
+        assert_eq!(tracker.compaction.output_tokens, 500);
+        assert_eq!(tracker.compaction.cache_read_tokens, 2000);
+        assert!(tracker.compaction.estimated_cost_usd > 0.0);
+
+        let proj = tracker.to_projection_json();
+        assert_eq!(proj["rounds"], 2);
+        assert_eq!(proj["totalTokens"], 10_900);
+        assert_eq!(proj["compactionUsage"]["rounds"], 1);
+        assert_eq!(proj["compactionUsage"]["inputTokens"], 8000);
+        assert_eq!(proj["compactionUsage"]["cacheReadTokens"], 2000);
     }
 }

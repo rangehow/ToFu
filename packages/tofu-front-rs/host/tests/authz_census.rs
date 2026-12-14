@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tofu_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
+use tofu_api_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::auth_mode::AuthMode;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};

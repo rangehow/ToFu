@@ -2446,6 +2446,31 @@
                   "isError": false
                 }
               ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-execute-json-batch-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
+              "usage": {
+                "rounds": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "thinkingTokens": 0,
+                "estimatedCostUsd": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "model": "golden-model",
               "segments": [
                 {
                   "type": "thinking",
@@ -2544,32 +2569,7 @@
                   "deliverable": true,
                   "terminal": true
                 }
-              ],
-              "usage": {
-                "rounds": 0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "totalTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "thinkingTokens": 0,
-                "estimatedCostUsd": 0.0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0
-              },
-              "model": "golden-model",
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-execute-json-batch-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              ]
             }
           }
         ],
@@ -2781,6 +2781,45 @@
                 "isError": false
               }
             ],
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-execute-json-batch-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
+              }
+            },
+            "usage": {
+              "rounds": 0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "totalTokens": 0,
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "thinkingTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0
+            },
+            "model": "golden-model",
             "segments": [
               {
                 "type": "thinking",
@@ -2879,46 +2918,7 @@
                 "deliverable": true,
                 "terminal": true
               }
-            ],
-            "usage": {
-              "rounds": 0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "totalTokens": 0,
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "thinkingTokens": 0,
-              "estimatedCostUsd": 0.0,
-              "prompt_tokens": 0,
-              "completion_tokens": 0,
-              "total_tokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0
-            },
-            "model": "golden-model",
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-execute-json-batch-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
-              }
-            }
+            ]
           }
         }
       },
@@ -6056,6 +6056,31 @@
                   "isError": false
                 }
               ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-execute-js-ptc-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
+              "usage": {
+                "rounds": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "thinkingTokens": 0,
+                "estimatedCostUsd": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "model": "golden-model",
               "segments": [
                 {
                   "type": "thinking",
@@ -6154,32 +6179,7 @@
                   "deliverable": true,
                   "terminal": true
                 }
-              ],
-              "usage": {
-                "rounds": 0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "totalTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "thinkingTokens": 0,
-                "estimatedCostUsd": 0.0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0
-              },
-              "model": "golden-model",
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-execute-js-ptc-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              ]
             }
           }
         ],
@@ -6489,6 +6489,45 @@
                 "isError": false
               }
             ],
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-execute-js-ptc-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
+              }
+            },
+            "usage": {
+              "rounds": 0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "totalTokens": 0,
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "thinkingTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0
+            },
+            "model": "golden-model",
             "segments": [
               {
                 "type": "thinking",
@@ -6587,46 +6626,7 @@
                 "deliverable": true,
                 "terminal": true
               }
-            ],
-            "usage": {
-              "rounds": 0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "totalTokens": 0,
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "thinkingTokens": 0,
-              "estimatedCostUsd": 0.0,
-              "prompt_tokens": 0,
-              "completion_tokens": 0,
-              "total_tokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0
-            },
-            "model": "golden-model",
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-execute-js-ptc-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
-              }
-            }
+            ]
           }
         }
       },
@@ -7678,7 +7678,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 17.225439
+                            "score": 17.81398
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7687,7 +7687,7 @@
                             "namespace": "git",
                             "snippet": "Show git status for the workspace.",
                             "arguments": [],
-                            "score": 17.165164
+                            "score": 17.749285
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7702,7 +7702,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 17.106263
+                            "score": 17.686013
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7717,7 +7717,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.297543
+                            "score": 4.800044
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7737,7 +7737,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.138662
+                            "score": 4.628057
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7832,7 +7832,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.119695
+                            "score": 4.616742
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7892,7 +7892,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 4.009021
+                            "score": 4.493262
                           },
                           {
                             "type": "tool_catalog_match",
@@ -7917,7 +7917,7 @@
                                 "required": false
                               }
                             ],
-                            "score": 3.99111
+                            "score": 4.46797
                           }
                         ]
                       },
@@ -8036,7 +8036,7 @@
                           2,
                           "toolContent"
                         ],
-                        "value": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.225439,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.165164,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.106263,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.297543,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.138662,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.119695,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.009021,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":3.99111,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}"
+                        "value": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.81398,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.749285,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.686013,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.800044,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.628057,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.616742,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.493262,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.46797,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}"
                       },
                       {
                         "op": "set",
@@ -8061,7 +8061,7 @@
                           "input": "{\"query\":\"git\"}",
                           "llmRound": 0,
                           "result": {
-                            "content": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.225439,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.165164,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.106263,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.297543,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.138662,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.119695,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.009021,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":3.99111,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
+                            "content": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.81398,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.749285,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.686013,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.800044,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.628057,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.616742,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.493262,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.46797,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
                             "status": "done"
                           },
                           "roundNum": 3,
@@ -8759,7 +8759,7 @@
                           "required": false
                         }
                       ],
-                      "score": 17.225439
+                      "score": 17.81398
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8768,7 +8768,7 @@
                       "namespace": "git",
                       "snippet": "Show git status for the workspace.",
                       "arguments": [],
-                      "score": 17.165164
+                      "score": 17.749285
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8783,7 +8783,7 @@
                           "required": false
                         }
                       ],
-                      "score": 17.106263
+                      "score": 17.686013
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8798,7 +8798,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.297543
+                      "score": 4.800044
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8818,7 +8818,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.138662
+                      "score": 4.628057
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8913,7 +8913,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.119695
+                      "score": 4.616742
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8973,7 +8973,7 @@
                           "required": false
                         }
                       ],
-                      "score": 4.009021
+                      "score": 4.493262
                     },
                     {
                       "type": "tool_catalog_match",
@@ -8998,14 +8998,14 @@
                           "required": false
                         }
                       ],
-                      "score": 3.99111
+                      "score": 4.46797
                     }
                   ],
                   "tEnd": 1700000000000,
                   "toolSearchTotal": 9,
                   "toolSearchFailOpen": false,
                   "toolSearchNextCursor": "OA",
-                  "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.225439,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.165164,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.106263,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.297543,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.138662,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.119695,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.009021,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":3.99111,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
+                  "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.81398,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.749285,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.686013,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.800044,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.628057,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.616742,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.493262,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.46797,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
                   "isError": false
                 },
                 {
@@ -9035,6 +9035,31 @@
                   "isError": false
                 }
               ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-direct-readonly-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
+              "usage": {
+                "rounds": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "thinkingTokens": 0,
+                "estimatedCostUsd": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "model": "golden-model",
               "segments": [
                 {
                   "type": "thinking",
@@ -9120,32 +9145,7 @@
                   "deliverable": true,
                   "terminal": true
                 }
-              ],
-              "usage": {
-                "rounds": 0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "totalTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "thinkingTokens": 0,
-                "estimatedCostUsd": 0.0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0
-              },
-              "model": "golden-model",
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-direct-readonly-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              ]
             }
           }
         ],
@@ -9286,7 +9286,7 @@
                         "required": false
                       }
                     ],
-                    "score": 17.225439
+                    "score": 17.81398
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9295,7 +9295,7 @@
                     "namespace": "git",
                     "snippet": "Show git status for the workspace.",
                     "arguments": [],
-                    "score": 17.165164
+                    "score": 17.749285
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9310,7 +9310,7 @@
                         "required": false
                       }
                     ],
-                    "score": 17.106263
+                    "score": 17.686013
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9325,7 +9325,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.297543
+                    "score": 4.800044
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9345,7 +9345,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.138662
+                    "score": 4.628057
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9440,7 +9440,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.119695
+                    "score": 4.616742
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9500,7 +9500,7 @@
                         "required": false
                       }
                     ],
-                    "score": 4.009021
+                    "score": 4.493262
                   },
                   {
                     "type": "tool_catalog_match",
@@ -9525,14 +9525,14 @@
                         "required": false
                       }
                     ],
-                    "score": 3.99111
+                    "score": 4.46797
                   }
                 ],
                 "tEnd": 1700000000000,
                 "toolSearchTotal": 9,
                 "toolSearchFailOpen": false,
                 "toolSearchNextCursor": "OA",
-                "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.225439,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.165164,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.106263,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.297543,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.138662,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.119695,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.009021,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":3.99111,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
+                "toolContent": "{\"status\":\"ok\",\"query\":\"git\",\"namespace\":null,\"items\":[{\"name\":\"git_log\",\"namespace\":\"git\",\"summary\":\"Show recent git commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"score\":17.81398,\"detail_level\":\"compact\"},{\"name\":\"git_status\",\"namespace\":\"git\",\"summary\":\"Show git status for the workspace.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{}},\"score\":17.749285,\"detail_level\":\"compact\"},{\"name\":\"git_diff\",\"namespace\":\"git\",\"summary\":\"Show git diff (or staged diff when staged=true).\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"staged\":{\"type\":\"boolean\"}}},\"score\":17.686013,\"detail_level\":\"compact\"},{\"name\":\"integration_checkpoint\",\"namespace\":\"core\",\"summary\":\"Commit a verified checkpoint in a delegated Worker git worktree.\",\"arguments_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"note\":{\"type\":\"string\"}}},\"score\":4.800044,\"detail_level\":\"compact\"},{\"name\":\"repair_project\",\"namespace\":\"project\",\"summary\":\"Inspect and repair project coordination bindings or prune stale git worktrees.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"project_path\":{\"type\":\"string\"},\"prune_worktrees\":{\"type\":\"boolean\"}}},\"score\":4.628057,\"detail_level\":\"compact\"},{\"name\":\"delegate_project_work\",\"namespace\":\"project\",\"summary\":\"Delegate a task to an autonomous Worker (TaskWorkerL2) in an isolated git worktree/workspace with full shell, file, git, and charter-granted resource tools.\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"objective\"],\"properties\":{\"objective\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project_path\":{\"type\":\"string\"},\"acceptance_criteria\":{\"type\":\"string\"},\"context\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"standard\"]},\"work_class\":{\"type\":\"string\",\"enum\":[\"bulk_free\",\"standard_coding\",\"deep_reasoning\",\"independent_review\",\"local_private\"]},\"resource_hints\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"model\":{\"type\":\"string\"},\"runtime\":{\"type\":\"string\",\"enum\":[\"opencode_acp\",\"codex_app_server\",\"claude_code\"]},\"use_worktree\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"dependencies\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"board_task_keys\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"idempotency_key\":{\"type\":\"string\"},\"review\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"reviewers\"],\"properties\":{\"reviewers\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"role\"],\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"correctness\",\"overclaim\",\"references\",\"custom\"]},\"focus\":{\"type\":\"string\",\"maxLength\":2048}}}},\"subject\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":65536}}}}},\"score\":4.616742,\"detail_level\":\"compact\"},{\"name\":\"router_project\",\"namespace\":\"project\",\"summary\":\"Manage projects (list, get, create with optional git init, register, update_defaults, configure_router, pause, resume, archive).\",\"arguments_schema\":{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"get\",\"create\",\"register\",\"update_defaults\",\"configure_router\",\"pause\",\"resume\",\"archive\"]},\"project_path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"init_git\":{\"type\":\"boolean\"},\"model\":{\"type\":\"string\"},\"worker_model\":{\"type\":\"string\"},\"fast_worker_model\":{\"type\":\"string\"},\"reviewer_model\":{\"type\":\"string\"},\"worker_thinking_depth\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"}}},\"score\":4.493262,\"detail_level\":\"compact\"},{\"name\":\"get_project_assignment\",\"namespace\":\"project\",\"summary\":\"Inspect one delegated Worker assignment, output summary, and optional git diff/commits.\",\"arguments_schema\":{\"type\":\"object\",\"properties\":{\"assignment_id\":{\"type\":\"string\"},\"worker_conversation_id\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"}}},\"score\":4.46797,\"detail_level\":\"compact\"}],\"execute_with\":\"execute\",\"next_cursor\":\"OA\",\"total\":9,\"notice\":\"Call execute with the exact retrieved name and arguments matching arguments_schema, using a JSON calls batch.\",\"items_returned\":8}",
                 "isError": false
               },
               {
@@ -9562,6 +9562,45 @@
                 "isError": false
               }
             ],
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-direct-readonly-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
+              }
+            },
+            "usage": {
+              "rounds": 0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "totalTokens": 0,
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "thinkingTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0
+            },
+            "model": "golden-model",
             "segments": [
               {
                 "type": "thinking",
@@ -9647,46 +9686,7 @@
                 "deliverable": true,
                 "terminal": true
               }
-            ],
-            "usage": {
-              "rounds": 0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "totalTokens": 0,
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "thinkingTokens": 0,
-              "estimatedCostUsd": 0.0,
-              "prompt_tokens": 0,
-              "completion_tokens": 0,
-              "total_tokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0
-            },
-            "model": "golden-model",
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-direct-readonly-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
-              }
-            }
+            ]
           }
         }
       },
@@ -12225,6 +12225,53 @@
                   "isError": false
                 }
               ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-direct-mutating-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
+              "usage": {
+                "rounds": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "thinkingTokens": 0,
+                "estimatedCostUsd": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "model": "golden-model",
+              "fileChanges": {
+                "blockId": "file-changes",
+                "taskId": "golden-task:att-direct-mutating-1",
+                "count": 2,
+                "state": "applied",
+                "undoAvailable": false,
+                "truncated": false,
+                "files": [
+                  {
+                    "changeId": "00000000000000000000000000000003",
+                    "path": "artifact.txt",
+                    "rootPath": "/golden/workspace",
+                    "action": "created"
+                  },
+                  {
+                    "changeId": "00000000000000000000000000000002",
+                    "path": "config.txt",
+                    "rootPath": "/golden/workspace",
+                    "action": "written"
+                  }
+                ]
+              },
               "segments": [
                 {
                   "type": "thinking",
@@ -12306,54 +12353,7 @@
                   "deliverable": true,
                   "terminal": true
                 }
-              ],
-              "usage": {
-                "rounds": 0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "totalTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "thinkingTokens": 0,
-                "estimatedCostUsd": 0.0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0
-              },
-              "model": "golden-model",
-              "fileChanges": {
-                "blockId": "file-changes",
-                "taskId": "golden-task:att-direct-mutating-1",
-                "count": 2,
-                "state": "applied",
-                "undoAvailable": false,
-                "truncated": false,
-                "files": [
-                  {
-                    "changeId": "00000000000000000000000000000003",
-                    "path": "artifact.txt",
-                    "rootPath": "/golden/workspace",
-                    "action": "created"
-                  },
-                  {
-                    "changeId": "00000000000000000000000000000002",
-                    "path": "config.txt",
-                    "rootPath": "/golden/workspace",
-                    "action": "written"
-                  }
-                ]
-              },
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-direct-mutating-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              ]
             }
           }
         ],
@@ -12575,6 +12575,67 @@
                 "isError": false
               }
             ],
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-direct-mutating-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
+              }
+            },
+            "usage": {
+              "rounds": 0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "totalTokens": 0,
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "thinkingTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0
+            },
+            "model": "golden-model",
+            "fileChanges": {
+              "blockId": "file-changes",
+              "taskId": "golden-task:att-direct-mutating-1",
+              "count": 2,
+              "state": "applied",
+              "undoAvailable": false,
+              "truncated": false,
+              "files": [
+                {
+                  "changeId": "00000000000000000000000000000003",
+                  "path": "artifact.txt",
+                  "rootPath": "/golden/workspace",
+                  "action": "created"
+                },
+                {
+                  "changeId": "00000000000000000000000000000002",
+                  "path": "config.txt",
+                  "rootPath": "/golden/workspace",
+                  "action": "written"
+                }
+              ]
+            },
             "segments": [
               {
                 "type": "thinking",
@@ -12656,68 +12717,7 @@
                 "deliverable": true,
                 "terminal": true
               }
-            ],
-            "usage": {
-              "rounds": 0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "totalTokens": 0,
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "thinkingTokens": 0,
-              "estimatedCostUsd": 0.0,
-              "prompt_tokens": 0,
-              "completion_tokens": 0,
-              "total_tokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0
-            },
-            "model": "golden-model",
-            "fileChanges": {
-              "blockId": "file-changes",
-              "taskId": "golden-task:att-direct-mutating-1",
-              "count": 2,
-              "state": "applied",
-              "undoAvailable": false,
-              "truncated": false,
-              "files": [
-                {
-                  "changeId": "00000000000000000000000000000003",
-                  "path": "artifact.txt",
-                  "rootPath": "/golden/workspace",
-                  "action": "created"
-                },
-                {
-                  "changeId": "00000000000000000000000000000002",
-                  "path": "config.txt",
-                  "rootPath": "/golden/workspace",
-                  "action": "written"
-                }
-              ]
-            },
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-direct-mutating-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
-              }
-            }
+            ]
           }
         }
       },
@@ -13705,6 +13705,31 @@
                   "isError": false
                 }
               ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-multi-round-parity-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
+              "usage": {
+                "rounds": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "thinkingTokens": 0,
+                "estimatedCostUsd": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "model": "golden-model",
               "segments": [
                 {
                   "type": "thinking",
@@ -13751,32 +13776,7 @@
                   "deliverable": true,
                   "terminal": true
                 }
-              ],
-              "usage": {
-                "rounds": 0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "totalTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "thinkingTokens": 0,
-                "estimatedCostUsd": 0.0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0
-              },
-              "model": "golden-model",
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-multi-round-parity-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              ]
             }
           }
         ],
@@ -13874,6 +13874,45 @@
                 "isError": false
               }
             ],
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-multi-round-parity-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
+              }
+            },
+            "usage": {
+              "rounds": 0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "totalTokens": 0,
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "thinkingTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0
+            },
+            "model": "golden-model",
             "segments": [
               {
                 "type": "thinking",
@@ -13920,46 +13959,7 @@
                 "deliverable": true,
                 "terminal": true
               }
-            ],
-            "usage": {
-              "rounds": 0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "totalTokens": 0,
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "thinkingTokens": 0,
-              "estimatedCostUsd": 0.0,
-              "prompt_tokens": 0,
-              "completion_tokens": 0,
-              "total_tokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0
-            },
-            "model": "golden-model",
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-multi-round-parity-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
-              }
-            }
+            ]
           }
         }
       },
@@ -14084,6 +14084,52 @@
                 "transitions": [],
                 "wire_model_id": "golden-model"
               },
+              "usage": {
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "completion_tokens": 0,
+                "estimatedCostUsd": 0.0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "prompt_tokens": 0,
+                "rounds": 0,
+                "thinkingTokens": 0,
+                "totalTokens": 0,
+                "total_tokens": 0
+              },
+              "thinking": "R2 final thought",
+              "timingTrace": {
+                "clockSource": "server-monotonic",
+                "coverage": "full",
+                "running": false,
+                "tEnd": 1700000000000,
+                "taskId": "golden-task:att-multi-round-parity-1",
+                "totalMs": 0,
+                "version": 1
+              },
+              "toolRounds": [
+                {
+                  "assistantContent": "Checking workspace...",
+                  "attemptId": "att-multi-round-parity-1",
+                  "attentionKind": "routine",
+                  "isError": false,
+                  "llmRound": 0,
+                  "query": "Read status.txt",
+                  "roundNum": 1,
+                  "source": "native_direct",
+                  "status": "done",
+                  "tEnd": 1700000000000,
+                  "tStart": 1700000000000,
+                  "taskId": "golden-task:att-multi-round-parity-1",
+                  "thinking": "R1 thinking",
+                  "toolArgs": "{\"path\":\"status.txt\"}",
+                  "toolCallId": "call-parity-read",
+                  "toolContent": "workspace=healthy\n",
+                  "toolName": "read_file"
+                }
+              ],
               "segments": [
                 {
                   "attemptId": "att-multi-round-parity-1",
@@ -14129,53 +14175,7 @@
                   "text": "All checked.",
                   "type": "text"
                 }
-              ],
-              "thinking": "R2 final thought",
-              "timingTrace": {
-                "clockSource": "server-monotonic",
-                "coverage": "full",
-                "running": false,
-                "tEnd": 1700000000000,
-                "taskId": "golden-task:att-multi-round-parity-1",
-                "totalMs": 0,
-                "version": 1
-              },
-              "toolRounds": [
-                {
-                  "assistantContent": "Checking workspace...",
-                  "attemptId": "att-multi-round-parity-1",
-                  "attentionKind": "routine",
-                  "isError": false,
-                  "llmRound": 0,
-                  "query": "Read status.txt",
-                  "roundNum": 1,
-                  "source": "native_direct",
-                  "status": "done",
-                  "tEnd": 1700000000000,
-                  "tStart": 1700000000000,
-                  "taskId": "golden-task:att-multi-round-parity-1",
-                  "thinking": "R1 thinking",
-                  "toolArgs": "{\"path\":\"status.txt\"}",
-                  "toolCallId": "call-parity-read",
-                  "toolContent": "workspace=healthy\n",
-                  "toolName": "read_file"
-                }
-              ],
-              "usage": {
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0,
-                "completion_tokens": 0,
-                "estimatedCostUsd": 0.0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "prompt_tokens": 0,
-                "rounds": 0,
-                "thinkingTokens": 0,
-                "totalTokens": 0,
-                "total_tokens": 0
-              }
+              ]
             }
           }
         ],
@@ -14274,6 +14274,66 @@
               "transitions": [],
               "wire_model_id": "golden-model"
             },
+            "usage": {
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "completion_tokens": 0,
+              "estimatedCostUsd": 0.0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "prompt_tokens": 0,
+              "rounds": 0,
+              "thinkingTokens": 0,
+              "totalTokens": 0,
+              "total_tokens": 0
+            },
+            "thinking": "R2 final thought",
+            "timingTrace": {
+              "clockSource": "server-monotonic",
+              "coverage": "full",
+              "running": false,
+              "source": "live-projection",
+              "status": "done",
+              "summary": {
+                "approvalWaitMs": 0,
+                "compactionMs": 0,
+                "llmMs": 0,
+                "overBudget": [],
+                "toolMs": 0,
+                "totalMs": 0,
+                "ttftMs": 0,
+                "unattributedMs": 0,
+                "waitMs": 0
+              },
+              "tEnd": 1700000000000,
+              "tStart": 1700000000000,
+              "taskId": "golden-task:att-multi-round-parity-1",
+              "totalMs": 0,
+              "version": 1
+            },
+            "toolRounds": [
+              {
+                "assistantContent": "Checking workspace...",
+                "attemptId": "att-multi-round-parity-1",
+                "attentionKind": "routine",
+                "isError": false,
+                "llmRound": 0,
+                "query": "Read status.txt",
+                "roundNum": 1,
+                "source": "native_direct",
+                "status": "done",
+                "tEnd": 1700000000000,
+                "tStart": 1700000000000,
+                "taskId": "golden-task:att-multi-round-parity-1",
+                "thinking": "R1 thinking",
+                "toolArgs": "{\"path\":\"status.txt\"}",
+                "toolCallId": "call-parity-read",
+                "toolContent": "workspace=healthy\n",
+                "toolName": "read_file"
+              }
+            ],
             "segments": [
               {
                 "attemptId": "att-multi-round-parity-1",
@@ -14322,67 +14382,7 @@
                 "text": "All checked.",
                 "type": "text"
               }
-            ],
-            "thinking": "R2 final thought",
-            "timingTrace": {
-              "clockSource": "server-monotonic",
-              "coverage": "full",
-              "running": false,
-              "source": "live-projection",
-              "status": "done",
-              "summary": {
-                "approvalWaitMs": 0,
-                "compactionMs": 0,
-                "llmMs": 0,
-                "overBudget": [],
-                "toolMs": 0,
-                "totalMs": 0,
-                "ttftMs": 0,
-                "unattributedMs": 0,
-                "waitMs": 0
-              },
-              "tEnd": 1700000000000,
-              "tStart": 1700000000000,
-              "taskId": "golden-task:att-multi-round-parity-1",
-              "totalMs": 0,
-              "version": 1
-            },
-            "toolRounds": [
-              {
-                "assistantContent": "Checking workspace...",
-                "attemptId": "att-multi-round-parity-1",
-                "attentionKind": "routine",
-                "isError": false,
-                "llmRound": 0,
-                "query": "Read status.txt",
-                "roundNum": 1,
-                "source": "native_direct",
-                "status": "done",
-                "tEnd": 1700000000000,
-                "tStart": 1700000000000,
-                "taskId": "golden-task:att-multi-round-parity-1",
-                "thinking": "R1 thinking",
-                "toolArgs": "{\"path\":\"status.txt\"}",
-                "toolCallId": "call-parity-read",
-                "toolContent": "workspace=healthy\n",
-                "toolName": "read_file"
-              }
-            ],
-            "usage": {
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0,
-              "completion_tokens": 0,
-              "estimatedCostUsd": 0.0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "prompt_tokens": 0,
-              "rounds": 0,
-              "thinkingTokens": 0,
-              "totalTokens": 0,
-              "total_tokens": 0
-            }
+            ]
           }
         }
       }
@@ -16083,6 +16083,31 @@
                   "isError": false
                 }
               ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-rejection-legacy-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
+              "usage": {
+                "rounds": 0,
+                "inputTokens": 0,
+                "outputTokens": 0,
+                "totalTokens": 0,
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "thinkingTokens": 0,
+                "estimatedCostUsd": 0.0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+              },
+              "model": "golden-model",
               "segments": [
                 {
                   "type": "thinking",
@@ -16142,32 +16167,7 @@
                   "deliverable": true,
                   "terminal": true
                 }
-              ],
-              "usage": {
-                "rounds": 0,
-                "inputTokens": 0,
-                "outputTokens": 0,
-                "totalTokens": 0,
-                "cacheReadTokens": 0,
-                "cacheWriteTokens": 0,
-                "thinkingTokens": 0,
-                "estimatedCostUsd": 0.0,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0
-              },
-              "model": "golden-model",
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-rejection-legacy-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              ]
             }
           }
         ],
@@ -16294,6 +16294,45 @@
                 "isError": false
               }
             ],
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-rejection-legacy-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
+              }
+            },
+            "usage": {
+              "rounds": 0,
+              "inputTokens": 0,
+              "outputTokens": 0,
+              "totalTokens": 0,
+              "cacheReadTokens": 0,
+              "cacheWriteTokens": 0,
+              "thinkingTokens": 0,
+              "estimatedCostUsd": 0.0,
+              "prompt_tokens": 0,
+              "completion_tokens": 0,
+              "total_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0
+            },
+            "model": "golden-model",
             "segments": [
               {
                 "type": "thinking",
@@ -16353,46 +16392,7 @@
                 "deliverable": true,
                 "terminal": true
               }
-            ],
-            "usage": {
-              "rounds": 0,
-              "inputTokens": 0,
-              "outputTokens": 0,
-              "totalTokens": 0,
-              "cacheReadTokens": 0,
-              "cacheWriteTokens": 0,
-              "thinkingTokens": 0,
-              "estimatedCostUsd": 0.0,
-              "prompt_tokens": 0,
-              "completion_tokens": 0,
-              "total_tokens": 0,
-              "cache_read_tokens": 0,
-              "cache_write_tokens": 0
-            },
-            "model": "golden-model",
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-rejection-legacy-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
-              }
-            }
+            ]
           }
         }
       },
@@ -18199,53 +18199,15 @@
                   "isError": false
                 }
               ],
-              "segments": [
-                {
-                  "type": "thinking",
-                  "text": "Inspect metrics.txt first.",
-                  "blockId": "thinking:attempt-att-telemetry-usage-1:llm-0",
-                  "deliverable": false,
-                  "llmRound": 0,
-                  "attemptId": "att-telemetry-usage-1",
-                  "taskId": "golden-task:att-telemetry-usage-1"
-                },
-                {
-                  "type": "text",
-                  "text": "Reading `metrics.txt` (`x^2 + y^2`).",
-                  "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
-                  "deliverable": false,
-                  "llmRound": 0,
-                  "attemptId": "att-telemetry-usage-1",
-                  "taskId": "golden-task:att-telemetry-usage-1"
-                },
-                {
-                  "type": "tool_use",
-                  "blockId": "tool:call-telemetry-read",
-                  "id": "call-telemetry-read",
-                  "name": "read_file",
-                  "taskId": "golden-task:att-telemetry-usage-1",
-                  "llmRound": 0,
-                  "result": {
-                    "status": "done"
-                  },
-                  "roundNum": 1,
-                  "attemptId": "att-telemetry-usage-1"
-                },
-                {
-                  "type": "thinking",
-                  "blockId": "thinking:terminal",
-                  "text": "Summarize the metric concisely.",
-                  "deliverable": false,
-                  "terminal": true
-                },
-                {
-                  "type": "text",
-                  "blockId": "text:terminal",
-                  "text": "Revenue is 4200.",
-                  "deliverable": true,
-                  "terminal": true
-                }
-              ],
+              "timingTrace": {
+                "version": 1,
+                "taskId": "golden-task:att-telemetry-usage-1",
+                "running": false,
+                "coverage": "full",
+                "clockSource": "server-monotonic",
+                "tEnd": 1700000000000,
+                "totalMs": 0
+              },
               "usage": {
                 "rounds": 2,
                 "inputTokens": 19800,
@@ -18358,15 +18320,53 @@
                 "tokensIn": 10100,
                 "tokensOut": 220
               },
-              "timingTrace": {
-                "version": 1,
-                "taskId": "golden-task:att-telemetry-usage-1",
-                "running": false,
-                "coverage": "full",
-                "clockSource": "server-monotonic",
-                "tEnd": 1700000000000,
-                "totalMs": 0
-              }
+              "segments": [
+                {
+                  "type": "thinking",
+                  "text": "Inspect metrics.txt first.",
+                  "blockId": "thinking:attempt-att-telemetry-usage-1:llm-0",
+                  "deliverable": false,
+                  "llmRound": 0,
+                  "attemptId": "att-telemetry-usage-1",
+                  "taskId": "golden-task:att-telemetry-usage-1"
+                },
+                {
+                  "type": "text",
+                  "text": "Reading `metrics.txt` (`x^2 + y^2`).",
+                  "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
+                  "deliverable": false,
+                  "llmRound": 0,
+                  "attemptId": "att-telemetry-usage-1",
+                  "taskId": "golden-task:att-telemetry-usage-1"
+                },
+                {
+                  "type": "tool_use",
+                  "blockId": "tool:call-telemetry-read",
+                  "id": "call-telemetry-read",
+                  "name": "read_file",
+                  "taskId": "golden-task:att-telemetry-usage-1",
+                  "llmRound": 0,
+                  "result": {
+                    "status": "done"
+                  },
+                  "roundNum": 1,
+                  "attemptId": "att-telemetry-usage-1"
+                },
+                {
+                  "type": "thinking",
+                  "blockId": "thinking:terminal",
+                  "text": "Summarize the metric concisely.",
+                  "deliverable": false,
+                  "terminal": true
+                },
+                {
+                  "type": "text",
+                  "blockId": "text:terminal",
+                  "text": "Revenue is 4200.",
+                  "deliverable": true,
+                  "terminal": true
+                }
+              ]
             }
           }
         ],
@@ -18467,53 +18467,29 @@
                 "isError": false
               }
             ],
-            "segments": [
-              {
-                "type": "thinking",
-                "text": "Inspect metrics.txt first.",
-                "blockId": "thinking:attempt-att-telemetry-usage-1:llm-0",
-                "deliverable": false,
-                "llmRound": 0,
-                "attemptId": "att-telemetry-usage-1",
-                "taskId": "golden-task:att-telemetry-usage-1"
-              },
-              {
-                "type": "text",
-                "text": "Reading `metrics.txt` (`x^2 + y^2`).",
-                "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
-                "deliverable": false,
-                "llmRound": 0,
-                "attemptId": "att-telemetry-usage-1",
-                "taskId": "golden-task:att-telemetry-usage-1"
-              },
-              {
-                "type": "tool_use",
-                "blockId": "tool:call-telemetry-read",
-                "id": "call-telemetry-read",
-                "name": "read_file",
-                "taskId": "golden-task:att-telemetry-usage-1",
-                "llmRound": 0,
-                "result": {
-                  "status": "done"
-                },
-                "roundNum": 1,
-                "attemptId": "att-telemetry-usage-1"
-              },
-              {
-                "type": "thinking",
-                "blockId": "thinking:terminal",
-                "text": "Summarize the metric concisely.",
-                "deliverable": false,
-                "terminal": true
-              },
-              {
-                "type": "text",
-                "blockId": "text:terminal",
-                "text": "Revenue is 4200.",
-                "deliverable": true,
-                "terminal": true
+            "timingTrace": {
+              "version": 1,
+              "taskId": "golden-task:att-telemetry-usage-1",
+              "status": "done",
+              "running": false,
+              "coverage": "full",
+              "clockSource": "server-monotonic",
+              "tStart": 1700000000000,
+              "tEnd": 1700000000000,
+              "totalMs": 0,
+              "source": "live-projection",
+              "summary": {
+                "totalMs": 0,
+                "llmMs": 0,
+                "toolMs": 0,
+                "waitMs": 0,
+                "compactionMs": 0,
+                "approvalWaitMs": 0,
+                "unattributedMs": 0,
+                "ttftMs": 0,
+                "overBudget": []
               }
-            ],
+            },
             "usage": {
               "rounds": 2,
               "inputTokens": 19800,
@@ -18666,29 +18642,53 @@
               "tokensIn": 10100,
               "tokensOut": 220
             },
-            "timingTrace": {
-              "version": 1,
-              "taskId": "golden-task:att-telemetry-usage-1",
-              "status": "done",
-              "running": false,
-              "coverage": "full",
-              "clockSource": "server-monotonic",
-              "tStart": 1700000000000,
-              "tEnd": 1700000000000,
-              "totalMs": 0,
-              "source": "live-projection",
-              "summary": {
-                "totalMs": 0,
-                "llmMs": 0,
-                "toolMs": 0,
-                "waitMs": 0,
-                "compactionMs": 0,
-                "approvalWaitMs": 0,
-                "unattributedMs": 0,
-                "ttftMs": 0,
-                "overBudget": []
+            "segments": [
+              {
+                "type": "thinking",
+                "text": "Inspect metrics.txt first.",
+                "blockId": "thinking:attempt-att-telemetry-usage-1:llm-0",
+                "deliverable": false,
+                "llmRound": 0,
+                "attemptId": "att-telemetry-usage-1",
+                "taskId": "golden-task:att-telemetry-usage-1"
+              },
+              {
+                "type": "text",
+                "text": "Reading `metrics.txt` (`x^2 + y^2`).",
+                "blockId": "text:attempt-att-telemetry-usage-1:llm-0",
+                "deliverable": false,
+                "llmRound": 0,
+                "attemptId": "att-telemetry-usage-1",
+                "taskId": "golden-task:att-telemetry-usage-1"
+              },
+              {
+                "type": "tool_use",
+                "blockId": "tool:call-telemetry-read",
+                "id": "call-telemetry-read",
+                "name": "read_file",
+                "taskId": "golden-task:att-telemetry-usage-1",
+                "llmRound": 0,
+                "result": {
+                  "status": "done"
+                },
+                "roundNum": 1,
+                "attemptId": "att-telemetry-usage-1"
+              },
+              {
+                "type": "thinking",
+                "blockId": "thinking:terminal",
+                "text": "Summarize the metric concisely.",
+                "deliverable": false,
+                "terminal": true
+              },
+              {
+                "type": "text",
+                "blockId": "text:terminal",
+                "text": "Revenue is 4200.",
+                "deliverable": true,
+                "terminal": true
               }
-            }
+            ]
           }
         }
       },
@@ -18804,16 +18804,7 @@
               "content": "",
               "thinking": "",
               "toolRounds": [],
-              "segments": [
-                {
-                  "type": "text",
-                  "blockId": "text:terminal",
-                  "text": "",
-                  "deliverable": true,
-                  "terminal": true,
-                  "resumable": true
-                }
-              ],
+              "usageComplete": false,
               "usage": {
                 "rounds": 1,
                 "inputTokens": 10,
@@ -18905,7 +18896,16 @@
                 "tEnd": 1700000000000,
                 "totalMs": 0
               },
-              "usageComplete": false
+              "segments": [
+                {
+                  "type": "text",
+                  "blockId": "text:terminal",
+                  "text": "",
+                  "deliverable": true,
+                  "terminal": true,
+                  "resumable": true
+                }
+              ]
             }
           }
         ],

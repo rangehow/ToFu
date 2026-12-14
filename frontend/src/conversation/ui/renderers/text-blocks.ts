@@ -6,7 +6,7 @@
  * Dependencies: conversation-sync.generated, conversation-view-model, ports,
  * stable-dom, icons, localized-copy.
  */
-import { renderRichMarkdown, disposeRichMarkdown } from '../../../rich-response/markdown';
+import { disposeRichMarkdownIfLoaded, hasRichResponseFence } from '../../../rich-response/detect';
 import {
   disposeTurnEvidenceIfLoaded,
   evidenceLedgerSignature,
@@ -14,7 +14,45 @@ import {
   isInlineEvidenceCurrentIfLoaded,
   resolveTurnEvidence,
 } from '../../../rich-response/evidence-signature';
-export { disposeRichMarkdown };
+
+type RichMarkdownModule = typeof import('../../../rich-response/markdown');
+let loadedRichMarkdown: RichMarkdownModule | null = null;
+let loadingRichMarkdown: Promise<RichMarkdownModule> | null = null;
+const pendingRichMarkdownMounts = new WeakMap<HTMLElement, () => void>();
+const richMarkdownMountedHosts = new WeakSet<HTMLElement>();
+
+export function disposeRichMarkdown(host: HTMLElement): void {
+  pendingRichMarkdownMounts.delete(host);
+  richMarkdownMountedHosts.delete(host);
+  disposeRichMarkdownIfLoaded(host);
+}
+
+function scheduleLazyRichMarkdown(body: HTMLElement, run: (mod: RichMarkdownModule) => void): void {
+  if (loadedRichMarkdown) {
+    run(loadedRichMarkdown);
+    return;
+  }
+  pendingRichMarkdownMounts.set(body, () => {
+    if (loadedRichMarkdown && body.isConnected) run(loadedRichMarkdown);
+  });
+  if (!loadingRichMarkdown) {
+    const pending = import('../../../rich-response/markdown').then((mod) => {
+      loadedRichMarkdown = mod;
+      return mod;
+    }).catch((error: unknown) => {
+      if (loadingRichMarkdown === pending) loadingRichMarkdown = null;
+      throw error;
+    });
+    loadingRichMarkdown = pending;
+  }
+  void loadingRichMarkdown.then(() => {
+    const latest = pendingRichMarkdownMounts.get(body);
+    if (latest) {
+      pendingRichMarkdownMounts.delete(body);
+      latest();
+    }
+  }).catch(() => undefined);
+}
 
 type EvidencePresenterModule = typeof import('../../../rich-response/evidence-presenter');
 let loadedEvidencePresenter: EvidencePresenterModule | null = null;
@@ -57,6 +95,9 @@ import {
   setStreamingMarkdownHtml,
   setCompletedMarkdownHtml,
   resetManagedHtml,
+  setStableAttribute,
+  setStableData,
+  setStableText,
   preserveDetailsOpen,
   endAnchoredScroller,
   type EndAnchoredScroller,
@@ -79,6 +120,10 @@ import { createButton } from '../../../ui/button';
 import { observeVisibleAnimation } from '../../../ui/visible-animation';
 
 const liveStatusAnimCleanups = new WeakMap<HTMLElement, () => void>();
+
+function setStableClass(node: HTMLElement, className: string): void {
+  if (node.className !== className) node.className = className;
+}
 
 function attachLiveAnimationGuard(host: HTMLElement, target: HTMLElement): void {
   liveStatusAnimCleanups.get(host)?.();
@@ -134,9 +179,9 @@ export function renderTextBlock(
   ports: ClassicConversationRendererPorts,
   turn?: ConversationTurnViewModel,
 ): void {
-  node.className = 'conversation-block conversation-block--text message-body';
-  node.dataset.deliverable = String(block.deliverable);
-  node.dataset.terminal = String(block.terminal);
+  setStableClass(node, 'conversation-block conversation-block--text message-body');
+  setStableData(node, 'deliverable', String(block.deliverable));
+  setStableData(node, 'terminal', String(block.terminal));
   const completion = turn?.source.projection.backgroundCommand;
   if (completion) {
     renderBackgroundCompletion(node, completion, ports);
@@ -148,7 +193,7 @@ export function renderTextBlock(
     }
     const text = textFor(ports, 'bgCommand.freshTurn',
       'Background command finished · submitted as turn input');
-    if (label.textContent !== text) label.textContent = text;
+    setStableText(label, text);
     return;
   }
   let body = directClassChild<HTMLElement>(node, 'md-content');
@@ -161,7 +206,7 @@ export function renderTextBlock(
     // body just to put it back would blur focused code/table controls on replay.
     node.prepend(body);
   }
-  body.className = 'md-content';
+  setStableClass(body, 'md-content');
   if (block.terminal && turn?.source.projection.translation?.skippedReason === 'coordinator_idle_wait') {
     const status = node.ownerDocument.createElement('p');
     status.className = 'conversation-coordinator-idle-wait';
@@ -184,8 +229,33 @@ export function renderTextBlock(
     disposeTurnEvidenceIfLoaded(body);
   }
   const markdownSource = block.displayMarkdown ?? block.markdown;
-  const renderedRichFence = turn?.actor !== 'human'
-    && renderRichMarkdown(body, block.markdown, completedText, ports, turn?.source.conversationId, turn?.turnId);
+  const hasRichFence = turn?.actor !== 'human' && hasRichResponseFence(block.markdown);
+  let renderedRichFence = false;
+  if (hasRichFence) {
+    if (loadedRichMarkdown) {
+      pendingRichMarkdownMounts.delete(body);
+      renderedRichFence = loadedRichMarkdown.renderRichMarkdown(
+        body, block.markdown, completedText, ports, turn?.source.conversationId, turn?.turnId,
+      );
+      if (renderedRichFence) richMarkdownMountedHosts.add(body);
+    } else {
+      const convId = turn?.source.conversationId;
+      const turnId = turn?.turnId;
+      const rawMd = block.markdown;
+      scheduleLazyRichMarkdown(body, (mod) => {
+        if (mod.renderRichMarkdown(body, rawMd, completedText, ports, convId, turnId)) {
+          richMarkdownMountedHosts.add(body);
+        }
+      });
+    }
+  } else {
+    pendingRichMarkdownMounts.delete(body);
+    if (richMarkdownMountedHosts.has(body)) {
+      disposeRichMarkdown(body);
+      body.replaceChildren();
+      resetManagedHtml(body);
+    }
+  }
   const evidenceScope = `${turn?.source.conversationId ?? ''}:${turn?.turnId ?? ''}:${block.blockId}`;
   const proseSignature = `${markdownSource}\u0000${completedText ? '1' : '0'}\u0000${renderedRichFence ? 'R' : 'M'}`;
   if (!renderedRichFence) {
@@ -262,11 +332,11 @@ export function renderTextBlock(
     const icon = actionIcon(node.ownerDocument, 'copy');
     if (icon) copy.appendChild(icon);
   }
-  copy.className = 'msg-action-btn conversation-block-copy'
-    + ' conversation-action--copy-block';
+  setStableClass(copy, 'msg-action-btn conversation-block-copy'
+    + ' conversation-action--copy-block');
   const copyLabel = textFor(ports, 'msgAction.copy', 'Copy');
-  copy.title = copyLabel;
-  copy.setAttribute('aria-label', copyLabel);
+  if (copy.title !== copyLabel) copy.title = copyLabel;
+  setStableAttribute(copy, 'aria-label', copyLabel);
   if (node.lastElementChild !== copy) node.appendChild(copy);
 }
 
@@ -298,7 +368,7 @@ export function renderThinkingBlock(
   block: Extract<ConversationBlockViewModel, { kind: 'thinking' }>,
   ports: ClassicConversationRendererPorts,
 ): void {
-  node.className = 'conversation-block conversation-block--thinking';
+  setStableClass(node, 'conversation-block conversation-block--thinking');
   const document = node.ownerDocument;
   let details = directClassChild<HTMLDetailsElement>(node, 'thinking-block');
   if (!details) {
@@ -308,7 +378,7 @@ export function renderThinkingBlock(
   } else if (node.firstElementChild !== details) {
     node.prepend(details);
   }
-  details.className = 'thinking-block';
+  setStableClass(details, 'thinking-block');
   /* Streaming blocks are created open; once the reasoning closes (next round
    * starts or the turn settles) collapse them again so finished thinking
    * never towers over the answer. A grouped reply merges every round into
@@ -316,7 +386,7 @@ export function renderThinkingBlock(
    * automatic opening collapses; the reader's own toggle stays put. */
   const wasActive = details.dataset.state === 'active';
   if (block.terminal && wasActive && details.dataset.readerChoice !== 'true') details.open = false;
-  details.dataset.state = block.terminal ? 'complete' : 'active';
+  setStableData(details, 'state', block.terminal ? 'complete' : 'active');
   let summary = directClassChild<HTMLElement>(details, 'thinking-header');
   if (!summary) {
     summary = document.createElement('summary');
@@ -324,7 +394,7 @@ export function renderThinkingBlock(
     summary.addEventListener('click', () => { owner.dataset.readerChoice = 'true'; });
     details.prepend(summary);
   }
-  summary.className = 'thinking-header';
+  setStableClass(summary, 'thinking-header');
   let glyph = directClassChild<HTMLElement>(summary, 'thinking-icon');
   if (!glyph) {
     glyph = document.createElement('span');
@@ -338,13 +408,12 @@ export function renderThinkingBlock(
     label = document.createElement('span');
     summary.appendChild(label);
   }
-  label.className = 'thinking-label';
+  setStableClass(label, 'thinking-label');
   const labelText = block.terminal
     ? textFor(ports, 'stream.thinking.done', 'Thinking Process')
     : textFor(ports, 'stream.thinking.active', 'Thinking…');
-  label.textContent = labelText;
-  if (block.terminal) label.removeAttribute('aria-live');
-  else label.setAttribute('aria-live', 'polite');
+  setStableText(label, labelText);
+  setStableAttribute(label, 'aria-live', block.terminal ? null : 'polite');
   let toggle = directClassChild<HTMLElement>(summary, 'thinking-toggle');
   if (!toggle) {
     toggle = disclosureChevron(document, 'thinking-toggle');
@@ -359,18 +428,18 @@ export function renderThinkingBlock(
     content = document.createElement('div');
     details.appendChild(content);
   }
-  content.className = 'thinking-content';
+  setStableClass(content, 'thinking-content');
   // The open body is a bounded scroller; keyboard readers need to reach it.
   if (content.tabIndex !== 0) content.tabIndex = 0;
-  if (content.getAttribute('role') !== 'region') content.setAttribute('role', 'region');
-  if (content.getAttribute('aria-label') !== labelText) content.setAttribute('aria-label', labelText);
+  setStableAttribute(content, 'role', 'region');
+  setStableAttribute(content, 'aria-label', labelText);
   const scroller = content;
   let body = directClassChild<HTMLElement>(content, 'thinking-text');
   if (!body) {
     body = document.createElement('div');
     content.appendChild(body);
   }
-  body.className = 'thinking-text thinking-md md-content';
+  setStableClass(body, 'thinking-text thinking-md md-content');
   const markdown = block.displayMarkdown ?? block.markdown;
   const streaming = !block.terminal;
   let state = thinkingBodyRenderStates.get(node);
@@ -517,10 +586,10 @@ export function renderLiveStatusBlock(
   turn?: ConversationTurnViewModel,
 ): void {
   const value = block.value;
-  node.className = 'conversation-block conversation-block--live-status';
-  node.setAttribute('role', 'status');
-  node.setAttribute('aria-live', 'polite');
-  node.setAttribute('aria-atomic', 'true');
+  setStableClass(node, 'conversation-block conversation-block--live-status');
+  setStableAttribute(node, 'role', 'status');
+  setStableAttribute(node, 'aria-live', 'polite');
+  setStableAttribute(node, 'aria-atomic', 'true');
   const document = node.ownerDocument;
   const phase = value.phase || 'working';
   const goal = value.goalProgress;
@@ -680,8 +749,8 @@ function renderTranslationModel(
   const label = model?.trim()
     ? textFor(ports, 'chat.translationModel', 'Translated by {model}', { model })
     : textFor(ports, 'chat.translationModelUnknown', 'Translation model not reported');
-  badge.textContent = label;
-  badge.title = label;
+  setStableText(badge, label);
+  if (badge.title !== label) badge.title = label;
 }
 
 function renderTranslationAlternative(
@@ -722,22 +791,22 @@ function renderTranslationAlternative(
     details = document.createElement('details');
     node.appendChild(details);
   }
-  details.className = `bilingual-block bilingual-${alternativeMode}`;
+  setStableClass(details, `bilingual-block bilingual-${alternativeMode}`);
   let summary = directClassChild<HTMLElement>(details, 'bilingual-header');
   if (!summary) {
     summary = document.createElement('summary');
     details.prepend(summary);
   }
-  summary.className = 'bilingual-header';
+  setStableClass(summary, 'bilingual-header');
   let label = directClassChild<HTMLElement>(summary, 'bilingual-label');
   if (!label) {
     label = document.createElement('span');
     summary.appendChild(label);
   }
-  label.className = 'bilingual-label';
-  label.textContent = alternativeMode === 'original'
+  setStableClass(label, 'bilingual-label');
+  setStableText(label, alternativeMode === 'original'
     ? textFor(ports, 'chat.bilingualOriginal', 'Original')
-    : textFor(ports, 'chat.bilingualTranslated', 'Translation');
+    : textFor(ports, 'chat.bilingualTranslated', 'Translation'));
 
   renderTranslationModel(summary, block.translationModel, ports, 'bilingual-model',
     alternativeMode === 'translated');
@@ -756,12 +825,12 @@ function renderTranslationAlternative(
     wrapper = document.createElement('div');
     details.appendChild(wrapper);
   }
-  wrapper.className = 'bilingual-body';
+  setStableClass(wrapper, 'bilingual-body');
   let body = directClassChild<HTMLElement>(wrapper, 'md-content');
   if (!body) {
     body = document.createElement('div');
     wrapper.appendChild(body);
   }
-  body.className = 'md-content';
+  setStableClass(body, 'md-content');
   setManagedHtml(body, ports.renderSafeMarkdownHtml(alternative));
 }

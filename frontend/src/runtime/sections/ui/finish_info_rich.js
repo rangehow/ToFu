@@ -8,16 +8,16 @@
  * fully-built popover HTML into every painted message; now
  * renderFinishInfo (core) stashes the build ctx in _costCtxByTurnId and
  * the popover builds on FIRST open after the feature bridge prepares this
- * lazy ESM domain → _toggleCostPopover builds + shows. The collapsed bar's
- * reason translator (_CACHE_CAUSE_PHRASES / _translateCacheCause /
- * _cacheBreakReason / _CP_WARN_SVG) stays in core; popover-only helpers
- * (_cacheBreakState / _cacheBreakCulprits / _CP_KEY_SVG) live here.
+ * lazy ESM domain → _toggleCostPopover builds + shows. The cache-break
+ * phrase family (_CACHE_CAUSE_PHRASES / _translateCacheCause /
+ * _cacheBreakReason / _cacheBreakState / _cacheBreakCulprits / _CP_KEY_SVG)
+ * lives here so startup bundles never ship the ~30 KiB diagnostic dictionary.
  */
 
-const _CP_KEY_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2"/><path d="m16 6 3 3"/><path d="m13 9 3 3"/></svg>';
-
-// Free-form English cause_str fragments → Chinese for the lazy cost popover.
-// Longer / more specific phrases precede shorter substrings.
+const _CACHE_BREAK_KEYS = new Set([
+  'system_prompt', 'tools', 'model', 'message_count',
+  'server_side', 'no_cache_reuse', 'prefix_mutation',
+]);
 const _CACHE_CAUSE_PHRASES = [
   ['Provider reported less prefix reuse (an upstream cache miss); captured wire-prefix hashes were identical. This is evidence about observed request fields, not proof of server causality, TTL expiry, or unobserved upstream transformations.',
    '供应商报告前缀复用减少（上游缓存未命中）；已捕获的发送前缀哈希一致。这仅是已观测请求字段的证据，不证明服务端因果、TTL 过期或未观测的上游转换。'],
@@ -159,8 +159,68 @@ function _translateCacheCause(s) {
   return out;
 }
 
-/** Classify cache-break evidence for popover presentation. Keep keys aligned
- * with _cacheBreakReason in ui/finish_info.js. */
+const _CP_KEY_SVG = '<svg class="cp-ico" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2"/><path d="m16 6 3 3"/><path d="m13 9 3 3"/></svg>';
+
+function _cacheBreakReason(cb) {
+  if (!cb || typeof cb !== 'object') return '';
+  const bits = [];
+  const covered = new Set();
+  for (const reason of (Array.isArray(cb.reasons) ? cb.reasons : [])) {
+    if (!reason || typeof reason !== 'object') continue;
+    const detail = typeof reason.detail === 'string' ? reason.detail : '';
+    if (!detail) continue;
+    const evidence = ['wire_verified', 'source_only', 'provider_usage', 'inferred'].includes(reason.evidence)
+      ? reason.evidence : 'inferred';
+    bits.push(escapeHtml(t('finishInfo.reasonEvidence', {
+      detail: _translateCacheCause(detail), evidence: t('finishInfo.evidence.' + evidence),
+    })));
+    covered.add(reason.code);
+  }
+  const _meta = new Set(['prev_read', 'read', 'gap_s', 'cold_gap_s']);
+  const _num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? String(n) : '';
+  };
+  for (const k of Object.keys(cb)) {
+    const val = cb[k];
+    if (_meta.has(k) || k === 'reasons' || covered.has(k)) continue;
+    if (k === 'server_side' || k === 'no_cache_reuse' || k === 'prefix_mutation') {
+      if (val) bits.push(escapeHtml(_translateCacheCause(val)));
+    } else if (k === 'turn_boundary_rebill') {
+      if (cb.prev_read !== undefined && cb.read !== undefined) {
+        bits.push(t('finishInfo.cb.turnBoundaryRebill', {
+          prev: _num(cb.prev_read), read: _num(cb.read), gap: _num(cb.gap_s),
+        }));
+      } else if (val) {
+        bits.push(escapeHtml(_translateCacheCause(val)));
+      }
+    } else if (k === 'cache_write_unsettled') {
+      if (cb.cold_gap_s !== undefined) {
+        bits.push(t('finishInfo.cb.cacheWriteUnsettled', {
+          coldGap: _num(cb.cold_gap_s), gap: _num(cb.gap_s),
+        }));
+      } else if (val) {
+        bits.push(escapeHtml(_translateCacheCause(val)));
+      }
+    } else if (k === 'codex_cache' && val && typeof val === 'object') {
+      if (val.status === 'implicit_breakpoint_fallback') {
+        const _drop = Number(val.drop_tokens) || 0;
+        bits.push(t('finishInfo.cb.codexCacheFallback', { drop: String(_drop) }));
+      } else {
+        bits.push(t('finishInfo.cb.codexCacheMiss'));
+      }
+    } else if (k === 'model' || k === 'message_count') {
+      bits.push(t('finishInfo.cbWithVal', { label: t('finishInfo.cb.' + k), val: escapeHtml(String(val)) }));
+    } else if (k === 'tools' && typeof val === 'string' && val.includes('changed:')) {
+      bits.push(`${t('finishInfo.cb.tools')}: ${escapeHtml(val.replace('changed:', '').trim())}`);
+    } else if (_CACHE_BREAK_KEYS.has(k)) {
+      bits.push(t('finishInfo.cb.' + k));
+    } else if (typeof val === 'string' && val) {
+      bits.push(escapeHtml(_translateCacheCause(val)));
+    }
+  }
+  return bits.join(t('finishInfo.listSep'));
+}
 function _cacheBreakState(cb) {
   if (!cb || typeof cb !== 'object') return '';
   const keys = Object.keys(cb);
@@ -184,7 +244,6 @@ function _cacheBreakState(cb) {
   return txt ? 'unproven' : '';
 }
 
-/** Extract the named culprit list from a prefix_mutation cause, or ''. */
 function _cacheBreakCulprits(cb) {
   if (!cb || typeof cb !== 'object') return '';
   const txt = String(cb.prefix_mutation || cb.no_cache_reuse || cb.server_side || '');
@@ -306,7 +365,7 @@ function _buildCostPopover(ctx) {
       const _keyStr = _keyTail ? ('••' + _keyTail) : (_disp.key || '');
       const _model = _disp.model || rd.model || '';
       // Cache-break reason stamped by the backend onto this round.
-      const cbReason = _cacheBreakReason(rd.cacheBreak, _translateCacheCause);
+      const cbReason = _cacheBreakReason(rd.cacheBreak);
       // New structured reasons carry evidence, not provider causality.
       // Keep legacy verdict/changed-field presentation for persisted rows.
       const cbState = _cacheBreakState(rd.cacheBreak);

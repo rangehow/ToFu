@@ -21,7 +21,10 @@
  * own document ends; it deletes the record once the server took the report, so
  * neither a concurrent tab nor a later one reports the same instance again.
  */
-import contract from '../../../contracts/client_crash_v1.schema.json';
+import {
+  CLIENT_CRASH_ID_MAX_LENGTH,
+  CLIENT_CRASH_ID_PATTERN,
+} from './page-crash-contract';
 
 /** Evidence the session journal keeps per instance; a published record carries a copy. */
 export const ORIGIN_EVIDENCE_FIELDS = ['env', 'context', 'freeze'] as const;
@@ -33,8 +36,8 @@ export const BROWSER_SESSION_COOKIE = 'tofu_crash_session';
 const PREFIX = 'tofu.crash.v1.';
 const LIVE = 'live';
 const FIELDS: ReadonlySet<string> = new Set([LIVE, ...ORIGIN_EVIDENCE_FIELDS]);
-const ID_PATTERN = new RegExp(contract.$defs.id.pattern);
-const ID_LENGTH: number = contract.$defs.id.maxLength;
+const ID_PATTERN = new RegExp(CLIENT_CRASH_ID_PATTERN);
+const ID_LENGTH: number = CLIENT_CRASH_ID_MAX_LENGTH;
 /** A lock callback returns this, so the lock lasts until the document ends. */
 const HELD_UNTIL_DOCUMENT_ENDS = new Promise<never>(() => undefined);
 

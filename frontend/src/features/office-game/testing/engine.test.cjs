@@ -112,6 +112,13 @@ test('the accessible target layer follows the world while HUD insets ease, not o
  stage.setScene({width:960,height:720,backdrop:()=>undefined,step(){},draw(){},nextWake:()=>Infinity,hit:()=>'',activate(){},
   targets:()=>[{id:'desk',label:'Desk',x:400,y:300,width:40,height:20}]});
  const button=()=>document.querySelector('.evo-target[data-target=desk]');
+ const layer=()=>document.querySelector('.evo-stage-targets');
+ const screenPos=()=>{
+  const m=/translate3d\(([^,]+)px,\s*([^,]+)px,\s*0(?:px)?\)\s*scale\(([^)]+)\)/.exec(layer().style.transform||'');
+  assert.ok(m,`expected composited transform on layer, got ${layer().style.transform}`);
+  const ox=parseFloat(m[1]),oy=parseFloat(m[2]),s=parseFloat(m[3]);
+  return {x:ox+parseFloat(button().style.left)*s,y:oy+parseFloat(button().style.top)*s};
+ };
  const settled=async check=>{
   const deadline=Date.now()+20000;
   while(Date.now()<deadline&&!(check()&&!stage.metrics().pending.frame))await new Promise(resolve=>setTimeout(resolve,16));
@@ -119,12 +126,14 @@ test('the accessible target layer follows the world while HUD insets ease, not o
  };
  const expected=()=>camera.worldToScreen(stage.camera,{x:400,y:300});
  await settled(()=>!!button());
- near(parseFloat(button().style.left),expected().x);
- // Live motion eases the inset over many frames; only the frame centre moves.
+ near(parseFloat(button().style.left),400);
+ near(screenPos().x,expected().x);
+ // Live motion eases the inset over many frames; only the layer transform moves while target buttons stay in world space.
  stage.setInsets({top:0,right:400,bottom:0,left:0});
  await settled(()=>stage.camera.insets.right===400);
- near(parseFloat(button().style.left),expected().x);near(parseFloat(button().style.top),expected().y);
- assert.ok(Math.abs(parseFloat(button().style.left)-400)>100,'the docked window moved the world');
+ near(parseFloat(button().style.left),400);
+ near(screenPos().x,expected().x);near(screenPos().y,expected().y);
+ assert.ok(Math.abs(screenPos().x-400)>100,'the docked window moved the world');
  stage.dispose();d.window.close();
 });
 

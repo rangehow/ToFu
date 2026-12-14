@@ -18,7 +18,7 @@ use crate::cost_engine;
 // model id through the same canonical/dated-pin keys the pricing engine uses.
 pub use tables::{canonical_model_id, fold_dated_model_id, model_lookup_keys};
 
-const PRICING_TABLES_JSON: &str = include_str!("pricing_tables.json");
+pub const PRICING_TABLES_JSON: &str = include_str!("pricing_tables.json");
 pub const DEFAULT_USD_CNY_RATE: f64 = 7.24;
 
 pub fn pricing_tables() -> &'static Value {

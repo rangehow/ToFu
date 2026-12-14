@@ -1527,24 +1527,30 @@ async fn load_progress_assignments(
             exec_pair,
         });
     }
-    let mut attempt_results = if attempt_payloads.is_empty() {
-        Vec::new()
-    } else {
-        routes
-            .query_many("turn.attempt.get", attempt_payloads)
-            .await
-            .unwrap_or_default()
-    }
-    .into_iter();
-    let mut turn_results = if turn_payloads.is_empty() {
-        Vec::new()
-    } else {
-        routes
-            .query_many("turn.get", turn_payloads)
-            .await
-            .unwrap_or_default()
-    }
-    .into_iter();
+    let (attempt_vec, turn_vec) = tokio::join!(
+        async {
+            if attempt_payloads.is_empty() {
+                Vec::new()
+            } else {
+                routes
+                    .query_many("turn.attempt.get", attempt_payloads)
+                    .await
+                    .unwrap_or_default()
+            }
+        },
+        async {
+            if turn_payloads.is_empty() {
+                Vec::new()
+            } else {
+                routes
+                    .query_many("turn.get", turn_payloads)
+                    .await
+                    .unwrap_or_default()
+            }
+        },
+    );
+    let mut attempt_results = attempt_vec.into_iter();
+    let mut turn_results = turn_vec.into_iter();
 
     for item in filtered {
         let FilteredDispatch {

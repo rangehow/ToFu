@@ -34,7 +34,7 @@ use serde_json::Value;
 
 use crate::cache::HybridReadCache;
 use crate::kv::{KvRead, KvWrite};
-use crate::tokenizer::{tokenize, tokenize_with_counts};
+use crate::tokenizer::{for_each_token, tokenize_with_counts};
 use crate::{validate_doc_id, IndexError, IndexScope};
 
 /// Protocol-standard Okapi BM25 term-frequency saturation parameter.
@@ -92,6 +92,18 @@ pub struct DocMeta {
 /// and hit materialization needs except the retained term list / token count.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct LightDocMeta {
+    pub metadata: Value,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub namespace: String,
+}
+
+/// Snapshot-loading header projection of [`DocMeta`]: skips deserializing
+/// `terms: Vec<String>` when loading in-memory read cache snapshots.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct DocMetaHeader {
+    pub doc_id: String,
+    pub token_len: u32,
     pub metadata: Value,
     pub created_at_ms: u64,
     #[serde(default)]
@@ -209,10 +221,12 @@ impl Bm25Index {
 
     /// Reads the current [`CorpusStats`] (`{ doc_count: 0, total_tokens: 0 }` if uninitialized).
     pub fn corpus_stats<K: KvRead + ?Sized>(&self, kv: &K) -> Result<CorpusStats, IndexError> {
-        match kv.get(&self.meta_key())? {
-            None => Ok(CorpusStats::default()),
-            Some(bytes) => CorpusStats::decode(&bytes),
-        }
+        let mut stats = CorpusStats::default();
+        kv.get_with(&self.meta_key(), &mut |bytes| {
+            stats = CorpusStats::decode(bytes)?;
+            Ok(())
+        })?;
+        Ok(stats)
     }
 
     /// Reads the persisted [`DocMeta`] for `doc_id`, if present.
@@ -222,15 +236,15 @@ impl Bm25Index {
         doc_id: &str,
     ) -> Result<Option<DocMeta>, IndexError> {
         validate_doc_id(doc_id)?;
-        match kv.get(&self.doc_key(doc_id))? {
-            None => Ok(None),
-            Some(bytes) => {
-                let doc: DocMeta = serde_json::from_slice(&bytes).map_err(|e| {
-                    IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
-                })?;
-                Ok(Some(doc))
-            }
-        }
+        let mut out = None;
+        kv.get_with(&self.doc_key(doc_id), &mut |bytes| {
+            let doc: DocMeta = serde_json::from_slice(bytes).map_err(|e| {
+                IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
+            })?;
+            out = Some(doc);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// Reads only the search-facing projection of [`DocMeta`] (namespace,
@@ -243,15 +257,15 @@ impl Bm25Index {
         doc_id: &str,
     ) -> Result<Option<LightDocMeta>, IndexError> {
         validate_doc_id(doc_id)?;
-        match kv.get(&self.doc_key(doc_id))? {
-            None => Ok(None),
-            Some(bytes) => {
-                let doc: LightDocMeta = serde_json::from_slice(&bytes).map_err(|e| {
-                    IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
-                })?;
-                Ok(Some(doc))
-            }
-        }
+        let mut out = None;
+        kv.get_with(&self.doc_key(doc_id), &mut |bytes| {
+            let doc: LightDocMeta = serde_json::from_slice(bytes).map_err(|e| {
+                IndexError::Codec(format!("failed to decode DocMeta for '{doc_id}': {e}"))
+            })?;
+            out = Some(doc);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// Reads the exact document frequency (`df`) for `term` (`0` if absent).
@@ -260,10 +274,12 @@ impl Bm25Index {
         kv: &K,
         term: &str,
     ) -> Result<u64, IndexError> {
-        match kv.get(&self.df_key(term))? {
-            None => Ok(0),
-            Some(bytes) => decode_u64_le(&bytes, "df"),
-        }
+        let mut df = 0u64;
+        kv.get_with(&self.df_key(term), &mut |bytes| {
+            df = decode_u64_le(bytes, "df")?;
+            Ok(())
+        })?;
+        Ok(df)
     }
 
     /// Inserts or replaces a document in the default (empty) namespace.
@@ -292,7 +308,25 @@ impl Bm25Index {
         created_at_ms: u64,
     ) -> Result<(), IndexError> {
         validate_doc_id(doc_id)?;
+        self.upsert_document_with_namespace_validated(
+            kv,
+            doc_id,
+            text,
+            namespace,
+            metadata,
+            created_at_ms,
+        )
+    }
 
+    pub(crate) fn upsert_document_with_namespace_validated<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc_id: &str,
+        text: &str,
+        namespace: &str,
+        metadata: Value,
+        created_at_ms: u64,
+    ) -> Result<(), IndexError> {
         let (new_token_len, new_counts) = tokenize_with_counts(text);
         let mut stats = self.corpus_stats(kv)?;
         let existing = self.get_document(kv, doc_id)?;
@@ -547,10 +581,11 @@ impl Bm25Index {
         for (term_idx, term) in query_terms.iter().enumerate() {
             df_buf.truncate(df_base_len);
             df_buf.extend_from_slice(term.as_bytes());
-            let df = match kv.get(&df_buf)? {
-                None => 0u64,
-                Some(bytes) => decode_u64_le(&bytes, "df")?,
-            };
+            let mut df = 0u64;
+            kv.get_with(&df_buf, &mut |bytes| {
+                df = decode_u64_le(bytes, "df")?;
+                Ok(())
+            })?;
             if df == 0 {
                 query_idfs.push(0.0);
                 continue;
@@ -564,13 +599,12 @@ impl Bm25Index {
             post_buf.extend_from_slice(term.as_bytes());
             post_buf.push(0);
             let prefix_len = post_buf.len();
-            let postings = kv.scan_prefix(&post_buf)?;
-            for (key, val) in postings {
+            kv.scan_prefix_each(&post_buf, &mut |key, val| {
                 let doc_id_bytes = &key[prefix_len..];
                 let doc_id = std::str::from_utf8(doc_id_bytes).map_err(|e| {
                     IndexError::Codec(format!("non-UTF8 doc_id in posting key: {e}"))
                 })?;
-                let (tf, doc_len_opt) = decode_posting(&val)?;
+                let (tf, doc_len_opt) = decode_posting(val)?;
                 if tf > 0 {
                     // Borrowed lookup first: multi-term queries hit the same
                     // candidate repeatedly, so only allocate the owned key
@@ -589,7 +623,8 @@ impl Bm25Index {
                     }
                     entry.postings.push((term_idx, tf));
                 }
-            }
+                Ok(())
+            })?;
         }
 
         if candidates.is_empty() {
@@ -695,14 +730,15 @@ struct ScoredCandidate {
 }
 
 pub(crate) fn unique_query_terms(query: &str) -> Vec<String> {
-    let tokens = tokenize(query);
-    let mut seen: HashSet<&str> = HashSet::with_capacity(tokens.len());
-    let mut terms = Vec::with_capacity(tokens.len());
-    for token in &tokens {
-        if seen.insert(token.as_str()) {
-            terms.push(token.clone());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut terms = Vec::new();
+    for_each_token(query, &mut |token| {
+        if !seen.contains(token) {
+            let owned = token.to_owned();
+            seen.insert(owned.clone());
+            terms.push(owned);
         }
-    }
+    });
     terms
 }
 

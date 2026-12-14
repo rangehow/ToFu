@@ -11,6 +11,7 @@ use super::storage_tools::{default_swarm_key, StorageToolContext};
 pub(super) struct CurrentSwarm {
     pub(super) key: String,
     pub(super) run_id: String,
+    pub(super) status: String,
     agents: BTreeMap<String, Value>,
 }
 
@@ -19,12 +20,19 @@ impl CurrentSwarm {
         self.agents
             .values()
             .map(|agent| {
-                json!({
+                let mut row = json!({
                     "agent_id": agent["agent_id"],
                     "role": agent["role"],
                     "status": agent["status"],
                     "objective": agent["objective"],
-                })
+                    "swarm_run_id": self.run_id,
+                });
+                for field in ["project_path", "branch", "landed", "landed_sha", "runtime"] {
+                    if let Some(val) = agent["result"].get(field).filter(|v| !v.is_null()) {
+                        row[field] = val.clone();
+                    }
+                }
+                row
             })
             .collect()
     }
@@ -34,8 +42,13 @@ impl CurrentSwarm {
         let status = agent["status"].as_str()?;
         let mut result = json!({
             "found": true, "agent_id": id, "role": agent["role"], "status": "ok",
-            "agent_status": status, "swarm_run_id": self.run_id,
+            "agent_status": status, "swarm_run_id": self.run_id, "swarm_key": self.key,
         });
+        for field in ["project_path", "workspace", "branch", "runtime", "model"] {
+            if let Some(val) = agent["result"].get(field).filter(|v| !v.is_null()) {
+                result[field] = val.clone();
+            }
+        }
         if matches!(status, "completed" | "failed" | "cancelled" | "stopped") {
             for field in ["final_answer", "contract_error", "partial_output"] {
                 if let Some(value) = agent["result"][field]
@@ -61,18 +74,33 @@ impl CurrentSwarm {
                     result[target] = agent["result"][source].clone();
                 }
             }
+            for field in [
+                "base_commit",
+                "head_commit",
+                "diff_stat",
+                "changed_files",
+                "dirty_files",
+                "landed",
+                "landed_sha",
+                "land_error",
+                "usage",
+            ] {
+                if let Some(val) = agent["result"].get(field).filter(|v| !v.is_null()) {
+                    result[field] = val.clone();
+                }
+            }
         }
         Some(result)
     }
 }
 
-pub(super) fn read_current_swarm(
+pub(super) fn read_swarm_by_key(
     ctx: &StorageToolContext<'_>,
+    key: String,
 ) -> StorageResult<Option<CurrentSwarm>> {
     if ctx.conversation_id.is_empty() || ctx.client.owner_id() != ctx.owner_user_id {
         return Ok(None);
     }
-    let key = default_swarm_key(ctx, &Value::Null);
     let mut query = json!({"swarm_key":key,"user_id":ctx.owner_user_id,"include_agents":true});
     let read = |payload: &Value| {
         ctx.client
@@ -154,8 +182,62 @@ pub(super) fn read_current_swarm(
     Ok(Some(CurrentSwarm {
         key,
         run_id: run_id.to_owned(),
+        status: row["status"].as_str().unwrap_or("running").to_owned(),
         agents,
     }))
+}
+
+#[allow(dead_code)]
+pub(super) fn read_current_swarm(
+    ctx: &StorageToolContext<'_>,
+) -> StorageResult<Option<CurrentSwarm>> {
+    let key = default_swarm_key(ctx, &Value::Null);
+    read_swarm_by_key(ctx, key)
+}
+
+/// Resolve the matching Swarm session for a conversation across the canonical
+/// `default_swarm_key` AND any concurrent active sessions tracked in
+/// `SwarmSessionRegistry`.
+pub(super) fn read_matching_swarms(
+    ctx: &StorageToolContext<'_>,
+    requested_run: Option<&str>,
+    live_swarms: Option<&crate::engine::resident::SwarmSessionRegistry>,
+) -> StorageResult<Vec<CurrentSwarm>> {
+    let mut keys = Vec::new();
+    let default_key = default_swarm_key(ctx, &Value::Null);
+    keys.push(default_key.clone());
+    if let Some(reg) = live_swarms {
+        for (swarm_key, run_id) in
+            reg.active_sessions_for_alias(ctx.owner_user_id, ctx.conversation_id)
+        {
+            if requested_run.is_none_or(|want| want == run_id) && !keys.contains(&swarm_key) {
+                keys.push(swarm_key);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let mut first_err: Option<StorageError> = None;
+    for key in keys {
+        match read_swarm_by_key(ctx, key) {
+            Ok(Some(swarm)) => {
+                if requested_run.is_none_or(|want| swarm.run_id == want) {
+                    found.push(swarm);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    }
+    Ok(found)
 }
 
 fn invalid_snapshot() -> StorageError {

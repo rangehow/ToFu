@@ -63,6 +63,7 @@ pub(in crate::engine) fn poll_specification() -> Value {
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},
+            "swarm_run_id":{"type":"string","description":"Optional Swarm run id returned by spawn_agents to scope Swarm polling."},
             "command_id":{"type":"string","description":"Legacy spelling for id."},
             "wait_s":{"type":"integer","minimum":0,"maximum":BACKGROUND_POLL_WAIT_CAP_S,"default":0},
             "mode":{"enum":["any","all"],"description":"Wait for any handle or all handles. Defaults to any."}
@@ -127,11 +128,54 @@ pub(super) fn poll(
             is_error: true,
         };
     }
-    let looks_like_worker_poll = port.session_role.is_coordination_role()
-        || !review_loop_ids.is_empty()
+    let requested_run = args
+        .get("swarm_run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_worker_or_review_id = !review_loop_ids.is_empty()
         || requested_ids
             .iter()
             .any(|id| id.starts_with("asgn-") || id.starts_with("worker-"));
+    // Route explicit Swarm polls (or Coordinator/Worker polls naming Swarm agent IDs)
+    // through Swarm observation even when `command_background_root` is absent.
+    if let Some(client) = &port.storage_client {
+        if !port.conversation_id.is_empty()
+            && !has_worker_or_review_id
+            && (port.session_role.is_coordination_role()
+                || port.session_role == super::tool_role_policy::SessionRole::TaskWorkerL2)
+        {
+            let explicit_swarm_poll = requested_run.is_some();
+            let matches_swarm_id = !requested_ids.is_empty() && {
+                let sctx = super::storage_tools::StorageToolContext {
+                    client,
+                    owner_user_id: port.owner_user_id,
+                    conversation_id: &port.conversation_id,
+                    task_id: &port.task_id,
+                    turn_id: &port.task_id,
+                    call_id: "",
+                    frame_id: 0,
+                    pending_subframe_folds: None,
+                };
+                super::swarm_current::read_matching_swarms(
+                    &sctx,
+                    requested_run,
+                    port.live_swarm_sessions(),
+                )
+                .ok()
+                .is_some_and(|swarms| {
+                    requested_ids
+                        .iter()
+                        .any(|id| swarms.iter().any(|s| s.member(id).is_some()))
+                })
+            };
+            if explicit_swarm_poll || matches_swarm_id {
+                return poll_swarm_only(port, client, args, &requested_ids, requested_run, cancel);
+            }
+        }
+    }
+    let looks_like_worker_poll =
+        port.session_role.is_coordination_role() || has_worker_or_review_id;
     if looks_like_worker_poll {
         if let Some(client) = &port.storage_client {
             let wait_s = args
@@ -198,12 +242,46 @@ pub(super) fn poll(
                     };
                     (snap, finished, has_errors && loops_empty)
                 } else {
-                    let snap = super::coordination_runtime::poll_delegated_workers(
+                    let mut snap = super::coordination_runtime::poll_delegated_workers(
                         client,
                         port.owner_user_id,
                         &port.conversation_id,
                         &requested_ids,
                     );
+                    let mut swarm_rows: Vec<Value> = Vec::new();
+                    if requested_ids.is_empty() && !port.conversation_id.is_empty() {
+                        let sctx = super::storage_tools::StorageToolContext {
+                            client,
+                            owner_user_id: port.owner_user_id,
+                            conversation_id: &port.conversation_id,
+                            task_id: &port.task_id,
+                            turn_id: &port.task_id,
+                            call_id: "",
+                            frame_id: 0,
+                            pending_subframe_folds: None,
+                        };
+                        if let Ok(swarms) = super::swarm_current::read_matching_swarms(
+                            &sctx,
+                            None,
+                            port.live_swarm_sessions(),
+                        ) {
+                            for swarm in &swarms {
+                                #[cfg(target_os = "linux")]
+                                if let Some(ref waiter) = subscription {
+                                    waiter.bind_swarm(&swarm.key, &swarm.run_id);
+                                }
+                                swarm_rows.extend(swarm.agents());
+                            }
+                            if !swarm_rows.is_empty() {
+                                if let Some(obj) = snap.as_object_mut() {
+                                    obj.insert(
+                                        "swarm_agents".to_owned(),
+                                        Value::Array(swarm_rows.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let workers = snap["workers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                     let dag_nodes = snap["dag_nodes"]
                         .as_array()
@@ -218,17 +296,29 @@ pub(super) fn poll(
                             "pending" | "admitting" | "running" | "verifying" | "parked_redline"
                         )
                     };
+                    let swarm_settled = |entry: &Value| {
+                        matches!(
+                            entry["status"].as_str(),
+                            Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
+                        )
+                    };
+                    let worker_active = |w: &Value| {
+                        matches!(
+                            w["status"].as_str(),
+                            Some("running" | "pending" | "waiting_dependencies")
+                        )
+                    };
                     let finished =
-                        if workers.is_empty() && dag_nodes.is_empty() {
+                        if workers.is_empty() && dag_nodes.is_empty() && swarm_rows.is_empty() {
                             true
                         } else if mode == "all" {
-                            workers.iter().all(|w| {
-                                !matches!(w["status"].as_str(), Some("running" | "pending"))
-                            }) && dag_nodes.iter().all(|n| !dag_node_active(n))
+                            workers.iter().all(|w| !worker_active(w))
+                                && dag_nodes.iter().all(|n| !dag_node_active(n))
+                                && swarm_rows.iter().all(swarm_settled)
                         } else {
-                            workers.iter().any(|w| {
-                                !matches!(w["status"].as_str(), Some("running" | "pending"))
-                            }) || dag_nodes.iter().any(|n| !dag_node_active(n))
+                            workers.iter().any(|w| !worker_active(w))
+                                || dag_nodes.iter().any(|n| !dag_node_active(n))
+                                || swarm_rows.iter().any(swarm_settled)
                         };
                     (snap, finished, false)
                 };
@@ -270,10 +360,245 @@ pub(super) fn poll(
             return poll_owned(port, &delivery, name, args, cancel);
         }
     }
+    if let Some(client) = &port.storage_client {
+        if !port.conversation_id.is_empty()
+            && port.session_role != super::tool_role_policy::SessionRole::Watchdog
+            && name != "check_background_command"
+        {
+            return poll_swarm_only(port, client, args, &requested_ids, requested_run, cancel);
+        }
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = (port, name, args);
     ToolRun::RefusedBeforeEntry {
         reason: "Background command snapshots require the owning saved conversation.".into(),
+    }
+}
+
+/// Poll and optionally event-wait (`wait_s > 0`) on Swarm members without
+/// requiring an ordinary chat `command_background_root`. Enables Coordinators
+/// (`GlobalRouterL0`, `AttendedCoordinator`, `ProjectCoordinatorL1`) and
+/// `TaskWorkerL2` to wait on parallel Swarm sub-agents with instant Condvar wakes.
+fn poll_swarm_only(
+    port: &ProductionToolPort,
+    storage: &Arc<StorageV2Client>,
+    args: &Value,
+    requested_ids: &[String],
+    requested_run: Option<&str>,
+    cancel: &CancelToken,
+) -> ToolRun {
+    use tofu_tasks::background;
+
+    let conversation = &port.conversation_id;
+    let sctx = || super::storage_tools::StorageToolContext {
+        client: storage,
+        owner_user_id: port.owner_user_id,
+        conversation_id: conversation,
+        task_id: &port.task_id,
+        turn_id: &port.task_id,
+        call_id: "",
+        frame_id: 0,
+        pending_subframe_folds: None,
+    };
+    if requested_ids.is_empty() {
+        let swarms = super::swarm_current::read_matching_swarms(
+            &sctx(),
+            requested_run,
+            port.live_swarm_sessions(),
+        );
+        let agents: Vec<Value> = swarms
+            .as_ref()
+            .map(|list| list.iter().flat_map(|s| s.agents()).collect())
+            .unwrap_or_default();
+        let mut output = background::format_poll_dashboard(&[], &agents, &[]);
+        if let Err(err) = swarms {
+            if err.code != "database_unsupported" {
+                output.push_str(&format!("\nSwarm status unavailable ({}).", err.code));
+            }
+        }
+        return ToolRun::Finished {
+            output,
+            is_error: false,
+        };
+    }
+
+    let wait_s = background::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(wait_s);
+    let wait_all = args["mode"] == "all";
+    let subscription = (wait_s > 0.0)
+        .then(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let scope = crate::engine::resident::BackgroundCommandScope::from_storage(storage)?;
+                port.registry.as_ref().map(|registry| {
+                    registry.background_poll_events.subscribe(
+                        port.owner_user_id,
+                        conversation,
+                        scope,
+                        &port.task_id,
+                    )
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        })
+        .flatten();
+    let _cancel_wake = subscription
+        .as_ref()
+        .map(|waiter| cancel.on_cancel(waiter.cancel_waker()));
+    let mut rechecked_after_owner_exit = false;
+    let mut bound_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+
+    let (snapshots, pending_input, owner_missing, swarm_error) = loop {
+        if cancel.is_cancelled() {
+            return ToolRun::Cancelled { entered: true };
+        }
+        let ctx = sctx();
+        let swarms_res = super::swarm_current::read_matching_swarms(
+            &ctx,
+            requested_run,
+            port.live_swarm_sessions(),
+        );
+        let swarms = swarms_res.as_ref().ok();
+        let mut snapshots: Vec<Option<(String, String, Value)>> =
+            Vec::with_capacity(requested_ids.len());
+        for id in requested_ids {
+            let live_hit = swarms.and_then(|list| {
+                list.iter()
+                    .find_map(|s| s.member(id).map(|m| (s.key.clone(), s.run_id.clone(), m)))
+            });
+            if live_hit.is_some() {
+                snapshots.push(live_hit);
+            } else if let Some(run_id) = requested_run {
+                let archived = super::swarm_archive::read(&ctx, run_id, id, cancel)
+                    .ok()
+                    .flatten()
+                    .map(|val| (String::new(), run_id.to_owned(), val));
+                snapshots.push(archived);
+            } else {
+                snapshots.push(None);
+            }
+        }
+        let swarm_error = swarms_res
+            .as_ref()
+            .err()
+            .filter(|err| err.code != "database_unsupported")
+            .map(|err| err.code.clone());
+        let is_settled = |m: &Value| {
+            matches!(
+                m["agent_status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
+            )
+        };
+        let finished = snapshots
+            .iter()
+            .flatten()
+            .filter(|(_, _, m)| is_settled(m))
+            .count();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if wait_s <= 0.0
+            || remaining.is_zero()
+            || snapshots.iter().any(Option::is_none)
+            || finished == requested_ids.len()
+            || (!wait_all && finished > 0)
+        {
+            break (snapshots, false, false, swarm_error);
+        }
+
+        // Check active local ownership for pending members and bind event wakeups.
+        let mut pending_by_swarm: std::collections::HashMap<(String, String), Vec<&str>> =
+            std::collections::HashMap::new();
+        for (id, snap) in requested_ids.iter().zip(&snapshots) {
+            if let Some((key, run_id, val)) = snap {
+                if !is_settled(val) && !key.is_empty() {
+                    pending_by_swarm
+                        .entry((key.clone(), run_id.clone()))
+                        .or_default()
+                        .push(id.as_str());
+                }
+            }
+        }
+        let mut newly_bound = false;
+        let mut missing_owner = false;
+        for ((key, run_id), members) in &pending_by_swarm {
+            let has_owner = port.live_swarm_sessions().is_some_and(|sessions| {
+                sessions.observes_native_members(port.owner_user_id, key, run_id, members)
+            });
+            if !has_owner {
+                missing_owner = true;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(ref waiter) = subscription {
+                if bound_keys.insert((key.clone(), run_id.clone())) {
+                    waiter.bind_swarm(key, run_id);
+                    newly_bound = true;
+                }
+            }
+        }
+        if missing_owner {
+            if !rechecked_after_owner_exit {
+                rechecked_after_owner_exit = true;
+                continue;
+            }
+            break (snapshots, false, true, swarm_error);
+        }
+        if newly_bound {
+            continue;
+        }
+        if port.registry.as_ref().is_some_and(|reg| {
+            reg.has_pending_steer(port.owner_user_id, &port.task_id, conversation)
+        }) {
+            break (snapshots, true, false, swarm_error);
+        }
+        let wait_dur = deadline.saturating_duration_since(Instant::now());
+        if let Some(ref waiter) = subscription {
+            waiter.wait(wait_dur);
+        } else {
+            thread::sleep(wait_dur.min(Duration::from_millis(100)));
+        }
+    };
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+    let mut sections = Vec::new();
+    let mut unavailable = Vec::new();
+    for (id, snap) in requested_ids.iter().zip(&snapshots) {
+        if let Some((_, _, member)) = snap {
+            sections.push(format!("== {id} (swarm agent) ==\n{member}"));
+        } else {
+            unavailable.push(id.as_str());
+        }
+    }
+    let is_error = sections.is_empty();
+    if !unavailable.is_empty() {
+        if let Some(code) = swarm_error {
+            sections.push(format!("Swarm status unavailable ({code})."));
+        }
+        sections.push(format!(
+            "Swarm handle(s) unavailable in this conversation: {}.",
+            unavailable.join(", ")
+        ));
+    } else if owner_missing {
+        sections.push("No completion watch is available for the pending Swarm members. Their current snapshots are shown above.".into());
+    } else if pending_input {
+        sections.push("The wait ended because new input is ready for this conversation.".into());
+    } else if wait_s > 0.0
+        && Instant::now() >= deadline
+        && snapshots.iter().flatten().any(|(_, _, m)| {
+            !matches!(
+                m["agent_status"].as_str(),
+                Some("completed" | "failed" | "cancelled" | "stopped" | "aborted")
+            )
+        })
+    {
+        sections.push("The wait limit was reached. Pending work continues.".into());
+    }
+    ToolRun::Finished {
+        output: sections.join("\n\n"),
+        is_error,
     }
 }
 
@@ -329,25 +654,33 @@ fn poll_owned(
     } else {
         background::normalize_poll_ids(args)
     };
-    let read_swarm = || {
-        super::swarm_current::read_current_swarm(&super::storage_tools::StorageToolContext {
-            client: storage,
-            owner_user_id: port.owner_user_id,
-            conversation_id: conversation,
-            task_id: &port.task_id,
-            turn_id: &port.task_id,
-            call_id: "",
-            frame_id: 0,
-            pending_subframe_folds: None,
-        })
+    let requested_run = args["swarm_run_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|run| !run.is_empty());
+    let read_swarms = || {
+        super::swarm_current::read_matching_swarms(
+            &super::storage_tools::StorageToolContext {
+                client: storage,
+                owner_user_id: port.owner_user_id,
+                conversation_id: conversation,
+                task_id: &port.task_id,
+                turn_id: &port.task_id,
+                call_id: "",
+                frame_id: 0,
+                pending_subframe_folds: None,
+            },
+            requested_run,
+            port.live_swarm_sessions(),
+        )
     };
     if ids.is_empty() {
         let active =
             registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
-        let swarm_agents = read_swarm().map(|swarm| {
-            swarm
-                .as_ref()
-                .map_or_else(Vec::new, super::swarm_current::CurrentSwarm::agents)
+        let swarm_agents = read_swarms().map(|list| {
+            list.into_iter()
+                .flat_map(|s| s.agents())
+                .collect::<Vec<_>>()
         });
         let mut output = background::format_poll_dashboard(
             &active.into_values().collect::<Vec<_>>(),
@@ -368,15 +701,12 @@ fn poll_owned(
     let wait_s = background::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(wait_s);
     let wait_all = args["mode"] == "all";
-    let requested_run = args["swarm_run_id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|run| !run.is_empty());
-    let mut bound_run: Option<String> = None;
+    let mut bound_runs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut rechecked_after_owner_exit = false;
     let mut durable_swarm_watch: Option<super::command_background_wait::DurableSwarmWatch> = None;
     // Register before reading the first command snapshot. The exact Swarm
-    // run is bound after its durable resolution, then sampled again.
+    // runs are bound after their durable resolution, then sampled again.
     let subscription = (wait_s > 0.0).then(|| {
         registry.background_poll_events.subscribe(
             port.owner_user_id,
@@ -424,24 +754,42 @@ fn poll_owned(
             durable.or_else(|| active.get(id).cloned()).map(PolledHandle::Command)
         }).collect();
 
-        let swarm = if !legacy && snapshots.iter().any(Option::is_none) {
-            read_swarm().map(|roster| {
-                roster.filter(|swarm| {
-                    requested_run.is_none_or(|run| swarm.run_id == run)
-                        && bound_run.as_ref().is_none_or(|run| &swarm.run_id == run)
-                })
-            })
+        let swarms = if !legacy && snapshots.iter().any(Option::is_none) {
+            read_swarms()
         } else {
-            Ok(None)
+            Ok(Vec::new())
         };
-        if let Ok(Some(swarm)) = &swarm {
-            for (id, info) in ids.iter().zip(&mut snapshots) {
+        let mut member_sources: Vec<Option<(String, String)>> = vec![None; ids.len()];
+        if let Ok(list) = &swarms {
+            for ((id, info), src) in ids.iter().zip(&mut snapshots).zip(&mut member_sources) {
                 if info.is_none() {
-                    *info = swarm.member(id).map(PolledHandle::Swarm);
+                    if let Some((key, run_id, member)) = list
+                        .iter()
+                        .find_map(|s| s.member(id).map(|m| (s.key.clone(), s.run_id.clone(), m)))
+                    {
+                        *info = Some(PolledHandle::Swarm(member));
+                        *src = Some((key, run_id));
+                    } else if let Some(run_id) = requested_run {
+                        let sctx = super::storage_tools::StorageToolContext {
+                            client: storage,
+                            owner_user_id: port.owner_user_id,
+                            conversation_id: conversation,
+                            task_id: &port.task_id,
+                            turn_id: &port.task_id,
+                            call_id: "",
+                            frame_id: 0,
+                            pending_subframe_folds: None,
+                        };
+                        if let Ok(Some(archived)) =
+                            super::swarm_archive::read(&sctx, run_id, id, cancel)
+                        {
+                            *info = Some(PolledHandle::Swarm(archived));
+                        }
+                    }
                 }
             }
         }
-        let swarm_error = swarm
+        let swarm_error = swarms
             .as_ref()
             .err()
             .filter(|error| error.code != "database_unsupported")
@@ -463,22 +811,28 @@ fn poll_owned(
         {
             break (snapshots, false, false, swarm_error);
         }
-        if let Ok(Some(swarm)) = &swarm {
-            let pending_members: Vec<_> = ids
-                .iter()
-                .zip(snapshots.iter())
-                .filter_map(|(id, info)| match info {
-                    Some(info @ PolledHandle::Swarm(_)) if !info.finished() => Some(id.as_str()),
-                    _ => None,
-                })
-                .collect();
-            if !pending_members.is_empty() {
+        let mut pending_by_swarm: std::collections::HashMap<(String, String), Vec<&str>> =
+            std::collections::HashMap::new();
+        for ((id, info), src) in ids.iter().zip(&snapshots).zip(&member_sources) {
+            if let (Some(info @ PolledHandle::Swarm(_)), Some((key, run_id))) = (info, src) {
+                if !info.finished() {
+                    pending_by_swarm
+                        .entry((key.clone(), run_id.clone()))
+                        .or_default()
+                        .push(id.as_str());
+                }
+            }
+        }
+        if !pending_by_swarm.is_empty() {
+            let mut newly_bound = false;
+            let mut owner_missing = false;
+            for ((key, run_id), pending_members) in &pending_by_swarm {
                 let has_owner = port.swarm_sessions.as_ref().is_some_and(|sessions| {
                     sessions.observes_native_members(
                         port.owner_user_id,
-                        &swarm.key,
-                        &swarm.run_id,
-                        &pending_members,
+                        key,
+                        run_id,
+                        pending_members,
                     )
                 });
                 if !has_owner
@@ -487,37 +841,43 @@ fn poll_owned(
                         .is_none_or(|watch| watch.failed())
                 {
                     if !rechecked_after_owner_exit {
-                        // The worker can disappear between the durable read and the
-                        // local owner check. Confirm its now-committed result first.
                         rechecked_after_owner_exit = true;
-                        continue;
+                        newly_bound = true;
+                        break;
                     }
                     if durable_swarm_watch.is_none()
-                        && tofu_contracts::swarm_native_dispatch::native_run_digest(&swarm.run_id)
+                        && tofu_contracts::swarm_native_dispatch::native_run_digest(run_id)
                             .is_some()
                     {
                         durable_swarm_watch =
                             super::command_background_wait::DurableSwarmWatch::attach(
                                 Arc::clone(storage),
                                 conversation,
-                                &swarm.run_id,
+                                run_id,
                                 deadline,
                                 cancel,
                                 waiter,
                             );
                         if durable_swarm_watch.is_some() {
-                            waiter.bind_swarm(&swarm.key, &swarm.run_id);
-                            bound_run = Some(swarm.run_id.clone());
-                            continue;
+                            waiter.bind_swarm(key, run_id);
+                            bound_runs.insert((key.clone(), run_id.clone()));
+                            newly_bound = true;
+                            break;
                         }
                     }
-                    break (snapshots, false, true, swarm_error);
+                    owner_missing = true;
+                    break;
                 }
-                if bound_run.is_none() {
-                    waiter.bind_swarm(&swarm.key, &swarm.run_id);
-                    bound_run = Some(swarm.run_id.clone());
-                    continue;
+                if bound_runs.insert((key.clone(), run_id.clone())) {
+                    waiter.bind_swarm(key, run_id);
+                    newly_bound = true;
                 }
+            }
+            if owner_missing {
+                break (snapshots, false, true, swarm_error);
+            }
+            if newly_bound {
+                continue;
             }
         }
         let foreign_result_ids = waiter

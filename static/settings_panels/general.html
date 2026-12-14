@@ -1,26 +1,28 @@
         <div class="settings-tab-panel active" id="settingsTab_general">
-          <div class="settings-row two-col">
-            <div class="settings-field">
-              <div class="settings-section-title" data-i18n="settings.theme" style="margin-bottom:8px">主题</div>
-              <div class="theme-picker" id="themePicker">
-                <div class="theme-option active" data-theme="dark" data-tofu-action="selectTheme('dark')">
-                  <div class="theme-preview dark-preview"></div>
-                  <span class="theme-option-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg><span data-i18n="settings.themeDark">暗色</span></span>
-                </div>
-                <div class="theme-option" data-theme="light" data-tofu-action="selectTheme('light')">
-                  <div class="theme-preview light-preview"></div>
-                  <span class="theme-option-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg><span data-i18n="settings.themeLight">亮色</span></span>
-                </div>
-                <div class="theme-option" data-theme="tofu" data-tofu-action="selectTheme('tofu')">
-                  <div class="theme-preview tofu-preview"></div>
-                  <span class="theme-option-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11c0-3 3-5 7-5s7 2 7 5"/><path d="M5 11l1.3 6.6a2 2 0 0 0 2 1.4h7.4a2 2 0 0 0 2-1.4L19 11Z"/><path d="M3 20h18"/></svg><span data-i18n="settings.themeTofu">豆腐</span></span>
+          <div class="settings-section-title" data-i18n="settings.theme">主题</div>
+          <div class="settings-card">
+            <div class="settings-row two-col">
+              <div class="settings-field">
+                <div class="theme-picker" id="themePicker">
+                  <div class="theme-option active" data-theme="dark" data-tofu-action="selectTheme('dark')">
+                    <div class="theme-preview dark-preview"></div>
+                    <span class="theme-option-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg><span data-i18n="settings.themeDark">暗色</span></span>
+                  </div>
+                  <div class="theme-option" data-theme="light" data-tofu-action="selectTheme('light')">
+                    <div class="theme-preview light-preview"></div>
+                    <span class="theme-option-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg><span data-i18n="settings.themeLight">亮色</span></span>
+                  </div>
+                  <div class="theme-option" data-theme="tofu" data-tofu-action="selectTheme('tofu')">
+                    <div class="theme-preview tofu-preview"></div>
+                    <span class="theme-option-label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11c0-3 3-5 7-5s7 2 7 5"/><path d="M5 11l1.3 6.6a2 2 0 0 0 2 1.4h7.4a2 2 0 0 0 2-1.4L19 11Z"/><path d="M3 20h18"/></svg><span data-i18n="settings.themeTofu">豆腐</span></span>
+                  </div>
                 </div>
               </div>
-            </div>
-            <div class="settings-field">
-              <div class="settings-section-title" id="settingLanguageLabel" data-i18n="settings.language" style="margin-bottom:8px">界面语言</div>
-              <!-- Options are rendered from frontend/src/i18n/languages.json by the i18n owner. -->
-              <select id="settingLanguage" aria-labelledby="settingLanguageLabel" style="max-width:340px" data-tofu-action-change="_onLanguageChange(this.value)"></select>
+              <div class="settings-field">
+                <label id="settingLanguageLabel" for="settingLanguage" data-i18n="settings.language">界面语言</label>
+                <!-- Options are rendered from frontend/src/i18n/languages.json by the i18n owner. -->
+                <select id="settingLanguage" aria-labelledby="settingLanguageLabel" data-tofu-action-change="_onLanguageChange(this.value)"></select>
+              </div>
             </div>
           </div>
 
@@ -28,52 +30,52 @@
                "I only want the original version … there is really no need to
                switch." Third veto of mascot switching. -->
 
-          <div class="settings-divider"></div>
-          <div class="settings-group">
-            <div class="settings-row two-col">
-              <div class="settings-field">
-                <label data-i18n="settings.defaultThinkingDepth">默认思维深度</label>
-                <select id="settingDefaultThinkingDepth" style="max-width:340px">
-                  <option value="off" data-i18n="settings.thinkingOff">Off — 关闭</option>
-                  <option value="medium" selected data-i18n="settings.thinkingMedium">Medium — 中等</option>
-                  <option value="high" data-i18n="settings.thinkingHigh">High — 深度</option>
-                  <option value="xhigh" data-i18n="settings.thinkingXHigh">xHigh — 超深度 (Claude 4.7+)</option>
-                  <option value="max" data-i18n="settings.thinkingMax">Max — 最大</option>
-                  <option value="ultra" data-i18n="settings.thinkingUltra">Ultra — 兼容别名（GPT-5.6 实际发送 Max）</option>
+          <div class="settings-card">
+            <div class="settings-group">
+              <div class="settings-row two-col">
+                <div class="settings-field">
+                  <label data-i18n="settings.defaultThinkingDepth">默认思维深度</label>
+                  <select id="settingDefaultThinkingDepth">
+                    <option value="off" data-i18n="settings.thinkingOff">Off — 关闭</option>
+                    <option value="medium" selected data-i18n="settings.thinkingMedium">Medium — 中等</option>
+                    <option value="high" data-i18n="settings.thinkingHigh">High — 深度</option>
+                    <option value="xhigh" data-i18n="settings.thinkingXHigh">xHigh — 超深度 (Claude 4.7+)</option>
+                    <option value="max" data-i18n="settings.thinkingMax">Max — 最大</option>
+                    <option value="ultra" data-i18n="settings.thinkingUltra">Ultra — 兼容别名（GPT-5.6 实际发送 Max）</option>
+                  </select>
+                </div>
+                <div class="settings-field">
+                  <label data-i18n="settings.inputSendMode">发送快捷键</label>
+                  <select id="settingInputSendMode">
+                    <option value="enter" data-i18n="settings.inputSendModeEnter">Enter 发送 · Ctrl+Enter 换行</option>
+                    <option value="ctrl_enter" data-i18n="settings.inputSendModeCtrlEnter">Ctrl+Enter 发送 · Enter 换行</option>
+                  </select>
+                </div>
+              </div>
+              <div class="settings-toggle-row sysprompt-row">
+                <div class="sysprompt-row-text">
+                  <span class="settings-toggle-label" data-i18n="settings.systemPrompt">系统提示词</span>
+                  <div id="settingSystemSummary" class="sysprompt-summary" data-i18n="settings.systemPromptEmpty">使用全部内置提示词</div>
+                </div>
+                <button type="button" class="stg-btn-secondary" data-tofu-action="openSystemPromptEditor()" data-i18n="settings.systemPromptEdit">编辑…</button>
+                <!-- Hidden source-of-truth inputs: editor modal reads/writes these,
+                     saveSettings() persists them to config.systemPrompt /
+                     config.systemPromptBlocks. -->
+                <textarea id="settingSystem" style="display:none"></textarea>
+                <input type="hidden" id="settingSystemDisabledBlocks" value="[]">
+                <!-- Legacy mode flag (block toggles superseded append/replace). Kept
+                     hidden so old saved configs still round-trip; the editor no
+                     longer exposes it. -->
+                <select id="settingSystemPromptMode" style="display:none">
+                  <option value="append">append</option>
+                  <option value="replace">replace</option>
                 </select>
               </div>
-              <div class="settings-field">
-                <label data-i18n="settings.inputSendMode">发送快捷键</label>
-                <select id="settingInputSendMode" style="max-width:340px">
-                  <option value="enter" data-i18n="settings.inputSendModeEnter">Enter 发送 · Ctrl+Enter 换行</option>
-                  <option value="ctrl_enter" data-i18n="settings.inputSendModeCtrlEnter">Ctrl+Enter 发送 · Enter 换行</option>
-                </select>
-              </div>
-            </div>
-            <div class="settings-toggle-row sysprompt-row">
-              <div class="sysprompt-row-text">
-                <span class="settings-toggle-label" data-i18n="settings.systemPrompt">系统提示词</span>
-                <div id="settingSystemSummary" class="sysprompt-summary" data-i18n="settings.systemPromptEmpty">使用全部内置提示词</div>
-              </div>
-              <button type="button" class="stg-btn-secondary" data-tofu-action="openSystemPromptEditor()" data-i18n="settings.systemPromptEdit">编辑…</button>
-              <!-- Hidden source-of-truth inputs: editor modal reads/writes these,
-                   saveSettings() persists them to config.systemPrompt /
-                   config.systemPromptBlocks. -->
-              <textarea id="settingSystem" style="display:none"></textarea>
-              <input type="hidden" id="settingSystemDisabledBlocks" value="[]">
-              <!-- Legacy mode flag (block toggles superseded append/replace). Kept
-                   hidden so old saved configs still round-trip; the editor no
-                   longer exposes it. -->
-              <select id="settingSystemPromptMode" style="display:none">
-                <option value="append">append</option>
-                <option value="replace">replace</option>
-              </select>
             </div>
           </div>
 
           <!-- Everyday switches stay visible: folded into a disclosure they
                left the first screen nearly empty (owner, 2026-11-01). -->
-          <div class="settings-divider"></div>
           <div class="settings-section-title" data-i18n="settings.featureModules">功能</div>
           <div class="settings-group settings-list">
             <div class="settings-toggle-row">
@@ -118,7 +120,6 @@
             </div>
           </div>
 
-          <div class="settings-divider"></div>
           <div class="settings-section-title" data-i18n="settings.aboutUpdate">关于与更新</div>
           <div class="settings-group">
             <div class="stg-update-row">

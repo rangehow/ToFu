@@ -255,6 +255,56 @@ classification).
   shared checkout) or unconditionally force-deleting worktrees on review
   (rejected: would destroy uncommitted worker edits before review catches them).
 
+### Parallel multi-project Agent Swarm, causal delegation waves, and dependency chaining (2026-12-14)
+
+- **Problem:** Heavy parallel development across external repositories hit four
+  structural bottlenecks: (1) admitted `spawn_agents` runs were read-only, single-workspace,
+  never registered in `SwarmSessionRegistry`, wrote non-canonical keys (`task_id: ""`),
+  skipped `swarm.run_results.v1` archiving, failed silently on `swarm.session.save`
+  termination, lacked cycle detection, and were blocked for `ProjectCoordinatorL1`
+  and `TaskWorkerL2`; (2) `delegate_project_work`, `route_to_project`,
+  `send_project_message`, `cancel_project_work`, and cross-project
+  `review_project_work` fell into `CausalAccess::OpaqueBarrier`, executing
+  serially even when emitted in one tool round; (3) `prepare_worker_workspace` and
+  `cleanup_managed_worker_worktree` held per-repo locks across full checkout and
+  recursive directory deletion; and (4) `delegate_project_work` advertised
+  `dependencies` and `board_task_keys` without parking or auto-launching downstream
+  assignments on settlement.
+- **Decision:**
+  - Upgraded native Agent Swarm (`packages/tofu-core-rs/src/engine/serve/swarm_native.rs`,
+    `resident/swarm_registry.rs`, `tools/swarm_current.rs`, `tools/swarm_archive.rs`,
+    `tools/storage_tools.rs`, `tools/command_background.rs`) with writable
+    `coder`/`worker`/`verifier` roles in isolated Git worktrees (sharing
+    `git_lanes_engine::repo_admin_lock` + `bridge_worktree_dependencies`),
+    per-agent `project_path` multi-repo fan-out, Kahn cycle detection and
+    single-upstream commit chaining, automatic checkpoint commits, opt-in
+    `auto_land` plus explicit `manage_agents(action="land"|"cleanup"|"stop"|"terminate")`,
+    optional per-agent external CLI runtimes (`opencode_acp`, `codex_app_server`,
+    `claude_code`) via `ExternalSessionCoordinator`, canonical `swarm:{owner}:{conv}`
+    keys (with isolated sibling keys for concurrent waves), `swarm.run_results.v1`
+    archiving, `swarm.session.terminate`, live Condvar `poll(wait_s > 0)` wakeups,
+    and unlocked Swarm for `GlobalRouterL0`, `AttendedCoordinator`,
+    `ProjectCoordinatorL1`, and `TaskWorkerL2` (with read-only enforcement for
+    read-only workers).
+  - Assigned disjoint synthetic resource keys in `ProductionToolPort::mutating_target_paths`
+    so independent delegations, cross-project routes/messages/landings, and disjoint
+    assignment controls run concurrently in one causal wave while same-repo landings
+    and duplicate idempotency keys serialize.
+  - Narrowed `prepare_worker_workspace_from_ref` (`worktree add --no-checkout` under
+    the shared `git_lanes_engine::repo_admin_lock`, unlocked `git checkout --force HEAD`
+    + dependency bridging) and `cleanup_managed_worker_worktree` (atomic rename +
+    narrow prune/branch delete + unlocked `remove_dir_all`), and unified
+    `packages/tofu-server/src/dispatch_effects.rs` onto `repo_admin_lock`.
+  - Wired `dependencies` and `board_task_keys` in `tool_delegate_project_work`,
+    `settle_delegated_worker_attempt`, and `tool_cancel_project_work` so dependent
+    assignments park as `waiting_dependencies`, CAS-claim and auto-launch on
+    upstream completion (branching from a single unlanded same-repo prerequisite
+    commit), and cascade `blocked` on upstream failure/cancellation.
+- **Alternatives rejected:** Adding a separate swarm coordinator loop or fixed
+  per-repo worker caps (violates standing Principles 3 and 4) or auto-landing
+  Swarm coding edits unconditionally by default (default `auto_land: false`
+  preserves parent review while opt-in `auto_land: true` enables hands-free waves).
+
 ## Invariants
 
 - One Coordinator binding per project; one board; one dispatch authority.

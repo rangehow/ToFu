@@ -48,6 +48,42 @@ function openBrowserExtension(): () => void {
   };
 }
 
+function jumpToSettingsTab(tab: string): void {
+  const modules = window.TofuModules;
+  const jump = modules?.resolveAction('jumpToSetting');
+  if (typeof jump === 'function' && modules?.invokeFeature) {
+    void modules.invokeFeature('jumpToSetting', [tab], jump);
+  }
+}
+
+let activeGlobalRemoteClose: (() => void) | null = null;
+
+/** Open the Public Tunnel & Mobile QR Connect console directly over any active
+ * workspace (Chat, Paper, World, Settings) without navigating away. */
+export function openGlobalRemoteAccess(): void {
+  if (activeGlobalRemoteClose) {
+    activeGlobalRemoteClose();
+    activeGlobalRemoteClose = null;
+  }
+  const store = getDevicesStore();
+  let closeHandle: (() => void) | null = null;
+  closeHandle = openRemoteAccess(
+    store.client,
+    () => {
+      if (activeGlobalRemoteClose === closeHandle) activeGlobalRemoteClose = null;
+      void store.refresh();
+    },
+    () => { void store.refresh(); },
+    {
+      openNetworkSettings: () => {
+        closeHandle?.();
+        jumpToSettingsTab('network');
+      },
+    },
+  );
+  activeGlobalRemoteClose = closeHandle;
+}
+
 export function _mountDevicesPage(): void {
   if (hasMountedWorkspace('devices')) { showWorkspace('devices'); return; }
   const legacy = featureRegistry as unknown as Record<string, any>;
@@ -140,6 +176,13 @@ export function _mountDevicesPage(): void {
           closed();
         },
         () => { void store.refresh(); },
+        {
+          openNetworkSettings: () => {
+            entry.restoreFocus = false;
+            closed();
+            jumpToSettingsTab('network');
+          },
+        },
       );
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
       entry.close = openResourceChange(store, rest[0]!, applied => {
@@ -188,11 +231,7 @@ export function _mountDevicesPage(): void {
     openDevice: key => openChild(`devices/${encodeURIComponent(key)}`, `open:${key}`),
     openWizard: (nodeId, focusKey) => openChild(nodeId ? `devices/add/${encodeURIComponent(nodeId)}` : 'devices/add', focusKey),
     openSettingsTab: (tab: string) => {
-      const modules = window.TofuModules;
-      const jump = modules?.resolveAction('jumpToSetting');
-      if (typeof jump === 'function' && modules?.invokeFeature) {
-        void modules.invokeFeature('jumpToSetting', [tab], jump);
-      }
+      jumpToSettingsTab(tab);
     },
     ensureRelay: () => ensureRelay(),
   });

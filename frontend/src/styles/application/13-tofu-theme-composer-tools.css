@@ -232,24 +232,8 @@
   flex-shrink:0
 }
 
-/* Warm cream depth card, shared by the model footer and mobile sheet.
-   A light caramel fill on a pale washi track: a 24px-tall bar in the accent's
-   darkest ink read as a black slab across the bottom of the panel. */
-[data-theme="tofu"] .depth-slider{
-  --depth-track:#F2E9D7;
-  --depth-fill:#C08A5C;
-  --depth-dot:rgba(120,96,64,0.45);
-  color:var(--text-secondary)
-}
-[data-theme="tofu"] .depth-slider .depth-slider-value{color:#7A441F}
-[data-theme="tofu"] .depth-slider input::-webkit-slider-thumb{
-  background:#FFFEFA;
-  box-shadow:0 1px 3px rgba(92,72,44,0.28),0 0 0 1px rgba(143,81,38,0.22)
-}
-[data-theme="tofu"] .depth-slider input::-moz-range-thumb{
-  background:#FFFEFA;
-  box-shadow:0 1px 3px rgba(92,72,44,0.28),0 0 0 1px rgba(143,81,38,0.22)
-}
+/* Thinking depth slider now consumes unified --slider-* tokens from
+   00-design-tokens.css via 14-thinking-controls.css across all themes. */
 
 /* Model selector inherits shared semantic tokens from 05-paper-report-media.css
    and 39-shell-polish.css so typography (var(--font-ui)) and brand glyph accents

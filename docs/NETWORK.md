@@ -68,6 +68,12 @@ report to the admitted origin, route and one-use ticket.
 probe transport and read-only proxy vault when built with `native-network`.
 Probe I/O runs as a task on the binding owner's runtime. Runtime shutdown
 cancels that task and releases the probe worker waiting for its outcome.
+For proxied HTTPS origins, `reqwest`'s `connect_timeout` covers local TCP,
+upstream `CONNECT`/SOCKS5 tunnel setup, remote DNS/TCP, and end-to-end TLS
+handshake, so proxied probes apply the shared total probe budget
+(`connect_timeout + read_timeout`) to connection setup while direct probes keep
+`connect_timeout` and `.timeout(connect_timeout + read_timeout)` preserves the
+existing total probe ceiling.
 A Rust host can initialize it with `NativeNetworkBinding::for_process` using its
 authenticated owner, Settings directory and runtime. The binding captures the
 process proxy environment and creates its own report authentication key.

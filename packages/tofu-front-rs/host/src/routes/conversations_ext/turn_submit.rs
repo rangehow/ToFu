@@ -1744,7 +1744,7 @@ pub(super) async fn submit(
             routes.notify_conv_changed(owner, conversation_id, rev, false);
             if !aborted {
                 if let Some(port) = routes.dispatch_effects() {
-                    drop(tokio::task::spawn_blocking(move || {
+                    drop(crate::spawn_blocking(move || {
                         let _ = port.wake_resident(owner);
                     }));
                 }

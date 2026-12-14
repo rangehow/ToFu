@@ -1960,16 +1960,37 @@ five remote-access providers (`cloudflare_quick`, `cloudflare_named`,
 `tailscale`, `frp`, `custom_url`), log secret scrubbing, and `frpc.toml` /
 `cloudflared` release specifications.
 `packages/tofu-front-rs/host/src/routes/remote_access.rs` runs the process-local
-`RemoteAccessSupervisor` (inheriting ToFu's saved outbound proxy with
+`RemoteAccessSupervisor` (inheriting ToFu's saved outbound proxy — including
+`socks5h://` normalized to `socks5://` for Go's proxy dialer — with
 `NO_PROXY=127.0.0.1,localhost,::1`, defaulting Cloudflare Quick Tunnels to
 campus-friendly HTTP/2, and supporting one-click atomic `cloudflared` install
 via `packages/tofu-server/src/cloudflared_install.rs`) and exposes
 `/api/v4/resources/remote-access*` including per-device revocable one-scan
 browser login QR links (`/?token=tofu_admin_...` -> `HttpOnly` cookie exchange)
-and Android `tofu://connect` QR links. A shared `ProtectedHosts` registry wired
-into `AuthGate` (`packages/tofu-front-rs/host/src/storage_auth.rs`) refuses
-`AuthMode::Open` bypass and `local_first_run_token()` whenever `CF-Connecting-IP`,
-`CF-Ray`, `*.trycloudflare.com`, or any active tunnel hostname is present.
+and Android `tofu://connect` QR links. Because `ResourceNetwork` uses
+`NetworkClient::exact` (which disables automatic redirects so cross-origin hops
+cannot bypass route admission), `cloudflared_install.rs` explicitly follows
+GitHub Releases `301`/`302`/`303`/`307`/`308` redirects across `github.com` and
+its release CDN up to 10 hops, re-entering outbound route admission on each hop,
+refusing non-HTTPS downgrades, credentialed URLs, and private/loopback targets,
+and validating ELF/gzip binary headers before atomic publication. A shared
+`ProtectedHosts` registry wired into `AuthGate`
+(`packages/tofu-front-rs/host/src/storage_auth.rs`) refuses `AuthMode::Open`
+bypass and `local_first_run_token()` whenever `CF-Connecting-IP`, `CF-Ray`,
+`*.trycloudflare.com`, or any active tunnel hostname is present.
+
+To keep remote access effortless to discover and inspect without leaving an
+active conversation, the frontend exposes the global lazy action
+`openRemoteAccess` (`frontend/src/application.ts` -> `openGlobalRemoteAccess`
+in `frontend/src/features/devices.ts`) from the main topbar
+(`#remoteAccessTopbarBtn`, live-synced with active tunnel status and URL in
+`frontend/src/features/devices-pill.ts`), the Resource Dock Quick-Peek popover,
+Settings → Network (`#settingsNetworkRemoteAccessCard`,
+`frontend/src/features/settings/network-remote-access.ts`), and the Command
+Palette (`⌘K`). Inside the console (`frontend/src/features/devices/remote_access.ts`),
+live public URL and one-scan QR controls render first above provider setup,
+Cloudflare Quick Tunnel offers one-click install-and-start when `cloudflared`
+is absent, and network/proxy errors link directly to Settings → Network.
 
 **Alternatives considered.** Requiring manual reverse-proxy setup or relying on
 global `AuthMode::Private` toggle were rejected because intranet users need

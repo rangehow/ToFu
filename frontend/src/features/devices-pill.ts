@@ -85,6 +85,25 @@ function navigateHub(category?: HubCategory, opts?: { openAdd?: boolean; openRem
   collapseMobileSidebar();
 }
 
+export function syncRemoteAccessTopbar(snapshot: DevicesSnapshot, doc: Document = document): void {
+  const btn = doc.getElementById('remoteAccessTopbarBtn');
+  if (!btn) return;
+  const rawHub = snapshot.sources?.hub?.state === 'ok' ? snapshot.sources.hub.value : null;
+  const serverHub = isValidHubSnapshot(rawHub) ? rawHub : null;
+  const active = Boolean(serverHub?.summary.highlights.remote_access_active);
+  const url = serverHub?.summary.highlights.remote_access_url?.trim() || '';
+  btn.dataset.active = active ? 'true' : 'false';
+  const label = btn.querySelector<HTMLElement>('[data-remote-topbar-label]');
+  if (label) {
+    label.textContent = active ? t('devicesPage.hub.mobileConnectLive') : t('devicesPage.hub.mobileConnectBtn');
+  }
+  const title = active && url
+    ? `${t('devicesPage.remote.title')} · ${url}`
+    : t('devicesPage.remote.title');
+  btn.title = title;
+  btn.setAttribute('aria-label', title);
+}
+
 let mounted = false;
 
 export function mountDevicesPill(): void {
@@ -178,13 +197,24 @@ export function mountDevicesPill(): void {
       setPeekOpen(false);
       navigateHub();
     });
+    const mobileLive = Boolean(hub.summary.highlights.remote_access_active);
     const mobileBtn = document.createElement('button');
     mobileBtn.type = 'button';
-    mobileBtn.className = 'resource-dock__peek-action resource-dock__peek-action--full';
-    mobileBtn.textContent = t('devicesPage.hub.mobileConnectBtn');
+    mobileBtn.className = mobileLive
+      ? 'resource-dock__peek-action resource-dock__peek-action--full resource-dock__peek-action--live'
+      : 'resource-dock__peek-action resource-dock__peek-action--full';
+    mobileBtn.textContent = mobileLive
+      ? t('devicesPage.hub.mobileConnectLive')
+      : t('devicesPage.hub.mobileConnectBtn');
     mobileBtn.addEventListener('click', () => {
       setPeekOpen(false);
-      navigateHub(undefined, { openRemote: true });
+      collapseMobileSidebar();
+      const openDirect = window.TofuModules?.resolveAction('openRemoteAccess');
+      if (typeof openDirect === 'function') {
+        void openDirect();
+      } else {
+        navigateHub(undefined, { openRemote: true });
+      }
     });
     const addBtn = document.createElement('button');
     addBtn.type = 'button';
@@ -204,6 +234,7 @@ export function mountDevicesPill(): void {
     anchor.dataset.tone = tone;
     if (status) status.textContent = text;
     anchor.setAttribute('aria-label', `${t('devicesPage.pill.label')} · ${text}`);
+    syncRemoteAccessTopbar(snapshot);
     if (peekOpen) renderPeek(snapshot);
     ctaVisible = welcomeInstallVisible(snapshot);
     syncWelcomeInstall();

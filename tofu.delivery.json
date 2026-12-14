@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "landBranch": "main",
+  "generators": [
+    "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- contracts"
+  ],
+  "verifyCmd": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- contracts --check && CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- package-map --check && CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- docs-paths --check",
+  "shipCmd": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo run --locked --offline -p tofu-xtask -- ship --probe GET:/api/health:200 --probe GET:/api/v4/server-config:200,401 --probe GET:/api/v4/resources/hub:200,401 --json",
+  "postLandPolicy": "coalesced_ship",
+  "cleanupWorktree": true,
+  "toolRebuildCmd": "CARGO_TARGET_DIR=\"${CARGO_TARGET_DIR:-$TOFU_DELIVERY_CHECKOUT/target}\" cargo build --locked --offline --release -p tofu-project --bin tofu-project-cli",
+  "resolverHook": null,
+  "probes": [
+    "GET:/api/health:200",
+    "GET:/api/v4/server-config:200,401",
+    "GET:/api/v4/resources/hub:200,401"
+  ]
+}

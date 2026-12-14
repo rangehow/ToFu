@@ -407,6 +407,19 @@ setRuntimeService('_loadAgentDockBundle', loadAgentDockBundle);
 /* The Resource Hub (aliased as Devices for compatibility) is a deep-linkable workspace. */
 registerAction('openResources', () => goToWorkspace('resources'));
 registerAction('openDevices', () => goToWorkspace('resources'));
+/* Direct Public Tunnel & Mobile QR Connect console: lazy-loads the devices
+ * feature chunk (plus its stylesheet) without navigating away from chat. */
+const loadDevicesFeature = lazySingleton(() => domainLoaders.devices());
+const openRemoteAccessAction = (): void => {
+  void loadDevicesFeature()
+    .then((m) => {
+      const opener = (m as { openGlobalRemoteAccess?: () => void }).openGlobalRemoteAccess;
+      opener?.();
+    })
+    .catch((error: unknown) => console.warn('[remote-access] load failed', error));
+};
+setRuntimeService('openRemoteAccess', openRemoteAccessAction);
+registerAction('openRemoteAccess', openRemoteAccessAction);
 
 /* Unified Command Palette (⌘K) & Keyboard Shortcuts Help (⌘/): lazy lit-html surfaces (zero startup bytes). */
 const dispatchAppAction = (name: string, ...args: unknown[]): void => {

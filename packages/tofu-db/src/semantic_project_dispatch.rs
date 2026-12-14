@@ -172,13 +172,18 @@ pub(super) fn compile(
                     None => "",
                     value => identity(value, true)?,
                 };
+                let include_value = match payload.get("include_value") {
+                    None => collection == "indexes",
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => return Err(SemanticExecutionError::InvalidPayload),
+                };
                 steps.push(list_step(
                     &payload,
                     tenant,
                     owner,
                     contract::DOCUMENTS,
                     &format!("{project_key}:{collection}:{prefix}"),
-                    collection == "indexes",
+                    include_value,
                 )?);
                 missing = b"[]".to_vec();
             }
@@ -494,5 +499,154 @@ mod contract_tests {
         assert!(memo_format.starts_with("memo:<24 lowercase hex>"));
         let revision_format = keys["dag_revisions"]["format"].as_str().unwrap();
         assert!(revision_format.starts_with("rev:<dag_revision as 8 decimal digits>"));
+    }
+
+    #[test]
+    fn project_dispatch_list_include_value_matches_list_plus_get_and_preserves_defaults() {
+        use crate::protocol::{NegotiatedProtocol, Request, PROTOCOL_VERSION};
+        use crate::semantic::{admit_request, AuthenticatedScope};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let owner_id = 11u64;
+        let project = "/work/dispatch-parity";
+
+        let call = |database: &mut AuthorityDatabase,
+                    operation: &str,
+                    payload: Value,
+                    command_id: Option<&str>|
+         -> Result<Value, SemanticExecutionError> {
+            let req = Request {
+                correlation_id: [5; 16],
+                deadline_unix_ms: 10_000_000_000,
+                owner_id,
+                tenant_id: Some(7),
+                command_id: command_id.map(str::to_owned),
+                schema_id: STORAGE_SCHEMA_VERSION,
+                operation: operation.to_owned(),
+                payload: serde_json::to_vec(&payload).unwrap(),
+            };
+            let negotiated = NegotiatedProtocol {
+                protocol_version: PROTOCOL_VERSION,
+                schema_id: STORAGE_SCHEMA_VERSION,
+            };
+            let scope = AuthenticatedScope {
+                owner_id,
+                tenant_id: Some(7),
+            };
+            let admitted = admit_request(&req, negotiated, scope, 2_000).unwrap();
+            let bytes = execute_admitted_request(database, admitted, 2_000)?;
+            serde_json::from_slice(&bytes)
+                .map_err(|_| SemanticExecutionError::Integrity("invalid json response".to_owned()))
+        };
+
+        call(
+            &mut database,
+            "project.dispatch.commit",
+            json!({
+                "user_id": owner_id,
+                "project_path": project,
+                "expected_revision": 0,
+                "head": {"format": "tofu.project-dispatch-storage/v2", "owner": owner_id, "projectPath": project, "state": {}},
+                "changes": [
+                    {"collection": "task_nodes", "id": "node-a", "expected_version": 0, "value": {"nodeId": "node-a", "title": "A"}},
+                    {"collection": "task_nodes", "id": "node-b", "expected_version": 0, "value": {"nodeId": "node-b", "title": "B"}},
+                    {"collection": "decisions", "id": "dec:01", "expected_version": 0, "value": {"decisionId": "dec:01", "title": "Confirm"}},
+                    {"collection": "indexes", "id": "assignments:order:001", "expected_version": 0, "value": {"id": "asgn-1"}}
+                ]
+            }),
+            Some("seed-list-parity"),
+        )
+        .unwrap();
+
+        // Default omitted `include_value`: false for non-indexes, true for indexes.
+        let default_nodes = call(
+            &mut database,
+            "project.dispatch.list",
+            json!({"user_id": owner_id, "project_path": project, "collection": "task_nodes"}),
+            None,
+        )
+        .unwrap();
+        let default_nodes = default_nodes.as_array().unwrap();
+        assert_eq!(default_nodes.len(), 2);
+        assert!(default_nodes.iter().all(|row| row.get("value").is_none()));
+
+        let default_indexes = call(
+            &mut database,
+            "project.dispatch.list",
+            json!({"user_id": owner_id, "project_path": project, "collection": "indexes"}),
+            None,
+        )
+        .unwrap();
+        let default_indexes = default_indexes.as_array().unwrap();
+        assert_eq!(default_indexes.len(), 1);
+        assert_eq!(default_indexes[0]["value"], json!({"id": "asgn-1"}));
+
+        // Explicit `include_value: false` overrides indexes default.
+        let header_only_indexes = call(
+            &mut database,
+            "project.dispatch.list",
+            json!({
+                "user_id": owner_id,
+                "project_path": project,
+                "collection": "indexes",
+                "include_value": false
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(header_only_indexes[0].get("value").is_none());
+
+        // Explicit `include_value: true` returns byte-identical documents to list + get.
+        for (col, ids) in [
+            ("task_nodes", vec!["node-a", "node-b"]),
+            ("decisions", vec!["dec:01"]),
+        ] {
+            let listed = call(
+                &mut database,
+                "project.dispatch.list",
+                json!({
+                    "user_id": owner_id,
+                    "project_path": project,
+                    "collection": col,
+                    "include_value": true
+                }),
+                None,
+            )
+            .unwrap();
+            let rows = listed.as_array().unwrap();
+            assert_eq!(rows.len(), ids.len());
+            for (row, id) in rows.iter().zip(ids.iter()) {
+                let got = call(
+                    &mut database,
+                    "project.dispatch.get",
+                    json!({
+                        "user_id": owner_id,
+                        "project_path": project,
+                        "collection": col,
+                        "id": id
+                    }),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(row["value"], got["value"]);
+                assert_eq!(row["version"], got["version"]);
+                assert_eq!(row["updated_at_ms"], got["updated_at_ms"]);
+            }
+        }
+
+        // Non-boolean `include_value` is rejected with database_protocol_error.
+        let invalid = call(
+            &mut database,
+            "project.dispatch.list",
+            json!({
+                "user_id": owner_id,
+                "project_path": project,
+                "collection": "task_nodes",
+                "include_value": "true"
+            }),
+            None,
+        );
+        assert_eq!(invalid.unwrap_err().code(), "database_protocol_error");
     }
 }

@@ -317,6 +317,21 @@ pub trait ConversationSyncStore: Send + Sync + 'static {
         cancellation: Option<&Cancellation>,
     ) -> Result<Option<Value>, SyncStorageError>;
 
+    /// Pipelined batch fetch for initial multiplexed `turn.sync.changes` reads.
+    /// Production overrides this with `StorageV2Client::query_many` so N streams
+    /// connecting together execute one pipelined exchange instead of N serial
+    /// round-trips while preserving per-conversation errors.
+    fn changes_batch(
+        &self,
+        requests: &[ChangesRequest],
+        cancellation: Option<&Cancellation>,
+    ) -> Vec<Result<Option<Value>, SyncStorageError>> {
+        requests
+            .iter()
+            .map(|request| self.changes(request, cancellation))
+            .collect()
+    }
+
     fn task_event(
         &self,
         _task_id: &str,
@@ -360,6 +375,23 @@ pub trait ConversationSyncStore: Send + Sync + 'static {
         std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<Option<Value>, SyncStorageError>>
+                    + Send
+                    + 'a,
+            >,
+        >,
+    > {
+        None
+    }
+
+    /// Optional native async pipelined batch fetch for `turn.sync.changes`.
+    fn changes_batch_async<'a>(
+        &'a self,
+        _requests: &'a [ChangesRequest],
+        _cancellation: Option<Arc<Cancellation>>,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Vec<Result<Option<Value>, SyncStorageError>>>
                     + Send
                     + 'a,
             >,
@@ -412,36 +444,74 @@ impl StorageConversationSyncStore {
     }
 }
 
+fn changes_payload(request: &ChangesRequest) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(request.conversation_id.clone()),
+    );
+    payload.insert("user_id".to_owned(), Value::from(request.user_id));
+    payload.insert("after".to_owned(), Value::from(request.after));
+    payload.insert("limit".to_owned(), Value::from(request.limit));
+    if let Some(max_bytes) = request.max_bytes {
+        payload.insert("max_bytes".to_owned(), Value::from(max_bytes));
+    }
+    payload
+}
+
+fn decode_changes_result(
+    result: Result<Value, StorageError>,
+) -> Result<Option<Value>, SyncStorageError> {
+    let result = result.map_err(SyncStorageError::from)?;
+    if result.is_null() {
+        return Ok(None);
+    }
+    if !result.is_object() {
+        return Err(SyncStorageError::protocol(
+            "Invalid conversation sync change result",
+        ));
+    }
+    Ok(Some(result))
+}
+
 impl ConversationSyncStore for StorageConversationSyncStore {
     fn changes(
         &self,
         request: &ChangesRequest,
         cancellation: Option<&Cancellation>,
     ) -> Result<Option<Value>, SyncStorageError> {
-        let mut payload = Map::new();
-        payload.insert(
-            "conversation_id".to_owned(),
-            Value::String(request.conversation_id.clone()),
-        );
-        payload.insert("user_id".to_owned(), Value::from(request.user_id));
-        payload.insert("after".to_owned(), Value::from(request.after));
-        payload.insert("limit".to_owned(), Value::from(request.limit));
-        if let Some(max_bytes) = request.max_bytes {
-            payload.insert("max_bytes".to_owned(), Value::from(max_bytes));
-        }
+        let payload = changes_payload(request);
         let result = self
             .client
-            .query("turn.sync.changes", Some(&payload), None, cancellation)
-            .map_err(SyncStorageError::from)?;
-        if result.is_null() {
-            return Ok(None);
+            .query("turn.sync.changes", Some(&payload), None, cancellation);
+        decode_changes_result(result)
+    }
+
+    fn changes_batch(
+        &self,
+        requests: &[ChangesRequest],
+        cancellation: Option<&Cancellation>,
+    ) -> Vec<Result<Option<Value>, SyncStorageError>> {
+        if requests.is_empty() {
+            return Vec::new();
         }
-        if !result.is_object() {
-            return Err(SyncStorageError::protocol(
-                "Invalid conversation sync change result",
-            ));
+        if requests.len() == 1 {
+            return vec![self.changes(&requests[0], cancellation)];
         }
-        Ok(Some(result))
+        let batch: Vec<(String, Option<Map<String, Value>>)> = requests
+            .iter()
+            .map(|request| {
+                (
+                    "turn.sync.changes".to_owned(),
+                    Some(changes_payload(request)),
+                )
+            })
+            .collect();
+        self.client
+            .query_many(&batch, None)
+            .into_iter()
+            .map(decode_changes_result)
+            .collect()
     }
 
     fn task_event(
@@ -528,17 +598,7 @@ impl ConversationSyncStore for StorageConversationSyncStore {
         if !self.client.has_async_mux() {
             return None;
         }
-        let mut payload = Map::new();
-        payload.insert(
-            "conversation_id".to_owned(),
-            Value::String(request.conversation_id.clone()),
-        );
-        payload.insert("user_id".to_owned(), Value::from(request.user_id));
-        payload.insert("after".to_owned(), Value::from(request.after));
-        payload.insert("limit".to_owned(), Value::from(request.limit));
-        if let Some(max_bytes) = request.max_bytes {
-            payload.insert("max_bytes".to_owned(), Value::from(max_bytes));
-        }
+        let payload = changes_payload(request);
         Some(Box::pin(async move {
             let result = self
                 .client
@@ -548,17 +608,59 @@ impl ConversationSyncStore for StorageConversationSyncStore {
                     None,
                     cancellation.as_ref(),
                 )
+                .await;
+            decode_changes_result(result)
+        }))
+    }
+
+    fn changes_batch_async<'a>(
+        &'a self,
+        requests: &'a [ChangesRequest],
+        cancellation: Option<Arc<Cancellation>>,
+    ) -> Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Vec<Result<Option<Value>, SyncStorageError>>>
+                    + Send
+                    + 'a,
+            >,
+        >,
+    > {
+        if !self.client.has_async_mux() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            if requests.is_empty() {
+                return Vec::new();
+            }
+            if requests.len() == 1 {
+                let payload = changes_payload(&requests[0]);
+                let result = self
+                    .client
+                    .query_async(
+                        "turn.sync.changes",
+                        Some(&payload),
+                        None,
+                        cancellation.as_ref(),
+                    )
+                    .await;
+                return vec![decode_changes_result(result)];
+            }
+            let batch: Vec<(String, Option<Map<String, Value>>)> = requests
+                .iter()
+                .map(|request| {
+                    (
+                        "turn.sync.changes".to_owned(),
+                        Some(changes_payload(request)),
+                    )
+                })
+                .collect();
+            self.client
+                .query_many_async(&batch, None)
                 .await
-                .map_err(SyncStorageError::from)?;
-            if result.is_null() {
-                return Ok(None);
-            }
-            if !result.is_object() {
-                return Err(SyncStorageError::protocol(
-                    "Invalid conversation sync change result",
-                ));
-            }
-            Ok(Some(result))
+                .into_iter()
+                .map(decode_changes_result)
+                .collect()
         }))
     }
 
@@ -1160,6 +1262,19 @@ impl DisconnectGroup {
         self.notify.notify_waiters();
     }
 
+    async fn wait_cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+
     async fn sleep_or_cancelled(&self, duration: Duration) -> bool {
         if self.is_cancelled() {
             return true;
@@ -1371,28 +1486,20 @@ impl ConversationSse {
         let (tx, rx) = mpsc::channel::<Bytes>(8);
         let disconnect = DisconnectGroup::new();
 
-        for (index, stream) in parsed.streams.into_iter().enumerate() {
-            let sse = Arc::clone(self);
-            let tx = tx.clone();
-            let disconnect = Arc::clone(&disconnect);
-            let principal_key = principal_key.clone();
-            let stream_client_id = parsed.stream_client_id.clone();
-            let options = parsed.options;
-            tokio::spawn(async move {
-                sse.run_multiplexed_stream(
-                    index,
-                    stream,
-                    user_id,
-                    principal_key,
-                    stream_client_id,
-                    options,
-                    tx,
-                    disconnect,
-                )
-                .await;
-            });
-        }
-        drop(tx);
+        let sse = Arc::clone(self);
+        let disconnect_task = Arc::clone(&disconnect);
+        tokio::spawn(async move {
+            sse.run_multiplexed_batch(
+                parsed.streams,
+                user_id,
+                principal_key,
+                parsed.stream_client_id,
+                parsed.options,
+                tx,
+                disconnect_task,
+            )
+            .await;
+        });
 
         sse_stream_response(
             rx,
@@ -1528,13 +1635,246 @@ impl ConversationSse {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_multiplexed_stream(
+    async fn run_multiplexed_batch(
+        self: Arc<Self>,
+        streams: Vec<StreamSubscriptionSpec>,
+        user_id: i64,
+        principal_key: String,
+        stream_client_id: String,
+        options: PayloadOptions,
+        tx: mpsc::Sender<Bytes>,
+        disconnect: Arc<DisconnectGroup>,
+    ) {
+        struct ReadyMultiplexedStream {
+            index: usize,
+            stream: StreamSubscriptionSpec,
+            after: ReplayPosition,
+            page_bytes: u64,
+            subscription: Arc<ConversationWakeSubscription>,
+            close_guard: SubscriptionCloseGuard,
+        }
+
+        let mut immediate_closed: Vec<(FrameMode, Value)> = Vec::new();
+        let mut ready: Vec<ReadyMultiplexedStream> = Vec::with_capacity(streams.len());
+
+        for (index, stream) in streams.into_iter().enumerate() {
+            let frame_mode = FrameMode::Multiplexed(index);
+            let page_bytes = stream.window_bytes.unwrap_or(WINDOW_BYTES_MAX);
+            let after =
+                match decode_cursor(&stream.conversation_id, user_id, stream.after.as_deref()) {
+                    Ok(position) => position,
+                    Err(_) => {
+                        immediate_closed.push((
+                            frame_mode,
+                            stream_closed_event(&stream.conversation_id, 400, "invalid_cursor"),
+                        ));
+                        continue;
+                    }
+                };
+
+            let subscription = self.broker.subscribe(
+                user_id,
+                &stream.conversation_id,
+                &principal_key,
+                &stream_client_id,
+                stream.stream_generation,
+            );
+            let close_guard =
+                SubscriptionCloseGuard::new(Arc::clone(&subscription), "generator_closed");
+            disconnect.register(Arc::clone(&subscription));
+
+            if subscription.is_closed() {
+                if !disconnect.is_cancelled() {
+                    immediate_closed.push((
+                        frame_mode,
+                        stream_closed_event(
+                            &stream.conversation_id,
+                            204,
+                            &subscription.close_reason(),
+                        ),
+                    ));
+                }
+                continue;
+            }
+
+            ready.push(ReadyMultiplexedStream {
+                index,
+                stream,
+                after,
+                page_bytes,
+                subscription,
+                close_guard,
+            });
+        }
+
+        if !immediate_closed.is_empty() {
+            let tx_closed = tx.clone();
+            let disconnect_closed = Arc::clone(&disconnect);
+            tokio::spawn(async move {
+                for (frame_mode, closed) in immediate_closed {
+                    if disconnect_closed.is_cancelled() {
+                        break;
+                    }
+                    if tx_closed
+                        .send(format_sse_frame(frame_mode, &closed, None))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+
+        if ready.is_empty() || disconnect.is_cancelled() {
+            return;
+        }
+
+        let requests: Vec<ChangesRequest> = ready
+            .iter()
+            .map(|item| ChangesRequest {
+                conversation_id: item.stream.conversation_id.clone(),
+                user_id,
+                after: item.after.sequence,
+                limit: CHANGES_PAGE_LIMIT,
+                max_bytes: Some(item.page_bytes),
+            })
+            .collect();
+        let meta: Vec<(String, ReplayPosition)> = ready
+            .iter()
+            .map(|item| (item.stream.conversation_id.clone(), item.after.clone()))
+            .collect();
+
+        let initial_results = {
+            let batch_fut = self.read_changes_pages_batch(&requests, &meta, user_id, options);
+            tokio::pin!(batch_fut);
+            tokio::select! {
+                biased;
+                _ = disconnect.wait_cancelled() => return,
+                results = &mut batch_fut => results,
+            }
+        };
+
+        if disconnect.is_cancelled() {
+            return;
+        }
+
+        let mut results_iter = initial_results.into_iter();
+        for item in ready {
+            let initial_result = results_iter.next().unwrap_or_else(|| {
+                Err(SyncStorageError::protocol(
+                    "Missing batched conversation sync change result",
+                ))
+            });
+            let sse = Arc::clone(&self);
+            let tx = tx.clone();
+            let disconnect = Arc::clone(&disconnect);
+            tokio::spawn(async move {
+                sse.run_multiplexed_stream_with_initial(
+                    item.index,
+                    item.stream,
+                    user_id,
+                    item.after,
+                    item.page_bytes,
+                    item.subscription,
+                    item.close_guard,
+                    initial_result,
+                    options,
+                    tx,
+                    disconnect,
+                )
+                .await;
+            });
+        }
+    }
+
+    async fn read_changes_pages_batch(
+        &self,
+        requests: &[ChangesRequest],
+        meta: &[(String, ReplayPosition)],
+        user_id: i64,
+        options: PayloadOptions,
+    ) -> Vec<Result<Option<ChangesPage>, SyncStorageError>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        if let Some(fut) = self.store.changes_batch_async(requests, None) {
+            let raw_results = fut.await;
+            let mut pages = Vec::with_capacity(requests.len());
+            for (raw_result, (conv_id, after)) in raw_results.into_iter().zip(meta.iter()) {
+                match raw_result {
+                    Ok(None) => pages.push(Ok(None)),
+                    Err(error) => pages.push(Err(error)),
+                    Ok(Some(stored)) => {
+                        let built = build_changes_page_async(
+                            conv_id,
+                            user_id,
+                            after,
+                            &stored,
+                            options,
+                            self.store.as_ref(),
+                        )
+                        .await
+                        .map(Some);
+                        pages.push(built);
+                    }
+                }
+            }
+            return pages;
+        }
+
+        let store = Arc::clone(&self.store);
+        let requests_owned = requests.to_vec();
+        let meta_owned = meta.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            let raw_results = store.changes_batch(&requests_owned, None);
+            let mut pages = Vec::with_capacity(requests_owned.len());
+            for (raw_result, (conv_id, after)) in raw_results.into_iter().zip(meta_owned.iter()) {
+                match raw_result {
+                    Ok(None) => pages.push(Ok(None)),
+                    Err(error) => pages.push(Err(error)),
+                    Ok(Some(stored)) => {
+                        let built = build_changes_page(
+                            conv_id,
+                            user_id,
+                            after,
+                            &stored,
+                            options,
+                            store.as_ref(),
+                        )
+                        .map(Some);
+                        pages.push(built);
+                    }
+                }
+            }
+            pages
+        })
+        .await
+        {
+            Ok(pages) => pages,
+            Err(_) => (0..requests.len())
+                .map(|_| {
+                    Err(SyncStorageError::new(
+                        "database_unavailable",
+                        "storage read task failed",
+                        true,
+                    ))
+                })
+                .collect(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_multiplexed_stream_with_initial(
         self: Arc<Self>,
         index: usize,
         stream: StreamSubscriptionSpec,
         user_id: i64,
-        principal_key: String,
-        stream_client_id: String,
+        after: ReplayPosition,
+        page_bytes: u64,
+        subscription: Arc<ConversationWakeSubscription>,
+        _close_guard: SubscriptionCloseGuard,
+        initial_result: Result<Option<ChangesPage>, SyncStorageError>,
         options: PayloadOptions,
         tx: mpsc::Sender<Bytes>,
         disconnect: Arc<DisconnectGroup>,
@@ -1546,27 +1886,6 @@ impl ConversationSse {
         } else {
             stream.window_bytes
         };
-        let page_bytes = stream.window_bytes.unwrap_or(WINDOW_BYTES_MAX);
-
-        let after = match decode_cursor(&conversation_id, user_id, stream.after.as_deref()) {
-            Ok(position) => position,
-            Err(_) => {
-                let closed = stream_closed_event(&conversation_id, 400, "invalid_cursor");
-                let _ = tx.send(format_sse_frame(frame_mode, &closed, None)).await;
-                return;
-            }
-        };
-
-        let subscription = self.broker.subscribe(
-            user_id,
-            &conversation_id,
-            &principal_key,
-            &stream_client_id,
-            stream.stream_generation,
-        );
-        let _close_guard =
-            SubscriptionCloseGuard::new(Arc::clone(&subscription), "generator_closed");
-        disconnect.register(Arc::clone(&subscription));
 
         if subscription.is_closed() {
             if !disconnect.is_cancelled() {
@@ -1577,19 +1896,7 @@ impl ConversationSse {
             return;
         }
 
-        // Initial ownership/read probe + first page load in one storage read.
-        let initial_page = match self
-            .read_changes_page(
-                &conversation_id,
-                user_id,
-                &after,
-                CHANGES_PAGE_LIMIT,
-                Some(page_bytes),
-                options,
-                Some(Arc::clone(subscription.cancellation())),
-            )
-            .await
-        {
+        let initial_page = match initial_result {
             Ok(None) => {
                 subscription.close("not_found");
                 if !disconnect.is_cancelled() {
@@ -4039,5 +4346,238 @@ mod tests {
             tofu_contracts::turn_steer::TOOL_REJECTION_ATTEMPTED_MAX_CHARS
         );
         assert_eq!(ops[2]["value"]["author"]["text"], json!("patch steer"));
+    }
+
+    #[tokio::test]
+    async fn handle_multiplexed_batches_initial_changes_into_one_query_many_across_15_conversations(
+    ) {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingMuxSyncStore {
+            use_async_batch: bool,
+            single_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            batch_sizes: Mutex<Vec<usize>>,
+        }
+
+        impl CountingMuxSyncStore {
+            fn eval_one(&self, req: &ChangesRequest) -> Result<Option<Value>, SyncStorageError> {
+                assert_eq!(req.user_id, 7);
+                if req.conversation_id == "conv-missing" {
+                    return Ok(None);
+                }
+                if req.conversation_id == "conv-forbidden" {
+                    return Err(SyncStorageError::new(
+                        "database_forbidden",
+                        "owner mismatch",
+                        false,
+                    ));
+                }
+                Ok(Some(json!({
+                    "head": 1,
+                    "authorityEpoch": EPOCH,
+                    "headDigest": DIGEST,
+                    "anchorDigest": Value::Null,
+                    "hasMore": false,
+                    "changeDigests": [DIGEST],
+                    "events": [{
+                        "type": "turn.upsert",
+                        "syncSeq": 1,
+                        "conversationId": req.conversation_id,
+                        "payload": {
+                            "turns": [{
+                                "turnId": format!("t-{}", req.conversation_id),
+                                "projection": {"content": format!("hello-{}", req.conversation_id)}
+                            }]
+                        }
+                    }]
+                })))
+            }
+        }
+
+        impl ConversationSyncStore for CountingMuxSyncStore {
+            fn changes(
+                &self,
+                request: &ChangesRequest,
+                _cancellation: Option<&Cancellation>,
+            ) -> Result<Option<Value>, SyncStorageError> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                self.eval_one(request)
+            }
+
+            fn changes_batch(
+                &self,
+                requests: &[ChangesRequest],
+                _cancellation: Option<&Cancellation>,
+            ) -> Vec<Result<Option<Value>, SyncStorageError>> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                self.batch_sizes.lock().unwrap().push(requests.len());
+                requests.iter().map(|req| self.eval_one(req)).collect()
+            }
+
+            fn changes_async<'a>(
+                &'a self,
+                request: &'a ChangesRequest,
+                _cancellation: Option<Arc<Cancellation>>,
+            ) -> Option<
+                std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<Option<Value>, SyncStorageError>>
+                            + Send
+                            + 'a,
+                    >,
+                >,
+            > {
+                if !self.use_async_batch {
+                    return None;
+                }
+                Some(Box::pin(async move {
+                    self.single_calls.fetch_add(1, Ordering::SeqCst);
+                    self.eval_one(request)
+                }))
+            }
+
+            fn changes_batch_async<'a>(
+                &'a self,
+                requests: &'a [ChangesRequest],
+                _cancellation: Option<Arc<Cancellation>>,
+            ) -> Option<
+                std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Vec<Result<Option<Value>, SyncStorageError>>,
+                            > + Send
+                            + 'a,
+                    >,
+                >,
+            > {
+                if !self.use_async_batch {
+                    return None;
+                }
+                Some(Box::pin(async move {
+                    self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                    self.batch_sizes.lock().unwrap().push(requests.len());
+                    requests.iter().map(|req| self.eval_one(req)).collect()
+                }))
+            }
+        }
+
+        let principal = AuthContext {
+            key_id: "k-mux".to_owned(),
+            name: "mux-test".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "7".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        };
+
+        let mut streams_spec = Vec::new();
+        for i in 0..13 {
+            streams_spec.push(json!({
+                "conversationId": format!("conv-{i:02}"),
+                "streamGeneration": 1,
+            }));
+        }
+        streams_spec.push(json!({
+            "conversationId": "conv-missing",
+            "streamGeneration": 1,
+        }));
+        streams_spec.push(json!({
+            "conversationId": "conv-forbidden",
+            "streamGeneration": 1,
+        }));
+        assert_eq!(streams_spec.len(), 15);
+        let raw_streams = serde_json::to_string(&streams_spec).unwrap();
+        let query = format!(
+            "streamClientId=client-mux&streams={}",
+            url::form_urlencoded::byte_serialize(raw_streams.as_bytes()).collect::<String>()
+        );
+
+        for use_async_batch in [true, false] {
+            let store = Arc::new(CountingMuxSyncStore {
+                use_async_batch,
+                single_calls: AtomicUsize::new(0),
+                batch_calls: AtomicUsize::new(0),
+                batch_sizes: Mutex::new(Vec::new()),
+            });
+            let sse = ConversationSse::with_config(
+                store.clone(),
+                ConversationSseConfig {
+                    heartbeat_interval: Duration::from_secs(60),
+                    watch_backoff: Duration::from_millis(50),
+                    server_boot_id: "boot-test".to_owned(),
+                },
+            );
+
+            let resp = sse
+                .handle_multiplexed(Some(&query), Some(&principal), "req-mux-15")
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body();
+
+            let mut seen_upserts: BTreeMap<usize, Value> = BTreeMap::new();
+            let mut seen_closed: BTreeMap<usize, Value> = BTreeMap::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while seen_upserts.len() + seen_closed.len() < 15 {
+                let frame = tokio::time::timeout_at(deadline, body.frame())
+                    .await
+                    .expect("timed out waiting for multiplexed SSE frames")
+                    .expect("stream ended early")
+                    .expect("frame ok");
+                let bytes = frame.into_data().expect("data frame");
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let event_type = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("event: "))
+                    .unwrap_or("");
+                let data_lines: Vec<&str> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .collect();
+                if data_lines.len() < 2 {
+                    continue;
+                }
+                let index: usize = data_lines[0].parse().unwrap();
+                let payload: Value = serde_json::from_str(data_lines[1]).unwrap();
+                match event_type {
+                    "turn.upsert" => {
+                        seen_upserts.insert(index, payload);
+                    }
+                    "stream.closed" => {
+                        seen_closed.insert(index, payload);
+                    }
+                    _ => {}
+                }
+            }
+            drop(body);
+
+            assert_eq!(
+                store.batch_calls.load(Ordering::SeqCst),
+                1,
+                "use_async_batch={use_async_batch}: expected exactly 1 initial batch read"
+            );
+            assert_eq!(*store.batch_sizes.lock().unwrap(), vec![15]);
+            assert_eq!(
+                store.single_calls.load(Ordering::SeqCst),
+                0,
+                "use_async_batch={use_async_batch}: expected 0 uncoalesced single changes RPCs"
+            );
+            assert_eq!(seen_upserts.len(), 13);
+            for i in 0..13 {
+                let ev = &seen_upserts[&i];
+                assert_eq!(
+                    ev["payload"]["turns"][0]["projection"]["content"],
+                    json!(format!("hello-conv-{i:02}"))
+                );
+            }
+            assert_eq!(seen_closed[&13]["status"], json!(404));
+            assert_eq!(seen_closed[&13]["code"], json!("not_found"));
+            assert_eq!(seen_closed[&14]["status"], json!(403));
+            assert_eq!(seen_closed[&14]["code"], json!("database_forbidden"));
+        }
     }
 }

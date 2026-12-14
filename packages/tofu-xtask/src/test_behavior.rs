@@ -456,9 +456,7 @@ pub(crate) fn plan_behavior(
                     plan.frontend_checks.insert(check.to_owned());
                 }
             }
-            if path.starts_with("frontend/src/styles/")
-                || matches!(path.as_str(), "static/styles.css" | "static/settings.css")
-            {
+            if path.starts_with("frontend/src/styles/") || path == "static/styles.css" {
                 for check in [
                     "check:styles-compose",
                     "check:style-tokens",

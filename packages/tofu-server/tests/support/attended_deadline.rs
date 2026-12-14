@@ -33,13 +33,11 @@ fn verify_sqlite(max_tool_calls: Option<u64>) {
 }
 
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_deadline_stops_before_and_during_model_transport() {
     verify_tofudb(None);
 }
 
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_combined_deadline_stops_before_and_during_model_transport() {
     verify_tofudb(Some(1));
 }

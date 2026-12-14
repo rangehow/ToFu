@@ -32,7 +32,6 @@
 # feature commit regenerates these, which otherwise drowns the authored hunks.
 frontend/src/runtime/app-runtime.js linguist-generated=true -diff
 static/styles.css linguist-generated=true -diff
-static/settings.css linguist-generated=true -diff
 
 # Other generated outputs (regenerators live in scripts/gen_*). Same rule:
 # review the generator and its source contract, not the emitted artifact.

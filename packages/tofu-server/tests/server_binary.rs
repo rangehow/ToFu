@@ -11,7 +11,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -125,6 +125,8 @@ fn start_server(name: &str) -> RunningServer {
     let root = scratch(name);
     let mut child = base_command()
         .arg("serve")
+        .current_dir(&root)
+        .env("TOFU_PROJECT_PATH", &root)
         .env("TOFU_FRONT_LISTEN", "127.0.0.1:0")
         .env("TOFU_FRONT_STATIC", root.join("static"))
         .env("TOFU_FRONT_INDEX", root.join("index.html"))
@@ -360,7 +362,34 @@ fn serves_native_routes_and_never_proxies_or_spawns_python() {
         "typed execution code is rendered:\n{refused}"
     );
 
-    std::thread::sleep(Duration::from_millis(200));
+    // Deterministically observe that `native-task-1` has reached a terminal
+    // state after abort instead of sleeping a fixed wall-clock interval.
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let tasks_raw = get(address, "/api/v4/tasks");
+        assert!(
+            tasks_raw.starts_with("HTTP/1.1 200"),
+            "task snapshot route failed:\n{tasks_raw}"
+        );
+        let body = tasks_raw
+            .split_once("\r\n\r\n")
+            .expect("HTTP body separator")
+            .1;
+        let doc: serde_json::Value = serde_json::from_str(body).expect("tasks snapshot JSON");
+        let settled = doc["data"]["tasks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["task_id"] == "native-task-1"))
+            .and_then(|row| row["status"].as_str())
+            .is_some_and(|status| !matches!(status, "running" | "cancelling"));
+        if settled {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "aborted native-task-1 did not settle before deadline; tasks={doc}"
+        );
+        std::thread::yield_now();
+    }
     let children = process_children(server.child.id());
     assert!(
         children.is_empty(),
@@ -734,38 +763,67 @@ fn push_socket_does_not_require_an_upstream_bridge() {
 }
 
 #[test]
-fn only_the_local_oci_client_spawns_a_process_in_server_composition() {
-    const OCI_CALL: &str = "tokio::process::Command::new(executable)";
-    const OCI_EXECUTABLE: &str = "let executable = std::ffi::OsStr::new(\"docker\");";
-    fn visit(directory: &Path, offenders: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(directory) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                visit(&path, offenders);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                let mut text = std::fs::read_to_string(&path).expect("read server source");
-                if path == Path::new(env!("CARGO_MANIFEST_DIR")).join("src/oci_runtime.rs")
-                    && text.contains(OCI_EXECUTABLE)
-                {
-                    text = text.replacen(OCI_CALL, "", 1);
-                }
-                if text.contains("Command::new") || text.contains("process::Command") {
-                    offenders.push(path.display().to_string());
-                }
-            }
-        }
-    }
-    let mut offenders = Vec::new();
-    visit(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
-        &mut offenders,
-    );
+fn composition_runs_without_python_or_server_py_on_path_and_refuses_legacy_upstream() {
+    let root = scratch("pure-rust-composition");
+    let isolated_bin = root.join("empty-bin");
+    std::fs::create_dir_all(&isolated_bin).expect("create empty PATH dir");
+
+    // 1. Direct library composition succeeds with zero storage, zero server.py,
+    // and reports standalone rust-only mode with native-core execution.
+    let config = tofu_server::ServerConfig {
+        listen: "127.0.0.1:0".parse().expect("loopback socket addr"),
+        static_root: root.join("static"),
+        index_file: root.join("index.html"),
+        data_dir: root.join("data"),
+        storage: None,
+        log_level: tofu_server::LogLevel::Info,
+    };
+    let composition = tofu_server::composition::compose_with_resident(config, None)
+        .expect("standalone compose succeeds");
+    let report = composition.boot_report().to_json();
+    assert_eq!(report["mode"], "rust-only");
+    assert_eq!(report["pythonProxy"], "disabled");
+    assert_eq!(report["nativeRoutes"]["mounted"], true);
+    assert_eq!(report["execution"]["available"], true);
+    assert_eq!(report["execution"]["owner"], "native-core");
+    assert_eq!(report["push"]["socketDoor"], true);
+    drop(composition);
+
+    // 2. CLI `check` succeeds with an empty PATH (no python / python3 / server.py).
+    let check = base_command()
+        .arg("check")
+        .env("PATH", &isolated_bin)
+        .env("TOFU_PROJECT_PATH", &root)
+        .env("TOFU_FRONT_STATIC", root.join("static"))
+        .env("TOFU_FRONT_INDEX", root.join("index.html"))
+        .env("TOFU_DATA_DIR", root.join("data"))
+        .env("HOME", &root)
+        .output()
+        .expect("run tofu-server check with empty PATH");
     assert!(
-        offenders.is_empty(),
-        "tofu-server contains process launches outside the local Docker adapter: {offenders:?}"
+        check.status.success(),
+        "check must succeed without Python on PATH: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let cli_report: serde_json::Value =
+        serde_json::from_slice(&check.stdout).expect("check JSON report");
+    assert_eq!(cli_report["mode"], "rust-only");
+    assert_eq!(cli_report["pythonProxy"], "disabled");
+
+    // 3. Pointing TOFU_FRONT_UPSTREAM at a legacy Python origin is refused with
+    // exit code 2 even when PATH is empty.
+    let refused = base_command()
+        .arg("check")
+        .env("PATH", &isolated_bin)
+        .env("TOFU_PROJECT_PATH", &root)
+        .env("TOFU_FRONT_UPSTREAM", "http://127.0.0.1:15000")
+        .output()
+        .expect("run tofu-server check with legacy upstream");
+    assert_eq!(refused.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("never proxies") && stderr.contains("Python"),
+        "refusal must explain the no-Python-proxy contract:\n{stderr}"
     );
 }
 

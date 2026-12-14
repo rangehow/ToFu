@@ -215,7 +215,7 @@ async function runBundleBudget(manifest, artifactDir) {
   // JS startup accounting above; report its gzip size in the same log so
   // growth is visible. Enforcement stays with the raw-byte sheet budgets
   // in scripts/check_style_tokens.mjs — no second ceiling is invented here.
-  const cssSheets = await Promise.all(['styles.css', 'settings.css'].map(async (sheet) => {
+  const cssSheets = await Promise.all(['styles.css'].map(async (sheet) => {
     try {
       const compressed = await gzipAsync(await readFile(join(root, 'static', sheet)), { level: 9 });
       return { sheet, bytes: compressed.length };

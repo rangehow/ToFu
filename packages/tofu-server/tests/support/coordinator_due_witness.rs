@@ -12,7 +12,6 @@ fn sqlite_project_dispatch_fences_the_exact_due_commitment() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_project_dispatch_fences_the_exact_due_commitment() {
     verify(false);
 }

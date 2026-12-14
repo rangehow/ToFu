@@ -12,7 +12,6 @@ fn sqlite_retained_plan_executes_exact_handoff() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_retained_plan_executes_exact_handoff() {
     verify(false);
 }

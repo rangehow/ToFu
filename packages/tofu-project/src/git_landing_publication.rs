@@ -1187,7 +1187,6 @@ fn verify_generated_tree(
             generator[1].clone(),
             "scripts/style_token_policy.mjs".to_owned(),
             "static/styles.css".to_owned(),
-            "static/settings.css".to_owned(),
         ],
         _ => {
             return Err(landing_err(format!(
@@ -2197,7 +2196,6 @@ mod tests {
             )).unwrap();
         }
         fs::write(top.join("scripts/style_token_policy.mjs"), "").unwrap();
-        fs::write(top.join("static/settings.css"), "").unwrap();
         git(top, &["add", "."]);
         git(top, &["commit", "-qm", "presentation authority"]);
         let before = git(top, &["rev-parse", "HEAD"]);

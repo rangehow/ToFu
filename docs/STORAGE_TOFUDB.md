@@ -2148,4 +2148,107 @@ do not append a ledger group.
 group. Rejected: the ledger is deliberately append-only, and a regenerated
 Turn is bounded retry traffic where the rebuild cost is irrelevant.
 
+## Concurrent CLOCK read caches, single-verify packing, zero-copy blobs, and search/recency hot paths (2026-12-13)
+
+**Problem:** Five read/pack/search hot paths in `packages/tofu-db` incurred
+avoidable lock serialization, duplicate verification, per-operation heap
+allocation, or quadratic work:
+1. Five hot read caches (`BlockPayloadCache`, `OpenSegmentCache`,
+   `DecodedChunkCache`, `WholeBlobCache`, and `CanonicalProofCache`) used
+   exclusive `RwLock::write()` or `Mutex` locks on every cache hit to mutate an
+   exact LRU list, collapsing multi-threaded read throughput from ~4–9 Mops/s
+   at 1 thread down to 0.5–1.1 Mops/s at 16 threads. `BlockStore::pending_payload_measured`
+   also locked `self.pending` even when zero pending blocks existed, and three
+   unconditional `Instant::now()` probes ran on every read regardless of
+   profiling mode.
+2. `PayloadSegmentStore::create` took owned `Vec<u8>` (deep-cloning 32–256 MiB
+   of cached payloads per pack) and discarded the `Arc<PayloadSegment>` it had
+   just verified after fsync, forcing `background_pack` and spill/checkpoint
+   packers to immediately run a second full `open_segment` (index read + CRC32C
+   + BLAKE3 + bloom build), plus a duplicate `note_packed` call in
+   `background_pack`.
+3. Cold Zstd blob chunk decoding (`blob.rs::decode_chunk`) allocated and freed a
+   fresh ~128 KiB `ZSTD_DCtx` per chunk; `stage_blob_with_backend` zero-filled a
+   1 MiB buffer per small blob whenever callers passed `MAX_BLOB_BYTES`;
+   `VerifiedBlobBytes` always cloned cached single-chunk `Arc<Vec<u8>>` into a
+   fresh `Vec<u8>`; and `canonical_json_bytes::Comparison` allocated a fresh
+   `Vec<u8>` via `serde_json::to_vec` for every escaped string.
+4. `turn_search_projection.rs` linearly scanned and re-sorted posting lists on
+   insert, hashed each gram with a full 1,912-byte `blake3::Hasher` init across
+   multiple passes, and ran redundant `encode_item` passes in `write_item`;
+   `turn_search_query.rs` intersected gram postings via heap `HashSet<u64>`
+   allocations and duplicated bloom bit / phrase checks; `conversation_header/recency.rs`
+   re-sorted the full recency window on each of up to 64 backfill insertions;
+   and `conversation_header.rs` discarded `store_header`'s returned index
+   envelope only to re-read it via `entity_get`.
+
+**Decision:**
+1. **Concurrent CLOCK caches + atomic empty-pending fast-path** (`block.rs`,
+   `payload_segment.rs`, `blob_decode_cache.rs`, `blob_whole_cache.rs`,
+   `canonical_json_cache.rs`): convert all five caches to `RwLock` + `HashMap`
+   + `VecDeque` CLOCK with a per-entry `AtomicBool` referenced bit
+   (read-before-write `if !referenced.load(Relaxed) { referenced.store(true, Relaxed); }`
+   to avoid cache-line bouncing on shared hits) and exact byte-budget eviction
+   before new-key admission under `write()`. Caches supporting `remove()`
+   (`BlockPayloadCache`, `OpenSegmentCache`) pair each ring entry with a
+   monotonic `u64` generation so lazy tombstones never alias reinserted keys.
+   Add `pending_count: AtomicUsize` on `BlockStore` so `pending_payload_measured`
+   skips `self.pending.lock()` in one `Acquire` load when empty, and gate
+   diagnostic timers behind `request_profile::enabled()`.
+2. **Zero-copy single-verify segment packing** (`payload_segment.rs`,
+   `block.rs`, `background_pack.rs`, `engine.rs`): generalize
+   `PayloadSegmentStore::create` over `B: Deref, B::Target: AsRef<[u8]>` so
+   callers pass `Arc<Vec<u8>>` from `get_shared` with zero payload cloning; add
+   `create_verified -> io::Result<(PayloadSegmentReference, Arc<PayloadSegment>)>`
+   and `BlockStore::install_verified_payload_segment` /
+   `install_verified_merged_payload_segment` to adopt the already post-fsync
+   verified segment without a second `open_segment`; remove the duplicate
+   `note_packed` in `background_pack.rs`.
+3. **Blob TLS decompressor, geometric staging buffer, zero-copy `VerifiedBlobBytes`,
+   and canonical JSON scratch** (`blob.rs`, `canonical_json_bytes.rs`): reuse a
+   `thread_local!` `zstd::bulk::Decompressor` in `decode_chunk` (mirroring
+   `payload_segment.rs`), reuse one geometrically growing staging buffer in
+   `stage_blob_with_backend` (preserving the exact bounded-read admission
+   invariant), store `ChunkBytes` (`Owned | Shared`) inside `VerifiedBlobBytes`
+   for zero-copy cached single-chunk materialization, and keep a reusable
+   `scratch: Vec<u8>` on `canonical_json_bytes::Comparison`.
+4. **Search projection/query & header recency** (`turn_search_projection.rs`,
+   `turn_search_query.rs`, `conversation_header.rs`, `conversation_header/recency.rs`):
+   use `binary_search` + `insert` in `add_gram_posting`, single-block stack
+   digest hashing (`short_domain_digest`) with a fused bloom + unique-gram
+   pass, fixed-offset `charged_bytes` patching in `write_item`, in-place
+   galloping sorted-slice intersection in `gram_candidate_set`, deduped word
+   bloom bit positions, single end-of-batch sort in `backfill_one_batch`, and
+   direct reuse of `store_header`'s returned envelope at all 8 call sites.
+
+**Alternatives considered:** (a) Sharded LRU caches with fixed shard count —
+rejected under Design Principle 5 (adds a magic shard-count hyperparameter and
+splits byte budgets across shards); `RwLock` + CLOCK scales concurrent readers
+with zero tuning knobs and keeps one exact byte budget. (b) Dropping post-fsync
+read-back verification during segment creation — rejected because read-back
+verification is the durability proof; reusing its already-verified `Arc<PayloadSegment>`
+removes the duplicate second verify without weakening integrity.
+
+**Verification & `--release` measurements** (exact `--release` before → after
+on `packages/tofu-db`, `bench_p3_*`, `spill_backlog_bench`, `bench_suite`):
+- `BlockStore::get_shared` hit throughput (256 × 4 KiB): 1t **8.85 → 12.96 Mops/s**
+  (1.47×), 4t **2.85 → 7.89 Mops/s** (2.77×), 8t **1.23 → 8.11 Mops/s** (6.58×),
+  16t **1.09 → 8.51 Mops/s** (**7.81×**).
+- `DecodedChunkCache` hit throughput (64 × 32 KiB): 1t **4.44 → 9.08 Mops/s**
+  (2.04×), 4t **0.88 → 17.05 Mops/s** (19.3×), 8t **0.64 → 6.45 Mops/s** (10.1×),
+  16t **0.50 → 5.09 Mops/s** (**10.2×**).
+- `WholeBlobCache` hit throughput (64 certs): 1t **4.53 → 15.27 Mops/s** (3.37×),
+  4t **1.09 → 6.77 Mops/s** (6.21×), 8t **0.66 → 8.10 Mops/s** (12.2×), 16t
+  **0.54 → 5.07 Mops/s** (**9.46×**).
+- Segment packing (`pack_payloads_into_segments`, 16 MiB): `index_reads` **2 → 1**,
+  `index_bytes` **49,152 → 24,576 B**; `spill_backlog_bench` `spill_ms`
+  **3,966.66 → 2,227.09 ms** (1.78× faster).
+- `stage_blob` × 5,000 (1 KiB with `MAX_BLOB_BYTES`): **95.99 → 19.49 ms**
+  (**4.92× faster**); cached single-chunk `BlobReader::materialize_verified` × 5,000
+  (128 KiB): **15.98 → 1.92 ms** (**8.31× faster**); `canonicalize_with_depth`
+  (109 KiB escaped markdown × 200): **94.81 → 91.99 ms**.
+- Gram-posting search: `gram_cand_500_ms` **10.97 → 4.29 ms** (**2.56× faster**,
+  exact 10,750 hits), `write_60c_ms` **175.80 → 157.30 ms** (1.12×),
+  `full_search_200_ms` **61.82 → 58.04 ms** (exact 1,800 hits).
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

@@ -105,7 +105,7 @@ fn sort_entries(entries: &mut [Entry]) {
     entries.sort_unstable_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
 }
 
-fn upsert(entries: &mut Vec<Entry>, updated_at_ms: u64, conversation_id: &[u8]) {
+fn upsert_unsorted(entries: &mut Vec<Entry>, updated_at_ms: u64, conversation_id: &[u8]) {
     if let Some(existing) = entries
         .iter_mut()
         .find(|(_, id)| id.as_slice() == conversation_id)
@@ -114,6 +114,10 @@ fn upsert(entries: &mut Vec<Entry>, updated_at_ms: u64, conversation_id: &[u8]) 
     } else {
         entries.push((updated_at_ms, conversation_id.to_vec()));
     }
+}
+
+fn upsert(entries: &mut Vec<Entry>, updated_at_ms: u64, conversation_id: &[u8]) {
+    upsert_unsorted(entries, updated_at_ms, conversation_id);
     sort_entries(entries);
     entries.truncate(MAX_RECENCY_DIRECTORY_ENTRIES);
 }
@@ -261,8 +265,12 @@ fn backfill_one_batch(
                 "conversation id exceeds the recency directory bound",
             ));
         }
-        upsert(&mut entries, updated_at_ms, conversation_id.as_bytes());
+        upsert_unsorted(&mut entries, updated_at_ms, conversation_id.as_bytes());
         next_cursor = Some(document_key.key_bytes().to_vec());
+    }
+    if !rows.is_empty() {
+        sort_entries(&mut entries);
+        entries.truncate(MAX_RECENCY_DIRECTORY_ENTRIES);
     }
     let live_count = owner_live_count(database, transaction)?;
     store_directory(database, transaction, live_count, &entries)?;

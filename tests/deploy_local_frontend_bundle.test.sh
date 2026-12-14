@@ -200,6 +200,7 @@ new_fixture() { # name -> prints the fixture directory
     cp "$REPO_SCRIPTS/deploy_receipt.sh" "$dir/project/scripts/deploy_receipt.sh"
     cp "$REPO_SCRIPTS/build_release_binaries.sh" "$dir/project/scripts/build_release_binaries.sh"
     cp "$DIGEST_TOOL" "$dir/project/scripts/frontend_bundle_digest.mjs"
+    cp "$REPO_SCRIPTS/release_build_verify.cjs" "$dir/project/scripts/release_build_verify.cjs"
 
     # cargo: produce the binaries the deploy hashes, and record that it ran (a
     # refusal before publishing must not have compiled anything).
@@ -577,6 +578,9 @@ process.stdout.write(JSON.stringify({
   command: doc.command,
   locked: doc.locked,
   sourceRevision: doc.sourceRevision,
+  sourceMovedDuringBuild: doc.sourceMovedDuringBuild,
+  verified: doc.verified,
+  literalsChecked: doc.literalsChecked,
   artifacts: doc.artifacts.map((a) => ({ ...a })),
   frontend: { ...doc.frontend },
 }));

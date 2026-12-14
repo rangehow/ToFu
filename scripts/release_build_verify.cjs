@@ -1,0 +1,879 @@
+#!/usr/bin/env node
+// ════════════════════════════════════════════════════════════════════════════
+//  release_build_verify.cjs — bind a release binary's BYTES to the TREE
+// ════════════════════════════════════════════════════════════════════════════
+//
+//  Why this exists: a build receipt used to prove that the *tree* it named was
+//  the tree on disk, and that the *file* at `target/release/tofu-engine` had a
+//  given sha256. Both claims can be true of bytes compiled from a DIFFERENT
+//  tree. Measured on the canonical checkout: `target/release` held binaries from
+//  at least two tree states (`tofu-engine` on disk was `555a43d7`, 55502208
+//  bytes, written at 22:38 with no receipt at all, while the newest receipt said
+//  `23d7f2f4`, 55273464 bytes), `[profile.release]` had `incremental = true`, and
+//  `target/release/incremental/` held 373 session directories shared by deploy
+//  builds, tests and benches with the same crate compiled at 22:15 AND 22:35.
+//  The audit could not tell "is the fix live?" from grep either: `deps/*.d` for
+//  the manager listed `packages/tofu-manager/src/http.rs` but not
+//  `tofu-core-rs/src/engine/stop_attribution.rs`.
+//
+//  So this file answers the question the receipt could not: are these BYTES the
+//  compilation of THAT TREE? It does it two ways, both measurements:
+//
+//   1. DISTINCTIVE LITERALS. For every release binary it derives, from git
+//      history (never hand-picked), up to three string literals that the tree's
+//      own recent commits INTRODUCE in source files reachable from that binary
+//      (`git log`/`git show --unified=0` over the binary's transitive path
+//      dependency closure, oldest candidate skipped unless the commit that added
+//      it is the one being examined). The literal must be absent from the file's
+//      parent revision, so it is genuinely new, and it must be prose-like, so it
+//      lands in rodata instead of being optimised into a length check. A binary
+//      built from a different tree state cannot contain them.
+//   2. THE BINARY'S OWN SOURCE FINGERPRINT. `tofu-manager source-fingerprint
+//      --project <dir>` reports the fingerprint the binary EMBEDS at compile time
+//      (`build.rs` -> `TOFU_MANAGER_SOURCE_FINGERPRINT`) next to the one the
+//      tree on disk hashes to, and whether they are equal. The tree's opinion is
+//      computed by the Rust implementation (`tofu-manager/src/source_identity.rs`)
+//      — this tool never re-implements it, so the two can never drift.
+//
+//  Every result carries the reason names in `REASON` below. The build script
+//  writes `verified: true|false` into its receipt, and `deploy_local.sh` refuses
+//  (`artifact-unreceipted`, exit 33 / `build-literals-unverified`, exit 34) any
+//  binary whose sha256 no verified receipt covers, or whose literals do not
+//  verify against the bytes on disk.
+//
+//  Nothing here trusts a document: the literals are derived from git objects,
+//  the fingerprint from the binary's own answer, and the bytes are read back off
+//  disk.
+//
+//  CLI (used by the shell scripts, and by tests as the RED/GREEN harness):
+//
+//    node scripts/release_build_verify.cjs verify   --project DIR --plan-json J --revision REV
+//                                                  [--target-dir DIR] [--roles a,b]
+//    node scripts/release_build_verify.cjs coverage --project DIR --plan-json J --revision REV
+//                                                  [--receipts DIR] [--target-dir DIR]
+//    node scripts/release_build_verify.cjs derive   --project DIR --plan-json J --revision REV
+//                                                  [--roles a,b]
+//
+//  `verify` prints the verification block and exits 7 when it is not verified.
+//  `coverage` prints which receipt (if any) covers each on-disk artifact and
+//  exits 33 when one is unreceipted. `derive` prints the derived literals.
+"use strict";
+
+const childProcess = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const SCHEMA = "tofu.build-verification/v1";
+const RECEIPT_SCHEMA = "tofu.build-receipt/v1";
+
+// The closed set of reasons a verification can fail. `scripts/deploy_local.sh`
+// maps these to its own named gates, so a refusal always says WHY in words the
+// operator can look up.
+const REASON = {
+  UNMAPPED_BINARY: "binary-has-no-source-in-this-workspace",
+  ARTIFACT_MISSING: "artifact-missing",
+  NO_RECEIPT: "no-receipt-covers-sha",
+  RECEIPT_NOT_VERIFIED: "receipt-not-verified",
+  LITERAL_ABSENT: "literal-absent",
+  INSUFFICIENT_LITERALS: "insufficient-literals",
+  FINGERPRINT_MISMATCH: "source-fingerprint-mismatch",
+  FINGERPRINT_UNAVAILABLE: "source-fingerprint-unavailable",
+};
+
+// Three literals per binary: enough that a whole-object-code replay from another
+// tree cannot pass by coincidence, and small enough that the walk back through
+// history stays cheap. Derived, never hand-picked (see the header).
+const LITERAL_TARGET = 3;
+// How far back to walk when a binary's closure has been quiet. A merge commit
+// introduces nothing, so the very first revision examined is often empty.
+const SCAN_REVISIONS = 120;
+// A literal must be long enough to be distinctive and prose-like, so it survives
+// compilation as bytes in rodata instead of being folded away.
+const LITERAL_MIN_LENGTH = 16;
+const LITERAL_MAX_LENGTH = 120;
+
+function readFileQuiet(file) {
+  try {
+    return fs.readFileSync(file);
+  } catch {
+    return null;
+  }
+}
+
+function readText(file) {
+  const buffer = readFileQuiet(file);
+  return buffer === null ? null : buffer.toString("utf8");
+}
+
+function sha256File(file) {
+  try {
+    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch {
+    return "";
+  }
+}
+
+function sizeOf(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+function git(project, args, options) {
+  try {
+    return childProcess.execFileSync("git", ["-C", project, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 128 * 1024 * 1024,
+      ...(options || {}),
+    });
+  } catch {
+    return null;
+  }
+}
+
+function gitBuffer(project, args) {
+  try {
+    return childProcess.execFileSync("git", ["-C", project, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 128 * 1024 * 1024,
+    });
+  } catch {
+    return null;
+  }
+}
+
+// ── the workspace: which sources make up which binary ───────────────────────
+// `-p <package> --bin <name>` pairs are read out of the build plan's own argv, so
+// the mapping is the one the compiler was given. The package's DIRECTORY and its
+// transitive `path = "../x"` dependency closure are read out of the manifests.
+function tomlStringArray(text, key) {
+  const match = new RegExp(`^\\s*${key}\\s*=\\s*\\[`, "m").exec(text);
+  if (!match) return [];
+  const start = match.index + match[0].length;
+  const end = text.indexOf("]", start);
+  if (end === -1) return [];
+  const body = text.slice(start, end);
+  const values = [];
+  const re = /"([^"]*)"/g;
+  let found;
+  while ((found = re.exec(body)) !== null) values.push(found[1]);
+  return values;
+}
+
+// Only the tables whose dependencies are LINKED INTO the release binary. A
+// `[dev-dependencies]` path crate is compiled for tests, never for the shipped
+// binary, so a literal taken from it would be absent from a correct build — a
+// false refusal. Excluding them is what keeps the check honest in both
+// directions.
+function dependencyPathDeps(manifestText) {
+  const out = [];
+  let table = "";
+  for (const rawLine of manifestText.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const header = /^\[([^\]]+)\]$/.exec(line);
+    if (header) {
+      table = header[1].trim();
+      continue;
+    }
+    const isLinkedTable =
+      table === "dependencies" ||
+      table === "build-dependencies" ||
+      /^target\..*\.(dependencies|build-dependencies)$/.test(table);
+    if (!isLinkedTable) continue;
+    const dependency = /path\s*=\s*"([^"]+)"/.exec(line);
+    if (dependency) out.push(dependency[1]);
+  }
+  return out;
+}
+
+function normalizeRelative(value) {
+  return value.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function loadWorkspace(project) {
+  const rootText = readText(path.join(project, "Cargo.toml"));
+  const members = [];
+  if (rootText) {
+    for (const entry of tomlStringArray(rootText, "members")) {
+      if (entry.includes("*")) continue;
+      const dir = normalizeRelative(entry);
+      const manifestText = readText(path.join(project, dir, "Cargo.toml"));
+      if (!manifestText) continue;
+      const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(manifestText);
+      members.push({ dir, name: name ? name[1] : "", manifestText });
+    }
+  }
+  const byDir = new Map(members.map((member) => [member.dir, member]));
+  const byName = new Map(members.filter((member) => member.name).map((member) => [member.name, member]));
+  const closureCache = new Map();
+  const closureOf = (dir) => {
+    if (closureCache.has(dir)) return closureCache.get(dir);
+    const seen = new Set();
+    const queue = [dir];
+    while (queue.length) {
+      const current = queue.shift();
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const member = byDir.get(current);
+      if (!member) continue;
+      for (const dependency of dependencyPathDeps(member.manifestText)) {
+        const resolved = normalizeRelative(path.posix.normalize(path.posix.join(current, dependency)));
+        if (byDir.has(resolved) && !seen.has(resolved)) queue.push(resolved);
+      }
+    }
+    closureCache.set(dir, seen);
+    return seen;
+  };
+  // `present` is what keeps "nothing to check" honest: a checkout that HAS a
+  // workspace and still cannot map a binary is a hole in the mapping, while a
+  // checkout with no workspace at all (the fixture projects under tests/) has no
+  // source to bind the bytes to and the receipt says exactly that.
+  return { members, byDir, byName, closureOf, present: members.length > 0 };
+}
+
+// The binary a plan artifact names, and the package that produces it.
+function binariesFromPlan(plan) {
+  const argv = Array.isArray(plan && plan.commandArgv) ? plan.commandArgv : [];
+  const byBinary = new Map();
+  let packageName = "";
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "-p" || argument === "--package") {
+      packageName = String(argv[index + 1] || "");
+      index += 1;
+      continue;
+    }
+    if (argument === "--bin") {
+      const binary = String(argv[index + 1] || "");
+      if (binary) byBinary.set(binary, packageName);
+      index += 1;
+    }
+  }
+  return byBinary;
+}
+
+function closureForRole(plan, artifact, workspace) {
+  const byBinary = binariesFromPlan(plan);
+  const binary = path.basename(artifact.path);
+  const packageName = byBinary.get(binary) || "";
+  const member = packageName ? workspace.byName.get(packageName) : null;
+  if (!member) {
+    return { binary, packageName, ownDirs: [], dirs: [], mapped: false };
+  }
+  const dirs = [...workspace.closureOf(member.dir)].sort();
+  return { binary, packageName, ownDirs: [member.dir], dirs, mapped: dirs.length > 0 };
+}
+
+// ── distinctive literals, derived from git history ──────────────────────────
+const TEST_FILE = /(^|\/)tests?\//;
+
+function isCompiledSource(file) {
+  if (!file.endsWith(".rs")) return false;
+  if (TEST_FILE.test(file)) return false;
+  // `src/.../tests.rs` and `..._tests.rs` are `#[cfg(test)]`-only modules.
+  if (/(^|\/)tests?\.rs$/.test(file)) return false;
+  if (/_tests\.rs$/.test(file)) return false;
+  return true;
+}
+
+function looksDistinctive(literal) {
+  if (literal.length < LITERAL_MIN_LENGTH || literal.length > LITERAL_MAX_LENGTH) return false;
+  // No escapes: the regex below refuses to capture them, and a literal that
+  // needed one would not appear verbatim in rodata.
+  if (!/^[\x20-\x7e]+$/.test(literal)) return false;
+  if (/[{}]/.test(literal)) return false;
+  if ((literal.match(/[A-Za-z]/g) || []).length < 8) return false;
+  // Prose-like: a message, not an identifier or a format fragment.
+  if (!/ /.test(literal)) return false;
+  return true;
+}
+
+function literalsOnLine(line) {
+  const out = [];
+  const re = /"((?:[^"\\\n]|\\.)*)"/g;
+  let match;
+  while ((match = re.exec(line)) !== null) {
+    if (match[1].includes("\\")) continue;
+    if (looksDistinctive(match[1])) out.push(match[1]);
+  }
+  return out;
+}
+
+// The position of a literal inside the file's own text, so the `#[cfg(test)]`
+// question can be answered for THAT occurrence instead of for the whole file.
+function insideTestModule(content, literal) {
+  const marker = content.indexOf("#[cfg(test)]");
+  if (marker === -1) return false;
+  const at = content.indexOf(literal);
+  return at !== -1 && at > marker;
+}
+
+function deriveRoleLiterals(project, dirs, revision, target) {
+  const literals = [];
+  if (!dirs.length) return { literals, scannedRevisions: 0 };
+  const log = git(project, ["log", `-n${SCAN_REVISIONS}`, "--format=%H", revision, "--", ...dirs]);
+  if (!log) return { literals, scannedRevisions: 0 };
+  const revisions = log.split("\n").map((line) => line.trim()).filter((line) => /^[0-9a-f]{40}$/.test(line));
+  let scanned = 0;
+  for (const rev of revisions) {
+    if (literals.length >= target) break;
+    scanned += 1;
+    const diff = git(project, [
+      "show", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", "--format=%H", rev, "--", ...dirs,
+    ]);
+    if (!diff) continue;
+    const contentCache = new Map();
+    const contentAt = (revisionSpec, file) => {
+      const key = `${revisionSpec}\0${file}`;
+      if (contentCache.has(key)) return contentCache.get(key);
+      const text = git(project, ["cat-file", "-p", `${revisionSpec}:${file}`]);
+      contentCache.set(key, text);
+      return text;
+    };
+    let file = null;
+    // One literal per file per revision: three literals from three different
+    // commits are three independent witnesses that these bytes were compiled
+    // from this history, where three from one hunk are one witness repeated.
+    let fileUsed = false;
+    for (const line of diff.split("\n")) {
+      if (literals.length >= target) break;
+      if (line.startsWith("+++ b/")) {
+        file = line.slice(6);
+        fileUsed = false;
+        continue;
+      }
+      if (line.startsWith("+++ ") || line.startsWith("--- ")) {
+        file = line.startsWith("+++ ") ? line.slice(4) : file;
+        continue;
+      }
+      if (!line.startsWith("+") || !file || !isCompiledSource(file)) continue;
+      if (fileUsed) continue;
+      if (line.startsWith("+++")) continue;
+      // A literal written in a comment is documentation, not object code. Doc
+      // comments are the reason this filter exists: "executing as pid 3683" was
+      // derived from `/// ... "executing as pid 3683" ...` and, correctly, is not
+      // in any binary.
+      if (/^\s*(\/\/|\/\*|\*|#\[|#!\[)/.test(line.slice(1))) continue;
+      const content = contentAt(rev, file);
+      // `refs` naming a file the diff says was added: fine, there is no parent
+      // version, so every literal on the line is new.
+      for (const literal of literalsOnLine(line)) {
+        if (literals.some((chosen) => chosen.literal === literal)) continue;
+        if (literals.some((chosen) => chosen.literal.includes(literal) || literal.includes(chosen.literal))) continue;
+        if (content !== null && insideTestModule(content, literal)) continue;
+        const parent = contentAt(`${rev}^`, file);
+        // Introduced, not moved: the parent revision of this file must not
+        // already contain the literal. A moved line is not evidence of a tree.
+        if (parent !== null && parent.includes(literal)) continue;
+        literals.push({ literal, revision: rev, file });
+        fileUsed = true;
+        break;
+      }
+    }
+  }
+  return { literals, scannedRevisions: scanned };
+}
+
+// ── the binary's own answer about the tree it was compiled from ─────────────
+function isNativeBinary(file) {
+  const fd = (() => {
+    try {
+      return fs.openSync(file, "r");
+    } catch {
+      return null;
+    }
+  })();
+  if (fd === null) return false;
+  try {
+    const head = Buffer.alloc(4);
+    const read = fs.readSync(fd, head, 0, 4, 0);
+    if (read < 4) return false;
+    if (head[0] === 0x7f && head.subarray(1, 4).toString("latin1") === "ELF") return true;
+    // Mach-O (thin and fat) — the macOS bundle is a release artifact too.
+    const magic = head.readUInt32BE(0);
+    return magic === 0xfeedface || magic === 0xfeedfacf || magic === 0xcafebabe || magic === 0xcefaedfe || magic === 0xcffaedfe;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// Written by the BINARY: `embedded` is what it compiled in, `checkout` is what
+// the tree on disk hashes to, computed by `source_identity.rs` itself.
+function sourceFingerprint(project, binaryPath) {
+  if (!isNativeBinary(binaryPath)) {
+    return { status: "skipped-non-native", detail: "not a native binary, so it cannot report a source fingerprint" };
+  }
+  const result = childProcess.spawnSync(binaryPath, ["source-fingerprint", "--project", project], {
+    encoding: "utf8",
+    timeout: 180000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stdout = String(result.stdout || "").trim();
+  let document = null;
+  try {
+    document = JSON.parse(stdout.split("\n").filter((line) => line.trim() !== "").pop() || "");
+  } catch {
+    document = null;
+  }
+  if (!document || typeof document !== "object" || Array.isArray(document)) {
+    return {
+      status: "unavailable",
+      detail: `the binary answered 'source-fingerprint --project' with no JSON (exit ${result.status === null ? "no status" : result.status}): ${String(result.stderr || stdout).trim().slice(0, 200) || "no output"}`,
+      exitCode: result.status,
+    };
+  }
+  const embedded = String(document.embedded || "");
+  const checkout = String(document.checkout || "");
+  if (!/^[0-9a-f]{64}$/.test(embedded)) {
+    return { status: "unavailable", detail: `the binary reported no embedded source fingerprint ('${embedded}')` };
+  }
+  if (!/^[0-9a-f]{64}$/.test(checkout)) {
+    return {
+      status: "unavailable",
+      embedded,
+      detail: `the tree at ${project} has no readable source fingerprint ('${checkout || document.error || "no value"}')`,
+    };
+  }
+  return {
+    status: embedded === checkout ? "match" : "mismatch",
+    embedded,
+    checkout,
+    exitCode: result.status,
+    detail: embedded === checkout
+      ? "the fingerprint the binary embeds equals the one this tree hashes to"
+      : `the binary embeds ${embedded.slice(0, 12)} but this tree hashes to ${checkout.slice(0, 12)}`,
+  };
+}
+
+// ── measurement ────────────────────────────────────────────────────────────
+function resolveArtifact(project, relative, targetDir) {
+  const value = String(relative || "");
+  if (path.isAbsolute(value)) return value;
+  if (targetDir && value.startsWith("target/release/")) {
+    return path.join(targetDir, "release", value.slice("target/release/".length));
+  }
+  return path.join(project, value);
+}
+
+function measureArtifacts(project, plan, options) {
+  const targetDir = (options && options.targetDir) || "";
+  return plan.artifacts.map((entry) => {
+    const kind = entry.kind || "file";
+    const file = resolveArtifact(project, entry.path, targetDir);
+    if (kind === "tree") {
+      return { role: entry.role, path: entry.path, kind, file, sha256: "", size: 0 };
+    }
+    return { role: entry.role, path: entry.path, kind, file, sha256: sha256File(file), size: sizeOf(file) };
+  });
+}
+
+const FINGERPRINT_ROLE = "manager";
+const FINGERPRINT_BINARY = "tofu-manager";
+
+function verifyArtifacts(options) {
+  const project = String(options.project || "");
+  const plan = options.plan || {};
+  const revision = String(options.revision || "").trim().toLowerCase();
+  const workspace = loadWorkspace(project);
+  const measured = measureArtifacts(project, plan, options);
+  // WHICH SOURCES the literals come from. `own` (the default) is the package
+  // that defines the `[[bin]]`: that code is what this binary is the compilation
+  // of, and the strings it reaches are linked into it. `closure` widens to every
+  // workspace crate it depends on — more witnesses that the tree is this tree,
+  // but a crate the binary never reaches keeps its code out of the link, and a
+  // symbol the linker dropped would look exactly like a stale build. Measured on
+  // a fresh build: `tofu-sql-authority` did NOT contain a literal from
+  // `tofu-contracts`' `route_registry::ROUTES` table, which nothing in the
+  // authority's own code reaches. So `own` is the honest default and `closure`
+  // stays available for an investigation.
+  const literalScope = options.scope === "closure" ? "closure" : "own";
+  const failures = [];
+  const binaries = [];
+
+  for (const artifact of measured) {
+    if (artifact.kind !== "file") continue;
+    const record = {
+      role: artifact.role,
+      path: artifact.path,
+      sha256: artifact.sha256,
+      size: artifact.size,
+      literals: [],
+      literalStatus: "not-checksummed",
+      sourceFingerprint: null,
+    };
+    if (!artifact.sha256) {
+      record.literalStatus = "artifact-missing";
+      failures.push({
+        reason: REASON.ARTIFACT_MISSING,
+        role: artifact.role,
+        path: artifact.path,
+        sha256: "",
+        detail: `${artifact.path} is not on disk, so nothing can prove what its bytes are`,
+      });
+      binaries.push(record);
+      continue;
+    }
+    const closure = closureForRole(plan, artifact, workspace);
+    record.binary = closure.binary;
+    record.package = closure.packageName;
+    record.closure = closure.dirs;
+    record.literalScope = literalScope;
+    const deriveDirs = literalScope === "closure" ? closure.dirs : closure.ownDirs;
+    if (!closure.mapped) {
+      if (workspace.present) {
+        // The plan names a binary whose source this checkout does not contain:
+        // nothing can bind those bytes, so say so and fail rather than record an
+        // empty check as a pass.
+        record.literalStatus = "unmapped";
+        failures.push({
+          reason: REASON.UNMAPPED_BINARY,
+          role: artifact.role,
+          path: artifact.path,
+          sha256: artifact.sha256,
+          detail:
+            `this checkout's workspace has no package '${closure.packageName || closure.binary}' for ${artifact.path}, `
+            + `so no source binds those bytes to ${revision.slice(0, 12)}`,
+        });
+        binaries.push(record);
+        continue;
+      }
+      // No workspace at all (a fixture project): there is no source to bind, and
+      // the status records that instead of passing the check off as done.
+      record.literalStatus = "not-applicable";
+      if (closure.binary === FINGERPRINT_BINARY) {
+        record.sourceFingerprint = sourceFingerprint(project, artifact.file);
+        if (record.sourceFingerprint.status === "mismatch" || record.sourceFingerprint.status === "unavailable") {
+          failures.push({
+            reason: record.sourceFingerprint.status === "mismatch"
+              ? REASON.FINGERPRINT_MISMATCH
+              : REASON.FINGERPRINT_UNAVAILABLE,
+            role: artifact.role,
+            path: artifact.path,
+            sha256: artifact.sha256,
+            detail: record.sourceFingerprint.detail,
+          });
+        }
+      }
+      binaries.push(record);
+      continue;
+    }
+    const derived = deriveRoleLiterals(project, deriveDirs, revision, LITERAL_TARGET);
+    record.derivedFrom = deriveDirs;
+    record.literalsScannedRevisions = derived.scannedRevisions;
+    if (derived.literals.length === 0) {
+      record.literalStatus = "insufficient-literals";
+      failures.push({
+        reason: REASON.INSUFFICIENT_LITERALS,
+        role: artifact.role,
+        path: artifact.path,
+        sha256: artifact.sha256,
+        detail:
+          `no distinctive literal could be derived from ${derived.scannedRevisions} revision(s) of `
+          + `[${deriveDirs.join(", ")}] for ${closure.binary}: this build cannot prove its bytes belong to ${revision.slice(0, 12)}`,
+      });
+    } else {
+      const bytes = readFileQuiet(artifact.file) || Buffer.alloc(0);
+      let absent = 0;
+      for (const candidate of derived.literals) {
+        const present = bytes.includes(Buffer.from(candidate.literal, "utf8"));
+        record.literals.push({ ...candidate, present });
+        if (!present) {
+          absent += 1;
+          failures.push({
+            reason: REASON.LITERAL_ABSENT,
+            role: artifact.role,
+            path: artifact.path,
+            sha256: artifact.sha256,
+            literal: candidate.literal,
+            literalRevision: candidate.revision,
+            literalFile: candidate.file,
+            detail:
+              `the literal "${candidate.literal}" was introduced by ${candidate.revision.slice(0, 12)} in `
+              + `${candidate.file} and does not appear in the bytes of ${artifact.path} (sha256 ${artifact.sha256.slice(0, 12)}): `
+              + `these bytes are not the compilation of ${revision.slice(0, 12)}`,
+          });
+        }
+      }
+      record.literalStatus = absent === 0 ? "present" : "absent";
+    }
+    if (closure.binary === FINGERPRINT_BINARY) {
+      record.sourceFingerprint = sourceFingerprint(project, artifact.file);
+      if (record.sourceFingerprint.status === "mismatch" || record.sourceFingerprint.status === "unavailable") {
+        failures.push({
+          reason: record.sourceFingerprint.status === "mismatch"
+            ? REASON.FINGERPRINT_MISMATCH
+            : REASON.FINGERPRINT_UNAVAILABLE,
+          role: artifact.role,
+          path: artifact.path,
+          sha256: artifact.sha256,
+          detail: record.sourceFingerprint.detail,
+        });
+      }
+    }
+    binaries.push(record);
+  }
+
+  return {
+    schema: SCHEMA,
+    // Did the checkout this receipt describes contain workspace sources at all?
+    // The publish gate needs the distinction to tell "nothing to check" from
+    // "the check found no source and would otherwise pass silently".
+    workspacePresent: workspace.present,
+    sourceRevision: revision,
+    verifiedAt: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+    verified: failures.length === 0 && binaries.length > 0,
+    literalTarget: LITERAL_TARGET,
+    binaries,
+    failures,
+  };
+}
+
+// ── is an on-disk artifact covered by a verified receipt? ───────────────────
+function listReceipts(receiptsDir) {
+  let names = [];
+  try {
+    names = fs.readdirSync(receiptsDir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => /^build-.*\.json$/.test(name))
+    .map((name) => path.join(receiptsDir, name))
+    .sort();
+}
+
+function readReceipt(file) {
+  const text = readText(file);
+  if (text === null) return null;
+  try {
+    const document = JSON.parse(text);
+    return document && typeof document === "object" && !Array.isArray(document) ? document : null;
+  } catch {
+    return null;
+  }
+}
+
+function coverage(options) {
+  const project = String(options.project || "");
+  const plan = options.plan || {};
+  const revision = String(options.revision || "").trim().toLowerCase();
+  const receiptsDir = options.receiptsDir || path.join(project, "data", "releases");
+  const receipts = listReceipts(receiptsDir)
+    .map((file) => ({ file, document: readReceipt(file) }))
+    .filter((entry) => entry.document);
+  const measured = measureArtifacts(project, plan, options);
+  const roles = [];
+  const failures = [];
+
+  for (const artifact of measured) {
+    if (artifact.kind !== "file") continue;
+    const role = { role: artifact.role, path: artifact.path, sha256: artifact.sha256, receipt: "", verified: false };
+    if (!artifact.sha256) {
+      role.reason = REASON.ARTIFACT_MISSING;
+      failures.push({ reason: REASON.ARTIFACT_MISSING, role: artifact.role, path: artifact.path, sha256: "", detail: `${artifact.path} is not on disk` });
+      roles.push(role);
+      continue;
+    }
+    const candidates = receipts
+      .filter((entry) => {
+        const document = entry.document;
+        if (String(document.schema || "") !== RECEIPT_SCHEMA) return false;
+        if (document.verified !== true) return false;
+        if (document.sourceMovedDuringBuild !== false) return false;
+        if (String(document.sourceRevision || "").trim().toLowerCase() !== revision) return false;
+        const artifacts = Array.isArray(document.artifacts) ? document.artifacts : [];
+        return artifacts.some(
+          (entryArtifact) =>
+            String(entryArtifact.role || "") === artifact.role &&
+            String(entryArtifact.sha256 || "").trim().toLowerCase() === artifact.sha256,
+        );
+      })
+      .sort((left, right) => String(right.document.finishedAt || "").localeCompare(String(left.document.finishedAt || "")));
+    if (candidates.length === 0) {
+      // Name the near miss, so "no receipt" is actionable instead of mysterious:
+      // a receipt that describes this sha256 but is unverified, or one that is
+      // verified but describes another tree, are very different stories.
+      const describing = receipts.filter((entry) => {
+        const artifacts = Array.isArray(entry.document.artifacts) ? entry.document.artifacts : [];
+        return artifacts.some(
+          (entryArtifact) =>
+            String(entryArtifact.role || "") === artifact.role &&
+            String(entryArtifact.sha256 || "").trim().toLowerCase() === artifact.sha256,
+        );
+      });
+      let detail;
+      if (describing.length === 0) {
+        role.reason = REASON.NO_RECEIPT;
+        detail = `no build receipt in ${receiptsDir} covers ${artifact.path} with sha256 ${artifact.sha256.slice(0, 12)}`;
+      } else {
+        const near = describing[0];
+        const reasons = [];
+        if (near.document.verified !== true) reasons.push(`it records verified=${JSON.stringify(near.document.verified)}`);
+        if (near.document.sourceMovedDuringBuild !== false) reasons.push("it records that the tree moved while it compiled");
+        if (String(near.document.sourceRevision || "").trim().toLowerCase() !== revision) {
+          reasons.push(`it names source revision ${String(near.document.sourceRevision || "").slice(0, 12)} and this tree is ${revision.slice(0, 12)}`);
+        }
+        role.reason = REASON.RECEIPT_NOT_VERIFIED;
+        detail = `${artifact.path} (sha256 ${artifact.sha256.slice(0, 12)}) is described by ${path.basename(near.file)} but that receipt does not bind it to this tree: ${reasons.join("; ")}`;
+      }
+      failures.push({ reason: role.reason, role: artifact.role, path: artifact.path, sha256: artifact.sha256, detail });
+      roles.push(role);
+      continue;
+    }
+    const covering = candidates[0];
+    // The receipt's literals are re-checked against the bytes that are on disk
+    // right now: a receipt covers a sha256, and this is the proof that the file
+    // really has it AND that the tree's own literals are in it.
+    const bytes = readFileQuiet(artifact.file) || Buffer.alloc(0);
+    const recorded = Array.isArray(covering.document.verification && covering.document.verification.binaries)
+      ? covering.document.verification.binaries.find((entry) => String(entry.role) === artifact.role)
+      : null;
+    const literals = recorded && Array.isArray(recorded.literals) ? recorded.literals : [];
+    const absent = literals.filter((entry) => !bytes.includes(Buffer.from(String(entry.literal || ""), "utf8")));
+    if (absent.length) {
+      role.reason = REASON.LITERAL_ABSENT;
+      failures.push({
+        reason: REASON.LITERAL_ABSENT,
+        role: artifact.role,
+        path: artifact.path,
+        sha256: artifact.sha256,
+        literal: String(absent[0].literal || ""),
+        detail:
+          `${path.basename(covering.file)} records the literal "${String(absent[0].literal || "")}" for ${artifact.path}, and it is not in the bytes`,
+      });
+      roles.push(role);
+      continue;
+    }
+    role.receipt = covering.file;
+    role.verified = true;
+    role.literals = literals.length;
+    roles.push(role);
+  }
+
+  const literalsChecked = roles.reduce((total, role) => total + (Number(role.literals) || 0), 0);
+  const covered = failures.length === 0 && roles.length > 0;
+  return {
+    schema: "tofu.build-coverage/v1",
+    sourceRevision: revision,
+    receiptsDir,
+    covered,
+    literalsChecked,
+    roles,
+    failures,
+    // One sentence for the caller's refusal: the deploy prints it verbatim, so the
+    // operator reads WHICH binary and WHY rather than "no receipt".
+    detail: covered
+      ? `${roles.length} artifact(s) covered by verified receipts (${literalsChecked} literal(s) re-checked against the bytes)`
+      : failures.map((failure) => failure.detail).join(" | "),
+  };
+}
+
+// ── CLI ────────────────────────────────────────────────────────────────────
+function parseArgv(argv) {
+  const options = { command: argv[0] || "", rest: {} };
+  for (let index = 1; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (!argument.startsWith("--")) continue;
+    const key = argument.slice(2).replace(/^([a-z0-9-]*)$/, "$1");
+    const value = argv[index + 1] && !argv[index + 1].startsWith("--") ? argv[++index] : "true";
+    options.rest[key] = value;
+  }
+  return options;
+}
+
+function planFromOptions(rest) {
+  if (rest["plan-json"]) {
+    try {
+      return JSON.parse(rest["plan-json"]);
+    } catch (error) {
+      process.stderr.write(`release_build_verify: --plan-json is not JSON: ${error.message}\n`);
+      process.exit(2);
+    }
+  }
+  if (rest["plan-file"]) {
+    const text = readText(rest["plan-file"]);
+    if (text === null) {
+      process.stderr.write(`release_build_verify: cannot read --plan-file ${rest["plan-file"]}\n`);
+      process.exit(2);
+    }
+    return JSON.parse(text);
+  }
+  process.stderr.write("release_build_verify: --plan-json or --plan-file is required\n");
+  process.exit(2);
+}
+
+function restrictRoles(plan, rolesOption) {
+  if (!rolesOption || rolesOption === "true") return plan;
+  const wanted = new Set(String(rolesOption).split(",").map((value) => value.trim()).filter((value) => value));
+  return { ...plan, artifacts: (plan.artifacts || []).filter((entry) => wanted.has(entry.role)) };
+}
+
+function main() {
+  const parsed = parseArgv(process.argv.slice(2));
+  const rest = parsed.rest;
+  const project = String(rest.project || process.cwd());
+  const plan = restrictRoles(planFromOptions(rest), rest.roles);
+  const targetDir = rest["target-dir"] || "";
+  const revision = String(rest.revision || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40}$/.test(revision)) {
+    process.stderr.write(`release_build_verify: --revision must be a full 40-hex revision (got '${revision}')\n`);
+    process.exit(2);
+  }
+
+  if (parsed.command === "verify") {
+    const verification = verifyArtifacts({ project, plan, revision, targetDir, scope: rest.scope });
+    process.stdout.write(`${JSON.stringify(verification, null, 2)}\n`);
+    process.exit(verification.verified ? 0 : 7);
+  }
+  if (parsed.command === "coverage") {
+    const result = coverage({ project, plan, revision, targetDir, receiptsDir: rest.receipts || "" });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.exit(result.covered ? 0 : 33);
+  }
+  if (parsed.command === "derive") {
+    const workspace = loadWorkspace(project);
+    const out = {};
+    for (const artifact of plan.artifacts || []) {
+      if ((artifact.kind || "file") !== "file") continue;
+      const closure = closureForRole(plan, artifact, workspace);
+      const deriveDirs = (rest.scope === "closure" ? closure.dirs : closure.ownDirs);
+      out[artifact.role] = {
+        binary: closure.binary,
+        package: closure.packageName,
+        closure: closure.dirs,
+        derivedFrom: deriveDirs,
+        ...deriveRoleLiterals(project, deriveDirs, revision, LITERAL_TARGET),
+      };
+    }
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    process.exit(0);
+  }
+  process.stderr.write(
+    "usage: release_build_verify.cjs verify|coverage|derive --project DIR --plan-json J --revision REV [--target-dir DIR] [--roles a,b]\n",
+  );
+  process.exit(2);
+}
+
+module.exports = {
+  SCHEMA,
+  RECEIPT_SCHEMA,
+  REASON,
+  LITERAL_TARGET,
+  loadWorkspace,
+  binariesFromPlan,
+  closureForRole,
+  deriveRoleLiterals,
+  verifyArtifacts,
+  coverage,
+  sourceFingerprint,
+  measureArtifacts,
+  isNativeBinary,
+  resolveArtifact,
+};
+
+if (require.main === module) main();

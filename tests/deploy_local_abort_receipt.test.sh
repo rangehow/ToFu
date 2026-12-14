@@ -176,6 +176,10 @@ new_fixture() {
     cp "$DEPLOY_LOCAL_SRC" "$dir/project/scripts/deploy_local.sh"
     cp "$DEPLOY_RECEIPT_SRC" "$dir/project/scripts/deploy_receipt.sh"
     cp "$REPO_SCRIPTS/frontend_bundle_digest.mjs" "$dir/project/scripts/frontend_bundle_digest.mjs"
+    # An in-deploy compile now attests its own bytes with the shared builder (in
+    # --no-build mode, pinned to the revision it started from) before publishing.
+    cp "$REPO_SCRIPTS/build_release_binaries.sh" "$dir/project/scripts/build_release_binaries.sh"
+    cp "$REPO_SCRIPTS/release_build_verify.cjs" "$dir/project/scripts/release_build_verify.cjs"
 
     # cargo: the deploy only needs the published binaries to exist and to hash.
     cat > "$dir/bin/cargo" <<'STUB'

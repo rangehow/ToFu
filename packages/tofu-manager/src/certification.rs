@@ -12,7 +12,7 @@ use crate::envpolicy::process_environment;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub const RECORD_FORMAT: &str = "tofu.engine-certification.v1";
@@ -88,15 +88,30 @@ pub fn record_directory(root: &Path, source: &str, contract: &str) -> Result<Pat
 }
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut file = fs::File::open(path)?;
+    sha256_descriptor(&fs::File::open(path)?)
+}
+
+/// SHA-256 of the bytes behind an ALREADY OPEN descriptor.
+///
+/// The path is irrelevant here, and that is the point: a descriptor keeps
+/// naming its inode after the file has been renamed over, replaced or
+/// unlinked, so this is the digest of the image this process actually maps
+/// rather than of whatever the path holds by the time somebody looks.
+///
+/// Reads are `pread`s at explicit offsets, so the digest neither disturbs nor
+/// depends on the descriptor's shared offset: several threads may hash one
+/// retained descriptor at the same time and each gets the whole image.
+pub fn sha256_descriptor(file: &fs::File) -> std::io::Result<String> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut offset: u64 = 0;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = file.read_at(&mut buffer, offset)?;
         if read == 0 {
             break;
         }
         digest.update(&buffer[..read]);
+        offset += read as u64;
     }
     Ok(digest
         .finalize()

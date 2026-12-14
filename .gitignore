@@ -116,6 +116,11 @@
 !/scripts/deploy_receipt.sh
 !/scripts/deploy_local.sh
 !/scripts/build_release_binaries.sh
+# The build's bytes-to-tree measurement: the distinctive literals a tree's own
+# commits introduce, plus the manager's embedded source fingerprint. The builder,
+# the deploy and the tests all shell out to this one implementation, so a clone
+# without it cannot verify a build at all — retained source, not scratch.
+!/scripts/release_build_verify.cjs
 !/scripts/manager_activation.sh
 !/scripts/supervisor_restart.sh
 !/scripts/smoke_server.sh

@@ -583,7 +583,7 @@ pub(crate) struct Catalog {
 /// can still answer before an older broken page, while a needed I/O error is
 /// never consumed by preparation. No page bytes survive in this lookup.
 pub(crate) struct RecoveryLookup {
-    entries: BTreeMap<BlockId, Vec<RecoveryCandidate>>,
+    entries: Vec<(BlockId, Vec<RecoveryCandidate>)>,
 }
 
 enum RecoveryCandidate {
@@ -592,12 +592,20 @@ enum RecoveryCandidate {
 }
 
 impl RecoveryLookup {
+    fn candidates(&self, id: BlockId) -> Option<&[RecoveryCandidate]> {
+        let idx = self
+            .entries
+            .binary_search_by_key(&id, |(entry_id, _)| *entry_id)
+            .ok()?;
+        Some(&self.entries[idx].1)
+    }
+
     pub(crate) fn visit_locations(
         &self,
         id: BlockId,
         visit: &mut dyn FnMut(PayloadLocation) -> io::Result<bool>,
     ) -> Option<io::Result<()>> {
-        let entries = self.entries.get(&id)?;
+        let entries = self.candidates(id)?;
         Some((|| {
             for entry in entries {
                 match entry {
@@ -618,7 +626,7 @@ impl RecoveryLookup {
     /// The first location prepared for `id`, if any: a batch reads its blocks
     /// in source and offset order.
     pub(crate) fn first_location(&self, id: BlockId) -> Option<PayloadLocation> {
-        self.entries.get(&id)?.iter().find_map(|entry| match entry {
+        self.candidates(id)?.iter().find_map(|entry| match entry {
             RecoveryCandidate::Location(location) => Some(*location),
             RecoveryCandidate::PageError(_) => None,
         })
@@ -913,6 +921,72 @@ fn search_entries(entries: &[u8], count: usize, id: BlockId) -> Option<PayloadLo
     None
 }
 
+/// Advancing lower-bound galloping + binary search over sorted page entries
+/// for monotonically increasing query IDs.
+fn search_entries_from(
+    entries: &[u8],
+    count: usize,
+    id: BlockId,
+    lower_bound: &mut usize,
+) -> Option<PayloadLocation> {
+    let start = *lower_bound;
+    if start >= count {
+        return None;
+    }
+    let (first_id, first_loc) = entry_at(entries, start);
+    match first_id.cmp(&id) {
+        std::cmp::Ordering::Equal => {
+            *lower_bound = start + 1;
+            return Some(first_loc);
+        }
+        std::cmp::Ordering::Greater => return None,
+        std::cmp::Ordering::Less => {}
+    }
+    // Exponential gallop to bracket `id` in [prev_low + 1, high).
+    let mut prev_low = start;
+    let mut low = start + 1;
+    let mut step = 1usize;
+    let mut high = count;
+    while low < count {
+        let (cand, loc) = entry_at(entries, low);
+        match cand.cmp(&id) {
+            std::cmp::Ordering::Equal => {
+                *lower_bound = low + 1;
+                return Some(loc);
+            }
+            std::cmp::Ordering::Less => {
+                prev_low = low;
+                let next = low.saturating_add(step);
+                if next >= count {
+                    low += 1;
+                    break;
+                }
+                low = next;
+                step = step.saturating_mul(2);
+            }
+            std::cmp::Ordering::Greater => {
+                high = low;
+                low = prev_low + 1;
+                break;
+            }
+        }
+    }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let (candidate, location) = entry_at(entries, middle);
+        match candidate.cmp(&id) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+            std::cmp::Ordering::Equal => {
+                *lower_bound = middle + 1;
+                return Some(location);
+            }
+        }
+    }
+    *lower_bound = low;
+    None
+}
+
 fn size_level(entries: u64) -> usize {
     let quotient = (entries / BASE_LEVEL_ENTRIES).max(1);
     (63 - quotient.leading_zeros()) as usize
@@ -975,8 +1049,16 @@ impl RoutingRoot {
         should_stop: &dyn Fn() -> bool,
         read_page: &mut dyn FnMut(&PageReference) -> io::Result<Arc<Vec<u8>>>,
     ) -> io::Result<RecoveryLookup> {
-        let mut entries: BTreeMap<_, Vec<_>> = ids.map(|id| (id, Vec::new())).collect();
+        let mut sorted_ids: Vec<BlockId> = ids.collect();
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+        let mut entries: Vec<(BlockId, Vec<RecoveryCandidate>)> =
+            sorted_ids.into_iter().map(|id| (id, Vec::new())).collect();
+        if entries.is_empty() {
+            return Ok(RecoveryLookup { entries });
+        }
         for run in self.levels.iter().flatten() {
+            let mut id_cursor = 0usize;
             for page in &run.pages {
                 if should_stop() {
                     return Err(io::Error::new(
@@ -984,11 +1066,18 @@ impl RoutingRoot {
                         "history recovery lookup cancelled",
                     ));
                 }
-                if entries.range(page.first..=page.last).next().is_none() {
+                id_cursor += entries[id_cursor..].partition_point(|(id, _)| *id < page.first);
+                if id_cursor >= entries.len() {
+                    break;
+                }
+                let slice_len = entries[id_cursor..].partition_point(|(id, _)| *id <= page.last);
+                if slice_len == 0 {
                     continue;
                 }
+                let slice_end = id_cursor + slice_len;
                 let bytes = read_page(page).map_err(Arc::new);
-                for (id, candidates) in entries.range_mut(page.first..=page.last) {
+                let mut entry_low = 0usize;
+                for (id, candidates) in &mut entries[id_cursor..slice_end] {
                     if should_stop() {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
@@ -997,8 +1086,13 @@ impl RoutingRoot {
                     }
                     match &bytes {
                         Ok(bytes) => {
-                            if let Some(location) = lookup_page(bytes, page, *id)
-                                .filter(|location| retained.contains(&location.source))
+                            if let Some(location) = search_entries_from(
+                                &bytes[PAGE_HEADER_BYTES..],
+                                page.entries as usize,
+                                *id,
+                                &mut entry_low,
+                            )
+                            .filter(|location| retained.contains(&location.source))
                             {
                                 candidates.push(RecoveryCandidate::Location(location));
                             }
@@ -1008,6 +1102,7 @@ impl RoutingRoot {
                         }
                     }
                 }
+                id_cursor = slice_end;
             }
         }
         Ok(RecoveryLookup { entries })

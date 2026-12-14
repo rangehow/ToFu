@@ -984,7 +984,7 @@ pub(crate) fn merge_task_result_cache_facts(
         parent
             .header
             .insert("settings".to_owned(), Value::Object(settings));
-        store_header(
+        let index_value = store_header(
             database,
             transaction,
             &parent.conversation_id,
@@ -992,7 +992,6 @@ pub(crate) fn merge_task_result_cache_facts(
             parent.physical_version,
             committed_at_ms,
         )?;
-        let index_value = stored_document_envelope(database, transaction, &parent.conversation_id)?;
         database.entity_put(
             transaction,
             updated_index_key(
@@ -1129,6 +1128,7 @@ fn store_header_with_cas_read(
     Ok(stored_envelope)
 }
 
+#[cfg(test)]
 fn stored_document_envelope(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1333,7 +1333,7 @@ fn advance_for_turn_changes(
     header.insert("rev".to_owned(), Value::from(revision));
     header.insert("msg_count".to_owned(), Value::from(message_count));
     header.insert("updated_at".to_owned(), Value::from(now_ms));
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         conversation_id,
@@ -1352,7 +1352,6 @@ fn advance_for_turn_changes(
             conversation_id,
         )?,
     )?;
-    let index_value = stored_document_envelope(database, transaction, conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(tenant_id, owner_user_id, now_ms, conversation_id)?,
@@ -1526,7 +1525,7 @@ pub(crate) fn advance_for_turn_delete(
     header.insert("rev".to_owned(), Value::from(revision));
     header.insert("msg_count".to_owned(), Value::from(message_count));
     header.insert("updated_at".to_owned(), Value::from(now_ms));
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         conversation_id,
@@ -1545,7 +1544,6 @@ pub(crate) fn advance_for_turn_delete(
             conversation_id,
         )?,
     )?;
-    let index_value = stored_document_envelope(database, transaction, conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(tenant_id, owner_user_id, now_ms, conversation_id)?,
@@ -1845,7 +1843,7 @@ pub(crate) fn clone_conversation(
             summary.main_count
         }),
     );
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         &request.destination_conversation_id,
@@ -1853,8 +1851,6 @@ pub(crate) fn clone_conversation(
         physical_version,
         request.committed_at_ms,
     )?;
-    let index_value =
-        stored_document_envelope(database, transaction, &request.destination_conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(
@@ -2076,7 +2072,7 @@ pub(crate) fn restore(
         .checked_add(1)
         .ok_or_else(|| invalid_data("conversation count overflow"))?;
     database.entity_put(transaction, count_key, next_count.to_le_bytes().to_vec())?;
-    store_header_with_cas_read(
+    let stored = store_header_with_cas_read(
         database,
         transaction,
         &request.conversation_id,
@@ -2084,7 +2080,6 @@ pub(crate) fn restore(
         0,
         request.committed_at_ms,
     )?;
-    let stored = stored_document_envelope(database, transaction, &request.conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(
@@ -2411,7 +2406,7 @@ pub(crate) fn relink_project_settings(
             .and_then(Value::as_u64)
             .ok_or_else(|| invalid_data("conversation update timestamp is malformed"))?;
         header.insert("settings".to_owned(), Value::Object(rewritten));
-        store_header(
+        let index_value = store_header(
             database,
             transaction,
             conversation_id,
@@ -2419,7 +2414,6 @@ pub(crate) fn relink_project_settings(
             physical_version,
             committed_at_ms,
         )?;
-        let index_value = stored_document_envelope(database, transaction, conversation_id)?;
         database.entity_put(
             transaction,
             updated_index_key(tenant_id, owner_user_id, updated_at_ms, conversation_id)?,
@@ -2961,7 +2955,7 @@ pub(crate) fn update_settings(
         merged
     };
     header.insert("settings".to_owned(), Value::Object(merged));
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         &request.conversation_id,
@@ -2971,7 +2965,6 @@ pub(crate) fn update_settings(
     )?;
     let tenant_id = transaction.tenant_id();
     let owner_user_id = transaction.owner_user_id();
-    let index_value = stored_document_envelope(database, transaction, &request.conversation_id)?;
     database.entity_put(
         transaction,
         updated_index_key(
@@ -3030,7 +3023,7 @@ pub(crate) fn update_metadata(
     if let Some(updated_at_ms) = request.updated_at_ms {
         header.insert("updated_at".to_owned(), Value::from(updated_at_ms));
     }
-    store_header(
+    let index_value = store_header(
         database,
         transaction,
         &request.conversation_id,
@@ -3038,7 +3031,6 @@ pub(crate) fn update_metadata(
         physical_version,
         request.committed_at_ms,
     )?;
-    let index_value = stored_document_envelope(database, transaction, &request.conversation_id)?;
     if request.updated_at_ms.is_some() {
         let tenant_id = transaction.tenant_id();
         let owner_user_id = transaction.owner_user_id();

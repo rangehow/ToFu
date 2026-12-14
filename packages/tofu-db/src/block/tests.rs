@@ -548,7 +548,7 @@ fn numbered_id(value: u64) -> BlockId {
 }
 
 #[test]
-fn verified_payload_cache_hits_keep_metadata_constant_and_preserve_lru() {
+fn verified_payload_cache_hits_keep_metadata_constant_and_preserve_clock_recency() {
     let first = BlockId::for_payload(b"aaaa");
     let second = BlockId::for_payload(b"bbbb");
     let third = BlockId::for_payload(b"cccc");
@@ -558,8 +558,7 @@ fn verified_payload_cache_hits_keep_metadata_constant_and_preserve_lru() {
     for _ in 0..100_000 {
         assert_eq!(cache.get(first).unwrap().as_slice(), b"aaaa");
     }
-    assert_eq!(cache.slots.len(), 2, "hits never allocate recency metadata");
-    assert_eq!(cache.oldest_first(), vec![second, first]);
+    assert_eq!(cache.clock.len(), 2, "hits never allocate recency metadata");
     cache.insert(third, b"cccc");
     assert!(cache.get(second).is_none());
     assert_eq!(cache.get(first).unwrap().as_slice(), b"aaaa");
@@ -583,20 +582,19 @@ fn payload_cache_metadata_is_bounded_even_without_payload_bytes() {
     assert_eq!(cache.len(), 100);
     assert_eq!(cache.resident_bytes, 100 * ENTRY);
     assert_eq!(
-        cache.slots.len(),
+        cache.clock.len(),
         100,
-        "evicted slots are reused, not appended"
+        "evicted entries are dropped from the clock ring"
     );
     assert!(cache.get(numbered_id(899)).is_none());
     assert!(cache.get(numbered_id(900)).is_some());
     cache.set_capacity_bytes(0);
-    assert_eq!(cache.index.capacity(), 0);
-    assert_eq!(cache.slots.capacity(), 0);
-    assert_eq!(cache.free_slots.capacity(), 0);
+    assert_eq!(cache.entries.capacity(), 0);
+    assert_eq!(cache.clock.capacity(), 0);
     cache.insert(BlockId([7; 32]), b"");
     cache.insert_shared(BlockId([8; 32]), Arc::new(Vec::new()));
     assert_eq!(cache.len(), 0);
-    assert!(cache.slots.is_empty());
+    assert!(cache.clock.is_empty());
 }
 
 #[test]
@@ -639,13 +637,13 @@ fn byte_budget_admits_small_blocks_beyond_the_former_count_cap() {
     cache.insert_shared(numbered_id(blocks), Arc::new(vec![0_u8; 64]));
     assert!(
         cache.get(numbered_id(1)).is_none(),
-        "the byte budget evicts the least recent block"
+        "the byte budget evicts the least recent unreferenced block"
     );
     assert_eq!(cache.resident_bytes, blocks as usize * (64 + ENTRY));
 }
 
 #[test]
-fn payload_cache_matches_a_reference_lru_under_mixed_operations() {
+fn payload_cache_matches_a_reference_clock_under_mixed_operations() {
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut next = || {
         seed ^= seed << 13;
@@ -655,9 +653,21 @@ fn payload_cache_matches_a_reference_lru_under_mixed_operations() {
     };
     let capacity = 6 * (48 + ENTRY);
     let mut cache = BlockPayloadCache::new(capacity);
-    // Reference: oldest-first order with byte accounting.
-    let mut model: Vec<(BlockId, usize)> = Vec::new();
+    // Reference CLOCK model: ring of (id, length, referenced) with exact byte accounting.
+    let mut ring: VecDeque<(BlockId, usize, bool)> = VecDeque::new();
     let charge = |length: usize| length + ENTRY;
+    let ring_bytes = |ring: &VecDeque<(BlockId, usize, bool)>| -> usize {
+        ring.iter().map(|(_, len, _)| charge(*len)).sum()
+    };
+    let evict_one_model = |ring: &mut VecDeque<(BlockId, usize, bool)>| {
+        while let Some((id, len, hot)) = ring.pop_front() {
+            if hot {
+                ring.push_back((id, len, false));
+            } else {
+                break;
+            }
+        }
+    };
     for _ in 0..20_000 {
         let id = numbered_id(next() % 24);
         match next() % 5 {
@@ -665,45 +675,46 @@ fn payload_cache_matches_a_reference_lru_under_mixed_operations() {
                 let length = (next() % 96) as usize;
                 cache.insert_shared(id, Arc::new(vec![1_u8; length]));
                 if charge(length) <= capacity {
-                    model.retain(|(existing, _)| *existing != id);
-                    model.push((id, length));
-                    while model.iter().map(|(_, bytes)| charge(*bytes)).sum::<usize>() > capacity {
-                        model.remove(0);
+                    if let Some(entry) = ring.iter_mut().find(|(existing, _, _)| *existing == id) {
+                        entry.1 = length;
+                        entry.2 = true;
+                    } else {
+                        while !ring.is_empty() && ring_bytes(&ring) + charge(length) > capacity {
+                            evict_one_model(&mut ring);
+                        }
+                        ring.push_back((id, length, false));
+                    }
+                    while ring_bytes(&ring) > capacity {
+                        evict_one_model(&mut ring);
                     }
                 }
             }
             2 => {
                 let hit = cache.get(id).map(|payload| payload.len());
-                let position = model.iter().position(|(existing, _)| *existing == id);
-                assert_eq!(hit, position.map(|index| model[index].1));
-                if let Some(index) = position {
-                    let entry = model.remove(index);
-                    model.push(entry);
+                let entry = ring.iter_mut().find(|(existing, _, _)| *existing == id);
+                assert_eq!(hit, entry.as_ref().map(|(_, len, _)| *len));
+                if let Some((_, _, hot)) = entry {
+                    *hot = true;
                 }
             }
             3 => {
                 let peeked = cache.peek_shared(id).map(|payload| payload.len());
                 assert_eq!(
                     peeked,
-                    model
-                        .iter()
-                        .find(|(existing, _)| *existing == id)
-                        .map(|(_, bytes)| *bytes)
+                    ring.iter()
+                        .find(|(existing, _, _)| *existing == id)
+                        .map(|(_, bytes, _)| *bytes)
                 );
             }
             _ => {
                 cache.remove(id);
-                model.retain(|(existing, _)| *existing != id);
+                ring.retain(|(existing, _, _)| *existing != id);
             }
         }
-        assert_eq!(
-            cache.oldest_first(),
-            model.iter().map(|(id, _)| *id).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            cache.resident_bytes,
-            model.iter().map(|(_, bytes)| charge(*bytes)).sum::<usize>()
-        );
+        assert_eq!(cache.len(), ring.len());
+        assert_eq!(cache.resident_bytes, ring_bytes(&ring));
+        assert!(cache.resident_bytes <= capacity);
+        assert!(cache.clock.len() <= cache.entries.len().saturating_mul(2) + 1);
     }
 }
 
@@ -5253,4 +5264,80 @@ fn deep_duplicate_restages_but_full_reads_stay_complete() {
             .unwrap(),
         (shared_id, false)
     );
+}
+
+#[test]
+#[ignore = "Wave P3 release benchmark"]
+fn bench_p3_concurrent_block_cache_and_segment_pack() {
+    use std::time::Instant;
+    let vfs = Arc::new(DeterministicVfs::new(None));
+    vfs.create_dir(Path::new("/data")).unwrap();
+    vfs.sync_directory(Path::new("/")).unwrap();
+    let store = Arc::new(BlockStore::initialize_with_vfs(Path::new("/data"), vfs.clone()).unwrap());
+    let mut ids = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let mut payload = vec![(i as u8).wrapping_mul(31); 4096];
+        payload[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let id = store.put_loose(&payload).unwrap();
+        let got = store.get_shared(id).unwrap();
+        assert_eq!(got.len(), 4096);
+        ids.push(id);
+    }
+    let ids = Arc::new(ids);
+    const OPS_PER_THREAD: usize = 200_000;
+    for threads in [1usize, 4, 8, 16] {
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let store = Arc::clone(&store);
+                let ids = Arc::clone(&ids);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    let mut sum = 0usize;
+                    for i in 0..OPS_PER_THREAD {
+                        let id = ids[(i + t * 17) & 255];
+                        let buf = store.get_shared(id).unwrap();
+                        sum = sum.wrapping_add(buf[0] as usize);
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let elapsed = started.elapsed().as_secs_f64();
+        let total_ops = (threads * OPS_PER_THREAD) as f64;
+        let mops = total_ops / elapsed / 1_000_000.0;
+        println!(
+            "P3_BENCH_BLOCK_CACHE_HIT threads={threads} ops={} ms={:.3} mops_s={mops:.3}",
+            threads * OPS_PER_THREAD,
+            elapsed * 1_000.0
+        );
+    }
+
+    // Measure pack_payloads_into_segments (512 x 32 KiB = 16 MiB)
+    let mut pack_payloads = Vec::with_capacity(512);
+    for i in 0..512u32 {
+        let mut raw = vec![0u8; 32 * 1024];
+        blake3::Hasher::new()
+            .update(b"p3-pack-bench")
+            .update(&i.to_le_bytes())
+            .finalize_xof()
+            .fill(&mut raw);
+        let id = BlockId::for_payload(&raw);
+        pack_payloads.push((id, Arc::new(raw)));
+    }
+    crate::payload_segment::read_path_counters::take_index_work();
+    let started = Instant::now();
+    let batch = store
+        .pack_payloads_into_segments(pack_payloads)
+        .unwrap()
+        .unwrap();
+    let pack_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let (index_reads, index_bytes, _) =
+        crate::payload_segment::read_path_counters::take_index_work();
+    println!(
+        "P3_BENCH_SEGMENT_PACK blocks=512 mib=16 pack_ms={pack_ms:.3} index_reads={index_reads} index_bytes={index_bytes}"
+    );
+    drop(batch);
 }

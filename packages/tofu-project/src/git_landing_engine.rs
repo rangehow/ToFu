@@ -326,7 +326,7 @@ const I18N_OUTPUTS: &[&str] = &[
     "frontend/src/i18n/generated",
 ];
 const RUNTIME_OUTPUT: &str = "frontend/src/runtime/app-runtime.js";
-const STYLE_OUTPUTS: &[&str] = &["static/styles.css", "static/settings.css"];
+const STYLE_OUTPUTS: &[&str] = &["static/styles.css"];
 const VITE_GRAPH_ROOT: &str = "static/vite";
 
 const GENERATORS: &[(&str, &[&str])] = &[
@@ -380,11 +380,7 @@ const OUTPUT_PATTERNS: &[(&str, &[&str])] = &[
     ),
     (
         "styles",
-        &[
-            "static/styles.css",
-            "static/settings.css",
-            "frontend/src/styles/*/*.generated.css",
-        ],
+        &["static/styles.css", "frontend/src/styles/*/*.generated.css"],
     ),
 ];
 

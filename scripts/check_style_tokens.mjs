@@ -99,7 +99,6 @@ const THEME_AGNOSTIC_FILES = new Set(['application/30-ui-kit.css']);
 /** Composed-sheet budgets in bytes (docs/DESIGN_SYSTEM.md#budgets). */
 const SHEET_BUDGETS = new Map([
   ['static/styles.css', 1_500_000],
-  ['static/settings.css', 300_000],
 ]);
 
 async function listCssFiles(dir, prefix) {

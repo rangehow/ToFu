@@ -43,7 +43,7 @@ Never hand-edit generated artifacts. Edit their source and run the owner:
 | Artifact | Source | Command |
 |---|---|---|
 | `frontend/src/runtime/app-runtime.js` | `frontend/src/runtime/sections/` | `npm run generate:runtime` |
-| `static/styles.css`, `static/settings.css` | `frontend/src/styles/` | `npm run generate:styles` |
+| `static/styles.css`, `frontend/src/styles/settings/settings.generated.css` | `frontend/src/styles/` | `npm run generate:styles` |
 | Settings panels | `frontend/src/settings-panels/` | `npm run generate:settings-panels` |
 | Runtime action catalog | action source modules | `npm run generate:actions` |
 | UI navigation targets | nav source modules | `npm run generate:ui-nav` |

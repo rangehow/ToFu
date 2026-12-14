@@ -7,7 +7,7 @@
 | Prefix | Domain | Key Files & Ownership |
 | --- | --- | --- |
 | `00` | Design tokens & theme palettes | `00-design-tokens.css` (index 0 in `manifest.json`; single token authority for `dark`, `light`, `tofu`) |
-| `01` | Core shell, sidebar, topbar, message chrome | `01-shell-navigation.css`, `01-workspace-dock.css`, `01-message-surfaces.css`, `01-conversation-review.css` |
+| `01` | Core shell, sidebar, topbar, message chrome, brand badge | `01-shell-navigation.css`, `01-workspace-dock.css`, `01-message-surfaces.css`, `01-conversation-review.css`, `01-brand-icon.css` (model/provider badge box + fill; critical because the badge also renders where the Settings sheet is not loaded) |
 | `02` | Composer, model picker, update modal, image gen, inspector | `02-composer-*.css`, `02-model-picker-layout.css`, `02-update-*.css`, `02-image-*.css`, `02-inspector-*.css` (deferred) |
 | `03`–`04` | Rich response surfaces + Paper Reader (deferred) | `03-rich-*.css`, `03-data-chart.css` (critical); `03-paper-*.css`, `03-pdf-reader.css`, `04-paper-reader-themes.css` (deferred via `features/paper.ts` / `pdf-reader.ts`) |
 | `05`–`07` | Preset/model dropdown, modals, file changes, cost tags, onboarding | `05-paper-report-media.css`, `06-file-changes-settings-shell.css`, `07-cost-tags.css` (critical); `05-cost-popover.css`, `05-paper-report-studio.css`, `07-settings-providers-onboarding.css` (deferred via `features/settings.ts` & `surfaces/onboarding/index.ts`) |

@@ -5,6 +5,8 @@
 //! `search`, `human_guidance`, `conversation`, `paper_*`, `poll`, `image_*`,
 //! `video_inspect`, `todo_write`) and serves them over `tofu-tools-cli jsonl`.
 
+use std::sync::OnceLock;
+
 use serde_json::{json, Map, Value};
 
 use crate::tools_catalog::error::{ToolsError, ToolsResult};
@@ -18,9 +20,41 @@ pub const MAX_SITE_DESCRIPTION_CHARS: usize = 4096;
 pub const VERTICAL_PURPOSE_MAX_CHARS: usize = 96;
 pub const RUN_COMMAND_DIRECTORY_KEYS: &[&str] = &["working_dir", "workdir", "cwd"];
 
-fn parse_json(raw: &str, label: &str) -> ToolsResult<Value> {
-    serde_json::from_str(raw)
-        .map_err(|e| ToolsError::runtime_error(format!("invalid {label} catalog JSON: {e}")))
+fn cached_json(
+    cell: &'static OnceLock<Result<Value, String>>,
+    raw: &str,
+    label: &str,
+) -> ToolsResult<&'static Value> {
+    cell.get_or_init(|| {
+        serde_json::from_str(raw).map_err(|e| format!("invalid {label} catalog JSON: {e}"))
+    })
+    .as_ref()
+    .map_err(|msg| ToolsError::runtime_error(msg.clone()))
+}
+
+fn produce_catalog_base() -> ToolsResult<&'static Value> {
+    static CACHE: OnceLock<Result<Value, String>> = OnceLock::new();
+    cached_json(&CACHE, PRODUCE_CATALOG_JSON, "produce")
+}
+
+fn browser_catalog_base() -> ToolsResult<&'static Value> {
+    static CACHE: OnceLock<Result<Value, String>> = OnceLock::new();
+    cached_json(&CACHE, BROWSER_CATALOG_JSON, "browser")
+}
+
+fn project_catalog_base() -> ToolsResult<&'static Value> {
+    static CACHE: OnceLock<Result<Value, String>> = OnceLock::new();
+    cached_json(&CACHE, PROJECT_CATALOG_JSON, "project")
+}
+
+fn coordinator_catalog_base() -> ToolsResult<&'static Value> {
+    static CACHE: OnceLock<Result<Value, String>> = OnceLock::new();
+    cached_json(&CACHE, COORDINATOR_CATALOG_JSON, "coordinator")
+}
+
+fn static_modules_base() -> ToolsResult<&'static Value> {
+    static CACHE: OnceLock<Result<Value, String>> = OnceLock::new();
+    cached_json(&CACHE, STATIC_MODULES_JSON, "static_modules")
 }
 
 fn make_tool(name: &str, description: &str, properties: Value, required: Value) -> Value {
@@ -41,7 +75,7 @@ fn make_tool(name: &str, description: &str, properties: Value, required: Value) 
 
 /// Build the `lib.tools.produce` schema export map with live research contract limits.
 pub fn produce_catalog(params: &Value) -> ToolsResult<Value> {
-    let mut tools = parse_json(PRODUCE_CATALOG_JSON, "produce")?;
+    let mut tools = produce_catalog_base()?.clone();
     let Some(obj) = tools.as_object_mut() else {
         return Err(ToolsError::runtime_error(
             "produce catalog is not an object",
@@ -109,7 +143,7 @@ pub fn produce_catalog(params: &Value) -> ToolsResult<Value> {
 
 /// Build the `lib.tools.browser` schema export map with live `read_target_schema`.
 pub fn browser_catalog(read_target_schema: Option<&Value>) -> ToolsResult<Value> {
-    let mut data = parse_json(BROWSER_CATALOG_JSON, "browser")?;
+    let mut data = browser_catalog_base()?.clone();
     if let Some(target_schema) = read_target_schema {
         if !target_schema.is_null() {
             if let Some(tools) = data.get_mut("tools").and_then(Value::as_object_mut) {
@@ -132,7 +166,7 @@ pub fn browser_catalog(read_target_schema: Option<&Value>) -> ToolsResult<Value>
 
 /// Build `browser_site` schema with bounded adapter routing hints appended.
 pub fn browser_site_tool(hints: &[String]) -> ToolsResult<Value> {
-    let data = parse_json(BROWSER_CATALOG_JSON, "browser")?;
+    let data = browser_catalog_base()?;
     let preamble = data
         .get("preamble")
         .and_then(Value::as_str)
@@ -163,7 +197,7 @@ pub fn browser_site_tool(hints: &[String]) -> ToolsResult<Value> {
 
 /// Build the `lib.tools.project` schema export map with live background guidance strings.
 pub fn project_catalog(handoff: &str, stop: &str) -> ToolsResult<Value> {
-    let mut map = parse_json(PROJECT_CATALOG_JSON, "project")?;
+    let mut map = project_catalog_base()?.clone();
     let Some(obj) = map.as_object_mut() else {
         return Err(ToolsError::runtime_error(
             "project catalog is not an object",
@@ -239,7 +273,7 @@ pub fn project_run_command_directory_error(
 /// Build `COORDINATOR_TOOLS`, `COORDINATOR_TOOL_NAMES`, `AWAIT_PROJECT_WORKERS_TOOL`,
 /// `ROUTER_TOOL_SCHEMAS`, and `WATCHDOG_TOOL_SCHEMAS` from live contract fragments.
 pub fn coordinator_catalog(params: &Value) -> ToolsResult<Value> {
-    let data = parse_json(COORDINATOR_CATALOG_JSON, "coordinator")?;
+    let data = coordinator_catalog_base()?;
     let static_tools = data
         .get("static_tools")
         .and_then(Value::as_object)
@@ -617,7 +651,7 @@ pub fn search_render_vertical_section(domains: &[Value]) -> String {
 
 /// Build the `web_search` schema dynamically from vertical capability metadata.
 pub fn search_tool_schema(domains: &[Value]) -> ToolsResult<Value> {
-    let static_mods = parse_json(STATIC_MODULES_JSON, "static_modules")?;
+    let static_mods = static_modules_base()?;
     let mut tool = static_mods["search_static"]["base_search"].clone();
     let mut vertical_enum = vec![Value::String("auto".into())];
     for d in domains {
@@ -663,7 +697,7 @@ pub fn static_module_catalog(module: &str) -> ToolsResult<Value> {
     if module == "retained_agents" {
         return crate::tools_catalog::retained_agents::catalog();
     }
-    let static_mods = parse_json(STATIC_MODULES_JSON, "static_modules")?;
+    let static_mods = static_modules_base()?;
     static_mods
         .get(module)
         .cloned()
@@ -672,7 +706,7 @@ pub fn static_module_catalog(module: &str) -> ToolsResult<Value> {
 
 /// Return `poll_static` tools or the coordinator-specific `poll` tool.
 pub fn poll_coordinator_tool() -> ToolsResult<Value> {
-    let static_mods = parse_json(STATIC_MODULES_JSON, "static_modules")?;
+    let static_mods = static_modules_base()?;
     Ok(static_mods["poll_static"]["coordinator_poll_tool"].clone())
 }
 

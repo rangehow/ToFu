@@ -247,41 +247,11 @@
     }
   },
   "format": 1,
-  "python_build_standalone": {
-    "assets": {
-      "aarch64-unknown-linux-gnu": {
-        "sha256": "a945427411dc6851a1393533b74a4a1ac434321ae397f2ec69897a9b4fde032b",
-        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-aarch64-unknown-linux-gnu-install_only.tar.gz"
-      },
-      "x86_64-unknown-linux-gnu": {
-        "sha256": "6a79e922e50006b601f29e688407659da1c2b86ebcd4e9c7254cf234be8b89de",
-        "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/cpython-3.12.16%2B20261026-x86_64-unknown-linux-gnu-install_only.tar.gz"
-      }
-    },
-    "checksums": "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/SHA256SUMS",
-    "release": "20261026",
-    "version": "3.12.16"
-  },
   "ubuntu_base": {
     "checksums": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS",
     "sha256": "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2",
     "signature": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/SHA256SUMS.gpg",
     "url": "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz",
     "version": "24.04.5"
-  },
-  "uv": {
-    "assets": {
-      "aarch64-unknown-linux-gnu": {
-        "checksums": "https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-unknown-linux-gnu.tar.gz.sha256",
-        "sha256": "4bb69cf95ed13f23713bb7bc09f241896ea0c75b7c557e615a20604b82f9c403",
-        "url": "https://github.com/astral-sh/uv/releases/download/0.13.5/uv-aarch64-unknown-linux-gnu.tar.gz"
-      },
-      "x86_64-unknown-linux-gnu": {
-        "checksums": "https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-unknown-linux-gnu.tar.gz.sha256",
-        "sha256": "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f",
-        "url": "https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-unknown-linux-gnu.tar.gz"
-      }
-    },
-    "version": "0.13.5"
   }
 }

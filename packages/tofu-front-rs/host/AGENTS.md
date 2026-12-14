@@ -42,7 +42,7 @@ Rust HTTP/SSE front door, composed directly in-process by `packages/tofu-server/
 ## Critical invariants
 
 - **Standalone Rust-only serving**: In `tofu-server`, unclaimed paths fail closed with local `404` (RFC 7807 on `/api/v4/*`), and missing storage fails closed with `503 database_unavailable`. Never introduce a fallback proxy to a Python process.
-- **Single route-scope authority**: `src/authz.rs` reads `public` and `required_scopes` exclusively from generated `tofu_contracts::generated_api_v1::OPERATIONS` (`HEAD` falls back to `GET`; wrong method returns `405`). Never add a second scope table.
+- **Single route-scope authority**: `src/authz.rs` reads `public` and `required_scopes` exclusively from generated `tofu_api_contracts::generated_api_v1::OPERATIONS` (`HEAD` falls back to `GET`; wrong method returns `405`). Never add a second scope table.
 - **Explicit owner identity**: `src/storage_auth.rs` validates via `credential.validate` (`credential.touch` is best-effort). Every route passes the validated `AuthContext.owner_user_id` explicitly into `RouteStore`; never coerce `account_user_id` into an owner ID or fall back to a global owner.
 - **Capability gate (`RequestGate`)**: Runs after authentication and before SSE/routes so `tofu-server` returns typed capability errors (e.g. `501`/`503`) rather than `404`.
 - **Streaming & bounded bodies**: Never buffer SSE streams, large static files, or uploads in memory; JSON mutation bodies enforce explicit byte limits (`413` on overflow).

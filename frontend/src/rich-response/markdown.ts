@@ -3,6 +3,7 @@ import { splitRichMarkdown, parseRichResponse } from './validation';
 import { renderRichResponse, disposeRichResponse } from './renderer';
 import { createCitationView, type CitationView, type CitationMount } from './citations';
 import { disposeTurnEvidenceIfLoaded } from './evidence-signature';
+import { registerRichMarkdownDisposer } from './detect';
 import type { ClassicConversationRendererPorts } from '../conversation/ui/renderers/ports';
 
 import type { ChoicePorts } from './choices';
@@ -16,6 +17,7 @@ export function disposeRichMarkdown(host: HTMLElement): void {
   if (state) { state.nodes.forEach(disposeRichResponse); state.citations.dispose(); }
   states.delete(host);
 }
+registerRichMarkdownDisposer(disposeRichMarkdown);
 function mountProseReferences(host: HTMLElement, view: CitationView): CitationMount[] {
   const doc = host.ownerDocument, mounts: CitationMount[] = [];
   const walker = doc.createTreeWalker(host, 4);

@@ -3,7 +3,7 @@
 use super::{visit_replay_steps, NativeRoutes, ReadError};
 use serde::Deserialize;
 use serde_json::{Number, Value};
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     GetTradingReplayPerformanceResponseN200Data as Performance,
     GetTradingReplayPerformanceResponseN200DataDrawdown as Drawdown,
     GetTradingReplayPerformanceResponseN200DataEquityCurveItem as CurvePoint,

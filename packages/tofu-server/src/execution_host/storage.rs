@@ -40,15 +40,16 @@ use tofu_core_rs::engine::storage_v2::{
 };
 use tofu_core_rs::engine::tools::{web, McpHostClient, ProductionToolPort, SessionRole};
 use tofu_core_rs::wire::Protocol;
-use tofu_storage_client::{StorageBackend, StorageV2Client};
+use tofu_storage_client::StorageV2Client;
 
 use crate::execution_host::compaction_worker::{
-    ClientCompactionStorage, LedgerStorageConfig, ProviderCompactionSummarizer,
-    ResidentCompactionWorker, StorageLedgerPort,
+    push_compaction_event_hook, ClientCompactionStorage, LedgerStorageConfig,
+    ProviderCompactionSummarizer, ResidentCompactionWorker, StorageLedgerPort,
 };
 use crate::execution_host::engine::{EnginePorts, EnginePortsFactory};
 use crate::execution_host::error::HostError;
 use crate::execution_host::ops::StartRequest;
+use tofu_front_host::push::hub::PushHub;
 
 mod headless;
 
@@ -86,6 +87,7 @@ pub struct NativeEnginePortsFactory {
     model_routing_config_dir: Option<PathBuf>,
     paid_headless_admitter: Option<Arc<PaidHeadlessAdmitter>>,
     compaction_pool: std::sync::OnceLock<Arc<ResidentCompactionWorker>>,
+    push_hub: Option<Arc<PushHub>>,
 }
 
 struct SearchHosts {
@@ -108,6 +110,7 @@ impl NativeEnginePortsFactory {
             model_routing_config_dir: None,
             paid_headless_admitter: None,
             compaction_pool: std::sync::OnceLock::new(),
+            push_hub: None,
         }
     }
 
@@ -305,6 +308,11 @@ impl NativeEnginePortsFactory {
         self
     }
 
+    pub fn with_push_hub(mut self, push_hub: Arc<PushHub>) -> Self {
+        self.push_hub = Some(push_hub);
+        self
+    }
+
     fn model_routing_config_dir(&self) -> PathBuf {
         self.model_routing_config_dir
             .clone()
@@ -357,6 +365,7 @@ impl NativeEnginePortsFactory {
         provider: Arc<dyn tofu_core_rs::engine::ports::ProviderPort>,
         tools: Arc<dyn tofu_core_rs::engine::ports::ToolPort>,
         store: Arc<dyn tofu_core_rs::engine::ports::DurableStore>,
+        tool_schemas: Option<HashMap<String, Value>>,
     ) -> EnginePorts {
         EnginePorts {
             provider,
@@ -367,6 +376,7 @@ impl NativeEnginePortsFactory {
             compaction: None,
             context_budget: None,
             artifact_offloader: None,
+            tool_schemas,
         }
     }
 
@@ -423,8 +433,22 @@ impl NativeEnginePortsFactory {
             .get("headlessCheckpoint")
             .and_then(|_| task.context["headlessRoute"].as_object());
         let dispatch_route = self.config.storage_client.as_ref().and_then(|client| {
-            let dispatch =
-                task.context["dagNodeId"].is_string() || task.context["dagCoordinatorWake"] == true;
+            let explicit_base = task
+                .context
+                .get("provider")
+                .and_then(|p| p.get("baseUrl").or_else(|| p.get("base_url")))
+                .and_then(Value::as_str)
+                .is_some_and(|url| !url.trim().is_empty());
+            let deliverable_task = matches!(
+                task.context
+                    .get("taskKind")
+                    .or_else(|| task.context.get("kind"))
+                    .and_then(Value::as_str),
+                Some("longform-report" | "slides-deck" | "research" | "research-action")
+            );
+            let dispatch = task.context["dagNodeId"].is_string()
+                || task.context["dagCoordinatorWake"] == true
+                || (deliverable_task && !explicit_base);
             (dispatch && self.config.default_provider_base_url.is_none()).then(|| {
                 serde_json::Map::from_iter([(
                     "tenantId".to_owned(),
@@ -667,11 +691,7 @@ impl NativeEnginePortsFactory {
                 }, "required": ["projectPath", "action"]}
             }}));
         }
-        let ledger_active = self
-            .config
-            .storage_client
-            .as_ref()
-            .is_some_and(|client| client.backend() == StorageBackend::TofuDb);
+        let ledger_active = self.config.storage_client.is_some();
         if task.context["dagNodeId"].as_str().is_some() {
             let can_write = task.context["writeScopes"]
                 .as_array()
@@ -1107,6 +1127,10 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         Some(&self.command_registry)
     }
 
+    fn human_gates(&self) -> Option<&Arc<PendingHumanGateRegistry>> {
+        Some(&self.human_gates)
+    }
+
     fn enrich_messages(
         &self,
         task: &StartRequest,
@@ -1493,23 +1517,22 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             tools = tools.with_lifecycle_projection(&proj, &disclosed);
         }
         let config = ledger_config(task, role, frame_id);
-        // The unified context ledger (`turn.ledger.*` / `turn.frame.fold`) is
-        // owned exclusively by native TofuDB; SQLite and Postgres backends keep
-        // `ledger = None` so they never fail with `database_unsupported`.
-        let (ledger, compaction) = match self
-            .config
-            .storage_client
-            .as_ref()
-            .filter(|client| client.backend() == StorageBackend::TofuDb)
-        {
+        // The unified context ledger (`turn.ledger.*` / `turn.compaction.*` /
+        // `turn.frame.fold` / `turn.rule_board.mutate`) runs through the shared
+        // `tofu-compaction::context_ledger` engine on TofuDB, SQLite, and
+        // PostgreSQL alike.
+        let (ledger, compaction) = match self.config.storage_client.as_ref() {
             Some(client) => {
                 // One process-wide compaction pool shared across all tasks on
                 // this host; each task holds only a lightweight scoped handle
                 // whose Drop never blocks or stops in-flight archival seals.
                 let summarizer = self.compaction_summarizer(task, client)?;
+                let compaction_events = self.push_hub.as_ref().map(|hub| {
+                    push_compaction_event_hook(Arc::clone(hub), task.identity.owner_user_id)
+                });
                 let mut worker = self.shared_compaction_pool(client).scoped_handle(
                     summarizer,
-                    None,
+                    compaction_events,
                     config.clone(),
                 );
                 if role.is_coordination_role()
@@ -1580,6 +1603,12 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 &task.identity.attempt_id,
             )) as Arc<dyn ArtifactOffloadPort>
         });
+        let mut tool_schemas = tools.tool_schemas.clone();
+        for (name, schema) in
+            crate::execution_host::engine::extract_context_tool_schemas(&task.context)
+        {
+            tool_schemas.entry(name).or_insert(schema);
+        }
         Ok(EnginePorts {
             provider,
             tools: Arc::new(tools),
@@ -1589,6 +1618,7 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             compaction,
             context_budget,
             artifact_offloader,
+            tool_schemas: Some(tool_schemas),
         })
     }
 }
@@ -1637,10 +1667,10 @@ impl EnginePortsFactory for FnEnginePortsFactory {
 mod tests {
     use super::*;
     use crate::execution_host::ops::TaskIdentity;
-    use tofu_storage_client::ClientConfig;
+    use tofu_storage_client::{ClientConfig, StorageBackend};
 
     #[test]
-    fn sqlite_backend_never_attaches_tofudb_only_context_ledger() {
+    fn sqlite_backend_attaches_unified_context_ledger() {
         let mut cfg =
             ClientConfig::new("127.0.0.1", 1, b"0123456789abcdef0123456789abcdef", 7, None);
         cfg.backend = StorageBackend::Sqlite;
@@ -1673,8 +1703,8 @@ mod tests {
         };
         let ports = factory.ports(&task).unwrap();
         assert!(
-            ports.ledger.is_none() && ports.compaction.is_none(),
-            "SQLite storage backend must not attach the TofuDB-only context ledger"
+            ports.ledger.is_some() && ports.compaction.is_some(),
+            "SQLite storage backend must attach the unified context ledger"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

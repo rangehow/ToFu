@@ -1,41 +1,48 @@
+import type { HLJSApi, HighlightOptions } from 'highlight.js';
+import { escapeHtml } from './html-safety';
 import { DOMPurify, marked } from './markdown-vendors';
-// highlight.js ships as core + per-language grammars. The eager set below is
-// reserved for grammars a conversation is likely to paint immediately; every
-// other `common` grammar (including css, markdown, ini, and sql) registers on
-// demand via ensureHljsLanguage(), so the main chunk does not pay for grammars
-// a session may never render. Lazy grammars still highlight: the code-block
-// projection re-highlights mounted blocks once the shared chunk arrives.
-import hljs from 'highlight.js/lib/core';
-import hljsJavascript from 'highlight.js/lib/languages/javascript';
-import hljsJson from 'highlight.js/lib/languages/json';
-import hljsPlaintext from 'highlight.js/lib/languages/plaintext';
+// highlight.js core + every grammar live in the single lazy `hljs-lazy-langs`
+// chunk (browsers also highlight off the main thread in `highlight-worker.ts`).
 // Syntax-highlight styles are owned by 00-design-tokens.css (--syntax-*) and
-// 39-shell-polish.css (.hljs*) across Dark, Light, and Tofu themes, keeping
-// highlight.js/styles/github-dark.css out of the main bundle.
-
-hljs.registerLanguage('javascript', hljsJavascript);
-hljs.registerLanguage('json', hljsJson);
-hljs.registerLanguage('plaintext', hljsPlaintext);
-
+// 39-shell-polish.css (.hljs*) across Dark, Light, and Tofu themes.
 const lazyHljsLanguageNames = new Set([
   'bash', 'c', 'console', 'cpp', 'csharp', 'css', 'diff', 'go', 'graphql',
-  'html', 'ini', 'java', 'kotlin', 'latex', 'less', 'lua', 'makefile',
-  'markdown', 'objectivec', 'patch', 'perl', 'php', 'php-template', 'py',
-  'python', 'python-repl', 'r', 'ruby', 'rust', 'scala', 'scss', 'sh', 'shell',
-  'sql', 'svg', 'swift', 'ts', 'typescript', 'vbnet', 'wasm', 'xml', 'yaml',
-  'yml', 'zsh',
+  'html', 'ini', 'java', 'javascript', 'js', 'json', 'kotlin', 'latex', 'less',
+  'lua', 'makefile', 'markdown', 'objectivec', 'patch', 'perl', 'php',
+  'php-template', 'plaintext', 'py', 'python', 'python-repl', 'r', 'ruby',
+  'rust', 'scala', 'scss', 'sh', 'shell', 'sql', 'svg', 'swift', 'text', 'ts',
+  'txt', 'typescript', 'vbnet', 'wasm', 'xml', 'yaml', 'yml', 'zsh',
 ]);
 
+let loadedHljs: HLJSApi | null = null;
 let lazyHljsChunkPromise: Promise<typeof import('./hljs-lazy-langs')> | undefined;
+
+/** Synchronous facade over the demand-loaded highlight.js core. */
+const hljs = {
+  getLanguage(name: string) {
+    return loadedHljs?.getLanguage(name);
+  },
+  highlight(code: string, options: HighlightOptions) {
+    if (loadedHljs) return loadedHljs.highlight(code, options);
+    return { value: escapeHtml(code) };
+  },
+  highlightAuto(code: string, languageSubset?: string[]) {
+    if (loadedHljs) return loadedHljs.highlightAuto(code, languageSubset);
+    return { value: escapeHtml(code) };
+  },
+  registerLanguage(languageName: string, language: Parameters<HLJSApi['registerLanguage']>[1]) {
+    loadedHljs?.registerLanguage(languageName, language);
+  },
+};
 
 /** Closed grammar admission before rendering reserves lazy-load work. */
 export function canEnsureHljsLanguage(lang: string): boolean {
-  return Boolean(hljs.getLanguage(lang)) || lazyHljsLanguageNames.has(lang);
+  return Boolean(loadedHljs?.getLanguage(lang)) || lazyHljsLanguageNames.has(lang);
 }
 
 /** Register a lazy highlight.js grammar exactly once; false when unknown. */
 export function ensureHljsLanguage(lang: string): Promise<boolean> {
-  if (hljs.getLanguage(lang)) return Promise.resolve(true);
+  if (loadedHljs?.getLanguage(lang)) return Promise.resolve(true);
   if (!lazyHljsLanguageNames.has(lang)) return Promise.resolve(false);
   if (!lazyHljsChunkPromise) {
     const pending = import('./hljs-lazy-langs').catch((error: unknown) => {
@@ -44,10 +51,12 @@ export function ensureHljsLanguage(lang: string): Promise<boolean> {
     });
     lazyHljsChunkPromise = pending;
   }
-  return lazyHljsChunkPromise.then(({ lazyHljsGrammars }) => {
+  return lazyHljsChunkPromise.then(({ hljs: core, lazyHljsGrammars }) => {
+    loadedHljs = core;
+    if (core.getLanguage(lang)) return true;
     const grammar = lazyHljsGrammars[lang as keyof typeof lazyHljsGrammars];
-    if (!grammar || hljs.getLanguage(lang)) return Boolean(grammar);
-    hljs.registerLanguage(lang, grammar);
+    if (!grammar) return false;
+    core.registerLanguage(lang, grammar);
     return true;
   }).catch(() => false);
 }

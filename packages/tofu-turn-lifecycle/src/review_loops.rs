@@ -800,7 +800,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verdict_and_fact_regexes_match_markdown_variants() {
+    fn verdict_fact_and_impasse_regexes_parse_markdown_and_reject_malformed() {
         assert_eq!(
             reviewer_verdict("Notes\n**REVIEW_VERDICT**: `PASS`").as_deref(),
             Some("pass")
@@ -809,10 +809,351 @@ mod tests {
             reviewer_verdict("Notes\n**REVIEW_VERDICT:** PASS").as_deref(),
             Some("pass")
         );
+        // When multiple verdict lines appear, the final standalone verdict wins.
         assert_eq!(
-            extract_review_facts("**REVIEW_FACT: wf_123@4**\nREVIEW_FACT: obs-9@12"),
+            reviewer_verdict("REVIEW_VERDICT: pass\nWait, found bug.\n## REVIEW_VERDICT: FAIL"),
+            Some("fail".to_owned())
+        );
+        assert_eq!(
+            reviewer_verdict("> REVIEW_VERDICT: impasse — missing file"),
+            Some("impasse".to_owned())
+        );
+        assert_eq!(reviewer_verdict("looks good without verdict line"), None);
+
+        assert_eq!(
+            extract_review_facts(
+                "**REVIEW_FACT: wf_123@4**\nREVIEW_FACT: obs-9@12\nREVIEW_FACT: bad@0\nREVIEW_FACT: bad@abc"
+            ),
             vec![("wf_123".to_owned(), 4), ("obs-9".to_owned(), 12)]
         );
         assert!(has_author_impasse("> **AUTHOR_VERDICT**: impasse"));
+        assert!(!has_author_impasse("AUTHOR_VERDICT: pass"));
+
+        assert!(!role_checklist("correctness").is_empty());
+        assert!(!role_checklist("overclaim").is_empty());
+        assert!(!role_checklist("references").is_empty());
+        assert_eq!(role_checklist("custom"), "");
+
+        let id = loop_id_for("delegation-key-1");
+        assert!(is_loop_id(&json!(id)));
+        assert!(!is_loop_id(&json!("other-123")));
+        assert!(!is_loop_id(&json!(42)));
+        assert_eq!(loop_id_for("delegation-key-1"), id);
+        assert_ne!(loop_id_for("delegation-key-2"), id);
+    }
+
+    #[test]
+    fn validate_spec_enforces_custom_focus_and_unique_labels() {
+        assert_eq!(
+            validate_spec(&json!({})),
+            Err(RpcError::value("review.reviewers must be a list"))
+        );
+        assert_eq!(
+            validate_spec(&json!({"reviewers": [{"role": "custom", "focus": "   "}]})),
+            Err(RpcError::value(
+                "review.reviewers: a custom reviewer needs focus, the audit it performs"
+            ))
+        );
+        assert_eq!(
+            validate_spec(&json!({
+                "reviewers": [
+                    {"role": "correctness"},
+                    {"role": "correctness"}
+                ]
+            })),
+            Err(RpcError::value(
+                "review.reviewers lists the same role and focus more than once"
+            ))
+        );
+
+        let valid = validate_spec(&json!({
+            "subject": "  Audit parser  ",
+            "reviewers": [
+                {"role": "correctness"},
+                {"role": "custom", "focus": "  memory safety  "},
+                {"role": "custom", "focus": "cli flags"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(valid["subject"], "Audit parser");
+        assert_eq!(reviewer_label(&valid["reviewers"][0], 0), "correctness");
+        assert_eq!(reviewer_label(&valid["reviewers"][1], 1), "custom2");
+        assert_eq!(reviewer_label(&valid["reviewers"][2], 2), "custom3");
+    }
+
+    #[test]
+    fn reviewer_brief_and_rework_instruction_cover_checkpoint_and_re_audit_deltas() {
+        let loop_obj = json!({
+            "loopId": "review-loop-abc",
+            "subject": "Verify parser invariants",
+            "rounds": [{
+                "round": 1,
+                "author": {"checkpointSha": "sha_round1"},
+                "findings": "off-by-one in lexer"
+            }]
+        });
+        let reviewer = json!({"role": "correctness", "focus": "UTF-8 boundaries"});
+
+        let r1_no_cp = reviewer_brief(&loop_obj, 1, &reviewer, &json!({}));
+        assert!(r1_no_cp.contains("exact_author_result_lookup_unsupported"));
+        assert!(r1_no_cp.contains("Your focus: UTF-8 boundaries"));
+        assert!(!r1_no_cp.contains("re-audit round"));
+
+        let r2_diff = reviewer_brief(
+            &loop_obj,
+            2,
+            &reviewer,
+            &json!({"checkpointSha": "sha_round2"}),
+        );
+        assert!(r2_diff.contains("git diff sha_round1 sha_round2 --stat"));
+        assert!(r2_diff.contains("off-by-one in lexer"));
+
+        let r2_same = reviewer_brief(
+            &loop_obj,
+            2,
+            &reviewer,
+            &json!({"checkpointSha": "sha_round1"}),
+        );
+        assert!(r2_same.contains("identical to round 1's delivery checkpoint"));
+
+        let rework = rework_instruction(
+            2,
+            &[
+                ("correctness".to_owned(), "  fix line 10  ".to_owned()),
+                ("references".to_owned(), "missing citation".to_owned()),
+            ],
+        );
+        assert!(rework.contains("(round 2)"));
+        assert!(rework.contains("### correctness reviewer\nfix line 10"));
+        assert!(rework.contains("### references reviewer\nmissing citation"));
+        assert!(rework.contains("AUTHOR_VERDICT: impasse"));
+    }
+
+    #[test]
+    fn active_pending_workers_summaries_and_settlement_readiness_track_all_phases() {
+        let authoring = json!({
+            "loopId": "review-loop-1",
+            "authorAssignmentId": "a-1",
+            "title": "Build feature",
+            "createdAt": 1000,
+            "bindingRevision": 3,
+            "rounds": []
+        });
+        let active_auth = active_workers(&authoring);
+        assert_eq!(active_auth.len(), 1);
+        assert!(active_auth.contains_key("a-1"));
+
+        let mut views = Map::new();
+        views.insert(
+            "a-1".to_owned(),
+            json!({"execution": {"status": "running", "attemptId": "att-1"}}),
+        );
+        assert_eq!(
+            pending_workers(&active_auth, &views),
+            vec!["a-1".to_owned()]
+        );
+        assert!(!ready_to_advance_on_settlement(&authoring, "a-1", &views));
+        assert!(!ready_to_advance_on_settlement(
+            &authoring,
+            "unrelated",
+            &views
+        ));
+
+        views.insert(
+            "a-1".to_owned(),
+            json!({"execution": {"status": "completed", "attemptId": "att-1"}}),
+        );
+        assert!(ready_to_advance_on_settlement(&authoring, "a-1", &views));
+
+        let pending_auth =
+            pending_loop_summary(&authoring, &json!({"binding_revision": 4})).unwrap();
+        assert_eq!(pending_auth["status"], "authoring");
+        assert_eq!(pending_auth["stale_binding"], true);
+        assert_eq!(pending_auth["binding_revision"], 3);
+
+        let reviewing = json!({
+            "loopId": "review-loop-1",
+            "authorAssignmentId": "a-1",
+            "rounds": [{
+                "round": 1,
+                "author": {"assignmentId": "a-1", "attemptId": "att-1", "checkpointSha": "cp1", "resultRevision": 2},
+                "subjectDiagnostic": "exact_author_result_lookup_unsupported",
+                "reviewers": [
+                    {"label": "correctness", "assignmentId": "r-1", "verdict": "pass"},
+                    {"label": "overclaim", "assignmentId": "r-2", "verdict": null}
+                ]
+            }]
+        });
+        let active_rev = active_workers(&reviewing);
+        assert_eq!(active_rev.len(), 2);
+        let rev_summary = loop_summary(&reviewing, &[json!("r-2")], &[json!("r-2")]);
+        assert_eq!(rev_summary["status"], "reviewing");
+        assert_eq!(
+            rev_summary["rounds"][0]["author_source"]["resultRevision"],
+            2
+        );
+        assert!(rev_summary["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("unproven, not a failed review"));
+        let pending_rev = pending_loop_summary(&reviewing, &json!({})).unwrap();
+        assert_eq!(pending_rev["status"], "reviewing");
+        assert_eq!(pending_rev["workers"].as_array().unwrap().len(), 2);
+
+        let reworking = json!({
+            "loopId": "review-loop-1",
+            "authorAssignmentId": "a-1",
+            "rounds": [{
+                "round": 1,
+                "author": {"assignmentId": "a-1"},
+                "reviewers": [{"label": "correctness", "assignmentId": "r-1", "verdict": "fail"}],
+                "rework": {"assignmentId": "a-1", "fromAttemptId": "att-1"}
+            }]
+        });
+        let active_rw = active_workers(&reworking);
+        assert_eq!(active_rw.get("a-1"), Some(&json!("att-1")));
+        assert_eq!(pending_workers(&active_rw, &views), vec!["a-1".to_owned()]);
+        let mut revoked_views = Map::new();
+        revoked_views.insert(
+            "a-1".to_owned(),
+            json!({"revoked": true, "execution": {"status": "completed", "attemptId": "att-1"}}),
+        );
+        assert_eq!(
+            worker_status(&revoked_views["a-1"]).as_deref(),
+            Some("cancelled")
+        );
+        assert!(pending_workers(&active_rw, &revoked_views).is_empty());
+
+        let all_attempts = loop_attempts(&[reworking]);
+        assert_eq!(all_attempts.get("a-1"), Some(&json!("att-1")));
+        assert!(all_attempts.contains_key("r-1"));
+
+        let passed = json!({
+            "loopId": "review-loop-1",
+            "authorAssignmentId": "a-1",
+            "rounds": [{"round": 1, "author": {"assignmentId": "a-1"}, "reviewers": []}],
+            "outcome": {"status": "passed", "reason": "every reviewer passed round 1"}
+        });
+        assert!(active_workers(&passed).is_empty());
+        let sum_passed = loop_summary(&passed, &[], &[]);
+        assert_eq!(sum_passed["status"], "passed");
+        assert!(sum_passed["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("review_project_work"));
+
+        assert_eq!(
+            pending_loop_summary(&json!({"authorAssignmentId": "a-1"}), &json!({})),
+            Err(RpcError::value("missing loopId"))
+        );
+    }
+
+    #[test]
+    fn evaluate_verdicts_detects_pass_impasse_uncertified_and_multi_round_non_convergence() {
+        let empty_map = HashMap::new();
+
+        let passed = evaluate_review_round_verdicts(
+            &[
+                json!({"label": "correctness", "verdict": "pass"}),
+                json!({"label": "references", "verdict": "pass"}),
+            ],
+            &empty_map,
+            &empty_map,
+            2,
+        );
+        assert_eq!(passed["decision"], "passed");
+        assert_eq!(passed["reason"], "every reviewer passed round 2");
+
+        let statuses = HashMap::from([
+            ("c".to_owned(), "completed".to_owned()),
+            ("d".to_owned(), "failed".to_owned()),
+        ]);
+        let uncertified = HashMap::from([("a".to_owned(), "stale REVIEW_FACT".to_owned())]);
+        let blocked = evaluate_review_round_verdicts(
+            &[
+                json!({"label": "a", "verdict": "impasse"}),
+                json!({"label": "b", "verdict": "impasse"}),
+                json!({"label": "c", "verdict": "missing"}),
+                json!({"label": "d", "verdict": "missing"}),
+            ],
+            &statuses,
+            &uncertified,
+            1,
+        );
+        assert_eq!(blocked["decision"], "impasse");
+        let reason = blocked["reason"].as_str().unwrap();
+        assert!(reason.contains("a: stale REVIEW_FACT"));
+        assert!(reason.contains("b reported REVIEW_VERDICT: impasse"));
+        assert!(reason.contains("c completed without a REVIEW_VERDICT line"));
+        assert!(reason.contains("d ended failed without a REVIEW_VERDICT line"));
+
+        let r1 = json!({
+            "reviewers": [{"label": "correctness", "verdict": "fail", "findings": "bug at L10"}]
+        });
+        let r2_same =
+            vec![json!({"label": "correctness", "verdict": "fail", "findings": "  bug at L10  "})];
+        let stuck = evaluate_review_round_verdicts_with_history(
+            &r2_same,
+            &empty_map,
+            &empty_map,
+            2,
+            Some(&r1),
+        );
+        assert_eq!(stuck["decision"], "impasse");
+        assert!(stuck["reason"]
+            .as_str()
+            .unwrap()
+            .contains("repeated identical failing findings from round 1"));
+
+        let r2_changed =
+            vec![json!({"label": "correctness", "verdict": "fail", "findings": "new bug at L42"})];
+        let progress = evaluate_review_round_verdicts_with_history(
+            &r2_changed,
+            &empty_map,
+            &empty_map,
+            2,
+            Some(&r1),
+        );
+        assert_eq!(progress["decision"], "rework");
+    }
+
+    #[test]
+    fn select_reviewers_for_rework_round_filters_passing_out_of_scope_roles() {
+        let configured = vec![
+            json!({"role": "correctness", "scopePaths": ["packages/a"]}),
+            json!({"role": "references", "scopePaths": ["docs/"]}),
+            json!({"role": "overclaim"}),
+        ];
+        let prior = json!({
+            "reviewers": [
+                {"label": "correctness", "verdict": "fail"},
+                {"label": "references", "verdict": "pass"},
+                {"label": "overclaim", "verdict": "pass"}
+            ]
+        });
+
+        let changed = vec!["./packages/a/lib.rs".to_owned()];
+        let picked = select_reviewers_for_rework_round(&configured, Some(&prior), Some(&changed));
+        let roles: Vec<&str> = picked.iter().map(|v| v["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["correctness", "overclaim"]);
+
+        let changed_docs = vec!["docs/guide.md".to_owned()];
+        let picked_all =
+            select_reviewers_for_rework_round(&configured, Some(&prior), Some(&changed_docs));
+        assert_eq!(picked_all.len(), 3);
+
+        let all_passed_prior = json!({
+            "reviewers": [
+                {"label": "correctness", "verdict": "pass"},
+                {"label": "references", "verdict": "pass"}
+            ]
+        });
+        let scoped_only = configured[..2].to_vec();
+        let fallback = select_reviewers_for_rework_round(
+            &scoped_only,
+            Some(&all_passed_prior),
+            Some(&["other/file.txt".to_owned()]),
+        );
+        assert_eq!(fallback.len(), 2);
     }
 }

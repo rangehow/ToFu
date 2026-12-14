@@ -5,7 +5,7 @@ pub(super) mod provider_snapshot;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
-use tofu_contracts::generated_api_v1::{TradingActiveReplayJob, TradingActiveReplayJobStatus};
+use tofu_api_contracts::generated_api_v1::{TradingActiveReplayJob, TradingActiveReplayJobStatus};
 use tofu_storage_client::contract::canonical_trading_run_id;
 use tofu_storage_client::trading_replay_job as replay_job;
 

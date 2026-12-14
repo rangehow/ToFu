@@ -4,6 +4,11 @@
 //! `execution_host` and `tofu-engine serve` share one implementation,
 //! one process-wide compaction pool, and one executable test specification.
 
+use std::sync::Arc;
+
+use serde_json::{json, Map, Value};
+use tofu_front_host::push::hub::PushHub;
+
 pub use tofu_core_rs::engine::ledger_runtime::{
     ClientCompactionStorage, CompactionEventHook, CompactionEventObserver, CompactionStorage,
     CompactionSummarizer, CompactionUsageHook, CompactionUsageObserver, LedgerStorageConfig,
@@ -11,6 +16,230 @@ pub use tofu_core_rs::engine::ledger_runtime::{
     ScopedCompactionHandle, StorageLedgerPort, COMPACTION_QUEUE_DEPTH, COMPACTION_WORKER_THREADS,
     SUMMARIZER_ATTEMPTS,
 };
+
+/// Contracted PushHub channel for manual and background compaction updates.
+pub const COMPACTION_PUSH_CHANNEL: &str = "compaction";
+
+/// Deliver a contracted `summary_start` frame on channel `"compaction"`.
+pub fn deliver_summary_start(
+    push: &PushHub,
+    owner_user_id: u64,
+    conversation_id: &str,
+    archive_id: Option<Value>,
+) -> usize {
+    let conv = conversation_id.trim();
+    if owner_user_id == 0 || conv.is_empty() {
+        return 0;
+    }
+    let mut frame = Map::new();
+    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+    frame.insert("task".to_owned(), json!(conv));
+    frame.insert("type".to_owned(), json!("summary_start"));
+    if let Some(archive_id) = archive_id {
+        frame.insert("archiveId".to_owned(), archive_id);
+    }
+    push.deliver(
+        COMPACTION_PUSH_CHANNEL,
+        conv,
+        &owner_user_id.to_string(),
+        None,
+        Arc::from(Value::Object(frame).to_string()),
+    )
+}
+
+/// Deliver a contracted `summary_delta` frame on channel `"compaction"`.
+pub fn deliver_summary_delta(
+    push: &PushHub,
+    owner_user_id: u64,
+    conversation_id: &str,
+    archive_id: Option<Value>,
+    text: &str,
+) -> usize {
+    let conv = conversation_id.trim();
+    if owner_user_id == 0 || conv.is_empty() || text.is_empty() {
+        return 0;
+    }
+    let mut frame = Map::new();
+    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+    frame.insert("task".to_owned(), json!(conv));
+    frame.insert("type".to_owned(), json!("summary_delta"));
+    frame.insert("text".to_owned(), json!(text));
+    if let Some(archive_id) = archive_id {
+        frame.insert("archiveId".to_owned(), archive_id);
+    }
+    push.deliver(
+        COMPACTION_PUSH_CHANNEL,
+        conv,
+        &owner_user_id.to_string(),
+        None,
+        Arc::from(Value::Object(frame).to_string()),
+    )
+}
+
+/// Deliver a contracted `summary_done` frame on channel `"compaction"`.
+pub fn deliver_summary_done(
+    push: &PushHub,
+    owner_user_id: u64,
+    conversation_id: &str,
+    payload: &Value,
+) -> usize {
+    let conv = conversation_id.trim();
+    if owner_user_id == 0 || conv.is_empty() {
+        return 0;
+    }
+    let mut frame = Map::new();
+    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+    frame.insert("task".to_owned(), json!(conv));
+    frame.insert("type".to_owned(), json!("summary_done"));
+    if let Some(archive_id) = payload.get("archiveId") {
+        frame.insert("archiveId".to_owned(), archive_id.clone());
+    }
+    for key in ["tokensBefore", "tokensAfter", "msgsBefore", "msgsAfter"] {
+        if let Some(val) = payload.get(key).and_then(Value::as_i64) {
+            frame.insert(key.to_owned(), json!(val));
+        }
+    }
+    if let Some(kind) = payload.get("tokenCountKind").and_then(Value::as_str) {
+        frame.insert("tokenCountKind".to_owned(), json!(kind));
+    }
+    if let Some(pct) = payload.get("reductionPct").and_then(Value::as_number) {
+        frame.insert("reductionPct".to_owned(), Value::Number(pct.clone()));
+    }
+    if let Some(receipt) = payload.get("receipt").and_then(Value::as_object) {
+        frame.insert("receipt".to_owned(), Value::Object(receipt.clone()));
+    }
+    push.deliver(
+        COMPACTION_PUSH_CHANNEL,
+        conv,
+        &owner_user_id.to_string(),
+        None,
+        Arc::from(Value::Object(frame).to_string()),
+    )
+}
+
+/// Deliver a contracted `summary_failed` frame on channel `"compaction"`.
+pub fn deliver_summary_failed(
+    push: &PushHub,
+    owner_user_id: u64,
+    conversation_id: &str,
+    archive_id: Option<Value>,
+    reason: &str,
+    receipt: Option<Map<String, Value>>,
+) -> usize {
+    let conv = conversation_id.trim();
+    if owner_user_id == 0 || conv.is_empty() {
+        return 0;
+    }
+    let mut frame = Map::new();
+    frame.insert("channel".to_owned(), json!(COMPACTION_PUSH_CHANNEL));
+    frame.insert("task".to_owned(), json!(conv));
+    frame.insert("type".to_owned(), json!("summary_failed"));
+    if let Some(archive_id) = archive_id {
+        frame.insert("archiveId".to_owned(), archive_id);
+    }
+    if !reason.trim().is_empty() {
+        frame.insert("reason".to_owned(), json!(reason.trim()));
+    }
+    if let Some(receipt) = receipt {
+        frame.insert("receipt".to_owned(), Value::Object(receipt));
+    }
+    push.deliver(
+        COMPACTION_PUSH_CHANNEL,
+        conv,
+        &owner_user_id.to_string(),
+        None,
+        Arc::from(Value::Object(frame).to_string()),
+    )
+}
+
+/// Build a [`CompactionEventHook`] for [`ResidentCompactionWorker`] that
+/// forwards background ledger compaction lifecycle transitions to [`PushHub`]
+/// as contracted `summary_start` / `summary_done` / `summary_failed` frames.
+pub fn push_compaction_event_hook(push: Arc<PushHub>, owner_user_id: u64) -> CompactionEventHook {
+    Arc::new(move |event_kind: &str, payload: Value| {
+        let Some(conversation_id) = payload
+            .get("conversationId")
+            .or_else(|| payload.get("conversation_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let archive_id = payload
+            .get("archiveId")
+            .or_else(|| payload.get("episodeId"))
+            .or_else(|| payload.get("eraId"))
+            .cloned();
+        match event_kind {
+            "compaction" | "compaction_start" | "summary_start" => {
+                deliver_summary_start(&push, owner_user_id, conversation_id, archive_id);
+            }
+            "compaction_done" | "summary_done" => {
+                let mut done = Map::new();
+                if let Some(archive_id) = archive_id {
+                    done.insert("archiveId".to_owned(), archive_id);
+                }
+                if let Some(obj) = payload.as_object() {
+                    if let Some(receipt) = obj.get("receipt").and_then(Value::as_object) {
+                        done.insert("receipt".to_owned(), Value::Object(receipt.clone()));
+                    } else {
+                        let mut receipt = Map::new();
+                        receipt.insert("trigger".to_owned(), json!("background_ledger"));
+                        receipt.insert("status".to_owned(), json!("completed"));
+                        if let Some(range) = obj.get("coveredSeqRange") {
+                            receipt.insert("coveredSeqRange".to_owned(), range.clone());
+                        }
+                        if let Some(range) = obj.get("coveredEpisodeRange") {
+                            receipt.insert("coveredEpisodeRange".to_owned(), range.clone());
+                        }
+                        done.insert("receipt".to_owned(), Value::Object(receipt));
+                    }
+                    for key in [
+                        "tokensBefore",
+                        "tokensAfter",
+                        "tokenCountKind",
+                        "msgsBefore",
+                        "msgsAfter",
+                        "reductionPct",
+                    ] {
+                        if let Some(val) = obj.get(key) {
+                            done.insert(key.to_owned(), val.clone());
+                        }
+                    }
+                }
+                deliver_summary_done(&push, owner_user_id, conversation_id, &Value::Object(done));
+            }
+            "compaction_failed" | "summary_failed" => {
+                let reason = payload
+                    .get("reason")
+                    .or_else(|| payload.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("compaction_summary_failed");
+                let receipt = payload
+                    .get("receipt")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .or_else(|| {
+                        let mut r = Map::new();
+                        r.insert("trigger".to_owned(), json!("background_ledger"));
+                        r.insert("status".to_owned(), json!("failed"));
+                        r.insert("reason".to_owned(), json!(reason));
+                        Some(r)
+                    });
+                deliver_summary_failed(
+                    &push,
+                    owner_user_id,
+                    conversation_id,
+                    archive_id,
+                    reason,
+                    receipt,
+                );
+            }
+            _ => {}
+        }
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -426,5 +655,83 @@ mod tests {
         let subframe =
             LedgerStorageConfig::select(Some(200_000), 4096, 8000, None, None, 3, false, true);
         assert_eq!(subframe.policy, "subagent_swarm");
+    }
+
+    #[test]
+    fn push_compaction_event_hook_delivers_contracted_frames_with_owner_isolation() {
+        use tofu_contracts::generated_events_v1::ContractedPushFrame;
+        use tofu_front_host::push::client::{Outgoing, PushClient};
+
+        let hub = Arc::new(PushHub::new());
+        let owner11 = Arc::new(PushClient::new("11".into(), "c-11".into(), 64));
+        let owner99 = Arc::new(PushClient::new("99".into(), "c-99".into(), 64));
+        let sid11 = hub
+            .register(Arc::clone(&owner11), hub.generation())
+            .unwrap();
+        let sid99 = hub
+            .register(Arc::clone(&owner99), hub.generation())
+            .unwrap();
+        hub.subscribe(sid11, COMPACTION_PUSH_CHANNEL, "*");
+        hub.subscribe(sid99, COMPACTION_PUSH_CHANNEL, "*");
+
+        let storage = Arc::new(FakeStorage::new(episode_slice(), false, false));
+        let hook = push_compaction_event_hook(Arc::clone(&hub), 11);
+        let worker = ResidentCompactionWorker::new(
+            storage.clone(),
+            Arc::new(NoModelSummarizer),
+            Some(Arc::clone(&hook)),
+            LedgerStorageConfig::default(),
+        );
+        assert!(worker.enqueue_soft_episode(&frame(), &episode_ticket()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while storage.sealed().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(worker);
+
+        // Also test summary_failed emission through the same hook.
+        hook(
+            "compaction_failed",
+            json!({
+                "conversationId": "conv",
+                "archiveId": "ep-fail",
+                "reason": "compaction_summary_failed"
+            }),
+        );
+
+        assert!(
+            owner99.try_next().is_none(),
+            "foreign owner must receive zero compaction push frames"
+        );
+        let mut parsed = Vec::new();
+        while let Some(Outgoing::Text(text)) = owner11.try_next() {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["channel"], COMPACTION_PUSH_CHANNEL);
+            assert_eq!(value["task"], "conv");
+            parsed.push(
+                serde_json::from_value::<ContractedPushFrame>(value.clone())
+                    .unwrap_or_else(|e| panic!("invalid ContractedPushFrame {value}: {e}")),
+            );
+        }
+        assert!(
+            parsed
+                .iter()
+                .any(|f| matches!(f, ContractedPushFrame::SummaryStart(_))),
+            "missing summary_start: {parsed:?}"
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|f| matches!(f, ContractedPushFrame::SummaryDone(_))),
+            "missing summary_done: {parsed:?}"
+        );
+        assert!(
+            parsed.iter().any(|f| matches!(
+                f,
+                ContractedPushFrame::SummaryFailed(fail)
+                    if fail.reason.as_deref() == Some("compaction_summary_failed")
+            )),
+            "missing summary_failed: {parsed:?}"
+        );
     }
 }

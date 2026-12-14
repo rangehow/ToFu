@@ -251,10 +251,10 @@ struct JsFunc {
 }
 
 impl JsValue {
-    fn from_exact_json(v: &ExactJson) -> Self {
+    fn from_exact_json_owned(v: ExactJson) -> Self {
         match v {
             ExactJson::Null => Self::Null,
-            ExactJson::Bool(b) => Self::Bool(*b),
+            ExactJson::Bool(b) => Self::Bool(b),
             ExactJson::Number(s) => {
                 if !s.contains(['.', 'e', 'E']) {
                     if let Ok(n) = s.parse::<i128>() {
@@ -266,14 +266,14 @@ impl JsValue {
                 }
                 Self::Number(s.parse::<f64>().unwrap_or(f64::NAN))
             }
-            ExactJson::String(s) => Self::String(s.clone()),
+            ExactJson::String(s) => Self::String(s),
             ExactJson::Array(items) => {
-                Self::Array(items.iter().map(Self::from_exact_json).collect())
+                Self::Array(items.into_iter().map(Self::from_exact_json_owned).collect())
             }
             ExactJson::Object(entries) => {
                 let mut map = BTreeMap::new();
                 for (k, val) in entries {
-                    map.insert(k.clone(), Self::from_exact_json(val));
+                    map.insert(k, Self::from_exact_json_owned(val));
                 }
                 Self::Object(map)
             }
@@ -578,45 +578,55 @@ fn token_can_precede_regex(prev: Option<&Token>) -> bool {
 }
 
 fn tokenize(src: &str) -> Result<Vec<Token>, String> {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut i = 0;
-    let mut tokens: Vec<Token> = Vec::new();
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut tokens: Vec<Token> = Vec::with_capacity((n / 4).max(8));
 
     while i < n {
-        let ch = chars[i];
-        if ch.is_whitespace() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
+        if b >= 0x80 {
+            let ch = src[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+                continue;
+            }
+            return Err(format!("SyntaxError: unexpected character {ch:?}"));
+        }
         // Comments
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
             i += 2;
-            while i < n && chars[i] != '\n' {
+            while i < n && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
             i = (i + 2).min(n);
             continue;
         }
         // Regex literal
-        if ch == '/' && token_can_precede_regex(tokens.last()) {
+        if b == b'/' && token_can_precede_regex(tokens.last()) {
             i += 1;
             let mut pat = String::new();
             let mut in_class = false;
             let mut closed = false;
             while i < n {
-                let c = chars[i];
+                let c = src[i..].chars().next().unwrap();
+                let clen = c.len_utf8();
                 if c == '\\' && i + 1 < n {
+                    let next_c = src[i + 1..].chars().next().unwrap();
                     pat.push(c);
-                    pat.push(chars[i + 1]);
-                    i += 2;
+                    pat.push(next_c);
+                    i += 1 + next_c.len_utf8();
                     continue;
                 }
                 if c == '[' {
@@ -631,58 +641,109 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     break;
                 }
                 pat.push(c);
-                i += 1;
+                i += clen;
             }
             if !closed {
                 return Err("SyntaxError: unterminated regex literal".into());
             }
-            let mut flags = String::new();
-            while i < n && chars[i].is_ascii_alphabetic() {
-                flags.push(chars[i]);
+            let flags_start = i;
+            while i < n && bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
-            tokens.push(Token::Regex(pat, flags));
+            tokens.push(Token::Regex(pat, src[flags_start..i].to_owned()));
             continue;
         }
         // Strings
-        if ch == '"' || ch == '\'' {
-            let quote = ch;
+        if b == b'"' || b == b'\'' {
+            let quote = b;
             i += 1;
-            let mut out = String::new();
+            let content_start = i;
+            let mut has_escape = false;
             let mut closed = false;
+            // Fast path scan when string has no backslash escapes.
             while i < n {
-                let c = chars[i];
-                if c == '\\' && i + 1 < n {
-                    i += 1;
-                    match chars[i] {
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        '\\' => out.push('\\'),
-                        '\'' => out.push('\''),
-                        '"' => out.push('"'),
-                        '0' => out.push('\0'),
-                        'u' if i + 4 < n => {
-                            let hex_s: String = chars[i + 1..i + 5].iter().collect();
-                            if let Ok(code) = u32::from_str_radix(&hex_s, 16) {
-                                if let Some(uc) = char::from_u32(code) {
-                                    out.push(uc);
-                                    i += 4;
-                                }
-                            }
-                        }
-                        other => out.push(other),
-                    }
-                    i += 1;
-                    continue;
+                let c = bytes[i];
+                if c == b'\\' {
+                    has_escape = true;
+                    break;
                 }
                 if c == quote {
+                    let s = src[content_start..i].to_owned();
+                    i += 1;
+                    tokens.push(Token::Str(s));
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if closed {
+                continue;
+            }
+            if !has_escape {
+                return Err("SyntaxError: unterminated string literal".into());
+            }
+            let mut out = String::from(&src[content_start..i]);
+            while i < n {
+                let c = src[i..].chars().next().unwrap();
+                if c == '\\' && i + 1 < n {
+                    i += 1;
+                    let esc = src[i..].chars().next().unwrap();
+                    match esc {
+                        'n' => {
+                            out.push('\n');
+                            i += 1;
+                        }
+                        'r' => {
+                            out.push('\r');
+                            i += 1;
+                        }
+                        't' => {
+                            out.push('\t');
+                            i += 1;
+                        }
+                        '\\' => {
+                            out.push('\\');
+                            i += 1;
+                        }
+                        '\'' => {
+                            out.push('\'');
+                            i += 1;
+                        }
+                        '"' => {
+                            out.push('"');
+                            i += 1;
+                        }
+                        '0' => {
+                            out.push('\0');
+                            i += 1;
+                        }
+                        'u' if i + 5 <= n
+                            && bytes[i + 1..i + 5].iter().all(u8::is_ascii_hexdigit) =>
+                        {
+                            let hex_s = &src[i + 1..i + 5];
+                            if let Ok(code) = u32::from_str_radix(hex_s, 16) {
+                                if let Some(uc) = char::from_u32(code) {
+                                    out.push(uc);
+                                    i += 5;
+                                    continue;
+                                }
+                            }
+                            i += 1;
+                        }
+                        other => {
+                            out.push(other);
+                            i += other.len_utf8();
+                        }
+                    }
+                    continue;
+                }
+                if c as u32 == quote as u32 {
                     i += 1;
                     closed = true;
                     break;
                 }
                 out.push(c);
-                i += 1;
+                i += c.len_utf8();
             }
             if !closed {
                 return Err("SyntaxError: unterminated string literal".into());
@@ -691,16 +752,17 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         // Template literals
-        if ch == '`' {
+        if b == b'`' {
             i += 1;
             let mut parts = Vec::new();
             let mut lit = String::new();
             let mut closed = false;
             while i < n {
-                let c = chars[i];
+                let c = src[i..].chars().next().unwrap();
                 if c == '\\' && i + 1 < n {
                     i += 1;
-                    match chars[i] {
+                    let esc = src[i..].chars().next().unwrap();
+                    match esc {
                         'n' => lit.push('\n'),
                         'r' => lit.push('\r'),
                         't' => lit.push('\t'),
@@ -709,35 +771,28 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                         '\\' => lit.push('\\'),
                         other => lit.push(other),
                     }
-                    i += 1;
+                    i += esc.len_utf8();
                     continue;
                 }
-                if c == '$' && i + 1 < n && chars[i + 1] == '{' {
+                if c == '$' && i + 1 < n && bytes[i + 1] == b'{' {
                     if !lit.is_empty() {
                         parts.push(TemplatePart::Literal(std::mem::take(&mut lit)));
                     }
                     i += 2;
+                    let expr_start = i;
                     let mut depth = 1usize;
-                    let mut expr_src = String::new();
                     while i < n && depth > 0 {
-                        let ec = chars[i];
-                        if ec == '{' {
-                            depth += 1;
-                            expr_src.push(ec);
-                        } else if ec == '}' {
-                            depth -= 1;
-                            if depth > 0 {
-                                expr_src.push(ec);
-                            }
-                        } else {
-                            expr_src.push(ec);
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
                         }
                         i += 1;
                     }
                     if depth != 0 {
                         return Err("SyntaxError: unterminated template expression".into());
                     }
-                    parts.push(TemplatePart::Expr(expr_src));
+                    parts.push(TemplatePart::Expr(src[expr_start..i - 1].to_owned()));
                     continue;
                 }
                 if c == '`' {
@@ -746,7 +801,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                     break;
                 }
                 lit.push(c);
-                i += 1;
+                i += c.len_utf8();
             }
             if !closed {
                 return Err("SyntaxError: unterminated template literal".into());
@@ -758,49 +813,76 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         // Numbers / BigInt
-        if ch.is_ascii_digit() {
+        if b.is_ascii_digit() {
             let start = i;
             let mut is_float = false;
-            if ch == '0' && i + 1 < n && matches!(chars[i + 1], 'x' | 'X') {
+            let mut has_underscore = false;
+            if b == b'0' && i + 1 < n && matches!(bytes[i + 1], b'x' | b'X') {
                 i += 2;
-                while i < n && (chars[i].is_ascii_hexdigit() || chars[i] == '_') {
+                while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    if bytes[i] == b'_' {
+                        has_underscore = true;
+                    }
                     i += 1;
                 }
-                let raw: String = chars[start + 2..i].iter().filter(|&&c| c != '_').collect();
-                if i < n && chars[i] == 'n' {
+                let raw_slice = &src[start + 2..i];
+                let owned;
+                let raw = if has_underscore {
+                    owned = raw_slice.replace('_', "");
+                    owned.as_str()
+                } else {
+                    raw_slice
+                };
+                if i < n && bytes[i] == b'n' {
                     i += 1;
-                    let v = i128::from_str_radix(&raw, 16)
+                    let v = i128::from_str_radix(raw, 16)
                         .map_err(|e| format!("SyntaxError: invalid hex BigInt: {e}"))?;
                     tokens.push(Token::BigInt(v));
                 } else {
-                    let v = i128::from_str_radix(&raw, 16)
+                    let v = i128::from_str_radix(raw, 16)
                         .map_err(|e| format!("SyntaxError: invalid hex number: {e}"))?;
                     tokens.push(Token::Number(v as f64));
                 }
                 continue;
             }
-            while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+            while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                if bytes[i] == b'_' {
+                    has_underscore = true;
+                }
                 i += 1;
             }
-            if i < n && chars[i] == '.' && i + 1 < n && chars[i + 1].is_ascii_digit() {
+            if i < n && bytes[i] == b'.' && i + 1 < n && bytes[i + 1].is_ascii_digit() {
                 is_float = true;
                 i += 1;
-                while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    if bytes[i] == b'_' {
+                        has_underscore = true;
+                    }
                     i += 1;
                 }
             }
-            if i < n && matches!(chars[i], 'e' | 'E') {
+            if i < n && matches!(bytes[i], b'e' | b'E') {
                 is_float = true;
                 i += 1;
-                if i < n && matches!(chars[i], '+' | '-') {
+                if i < n && matches!(bytes[i], b'+' | b'-') {
                     i += 1;
                 }
-                while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    if bytes[i] == b'_' {
+                        has_underscore = true;
+                    }
                     i += 1;
                 }
             }
-            let raw: String = chars[start..i].iter().filter(|&&c| c != '_').collect();
-            if !is_float && i < n && chars[i] == 'n' {
+            let raw_slice = &src[start..i];
+            let owned;
+            let raw = if has_underscore {
+                owned = raw_slice.replace('_', "");
+                owned.as_str()
+            } else {
+                raw_slice
+            };
+            if !is_float && i < n && bytes[i] == b'n' {
                 i += 1;
                 let v = raw
                     .parse::<i128>()
@@ -815,32 +897,31 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         // Identifiers & keywords
-        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
             let start = i;
-            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            i += 1;
+            while i < n
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
             {
                 i += 1;
             }
-            let ident: String = chars[start..i].iter().collect();
-            tokens.push(Token::Ident(ident));
+            tokens.push(Token::Ident(src[start..i].to_owned()));
             continue;
         }
         // Multi-char operators
-        let two = (i + 1 < n).then(|| (ch, chars[i + 1]));
-        let three = (i + 2 < n).then(|| (ch, chars[i + 1], chars[i + 2]));
-        if let Some(t3) = three {
-            match t3 {
-                ('=', '=', '=') => {
+        if i + 2 < n {
+            match (b, bytes[i + 1], bytes[i + 2]) {
+                (b'=', b'=', b'=') => {
                     tokens.push(Token::EqEqEq);
                     i += 3;
                     continue;
                 }
-                ('!', '=', '=') => {
+                (b'!', b'=', b'=') => {
                     tokens.push(Token::BangEqEq);
                     i += 3;
                     continue;
                 }
-                ('.', '.', '.') => {
+                (b'.', b'.', b'.') => {
                     tokens.push(Token::DotDotDot);
                     i += 3;
                     continue;
@@ -848,24 +929,24 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 _ => {}
             }
         }
-        if let Some(t2) = two {
-            let matched = match t2 {
-                ('=', '>') => Some(Token::Arrow),
-                ('=', '=') => Some(Token::EqEq),
-                ('!', '=') => Some(Token::BangEq),
-                ('<', '=') => Some(Token::LtEq),
-                ('>', '=') => Some(Token::GtEq),
-                ('&', '&') => Some(Token::AndAnd),
-                ('|', '|') => Some(Token::OrOr),
-                ('?', '?') => Some(Token::QuestionQuestion),
-                ('?', '.') => Some(Token::QuestionDot),
-                ('+', '+') => Some(Token::PlusPlus),
-                ('-', '-') => Some(Token::MinusMinus),
-                ('+', '=') => Some(Token::PlusAssign),
-                ('-', '=') => Some(Token::MinusAssign),
-                ('*', '=') => Some(Token::StarAssign),
-                ('/', '=') => Some(Token::SlashAssign),
-                ('*', '*') => Some(Token::StarStar),
+        if i + 1 < n {
+            let matched = match (b, bytes[i + 1]) {
+                (b'=', b'>') => Some(Token::Arrow),
+                (b'=', b'=') => Some(Token::EqEq),
+                (b'!', b'=') => Some(Token::BangEq),
+                (b'<', b'=') => Some(Token::LtEq),
+                (b'>', b'=') => Some(Token::GtEq),
+                (b'&', b'&') => Some(Token::AndAnd),
+                (b'|', b'|') => Some(Token::OrOr),
+                (b'?', b'?') => Some(Token::QuestionQuestion),
+                (b'?', b'.') => Some(Token::QuestionDot),
+                (b'+', b'+') => Some(Token::PlusPlus),
+                (b'-', b'-') => Some(Token::MinusMinus),
+                (b'+', b'=') => Some(Token::PlusAssign),
+                (b'-', b'=') => Some(Token::MinusAssign),
+                (b'*', b'=') => Some(Token::StarAssign),
+                (b'/', b'=') => Some(Token::SlashAssign),
+                (b'*', b'*') => Some(Token::StarStar),
                 _ => None,
             };
             if let Some(tok) = matched {
@@ -874,28 +955,33 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 continue;
             }
         }
-        let single = match ch {
-            '(' => Token::LParen,
-            ')' => Token::RParen,
-            '{' => Token::LBrace,
-            '}' => Token::RBrace,
-            '[' => Token::LBracket,
-            ']' => Token::RBracket,
-            ';' => Token::Semi,
-            ',' => Token::Comma,
-            ':' => Token::Colon,
-            '.' => Token::Dot,
-            '?' => Token::Question,
-            '=' => Token::Assign,
-            '+' => Token::Plus,
-            '-' => Token::Minus,
-            '*' => Token::Star,
-            '/' => Token::Slash,
-            '%' => Token::Percent,
-            '<' => Token::Lt,
-            '>' => Token::Gt,
-            '!' => Token::Bang,
-            other => return Err(format!("SyntaxError: unexpected character {other:?}")),
+        let single = match b {
+            b'(' => Token::LParen,
+            b')' => Token::RParen,
+            b'{' => Token::LBrace,
+            b'}' => Token::RBrace,
+            b'[' => Token::LBracket,
+            b']' => Token::RBracket,
+            b';' => Token::Semi,
+            b',' => Token::Comma,
+            b':' => Token::Colon,
+            b'.' => Token::Dot,
+            b'?' => Token::Question,
+            b'=' => Token::Assign,
+            b'+' => Token::Plus,
+            b'-' => Token::Minus,
+            b'*' => Token::Star,
+            b'/' => Token::Slash,
+            b'%' => Token::Percent,
+            b'<' => Token::Lt,
+            b'>' => Token::Gt,
+            b'!' => Token::Bang,
+            other => {
+                return Err(format!(
+                    "SyntaxError: unexpected character {:?}",
+                    other as char
+                ))
+            }
         };
         tokens.push(single);
         i += 1;
@@ -1845,23 +1931,9 @@ struct Vm<'a> {
 
 impl<'a> Vm<'a> {
     fn new(host: &'a dyn PtcHostBridge) -> Self {
-        let mut global = HashMap::new();
-        global.insert("tools".into(), JsValue::HostObject("tools"));
-        global.insert("catalog".into(), JsValue::HostObject("catalog"));
-        global.insert("Math".into(), JsValue::HostObject("Math"));
-        global.insert("JSON".into(), JsValue::HostObject("JSON"));
-        global.insert("Object".into(), JsValue::HostObject("Object"));
-        global.insert("Array".into(), JsValue::HostObject("Array"));
-        global.insert("Promise".into(), JsValue::HostObject("Promise"));
-        global.insert("Number".into(), JsValue::HostObject("Number"));
-        global.insert("String".into(), JsValue::HostObject("String"));
-        global.insert("Boolean".into(), JsValue::HostObject("Boolean"));
-        global.insert("BigInt".into(), JsValue::HostObject("BigInt"));
-        global.insert("Infinity".into(), JsValue::Number(f64::INFINITY));
-        global.insert("NaN".into(), JsValue::Number(f64::NAN));
         Self {
             host,
-            scopes: vec![global],
+            scopes: vec![HashMap::new()],
             steps: 0,
             depth: 0,
             child_calls_count: AtomicUsize::new(0),
@@ -1874,28 +1946,6 @@ impl<'a> Vm<'a> {
             truncated_results: 0,
             child_receipts: Mutex::new(Vec::new()),
             kept: Vec::new(),
-        }
-    }
-
-    fn build_stats(
-        &self,
-        outcome: &str,
-        tool_calls: usize,
-        result_bytes: usize,
-    ) -> PtcExecutionStats {
-        PtcExecutionStats {
-            engine: "tofu_ptc_rust",
-            outcome: outcome.to_owned(),
-            tool_calls,
-            successful_tool_calls: self.successful_tool_calls.min(tool_calls),
-            call_stages: self.call_stages,
-            parallel_stages: self.parallel_stages,
-            catalog_searches: self.catalog_searches,
-            result_reads: self.result_reads,
-            steps: self.steps,
-            result_bytes,
-            output_bytes: self.output_bytes,
-            truncated_results: self.truncated_results,
         }
     }
 
@@ -1921,7 +1971,22 @@ impl<'a> Vm<'a> {
                 return val.clone();
             }
         }
-        JsValue::Undefined
+        match name {
+            "tools" => JsValue::HostObject("tools"),
+            "catalog" => JsValue::HostObject("catalog"),
+            "Math" => JsValue::HostObject("Math"),
+            "JSON" => JsValue::HostObject("JSON"),
+            "Object" => JsValue::HostObject("Object"),
+            "Array" => JsValue::HostObject("Array"),
+            "Promise" => JsValue::HostObject("Promise"),
+            "Number" => JsValue::HostObject("Number"),
+            "String" => JsValue::HostObject("String"),
+            "Boolean" => JsValue::HostObject("Boolean"),
+            "BigInt" => JsValue::HostObject("BigInt"),
+            "Infinity" => JsValue::Number(f64::INFINITY),
+            "NaN" => JsValue::Number(f64::NAN),
+            _ => JsValue::Undefined,
+        }
     }
 
     fn assign_var(&mut self, name: &str, value: JsValue) {
@@ -2548,29 +2613,58 @@ impl<'a> Vm<'a> {
         if !outcome.is_error {
             self.successful_tool_calls += 1;
         }
-        if output_is_truncated(&outcome.output) {
-            self.truncated_results += 1;
-        }
-        let receipt = json!({
-            "call_id": outcome.call_id,
-            "name": outcome.name,
-            "status": if outcome.is_error { "error" } else { "ok" },
-            "is_error": outcome.is_error,
-            "output": outcome.output,
-        });
-        if let Ok(mut list) = self.child_receipts.lock() {
-            list.push(receipt.clone());
-        }
         match mode {
-            PendingMode::Call => Ok(JsValue::from_serde(&receipt)),
+            PendingMode::Call => {
+                if output_is_truncated(&outcome.output) {
+                    self.truncated_results += 1;
+                }
+                let receipt = json!({
+                    "call_id": outcome.call_id,
+                    "name": outcome.name,
+                    "status": if outcome.is_error { "error" } else { "ok" },
+                    "is_error": outcome.is_error,
+                    "output": outcome.output,
+                });
+                let js = JsValue::from_serde(&receipt);
+                if let Ok(mut list) = self.child_receipts.lock() {
+                    list.push(receipt);
+                }
+                Ok(js)
+            }
             PendingMode::Invoke => {
                 if outcome.is_error {
-                    return Err(EvalSignal::Fatal(format!(
-                        "Child tool '{}' failed: {}",
-                        outcome.name, outcome.output
-                    )));
+                    if output_is_truncated(&outcome.output) {
+                        self.truncated_results += 1;
+                    }
+                    let err_msg =
+                        format!("Child tool '{}' failed: {}", outcome.name, outcome.output);
+                    let receipt = json!({
+                        "call_id": outcome.call_id,
+                        "name": outcome.name,
+                        "status": "error",
+                        "is_error": true,
+                        "output": outcome.output,
+                    });
+                    if let Ok(mut list) = self.child_receipts.lock() {
+                        list.push(receipt);
+                    }
+                    return Err(EvalSignal::Fatal(err_msg));
                 }
-                Ok(decode_tool_output_to_js(&outcome.output))
+                let (js, truncated) = decode_tool_output_with_truncation(&outcome.output);
+                if truncated {
+                    self.truncated_results += 1;
+                }
+                let receipt = json!({
+                    "call_id": outcome.call_id,
+                    "name": outcome.name,
+                    "status": "ok",
+                    "is_error": false,
+                    "output": outcome.output,
+                });
+                if let Ok(mut list) = self.child_receipts.lock() {
+                    list.push(receipt);
+                }
+                Ok(js)
             }
         }
     }
@@ -2656,31 +2750,61 @@ impl<'a> Vm<'a> {
                 if !outcome.is_error {
                     self.successful_tool_calls += 1;
                 }
-                if output_is_truncated(&outcome.output) {
-                    self.truncated_results += 1;
-                }
-                let receipt = json!({
-                    "call_id": outcome.call_id,
-                    "name": outcome.name,
-                    "status": if outcome.is_error { "error" } else { "ok" },
-                    "is_error": outcome.is_error,
-                    "output": outcome.output,
-                });
-                if let Ok(mut list) = self.child_receipts.lock() {
-                    list.push(receipt.clone());
-                }
                 match mode {
-                    PendingMode::Call => slots[pos] = Some(JsValue::from_serde(&receipt)),
+                    PendingMode::Call => {
+                        if output_is_truncated(&outcome.output) {
+                            self.truncated_results += 1;
+                        }
+                        let receipt = json!({
+                            "call_id": outcome.call_id,
+                            "name": outcome.name,
+                            "status": if outcome.is_error { "error" } else { "ok" },
+                            "is_error": outcome.is_error,
+                            "output": outcome.output,
+                        });
+                        slots[pos] = Some(JsValue::from_serde(&receipt));
+                        if let Ok(mut list) = self.child_receipts.lock() {
+                            list.push(receipt);
+                        }
+                    }
                     PendingMode::Invoke => {
                         if outcome.is_error {
+                            if output_is_truncated(&outcome.output) {
+                                self.truncated_results += 1;
+                            }
                             if first_invoke_error.is_none() {
                                 first_invoke_error = Some(format!(
                                     "Child tool '{}' failed: {}",
                                     outcome.name, outcome.output
                                 ));
                             }
+                            let receipt = json!({
+                                "call_id": outcome.call_id,
+                                "name": outcome.name,
+                                "status": "error",
+                                "is_error": true,
+                                "output": outcome.output,
+                            });
+                            if let Ok(mut list) = self.child_receipts.lock() {
+                                list.push(receipt);
+                            }
                         } else {
-                            slots[pos] = Some(decode_tool_output_to_js(&outcome.output));
+                            let (js, truncated) =
+                                decode_tool_output_with_truncation(&outcome.output);
+                            if truncated {
+                                self.truncated_results += 1;
+                            }
+                            slots[pos] = Some(js);
+                            let receipt = json!({
+                                "call_id": outcome.call_id,
+                                "name": outcome.name,
+                                "status": "ok",
+                                "is_error": false,
+                                "output": outcome.output,
+                            });
+                            if let Ok(mut list) = self.child_receipts.lock() {
+                                list.push(receipt);
+                            }
                         }
                     }
                 }
@@ -3555,7 +3679,7 @@ impl<'a> Vm<'a> {
                 let text = args.first().map(JsValue::to_js_string).unwrap_or_default();
                 let parsed = parse_exact_json(&text)
                     .map_err(|e| EvalSignal::Throw(JsValue::String(format!("SyntaxError: {e}"))))?;
-                Ok(JsValue::from_exact_json(&parsed))
+                Ok(JsValue::from_exact_json_owned(parsed))
             }
             "keep" => {
                 let val = args
@@ -3604,7 +3728,7 @@ impl<'a> Vm<'a> {
 
 fn output_is_truncated(output: &str) -> bool {
     let trimmed = output.trim();
-    if trimmed.starts_with('{') {
+    if trimmed.starts_with('{') && trimmed.contains("\"truncated\"") {
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
             if map.get("truncated").and_then(Value::as_bool) == Some(true) {
                 return true;
@@ -3614,14 +3738,28 @@ fn output_is_truncated(output: &str) -> bool {
     false
 }
 
-fn decode_tool_output_to_js(output: &str) -> JsValue {
+fn exact_json_is_truncated(exact: &ExactJson) -> bool {
+    match exact {
+        ExactJson::Object(entries) => entries
+            .iter()
+            .any(|(k, v)| k == "truncated" && matches!(v, ExactJson::Bool(true))),
+        _ => false,
+    }
+}
+
+fn decode_tool_output_with_truncation(output: &str) -> (JsValue, bool) {
     let trimmed = output.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(exact) = parse_exact_json(trimmed) {
-            return JsValue::from_exact_json(&exact);
+            let truncated = exact_json_is_truncated(&exact);
+            return (JsValue::from_exact_json_owned(exact), truncated);
         }
     }
-    JsValue::String(output.to_owned())
+    (JsValue::String(output.to_owned()), false)
+}
+
+fn decode_tool_output_to_js(output: &str) -> JsValue {
+    decode_tool_output_with_truncation(output).0
 }
 
 fn cmp_values(l: &JsValue, r: &JsValue, pred: impl FnOnce(std::cmp::Ordering) -> bool) -> bool {
@@ -3704,17 +3842,27 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
     let outcome = vm.exec_stmts(&stmts);
     let child_calls = vm
         .child_receipts
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
     let tool_calls = child_calls.len();
+    let stats_base = |outcome_label: &str, result_bytes: usize| PtcExecutionStats {
+        engine: "tofu_ptc_rust",
+        outcome: outcome_label.to_owned(),
+        tool_calls,
+        successful_tool_calls: vm.successful_tool_calls.min(tool_calls),
+        call_stages: vm.call_stages,
+        parallel_stages: vm.parallel_stages,
+        catalog_searches: vm.catalog_searches,
+        result_reads: vm.result_reads,
+        steps: vm.steps,
+        result_bytes,
+        output_bytes: vm.output_bytes,
+        truncated_results: vm.truncated_results,
+    };
 
     match outcome {
         Ok(()) => {
-            let result_bytes = serde_json::to_string(&Value::Null)
-                .map(|s| s.len())
-                .unwrap_or(0);
-            let stats = vm.build_stats("completed", tool_calls, result_bytes);
+            let stats = stats_base("completed", 4);
             PtcExecutionResult {
                 status: "ok",
                 value: Value::Null,
@@ -3731,7 +3879,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                     .map(|s| s.len())
                     .unwrap_or(0);
                 if encoded_len > PTC_MAX_RESULT_BYTES {
-                    let stats = vm.build_stats("error", tool_calls, 0);
+                    let stats = stats_base("error", 0);
                     PtcExecutionResult {
                         status: "error",
                         value: Value::Null,
@@ -3744,7 +3892,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                         stats,
                     }
                 } else {
-                    let stats = vm.build_stats("completed", tool_calls, encoded_len);
+                    let stats = stats_base("completed", encoded_len);
                     PtcExecutionResult {
                         status: "ok",
                         value: json_val,
@@ -3757,7 +3905,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
                 }
             }
             Err(err) => {
-                let stats = vm.build_stats("error", tool_calls, 0);
+                let stats = stats_base("error", 0);
                 PtcExecutionResult {
                     status: "error",
                     value: Value::Null,
@@ -3778,7 +3926,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
             let result_bytes = serde_json::to_string(&obs_payload)
                 .map(|s| s.len())
                 .unwrap_or(0);
-            let stats = vm.build_stats("needs_model", tool_calls, result_bytes);
+            let stats = stats_base("needs_model", result_bytes);
             PtcExecutionResult {
                 status: "observe",
                 value: data,
@@ -3790,7 +3938,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
             }
         }
         Err(EvalSignal::Throw(val)) => {
-            let stats = vm.build_stats("error", tool_calls, 0);
+            let stats = stats_base("error", 0);
             PtcExecutionResult {
                 status: "error",
                 value: Value::Null,
@@ -3802,7 +3950,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
             }
         }
         Err(EvalSignal::Fatal(msg)) => {
-            let stats = vm.build_stats("error", tool_calls, 0);
+            let stats = stats_base("error", 0);
             PtcExecutionResult {
                 status: "error",
                 value: Value::Null,
@@ -3814,7 +3962,7 @@ pub fn execute_ptc_program(source: &str, host: &dyn PtcHostBridge) -> PtcExecuti
             }
         }
         Err(EvalSignal::Break | EvalSignal::Continue) => {
-            let stats = vm.build_stats("error", tool_calls, 0);
+            let stats = stats_base("error", 0);
             PtcExecutionResult {
                 status: "error",
                 value: Value::Null,

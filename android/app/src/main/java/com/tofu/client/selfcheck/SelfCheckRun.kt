@@ -148,7 +148,7 @@ class SelfCheckRun(
                 missing != null -> ExecSection(
                     status = StepStatus.SKIPPED,
                     skipReason = SkipReason.RUNTIME_NOT_IN_THIS_BUILD,
-                    checks = execChecks + listOf(ExecChecks.PROOT_TRUE, ExecChecks.PROOT_SH, ExecChecks.PROOT_PYTHON, ExecChecks.PROOT_GIT, ExecChecks.DIRECT_EXEC)
+                    checks = execChecks + listOf(ExecChecks.PROOT_TRUE, ExecChecks.PROOT_SH, ExecChecks.PROOT_GIT, ExecChecks.DIRECT_EXEC)
                         .map { ExecChecks.skipped(it, emptyList(), "", SkipReason.RUNTIME_NOT_IN_THIS_BUILD) },
                 )
                 rootfsMissing -> ExecSection(

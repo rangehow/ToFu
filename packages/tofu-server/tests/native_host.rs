@@ -632,23 +632,197 @@ fn unsupported_operations_are_typed_and_never_fall_back() {
 }
 
 #[test]
-fn the_host_has_no_subprocess_or_python_path() {
-    let sources = [
-        include_str!("../src/execution_host/mod.rs"),
-        include_str!("../src/execution_host/host.rs"),
-        include_str!("../src/execution_host/engine.rs"),
-        include_str!("../src/execution_host/storage.rs"),
-        include_str!("../src/execution_host/ops.rs"),
-        include_str!("../src/execution_host/task.rs"),
-        include_str!("../src/execution_host/error.rs"),
-    ];
-    for source in sources {
-        assert!(!source.contains("std::process::Command"));
-        assert!(!source.contains("Command::new"));
-        assert!(!source.contains("python"));
+fn in_process_lifecycle_executes_without_subprocess_or_python() {
+    use std::thread::ThreadId;
+    use tofu_server::execution_host::{NativeEngineConfig, NativeEnginePortsFactory};
+
+    struct InProcessProvider {
+        worker_pid: Mutex<Option<u32>>,
+        worker_thread: Mutex<Option<ThreadId>>,
+        stream_text: String,
+        entered: Option<Arc<Barrier>>,
     }
-    let pid = std::process::id();
-    assert!(pid > 0);
+
+    impl ProviderPort for InProcessProvider {
+        fn stream(
+            &self,
+            _request: &ProviderRequest,
+            on_item: &mut dyn FnMut(StreamItem),
+            cancel: &CancelToken,
+        ) -> ProviderOutcome {
+            *self.worker_pid.lock().unwrap() = Some(std::process::id());
+            *self.worker_thread.lock().unwrap() = Some(std::thread::current().id());
+            if let Some(entered) = &self.entered {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _guard = cancel.on_cancel(move || {
+                    let _ = tx.send(());
+                });
+                entered.wait();
+                let _ = rx.recv();
+                return ProviderOutcome::Cancelled {
+                    partial_text: String::new(),
+                };
+            }
+            on_item(StreamItem::Text(self.stream_text.clone()));
+            ProviderOutcome::Completed {
+                text: self.stream_text.clone(),
+                tool_calls: Vec::new(),
+                finish_reason: "stop".into(),
+                usage: json!({"prompt_tokens": 5, "completion_tokens": 3}),
+                reasoning_blocks: Vec::new(),
+            }
+        }
+    }
+
+    struct ProviderFactory {
+        provider: Arc<InProcessProvider>,
+        store: Arc<MemoryStore>,
+    }
+
+    impl EnginePortsFactory for ProviderFactory {
+        fn ports(&self, _task: &StartRequest) -> Result<EnginePorts, HostError> {
+            Ok(EnginePorts {
+                provider: self.provider.clone(),
+                tools: ScriptTools::new(),
+                store: self.store.clone(),
+                redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                ledger: None,
+                compaction: None,
+                context_budget: None,
+                artifact_offloader: None,
+                tool_schemas: None,
+            })
+        }
+    }
+
+    // 1. Full start -> event stream -> settle -> snapshot lifecycle runs on an
+    // in-process OS thread inside this exact PID without any subprocess or Python.
+    let provider = Arc::new(InProcessProvider {
+        worker_pid: Mutex::new(None),
+        worker_thread: Mutex::new(None),
+        stream_text: "hello pure-rust host".into(),
+        entered: None,
+    });
+    let store = Arc::new(MemoryStore::new());
+    let published = Published::new();
+    let host = NativeExecutionHost::with_event_sink(
+        Arc::new(CoreSessionLauncher::new(Arc::new(ProviderFactory {
+            provider: Arc::clone(&provider),
+            store: Arc::clone(&store),
+        }))),
+        published.clone(),
+    );
+    let receipt = host
+        .start(start_request(7, "task-inproc-done", "attempt-inproc-1"))
+        .expect("in-process task starts");
+    assert!(receipt.accepted);
+    assert!(!receipt.duplicate);
+
+    let report = wait_for_terminal(&host, 7, "task-inproc-done", Duration::from_secs(5))
+        .expect("status read succeeds")
+        .expect("task settles");
+    assert_eq!(report.terminal, "done");
+    assert!(report.terminal_committed);
+    assert_eq!(report.content, "hello pure-rust host");
+    assert_eq!(
+        *provider.worker_pid.lock().unwrap(),
+        Some(std::process::id()),
+        "execution must occur inside the host process PID"
+    );
+    assert_ne!(
+        *provider.worker_thread.lock().unwrap(),
+        Some(std::thread::current().id()),
+        "execution must run on a dedicated in-process worker thread"
+    );
+
+    let events = published.events();
+    assert!(
+        events.iter().any(|ev| {
+            ev["taskId"] == "task-inproc-done"
+                && ev["conversationId"] == "conv-task-inproc-done"
+                && ev["attemptId"] == "attempt-inproc-1"
+                && ev["type"] == "delta"
+                && ev["content"] == "hello pure-rust host"
+        }),
+        "contracted delta event must be stamped and published: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| {
+            ev["taskId"] == "task-inproc-done"
+                && ev["conversationId"] == "conv-task-inproc-done"
+                && ev["attemptId"] == "attempt-inproc-1"
+                && ev["type"] == "done"
+        }),
+        "contracted terminal event must be stamped and published: {events:?}"
+    );
+    let snapshot_rows = host.snapshot_owned(7);
+    let rows = snapshot_rows.as_array().expect("snapshot array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["task_id"], "task-inproc-done");
+    assert_eq!(rows[0]["status"], "completed");
+    assert!(host.snapshot_owned(8).as_array().unwrap().is_empty());
+
+    // 2. Active task -> snapshot -> deterministic abort -> terminal settlement
+    // runs purely in-process via CancelToken without spawning any helper process.
+    let entered = Arc::new(Barrier::new(2));
+    let abort_provider = Arc::new(InProcessProvider {
+        worker_pid: Mutex::new(None),
+        worker_thread: Mutex::new(None),
+        stream_text: String::new(),
+        entered: Some(Arc::clone(&entered)),
+    });
+    let abort_host = NativeExecutionHost::new(Arc::new(CoreSessionLauncher::new(Arc::new(
+        ProviderFactory {
+            provider: Arc::clone(&abort_provider),
+            store: Arc::new(MemoryStore::new()),
+        },
+    ))));
+    abort_host
+        .start(start_request(7, "task-inproc-abort", "attempt-inproc-2"))
+        .expect("abortable task starts");
+    entered.wait();
+    assert_eq!(
+        *abort_provider.worker_pid.lock().unwrap(),
+        Some(std::process::id())
+    );
+    assert_eq!(
+        abort_host.status(7, "task-inproc-abort").unwrap().status,
+        "running"
+    );
+    let aborted = abort_host
+        .abort(AbortRequest {
+            owner_user_id: 7,
+            task_id: "task-inproc-abort".into(),
+            reason: "user_abort".into(),
+        })
+        .expect("abort accepted");
+    assert!(aborted.accepted);
+    let abort_report =
+        wait_for_terminal(&abort_host, 7, "task-inproc-abort", Duration::from_secs(5))
+            .expect("abort status read")
+            .expect("aborted task settles");
+    assert_eq!(
+        abort_report.status(),
+        tofu_server::execution_host::TaskStatus::Aborted
+    );
+    assert_eq!(abort_report.finish_reason.as_deref(), Some("aborted"));
+
+    // 3. Production NativeEnginePortsFactory without provider route or storage
+    // refuses synchronously with a typed error instead of falling back to Python.
+    let production_host = NativeExecutionHost::new(Arc::new(CoreSessionLauncher::new(Arc::new(
+        NativeEnginePortsFactory::new(NativeEngineConfig::default()),
+    ))));
+    let refusal = production_host
+        .start(start_request(7, "task-no-provider", "attempt-no-provider"))
+        .expect_err("missing provider route must be refused synchronously");
+    assert_eq!(refusal, HostError::ProviderNotConfigured);
+    assert_eq!(refusal.code(), "provider_not_configured");
+    assert_eq!(refusal.status_code(), 400);
+    assert!(production_host
+        .snapshot_owned(7)
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

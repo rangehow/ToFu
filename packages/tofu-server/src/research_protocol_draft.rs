@@ -399,3 +399,402 @@ pub(crate) fn execute(
         response.text.ok_or_else(invalid_reply)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        seed_local_routing, seed_wallet, sse_chat_body, sse_tool_call_body, wallet_balance,
+        ScriptTransport, TestAuthority,
+    };
+    use tofu_core_rs::engine::provider_wire::TransportFailure;
+    use tofu_front_host::routes::execution::CompactionBilling;
+
+    const OWNER: u64 = 2;
+
+    fn sample_messages() -> Vec<Value> {
+        vec![
+            json!({"role": "system", "content": "Write a concise experimental protocol."}),
+            json!({"role": "user", "content": "Propose an ablation plan for dataset X."}),
+        ]
+    }
+
+    fn make_request(
+        owner: u64,
+        model: &str,
+        messages: Vec<Value>,
+        wallet: Option<&str>,
+        retry_digest: Option<&str>,
+        idea_id: &str,
+    ) -> ResearchDraftRequest {
+        let prompt_digest = research_draft_prompt_digest(&messages);
+        ResearchDraftRequest {
+            messages,
+            scope: DraftScope {
+                owner,
+                tenant: String::new(),
+                wallet: wallet.map(str::to_owned),
+                retry_digest: retry_digest.map(str::to_owned),
+                source_task_id: "research-task-1".into(),
+                source_version: 1,
+                idea_id: idea_id.into(),
+                model: model.into(),
+                prompt_digest,
+            },
+            billing: wallet.map(|w| CompactionBilling {
+                wallet: w.to_owned(),
+                margin: 0.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn execute_refuses_invalid_owner_missing_storage_scope_mismatch_and_context_overflow() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        let cfg_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(cfg_dir.path().join("server_config.json"), "{}").unwrap();
+        let storage = (Arc::clone(&client), cfg_dir.path().to_path_buf());
+
+        // Zero owner or missing storage -> 503 research_draft_worker_unavailable.
+        let req = make_request(
+            OWNER,
+            "local/proto",
+            sample_messages(),
+            None,
+            None,
+            "idea-1",
+        );
+        let err = execute(Some(&storage), 0, req, None).expect_err("zero owner refused");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code, "research_draft_worker_unavailable");
+
+        let req = make_request(
+            OWNER,
+            "local/proto",
+            sample_messages(),
+            None,
+            None,
+            "idea-1",
+        );
+        let err = execute(None, OWNER as i64, req, None).expect_err("missing storage refused");
+        assert_eq!(err.code, "research_draft_worker_unavailable");
+
+        // Scope owner mismatch or tampered prompt_digest or mismatched wallet -> 503.
+        let bad_owner = make_request(OWNER + 1, "local/proto", sample_messages(), None, None, "i");
+        assert_eq!(
+            execute(Some(&storage), OWNER as i64, bad_owner, None)
+                .expect_err("scope owner mismatch")
+                .code,
+            "research_draft_worker_unavailable"
+        );
+        let mut bad_digest = make_request(OWNER, "local/proto", sample_messages(), None, None, "i");
+        bad_digest.scope.prompt_digest = "tampered".into();
+        assert_eq!(
+            execute(Some(&storage), OWNER as i64, bad_digest, None)
+                .expect_err("prompt digest mismatch")
+                .code,
+            "research_draft_worker_unavailable"
+        );
+        let mut bad_wallet = make_request(
+            OWNER,
+            "local/proto",
+            sample_messages(),
+            Some("w1"),
+            None,
+            "i",
+        );
+        bad_wallet.scope.wallet = Some("w2".into());
+        assert_eq!(
+            execute(Some(&storage), OWNER as i64, bad_wallet, None)
+                .expect_err("wallet mismatch")
+                .code,
+            "research_draft_worker_unavailable"
+        );
+
+        // Missing routing authority -> 503.
+        let missing_route = make_request(OWNER, "local/proto", sample_messages(), None, None, "i");
+        assert_eq!(
+            execute(Some(&storage), OWNER as i64, missing_route, None)
+                .expect_err("missing routing")
+                .code,
+            "research_draft_worker_unavailable"
+        );
+
+        // Seed tiny-context free local route to test role validation & context overflow.
+        seed_local_routing(
+            &client,
+            OWNER,
+            "",
+            "proto",
+            &["text"],
+            json!({"currency":"USD","unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":0}),
+            256,
+            200,
+        );
+
+        // Unsupported role ("assistant") -> 503.
+        let bad_role = make_request(
+            OWNER,
+            "local/proto",
+            vec![json!({"role": "assistant", "content": "invalid"})],
+            None,
+            None,
+            "i",
+        );
+        assert_eq!(
+            execute(Some(&storage), OWNER as i64, bad_role, None)
+                .expect_err("unsupported role")
+                .code,
+            "research_draft_worker_unavailable"
+        );
+
+        // Prompt + output > context_window (256) -> 422 research_draft_model_context.
+        let huge_prompt = make_request(
+            OWNER,
+            "local/proto",
+            vec![json!({"role": "user", "content": "token ".repeat(400)})],
+            None,
+            None,
+            "i",
+        );
+        let err = execute(Some(&storage), OWNER as i64, huge_prompt, None)
+            .expect_err("context overflow refused");
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "research_draft_model_context");
+    }
+
+    #[test]
+    fn execute_free_local_route_accepts_valid_proposal_and_rejects_empty_or_tool_calls() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        let cfg_dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(cfg_dir.path().join("server_config.json"), "{}").unwrap();
+        seed_local_routing(
+            &client,
+            OWNER,
+            "",
+            "proto",
+            &["text"],
+            json!({"currency":"USD","unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":0}),
+            16_384,
+            1_024,
+        );
+        let storage = (Arc::clone(&client), cfg_dir.path().to_path_buf());
+
+        // Valid completion returns exact proposal text.
+        let ok_transport = ScriptTransport::new(vec![Ok(sse_chat_body(
+            &["# Frozen Protocol\n", "Step 1: baseline run."],
+            "stop",
+            json!({"prompt_tokens": 40, "completion_tokens": 12}),
+        ))]);
+        let req = make_request(
+            OWNER,
+            "local/proto",
+            sample_messages(),
+            None,
+            None,
+            "idea-ok",
+        );
+        let draft = execute(
+            Some(&storage),
+            OWNER as i64,
+            req,
+            Some(ok_transport as Arc<dyn StreamingTransportPort>),
+        )
+        .expect("free draft succeeds");
+        assert_eq!(draft, "# Frozen Protocol\nStep 1: baseline run.");
+
+        // Whitespace-only reply -> 502 research_draft_invalid_proposal.
+        let blank_transport = ScriptTransport::new(vec![Ok(sse_chat_body(
+            &["   \n  "],
+            "stop",
+            json!({"prompt_tokens": 40, "completion_tokens": 2}),
+        ))]);
+        let req = make_request(
+            OWNER,
+            "local/proto",
+            sample_messages(),
+            None,
+            None,
+            "idea-blank",
+        );
+        let err = execute(
+            Some(&storage),
+            OWNER as i64,
+            req,
+            Some(blank_transport as Arc<dyn StreamingTransportPort>),
+        )
+        .expect_err("blank proposal rejected");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code, "research_draft_invalid_proposal");
+
+        // Tool-call reply -> 502 research_draft_invalid_proposal.
+        let tool_transport = ScriptTransport::new(vec![Ok(sse_tool_call_body(
+            "run_command",
+            json!({"prompt_tokens": 40, "completion_tokens": 5}),
+        ))]);
+        let req = make_request(
+            OWNER,
+            "local/proto",
+            sample_messages(),
+            None,
+            None,
+            "idea-tool",
+        );
+        let err = execute(
+            Some(&storage),
+            OWNER as i64,
+            req,
+            Some(tool_transport as Arc<dyn StreamingTransportPort>),
+        )
+        .expect_err("tool-call proposal rejected");
+        assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.code, "research_draft_invalid_proposal");
+    }
+
+    #[test]
+    fn execute_paid_route_enforces_wallet_settles_replays_idempotently_and_rejects_input_drift() {
+        let paid_pricing = json!({"currency":"USD","unit":"per_million_tokens","input":1.0,"output":2.0,"cache_read":0.0,"cache_write":0.0});
+
+        // 1. Paid model without wallet -> 402 research_draft_wallet_required; insufficient funds -> 402.
+        {
+            let authority = TestAuthority::start(OWNER);
+            let client = authority.client();
+            let cfg_dir = tempfile::tempdir().expect("config dir");
+            std::fs::write(cfg_dir.path().join("server_config.json"), "{}").unwrap();
+            seed_local_routing(
+                &client,
+                OWNER,
+                "",
+                "proto",
+                &["text"],
+                paid_pricing.clone(),
+                16_384,
+                2_048,
+            );
+            let storage = (Arc::clone(&client), cfg_dir.path().to_path_buf());
+
+            let no_wallet = make_request(
+                OWNER,
+                "local/proto",
+                sample_messages(),
+                None,
+                None,
+                "idea-1",
+            );
+            let err = execute(
+                Some(&storage),
+                OWNER as i64,
+                no_wallet,
+                Some(ScriptTransport::new(vec![]) as Arc<dyn StreamingTransportPort>),
+            )
+            .expect_err("paid draft without wallet refused");
+            assert_eq!(err.status, StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(err.code, "research_draft_wallet_required");
+
+            seed_wallet(&client, "tiny-wallet", 1);
+            let poor_req = make_request(
+                OWNER,
+                "local/proto",
+                sample_messages(),
+                Some("tiny-wallet"),
+                Some("retry-poor"),
+                "idea-1",
+            );
+            let err = execute(
+                Some(&storage),
+                OWNER as i64,
+                poor_req,
+                Some(ScriptTransport::new(vec![]) as Arc<dyn StreamingTransportPort>),
+            )
+            .expect_err("insufficient funds refused");
+            assert_eq!(err.status, StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(err.code, "insufficient_funds");
+        }
+
+        // 2. Funded wallet: first execution settles exact cost, replay returns cached proposal with 0 calls,
+        // and reusing retry_digest with changed inputs fails with 409 research_draft_input_changed.
+        {
+            let authority = TestAuthority::start(OWNER);
+            let client = authority.client();
+            let cfg_dir = tempfile::tempdir().expect("config dir");
+            std::fs::write(cfg_dir.path().join("server_config.json"), "{}").unwrap();
+            seed_local_routing(
+                &client,
+                OWNER,
+                "",
+                "proto",
+                &["text"],
+                paid_pricing,
+                16_384,
+                2_048,
+            );
+            let storage = (Arc::clone(&client), cfg_dir.path().to_path_buf());
+            seed_wallet(&client, "draft-wallet", 50_000);
+            let transport = ScriptTransport::new(vec![Ok(sse_chat_body(
+                &["Verified paid protocol draft."],
+                "stop",
+                json!({"prompt_tokens": 1_000, "completion_tokens": 500}),
+            ))]);
+            let paid_req = make_request(
+                OWNER,
+                "local/proto",
+                sample_messages(),
+                Some("draft-wallet"),
+                Some("retry-key-1"),
+                "idea-1",
+            );
+            let text = execute(
+                Some(&storage),
+                OWNER as i64,
+                paid_req,
+                Some(Arc::clone(&transport) as Arc<dyn StreamingTransportPort>),
+            )
+            .expect("paid draft succeeds");
+            assert_eq!(text, "Verified paid protocol draft.");
+            assert_eq!(transport.calls(), 1);
+            assert_eq!(wallet_balance(&client, "draft-wallet"), 50_000 - 2_000);
+
+            let replay_transport = ScriptTransport::new(vec![Err(TransportFailure::Internal(
+                "must not call provider on replay".into(),
+            ))]);
+            let replay_req = make_request(
+                OWNER,
+                "local/proto",
+                sample_messages(),
+                Some("draft-wallet"),
+                Some("retry-key-1"),
+                "idea-1",
+            );
+            let replayed = execute(
+                Some(&storage),
+                OWNER as i64,
+                replay_req,
+                Some(Arc::clone(&replay_transport) as Arc<dyn StreamingTransportPort>),
+            )
+            .expect("replay returns frozen proposal");
+            assert_eq!(replayed, "Verified paid protocol draft.");
+            assert_eq!(replay_transport.calls(), 0);
+            assert_eq!(wallet_balance(&client, "draft-wallet"), 50_000 - 2_000);
+
+            let drifted_req = make_request(
+                OWNER,
+                "local/proto",
+                sample_messages(),
+                Some("draft-wallet"),
+                Some("retry-key-1"),
+                "idea-changed",
+            );
+            let err = execute(
+                Some(&storage),
+                OWNER as i64,
+                drifted_req,
+                Some(ScriptTransport::new(vec![]) as Arc<dyn StreamingTransportPort>),
+            )
+            .expect_err("input drift on retry key must fail with 409");
+            assert_eq!(err.status, StatusCode::CONFLICT);
+            assert_eq!(err.code, "research_draft_input_changed");
+        }
+    }
+}

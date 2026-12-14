@@ -43,7 +43,6 @@ fn sqlite_paid_timer_recovers_expired_observation_over_http() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn native_daemon_paid_timer_recovers_expired_observation_over_http() {
     exercise(false, true, true);
 }
@@ -59,7 +58,7 @@ fn exercise(sqlite: bool, public_check: bool, recover_expired: bool) {
     let native_daemon =
         (!sqlite && recover_expired).then(|| start_native_authority_for_owner(&root, owner, false));
     #[cfg(not(target_os = "linux"))]
-    let native_daemon: Option<RunningServer> = None;
+    let native_daemon: Option<NativeAuthority> = None;
     let native = (!sqlite && native_daemon.is_none()).then(|| {
         authority_with_owner(
             Some(Arc::new(Mutex::new(

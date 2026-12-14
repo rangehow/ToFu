@@ -61,7 +61,6 @@ fn sqlite_swarm_releases_only_confirmed_prerequisites() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_releases_only_confirmed_prerequisites() {
     for predecessor in [
         Predecessor::ConfirmedSuccess,
@@ -80,7 +79,6 @@ fn sqlite_swarm_restart_does_not_replay_an_unconfirmed_prerequisite() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_restart_does_not_replay_an_unconfirmed_prerequisite() {
     exercise(false, Predecessor::LostResident, &[("second", SECOND)]);
 }
@@ -91,7 +89,6 @@ fn sqlite_swarm_releases_and_recovers_the_same_root_fanout() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_releases_and_recovers_the_same_root_fanout() {
     verify_fanout(false);
 }
@@ -123,7 +120,7 @@ fn exercise(
     let root = scratch("swarm-native-dependency");
     let mut sql = sqlite.then(|| Sidecar::start(&root));
     let mut native = (!sqlite).then(|| start_native_authority(&root, false));
-    let connection = |sql: Option<&Sidecar>, native: Option<&RunningServer>| {
+    let connection = |sql: Option<&Sidecar>, native: Option<&NativeAuthority>| {
         if let Some(sql) = sql {
             let connection = json!({
                 "host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,

@@ -21,7 +21,6 @@ fn sqlite_mcp_save_refuses_special_servers_without_modifying_owner_config() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_mcp_save_refuses_special_servers_without_modifying_owner_config() {
     let root = scratch("tofudb-mcp-server-save");
     let daemon = start_native_authority_for_owner(&root, 1, false);

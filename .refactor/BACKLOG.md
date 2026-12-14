@@ -33,10 +33,10 @@
   - **Action**: Merge latest `main` first (incorporating peer auth/resident fixes); diagnose and fix every remaining deterministic failure in `host::conversation_sse`, `host::project_dispatch_dag`, `tofu-core-rs::lib`, `engine_streaming_and_tools`, and `engine_resident_serve`.
   - **Verify**: `make test-api-core && make test-engine`
 
-- [ ] **[IN_PROGRESS] P0-06: Fix baseline Rust test failures in `tofu-server`**
-  - **Target**: `packages/tofu-server/src/opencode_install.rs`, `packages/tofu-server/tests/{server_binary.rs,golden_streaming_e2e.rs,storage_backed_route.rs}` and underlying SQL sidecar/route owners
-  - **Action**: Merge latest `main` first; fix the `opencode_install.rs` process-spawn boundary failure, `golden_streaming_e2e` drift/regression, `antigravity_verify` host-PATH leakage (`opencode` binary), and `storage_backed_route` SQL sidecar/route failures until `make test-server` passes 100%.
-  - **Verify**: `make test-server`
+- [x] **[DONE] `506c27cc1` (with post-merge fixes `6e66f6d16`, `ba71cd465`) P0-06: Fix baseline Rust test failures in `tofu-server` (5 real runtime defects fixed + `storage_backed_route` 536/536, `golden_streaming_e2e` 1/1, `server_binary` 100% passing)**
+  - **Target**: `packages/tofu-server/src/opencode_install.rs`, `packages/tofu-server/tests/{server_binary.rs,golden_streaming_e2e.rs,storage_backed_route.rs}` and underlying SQL sidecar/route/engine owners
+  - **Action**: Replaced subprocess `unzip` with pure-Rust in-process `ZipReader` (`ffb5c2d48`); refreshed streaming golden fixture (`8eb1ebaba`); isolated `antigravity_verify` from host `PATH`/`HOME` (`830f4d080`); fixed 5 production defects (`506c27cc1`: coordinator report tool filtering on continue/checkpoint_resume, working-view eligibility for plain non-project chats, SQL sidecar/TofuDB parity across coordinator/swarm/consultation routes); isolated `serde_json/preserve_order` to `tofu-compaction` `[dev-dependencies]` and gated `entity.rs` segment-publication slice growth on `allow_segment_publication` (`ba71cd465`); aligned `timer_model_payer`, `current_task_read`, `authz_census`, and `coordinator_attempts` (`6e66f6d16`, `ba71cd465`).
+  - **Verify**: `make test-server && make test-full` (verified **239/239** Rust test targets passing, 0 failed)
 
 ---
 
@@ -132,9 +132,9 @@
   - **Action**: Add fast (<1s) unit characterization tests covering edge cases, boundary validation, serialization round-trips, and error paths so future AI edits receive instant deterministic feedback.
   - **Verify**: `cargo test --locked --offline -p tofu-bytes-util -p tofu-turn-lifecycle -p tofu-orchestration -p tofu-scheduler -p tofu-search-native`
 
-- [ ] **[IN_PROGRESS] P1-19: Build & verify complete AI-Readiness Indexing (`AGENTS.md` navigation layer)**
-  - **Target**: Root `AGENTS.md`, missing crate guides (`packages/tofu-harness-index/AGENTS.md`, `packages/tofu-memory/AGENTS.md`, `packages/tofu-node/AGENTS.md`, `packages/tofu-resource-fabric/AGENTS.md`), 10 massive Rust subtree guides (`packages/tofu-front-rs/host/src/routes/AGENTS.md`, `packages/tofu-core-rs/src/engine/AGENTS.md`, `packages/tofu-sql-authority/src/ops/AGENTS.md`, `packages/tofu-db/src/turn/AGENTS.md`, `packages/tofu-db/src/semantic_executor/AGENTS.md`, `packages/tofu-media-studio/src/motion/AGENTS.md`, `packages/tofu-media-studio/src/slides/AGENTS.md`, `packages/tofu-research/src/research/AGENTS.md`, `packages/tofu-contracts/src/route_registry/AGENTS.md`, `packages/tofu-node/src/commands/AGENTS.md`), updated `docs/PACKAGE_MAP.md` (`make package-map`)
-  - **Action**: Write concise, high-SNR `AGENTS.md` guides (scope/boundaries, 1-hop entry map, core data flow, invariants, verified build/test commands); update existing crate `AGENTS.md` files for all decomposed modules; execute every documented command and run `make package-map-check && make docs-paths-check`.
+- [x] **[DONE] `3ffb0366a` P1-19: Build & verify complete AI-Readiness Indexing (`AGENTS.md` navigation layer — 41/41 crates, 10/10 massive Rust subtrees, 14 total Rust subtree guides, 115 `AGENTS.md` repo-wide)**
+  - **Target**: Root `AGENTS.md`, missing crate guides (`packages/tofu-harness-index/AGENTS.md`, `packages/tofu-memory/AGENTS.md`, `packages/tofu-node/AGENTS.md`, `packages/tofu-resource-fabric/AGENTS.md`), 10 massive Rust subtree guides (`packages/tofu-front-rs/host/src/routes/AGENTS.md`, `packages/tofu-core-rs/src/engine/AGENTS.md`, `packages/tofu-sql-authority/src/ops/AGENTS.md`, `packages/tofu-db/src/turn/AGENTS.md`, `packages/tofu-db/src/semantic_executor/AGENTS.md`, `packages/tofu-media-studio/src/motion/AGENTS.md`, `packages/tofu-media-studio/src/slides/AGENTS.md`, `packages/tofu-research/src/research/AGENTS.md`, `packages/tofu-api-contracts/src/route_registry/AGENTS.md`, `packages/tofu-node/src/commands/AGENTS.md`), updated `docs/PACKAGE_MAP.md` (`make package-map`)
+  - **Action**: Wrote concise, high-SNR `AGENTS.md` guides covering module boundaries, 1-hop entry maps, core data flows, architecture invariants, and verified build/test commands; updated existing crate `AGENTS.md` files for all decomposed modules; verified `make package-map-check && make docs-paths-check` (305 Markdown files, 0 errors) and executed every documented build/lint/test suite.
   - **Verify**: `make package-map-check && make docs-paths-check && make fmt`
 
 ---

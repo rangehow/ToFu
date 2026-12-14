@@ -11,7 +11,7 @@
 | Server poll/result bridge | `packages/tofu-browser/src/bridge.rs`, `packages/tofu-front-rs/host/src/routes/browser.rs` |
 | Worker transport, receipts and command lifecycle | `browser_extension/worker/`, composed by `background.js` |
 | Authenticated browser-to-server file transfer | `packages/tofu-browser/`, bridge transfer routes, extension `fetch_file_to_server` |
-| Protocol and capability contract | `packages/tofu-browser/src/protocol.rs`, extension manifest/background |
+| Protocol and capability contract | `packages/tofu-browser/src/protocol.rs`, `contracts/browser_command_timeouts_v1.json`, extension manifest/background |
 | Native page commands and tool dispatch | `packages/tofu-browser/src/page.rs`, `packages/tofu-core-rs/src/engine/tools/browser.rs` |
 | Read-deny and write-grant policy | `packages/tofu-browser/`, Sidecar browser operations |
 | Browser diagnostics and bounded logs | `packages/tofu-browser/`, durable-sink `packages/tofu-server/src/logging.rs` |
@@ -65,6 +65,57 @@ checks the domain of each receipt before reporting a match. The settings page
 uses the browser identity stamped on that page as `clientId`. Clients without
 this capability still appear connected. The route waits for a fresh observation
 on each request. Managed deployments use the resident's existing browser queue.
+
+### Execution certainty, zero-DOM-pollution refs, and single-authority timeouts (extension 5.9.5)
+
+Problem: (1) `BrowserBridge::settle` discarded `receipt["error"]` and `browser.rs`
+mapped every extension error to `ToolRun::LostAfterEntry`, turning ordinary
+compile/CSP/element-not-found errors into misleading `tool_effect_unknown`
+("操作结果未知") cards; hardcoded 30s Rust wait windows also raced extension
+commands up to 100–125s. (2) `_snapshotPage` and `_renderSomOverlay` mutated the
+target webpage's DOM with `data-tofu-ref` attributes and left `#tofu-som-overlay-root`
+overlays behind; meanwhile `browser_execute_js` lacked `code`/`expression` parity
+in card rendering and never populated observed `tabTitle`. (3) MV3 service-worker
+wakes could clobber `chrome.storage.session` automation-tab ownership, child tabs
+opened from automation tabs lost ownership, and `page_check`, `site_capability`,
+`resolve_download_url`, and `download_url` were missing from `background.js`.
+
+Decision:
+- **Single-authority timeouts (`contracts/browser_command_timeouts_v1.json`)**:
+  `make contracts` generates both `browser_extension/worker/command-timeouts.generated.js`
+  and `packages/tofu-browser/src/generated_command_timeouts.rs`. Rust wait windows
+  are derived directly as `extension_timeout + 2 * bridgePollWaitMs` (zero magic numbers).
+- **Structured error phases + post-loss reconciliation**: `worker/command-execution.js`
+  and `BrowserBridge::settle` preserve `{phase: precheck|compile|runtime|timeout,
+  code, message, stack, page}`. `precheck`/`compile`/`runtime` errors (and read-only
+  timeouts) settle as `ToolRun::Finished { is_error: true }` (`EffectState::Returned`);
+  only genuine lost transport or write timeouts remain `LostAfterEntry`, augmented
+  with a bounded read-only `page_state` reconciliation probe.
+- **CSP-resilient `page_execute`**: accepts `code` or `expression`, supports
+  expressions, multi-statement bodies, Promises, and safe JSON serialization, and
+  falls back to CDP `Runtime.evaluate` when page CSP forbids `'unsafe-eval'`.
+- **Zero target-page DOM pollution**: `_snapshotPage` and `_renderSomOverlay` store
+  refs in an `ISOLATED`-world `document[Symbol.for('tofu.pageRefRegistry')]`
+  (`Map<ref, WeakRef<Element>>` + `WeakMap<Element, ref>`) with zero `data-tofu-ref`
+  writes; CDP locate runs in `ISOLATED` world, `MAIN`-world fallbacks derive a
+  verified unique CSS selector without DOM mutation, and `screenshot_tab` auto-removes
+  `#tofu-som-overlay-root` in `finally`.
+- **Automation-tab ownership & close boundary**: only automation tabs may be closed
+  by `browser_close_tab` (unified from duplicate `browser_close`); `chrome.tabs.onCreated`
+  inherits `openerTabId` ownership, `_persistAutomationTabs` chains after session
+  restore, `browser_list_tabs` surfaces `automation_tab_ids`, and refusals name why
+  the tab was protected alongside currently closable automation tabs without exposing
+  internal `refused_before_entry` codes in UI.
+- **Router & capability parity**: `protocol.rs::ALL_CAPABILITIES` matches
+  `BROWSER_CAPABILITIES` (`drag`, `som_overlay`, `snapshot_identity`), `background.js`
+  implements `page_check`, `site_capability`, `resolve_download_url`, `download_url`,
+  and full `wait_for_element` conditions, and `browser_research_page` fails closed on
+  `cross_origin_redirect` while preserving the full research body.
+
+Alternatives rejected: allowing `browser_close_tab` to close user tabs (risks losing
+unsaved user work), stamping temporary DOM markers on target pages (breaks strict
+SPA hydration and leaks extension artifacts), or adding ad-hoc Rust timeout constants
+(violates Principle 5).
 
 ### Frame document authority
 

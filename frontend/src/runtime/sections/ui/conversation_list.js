@@ -978,8 +978,7 @@ function convIsBusy(conv) {
 }
 
 function _convStatusFlags(c) {
-  const background = typeof backgroundConversationActivity === 'undefined' ? null
-    : sidebarBackgroundActivity(backgroundConversationActivity.get(c.id), (key, _fallback, vars) => t(key, vars));
+  const background = runtimeScope.sidebarBackgroundActivityFor?.(c.id) || null;
   const state = runtimeScope.ConversationTurnRead?.state?.(c);
   const turns = state ? (runtimeScope.ConversationTurnRead?.ordered?.(c) || []) : [];
   return {

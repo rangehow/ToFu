@@ -112,6 +112,76 @@ use signals_and_leases::{
 #[cfg(unix)]
 use signals_and_leases::{signals, LeaseFdGuard, ManagerFdWatcher};
 
+/// Minimal scalar fields required by `execute_job::settle_panicked_job` so
+/// worker threads never clone the full claimed job JSON payload up front.
+struct PanicJobIdentity {
+    task_id: Option<String>,
+    claim_owner: Option<String>,
+    fencing_token: Option<u64>,
+    payload_ids: Option<(String, String, String)>,
+}
+
+fn extract_panic_job_identity(job: &Value) -> PanicJobIdentity {
+    let task_id = str_field(job, "taskId").map(str::to_owned);
+    let claim_owner = job
+        .get("claimOwner")
+        .or_else(|| job.get("claim_owner"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fencing_token = job
+        .get("fencingToken")
+        .or_else(|| job.get("fencing_token"))
+        .and_then(Value::as_u64);
+    let payload_ids = job.get("payload").and_then(Value::as_object).map(|p| {
+        (
+            p.get("conversationId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            p.get("turnId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            p.get("attemptId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        )
+    });
+    PanicJobIdentity {
+        task_id,
+        claim_owner,
+        fencing_token,
+        payload_ids,
+    }
+}
+
+impl PanicJobIdentity {
+    fn into_job_value(self) -> Value {
+        let mut obj = Map::new();
+        if let Some(task_id) = self.task_id {
+            obj.insert("taskId".into(), Value::String(task_id));
+        }
+        if let Some(claim_owner) = self.claim_owner {
+            obj.insert("claimOwner".into(), Value::String(claim_owner));
+        }
+        if let Some(fencing_token) = self.fencing_token {
+            obj.insert("fencingToken".into(), json!(fencing_token));
+        }
+        if let Some((conversation_id, turn_id, attempt_id)) = self.payload_ids {
+            obj.insert(
+                "payload".into(),
+                json!({
+                    "conversationId": conversation_id,
+                    "turnId": turn_id,
+                    "attemptId": attempt_id,
+                }),
+            );
+        }
+        Value::Object(obj)
+    }
+}
+
 /// Contract format for `tofu-manager` execution host state files (`--state-file`).
 pub const EXECUTION_SERVICE_FORMAT: &str = "tofu.execution-service/v1";
 
@@ -1363,6 +1433,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // Demand-driven claim loop: read-only `claim_horizon`, exclusive `claim_next`
     // only when `claimableInMs == 0`, thread-per-claimed-job (`std::thread::spawn`
     // with zero concurrency caps), and event-driven `worker_watch` sleep when idle.
+    // Idle-queue / dispatchable sweeps are deferred via `sweep_pending` until
+    // `claim_horizon` reports no immediately claimable job so the wake-to-claim
+    // critical path never stalls behind storage sweep scans.
+    let mut sweep_pending = false;
     while !shutdown.load(Ordering::SeqCst) {
         watch_wake.reset_sleep_flag();
         // Opportunistically reap finished worker threads.
@@ -1393,8 +1467,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 ) {
                     Ok(job) if !job.is_null() => {
                         let job_ctx = Arc::clone(&ctx);
+                        let panic_identity = extract_panic_job_identity(&job);
                         let handle = thread::spawn(move || {
-                            let job_snapshot = job.clone();
                             let panicked =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     execute_claimed_job(&job_ctx, job);
@@ -1408,6 +1482,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                                 eprintln!(
                                     "tofu-engine serve: worker thread panicked during job execution: {detail}"
                                 );
+                                let job_snapshot = panic_identity.into_job_value();
                                 execute_job::settle_panicked_job(&job_ctx, &job_snapshot, &detail);
                             }
                         });
@@ -1431,6 +1506,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 }
             }
             Ok(delay_opt) => {
+                if sweep_pending {
+                    sweep_pending = false;
+                    let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
+                    continue;
+                }
                 let wait_ms = delay_opt
                     .map(|d| d.clamp(1, HORIZON_REANCHOR_MS))
                     .unwrap_or(HORIZON_REANCHOR_MS);
@@ -1447,20 +1527,21 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                             watch_cursor = cursor.clone();
                         }
                         propagate_cancel_hints(&authority.client, &registry, &worker_id, &reply);
-                        let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
+                        sweep_pending = true;
                     }
                     Err(err) => {
                         if shutdown.load(Ordering::SeqCst) {
                             break;
                         }
-                        // A `wake` RPC intentionally cancelled this watch; sweep any newly
-                        // queued idle conversations and re-probe horizon right away.
+                        // A `wake` RPC intentionally cancelled this watch; re-probe
+                        // `claim_horizon` immediately and defer idle-queue sweep until
+                        // no ready job is waiting.
                         if token.is_cancelled() {
-                            let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
+                            sweep_pending = true;
                             continue;
                         }
                         if err.code == "database_timeout" {
-                            let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
+                            sweep_pending = true;
                         } else {
                             watch_cursor = Value::Null;
                             interruptible_sleep(

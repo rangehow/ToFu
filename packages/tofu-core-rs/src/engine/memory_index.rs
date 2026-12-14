@@ -40,7 +40,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use tofu_harness_index::{
-    tokenize, HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv, TemporalBoost,
+    tokenize, HybridDoc, HybridIndex, HybridQuery, HybridReadCache, IndexScope, MemKv,
+    TemporalBoost,
 };
 use tofu_storage_client::StorageV2Client;
 
@@ -943,14 +944,26 @@ struct IndexedMemoryWitness {
     has_vector: bool,
 }
 
+#[inline]
+fn epoch_fingerprint(epoch: u64) -> [u8; 32] {
+    let mut fp = [0u8; 32];
+    fp[..8].copy_from_slice(&epoch.to_le_bytes());
+    fp
+}
+
 struct CachedHybridMemoryIndex {
     index: HybridIndex,
     kv: MemKv,
+    /// Exact-invalidation read cache keyed strictly by `epoch_fingerprint(mutation_epoch)`.
+    /// Cleared atomically under the write lock whenever `mutation_epoch` advances so
+    /// queries incur zero full-KV BLAKE3 hashing and stale epochs are reclaimed immediately.
+    read_cache: HybridReadCache,
+    mutation_epoch: u64,
     /// Exact per-document witness `(version, updated_at_ms, fingerprint, has_vector)`
     /// so unchanged durable memories (`version > 0` with matching `(version, updated_at_ms)`)
     /// fast-path without calling `extract_embedding` or `composite_memory_text`, while
     /// any addition, edit, expiration, or deletion is reflected immediately via
-    /// incremental `upsert`/`delete`.
+    /// incremental `upsert`/`upsert_batch`/`delete`.
     indexed: HashMap<String, IndexedMemoryWitness>,
     indexed_vectors: usize,
 }
@@ -1166,14 +1179,21 @@ pub fn search_memories_hybrid_for_project(
             Arc::new(RwLock::new(CachedHybridMemoryIndex {
                 index: HybridIndex::cosine(scope),
                 kv: MemKv::new(),
+                read_cache: HybridReadCache::new(),
+                mutation_epoch: 0,
                 indexed: HashMap::new(),
                 indexed_vectors: 0,
             }))
         }))
     };
 
-    let has_query_filter = scope_filter.is_some() || tag_filter.is_some();
-    let search_top_k = if has_query_filter {
+    // Push non-empty `scope_filter` directly into `HybridQuery.namespace` so BM25 & HNSW
+    // prune non-matching scopes natively without inflating `search_top_k = active.len()`.
+    // Only inflate `search_top_k` when post-filtering by `tag_filter` (or an empty scope filter).
+    let push_scope_filter = scope_filter.filter(|s| !s.is_empty());
+    let needs_post_filter_expansion =
+        tag_filter.is_some() || (scope_filter.is_some() && push_scope_filter.is_none());
+    let search_top_k = if needs_post_filter_expansion {
         active.len().max(limit)
     } else {
         limit
@@ -1187,6 +1207,7 @@ pub fn search_memories_hybrid_for_project(
             (true, Some(emb)) => HybridQuery::vector(emb, search_top_k),
             (true, None) => return None,
         };
+        hybrid_query.namespace = push_scope_filter.map(str::to_owned);
         hybrid_query.temporal_boost = Some(TemporalBoost {
             reference_time_ms: now_ms,
             half_life_ms: MEMORY_TEMPORAL_HALF_LIFE_MS,
@@ -1215,7 +1236,7 @@ pub fn search_memories_hybrid_for_project(
             }
             let emb = extract_embedding(rec.get("embedding"))
                 .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
-            let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
+            let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("");
             let text = composite_memory_text(rec);
             let fp = memory_doc_fingerprint(&text, doc_scope, emb.as_deref());
             if existing.version != *version
@@ -1231,10 +1252,11 @@ pub fn search_memories_hybrid_for_project(
     let hits = {
         let read_guard = entry_lock.read().unwrap_or_else(|e| e.into_inner());
         if witness_matches_fast(&read_guard) {
+            let fp = epoch_fingerprint(read_guard.mutation_epoch);
             match build_query(read_guard.indexed_vectors, query_embedding.clone()) {
                 Some(q) => read_guard
                     .index
-                    .search(&read_guard.kv, &q)
+                    .search_cached(&read_guard.kv, &read_guard.read_cache, fp, &q)
                     .unwrap_or_default(),
                 None => return Vec::new(),
             }
@@ -1250,6 +1272,7 @@ pub fn search_memories_hybrid_for_project(
                 .filter(|id| !active_ids.contains(id.as_str()))
                 .cloned()
                 .collect();
+            let mut mutated = !stale_ids.is_empty();
             for stale_id in stale_ids {
                 let _ = entry.index.delete(&mut entry.kv, &stale_id);
                 if let Some(prev) = entry.indexed.remove(&stale_id) {
@@ -1259,6 +1282,8 @@ pub fn search_memories_hybrid_for_project(
                 }
             }
 
+            let mut pending_docs: Vec<HybridDoc> = Vec::new();
+            let mut pending_witnesses: Vec<(String, IndexedMemoryWitness)> = Vec::new();
             for (id, version, rec) in &active {
                 let updated_ms = rec.get("updated_at_ms").and_then(Value::as_u64);
                 // Durable version fast path: skip `extract_embedding` and
@@ -1273,7 +1298,7 @@ pub fn search_memories_hybrid_for_project(
                 let emb = extract_embedding(rec.get("embedding"))
                     .filter(|v| expected_dim.is_some_and(|dim| v.len() == dim));
                 let has_vector = emb.is_some();
-                let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
+                let doc_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("");
                 let ts = updated_ms
                     .or_else(|| rec.get("created_at_ms").and_then(Value::as_u64))
                     .unwrap_or(now_ms);
@@ -1285,18 +1310,35 @@ pub fn search_memories_hybrid_for_project(
                     has_vector,
                 };
                 if entry.indexed.get(id.as_str()) != Some(&witness) {
-                    let _ = entry.index.upsert(
-                        &mut entry.kv,
-                        HybridDoc {
-                            id: id.clone(),
-                            text,
-                            embedding: emb,
-                            namespace: doc_scope.to_owned(),
-                            metadata: Value::Null,
-                            created_at_ms: ts,
-                        },
-                    );
-                    if let Some(prev) = entry.indexed.insert(id.clone(), witness) {
+                    pending_docs.push(HybridDoc {
+                        id: id.clone(),
+                        text,
+                        embedding: emb,
+                        namespace: doc_scope.to_owned(),
+                        metadata: Value::Null,
+                        created_at_ms: ts,
+                    });
+                    pending_witnesses.push((id.clone(), witness));
+                }
+            }
+
+            if !pending_docs.is_empty() {
+                mutated = true;
+                if pending_docs.len() == 1 {
+                    let doc = pending_docs.pop().expect("len == 1");
+                    let _ = entry.index.upsert(&mut entry.kv, doc);
+                } else if entry
+                    .index
+                    .upsert_batch(&mut entry.kv, &pending_docs)
+                    .is_err()
+                {
+                    for doc in pending_docs {
+                        let _ = entry.index.upsert(&mut entry.kv, doc);
+                    }
+                }
+                for (id, witness) in pending_witnesses {
+                    let has_vector = witness.has_vector;
+                    if let Some(prev) = entry.indexed.insert(id, witness) {
                         if prev.has_vector {
                             entry.indexed_vectors = entry.indexed_vectors.saturating_sub(1);
                         }
@@ -1307,8 +1349,17 @@ pub fn search_memories_hybrid_for_project(
                 }
             }
 
+            if mutated {
+                entry.mutation_epoch = entry.mutation_epoch.wrapping_add(1);
+                entry.read_cache.clear();
+            }
+
+            let fp = epoch_fingerprint(entry.mutation_epoch);
             match build_query(entry.indexed_vectors, query_embedding) {
-                Some(q) => entry.index.search(&entry.kv, &q).unwrap_or_default(),
+                Some(q) => entry
+                    .index
+                    .search_cached(&entry.kv, &entry.read_cache, fp, &q)
+                    .unwrap_or_default(),
                 None => return Vec::new(),
             }
         }
@@ -2990,5 +3041,120 @@ mod tests {
             2,
             "expected strictly 2 cache keys (proj-alpha and proj-beta), not one per filter"
         );
+    }
+
+    #[test]
+    fn hybrid_memory_read_cache_hits_across_turns_and_invalidates_by_epoch_with_scope_pushdown() {
+        let now_ms = 1_765_000_000_000u64;
+        let owner = 777_888_999u64;
+        let mut memories: Vec<(u64, Value)> = (0..12usize)
+            .map(|i| {
+                let scope = if i < 8 { "project" } else { "global" };
+                (
+                    1u64,
+                    json!({
+                        "id": format!("m-{i:02}"),
+                        "name": format!("Memory {i} Rust WAL durability"),
+                        "body": format!("WAL checkpoint compaction detail {i}"),
+                        "scope": scope,
+                        "embedding": [0.9 - (i as f32) * 0.02, 0.1 + (i as f32) * 0.02, 0.0, 0.0],
+                        "updated_at_ms": now_ms - (i as u64) * 1_000,
+                    }),
+                )
+            })
+            .collect();
+
+        // First search populates index via `upsert_batch` and warms `HybridReadCache` (1 miss).
+        let hits1 = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-cache-epoch"),
+            &memories,
+            "WAL checkpoint",
+            Some(vec![0.9, 0.1, 0.0, 0.0]),
+            Some("global"),
+            None,
+            3,
+            now_ms,
+        );
+        assert_eq!(hits1.len(), 3);
+        assert!(
+            hits1.iter().all(|h| h.memory["scope"] == "global"),
+            "scope_filter pushdown must return full top-k strictly from global scope"
+        );
+
+        // Second & third searches on unchanged memories MUST hit `HybridReadCache` directly.
+        let hits2 = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-cache-epoch"),
+            &memories,
+            "WAL checkpoint",
+            Some(vec![0.9, 0.1, 0.0, 0.0]),
+            Some("global"),
+            None,
+            3,
+            now_ms,
+        );
+        let hits3 = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-cache-epoch"),
+            &memories,
+            "WAL checkpoint",
+            Some(vec![0.9, 0.1, 0.0, 0.0]),
+            Some("project"),
+            None,
+            3,
+            now_ms,
+        );
+        assert_eq!(hits2.len(), 3);
+        assert_eq!(hits3.len(), 3);
+        assert!(hits3.iter().all(|h| h.memory["scope"] == "project"));
+
+        let cache_key = HybridMemoryCacheKey {
+            owner_user_id: owner,
+            project_uid: Some("proj-cache-epoch".to_owned()),
+            expected_dim: Some(4),
+        };
+        let entry_arc = {
+            let cache = hybrid_memory_index_cache().lock().unwrap();
+            Arc::clone(cache.get(&cache_key).expect("cache entry present"))
+        };
+        {
+            let guard = entry_arc.read().unwrap();
+            assert_eq!(guard.mutation_epoch, 1);
+            assert_eq!(guard.read_cache.misses(), 1);
+            assert_eq!(guard.read_cache.hits(), 2);
+            assert_eq!(guard.read_cache.len(), 1);
+        }
+
+        // Mutating a memory advances `mutation_epoch`, clears stale cache entries, and serves fresh hits.
+        memories.push((
+            1u64,
+            json!({
+                "id": "m-brand-new",
+                "name": "QuantumSupernova unique token",
+                "body": "Brand new global memory entry",
+                "scope": "global",
+                "embedding": [1.0, 0.0, 0.0, 0.0],
+                "updated_at_ms": now_ms + 5_000,
+            }),
+        ));
+        let fresh = search_memories_hybrid_for_project(
+            owner,
+            Some("proj-cache-epoch"),
+            &memories,
+            "QuantumSupernova",
+            Some(vec![1.0, 0.0, 0.0, 0.0]),
+            Some("global"),
+            None,
+            3,
+            now_ms + 5_000,
+        );
+        assert_eq!(fresh[0].memory["id"], "m-brand-new");
+        {
+            let guard = entry_arc.read().unwrap();
+            assert_eq!(guard.mutation_epoch, 2);
+            assert_eq!(guard.read_cache.misses(), 2);
+            assert_eq!(guard.read_cache.len(), 1);
+        }
     }
 }

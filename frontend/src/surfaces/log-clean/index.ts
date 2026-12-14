@@ -6,6 +6,7 @@
  * Entry points: LogCleanPreviewSurface, createLogCleanController, runtime helpers.
  * Dependencies: ../runtime, ./view, ../../i18n, ../../feature-registry.
  */
+import '../../styles/application/10-log-clean.css';
 import { render } from 'lit-html';
 import { t as defaultT } from '../../i18n';
 import { getFeatureBinding, writeLiveRuntimeBinding } from '../../feature-registry';

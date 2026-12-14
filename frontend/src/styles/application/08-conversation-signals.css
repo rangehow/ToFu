@@ -46,3 +46,10 @@
    Preserve toolbar geometry while suppressing a competing offline badge. */
 html[data-tofu-planned-interruption="true"] .net-latency-badge{visibility:hidden}
 /* Narrow viewports: match the tool buttons' tighter padding. */
+@media (max-width:1080px){.net-latency-badge{padding:var(--space-0) var(--space-2)}}
+/* Always-present topbar timer trigger & composer capability status badge. */
+.timer-trigger{position:relative;user-select:none;-webkit-user-select:none}
+.timer-trigger .tm-dot{width:6px;height:6px;border-radius:var(--radius-pill);background:var(--warning-text);animation:pulse 2s ease infinite;flex-shrink:0}
+.timer-trigger .timer-count{font-size:var(--font-size-xs);background:var(--accent);color:var(--text-on-accent);border-radius:var(--radius-pill);min-width:16px;height:16px;padding:var(--space-0) var(--space-1);display:inline-flex;align-items:center;justify-content:center;font-weight:var(--weight-semibold);line-height:1}
+.tool-badge{font-size:var(--font-size-xs);padding:var(--space-0) var(--space-2);border-radius:var(--radius-pill);white-space:nowrap;display:none;align-items:center;background:var(--warning-bg);color:var(--warning-text);border:1px solid var(--warning-border)}
+.tool-badge.visible{display:inline-flex}

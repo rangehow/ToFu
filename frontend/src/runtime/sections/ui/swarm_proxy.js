@@ -3,7 +3,7 @@
  * + `swarm_live_projection.js`, ~88 KiB raw). Non-swarm conversations pay zero
  * download cost on startup; the first swarm tool round, dock launch, or swarm
  * SSE frame loads the bundle once and replays/hydrates seamlessly in place. */
-const _SW_RECONCILE_FAST_MS = SWARM_RECONCILIATION_POLICY.fastMs;
+const _SW_RECONCILE_FAST_MS = 2500;
 let _swarmLoaded = false;
 let _swarmLoadPromise = null;
 let _swarmPendingSeq = 0;

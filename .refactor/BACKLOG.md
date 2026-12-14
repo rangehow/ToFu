@@ -77,12 +77,12 @@
   - **Action**: Split `sql_session.rs` by semantic concern (connection/auth, framing/protocol, query/command dispatch, turn/conversation operations, tests) and move `policy.rs` inline tests (504 LOC) into sibling `tests.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-storage-client && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-08: Decompose `packages/tofu-search/rust/src/http_fetch.rs` (4,340 LOC, L1)**
+- [x] **[DONE] `e1c633df7` P1-08: Decompose `packages/tofu-search/rust/src/http_fetch.rs` (4,336 LOC -> 9 modules <=799 LOC, L1)**
   - **Target**: `packages/tofu-search/rust/src/http_fetch/`
   - **Action**: Split into cohesive semantic submodules (URL/SSRF safety policy, HTTP client/request/redirect handling, body decoding/charset, extraction/caching, tests).
   - **Verify**: `cargo test --locked --offline -p tofu-search-native && make architecture-check`
 
-- [ ] **[TODO] P1-09: Decompose `packages/tofu-memory/src/project_memory/mod.rs` (3,036 LOC) & `contracts.rs` inline tests (L1)**
+- [ ] **[IN_PROGRESS] P1-09: Decompose `packages/tofu-memory/src/project_memory/mod.rs` (3,036 LOC) & `contracts.rs` inline tests (L1)**
   - **Target**: `packages/tofu-memory/src/project_memory/`, `packages/tofu-memory/src/contracts/`
   - **Action**: Split `project_memory/mod.rs` into domain submodules (types/records, store/persistence, query/search, state/rules, sync/compaction, tests) and extract inline tests from `contracts.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-memory && make architecture-check`

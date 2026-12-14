@@ -1,0 +1,627 @@
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+use crate::fs_util::atomic_write_text;
+use crate::storage::now_iso_utc;
+
+use super::markdown::*;
+use super::store::ProjectMemoryStore;
+use super::types::*;
+use super::validation::*;
+
+impl ProjectMemoryStore {
+    /// Create a new durable project memory card (and optionally supersede an old card atomically).
+    pub fn create_item(
+        &self,
+        req: CreateMemoryRequest,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.create_item_locked(req)
+    }
+
+    pub(crate) fn create_item_locked(
+        &self,
+        req: CreateMemoryRequest,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        let title = req.title.trim().to_owned();
+        if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS || title.contains('\n') {
+            return Err(ProjectMemoryError::BadRequest(format!(
+                "title must be a single non-empty line <= {MAX_TITLE_CHARS} chars"
+            )));
+        }
+        let body = req.body.trim().to_owned();
+        if body.is_empty() || body.chars().count() > MAX_BODY_CHARS {
+            return Err(ProjectMemoryError::BadRequest(format!(
+                "body must be non-empty and <= {MAX_BODY_CHARS} chars"
+            )));
+        }
+        let summary = derive_summary(req.summary.as_deref(), &body, &title);
+        let tags = normalize_tags(&req.tags)?;
+        let related_paths = normalize_related_paths(&req.related_paths)?;
+        let visibility = req.visibility.unwrap_or(Visibility::RepoShared);
+        if visibility == Visibility::OwnerPrivate {
+            return Err(ProjectMemoryError::BadRequest(
+                "owner-private memories must be stored in owner global memory, never in shared .tofu/memory/".into(),
+            ));
+        }
+
+        check_no_secrets(&[
+            ("title", title.clone()),
+            ("summary", summary.clone()),
+            ("body", body.clone()),
+            ("tags", tags.join(" ")),
+        ])?;
+
+        self.ensure_initialized_locked(None)?;
+        let existing_items = self.scan_active_dir_items_unlocked()?;
+        let existing_ids: HashSet<String> = existing_items.iter().map(|i| i.id.clone()).collect();
+        let mut tombstones = self.read_tombstones_unlocked()?;
+
+        // Check tombstone resurrection guard for non-owner actors.
+        if let Some(ref fp) = req.source_fingerprint {
+            if let Some(tomb) = tombstones
+                .iter()
+                .find(|t| t.source_fingerprints.iter().any(|s| s == fp))
+            {
+                if !req.actor.is_owner()
+                    || tomb.deleted_by == ActorClass::Owner && !req.actor.is_owner()
+                {
+                    return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                        "source fingerprint was deleted as {:?} by {} and cannot be resurrected automatically",
+                        tomb.id,
+                        tomb.deleted_by.as_str()
+                    )));
+                }
+            }
+        }
+
+        let id = match req.id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                let valid = validate_memory_item_id(raw)?;
+                if existing_ids.contains(&valid) {
+                    return Err(ProjectMemoryError::Conflict(format!(
+                        "memory id {valid:?} already exists; use update or supersede"
+                    )));
+                }
+                if let Some(tomb) = tombstones.iter().find(|t| t.id == valid) {
+                    if tomb.deleted_by == ActorClass::Owner && !req.actor.is_owner() {
+                        return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                            "memory id {valid:?} was deleted by owner and cannot be recreated by {}",
+                            req.actor.as_str()
+                        )));
+                    }
+                    if req.actor.is_owner() {
+                        tombstones.retain(|t| t.id != valid);
+                        self.write_tombstones_unlocked(&tombstones)?;
+                    }
+                }
+                valid
+            }
+            _ => generate_item_id(req.kind, &title, &existing_ids),
+        };
+
+        let trust = match req.trust {
+            Some(TrustClass::OwnerStated) if !req.actor.is_owner() => TrustClass::Inferred,
+            Some(t) => t,
+            None => match req.actor {
+                ActorClass::Owner => TrustClass::OwnerStated,
+                ActorClass::Compaction => TrustClass::Inferred,
+                ActorClass::Coordinator | ActorClass::ExternalAgent | ActorClass::Import => {
+                    TrustClass::Inferred
+                }
+            },
+        };
+        let review_state = match req.review_state {
+            Some(ReviewState::Confirmed) if req.actor == ActorClass::Compaction => {
+                ReviewState::Pending
+            }
+            Some(r) => r,
+            None => match req.actor {
+                ActorClass::Owner => ReviewState::Confirmed,
+                ActorClass::Compaction => ReviewState::Pending,
+                ActorClass::Coordinator | ActorClass::ExternalAgent | ActorClass::Import => {
+                    ReviewState::Confirmed
+                }
+            },
+        };
+        let owner_locked = req.actor.is_owner() || trust == TrustClass::OwnerStated;
+        let now = now_iso_utc();
+
+        // Validate optional supersede target before writing anything.
+        let mut supersede_target: Option<(ProjectMemoryItem, PathBuf)> = None;
+        if let Some(ref old_id_raw) = req.supersedes_id {
+            let old_id = validate_memory_item_id(old_id_raw)?;
+            let Some((old_kind, old_path)) = self.find_item_path_unlocked(&old_id) else {
+                return Err(ProjectMemoryError::NotFound(format!(
+                    "supersede target {old_id:?} not found"
+                )));
+            };
+            let raw =
+                fs::read_to_string(&old_path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+            let old_item = parse_memory_card_markdown(&old_id, old_kind, &raw);
+            if old_item.owner_locked && !req.actor.is_owner() {
+                return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                    "memory {old_id:?} is owner-locked and cannot be superseded by {}",
+                    req.actor.as_str()
+                )));
+            }
+            supersede_target = Some((old_item, old_path));
+        }
+
+        let item = ProjectMemoryItem {
+            schema: PROJECT_MEMORY_SCHEMA.to_owned(),
+            id: id.clone(),
+            kind: req.kind,
+            title,
+            summary,
+            status: MemoryStatus::Active,
+            status_reason: None,
+            trust,
+            review_state,
+            visibility,
+            revision: 1,
+            owner_locked,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            valid_from: Some(now.clone()),
+            invalidated_at: None,
+            superseded_by: None,
+            tags,
+            related_paths,
+            evidence: req.evidence,
+            source_fingerprint: req.source_fingerprint,
+            recurrence_count: 1,
+            author_agent: req
+                .author_agent
+                .unwrap_or_else(|| format!("tofu-{}", req.actor.as_str())),
+            updated_by: req.actor,
+            body,
+        };
+
+        let target_path = self.item_path(item.kind, &item.id);
+        atomic_write_text(
+            &target_path,
+            &render_memory_card_markdown(&item),
+            None,
+            true,
+        )
+        .map_err(ProjectMemoryError::Io)?;
+
+        if let Some((mut old_item, old_path)) = supersede_target {
+            old_item.status = MemoryStatus::Superseded;
+            old_item.status_reason = Some("superseded".to_owned());
+            old_item.superseded_by = Some(item.id.clone());
+            old_item.invalidated_at = Some(now.clone());
+            old_item.updated_at = now;
+            old_item.updated_by = req.actor;
+            old_item.revision = old_item.revision.saturating_add(1);
+            atomic_write_text(
+                &old_path,
+                &render_memory_card_markdown(&old_item),
+                None,
+                true,
+            )
+            .map_err(ProjectMemoryError::Io)?;
+        }
+
+        self.rebuild_index_and_manifest_unlocked()?;
+        Ok(item)
+    }
+
+    /// Update an existing memory card with revision CAS, owner-lock check, and secret scan.
+    pub fn update_item(
+        &self,
+        id: &str,
+        req: UpdateMemoryRequest,
+        actor: ActorClass,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.update_item_locked(id, req, actor)
+    }
+
+    pub(crate) fn update_item_locked(
+        &self,
+        id: &str,
+        req: UpdateMemoryRequest,
+        actor: ActorClass,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        let valid_id = validate_memory_item_id(id)?;
+        let Some((kind, path)) = self.find_item_path_unlocked(&valid_id) else {
+            return Err(ProjectMemoryError::NotFound(format!(
+                "memory {valid_id:?} not found"
+            )));
+        };
+        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let mut item = parse_memory_card_markdown(&valid_id, kind, &raw);
+
+        if item.owner_locked && !actor.is_owner() {
+            return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                "memory {valid_id:?} is owner-locked and cannot be modified by {}",
+                actor.as_str()
+            )));
+        }
+        if let Some(expected) = req.expected_revision {
+            if item.revision != expected {
+                return Err(ProjectMemoryError::Conflict(format!(
+                    "memory {valid_id:?} revision conflict: expected {expected}, actual {}",
+                    item.revision
+                )));
+            }
+        }
+
+        if let Some(title) = req.title {
+            let trimmed = title.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > MAX_TITLE_CHARS
+                || trimmed.contains('\n')
+            {
+                return Err(ProjectMemoryError::BadRequest(format!(
+                    "title must be a single non-empty line <= {MAX_TITLE_CHARS} chars"
+                )));
+            }
+            item.title = trimmed.to_owned();
+        }
+        if let Some(body) = req.body {
+            let trimmed = body.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_BODY_CHARS {
+                return Err(ProjectMemoryError::BadRequest(format!(
+                    "body must be non-empty and <= {MAX_BODY_CHARS} chars"
+                )));
+            }
+            item.body = trimmed.to_owned();
+        }
+        if let Some(summary) = req.summary {
+            item.summary = derive_summary(Some(&summary), &item.body, &item.title);
+        } else if item.summary.trim().is_empty() {
+            item.summary = derive_summary(None, &item.body, &item.title);
+        }
+        if let Some(tags) = req.tags {
+            item.tags = normalize_tags(&tags)?;
+        }
+        if let Some(paths) = req.related_paths {
+            item.related_paths = normalize_related_paths(&paths)?;
+        }
+        if let Some(evidence) = req.evidence {
+            item.evidence = evidence;
+        }
+        let now = now_iso_utc();
+        if let Some(status) = req.status {
+            if status == MemoryStatus::Deleted {
+                return Err(ProjectMemoryError::BadRequest(
+                    "use delete_item instead of status=deleted".into(),
+                ));
+            }
+            item.status = status;
+            if matches!(status, MemoryStatus::Superseded | MemoryStatus::Disproved) {
+                if item.invalidated_at.is_none() {
+                    item.invalidated_at = Some(now.clone());
+                }
+                if status == MemoryStatus::Disproved {
+                    item.trust = TrustClass::Disproved;
+                }
+            } else if status == MemoryStatus::Active {
+                item.invalidated_at = None;
+                item.superseded_by = None;
+                item.status_reason = None;
+            }
+        }
+        if let Some(reason) = req.status_reason {
+            let trimmed = reason.trim();
+            item.status_reason = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(sup) = req.superseded_by {
+            let trimmed = sup.trim();
+            item.superseded_by = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(trust) = req.trust {
+            if trust == TrustClass::OwnerStated && !actor.is_owner() {
+                return Err(ProjectMemoryError::ForbiddenOwnerLocked(
+                    "only owner can assign trust=owner-stated".into(),
+                ));
+            }
+            item.trust = trust;
+        }
+        if let Some(review_state) = req.review_state {
+            if review_state == ReviewState::Confirmed && actor == ActorClass::Compaction {
+                return Err(ProjectMemoryError::ForbiddenOwnerLocked(
+                    "compaction cannot self-confirm a memory".into(),
+                ));
+            }
+            item.review_state = review_state;
+        }
+        if let Some(locked) = req.owner_locked {
+            if !actor.is_owner() {
+                return Err(ProjectMemoryError::ForbiddenOwnerLocked(
+                    "only owner can toggle owner_locked".into(),
+                ));
+            }
+            item.owner_locked = locked;
+        } else if actor.is_owner() && item.review_state == ReviewState::Confirmed {
+            item.owner_locked = true;
+        }
+
+        check_no_secrets(&[
+            ("title", item.title.clone()),
+            ("summary", item.summary.clone()),
+            ("body", item.body.clone()),
+            ("tags", item.tags.join(" ")),
+        ])?;
+
+        item.revision = item.revision.saturating_add(1);
+        item.updated_at = now;
+        item.updated_by = actor;
+
+        atomic_write_text(&path, &render_memory_card_markdown(&item), None, true)
+            .map_err(ProjectMemoryError::Io)?;
+        self.rebuild_index_and_manifest_unlocked()?;
+        Ok(item)
+    }
+
+    /// Owner one-click confirm of a pending/inferred card (promotes trust & locks against agent overwrite).
+    pub fn confirm_item(
+        &self,
+        id: &str,
+        expected_revision: Option<u64>,
+        promote_to_owner_stated: bool,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        self.update_item(
+            id,
+            UpdateMemoryRequest {
+                expected_revision,
+                status: Some(MemoryStatus::Active),
+                trust: Some(if promote_to_owner_stated {
+                    TrustClass::OwnerStated
+                } else {
+                    TrustClass::Verified
+                }),
+                review_state: Some(ReviewState::Confirmed),
+                owner_locked: Some(true),
+                ..Default::default()
+            },
+            ActorClass::Owner,
+        )
+    }
+
+    /// Atomically create a replacement memory and mark the previous one `superseded`.
+    pub fn supersede_item(
+        &self,
+        old_id: &str,
+        mut new_req: CreateMemoryRequest,
+        reason: Option<String>,
+    ) -> Result<SupersedeResult, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let valid_old = validate_memory_item_id(old_id)?;
+        new_req.supersedes_id = Some(valid_old.clone());
+        let created = self.create_item_locked(new_req)?;
+        let Some((kind, path)) = self.find_item_path_unlocked(&valid_old) else {
+            return Err(ProjectMemoryError::NotFound(format!(
+                "superseded target {valid_old:?} disappeared"
+            )));
+        };
+        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let mut superseded = parse_memory_card_markdown(&valid_old, kind, &raw);
+        if let Some(r) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            superseded.status_reason = Some(r.to_owned());
+            atomic_write_text(&path, &render_memory_card_markdown(&superseded), None, true)
+                .map_err(ProjectMemoryError::Io)?;
+            self.rebuild_index_and_manifest_unlocked()?;
+        }
+        Ok(SupersedeResult {
+            created,
+            superseded,
+        })
+    }
+
+    /// Soft-delete a memory: move to `.trash/` and record a tombstone so compaction/imports never resurrect it.
+    pub fn delete_item(
+        &self,
+        id: &str,
+        expected_revision: Option<u64>,
+        reason: &str,
+        actor: ActorClass,
+    ) -> Result<DeleteResult, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.delete_item_locked(id, expected_revision, reason, actor)
+    }
+
+    pub(crate) fn delete_item_locked(
+        &self,
+        id: &str,
+        expected_revision: Option<u64>,
+        reason: &str,
+        actor: ActorClass,
+    ) -> Result<DeleteResult, ProjectMemoryError> {
+        let valid_id = validate_memory_item_id(id)?;
+        self.ensure_initialized_locked(None)?;
+        let mut tombstones = self.read_tombstones_unlocked()?;
+
+        let Some((kind, path)) = self.find_item_path_unlocked(&valid_id) else {
+            if let Some(existing_tomb) = tombstones.iter().find(|t| t.id == valid_id).cloned() {
+                return Ok(DeleteResult {
+                    id: valid_id,
+                    tombstone: existing_tomb,
+                    already_deleted: true,
+                });
+            }
+            return Err(ProjectMemoryError::NotFound(format!(
+                "memory {valid_id:?} not found"
+            )));
+        };
+
+        let raw = fs::read_to_string(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let mut item = parse_memory_card_markdown(&valid_id, kind, &raw);
+
+        if item.owner_locked && !actor.is_owner() {
+            return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                "memory {valid_id:?} is owner-locked and cannot be deleted by {}",
+                actor.as_str()
+            )));
+        }
+        if let Some(expected) = expected_revision {
+            if item.revision != expected {
+                return Err(ProjectMemoryError::Conflict(format!(
+                    "memory {valid_id:?} revision conflict: expected {expected}, actual {}",
+                    item.revision
+                )));
+            }
+        }
+
+        let now = now_iso_utc();
+        let mut fingerprints = BTreeSet::new();
+        if let Some(fp) = item.source_fingerprint.as_deref().filter(|s| !s.is_empty()) {
+            fingerprints.insert(fp.to_owned());
+        }
+        // Also tombstone the normalized title+body fingerprint so identical compaction content cannot recreate it.
+        fingerprints.insert(compute_source_fingerprint(
+            item.kind.as_str(),
+            &format!("{} {}", item.title, item.body),
+        ));
+        fingerprints.insert(compute_source_fingerprint("title", &item.title));
+
+        item.status = MemoryStatus::Deleted;
+        item.status_reason = Some(reason.trim().to_owned());
+        item.invalidated_at = Some(now.clone());
+        item.updated_at = now.clone();
+        item.updated_by = actor;
+        item.revision = item.revision.saturating_add(1);
+
+        let trash_path = self.trash_item_path(&valid_id);
+        atomic_write_text(&trash_path, &render_memory_card_markdown(&item), None, true)
+            .map_err(ProjectMemoryError::Io)?;
+        fs::remove_file(&path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+
+        let tombstone = TombstoneEntry {
+            id: valid_id.clone(),
+            kind: item.kind,
+            title: item.title.clone(),
+            source_fingerprints: fingerprints.into_iter().collect(),
+            deleted_by: actor,
+            deleted_at: now,
+            reason: reason.trim().chars().take(512).collect(),
+            purged: false,
+        };
+        tombstones.retain(|t| t.id != valid_id);
+        tombstones.push(tombstone.clone());
+        self.write_tombstones_unlocked(&tombstones)?;
+        self.rebuild_index_and_manifest_unlocked()?;
+
+        Ok(DeleteResult {
+            id: valid_id,
+            tombstone,
+            already_deleted: false,
+        })
+    }
+
+    /// Restore a soft-deleted memory from `.trash/` back to active storage.
+    pub fn restore_item(
+        &self,
+        id: &str,
+        actor: ActorClass,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let valid_id = validate_memory_item_id(id)?;
+        self.ensure_initialized_locked(None)?;
+        let mut tombstones = self.read_tombstones_unlocked()?;
+
+        if let Some(tomb) = tombstones.iter().find(|t| t.id == valid_id) {
+            if tomb.deleted_by == ActorClass::Owner && !actor.is_owner() {
+                return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                    "memory {valid_id:?} was deleted by owner and cannot be restored by {}",
+                    actor.as_str()
+                )));
+            }
+            if tomb.purged {
+                return Err(ProjectMemoryError::NotFound(format!(
+                    "memory {valid_id:?} was permanently purged and cannot be restored"
+                )));
+            }
+        }
+
+        let trash_path = self.trash_item_path(&valid_id);
+        if !trash_path.is_file() {
+            return Err(ProjectMemoryError::NotFound(format!(
+                "deleted memory {valid_id:?} not found in trash"
+            )));
+        }
+        let raw =
+            fs::read_to_string(&trash_path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        let mut item = parse_memory_card_markdown(&valid_id, MemoryKind::Lesson, &raw);
+        let target_path = self.item_path(item.kind, &valid_id);
+        if target_path.exists() {
+            return Err(ProjectMemoryError::Conflict(format!(
+                "active memory {valid_id:?} already exists"
+            )));
+        }
+
+        item.status = MemoryStatus::Active;
+        item.status_reason = None;
+        item.invalidated_at = None;
+        item.updated_at = now_iso_utc();
+        item.updated_by = actor;
+        item.revision = item.revision.saturating_add(1);
+
+        atomic_write_text(
+            &target_path,
+            &render_memory_card_markdown(&item),
+            None,
+            true,
+        )
+        .map_err(ProjectMemoryError::Io)?;
+        let _ = fs::remove_file(&trash_path);
+        tombstones.retain(|t| t.id != valid_id);
+        self.write_tombstones_unlocked(&tombstones)?;
+        self.rebuild_index_and_manifest_unlocked()?;
+        Ok(item)
+    }
+
+    /// Permanently purge a soft-deleted card's bytes from `.trash/` (owner-only).
+    /// Retains the content-free tombstone by default so compaction/imports never resurrect it.
+    pub fn purge_item(
+        &self,
+        id: &str,
+        forget_tombstone: bool,
+        actor: ActorClass,
+    ) -> Result<(), ProjectMemoryError> {
+        if !actor.is_owner() {
+            return Err(ProjectMemoryError::ForbiddenOwnerLocked(
+                "only owner may permanently purge deleted memories".into(),
+            ));
+        }
+        let _guard = lock_shard_for(&self.workspace_root)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let valid_id = validate_memory_item_id(id)?;
+        let trash_path = self.trash_item_path(&valid_id);
+        let mut tombstones = self.read_tombstones_unlocked()?;
+        let had_tomb = tombstones.iter().any(|t| t.id == valid_id);
+        let had_file = trash_path.is_file();
+        if !had_tomb && !had_file {
+            return Err(ProjectMemoryError::NotFound(format!(
+                "trash entry {valid_id:?} not found"
+            )));
+        }
+        if had_file {
+            fs::remove_file(&trash_path).map_err(|e| ProjectMemoryError::Io(e.to_string()))?;
+        }
+        if forget_tombstone {
+            tombstones.retain(|t| t.id != valid_id);
+        } else if let Some(entry) = tombstones.iter_mut().find(|t| t.id == valid_id) {
+            entry.purged = true;
+            entry.title.clear();
+        }
+        self.write_tombstones_unlocked(&tombstones)?;
+        self.rebuild_index_and_manifest_unlocked()?;
+        Ok(())
+    }
+}

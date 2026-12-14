@@ -28,7 +28,8 @@
 #   case C  a build that leaves a cargo incremental session behind exits 6 and
 #           writes no receipt: its object code was reused across tree states;
 #   case D  the derivation is deterministic (same tree -> same literals), so a
-#           receipt's claim can be re-derived and re-checked by anyone.
+#           receipt's claim can be re-derived and re-checked by anyone, and each
+#           role's literals come from that role's OWN package.
 #
 # Run it with one command:
 #
@@ -91,6 +92,23 @@ receipt_field() { # receipt-file dotted.path -> value ("" when absent)
 const fs = require("node:fs");
 let doc = {};
 try { doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+let value = doc;
+for (const key of process.argv[2].split(".")) {
+  if (value === null || value === undefined) break;
+  value = /^[0-9]+$/.test(key) ? value[Number(key)] : value[key];
+}
+process.stdout.write(value === undefined || value === null ? "" : String(value));
+' "$1" "$2" 2>/dev/null
+}
+
+json_field() { # json-text dotted.path -> value ("" when absent)
+    # `derive` prints a pretty-printed document, so a whole-document substring
+    # cannot express "this ROLE's literals": the same file path appears in other
+    # roles' blocks and `"file"`/`"revision"` sit on separate lines. Read the
+    # value at the path instead, so the assertion fails when the field changes.
+    node -e '
+let doc = {};
+try { doc = JSON.parse(process.argv[1]); } catch {}
 let value = doc;
 for (const key of process.argv[2].split(".")) {
   if (value === null || value === undefined) break;
@@ -383,8 +401,15 @@ DERIVE_ONE="$(derive_json "$CASE_A")"
 DERIVE_TWO="$(derive_json "$CASE_A")"
 assert_equals "$DERIVE_TWO" "$DERIVE_ONE" "case D: two derivations of one tree are byte-identical"
 assert_contains "$DERIVE_ONE" "packages/alpha/src/main.rs" "case D: the derivation comes from the binary's own package"
-assert_absent "$DERIVE_ONE" "not-applicable" "case D: it derived real literals, not a skip"
-assert_absent "$DERIVE_ONE" "packages/beta/src/main.rs\", \"revision" "case D: the server's literals do not come from the engine's package"
+assert_equals "$(json_field "$DERIVE_ONE" server.literals.length)" "3" \
+    "case D: the server's derivation yields its three introducing literals, not a skip"
+assert_equals "$(json_field "$DERIVE_ONE" server.literals.0.literal)" \
+    "the audited bytes are not these bytes and that is measured not assumed" \
+    "case D: the newest introducing commit's literal is derived first"
+assert_equals "$(json_field "$DERIVE_ONE" server.literals.0.file)" "packages/alpha/src/main.rs" \
+    "case D: the server's literal comes from the server's own package"
+assert_equals "$(json_field "$DERIVE_ONE" engine.literals.0.file)" "packages/beta/src/main.rs" \
+    "case D: the engine's literal comes from the engine's own package"
 
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"

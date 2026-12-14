@@ -648,8 +648,10 @@ digest, revision and command line still agreeing: case A (`verified: true`, thre
 literals from three introducing commits), case B (the audit's stale shape, exit
 `7`, receipt `verified: false` naming the literal, file and revision — while the
 honest sibling binary still passes, so the refusal is precise), case C (an
-incremental session, exit `6`, no receipt), case D (derivation determinism,
-26/26). `tests/deploy_local_reuse_build.test.sh` case 12b refuses an unverified
+incremental session, exit `6`, no receipt), case D (derivation determinism, plus
+each role's block read at its own path — count, newest literal and introducing
+file — so scoping to the binary's own package is asserted instead of grepped for
+across the whole document, 28/28). `tests/deploy_local_reuse_build.test.sh` case 12b refuses an unverified
 receipt (`34`) and case 12c refuses a `verified: true` receipt whose recorded
 literal is not in the bytes (`34`, naming literal and file), 208/208. On the real
 workspace, a fresh `cargo build --release -p tofu-manager -p tofu-sql-authority`

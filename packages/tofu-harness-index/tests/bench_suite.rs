@@ -6,7 +6,9 @@
 use std::time::Instant;
 
 use serde_json::json;
-use tofu_harness_index::{HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv, TemporalBoost};
+use tofu_harness_index::{
+    HybridDoc, HybridIndex, HybridQuery, HybridReadCache, IndexScope, MemKv, TemporalBoost,
+};
 
 fn deterministic_vec(seed: usize, dim: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(dim);
@@ -42,40 +44,60 @@ fn bench_hybrid_index_1000_docs_cjk_code_rrf() {
     let dim = 64usize;
     let now_ms = 1_770_000_000_000_u64;
 
+    let docs: Vec<HybridDoc> = (0..n_docs)
+        .map(|i| {
+            let domain = match i % 5 {
+                0 => "Rust TofuDB WAL 增量复制 BLAKE3 分段同步",
+                1 => "OpenAI Responses prompt_cache_key KV 缓存命中优化",
+                2 => "Git worktree Green Spine 二分回滚与 IntegrationRadar 冲突检测",
+                3 => "Chrome MV3 WebSocket SoM 视觉标注坐标点击浏览器自动化",
+                _ => "SSH ControlMaster ProxyJump 显存调度多设备集群控制",
+            };
+            HybridDoc {
+                id: format!("doc_{i:04}"),
+                text: format!(
+                    "{domain} module_{} parseHttpResponse_v{} latency_p99_{i}",
+                    i % 37,
+                    i % 11
+                ),
+                embedding: Some(deterministic_vec(i, dim)),
+                namespace: if i % 2 == 0 {
+                    "work".into()
+                } else {
+                    "infra".into()
+                },
+                metadata: json!({"rank": i}),
+                created_at_ms: now_ms - ((i as u64) % 90) * 86_400_000,
+            }
+        })
+        .collect();
+
     let mut kv = MemKv::new();
     let index = HybridIndex::cosine(IndexScope::for_tenant("bench", "memory").unwrap());
 
     let t_index = Instant::now();
-    for i in 0..n_docs {
-        let domain = match i % 5 {
-            0 => "Rust TofuDB WAL 增量复制 BLAKE3 分段同步",
-            1 => "OpenAI Responses prompt_cache_key KV 缓存命中优化",
-            2 => "Git worktree Green Spine 二分回滚与 IntegrationRadar 冲突检测",
-            3 => "Chrome MV3 WebSocket SoM 视觉标注坐标点击浏览器自动化",
-            _ => "SSH ControlMaster ProxyJump 显存调度多设备集群控制",
-        };
-        let doc = HybridDoc {
-            id: format!("doc_{i:04}"),
-            text: format!(
-                "{domain} module_{} parseHttpResponse_v{} latency_p99_{i}",
-                i % 37,
-                i % 11
-            ),
-            embedding: Some(deterministic_vec(i, dim)),
-            namespace: if i % 2 == 0 {
-                "work".into()
-            } else {
-                "infra".into()
-            },
-            metadata: json!({"rank": i}),
-            created_at_ms: now_ms - ((i as u64) % 90) * 86_400_000,
-        };
-        index.upsert(&mut kv, doc).unwrap();
+    for doc in &docs {
+        index.upsert(&mut kv, doc.clone()).unwrap();
     }
     let index_ms = t_index.elapsed().as_secs_f64() * 1_000.0;
 
+    let mut kv_batch = MemKv::new();
+    let t_batch = Instant::now();
+    index.upsert_batch(&mut kv_batch, &docs).unwrap();
+    let batch_index_ms = t_batch.elapsed().as_secs_f64() * 1_000.0;
+    assert_eq!(
+        kv_batch.as_btree(),
+        kv.as_btree(),
+        "upsert_batch must produce bit-for-bit identical KV entries to sequential upsert"
+    );
+
     let branch = kv.fork();
+    let cache = HybridReadCache::new();
+    let root_fp = branch.root_fingerprint();
     let mut latencies_ns = Vec::with_capacity(n_queries);
+    let mut cached_latencies_ns = Vec::with_capacity(n_queries);
+    let mut uncached_results = Vec::with_capacity(n_queries);
+    let mut queries = Vec::with_capacity(n_queries);
     let mut dual_modality_fusions = 0usize;
     let mut total_cluster_matches = 0usize;
     let mut total_hits = 0usize;
@@ -206,8 +228,28 @@ fn bench_hybrid_index_1000_docs_cjk_code_rrf() {
             );
             assert!(hits[0].bm25_rank.is_some() && hits[0].vector_rank == Some(1));
         }
+
+        uncached_results.push(hits);
+        queries.push(hq);
     }
+
+    // Warm the read cache once, then measure warm cached P50/P99 latency and assert exact parity!
+    let warm_hits = index
+        .search_cached(&branch, &cache, root_fp, &queries[0])
+        .unwrap();
+    assert_eq!(warm_hits, uncached_results[0]);
+    for (q, hq) in queries.iter().enumerate() {
+        let t0 = Instant::now();
+        let chits = index.search_cached(&branch, &cache, root_fp, hq).unwrap();
+        cached_latencies_ns.push(t0.elapsed().as_nanos());
+        assert_eq!(
+            chits, uncached_results[q],
+            "cached vs uncached parity mismatch at query {q}"
+        );
+    }
+
     latencies_ns.sort_unstable();
+    cached_latencies_ns.sort_unstable();
     assert_eq!(total_hits, n_queries * limit);
     assert!(
         total_cluster_matches * 2 >= total_hits,
@@ -248,8 +290,11 @@ fn bench_hybrid_index_1000_docs_cjk_code_rrf() {
         "dim": dim,
         "queries": n_queries,
         "index_ms": (index_ms * 100.0).round() / 100.0,
+        "batch_index_ms": (batch_index_ms * 100.0).round() / 100.0,
         "query_p50_us": (percentile_us(&latencies_ns, 0.50) * 100.0).round() / 100.0,
         "query_p99_us": (percentile_us(&latencies_ns, 0.99) * 100.0).round() / 100.0,
+        "cached_query_p50_us": (percentile_us(&cached_latencies_ns, 0.50) * 100.0).round() / 100.0,
+        "cached_query_p99_us": (percentile_us(&cached_latencies_ns, 0.99) * 100.0).round() / 100.0,
     });
     println!("TOFU_BENCH_JSON:{report}");
 }

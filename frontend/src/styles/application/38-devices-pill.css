@@ -271,6 +271,29 @@
 .resource-dock__peek-action--full {
   grid-column: 1 / -1;
 }
+.resource-dock__peek-action--live {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+
+/* Always-accessible topbar Public Tunnel & Mobile QR Connect button */
+.remote-access-topbar-btn .remote-access-topbar-dot {
+  display: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--success-text);
+  flex-shrink: 0;
+}
+.remote-access-topbar-btn[data-active="true"] {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-text);
+}
+.remote-access-topbar-btn[data-active="true"] .remote-access-topbar-dot {
+  display: inline-block;
+}
 
 /* The Resource Hub workspace shows its own scrollable page in .main,
  * isolated into its own stacking context so nothing inside it can rise above

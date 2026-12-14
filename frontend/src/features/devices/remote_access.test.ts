@@ -144,4 +144,101 @@ describe('remote access panel mobile UX', () => {
     });
     close();
   });
+
+  it('installs cloudflared and automatically starts the quick tunnel in one click', async () => {
+    let installed = false;
+    const installCloudflared = vi.fn(async () => {
+      installed = true;
+      return { binary: 'cloudflared', status: 'installed' as const, path: '/tmp/cloudflared' };
+    });
+    const configureRemoteAccess = vi.fn(async () => ({}));
+    const startRemoteAccess = vi.fn(async () => ({
+      runtime: {
+        state: 'running' as const,
+        provider: 'cloudflare_quick' as const,
+        public_url: 'https://campus-demo.trycloudflare.com',
+      },
+    }));
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        config: {
+          provider: 'cloudflare_quick',
+          auto_start: false,
+          cloudflare_protocol: 'http2',
+          custom_public_url: null,
+          has_cloudflare_token: false,
+          has_frp_token: false,
+          updated_at_ms: 1000,
+        },
+        binaries: {
+          cloudflared: { installed, auto_install_supported: true },
+          frpc: { installed: false, auto_install_supported: false },
+        },
+        connect: null,
+      })),
+      installCloudflared,
+      configureRemoteAccess,
+      startRemoteAccess,
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {});
+    await settle();
+
+    const btn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.remote.installAndStartBtn',
+    );
+    expect(btn).toBeTruthy();
+    btn!.click();
+    await settle();
+
+    expect(installCloudflared).toHaveBeenCalledTimes(1);
+    expect(startRemoteAccess).toHaveBeenCalledTimes(1);
+    close();
+  });
+
+  it('places the live QR connect card above provider settings and offers a proxy settings shortcut on error', async () => {
+    const openNetworkSettings = vi.fn();
+    const installCloudflared = vi.fn(async () => ({
+      binary: 'cloudflared',
+      status: 'failed' as const,
+      detail: 'Cloudflare release download failed',
+    }));
+    const client = {
+      remoteAccessStatus: vi.fn(async () => makeStatus({
+        config: {
+          provider: 'cloudflare_quick',
+          auto_start: false,
+          cloudflare_protocol: 'http2',
+          custom_public_url: null,
+          has_cloudflare_token: false,
+          has_frp_token: false,
+          updated_at_ms: 1000,
+        },
+      })),
+      installCloudflared,
+    } as unknown as DevicesClient;
+
+    const close = openRemoteAccess(client, () => {}, undefined, { openNetworkSettings });
+    await settle();
+
+    const qrCard = document.querySelector('.rh-remote__qr-card');
+    const providerPills = document.querySelector('.rh-colab__spec-pills');
+    expect(qrCard).toBeTruthy();
+    expect(providerPills).toBeTruthy();
+    expect(qrCard!.compareDocumentPosition(providerPills!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const installBtn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.remote.installAndStartBtn',
+    );
+    installBtn!.click();
+    await settle();
+
+    const proxyBtn = [...document.querySelectorAll('button')].find(
+      (b) => b.textContent === 'devicesPage.hub.openProxySettings',
+    );
+    expect(proxyBtn).toBeTruthy();
+    proxyBtn!.click();
+    expect(openNetworkSettings).toHaveBeenCalledTimes(1);
+    close();
+  });
 });

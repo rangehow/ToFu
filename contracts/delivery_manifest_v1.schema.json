@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.delivery-manifest/v1",
+  "title": "ToFu Deterministic Delivery Manifest & Harness Protocol",
+  "description": "Single-authority project-level declarative delivery manifest (tofu.delivery.json), crash-consistent delivery train state, and structured ResolverPacket emitted when deterministic landing, verification, shipping, or stale-tool self-rebuild encounters an exception requiring an LLM or operator.",
+  "manifestFilename": "tofu.delivery.json",
+  "stateFilename": "tofu-delivery-state.json",
+  "selfRebuildEnvSentinel": "TOFU_DELIVERY_SELF_REBUILT",
+  "$defs": {
+    "postLandPolicy": {
+      "type": "string",
+      "enum": [
+        "coalesced_ship",
+        "verify_only",
+        "manual"
+      ]
+    },
+    "resolverKind": {
+      "type": "string",
+      "enum": [
+        "merge_conflict",
+        "verify_failed",
+        "ship_rollback",
+        "tool_rebuild_failed"
+      ]
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "landBranch",
+        "generators",
+        "postLandPolicy"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "landBranch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "generators": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "verifyCmd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shipCmd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "postLandPolicy": {
+          "$ref": "#/$defs/postLandPolicy"
+        },
+        "cleanupWorktree": {
+          "type": "boolean"
+        },
+        "toolRebuildCmd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolverHook": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "probes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "commitSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha",
+        "subject",
+        "body"
+      ],
+      "properties": {
+        "sha": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        }
+      }
+    },
+    "resolverPacket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "packetId",
+        "kind",
+        "repository",
+        "checkout",
+        "landBranch",
+        "branch",
+        "owner",
+        "ownerUserId",
+        "sourceTip",
+        "targetHead",
+        "sourceIntent",
+        "targetIntent",
+        "conflictPaths",
+        "conflictDiff",
+        "command",
+        "exitCode",
+        "stdout",
+        "stderr",
+        "rollbackReceipt",
+        "resumeCommand",
+        "createdAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "packetId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "$ref": "#/$defs/resolverKind"
+        },
+        "repository": {
+          "type": "string"
+        },
+        "checkout": {
+          "type": "string"
+        },
+        "landBranch": {
+          "type": "string"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ownerUserId": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sourceTip": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targetHead": {
+          "type": "string"
+        },
+        "sourceIntent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/commitSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "targetIntent": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/commitSummary"
+          }
+        },
+        "conflictPaths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "conflictDiff": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exitCode": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stdout": {
+          "type": "string"
+        },
+        "stderr": {
+          "type": "string"
+        },
+        "rollbackReceipt": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "resumeCommand": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "deliveryState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "landBranch",
+        "lastLandedHead",
+        "lastShippedHead",
+        "lastShipAt",
+        "lastShipReceipt",
+        "blockedPackets"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "landBranch": {
+          "type": "string"
+        },
+        "lastLandedHead": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastShippedHead": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastShipAt": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lastShipReceipt": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "blockedPackets": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/resolverPacket"
+          }
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/manifest"
+}

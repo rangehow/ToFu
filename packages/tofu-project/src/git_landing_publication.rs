@@ -460,7 +460,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> ProjectResult<()> {
     )
 }
 
-pub(super) fn checkout(
+pub(crate) fn checkout(
     start: &Path,
     env: &HashMap<String, String>,
 ) -> ProjectResult<(String, PathBuf)> {
@@ -1258,7 +1258,11 @@ struct ConflictInputs {
 
 enum PublicationMode<'a> {
     Publish,
-    Queued { target: &'a str, branch: &'a str },
+    Queued {
+        target: &'a str,
+        branch: &'a str,
+        allow_local_edits: bool,
+    },
     Prepare(&'a Path),
     Resolve(&'a Path),
 }
@@ -1267,7 +1271,7 @@ pub fn land(start: &Path, branch: &str, env: &HashMap<String, String>) -> Projec
     publish(start, branch, PublicationMode::Publish, env)
 }
 
-pub(super) fn verify_queue_checkout(
+pub(crate) fn verify_queue_checkout(
     start: &Path,
     env: &HashMap<String, String>,
 ) -> ProjectResult<(String, PathBuf)> {
@@ -1294,7 +1298,7 @@ pub(super) fn land_verified(
     )
 }
 
-pub(super) fn land_queued_verified(
+pub(crate) fn land_queued_verified(
     top: &str,
     index: &Path,
     target: &str,
@@ -1309,7 +1313,35 @@ pub(super) fn land_queued_verified(
         top.to_owned(),
         index.to_path_buf(),
         source,
-        PublicationMode::Queued { target, branch },
+        PublicationMode::Queued {
+            target,
+            branch,
+            allow_local_edits: false,
+        },
+        env,
+    )
+}
+
+pub(crate) fn land_delivered_verified(
+    top: &str,
+    index: &Path,
+    target: &str,
+    branch: &str,
+    source: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Value> {
+    if source.is_empty() || source.starts_with('-') {
+        return Err(ProjectError::value("expected a branch name or commit"));
+    }
+    publish_verified(
+        top.to_owned(),
+        index.to_path_buf(),
+        source,
+        PublicationMode::Queued {
+            target,
+            branch,
+            allow_local_edits: true,
+        },
         env,
     )
 }
@@ -1637,8 +1669,13 @@ fn publish_verified(
             mode,
             PublicationMode::Publish | PublicationMode::Queued { .. }
         ) {
-            if matches!(mode, PublicationMode::Queued { .. })
-                && steps.iter().any(|step| step["carried"] == true)
+            if matches!(
+                mode,
+                PublicationMode::Queued {
+                    allow_local_edits: false,
+                    ..
+                }
+            ) && steps.iter().any(|step| step["carried"] == true)
             {
                 return Err(ProjectError::WorkspaceBusy(
                     "the integration checkout acquired local edits".into(),
@@ -1780,17 +1817,22 @@ fn publish_verified(
             env,
         )?;
 
-        if matches!(mode, PublicationMode::Queued { .. })
-            && !cl_git(
-                Path::new(&top),
-                &["status", "--porcelain", "-z"],
-                env,
-                &[],
-                None,
-                true,
-            )?
-            .stdout
-            .is_empty()
+        if matches!(
+            mode,
+            PublicationMode::Queued {
+                allow_local_edits: false,
+                ..
+            }
+        ) && !cl_git(
+            Path::new(&top),
+            &["status", "--porcelain", "-z"],
+            env,
+            &[],
+            None,
+            true,
+        )?
+        .stdout
+        .is_empty()
         {
             return Err(ProjectError::WorkspaceBusy(
                 "the integration checkout has local edits".into(),

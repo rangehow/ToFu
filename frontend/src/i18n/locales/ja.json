@@ -1313,6 +1313,7 @@
   "devicesPage.remote.frpTokenLabel": "FRP 認証トークン（任意）",
   "devicesPage.remote.frpcMissingHint": "注意: PATH または `data/bin/frpc` に `frpc` が見つかりません。",
   "devicesPage.remote.highlightLive": "公開リンク稼働中",
+  "devicesPage.remote.installAndStartBtn": "インストールして公開リンクを開始",
   "devicesPage.remote.installCloudflaredBtn": "cloudflared をワンクリック導入",
   "devicesPage.remote.installFailed": "cloudflared の導入に失敗しました。ネットワークまたはプロキシ設定を確認してください。",
   "devicesPage.remote.installedCloudflared": "cloudflared のインストールが完了しました。公開トンネルを起動できます。",

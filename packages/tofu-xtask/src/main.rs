@@ -253,6 +253,20 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
             project_contracts::render_dispatch_storage_rs(&dispatch_storage)?,
         ),
+        Output::borrowed(
+            project_contracts::DELIVERY_MANIFEST_TS_OUTPUT,
+            project_contracts::render_delivery_manifest_ts(&read(
+                root,
+                project_contracts::DELIVERY_MANIFEST_CONTRACT,
+            )?)?,
+        ),
+        Output::borrowed(
+            project_contracts::DELIVERY_MANIFEST_RS_OUTPUT,
+            project_contracts::render_delivery_manifest_rs(&read(
+                root,
+                project_contracts::DELIVERY_MANIFEST_CONTRACT,
+            )?)?,
+        ),
         // Domain schema TS & embedded JSON mirrors
         Output::borrowed(
             schema_ts::CHANNELS_TS_OUTPUT,
@@ -331,6 +345,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         conversation_sync::RUST_NOTE_VOCABULARY_OUTPUT,
         conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
         project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
+        project_contracts::DELIVERY_MANIFEST_RS_OUTPUT,
         storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
         policy_and_abi::BROWSER_COMMAND_TIMEOUTS_RS_OUTPUT,
     ];

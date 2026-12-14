@@ -1313,6 +1313,7 @@
   "devicesPage.remote.frpTokenLabel": "FRP Auth Token (optional)",
   "devicesPage.remote.frpcMissingHint": "Note: `frpc` was not found in PATH or `data/bin/frpc`.",
   "devicesPage.remote.highlightLive": "Public Link Live",
+  "devicesPage.remote.installAndStartBtn": "Install & Start Public Link",
   "devicesPage.remote.installCloudflaredBtn": "One-Click Install cloudflared",
   "devicesPage.remote.installFailed": "Failed to install cloudflared. Check network or proxy settings.",
   "devicesPage.remote.installedCloudflared": "cloudflared installed! You can start the public tunnel now.",

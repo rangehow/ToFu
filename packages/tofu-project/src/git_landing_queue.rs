@@ -24,7 +24,7 @@ pub struct LandingQueue {
     env: HashMap<String, String>,
 }
 
-struct QueueLease(File);
+pub(crate) struct QueueLease(File);
 
 impl Drop for QueueLease {
     fn drop(&mut self) {
@@ -349,6 +349,38 @@ impl LandingQueue {
 
     pub fn status(&self) -> ProjectResult<Value> {
         self.read()
+    }
+
+    pub(crate) fn pending_publication_path(&self) -> &Path {
+        &self.pending_publication
+    }
+
+    pub(crate) fn current_branch_of(
+        checkout: &Path,
+        env: &HashMap<String, String>,
+    ) -> ProjectResult<String> {
+        Self::current_branch(checkout, env)
+    }
+
+    pub(crate) fn acquire_state_lock(&self) -> ProjectResult<QueueLease> {
+        self.state_lock()
+    }
+
+    pub(crate) fn try_acquire_driver_lock(&self) -> ProjectResult<QueueLease> {
+        self.driver_lock()
+    }
+
+    pub(crate) fn pending_records(&self) -> ProjectResult<Vec<Value>> {
+        self.pending()
+    }
+
+    pub(crate) fn settle_record(
+        &self,
+        record: &Value,
+        result: &Value,
+        head: &str,
+    ) -> ProjectResult<()> {
+        self.settle(record, result, head)
     }
 
     /// Submit the committed checkpoint of the caller's existing writer

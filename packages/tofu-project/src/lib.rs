@@ -13,6 +13,8 @@ pub mod dag_pump;
 pub mod dag_rpc;
 pub mod dangerous_cmd;
 pub mod delete_guard;
+pub mod delivery_harness;
+pub mod delivery_manifest;
 pub mod delivery_verify_core;
 pub mod difflib_compat;
 pub mod dispatch_changes_budget;

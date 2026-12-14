@@ -43,13 +43,13 @@ use super::keys_and_indexes::{
     attempt_is_live, attempt_superseded_index_key, attempt_sync_reference_key,
     attempt_sync_reference_prefix, attempt_turn_count_key, conflict,
     conversation_sync_age_index_key, conversation_sync_event_key, decode_superseded_index_key,
-    decode_turn_value, decode_u64, directory_entry_text, encode_updated_index_value, invalid_data,
-    invalid_input, load_attempt_turn_directory, projection_patch, put_lane_compaction_index,
-    put_legacy_recovery_index, recovery_index_key, recovery_index_value,
-    remove_directory_entry_indexes, store_attempt_turn_directory, store_changed_lane_turn,
-    sync_age_index_value, terminal_attempt_settled_at, turn_key, turn_logical_key,
-    updated_index_key, AttemptEventAppend, ATTEMPT_EVENT_DOCUMENT_IDENTITY, DOCUMENT_IDENTITY,
-    INDEX_PAGE_ROWS, SYNC_DOCUMENT_IDENTITY,
+    decode_turn_value, decode_u64, directory_entry_text, encode_updated_index_value,
+    index_locator_json_matches, invalid_data, invalid_input, load_attempt_turn_directory,
+    projection_patch, put_lane_compaction_index, put_legacy_recovery_index, recovery_index_key,
+    recovery_index_value, remove_directory_entry_indexes, store_attempt_turn_directory,
+    store_changed_lane_turn, sync_age_index_value, terminal_attempt_settled_at, turn_key,
+    turn_logical_key, updated_index_key, AttemptEventAppend, ATTEMPT_EVENT_DOCUMENT_IDENTITY,
+    DOCUMENT_IDENTITY, INDEX_PAGE_ROWS, SYNC_DOCUMENT_IDENTITY,
 };
 use super::mutations::{guidance_receipts, preserve_guidance_answers};
 use super::projection::{
@@ -1910,8 +1910,10 @@ pub(crate) fn recover(
             return Err(invalid_data("attempt recovery target is missing"));
         };
         if !attempt_is_live(&loaded_attempt.document)
-            || recovery_index_value(&loaded_attempt.document, indexed_projection_bytes)?
-                != encoded_locator
+            || !index_locator_json_matches(
+                &recovery_index_value(&loaded_attempt.document, indexed_projection_bytes)?,
+                &encoded_locator,
+            )
         {
             return Err(invalid_data("attempt recovery index target differs"));
         }
@@ -2619,8 +2621,10 @@ pub(crate) fn events_prune(
         if loaded.conversation_id != conversation_id
             || loaded.document.get("turnId").and_then(Value::as_str) != Some(&turn_id)
             || terminal_attempt_settled_at(&loaded.document)? != Some(settled_at_ms)
-            || attempt_event_retention_index_value(&loaded.document, next_sequence)?
-                != *encoded_locator
+            || !index_locator_json_matches(
+                &attempt_event_retention_index_value(&loaded.document, next_sequence)?,
+                encoded_locator,
+            )
         {
             return Err(invalid_data("attempt retention index target differs"));
         }
@@ -2989,7 +2993,7 @@ pub(crate) fn sync_prune(
             if event.get("conversationId").and_then(Value::as_str) != Some(&conversation_id)
                 || event.get("syncSeq").and_then(Value::as_u64) != Some(sync_sequence)
                 || event.get("occurredAt").and_then(Value::as_u64) != Some(occurred_at_ms)
-                || sync_age_index_value(&event)? != *encoded_locator
+                || !index_locator_json_matches(&sync_age_index_value(&event)?, encoded_locator)
             {
                 return Err(invalid_data(
                     "conversation sync retention index target differs",

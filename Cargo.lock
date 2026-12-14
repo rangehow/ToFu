@@ -3330,9 +3330,13 @@ name = "tofu-core-rs"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "flate2",
+ "h2",
  "hex",
+ "http",
  "libc",
+ "memchr",
  "regex",
  "ring",
  "rustls",
@@ -3372,6 +3376,7 @@ dependencies = [
  "tofu-tasks",
  "tofu-turn-lifecycle",
  "tokio",
+ "tokio-rustls",
  "unicode-general-category",
  "ureq",
  "url",

@@ -29,20 +29,28 @@ use serde_json::{json, Map, Value};
 use crate::canonical::{Result, Unsupported};
 use crate::wire::Protocol;
 
-pub(crate) use anthropic::verified_stream_usage as verified_anthropic_stream_usage;
+pub(crate) use anthropic::{
+    verified_stream_usage as verified_anthropic_stream_usage, AnthropicBillingTracker,
+    VerifiedAnthropicBilling,
+};
 pub use errors::{LearnedLimit, Raised};
 pub use usage::Normalized;
 
 use anthropic::AnthropicTranslator;
 use errors::{handle_sse_error, ErrorContext, Flow, Stop};
-use framer::Frame;
+use framer::FrameRef;
 use gemini::GeminiTranslator;
 use py::truthy;
 use responses::ResponsesTranslator;
 
-/// One translated item: an OpenAI-shaped chunk or the internal `[DONE]`.
+/// One translated item: an OpenAI-shaped chunk, a zero-wrapper hot delta, or `[DONE]`.
 pub(crate) enum Translated {
     Chunk(Value),
+    TextDelta(String),
+    ThinkingDelta(String),
+    SignatureDelta(String),
+    ToolArgDelta { index: usize, arguments: String },
+    BlockClosed(usize),
     Done,
 }
 
@@ -170,6 +178,102 @@ pub enum FeedResult {
     Raised(Raised),
 }
 
+/// Auxiliary metadata captured in a single streaming pass so callers never
+/// buffer HTTP-200 raw SSE bodies or re-parse streams at EOF.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct StreamFinishMeta {
+    pub response_id: Option<String>,
+    pub verified_anthropic_billing: Option<VerifiedAnthropicBilling>,
+}
+
+/// Incremental JSON object completion tracker updated in O(delta_len) using
+/// SIMD byte scanning (`memchr2`/`memchr3`) so `serde_json::from_str` is only
+/// invoked once the root `{...}` object reaches balanced brace depth 0.
+#[derive(Default, Debug, Clone, Copy)]
+struct ToolArgJsonState {
+    brace_depth: usize,
+    in_string: bool,
+    escaped: bool,
+    seen_open_brace: bool,
+    invalid: bool,
+}
+
+impl ToolArgJsonState {
+    #[inline]
+    fn feed(&mut self, delta: &str) {
+        if self.invalid || delta.is_empty() {
+            return;
+        }
+        let bytes = delta.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !self.seen_open_brace {
+                match bytes[i] {
+                    b' ' | b'\t' | b'\r' | b'\n' => {
+                        i += 1;
+                    }
+                    b'{' => {
+                        self.seen_open_brace = true;
+                        self.brace_depth = 1;
+                        i += 1;
+                    }
+                    _ => {
+                        self.invalid = true;
+                        return;
+                    }
+                }
+            } else if self.in_string {
+                if self.escaped {
+                    self.escaped = false;
+                    i += 1;
+                    continue;
+                }
+                match memchr::memchr2(b'"', b'\\', &bytes[i..]) {
+                    Some(rel) => {
+                        let pos = i + rel;
+                        if bytes[pos] == b'\\' {
+                            self.escaped = true;
+                        } else {
+                            self.in_string = false;
+                        }
+                        i = pos + 1;
+                    }
+                    None => return,
+                }
+            } else if self.brace_depth == 0 {
+                match bytes[i] {
+                    b' ' | b'\t' | b'\r' | b'\n' => {
+                        i += 1;
+                    }
+                    _ => {
+                        self.invalid = true;
+                        return;
+                    }
+                }
+            } else {
+                match memchr::memchr3(b'"', b'{', b'}', &bytes[i..]) {
+                    Some(rel) => {
+                        let pos = i + rel;
+                        match bytes[pos] {
+                            b'"' => self.in_string = true,
+                            b'{' => self.brace_depth += 1,
+                            b'}' => self.brace_depth -= 1,
+                            _ => unreachable!(),
+                        }
+                        i = pos + 1;
+                    }
+                    None => return,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_candidate_complete_object(&self) -> bool {
+        !self.invalid && self.seen_open_brace && !self.in_string && self.brace_depth == 0
+    }
+}
+
 /// Incremental SSE parser wrapping [`framer::IncrementalFramer`] and the P4
 /// [`Accumulator`], emitting text, thinking/reasoning, and completed tool-call
 /// deltas as chunks arrive while producing the exact same finalized
@@ -194,6 +298,9 @@ impl StreamParser {
         };
         let mut accumulator = Accumulator::new(model, trace_id, translator);
         accumulator.max_tokens = max_tokens.unwrap_or(0);
+        if protocol == Protocol::Anthropic {
+            accumulator.anthropic_billing = Some(AnthropicBillingTracker::default());
+        }
         Self {
             framer: framer::IncrementalFramer::new(),
             accumulator,
@@ -203,6 +310,11 @@ impl StreamParser {
             emitted_thinking_len: 0,
             emitted_tool_slots: BTreeSet::new(),
         }
+    }
+
+    /// Provider-assigned response / message identifier captured during streaming.
+    pub fn response_id(&self) -> Option<&str> {
+        self.accumulator.response_id()
     }
 
     /// Accumulated assistant text decoded so far (useful on mid-stream cancel or drop).
@@ -215,6 +327,24 @@ impl StreamParser {
         &self.accumulator.thinking
     }
 
+    /// Observe trailing HTTP-200 bytes arriving after `FeedResult::Done` solely
+    /// to preserve billing integrity without buffering raw SSE bodies.
+    pub(crate) fn feed_trailing(&mut self, chunk: &[u8]) {
+        let Some(billing) = self.accumulator.anthropic_billing.as_mut() else {
+            return;
+        };
+        if self
+            .framer
+            .feed_bytes_each(chunk, |_| {
+                billing.invalidate();
+                Ok(())
+            })
+            .is_err()
+        {
+            billing.invalidate();
+        }
+    }
+
     /// Feed a newly arrived byte slice, emitting ready deltas immediately.
     pub fn feed(
         &mut self,
@@ -225,43 +355,126 @@ impl StreamParser {
             return Ok(FeedResult::Raised(raised.clone()));
         }
         if self.stopped {
+            self.feed_trailing(chunk);
             return Ok(FeedResult::Done);
         }
-        let frames = match self.framer.feed_bytes(chunk) {
-            Ok(frames) => frames,
-            Err(Stop::Raise(raised)) => {
+        let framer = &mut self.framer;
+        let accumulator = &mut self.accumulator;
+        let stopped = &mut self.stopped;
+        let raised = &mut self.raised;
+        let emitted_content_len = &mut self.emitted_content_len;
+        let emitted_thinking_len = &mut self.emitted_thinking_len;
+        let emitted_tool_slots = &mut self.emitted_tool_slots;
+
+        let flow = framer.feed_bytes_each(chunk, |frame| {
+            if *stopped {
+                if let Some(billing) = accumulator.anthropic_billing.as_mut() {
+                    billing.invalidate();
+                }
+                return Ok(());
+            }
+            match frame {
+                FrameRef::Issue => {
+                    accumulator.malformed += 1;
+                    if let Some(billing) = accumulator.anthropic_billing.as_mut() {
+                        billing.invalidate();
+                    }
+                    Ok(())
+                }
+                FrameRef::Event(data) => match accumulator.feed_payload(data) {
+                    Ok(stop) => {
+                        emit_ready_deltas_from(
+                            accumulator,
+                            emitted_content_len,
+                            emitted_thinking_len,
+                            emitted_tool_slots,
+                            on_delta,
+                        );
+                        if stop {
+                            *stopped = true;
+                        }
+                        Ok(())
+                    }
+                    Err(Stop::Raise(err)) => {
+                        *stopped = true;
+                        *raised = Some((*err).clone());
+                        Err(Stop::Raise(err))
+                    }
+                    Err(Stop::Unsupported(what)) => Err(Stop::Unsupported(what)),
+                },
+            }
+        });
+        match flow {
+            Ok(()) => {
+                if let Some(err) = &self.raised {
+                    Ok(FeedResult::Raised(err.clone()))
+                } else if self.stopped {
+                    Ok(FeedResult::Done)
+                } else {
+                    Ok(FeedResult::Continue)
+                }
+            }
+            Err(Stop::Raise(err)) => {
                 self.stopped = true;
-                self.raised = Some((*raised).clone());
-                return Ok(FeedResult::Raised(*raised));
+                self.raised = Some((*err).clone());
+                Ok(FeedResult::Raised(*err))
             }
             Err(Stop::Unsupported(what)) => {
-                return Err(Unsupported(format!("stream: {what}")).into());
+                if let Some(billing) = self.accumulator.anthropic_billing.as_mut() {
+                    billing.invalidate();
+                }
+                Err(Unsupported(format!("stream: {what}")).into())
             }
-        };
-        self.consume_frames(frames, on_delta)
+        }
     }
 
     /// Finalize at transport EOF, emitting any remaining deltas on a clean finish.
-    pub fn finish(mut self, on_delta: &mut dyn FnMut(IncrementalDelta)) -> Result<StreamOutcome> {
+    pub fn finish(self, on_delta: &mut dyn FnMut(IncrementalDelta)) -> Result<StreamOutcome> {
+        let (outcome, _) = self.finish_with_meta(on_delta)?;
+        Ok(outcome)
+    }
+
+    /// Finalize at transport EOF and return single-pass response/billing metadata.
+    pub(crate) fn finish_with_meta(
+        mut self,
+        on_delta: &mut dyn FnMut(IncrementalDelta),
+    ) -> Result<(StreamOutcome, StreamFinishMeta)> {
         if let Some(raised) = self.raised.take() {
-            return Ok(StreamOutcome::Raised(raised));
+            let meta = StreamFinishMeta {
+                response_id: self.accumulator.response_id().map(str::to_owned),
+                verified_anthropic_billing: None,
+            };
+            return Ok((StreamOutcome::Raised(raised), meta));
         }
-        let (tail_frames, truncated) = match std::mem::take(&mut self.framer).finish() {
-            Ok(done) => done,
-            Err(Stop::Raise(raised)) => return Ok(StreamOutcome::Raised(*raised)),
+        let truncated = match std::mem::take(&mut self.framer).finish_truncated() {
+            Ok(truncated) => truncated,
+            Err(Stop::Raise(raised)) => {
+                let meta = StreamFinishMeta {
+                    response_id: self.accumulator.response_id().map(str::to_owned),
+                    verified_anthropic_billing: None,
+                };
+                return Ok((StreamOutcome::Raised(*raised), meta));
+            }
             Err(Stop::Unsupported(what)) => {
                 return Err(Unsupported(format!("stream: {what}")).into());
             }
         };
-        if !self.stopped {
-            match self.consume_frames(tail_frames, on_delta)? {
-                FeedResult::Raised(raised) => return Ok(StreamOutcome::Raised(raised)),
-                FeedResult::Done | FeedResult::Continue => {}
+        if truncated {
+            if let Some(billing) = self.accumulator.anthropic_billing.as_mut() {
+                billing.invalidate();
+            }
+            if !self.stopped {
+                self.accumulator.malformed += 1;
             }
         }
-        if !self.stopped && truncated {
-            self.accumulator.malformed += 1;
-        }
+        let meta = StreamFinishMeta {
+            response_id: self.accumulator.response_id().map(str::to_owned),
+            verified_anthropic_billing: self
+                .accumulator
+                .anthropic_billing
+                .take()
+                .and_then(AnthropicBillingTracker::finalize),
+        };
         let ordered_slot_keys: Vec<usize> = self
             .accumulator
             .tool_calls
@@ -320,102 +533,103 @@ impl StreamParser {
                         }
                     }
                 }
-                Ok(StreamOutcome::Finished(Box::new(finished)))
+                Ok((StreamOutcome::Finished(Box::new(finished)), meta))
             }
-            Err(Stop::Raise(raised)) => Ok(StreamOutcome::Raised(*raised)),
+            Err(Stop::Raise(raised)) => Ok((StreamOutcome::Raised(*raised), meta)),
             Err(Stop::Unsupported(what)) => Err(Unsupported(format!("stream: {what}")).into()),
         }
     }
+}
 
-    fn consume_frames(
-        &mut self,
-        frames: Vec<Frame>,
-        on_delta: &mut dyn FnMut(IncrementalDelta),
-    ) -> Result<FeedResult> {
-        for frame in frames {
-            match frame {
-                Frame::Issue => self.accumulator.malformed += 1,
-                Frame::Event(data) => match self.accumulator.feed_payload(&data) {
-                    Ok(stop) => {
-                        self.emit_ready_deltas(on_delta);
-                        if stop {
-                            self.stopped = true;
-                            return Ok(FeedResult::Done);
-                        }
-                    }
-                    Err(Stop::Raise(raised)) => {
-                        self.stopped = true;
-                        self.raised = Some((*raised).clone());
-                        return Ok(FeedResult::Raised(*raised));
-                    }
-                    Err(Stop::Unsupported(what)) => {
-                        return Err(Unsupported(format!("stream: {what}")).into());
-                    }
-                },
-            }
-        }
-        Ok(FeedResult::Continue)
+fn emit_ready_deltas_from(
+    accumulator: &mut Accumulator,
+    emitted_content_len: &mut usize,
+    emitted_thinking_len: &mut usize,
+    emitted_tool_slots: &mut BTreeSet<usize>,
+    on_delta: &mut dyn FnMut(IncrementalDelta),
+) {
+    if accumulator.thinking.len() > *emitted_thinking_len {
+        let delta = accumulator.thinking[*emitted_thinking_len..].to_owned();
+        *emitted_thinking_len = accumulator.thinking.len();
+        on_delta(IncrementalDelta::Thinking(delta));
+    }
+    if accumulator.content.len() > *emitted_content_len {
+        let delta = accumulator.content[*emitted_content_len..].to_owned();
+        *emitted_content_len = accumulator.content.len();
+        on_delta(IncrementalDelta::Text(delta));
+    }
+    if accumulator.dirty_tool_slots.is_empty() && !accumulator.recheck_all_tool_slots {
+        return;
+    }
+    let recheck_all = accumulator.recheck_all_tool_slots;
+    accumulator.recheck_all_tool_slots = false;
+    let mut candidates = std::mem::take(&mut accumulator.dirty_tool_slots);
+    if recheck_all {
+        candidates.clear();
+        candidates.extend(
+            accumulator
+                .tool_calls
+                .keys()
+                .copied()
+                .filter(|idx| !emitted_tool_slots.contains(idx)),
+        );
+    } else if candidates.len() > 1 {
+        candidates.sort_unstable();
+        candidates.dedup();
     }
 
-    fn emit_ready_deltas(&mut self, on_delta: &mut dyn FnMut(IncrementalDelta)) {
-        if self.accumulator.thinking.len() > self.emitted_thinking_len {
-            let delta = self.accumulator.thinking[self.emitted_thinking_len..].to_owned();
-            self.emitted_thinking_len = self.accumulator.thinking.len();
-            on_delta(IncrementalDelta::Thinking(delta));
+    let max_slot = accumulator.tool_calls.keys().next_back().copied();
+    let saw_finish = accumulator.saw_finish_reason;
+    let mut ready: Vec<(usize, String, String, String)> = Vec::new();
+    for idx in candidates {
+        if emitted_tool_slots.contains(&idx) {
+            continue;
         }
-        if self.accumulator.content.len() > self.emitted_content_len {
-            let delta = self.accumulator.content[self.emitted_content_len..].to_owned();
-            self.emitted_content_len = self.accumulator.content.len();
-            on_delta(IncrementalDelta::Text(delta));
+        let Some(slot) = accumulator.tool_calls.get(&idx) else {
+            continue;
+        };
+        let name = slot_str(slot, "name");
+        if name.is_empty()
+            || INTERNAL_TOOL_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
         }
-        let max_slot = self.accumulator.tool_calls.keys().next_back().copied();
-        let saw_finish = self.accumulator.saw_finish_reason;
-        let ready: Vec<(usize, String, String, String)> = self
-            .accumulator
-            .tool_calls
-            .iter()
-            .filter_map(|(&idx, slot)| {
-                if self.emitted_tool_slots.contains(&idx) {
-                    return None;
-                }
-                let name = slot_str(slot, "name");
-                if name.is_empty()
-                    || INTERNAL_TOOL_PREFIXES
-                        .iter()
-                        .any(|prefix| name.starts_with(prefix))
-                {
-                    return None;
-                }
-                let raw_args = slot_str(slot, "arguments");
-                let closed_by_translator = self.accumulator.is_tool_slot_closed(idx);
-                let closed_by_next_or_finish =
-                    closed_by_translator || max_slot.is_some_and(|max| max > idx) || saw_finish;
-                let complete_json_object = !raw_args.is_empty()
-                    && serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object());
-                if !closed_by_next_or_finish && !complete_json_object {
-                    return None;
-                }
-                let arguments = if py::strip(raw_args).is_empty() {
-                    "{}".to_owned()
-                } else {
-                    raw_args.to_owned()
-                };
-                Some((
-                    idx,
-                    slot_str(slot, "id").to_owned(),
-                    name.to_owned(),
-                    arguments,
-                ))
-            })
-            .collect();
-        for (idx, id, name, arguments) in ready {
-            self.emitted_tool_slots.insert(idx);
-            on_delta(IncrementalDelta::ToolCall {
-                id,
-                name,
-                arguments,
-            });
+        let raw_args = slot_str(slot, "arguments");
+        let closed_by_next_or_finish = accumulator.is_tool_slot_closed(idx)
+            || max_slot.is_some_and(|max| max > idx)
+            || saw_finish;
+        if !closed_by_next_or_finish {
+            let candidate_complete = accumulator
+                .tool_arg_states
+                .get(&idx)
+                .is_some_and(ToolArgJsonState::is_candidate_complete_object);
+            if !candidate_complete
+                || !serde_json::from_str::<Value>(raw_args).is_ok_and(|value| value.is_object())
+            {
+                continue;
+            }
         }
+        let arguments = if py::strip(raw_args).is_empty() {
+            "{}".to_owned()
+        } else {
+            raw_args.to_owned()
+        };
+        ready.push((
+            idx,
+            slot_str(slot, "id").to_owned(),
+            name.to_owned(),
+            arguments,
+        ));
+    }
+    for (idx, id, name, arguments) in ready {
+        emitted_tool_slots.insert(idx);
+        on_delta(IncrementalDelta::ToolCall {
+            id,
+            name,
+            arguments,
+        });
     }
 }
 
@@ -469,6 +683,19 @@ fn set_function(slot: &mut Map<String, Value>, field: &str, value: String) {
     }
 }
 
+fn append_function_str(slot: &mut Map<String, Value>, field: &str, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+    if let Some(function) = slot.get_mut("function").and_then(Value::as_object_mut) {
+        if let Some(Value::String(existing)) = function.get_mut(field) {
+            existing.push_str(delta);
+        } else {
+            function.insert(field.into(), Value::String(delta.to_owned()));
+        }
+    }
+}
+
 /// `is_gateway_limit_response` for a tool-call-free body.
 fn is_gateway_limit_response(content: &str, finish_reason: Option<&str>) -> bool {
     if finish_reason != Some("stop") {
@@ -495,6 +722,9 @@ struct Accumulator {
     signature: String,
     redacted_thinking: String,
     tool_calls: BTreeMap<usize, Map<String, Value>>,
+    tool_arg_states: HashMap<usize, ToolArgJsonState>,
+    dirty_tool_slots: Vec<usize>,
+    recheck_all_tool_slots: bool,
     finish_reason: Option<String>,
     usage: Option<Map<String, Value>>,
     saw_done: bool,
@@ -507,6 +737,8 @@ struct Accumulator {
     malformed: u64,
     tc_unindexed_slot: Option<usize>,
     tc_index_map: HashMap<usize, usize>,
+    response_id: Option<String>,
+    anthropic_billing: Option<AnthropicBillingTracker>,
 }
 
 impl Accumulator {
@@ -522,6 +754,9 @@ impl Accumulator {
             signature: String::new(),
             redacted_thinking: String::new(),
             tool_calls: BTreeMap::new(),
+            tool_arg_states: HashMap::new(),
+            dirty_tool_slots: Vec::new(),
+            recheck_all_tool_slots: false,
             finish_reason: None,
             usage: None,
             saw_done: false,
@@ -534,24 +769,42 @@ impl Accumulator {
             malformed: 0,
             tc_unindexed_slot: None,
             tc_index_map: HashMap::new(),
+            response_id: None,
+            anthropic_billing: None,
+        }
+    }
+
+    fn response_id(&self) -> Option<&str> {
+        if let Some(id) = self.response_id.as_deref() {
+            return Some(id);
+        }
+        match &self.translator {
+            Translator::Chat => None,
+            Translator::Anthropic(t) => t.response_id.as_deref(),
+            Translator::Responses(t) => t.response_id.as_deref(),
+            Translator::Gemini(t) => t.response_id.as_deref(),
         }
     }
 
     /// `SSEByteStream.feed` + `finalize`, then `SSEAccumulator.finalize`.
     fn run(&mut self, body: &[u8]) -> Flow<Finished> {
-        let (frames, truncated) = framer::frame(body)?;
+        let mut framer = framer::IncrementalFramer::new();
         let mut stopped = false;
-        for frame in frames {
+        framer.feed_bytes_each(body, |frame| {
+            if stopped {
+                return Ok(());
+            }
             match frame {
-                Frame::Issue => self.malformed += 1,
-                Frame::Event(data) => {
-                    if self.feed_payload(&data)? {
+                FrameRef::Issue => self.malformed += 1,
+                FrameRef::Event(data) => {
+                    if self.feed_payload(data)? {
                         stopped = true;
-                        break;
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
+        let truncated = framer.finish_truncated()?;
         if !stopped && truncated {
             self.malformed += 1;
         }
@@ -560,13 +813,22 @@ impl Accumulator {
 
     fn feed_payload(&mut self, data: &str) -> Flow<bool> {
         if self.protocol_mismatch_stop {
+            if let Some(billing) = self.anthropic_billing.as_mut() {
+                billing.invalidate();
+            }
             return Ok(true);
         }
         if data == "[DONE]" {
+            if let Some(billing) = self.anthropic_billing.as_mut() {
+                billing.invalidate();
+            }
             self.saw_done = true;
             return Ok(true);
         }
         if py::strip(data).is_empty() {
+            if let Some(billing) = self.anthropic_billing.as_mut() {
+                billing.invalidate();
+            }
             return Ok(false);
         }
         self.chunk_count += 1;
@@ -590,6 +852,15 @@ impl Accumulator {
         };
         self.consecutive_parse_errors = 0;
         if let Some(object) = chunk.as_object() {
+            if self.response_id.is_none() {
+                if let Some(id) = object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    self.response_id = Some(id.to_owned());
+                }
+            }
             let foreign = !object.contains_key("choices")
                 && matches!(object.get("error"), None | Some(Value::Null))
                 && object
@@ -610,13 +881,22 @@ impl Accumulator {
 
     fn feed_translated(&mut self, data: &str) -> Flow<bool> {
         let Some(event) = py::loads(data)? else {
+            if let Some(billing) = self.anthropic_billing.as_mut() {
+                billing.invalidate();
+            }
             self.malformed += 1;
             return Ok(false);
         };
         let Some(event) = event.as_object() else {
+            if let Some(billing) = self.anthropic_billing.as_mut() {
+                billing.invalidate();
+            }
             self.malformed += 1;
             return Ok(false);
         };
+        if let Some(billing) = self.anthropic_billing.as_mut() {
+            billing.observe_event(event);
+        }
         let items = match &mut self.translator {
             Translator::Anthropic(translator) => translator.translate(event)?,
             Translator::Responses(translator) => translator.translate(event)?,
@@ -630,9 +910,56 @@ impl Accumulator {
                     return Ok(true);
                 }
                 Translated::Chunk(chunk) => self.process_chunk(&chunk)?,
+                Translated::TextDelta(text) => {
+                    if !text.is_empty() {
+                        if self.mm_mode {
+                            self.feed_minimax(&text);
+                        } else {
+                            self.content.push_str(&text);
+                        }
+                    }
+                }
+                Translated::ThinkingDelta(text) => {
+                    if !text.is_empty() {
+                        self.thinking.push_str(&text);
+                    }
+                }
+                Translated::SignatureDelta(sig) => {
+                    if !sig.is_empty() {
+                        self.signature.push_str(&sig);
+                    }
+                }
+                Translated::ToolArgDelta { index, arguments } => {
+                    self.tool_arg_delta_fast(index, &arguments);
+                }
+                Translated::BlockClosed(upstream_idx) => {
+                    let mapped = self
+                        .tc_index_map
+                        .get(&upstream_idx)
+                        .copied()
+                        .unwrap_or(upstream_idx);
+                    self.dirty_tool_slots.push(mapped);
+                }
             }
         }
         Ok(false)
+    }
+
+    fn tool_arg_delta_fast(&mut self, upstream: usize, arguments: &str) {
+        let idx = self
+            .tc_index_map
+            .get(&upstream)
+            .copied()
+            .unwrap_or(upstream);
+        let inserted = !self.tool_calls.contains_key(&idx);
+        if inserted {
+            self.tool_calls.insert(idx, new_slot("", ""));
+            self.recheck_all_tool_slots = true;
+        }
+        let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
+        append_function_str(slot, "arguments", arguments);
+        self.tool_arg_states.entry(idx).or_default().feed(arguments);
+        self.dirty_tool_slots.push(idx);
     }
 
     fn process_chunk(&mut self, chunk: &Value) -> Flow<()> {
@@ -686,7 +1013,10 @@ impl Accumulator {
             match finish {
                 Value::String(finish) => {
                     self.finish_reason = Some(finish.clone());
-                    self.saw_finish_reason = true;
+                    if !self.saw_finish_reason {
+                        self.saw_finish_reason = true;
+                        self.recheck_all_tool_slots = true;
+                    }
                 }
                 _ => self.malformed += 1,
             }
@@ -701,13 +1031,13 @@ impl Accumulator {
     }
 
     fn handle_delta(&mut self, delta: &Map<String, Value>) -> Flow<()> {
-        let mut reasoning = String::new();
+        let mut reasoning_ref: Option<&str> = None;
         for key in ["thinking", "reasoning_content", "reasoning"] {
             match delta.get(key) {
                 None | Some(Value::Null) => continue,
                 Some(Value::String(text)) => {
                     if !text.is_empty() {
-                        reasoning = text.clone();
+                        reasoning_ref = Some(text.as_str());
                         break;
                     }
                 }
@@ -715,16 +1045,20 @@ impl Accumulator {
             }
         }
         let role_thinking = delta.get("role").and_then(Value::as_str) == Some("thinking");
-        if reasoning.is_empty() && role_thinking {
+        if reasoning_ref.is_none() && role_thinking {
             match delta.get("content") {
                 None | Some(Value::Null) => {}
-                Some(Value::String(text)) => reasoning = text.clone(),
+                Some(Value::String(text)) if !text.is_empty() => {
+                    reasoning_ref = Some(text.as_str());
+                }
+                Some(Value::String(_)) => {}
                 Some(_) => self.malformed += 1,
             }
         }
+        let mut reasoning_owned = String::new();
         match delta.get("reasoning_details") {
             Some(Value::Array(details)) => {
-                if reasoning.is_empty() {
+                if reasoning_ref.is_none() {
                     for detail in details {
                         let Some(detail) = detail.as_object() else {
                             self.malformed += 1;
@@ -736,7 +1070,7 @@ impl Accumulator {
                             .or_else(|| detail.get("text"));
                         match text {
                             None | Some(Value::Null) => {}
-                            Some(Value::String(text)) => reasoning.push_str(text),
+                            Some(Value::String(text)) => reasoning_owned.push_str(text),
                             Some(_) => self.malformed += 1,
                         }
                     }
@@ -752,8 +1086,10 @@ impl Accumulator {
             None | Some(Value::Null) => {}
             Some(_) => self.malformed += 1,
         }
-        if !reasoning.is_empty() {
-            self.thinking.push_str(&reasoning);
+        if let Some(reasoning) = reasoning_ref {
+            self.thinking.push_str(reasoning);
+        } else if !reasoning_owned.is_empty() {
+            self.thinking.push_str(&reasoning_owned);
         }
         match delta.get("thinking_signature").filter(|v| truthy(Some(v))) {
             None => {}
@@ -798,16 +1134,16 @@ impl Accumulator {
             self.malformed += 1;
             return Ok(());
         };
-        let incoming_id = match call.get("id") {
-            None | Some(Value::Null) => String::new(),
+        let incoming_id: &str = match call.get("id") {
+            None | Some(Value::Null) => "",
             Some(Value::String(id)) if py::char_len(id) > MAX_TOOL_CALL_ID_CHARS => {
                 self.malformed += 1;
-                String::new()
+                ""
             }
-            Some(Value::String(id)) => id.clone(),
+            Some(Value::String(id)) => id.as_str(),
             Some(_) => {
                 self.malformed += 1;
-                String::new()
+                ""
             }
         };
         let empty = Map::new();
@@ -823,17 +1159,17 @@ impl Accumulator {
         if caller.is_some_and(|c| !c.is_null() && !c.is_object()) {
             self.malformed += 1;
         }
-        let name = match function.get("name") {
-            None | Some(Value::Null) => String::new(),
-            Some(Value::String(name)) => name.clone(),
+        let name: &str = match function.get("name") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(name)) => name.as_str(),
             Some(_) => {
                 self.malformed += 1;
-                String::new()
+                ""
             }
         };
-        let arguments = match function.get("arguments") {
+        let arguments: Option<&str> = match function.get("arguments") {
             None | Some(Value::Null) => None,
-            Some(Value::String(arguments)) => Some(arguments.clone()),
+            Some(Value::String(arguments)) => Some(arguments.as_str()),
             Some(_) => {
                 self.malformed += 1;
                 None
@@ -903,9 +1239,10 @@ impl Accumulator {
                 idx
             }
         };
-        self.tool_calls
-            .entry(idx)
-            .or_insert_with(|| new_slot("", ""));
+        if !self.tool_calls.contains_key(&idx) {
+            self.tool_calls.insert(idx, new_slot("", ""));
+            self.recheck_all_tool_slots = true;
+        }
         let mut slot_id_before = slot_str(&self.tool_calls[&idx], "id").to_owned();
         let next_slot = |calls: &BTreeMap<usize, Map<String, Value>>| {
             calls.keys().next_back().map_or(0, |last| last + 1)
@@ -916,7 +1253,8 @@ impl Accumulator {
             if let Some(upstream) = upstream {
                 self.tc_index_map.insert(upstream, idx);
             }
-            self.tool_calls.insert(idx, new_slot(&incoming_id, ""));
+            self.tool_calls.insert(idx, new_slot(incoming_id, ""));
+            self.recheck_all_tool_slots = true;
             slot_id_before.clear();
         } else if !incoming_id.is_empty() {
             self.tool_calls
@@ -942,21 +1280,18 @@ impl Accumulator {
                 set_function(
                     self.tool_calls.get_mut(&idx).expect("slot exists"),
                     "name",
-                    name,
+                    name.to_owned(),
                 );
             } else if previous == name && !new_id {
                 let accumulated = slot_str(&self.tool_calls[&idx], "arguments");
-                if arguments
-                    .as_deref()
-                    .is_some_and(|args| !args.is_empty() && args == accumulated)
-                {
+                if arguments.is_some_and(|args| !args.is_empty() && args == accumulated) {
                     ignore_reissued_arguments = true;
                 }
-            } else if !new_id && self.is_name_fragment(&incoming_id, idx) {
+            } else if !new_id && self.is_name_fragment(incoming_id, idx) {
                 set_function(
                     self.tool_calls.get_mut(&idx).expect("slot exists"),
                     "name",
-                    previous + &name,
+                    previous + name,
                 );
             } else {
                 let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
@@ -970,7 +1305,7 @@ impl Accumulator {
                 if let Some(upstream) = upstream {
                     self.tc_index_map.insert(upstream, idx);
                 }
-                let mut fresh = new_slot(&incoming_id, &name);
+                let mut fresh = new_slot(incoming_id, name);
                 if let Some(extra) = extra_content {
                     fresh.insert("extra_content".into(), extra.clone());
                 }
@@ -978,13 +1313,15 @@ impl Accumulator {
                     fresh.insert("caller".into(), caller.clone());
                 }
                 self.tool_calls.insert(idx, fresh);
+                self.recheck_all_tool_slots = true;
             }
         }
         if let Some(arguments) = arguments.filter(|_| !ignore_reissued_arguments) {
             let slot = self.tool_calls.get_mut(&idx).expect("slot exists");
-            let joined = format!("{}{arguments}", slot_str(slot, "arguments"));
-            set_function(slot, "arguments", joined);
+            append_function_str(slot, "arguments", arguments);
+            self.tool_arg_states.entry(idx).or_default().feed(arguments);
         }
+        self.dirty_tool_slots.push(idx);
         Ok(())
     }
 

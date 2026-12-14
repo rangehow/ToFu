@@ -371,47 +371,141 @@ fn default_toolchain_tmp_roots(extra_env: &BTreeMap<String, String>) -> Vec<Stri
     roots
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ToolchainCacheKey {
+    canonical_path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+    tmp_roots: Vec<String>,
+}
+
+fn cached_toolchain_registry(
+    project_root: &Path,
+    tmp_roots: &[String],
+) -> Result<Option<Arc<serde_json::Map<String, Value>>>, String> {
+    static CACHE: OnceLock<
+        Mutex<std::collections::HashMap<ToolchainCacheKey, Arc<serde_json::Map<String, Value>>>>,
+    > = OnceLock::new();
+
+    let root_str = project_root.to_string_lossy();
+    if root_str.is_empty() {
+        return Ok(None);
+    }
+    let registry_path = project_root.join(tofu_project::toolchains_core::REGISTRY_FILENAME);
+    let meta = match std::fs::metadata(&registry_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "Error starting command: {}: cannot be read ({err})",
+                registry_path.display()
+            ));
+        }
+    };
+    let canonical_path =
+        std::fs::canonicalize(&registry_path).unwrap_or_else(|_| registry_path.clone());
+    let key = ToolchainCacheKey {
+        canonical_path,
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+        tmp_roots: tmp_roots.to_vec(),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(Some(hit));
+    }
+    let parsed = tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots)
+        .map_err(|err| format!("Error starting command: {err}"))?;
+    let Some(Value::Object(map)) = parsed else {
+        return Ok(None);
+    };
+    let entry = Arc::new(map);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, Arc::clone(&entry));
+    Ok(Some(entry))
+}
+
 /// Load and apply `tofu.toolchains.json` from `project_root` into `extra_env`,
-/// returning any comma-separated missing toolchain names for exit-127 notices.
+/// caching the validated registry in-process keyed by exact
+/// `(canonical_path, mtime, len, tmp_roots)` witness while checking each
+/// toolchain location directory dynamically per invocation.
 pub(crate) fn apply_project_toolchains_with_tmp_roots(
     project_root: &Path,
     extra_env: &mut BTreeMap<String, String>,
     tmp_roots: &[String],
 ) -> Result<Option<String>, String> {
-    let root_str = project_root.to_string_lossy();
-    let registry = tofu_project::toolchains_core::load_registry(Some(root_str.as_ref()), tmp_roots)
-        .map_err(|err| format!("Error starting command: {err}"))?;
-    if registry.is_none() {
+    let Some(reg) = cached_toolchain_registry(project_root, tmp_roots)? else {
+        return Ok(None);
+    };
+    if reg.is_empty() {
         return Ok(None);
     }
     let inherited_path = extra_env
         .get("PATH")
         .cloned()
         .or_else(|| std::env::var("PATH").ok());
-    let applied = tofu_project::toolchains_core::apply_project_toolchains(
-        inherited_path.as_deref(),
-        DEFAULT_TOOLCHAIN_PATH,
-        Some(root_str.as_ref()),
-        tmp_roots,
-    )
-    .map_err(|err| format!("Error starting command: {err}"))?;
-    let Some(applied) = applied else {
-        return Ok(None);
-    };
-    let mut missing_names: Option<String> = None;
-    if let Some(updates) = applied.get("env_updates").and_then(Value::as_object) {
-        for (k, v) in updates {
-            if let Some(s) = v.as_str() {
-                if k == "TOFU_TOOLCHAINS_MISSING" && !s.is_empty() {
-                    missing_names = Some(s.to_owned());
+    let mut prepend: Vec<String> = Vec::new();
+    let mut append: Vec<String> = Vec::new();
+    let mut applied: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for (name, spec_val) in reg.iter() {
+        let loc = spec_val["location"].as_str().unwrap_or("");
+        if !Path::new(loc).is_dir() {
+            missing.push(name.clone());
+            continue;
+        }
+        applied.push(name.clone());
+        if let Some(arr) = spec_val["path"].as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    prepend.push(tofu_project::shlex_compat::posix_join(loc, s));
                 }
-                extra_env.insert(k.clone(), s.to_owned());
+            }
+        }
+        if let Some(arr) = spec_val["path_append"].as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    append.push(tofu_project::shlex_compat::posix_join(loc, s));
+                }
+            }
+        }
+        if let Some(env_obj) = spec_val["env"].as_object() {
+            for (k, v) in env_obj {
+                if let Some(s) = v.as_str() {
+                    extra_env.insert(k.clone(), s.to_owned());
+                }
             }
         }
     }
-    if applied.get("remove_missing").and_then(Value::as_bool) == Some(true) {
-        extra_env.remove("TOFU_TOOLCHAINS_MISSING");
+    let existing = inherited_path.as_deref().unwrap_or(DEFAULT_TOOLCHAIN_PATH);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut combined: Vec<String> = Vec::new();
+    for item in prepend
+        .into_iter()
+        .chain(existing.split(':').map(str::to_owned))
+        .chain(append)
+    {
+        if seen.insert(item.clone()) {
+            combined.push(item);
+        }
     }
+    extra_env.insert("PATH".to_owned(), combined.join(":"));
+    extra_env.insert("TOFU_TOOLCHAINS".to_owned(), applied.join(","));
+    let missing_names = if missing.is_empty() {
+        extra_env.remove("TOFU_TOOLCHAINS_MISSING");
+        None
+    } else {
+        let joined = missing.join(",");
+        extra_env.insert("TOFU_TOOLCHAINS_MISSING".to_owned(), joined.clone());
+        Some(joined)
+    };
     Ok(missing_names)
 }
 
@@ -749,12 +843,88 @@ impl HandoffState {
 }
 
 #[derive(Default)]
+struct WakeState {
+    exited: Option<std::io::Result<std::process::ExitStatus>>,
+    pipes_closed: u8,
+    seq: u64,
+}
+
+/// Zero-unsafe event-driven wakeup hub shared by child exit waiter, pipe EOF
+/// drainers, cancel/interrupt tokens, background handoff requests, and stdin
+/// responses so foreground commands wait with 0 ms polling floor.
+#[derive(Default)]
+struct ForegroundWake {
+    state: Mutex<WakeState>,
+    cv: Condvar,
+}
+
+impl ForegroundWake {
+    fn notify(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.seq = guard.seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn notify_pipe_closed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pipes_closed = guard.pipes_closed.saturating_add(1);
+        guard.seq = guard.seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn record_exit(&self, result: std::io::Result<std::process::ExitStatus>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exited = Some(result);
+        guard.seq = guard.seq.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn snapshot_seq(&self) -> (u64, u8) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.seq, guard.pipes_closed)
+    }
+
+    fn wait_change(&self, seen_seq: u64, max_wait: Option<Duration>) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.seq != seen_seq {
+            return;
+        }
+        match max_wait {
+            Some(dur) if dur.is_zero() => {}
+            Some(dur) => {
+                let _ = self
+                    .cv
+                    .wait_timeout(guard, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            None => {
+                drop(self.cv.wait(guard).unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+
+    fn take_exit(&self) -> Option<std::io::Result<std::process::ExitStatus>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.exited.take()
+    }
+}
+
+#[derive(Default)]
 struct CommandHandoff {
     state: Mutex<HandoffState>,
     changed: Condvar,
+    wake: Option<Arc<ForegroundWake>>,
 }
 
 impl CommandHandoff {
+    fn with_wake(wake: Arc<ForegroundWake>) -> Self {
+        Self {
+            state: Mutex::new(HandoffState::default()),
+            changed: Condvar::new(),
+            wake: Some(wake),
+        }
+    }
+
     fn request(&self, deadline: Instant) -> Option<String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed || Instant::now() >= deadline {
@@ -765,6 +935,9 @@ impl CommandHandoff {
                 .requested_until
                 .map_or(deadline, |old| old.max(deadline)),
         );
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
         loop {
             if state.completed.is_some() || state.closed || Instant::now() >= deadline {
                 return state
@@ -947,6 +1120,7 @@ pub(super) struct CommandInputEvents<'a> {
 fn spawn_pipe_drainer<R: Read + Send + 'static>(
     mut reader: R,
     preview: Option<Arc<Mutex<String>>>,
+    on_eof: Option<Arc<ForegroundWake>>,
 ) -> JoinHandle<String> {
     thread::spawn(move || {
         let mut captured = Vec::new();
@@ -973,6 +1147,9 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
+        }
+        if let Some(wake) = on_eof {
+            wake.notify_pipe_closed();
         }
         let mut text = String::from_utf8_lossy(&captured).into_owned();
         if truncated {
@@ -1609,30 +1786,42 @@ fn execute_prepared_command_with_background(
 
     let spawned_at = Instant::now();
     let pid = child.id();
+    let wake = Arc::new(ForegroundWake::default());
+    let pipe_eof_wake = background.is_none().then(|| Arc::clone(&wake));
+    let mut pipes_expected: u8 = 0;
     let stdout_preview = stdout_prompt.clone();
     let stderr_preview = stderr_prompt.clone();
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_pipe_drainer(pipe, stdout_preview));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_pipe_drainer(pipe, stderr_preview));
+    let stdout_handle = child.stdout.take().map(|pipe| {
+        pipes_expected += 1;
+        spawn_pipe_drainer(pipe, stdout_preview, pipe_eof_wake.clone())
+    });
+    let stderr_handle = child.stderr.take().map(|pipe| {
+        pipes_expected += 1;
+        spawn_pipe_drainer(pipe, stderr_preview, pipe_eof_wake)
+    });
     if let Some(delivery) = background {
         return delivery.track(spec, cancel, child, stdout_handle, stderr_handle, services);
     }
     let _fg_record_guard =
         data_root.and_then(|root| ForegroundCommandRecordGuard::acquire(root, spec, pid));
     #[cfg(target_os = "linux")]
-    let mut input = child
-        .stdin
-        .take()
-        .and_then(|pipe| super::command_stdin::CommandInput::start(pipe, pid).ok());
+    let mut input = child.stdin.take().and_then(|pipe| {
+        let stdin_wake = Arc::clone(&wake);
+        super::command_stdin::CommandInput::start(
+            pipe,
+            pid,
+            Arc::new(move || stdin_wake.notify()),
+        )
+        .ok()
+    });
 
     let interrupt = CancelToken::new();
+    let _interrupt_guard = {
+        let wake_on_interrupt = Arc::clone(&wake);
+        interrupt.on_cancel(move || wake_on_interrupt.notify())
+    };
     let handoff = spec.registry.as_ref().map(|registry| {
-        let handoff = Arc::new(CommandHandoff::default());
+        let handoff = Arc::new(CommandHandoff::with_wake(Arc::clone(&wake)));
         let request = Arc::clone(&handoff);
         registry.register_foreground_command(
             &spec.task_id,
@@ -1648,15 +1837,20 @@ fn execute_prepared_command_with_background(
     let pgid = pid as libc::pid_t;
     #[cfg(unix)]
     let foreground_signal = Arc::new(Mutex::new(true));
-    #[cfg(unix)]
     let _cancel_guard = {
+        #[cfg(unix)]
         let foreground_signal = Arc::clone(&foreground_signal);
+        let wake_on_cancel = Arc::clone(&wake);
         cancel.on_cancel(move || {
-            let enabled = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
-            if *enabled && pgid > 0 {
-                // SAFETY: immediate SIGTERM to the isolated process group on cancel.
-                unsafe { libc::kill(-pgid, libc::SIGTERM) };
+            #[cfg(unix)]
+            {
+                let enabled = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
+                if *enabled && pgid > 0 {
+                    // SAFETY: immediate SIGTERM to the isolated process group on cancel.
+                    unsafe { libc::kill(-pgid, libc::SIGTERM) };
+                }
             }
+            wake_on_cancel.notify();
         })
     };
 
@@ -1677,70 +1871,179 @@ fn execute_prepared_command_with_background(
     let mut cancelled = false;
     let final_status: Option<std::process::ExitStatus>;
 
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if cancel.is_cancelled() || interrupt.is_cancelled() {
-                    cancelled = true;
-                    #[cfg(unix)]
-                    if pgid > 0 {
-                        // SAFETY: ensure no background grandchild survives in the cancelled
-                        // isolated process group when the leader exits immediately on SIGTERM.
-                        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    // Case A: no background-handoff owner (`spec.registry.is_none()`). Move `child`
+    // into a blocking `child.wait()` waiter thread signaling `wake`'s Condvar:
+    // 0 ms polling floor, 0 idle wakeups/sec, immediate kernel SIGCHLD delivery.
+    if handoff.is_none() {
+        let wait_wake = Arc::clone(&wake);
+        let waiter = thread::spawn(move || {
+            let res = child.wait();
+            wait_wake.record_exit(res);
+        });
+        let mut wait_failed: Option<std::io::Error> = None;
+        let mut resolved_status: Option<std::process::ExitStatus> = None;
+        loop {
+            let (seen_seq, _) = wake.snapshot_seq();
+            if let Some(res) = wake.take_exit() {
+                match res {
+                    Ok(status) => {
+                        if cancel.is_cancelled() || interrupt.is_cancelled() {
+                            cancelled = true;
+                            #[cfg(unix)]
+                            if pgid > 0 {
+                                signal_process_group(pgid, libc::SIGKILL);
+                            }
+                        }
+                        resolved_status = Some(status);
+                    }
+                    Err(err) => {
+                        wait_failed = Some(err);
                     }
                 }
-                final_status = Some(status);
                 break;
             }
-            Ok(None) => {}
-            Err(err) => {
-                #[cfg(target_os = "linux")]
-                drop(input.take());
-                if let Some(handoff) = &handoff {
-                    handoff.close();
+            let now = Instant::now();
+            let hit_cancel = cancel.is_cancelled() || interrupt.is_cancelled();
+            let hit_timeout = deadline.is_some_and(|limit| now >= limit);
+            if hit_cancel || hit_timeout {
+                if hit_cancel {
+                    cancelled = true;
+                } else {
+                    timed_out = true;
                 }
-                if let Some(ref reg) = spec.registry {
-                    reg.clear_foreground_command(&spec.task_id, pid);
+                #[cfg(unix)]
+                {
+                    signal_process_group(pgid, libc::SIGTERM);
+                    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+                    loop {
+                        let (grace_seq, _) = wake.snapshot_seq();
+                        if let Some(res) = wake.take_exit() {
+                            signal_process_group(pgid, libc::SIGKILL);
+                            resolved_status = res.ok();
+                            break;
+                        }
+                        let rem = grace_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            signal_process_group(pgid, libc::SIGKILL);
+                            loop {
+                                let (kill_seq, _) = wake.snapshot_seq();
+                                if let Some(res) = wake.take_exit() {
+                                    resolved_status = res.ok();
+                                    break;
+                                }
+                                wake.wait_change(kill_seq, None);
+                            }
+                            break;
+                        }
+                        wake.wait_change(grace_seq, Some(rem));
+                    }
                 }
-                drop(services.take());
-                let stdout = stdout_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                let stderr = stderr_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                return CommandOutcome {
-                    exit_code: None,
-                    signal: None,
-                    timed_out: false,
-                    cancelled: cancel.is_cancelled(),
-                    backgrounded: false,
-                    background_command_id: None,
-                    error_kind: Some("wait_failed".to_owned()),
-                    stdout,
-                    stderr: format!("{stderr}\nError waiting on command: {err}"),
-                    pid: Some(pid),
-                };
+                #[cfg(not(unix))]
+                {
+                    loop {
+                        let (kill_seq, _) = wake.snapshot_seq();
+                        if let Some(res) = wake.take_exit() {
+                            resolved_status = res.ok();
+                            break;
+                        }
+                        wake.wait_change(kill_seq, None);
+                    }
+                }
+                break;
             }
+            let max_wait = deadline.map(|limit| limit.saturating_duration_since(now));
+            wake.wait_change(seen_seq, max_wait);
         }
-
-        if cancel.is_cancelled() || interrupt.is_cancelled() {
-            cancelled = true;
-            #[cfg(unix)]
-            {
-                final_status = reap_process_group(&mut child, pgid).ok();
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = child.kill();
-                final_status = child.wait().ok();
-            }
-            break;
+        let _ = waiter.join();
+        if let Some(err) = wait_failed {
+            #[cfg(target_os = "linux")]
+            drop(input.take());
+            drop(services.take());
+            let stdout = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return CommandOutcome {
+                exit_code: None,
+                signal: None,
+                timed_out: false,
+                cancelled: cancel.is_cancelled(),
+                backgrounded: false,
+                background_command_id: None,
+                error_kind: Some("wait_failed".to_owned()),
+                stdout,
+                stderr: format!("{stderr}\nError waiting on command: {err}"),
+                pid: Some(pid),
+            };
         }
+        final_status = resolved_status;
+    } else {
+        // Case B: interactive foreground turn with `CommandHandoff` (may transfer
+        // `child` into `BackgroundCommandHandle`). Event-driven via `ForegroundWake`:
+        // pipe EOF, cancel, interrupt, handoff request, stdin reply, and lazy probe
+        // results all wake `wake.cv` immediately without a 10 ms polling floor.
+        #[cfg(target_os = "linux")]
+        let mut stdin_probe_armed = false;
+        loop {
+            let (seen_seq, pipes_closed) = wake.snapshot_seq();
+            let mut try_status = child.try_wait();
+            if matches!(try_status, Ok(None)) && pipes_expected > 0 && pipes_closed >= pipes_expected
+            {
+                // Close tiny kernel window between child closing stdout/stderr in
+                // `do_exit()` and becoming waitable by `waitpid(WNOHANG)`.
+                thread::yield_now();
+                try_status = child.try_wait();
+            }
+            match try_status {
+                Ok(Some(status)) => {
+                    if cancel.is_cancelled() || interrupt.is_cancelled() {
+                        cancelled = true;
+                        #[cfg(unix)]
+                        if pgid > 0 {
+                            // SAFETY: ensure no background grandchild survives in the cancelled
+                            // isolated process group when the leader exits immediately on SIGTERM.
+                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        }
+                    }
+                    final_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    #[cfg(target_os = "linux")]
+                    drop(input.take());
+                    if let Some(handoff) = &handoff {
+                        handoff.close();
+                    }
+                    if let Some(ref reg) = spec.registry {
+                        reg.clear_foreground_command(&spec.task_id, pid);
+                    }
+                    drop(services.take());
+                    let stdout = stdout_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let stderr = stderr_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    return CommandOutcome {
+                        exit_code: None,
+                        signal: None,
+                        timed_out: false,
+                        cancelled: cancel.is_cancelled(),
+                        backgrounded: false,
+                        background_command_id: None,
+                        error_kind: Some("wait_failed".to_owned()),
+                        stdout,
+                        stderr: format!("{stderr}\nError waiting on command: {err}"),
+                        pid: Some(pid),
+                    };
+                }
+            }
 
-        if let Some(limit) = deadline {
-            if Instant::now() >= limit {
-                timed_out = true;
+            if cancel.is_cancelled() || interrupt.is_cancelled() {
+                cancelled = true;
                 #[cfg(unix)]
                 {
                     final_status = reap_process_group(&mut child, pgid).ok();
@@ -1752,151 +2055,210 @@ fn execute_prepared_command_with_background(
                 }
                 break;
             }
-        }
 
-        #[cfg(target_os = "linux")]
-        if let (Some((operation_id, publish)), Some(registry), Some(command_input)) =
-            (&events, &spec.registry, &mut input)
-        {
-            let send_event = |kind, mut fields: Value| {
-                if kind == "stdin_request" {
-                    let stdout = stdout_prompt
-                        .as_ref()
-                        .expect("stdout preview")
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let stderr = stderr_prompt
-                        .as_ref()
-                        .expect("stderr preview")
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let preview = format!("{stdout}{stderr}");
-                    let mut lines: Vec<_> = preview.trim_end().lines().rev().take(5).collect();
-                    lines.reverse();
-                    fields["prompt"] = json!(lines.join("\n"));
-                    fields["command"] = json!(crate::pyjson::py_prefix(
-                        &spec.command,
-                        crate::engine::session::ARGUMENT_PREVIEW_CHARS
-                    ));
-                }
-                publish(kind, fields)
-            };
-            let mut stream = CommandInputEvents {
-                registry: &registry.command_stdin,
-                owner: spec.owner_user_id,
-                operation_id,
-                publish: &send_event,
-            };
-            if !command_input.tick(&mut stream, cancel, &interrupt) {
-                input = None;
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if input.as_ref().is_some_and(|cmd| cmd.is_waiting()) {
-            thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
-            continue;
-        }
-
-        if let (Some(registry), Some(handoff)) = (&spec.registry, &handoff) {
-            let state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            let automatic = automatic_handoff_due(auto_handoff_from, now);
-            if automatic || state.is_pending_at(now) {
-                if automatic {
-                    auto_handoff_from = None;
-                }
-                // The foreground process and abort hook remain active during staging.
-                drop(state);
-                #[cfg(target_os = "linux")]
-                let prepared = registry
-                    .active_handoff_delivery(spec.owner_user_id, &spec.task_id)
-                    .map(|delivery| delivery.prepare_handoff(&spec.command, pid, deadline))
-                    .transpose();
-                #[cfg(not(target_os = "linux"))]
-                let prepared: std::io::Result<
-                    Option<super::command_background::Completion>,
-                > = Ok(None);
-                let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
-                let mut completion = match prepared {
-                    Ok(completion) => completion,
-                    Err(error) => {
-                        eprintln!("background handoff could not stage the command ({error})");
-                        state.closed = true;
-                        handoff.changed.notify_all();
-                        continue;
-                    }
-                };
-                let automatic = automatic && completion.is_some();
-                if (!automatic && !state.is_pending_at(Instant::now()))
-                    || !child.try_wait().is_ok_and(|status| status.is_none())
-                {
-                    continue;
-                }
-                // Serialize detachment with the Turn's process-group signal hook.
-                #[cfg(unix)]
-                let mut foreground = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
-                let transfer_deadline = if automatic {
-                    deadline
-                } else {
-                    let requested_until = state.requested_until.expect("pending handoff deadline");
-                    Some(deadline.map_or(requested_until, |limit| limit.min(requested_until)))
-                };
-                if let Some((claimed_at, conversation_id, stop_scope)) = registry
-                    .claim_background_command(
-                        spec.owner_user_id,
-                        &spec.task_id,
-                        pid,
-                        transfer_deadline,
-                    )
-                {
+            if let Some(limit) = deadline {
+                if now >= limit {
+                    timed_out = true;
                     #[cfg(unix)]
                     {
-                        *foreground = false;
+                        final_status = reap_process_group(&mut child, pgid).ok();
                     }
-                    let bg_id = if let Some(completion) = completion.as_mut() {
-                        completion.accept_handoff();
-                        completion.command_id().to_owned()
-                    } else {
-                        format!("bg-{pid}-{}", spec.tool_call_id)
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
+                        final_status = child.wait().ok();
+                    }
+                    break;
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            if stdin_probe_armed {
+                if let (Some((operation_id, publish)), Some(registry), Some(command_input)) =
+                    (&events, &spec.registry, &mut input)
+                {
+                    let send_event = |kind, mut fields: Value| {
+                        if kind == "stdin_request" {
+                            let stdout = stdout_prompt
+                                .as_ref()
+                                .expect("stdout preview")
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let stderr = stderr_prompt
+                                .as_ref()
+                                .expect("stderr preview")
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let preview = format!("{stdout}{stderr}");
+                            let mut lines: Vec<_> =
+                                preview.trim_end().lines().rev().take(5).collect();
+                            lines.reverse();
+                            fields["prompt"] = json!(lines.join("\n"));
+                            fields["command"] = json!(crate::pyjson::py_prefix(
+                                &spec.command,
+                                crate::engine::session::ARGUMENT_PREVIEW_CHARS
+                            ));
+                        }
+                        publish(kind, fields)
                     };
+                    let mut stream = CommandInputEvents {
+                        registry: &registry.command_stdin,
+                        owner: spec.owner_user_id,
+                        operation_id,
+                        publish: &send_event,
+                    };
+                    if !command_input.tick(&mut stream, cancel, &interrupt) {
+                        input = None;
+                    }
+                }
+            }
+
+            let mut next_wake: Option<Duration> =
+                deadline.map(|limit| limit.saturating_duration_since(Instant::now()));
+            if let Some(start) = auto_handoff_from {
+                let auto_due = start + AUTO_BACKGROUND_AFTER;
+                let auto_rem = auto_due.saturating_duration_since(Instant::now());
+                next_wake = Some(next_wake.map_or(auto_rem, |cur| cur.min(auto_rem)));
+            }
+
+            #[cfg(target_os = "linux")]
+            if let Some(cmd_input) = input.as_ref() {
+                if cmd_input.is_waiting() {
+                    if !cmd_input.is_awaiting_human() {
+                        let poll = Duration::from_millis(COMMAND_POLL_MS);
+                        next_wake = Some(next_wake.map_or(poll, |cur| cur.min(poll)));
+                    }
+                    wake.wait_change(seen_seq, next_wake);
+                    continue;
+                }
+            }
+
+            if let (Some(registry), Some(handoff)) = (&spec.registry, &handoff) {
+                let state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let automatic = automatic_handoff_due(auto_handoff_from, now);
+                if automatic || state.is_pending_at(now) {
+                    if automatic {
+                        auto_handoff_from = None;
+                    }
+                    // The foreground process and abort hook remain active during staging.
+                    drop(state);
                     #[cfg(target_os = "linux")]
-                    drop(input.take());
-                    registry.register_background_command(
-                        BackgroundCommandHandle::spawn_tracker_with_completion(
-                            spec.owner_user_id,
-                            spec.task_id.clone(),
-                            conversation_id,
-                            bg_id.clone(),
-                            spec.command.clone(),
-                            pid,
-                            child,
-                            stdout_handle,
-                            stderr_handle,
-                            services.take(),
-                            completion,
-                            stop_scope,
-                        ),
-                    );
-                    state.completed = Some((claimed_at, bg_id.clone()));
-                    state.closed = true;
-                    handoff.changed.notify_all();
-                    return CommandOutcome {
-                        exit_code: None,
-                        signal: None,
-                        timed_out: false,
-                        cancelled: false,
-                        backgrounded: true,
-                        background_command_id: Some(bg_id),
-                        error_kind: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        pid: Some(pid),
+                    let prepared = registry
+                        .active_handoff_delivery(spec.owner_user_id, &spec.task_id)
+                        .map(|delivery| delivery.prepare_handoff(&spec.command, pid, deadline))
+                        .transpose();
+                    #[cfg(not(target_os = "linux"))]
+                    let prepared: std::io::Result<
+                        Option<super::command_background::Completion>,
+                    > = Ok(None);
+                    let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut completion = match prepared {
+                        Ok(completion) => completion,
+                        Err(error) => {
+                            eprintln!("background handoff could not stage the command ({error})");
+                            state.closed = true;
+                            handoff.changed.notify_all();
+                            continue;
+                        }
                     };
+                    let automatic = automatic && completion.is_some();
+                    if (!automatic && !state.is_pending_at(Instant::now()))
+                        || !child.try_wait().is_ok_and(|status| status.is_none())
+                    {
+                        continue;
+                    }
+                    // Serialize detachment with the Turn's process-group signal hook.
+                    #[cfg(unix)]
+                    let mut foreground =
+                        foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
+                    let transfer_deadline = if automatic {
+                        deadline
+                    } else {
+                        let requested_until =
+                            state.requested_until.expect("pending handoff deadline");
+                        Some(deadline.map_or(requested_until, |limit| limit.min(requested_until)))
+                    };
+                    if let Some((claimed_at, conversation_id, stop_scope)) = registry
+                        .claim_background_command(
+                            spec.owner_user_id,
+                            &spec.task_id,
+                            pid,
+                            transfer_deadline,
+                        )
+                    {
+                        #[cfg(unix)]
+                        {
+                            *foreground = false;
+                        }
+                        let bg_id = if let Some(completion) = completion.as_mut() {
+                            completion.accept_handoff();
+                            completion.command_id().to_owned()
+                        } else {
+                            format!("bg-{pid}-{}", spec.tool_call_id)
+                        };
+                        #[cfg(target_os = "linux")]
+                        drop(input.take());
+                        registry.register_background_command(
+                            BackgroundCommandHandle::spawn_tracker_with_completion(
+                                spec.owner_user_id,
+                                spec.task_id.clone(),
+                                conversation_id,
+                                bg_id.clone(),
+                                spec.command.clone(),
+                                pid,
+                                child,
+                                stdout_handle,
+                                stderr_handle,
+                                services.take(),
+                                completion,
+                                stop_scope,
+                            ),
+                        );
+                        state.completed = Some((claimed_at, bg_id.clone()));
+                        state.closed = true;
+                        handoff.changed.notify_all();
+                        return CommandOutcome {
+                            exit_code: None,
+                            signal: None,
+                            timed_out: false,
+                            cancelled: false,
+                            backgrounded: true,
+                            background_command_id: Some(bg_id),
+                            error_kind: None,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            pid: Some(pid),
+                        };
+                    }
+                }
+            }
+
+            // Only wake on the `COMMAND_POLL_MS` cadence when either:
+            // (a) interactive stdin is open with live pipes (so blocked `read(0)`
+            //     is detected lazily without spawning a probe thread for fast commands), or
+            // (b) pipes already hit EOF while the child remained alive.
+            #[cfg(target_os = "linux")]
+            let needs_periodic_check = (events.is_some()
+                && input.is_some()
+                && pipes_closed < pipes_expected)
+                || (pipes_expected > 0 && pipes_closed >= pipes_expected);
+            #[cfg(not(target_os = "linux"))]
+            let needs_periodic_check = pipes_expected > 0 && pipes_closed >= pipes_expected;
+            if needs_periodic_check {
+                let poll = Duration::from_millis(COMMAND_POLL_MS);
+                next_wake = Some(next_wake.map_or(poll, |cur| cur.min(poll)));
+            }
+            wake.wait_change(seen_seq, next_wake);
+            #[cfg(target_os = "linux")]
+            if events.is_some() && input.is_some() && !stdin_probe_armed {
+                let (_, closed_after) = wake.snapshot_seq();
+                if closed_after < pipes_expected {
+                    stdin_probe_armed = true;
                 }
             }
         }
-
-        thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
     }
 
     #[cfg(target_os = "linux")]

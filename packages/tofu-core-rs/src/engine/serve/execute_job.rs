@@ -1885,46 +1885,60 @@ fn execute_conversation_attempt(
             .remove("tools")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        super::super::tools::surface::advertise_role_tools(
-            &mut specs,
-            &super::super::tools::surface::ToolSurfaceOptions {
-                role: session_role,
-                config: &attempt_config,
-                ledger_active: ledger_will_be_active,
-                can_write_worker: !worker_read_only,
-                has_git_workspace,
-                conversation_input_allowed,
-                has_project_workspace,
-                mcp_tools: &owner_mcp_tools,
-            },
-        );
-        let stored_baseline_row = if !conversation_id.is_empty() {
-            let get_p = json!({"namespace": baseline_ns, "key": baseline_key});
-            ctx.client
-                .query("record.get", get_p.as_object(), None, None)
-                .ok()
-                .filter(|v| !v.is_null())
+        let surface_opts = super::super::tools::surface::ToolSurfaceOptions {
+            role: session_role,
+            config: &attempt_config,
+            ledger_active: ledger_will_be_active,
+            can_write_worker: !worker_read_only,
+            has_git_workspace,
+            conversation_input_allowed,
+            has_project_workspace,
+            mcp_tools: &owner_mcp_tools,
+        };
+        super::super::tools::surface::advertise_role_tools(&mut specs, &surface_opts);
+        let (stored_baseline_row, stored_disclosure_row) = if !conversation_id.is_empty() {
+            let baseline_req = (
+                "record.get".to_owned(),
+                json!({"namespace": baseline_ns, "key": baseline_key})
+                    .as_object()
+                    .cloned(),
+            );
+            let disclosure_req = (
+                "record.get".to_owned(),
+                json!({"namespace": disclosure_ns, "key": baseline_key})
+                    .as_object()
+                    .cloned(),
+            );
+            let mut results = ctx
+                .client
+                .query_many(&[baseline_req, disclosure_req], None)
+                .into_iter();
+            let baseline_row = results
+                .next()
+                .and_then(Result::ok)
+                .filter(|v| !v.is_null());
+            let disclosure_row = results
+                .next()
+                .and_then(Result::ok)
+                .filter(|v| !v.is_null());
+            (baseline_row, disclosure_row)
         } else {
-            None
+            (None, None)
         };
         let prev_baseline = stored_baseline_row
             .as_ref()
             .and_then(|row| row.get("value"))
             .or_else(|| attempt_config.get("_toolWireBaseline"));
-        if !conversation_id.is_empty() {
-            let disc_p = json!({"namespace": disclosure_ns, "key": baseline_key});
-            if let Ok(row) = ctx
-                .client
-                .query("record.get", disc_p.as_object(), None, None)
-            {
-                if let Some(arr) = row.pointer("/value/names").and_then(Value::as_array) {
-                    initial_disclosed_tools = arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
-                }
-            }
+        if let Some(arr) = stored_disclosure_row
+            .as_ref()
+            .and_then(|row| row.pointer("/value/names"))
+            .and_then(Value::as_array)
+        {
+            initial_disclosed_tools = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
         }
         let compaction_epoch = attempt_config
             .get("_compactionEpoch")
@@ -1933,12 +1947,15 @@ fn execute_conversation_attempt(
             .unwrap_or(0);
         let surface_profile =
             super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
-        let mut deferred_deliverables =
+        let mut deferred_searchable =
+            super::super::tools::surface::deferred_role_tool_specs(&surface_opts);
+        deferred_searchable.extend(
             super::super::tools::surface::deferred_deliverable_tool_specs_for(
                 session_role,
                 !worker_read_only,
-            );
-        deferred_deliverables.extend(
+            ),
+        );
+        deferred_searchable.extend(
             super::super::tools::surface::deferred_rich_response_tool_specs(
                 surface_profile,
                 response_publication.is_some(),
@@ -1946,7 +1963,7 @@ fn execute_conversation_attempt(
         );
         let projection = super::super::tools::surface::reconcile_turn_tool_surface_with_deferred(
             specs,
-            &deferred_deliverables,
+            &deferred_searchable,
             &attempt_config,
             ctx.owner_user_id,
             conversation_id,
@@ -1954,7 +1971,11 @@ fn execute_conversation_attempt(
             prev_baseline,
             &initial_disclosed_tools,
         );
-        if !conversation_id.is_empty() {
+        let baseline_unchanged = stored_baseline_row
+            .as_ref()
+            .and_then(|r| r.get("value"))
+            .is_some_and(|existing| existing == &projection.next_baseline);
+        if !conversation_id.is_empty() && !baseline_unchanged {
             let expected_ver = stored_baseline_row
                 .as_ref()
                 .and_then(|r| r.get("version"))

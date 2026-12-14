@@ -24,6 +24,13 @@ tofu-channels-router = { path = "../tofu-channels-router" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ring = "0.17"
 webpki-roots = "1"
+# Already-locked workspace crates for SIMD SSE framing and outbound HTTP/2 ALPN multiplexing.
+memchr.workspace = true
+bytes = "1"
+http = "1"
+h2 = "0.4"
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Event types of the execution engine are generated from contracts/events_v1.json.
 tofu-contracts = { path = "../tofu-contracts" }
 tofu-model-routing = { path = "../tofu-model-routing" }
@@ -59,7 +66,6 @@ tofu-db = { path = "../tofu-db", default-features = false }
 tofu-sql-authority = { path = "../tofu-sql-authority" }
 tofu-server = { path = "../tofu-server" }
 tofu-front-host = { path = "../tofu-front-rs/host" }
-tokio = { workspace = true, features = ["net", "rt", "sync"] }
 
 # Uses unsafe code; intentionally does not inherit the workspace
 # unsafe_code = "forbid" lint.

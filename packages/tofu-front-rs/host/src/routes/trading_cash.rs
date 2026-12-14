@@ -11,7 +11,7 @@ use crate::{auth::AuthContext, BoxBody};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Number, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::generated_api_v1::TradingCash;
+use tofu_api_contracts::generated_api_v1::TradingCash;
 use tofu_storage_client::contract::{
     trading_row_key, trading_storage_manifest, TRADING_GET, TRADING_PUT,
 };

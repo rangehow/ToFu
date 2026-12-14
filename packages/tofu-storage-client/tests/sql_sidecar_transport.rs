@@ -1211,16 +1211,168 @@ fn contract_driven_sql_sidecar_operations_round_trip_with_owner_isolation() {
         .unwrap();
     assert!(reclaimed.get("reclaimed").is_some(), "{reclaimed}");
 
-    // 7. Native-only unified context ledger operations return typed database_unsupported.
-    for (op, _) in NATIVE_ONLY_STORAGE_OPERATIONS {
-        let err = owner.query(op, None, None, None).unwrap_err();
-        assert_eq!(err.code, "database_unsupported", "{op}");
-        assert!(
-            err.message.contains("native TofuDB authority"),
-            "{op}: {}",
-            err.message
-        );
-    }
+    // 7. Unified context ledger operations run end-to-end with SQL Sidecar parity & owner isolation.
+    assert!(
+        NATIVE_ONLY_STORAGE_OPERATIONS.is_empty(),
+        "context ledger operations now run across TofuDB and SQL authority"
+    );
+    let appended = command(
+        &owner,
+        "turn.ledger.append_group",
+        "ledger-append-11",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "created_at_ms": 1_000,
+            "b_hist_tokens": 20_000,
+            "spans": [
+                {"role": "user", "content_text": "Verify SQL sidecar unified context ledger transport."},
+                {"role": "assistant", "content_text": "Ledger parity verified across all eight operations."}
+            ]
+        }),
+    );
+    assert_eq!(appended["seq_start"], 1);
+    assert_eq!(appended["seq_end"], 2);
+
+    let owner_view = query(
+        &owner,
+        "turn.ledger.compile_view",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "system_prompt": "Be concise."
+        }),
+    );
+    assert!(owner_view["messages"].as_array().unwrap().len() >= 3);
+    let other_view = query(
+        &other,
+        "turn.ledger.compile_view",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "system_prompt": "Foreign."
+        }),
+    );
+    assert_eq!(other_view["messages"].as_array().unwrap().len(), 1);
+    let spoof_ledger = other
+        .query(
+            "turn.ledger.compile_view",
+            json!({
+                "owner_user_id": 11,
+                "conversation_id": "conv-sidecar-ledger",
+                "frame_id": 0
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(spoof_ledger.code, "database_forbidden");
+
+    let mutated_rule = command(
+        &owner,
+        "turn.rule_board.mutate",
+        "ledger-rule-11",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "op": "set",
+            "key": "backend",
+            "value": "sqlite-parity",
+            "updated_by_seq": 2
+        }),
+    );
+    assert_eq!(mutated_rule["changed"], true);
+
+    let recalled = query(
+        &owner,
+        "turn.ledger.recall_span",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "seq_start": 1,
+            "seq_end": 2
+        }),
+    );
+    assert!(recalled["page_text"]
+        .as_str()
+        .unwrap()
+        .contains("SQL sidecar unified context ledger"));
+
+    let slice = query(
+        &owner,
+        "turn.compaction.load_slice",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "kind": "episode_spans",
+            "seq_start": 1,
+            "seq_end": 2
+        }),
+    );
+    assert_eq!(slice["items"].as_array().unwrap().len(), 2);
+
+    let ep = command(
+        &owner,
+        "turn.compaction.seal_episode",
+        "ledger-seal-ep-11",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "expected_prev_sealed_seq": 0,
+            "covered_seq_range": [1, 2],
+            "fallback_deterministic": true,
+            "created_at_ms": 2_000,
+            "b_hist_tokens": 20_000
+        }),
+    );
+    assert_eq!(ep["episode_id"], 1);
+
+    let era = command(
+        &owner,
+        "turn.compaction.seal_era",
+        "ledger-seal-era-11",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "expected_prev_era_covered_ep": 0,
+            "covered_episode_range": [1, 1],
+            "fallback_deterministic": true,
+            "created_at_ms": 3_000,
+            "b_hist_tokens": 20_000
+        }),
+    );
+    assert_eq!(era["era_id"], 1);
+
+    let entered = command(
+        &owner,
+        "turn.frame.fold",
+        "ledger-fold-enter-11",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "op": "enter",
+            "parent_frame_id": 0,
+            "created_at_ms": 4_000,
+            "b_hist_tokens": 20_000
+        }),
+    );
+    let child_frame_id = entered["frame_id"].as_u64().unwrap();
+    let folded = command(
+        &owner,
+        "turn.frame.fold",
+        "ledger-fold-commit-11",
+        json!({
+            "conversation_id": "conv-sidecar-ledger",
+            "frame_id": 0,
+            "op": "fold",
+            "child_frame_id": child_frame_id,
+            "receipt_text": "Child frame folded cleanly over SQL Sidecar.",
+            "created_at_ms": 4_100,
+            "b_hist_tokens": 20_000
+        }),
+    );
+    assert_eq!(folded["child_frame_id"], child_frame_id);
 
     // 8. Unknown and retired operations are rejected cleanly.
     for op in ["tofusql.query", "unknown.storage.op"] {

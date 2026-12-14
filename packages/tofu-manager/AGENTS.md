@@ -19,10 +19,8 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   `src/certification.rs`), log retention (`src/log_retention.rs`), lead audit
   (`src/lead_audit.rs`), process-owner exit records (`src/process_owner.rs`),
   and execution-plan drift checks (`src/execution_plan.rs`) all run natively
-  in Rust. Only external frontend preparation (`tofu ctl prepare-frontend`),
-  resident host children (`src/resident.rs`), and the optional front-door child
-  (`src/front_door.rs`, activated only when `TOFU_FRONT_LISTEN` is explicitly
-  set; zero new env knobs) remain subprocess boundaries.
+  in Rust. Only external frontend preparation (`tofu ctl prepare-frontend`) and
+  resident host children (`src/resident.rs`) remain subprocess boundaries.
 - `runtime_binaries.rs` prepares one committed runtime generation for every
   long-lived native process (`tofu-server`, `tofu-engine`, `tofu-sql-authority`)
   and hands its exact paths/digests to the resident plans. A published release

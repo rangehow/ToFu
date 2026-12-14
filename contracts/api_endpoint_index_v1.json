@@ -1,5 +1,5 @@
 {
-  "$comment": "AUTO-GENERATED from packages/tofu-contracts/src/route_registry.rs by tofu-xtask contracts (packages/tofu-xtask). DO NOT EDIT.",
+  "$comment": "AUTO-GENERATED from packages/tofu-api-contracts/src/route_registry.rs by tofu-xtask contracts (packages/tofu-xtask). DO NOT EDIT.",
   "contract": "tofu.api-endpoint-index/v1",
   "apiMajor": 4,
   "scope": "first-party; optional plugin routes are owned by their packages",

@@ -219,7 +219,7 @@ fn registration_guard_enabled() -> bool {
 /// that the HTTP-only authz matcher intentionally excludes.
 #[cfg(debug_assertions)]
 fn registered_native_route(method: &str, path: &str) -> bool {
-    use tofu_contracts::generated_api_v1::{Transport, OPERATIONS};
+    use tofu_api_contracts::generated_api_v1::{Transport, OPERATIONS};
     let method = if method.eq_ignore_ascii_case("HEAD") {
         "GET"
     } else {

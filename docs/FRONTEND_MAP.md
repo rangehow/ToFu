@@ -30,6 +30,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | --- | --- | --- | --- | --- | --- |
 | `command-palette` | `frontend/src/surfaces/command-palette/` | yes | yes | yes | yes |
 | `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
+| `conversation-dock` | `frontend/src/surfaces/conversation-dock/` | yes | yes | yes | yes |
 | `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | yes |
 | `onboarding` | `frontend/src/surfaces/onboarding/` | yes | yes | no | yes |
 | `resource-hub` | `frontend/src/surfaces/resource-hub/` | yes | yes | yes | yes |
@@ -39,10 +40,11 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 
 ## Typed Endpoint Registry (`frontend/src/api/endpoint-registry/`)
 
-65 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
+66 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
 
 - `activity` — `frontend/src/api/endpoint-registry/activity.ts`
 - `artifacts` — `frontend/src/api/endpoint-registry/artifacts.ts`
+- `attach` — `frontend/src/api/endpoint-registry/attach.ts`
 - `audio` — `frontend/src/api/endpoint-registry/audio.ts`
 - `auth-sources` — `frontend/src/api/endpoint-registry/auth-sources.ts`
 - `browser` — `frontend/src/api/endpoint-registry/browser.ts`
@@ -117,14 +119,14 @@ All 25 panel fragments are authored here and published verbatim to `static/setti
 
 | Sheet | Source Manifest | Critical Sections | Deferred Feature Sections | Frozen Legacy SHA Copies |
 | --- | --- | --- | --- | --- |
-| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 141 | 51 | 9 |
+| `static/styles.css` | `frontend/src/styles/application/manifest.json` | 127 | 66 | 9 |
 | `static/settings.css` | `frontend/src/styles/settings/manifest.json` | 17 | 0 | 0 |
 
 See `frontend/src/styles/application/AGENTS.md` for the domain-to-file cascade map and `docs/DESIGN_SYSTEM.md` for tokens and `30-ui-kit.css` (`frontend/src/ui/index.ts` imperative / `frontend/src/ui/lit.ts` declarative).
 
 ## Runtime Composition & Lazy Feature Modules
 
-- Composed runtime sections: **48** core sections + **17** lazy bundles (`frontend/src/runtime/sections/manifest.json`; see `frontend/src/runtime/sections/AGENTS.md`).
+- Composed runtime sections: **46** core sections + **20** lazy bundles (`frontend/src/runtime/sections/manifest.json`; see `frontend/src/runtime/sections/AGENTS.md`).
 - Top-level lazy feature owners (`frontend/src/features/*.ts`): **85** modules:
 
 `artifacts`, `background`, `browser-extension`, `compaction-snapshot`, `compaction-viewer`, `conversation-tools`, `coordinator-budget`, `coordinator-conversation-group`, `coordinator-conversation-id`, `coordinator-progress-summary`, `coordinator-progress`, `coordinator-task-deliverables`, `coordinator-task-history-model`, `coordinator-task-history`, `coordinator-worker-status`, `cost-popover`, `devices-pill`, `devices`, `diagnostics-message-disclosure`, `diagnostics-message-reconciliation`, `diagnostics-presenters`, `diagnostics-wire-controller`, `diagnostics`, `export-images`, `global-router`, `image`, `infrastructure`, `inspector-details`, `inspector-evidence`, `inspector-feed-view`, `inspector-feed`, `inspector-inline-view`, `inspector-inline`, `inspector-navigation-list`, `inspector-navigation`, `inspector-pane-view`, `inspector-payloads`, `inspector-session`, `inspector-trace-projection`, `inspector-trace-view`, `memory`, `misc`, `myday`, `orchestration-core-owners`, `orchestration-studio-view-owners`, `orchestration-view-owners`, `orchestration`, `paper-preview`, `paper`, `project-assignment-history`, `project-brain`, `project-continuity-scope`, `project-continuity-view`, `project-conversation-navigation`, `project-coordination-board`, `project-coordination-canvas`, `project-coordination-graph`, `project-coordination-management`, `project-coordination-read-join`, `project-coordination-reference`, `project-coordination-surface`, `project-coordination-work-list`, `project-coordination`, `project-dispatch-dependencies`, `project-dispatch`, `project-memory`, `project-message-receipts`, `project-responsibilities`, `project-scope-changes`, `project-shared-file-commands`, `project-shared-files`, `project`, `router-instructions`, `router-resource-charter`, `router-watchdog`, `router-worker-model`, `settings`, `skills`, `slides`, `subscription-reset-notice`, `thinking-depth-slider`, `ui-nav`, `utility-panels`, `voice-input`, `world`

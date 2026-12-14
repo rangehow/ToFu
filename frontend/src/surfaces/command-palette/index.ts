@@ -98,6 +98,15 @@ export function collectDefaultCommands(
       run: () => invokeRuntimeAction('toggleSidebar'),
     },
     {
+      id: 'act-toggle-conv-dock',
+      group: 'actions',
+      title: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock',
+      subtitle: isZh ? '查看模型遥测、上下文水位、任务进度、交付物与工作区溯源' : 'Telemetry, context meter, live tasks, deliverables & workspace context',
+      keywords: 'context dock right sidebar telemetry deliverables inspector 右侧 侧边栏 驾驶舱 上下文 交付物 遥测',
+      shortcut: '⌘\\',
+      run: () => invokeRuntimeAction('toggleConversationDock'),
+    },
+    {
       id: 'act-project',
       group: 'actions',
       title: isZh ? '绑定或管理项目工作区' : 'Attach / Manage Project Workspace',

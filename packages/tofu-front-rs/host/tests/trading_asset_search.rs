@@ -3,7 +3,7 @@ use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
-use tofu_contracts::generated_api_v1::TradingAssetSearch;
+use tofu_api_contracts::generated_api_v1::TradingAssetSearch;
 use tofu_front_host::{
     auth::AuthContext,
     routes::{
@@ -138,12 +138,12 @@ impl tofu_front_host::routes::trading_provider_history::TradingProviderHistoryPo
     fn history(
         &self,
         owner: u64,
-        request: tofu_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams,
+        request: tofu_api_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams,
     ) -> tofu_front_host::routes::trading_provider_history::ProviderHistoryFuture<'_> {
         Box::pin(async move {
             assert_eq!(
                 request.market,
-                tofu_contracts::generated_api_v1::TradingAssetMarket::Fund
+                tofu_api_contracts::generated_api_v1::TradingAssetMarket::Fund
             );
             assert_eq!(request.start_date, "2024-01-02");
             assert_eq!(request.end_date, "2024-01-05");

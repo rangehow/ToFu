@@ -2050,7 +2050,8 @@
     {
      "source": "frontend/src/i18n/index.ts",
      "bindings": [
-      "t"
+      "t",
+      "_i18nLang"
      ]
     },
     {
@@ -2083,22 +2084,6 @@
      "kind": "function"
     },
     {
-     "name": "_cacheBreakReason",
-     "kind": "function"
-    },
-    {
-     "name": "_cacheBreakState",
-     "kind": "function"
-    },
-    {
-     "name": "_cacheBreakCulprits",
-     "kind": "function"
-    },
-    {
-     "name": "_CP_KEY_SVG",
-     "kind": "value"
-    },
-    {
      "name": "_CP_WARN_SVG",
      "kind": "value"
     }
@@ -2110,7 +2095,8 @@
     }
    ],
    "runtimeExports": [
-    "_toggleCostPopover"
+    "_toggleCostPopover",
+    "_cacheBreakReason"
    ],
    "runtimeBindings": []
   },
@@ -2197,6 +2183,13 @@
      "bindings": [
       "escapeHtml"
      ]
+    },
+    {
+     "source": "frontend/src/attachment-preview-lifecycle.ts",
+     "bindings": [
+      "showAttachmentPreview",
+      "closeAttachmentPreview"
+     ]
     }
    ],
    "registryImports": [],
@@ -2256,20 +2249,16 @@
     {
      "name": "onProjectAttached",
      "kind": "function"
-    },
-    {
-     "name": "openImagePreview",
-     "kind": "function"
-    },
-    {
-     "name": "openTextPreview",
-     "kind": "function"
     }
    ],
    "sections": [
     {
      "source": "upload.js",
      "path": "upload.js"
+    },
+    {
+     "source": "upload_preview.js",
+     "path": "upload_preview.js"
     }
    ],
    "runtimeExports": [
@@ -2294,8 +2283,394 @@
     "_waitForPendingVideos",
     "_archivePayloadForSend",
     "_documentPayloadForSend",
-    "_videoPayloadForSend"
+    "_videoPayloadForSend",
+    "previewPendingImage",
+    "previewPendingPdfText",
+    "openImagePreview",
+    "openTextPreview",
+    "closePreview"
    ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "mobile-panels",
+   "output": "frontend/src/runtime/mobile-panels-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/features/orchestration/flow-picker.ts",
+     "bindings": [
+      "orchestrationFlowPickerIcon",
+      "projectOrchestrationFlowPickerItems",
+      "renderOrchestrationFlowCatalogNotice",
+      "wireOrchestrationFlowPicker"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "closeMobileSheet",
+     "kind": "function"
+    },
+    {
+     "name": "openOrchestrationFromAgentMode",
+     "kind": "function"
+    },
+    {
+     "name": "_orchestrationFlowCatalog",
+     "kind": "object"
+    },
+    {
+     "name": "setActiveFlow",
+     "kind": "function"
+    },
+    {
+     "name": "updateMobileSheet",
+     "kind": "function"
+    },
+    {
+     "name": "activeFlow",
+     "kind": "value"
+    }
+   ],
+   "sections": [
+    {
+     "source": "mobile_panels.js",
+     "path": "mobile_panels.js"
+    }
+   ],
+   "runtimeExports": [],
+   "runtimeBindings": []
+  },
+  {
+   "name": "swarm",
+   "output": "frontend/src/runtime/swarm-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/agent-message-receipts.ts",
+     "bindings": [
+      "projectAgentTimeline"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/swarm-failure-presentation.ts",
+     "bindings": [
+      "swarmOutcomeStatus",
+      "swarmFailureReason",
+      "swarmAgentFailureCard"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/presentation/swarm-agent-presentation.ts",
+     "bindings": [
+      "mergeSwarmAgent",
+      "mergeSwarmAgentCards",
+      "normalizeSwarmAgent",
+      "swarmRoundAgentIds",
+      "swarmStatusAgents",
+      "swarmFrameMatchesExecution",
+      "swarmFrameExecutionTaskId",
+      "swarmLaunchSelection",
+      "swarmLaunchFailure",
+      "swarmRoundRunId",
+      "swarmRoundExplicitRunId",
+      "swarmAgentLogId",
+      "swarmAgentPhaseLabel",
+      "swarmAgentBrief",
+      "swarmRoundIsActive",
+      "swarmRoundNeedsRecovery",
+      "swarmRoundStatusIsActive",
+      "swarmStatusFingerprint"
+     ]
+    },
+    {
+     "source": "frontend/src/conversation/application/swarm-reconciliation-scheduler.ts",
+     "bindings": [
+      "createSwarmReconciliationScheduler",
+      "SWARM_RECONCILIATION_POLICY"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "renderMarkdown",
+     "kind": "function"
+    },
+    {
+     "name": "debugLog",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "errorEnvelopeMessage",
+     "kind": "function"
+    },
+    {
+     "name": "_safeClipboardWrite",
+     "kind": "function"
+    },
+    {
+     "name": "_TOOL_DISPLAY",
+     "kind": "object"
+    },
+    {
+     "name": "toolRoundSvg",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "getConvById",
+     "kind": "function"
+    },
+    {
+     "name": "conversations",
+     "kind": "object"
+    }
+   ],
+   "sections": [
+    {
+     "source": "ui/swarm_live_projection.js",
+     "path": "ui/swarm_live_projection.js"
+    },
+    {
+     "source": "ui/streaming_swarm_panel.js",
+     "path": "ui/streaming_swarm_panel.js"
+    }
+   ],
+   "runtimeExports": [
+    "_buildSwarmPanelHTML",
+    "_recoverSwarmAgents",
+    "_handleSwarmPhase",
+    "_handleSwarmAgent",
+    "_swDemandReconciliation",
+    "_swarmToggleClass",
+    "_swarmCopyAgentId",
+    "_reconcileStuckSwarmPanelsOnce",
+    "_swEnsureTicker",
+    "_swStopTimerTicker"
+   ],
+   "runtimeBindings": []
+  },
+  {
+   "name": "presence",
+   "output": "frontend/src/runtime/presence-runtime.generated.js",
+   "moduleImports": [
+    {
+     "source": "frontend/src/i18n/index.ts",
+     "bindings": [
+      "t"
+     ]
+    },
+    {
+     "source": "frontend/src/html-safety.ts",
+     "bindings": [
+      "escapeHtml"
+     ]
+    },
+    {
+     "source": "frontend/src/core/entity-record.ts",
+     "bindings": [
+      "entityRecordValues"
+     ]
+    },
+    {
+     "source": "frontend/src/features/project-coordination-surface.ts",
+     "bindings": [
+      "createProjectCoordinationSurface"
+     ]
+    },
+    {
+     "source": "frontend/src/features/global-router.ts",
+     "bindings": [
+      "createGlobalRouterEntry"
+     ]
+    },
+    {
+     "source": "frontend/src/features/router-watchdog.ts",
+     "bindings": [
+      "createRouterWatchdogEntry"
+     ]
+    },
+    {
+     "source": "frontend/src/features/project-coordination-read-join.ts",
+     "bindings": [
+      "createSameTaskReadJoin"
+     ]
+    },
+    {
+     "source": "frontend/src/features/coordinator-conversation-group.ts",
+     "bindings": [
+      "createCoordinatorConversationGroups"
+     ]
+    },
+    {
+     "source": "frontend/src/features/coordinator-worker-status.ts",
+     "bindings": [
+      "coordinatorWorkerStatus"
+     ]
+    }
+   ],
+   "registryImports": [],
+   "runtimeServices": [
+    {
+     "name": "Api",
+     "kind": "object"
+    },
+    {
+     "name": "getActiveConv",
+     "kind": "function"
+    },
+    {
+     "name": "_getConvProjectPath",
+     "kind": "function"
+    },
+    {
+     "name": "projectState",
+     "kind": "object"
+    },
+    {
+     "name": "getFolders",
+     "kind": "function"
+    },
+    {
+     "name": "getActiveFolderId",
+     "kind": "function"
+    },
+    {
+     "name": "conversations",
+     "kind": "object"
+    },
+    {
+     "name": "pushSubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushUnsubscribe",
+     "kind": "function"
+    },
+    {
+     "name": "pushOnReconnect",
+     "kind": "function"
+    },
+    {
+     "name": "_compareModelsByDisplayName",
+     "kind": "function"
+    },
+    {
+     "name": "_modelShortName",
+     "kind": "function"
+    },
+    {
+     "name": "_promptRenameFolder",
+     "kind": "function"
+    },
+    {
+     "name": "renderConversationList",
+     "kind": "function"
+    },
+    {
+     "name": "_projectConversationNavigation",
+     "kind": "object"
+    },
+    {
+     "name": "openProjectCoordinationWorkspace",
+     "kind": "function"
+    },
+    {
+     "name": "openCoordinatorTaskHistory",
+     "kind": "function"
+    },
+    {
+     "name": "showToast",
+     "kind": "function"
+    },
+    {
+     "name": "loadConversation",
+     "kind": "function"
+    },
+    {
+     "name": "mergeConversationCatalogRows",
+     "kind": "function"
+    },
+    {
+     "name": "_buildConvItemHTML",
+     "kind": "function"
+    },
+    {
+     "name": "_conversationDisplayTitle",
+     "kind": "function"
+    },
+    {
+     "name": "_CONV_WINDOW_PAGE",
+     "kind": "value"
+    },
+    {
+     "name": "_CONV_WINDOW_PREFETCH_PX",
+     "kind": "value"
+    },
+    {
+     "name": "_swapActiveConvItem",
+     "kind": "function"
+    },
+    {
+     "name": "_convStatusFlags",
+     "kind": "function"
+    },
+    {
+     "name": "_hasProjectComposerDraft",
+     "kind": "function"
+    },
+    {
+     "name": "newChat",
+     "kind": "function"
+    },
+    {
+     "name": "_saveConvProjectPath",
+     "kind": "function"
+    }
+   ],
+   "sections": [
+    {
+     "source": "presence.js",
+     "path": "presence.js"
+    }
+   ],
+   "runtimeExports": [],
    "runtimeBindings": []
   }
  ],
@@ -2393,8 +2768,8 @@
    "path": "ui/turn_nav.js"
   },
   {
-   "source": "ui/swarm_live_projection.js",
-   "path": "ui/swarm_live_projection.js"
+   "source": "ui/swarm_proxy.js",
+   "path": "ui/swarm_proxy.js"
   },
   {
    "source": "ui/send_button.js",
@@ -2411,10 +2786,6 @@
   {
    "source": "upload_proxy.js",
    "path": "upload_proxy.js"
-  },
-  {
-   "source": "upload_preview.js",
-   "path": "upload_preview.js"
   },
   {
    "source": "voice.js",
@@ -2469,24 +2840,20 @@
    "path": "background-activity.js"
   },
   {
-   "source": "presence.js",
-   "path": "presence.js"
+   "source": "presence_proxy.js",
+   "path": "presence_proxy.js"
   },
   {
    "source": "info-rail.js",
    "path": "info-rail.js"
   },
   {
-   "source": "mobile_panels.js",
-   "path": "mobile_panels.js"
+   "source": "mobile_panels_proxy.js",
+   "path": "mobile_panels_proxy.js"
   },
   {
    "source": "core/conversation_invalidation.js",
    "path": "core/conversation_invalidation.js"
-  },
-  {
-   "source": "ui/streaming_swarm_panel.js",
-   "path": "ui/streaming_swarm_panel.js"
   },
   {
    "source": "execution-interactions.js",

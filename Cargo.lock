@@ -3206,6 +3206,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-api-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tofu-contracts",
+]
+
+[[package]]
 name = "tofu-browser"
 version = "0.1.0"
 dependencies = [
@@ -3287,7 +3296,9 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "regex",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tofu-bytes-util",
 ]
 
@@ -3420,6 +3431,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "tofu-compaction",
  "tofu-contracts",
  "tofu-harness-index",
  "tofu-runtime",
@@ -3461,6 +3473,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tofu-agent-runtime",
+ "tofu-api-contracts",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-bytes-util",
@@ -3860,6 +3873,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "tofu-api-contracts",
  "tofu-browser",
  "tofu-business-domains",
  "tofu-bytes-util",
@@ -3902,6 +3916,7 @@ dependencies = [
  "tempfile",
  "tofu-business-domains",
  "tofu-bytes-util",
+ "tofu-compaction",
  "tofu-contracts",
  "tofu-process-identity",
  "tofu-runtime",
@@ -3975,7 +3990,7 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "tempfile",
- "tofu-contracts",
+ "tofu-api-contracts",
 ]
 
 [[package]]

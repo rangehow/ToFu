@@ -4,7 +4,7 @@ use crate::resource_network::ResourceNetwork;
 use reqwest::Url;
 use serde_json::{Number, Value};
 use std::{collections::BTreeMap, future::Future};
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     GetTradingProviderMarketHistoryParams as HistoryQuery, TradingAssetMarket as Market,
     TradingMarketObservation as Observation, TradingProviderMarketHistory as History,
     TradingProviderMarketHistoryPriceBasis as PriceBasis,

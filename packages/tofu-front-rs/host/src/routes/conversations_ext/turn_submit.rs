@@ -1744,9 +1744,9 @@ pub(super) async fn submit(
             routes.notify_conv_changed(owner, conversation_id, rev, false);
             if !aborted {
                 if let Some(port) = routes.dispatch_effects() {
-                    let _ = tokio::task::spawn_blocking(move || {
+                    drop(tokio::task::spawn_blocking(move || {
                         let _ = port.wake_resident(owner);
-                    });
+                    }));
                 }
             }
             result.remove("_needsStart");
@@ -2825,8 +2825,7 @@ mod tests {
             steers: Mutex::default(),
             wakes: std::sync::atomic::AtomicUsize::new(0),
         });
-        let data_dir =
-            std::env::temp_dir().join(format!("tofu-turn-wake-{}", std::process::id()));
+        let data_dir = std::env::temp_dir().join(format!("tofu-turn-wake-{}", std::process::id()));
         std::fs::create_dir_all(&data_dir).unwrap();
         let routes = NativeRoutes::with_store(store)
             .with_data_dir(&data_dir)

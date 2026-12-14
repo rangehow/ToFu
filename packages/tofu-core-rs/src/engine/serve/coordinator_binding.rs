@@ -34,7 +34,15 @@ pub(crate) fn resolve_scope(
     attempt_id: &str,
     config: &serde_json::Map<String, Value>,
 ) -> Result<ReportScope, String> {
-    resolve_scope_with_turn(client, owner, conversation_id, turn_id, attempt_id, config, None)
+    resolve_scope_with_turn(
+        client,
+        owner,
+        conversation_id,
+        turn_id,
+        attempt_id,
+        config,
+        None,
+    )
 }
 
 /// Same as [`resolve_scope`], reusing a preloaded Turn record from the caller

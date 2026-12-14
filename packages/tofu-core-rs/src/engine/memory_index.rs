@@ -733,7 +733,8 @@ struct StampedCacheEntry<V> {
     value: V,
 }
 
-type EmbeddingConfigCache = Mutex<HashMap<PathBuf, StampedCacheEntry<Option<EmbeddingEndpointConfig>>>>;
+type EmbeddingConfigCache =
+    Mutex<HashMap<PathBuf, StampedCacheEntry<Option<EmbeddingEndpointConfig>>>>;
 
 fn embedding_config_cache() -> &'static EmbeddingConfigCache {
     static CACHE: OnceLock<EmbeddingConfigCache> = OnceLock::new();

@@ -1493,11 +1493,10 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                         try_claim_directly = true;
                         continue;
                     }
-                    let watch_res = authority.client.worker_watch(
-                        watch_cursor.clone(),
-                        deadline,
-                        Some(&token),
-                    );
+                    let watch_res =
+                        authority
+                            .client
+                            .worker_watch(watch_cursor.clone(), deadline, Some(&token));
                     watch_wake.end_watch();
                     match watch_res {
                         Ok(reply) => {
@@ -1508,7 +1507,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                             if let Some(cursor) = reply.get("cursor") {
                                 watch_cursor = cursor.clone();
                             }
-                            propagate_cancel_hints(&authority.client, &registry, &worker_id, &reply);
+                            propagate_cancel_hints(
+                                &authority.client,
+                                &registry,
+                                &worker_id,
+                                &reply,
+                            );
                             sweeper.trigger();
                             try_claim_directly = queue_changed;
                         }
@@ -1571,10 +1575,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 let job_ctx = Arc::clone(&ctx);
                 let panic_identity = extract_panic_job_identity(&job);
                 let handle = thread::spawn(move || {
-                    let panicked =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            execute_claimed_job(&job_ctx, job);
-                        }));
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute_claimed_job(&job_ctx, job);
+                    }));
                     if let Err(payload) = panicked {
                         let detail = payload
                             .downcast_ref::<&str>()

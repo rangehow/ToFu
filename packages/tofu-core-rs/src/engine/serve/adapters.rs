@@ -218,7 +218,13 @@ impl TurnTimingRecorder {
                     provider_elapsed_ms: None,
                     provider_ttft_ms: None,
                 });
-                self.push_status("waiting_model", "progress", offset_ms, event_model, Some(rn));
+                self.push_status(
+                    "waiting_model",
+                    "progress",
+                    offset_ms,
+                    event_model,
+                    Some(rn),
+                );
             }
             Some("delta") => {
                 self.close_open_wait(offset_ms);
@@ -521,15 +527,34 @@ impl TurnTimingRecorder {
                 .and_then(Value::as_str)
                 .filter(|n| !n.is_empty())
                 .unwrap_or("tool");
+            // `llmRound` on tool rows is 0-based while `round_start.roundNum` is 1-based.
             let parent = row
                 .get("llmRound")
-                .or_else(|| row.get("roundNum"))
                 .and_then(Value::as_u64)
-                .map(|rn| format!("round-{rn}"))
-                .filter(|pid| {
+                .and_then(|lr| {
+                    let one_based = format!("round-{}", lr.saturating_add(1));
+                    if self
+                        .rounds
+                        .iter()
+                        .any(|r| format!("round-{}", r.round_num) == one_based)
+                    {
+                        return Some(one_based);
+                    }
+                    let zero_based = format!("round-{lr}");
                     self.rounds
                         .iter()
-                        .any(|r| format!("round-{}", r.round_num) == *pid)
+                        .any(|r| format!("round-{}", r.round_num) == zero_based)
+                        .then_some(zero_based)
+                })
+                .or_else(|| {
+                    row.get("roundNum")
+                        .and_then(Value::as_u64)
+                        .map(|rn| format!("round-{rn}"))
+                        .filter(|pid| {
+                            self.rounds
+                                .iter()
+                                .any(|r| format!("round-{}", r.round_num) == *pid)
+                        })
                 })
                 .unwrap_or_else(|| "turn".to_owned());
             let tool_status = match row.get("status").and_then(Value::as_str) {
@@ -4888,8 +4913,8 @@ mod checkpoint_projection_tests {
     }
 
     #[test]
-    fn live_projection_records_full_server_monotonic_timing_trace_with_ttft_spans_and_status_history()
-    {
+    fn live_projection_records_full_server_monotonic_timing_trace_with_ttft_spans_and_status_history(
+    ) {
         let origin_instant = std::time::Instant::now() - std::time::Duration::from_millis(25);
         let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
             .with_timing_origin(1_700_000_000_000, 1_700_000_000_120, origin_instant)
@@ -4954,7 +4979,10 @@ mod checkpoint_projection_tests {
         let total_ms = trace["totalMs"].as_u64().unwrap();
         assert_eq!(t_start, 1_700_000_000_120);
         assert_eq!(t_end - t_start, total_ms);
-        assert!(total_ms >= 20, "must include pre-projection startup elapsed time");
+        assert!(
+            total_ms >= 20,
+            "must include pre-projection startup elapsed time"
+        );
 
         let summary = &trace["summary"];
         assert_eq!(summary["totalMs"], total_ms);
@@ -4964,10 +4992,7 @@ mod checkpoint_projection_tests {
         assert!(summary["llmMs"].as_u64().unwrap() >= 1);
 
         let spans = trace["spans"].as_array().expect("spans array");
-        let kinds: Vec<&str> = spans
-            .iter()
-            .filter_map(|s| s["kind"].as_str())
-            .collect();
+        let kinds: Vec<&str> = spans.iter().filter_map(|s| s["kind"].as_str()).collect();
         assert!(kinds.contains(&"turn"), "{spans:?}");
         assert!(kinds.contains(&"startup"), "{spans:?}");
         assert!(kinds.contains(&"round"), "{spans:?}");
@@ -4981,10 +5006,7 @@ mod checkpoint_projection_tests {
         let history = trace["statusHistory"]
             .as_array()
             .expect("statusHistory array");
-        let phases: Vec<&str> = history
-            .iter()
-            .filter_map(|h| h["phase"].as_str())
-            .collect();
+        let phases: Vec<&str> = history.iter().filter_map(|h| h["phase"].as_str()).collect();
         assert_eq!(phases, vec!["starting", "waiting_model", "streaming"]);
         for entry in history {
             assert!(entry["id"].is_string());

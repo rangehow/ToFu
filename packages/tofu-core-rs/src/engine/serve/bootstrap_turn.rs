@@ -232,41 +232,40 @@ impl LazyCompactionSummarizer {
                 let usage_client = Arc::clone(&self.client);
                 let usage_conv = self.lineage.clone();
                 let usage_task = self.trace_id.clone();
-                let summarizer =
-                    ProviderCompactionSummarizer::new(summary_provider, summary_model)
-                        .with_usage_hook(Arc::new(move |used_model, usage| {
-                            let counts = super::super::cost::extract_usage_counts(usage);
-                            let cost_usd =
-                                super::super::cost::estimate_raw_usage_cost_usd(used_model, usage);
-                            let ts_ms = now_unix_ms();
-                            // Persist background compaction spend durably with full cache-token
-                            // and USD cost accounting via the unified pricing authority.
-                            let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
-                            let put_payload = json!({
-                                "namespace": "compaction_usage_v1",
-                                "key": record_key,
-                                "value": {
-                                    "ownerUserId": owner,
-                                    "conversationId": usage_conv,
-                                    "taskId": usage_task,
-                                    "model": used_model,
-                                    "promptTokens": counts.input_tokens,
-                                    "completionTokens": counts.output_tokens,
-                                    "cacheReadTokens": counts.cache_read_tokens,
-                                    "cacheWriteTokens": counts.cache_write_tokens,
-                                    "thinkingTokens": counts.thinking_tokens,
-                                    "costUsd": cost_usd,
-                                    "recordedAtMs": ts_ms,
-                                },
-                            });
-                            let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}");
-                            let _ = usage_client.command(
-                                "record.put",
-                                put_payload.as_object(),
-                                Some(&cmd_id),
-                                None,
-                            );
-                        }));
+                let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+                    .with_usage_hook(Arc::new(move |used_model, usage| {
+                        let counts = super::super::cost::extract_usage_counts(usage);
+                        let cost_usd =
+                            super::super::cost::estimate_raw_usage_cost_usd(used_model, usage);
+                        let ts_ms = now_unix_ms();
+                        // Persist background compaction spend durably with full cache-token
+                        // and USD cost accounting via the unified pricing authority.
+                        let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
+                        let put_payload = json!({
+                            "namespace": "compaction_usage_v1",
+                            "key": record_key,
+                            "value": {
+                                "ownerUserId": owner,
+                                "conversationId": usage_conv,
+                                "taskId": usage_task,
+                                "model": used_model,
+                                "promptTokens": counts.input_tokens,
+                                "completionTokens": counts.output_tokens,
+                                "cacheReadTokens": counts.cache_read_tokens,
+                                "cacheWriteTokens": counts.cache_write_tokens,
+                                "thinkingTokens": counts.thinking_tokens,
+                                "costUsd": cost_usd,
+                                "recordedAtMs": ts_ms,
+                            },
+                        });
+                        let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}");
+                        let _ = usage_client.command(
+                            "record.put",
+                            put_payload.as_object(),
+                            Some(&cmd_id),
+                            None,
+                        );
+                    }));
                 Some(Arc::new(summarizer) as Arc<dyn CompactionSummarizer>)
             })
             .as_ref()

@@ -2682,6 +2682,41 @@ fn canonicalize_projection(proj: &mut Value) {
             }
         }
     }
+    if let Some(spans) = map
+        .get_mut("timingTrace")
+        .and_then(Value::as_object_mut)
+        .and_then(|tt| tt.get_mut("spans"))
+        .and_then(Value::as_array_mut)
+    {
+        // Parallel tool batches finish in OS thread order, so sort contiguous `tool`
+        // spans deterministically and re-number positional `tool-<idx>` spanIds.
+        let mut i = 0;
+        let mut tool_idx = 0usize;
+        while i < spans.len() {
+            if spans[i]["kind"] == "tool" {
+                let start = i;
+                while i < spans.len() && spans[i]["kind"] == "tool" {
+                    i += 1;
+                }
+                spans[start..i].sort_by_key(|s| {
+                    format!(
+                        "{}:{}:{}",
+                        s["parent"].as_str().unwrap_or(""),
+                        s["name"].as_str().unwrap_or(""),
+                        s["attrs"]["query"].as_str().unwrap_or(""),
+                    )
+                });
+                for s in &mut spans[start..i] {
+                    if let Some(obj) = s.as_object_mut() {
+                        obj.insert("spanId".into(), json!(format!("tool-{tool_idx}")));
+                    }
+                    tool_idx += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 // ── Scenario 7: telemetry_usage_cost_and_interrupted_accounting ──────────────

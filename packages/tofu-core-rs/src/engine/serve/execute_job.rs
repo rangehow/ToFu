@@ -1373,12 +1373,15 @@ fn execute_conversation_attempt(
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty())
         || ctx.provider_base_url.is_some();
-    let routing_tenant = build_lookup_from_config(ctx.owner_user_id, &attempt_config, &model).tenant_id;
+    let routing_tenant =
+        build_lookup_from_config(ctx.owner_user_id, &attempt_config, &model).tenant_id;
     let routing_store = Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client)));
     let need_coordinator_resolve =
         ctx.coordinator_report_available && standard_turn_tools_allowed && !attended_checkpoint;
-    let need_device_wait_check =
-        ctx.device_wait_available && !attended_checkpoint && !restricted_project && is_live_main_turn;
+    let need_device_wait_check = ctx.device_wait_available
+        && !attended_checkpoint
+        && !restricted_project
+        && is_live_main_turn;
     let preloaded_turn_ok = preloaded_turn.as_ref().ok();
     let attempt_created_opt = attempt["createdAt"].as_u64();
 
@@ -1441,7 +1444,8 @@ fn execute_conversation_attempt(
             }
         });
         let mcp_h = scope.spawn(|| {
-            if prefetch_surface_state && session_role == super::super::tools::SessionRole::Unspecified
+            if prefetch_surface_state
+                && session_role == super::super::tools::SessionRole::Unspecified
             {
                 ctx.mcp_client
                     .as_ref()
@@ -2825,17 +2829,17 @@ fn execute_conversation_attempt(
                     "memoryEnabled",
                     "memory_enabled",
                     true,
-                ) && session_role != super::super::tools::SessionRole::Watchdog;
-                let workspace_opt =
-                    has_project_workspace.then_some(workspace_preview.as_path());
+                ) && session_role
+                    != super::super::tools::SessionRole::Watchdog;
+                let workspace_opt = has_project_workspace.then_some(workspace_preview.as_path());
                 let need_stable_ctx = !planner
                     && !restricted_project
                     && consultation.is_none()
                     && file_worker.is_none()
                     && !staged_automation_agent
                     && session_role != super::super::tools::SessionRole::Watchdog;
-                let need_res_ctx = (resource_tools_allowed || delegated_resource_read_allowed)
-                    && need_stable_ctx;
+                let need_res_ctx =
+                    (resource_tools_allowed || delegated_resource_read_allowed) && need_stable_ctx;
                 let need_tail_ctx = !planner
                     && !restricted_project
                     && consultation.is_none()
@@ -2971,9 +2975,9 @@ fn execute_conversation_attempt(
                         Vec::new()
                     });
                     (
-                        msg_h
-                            .join()
-                            .unwrap_or_else(|_| (None, Err("initial message load panicked".into()))),
+                        msg_h.join().unwrap_or_else(|_| {
+                            (None, Err("initial message load panicked".into()))
+                        }),
                         stable_h.join().ok().flatten(),
                         res_h.join().ok().flatten(),
                         mem_h.join().ok().flatten(),
@@ -3212,7 +3216,7 @@ fn execute_conversation_attempt(
                                 );
                                 let scheduled_provider = working_view
                                     .as_ref()
-                                    .and_then(|_| route_context.scheduled_quote.as_ref())
+                                    .and(route_context.scheduled_quote.as_ref())
                                     .and_then(|_| {
                                         if configured_window.is_some()
                                             || restricted_project

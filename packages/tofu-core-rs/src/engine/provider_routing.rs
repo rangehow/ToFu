@@ -422,10 +422,7 @@ impl<S: ModelRoutingStore> CachedModelRoutingStore<S> {
     /// Return a previously fetched authority snapshot for `(owner_user_id, tenant_id)`,
     /// if one was already loaded during this Turn.
     pub fn cached_authority(&self, owner_user_id: u64, tenant_id: &str) -> Option<Value> {
-        let guard = self
-            .authorities
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = self.authorities.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get(&(owner_user_id, tenant_id.to_owned()))
             .and_then(Clone::clone)
@@ -3110,7 +3107,8 @@ mod tests {
                 tenant_id: &str,
                 secret_reference: &str,
             ) -> Result<Option<String>, RouteResolveError> {
-                self.0.get_secret(owner_user_id, tenant_id, secret_reference)
+                self.0
+                    .get_secret(owner_user_id, tenant_id, secret_reference)
             }
         }
 

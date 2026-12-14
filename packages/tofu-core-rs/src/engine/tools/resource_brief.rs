@@ -351,7 +351,7 @@ pub fn collect_owner_supply_units_with_authority(
         }
     };
     if let Some(authority) = authority_opt {
-        let doc = authority.get("document").unwrap_or(&authority);
+        let doc = authority.get("document").unwrap_or(authority);
         let plan_ids = known_plan_subscription_ids();
 
         let mut provider_urls: BTreeMap<String, String> = BTreeMap::new();

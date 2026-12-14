@@ -1111,7 +1111,7 @@ pub(super) fn run(
             std::collections::HashMap::new();
         let mut next_tool_round_num: i64 = 1;
         let mut emitted_thinking = false;
-        let result = execute(ctx, identity, &candidate_cfg, &turn, cancel, &mut |event| {
+        let result = execute(ctx, identity, &candidate_cfg, turn, cancel, &mut |event| {
             if cancel.is_cancelled() || event_error.is_some() {
                 return;
             }

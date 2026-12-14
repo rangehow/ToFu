@@ -423,7 +423,10 @@ export function mountResourceHubSurface(host: HTMLElement, ports: ResourceHubPor
       } else if (opp.action_kind === 'open_gdrive') {
         ports.openGdrive?.();
       } else if (opp.action_kind === 'open_connect') {
-        openConnectModal(undefined, opp.action_target === 'cn_drives' ? 'cn' : 'all');
+        openConnectModal(
+          undefined,
+          opp.action_target === 'cn_drives' || opp.action_target === 'storage' ? 'cn' : 'all',
+        );
       } else if (opp.action_kind === 'open_settings_tab' && opp.action_target) {
         ports.openSettingsTab?.(opp.action_target);
       }

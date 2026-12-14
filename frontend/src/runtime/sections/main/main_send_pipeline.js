@@ -731,7 +731,7 @@ async function _submitComposerDraft() {
     let ownedImagePayload;
     for (let submissionAttempt = 0; submissionAttempt < 2; submissionAttempt += 1) {
       try {
-        if (!selectedInjectMode && !ownedImagePayload && draft.images.length) {
+        if (!ownedImagePayload && draft.images.length) {
           const images = await Promise.all(draft.images.map((image) =>
             _ensureOwnedImageAttachment(image, sendStart.signal)));
           ownedImagePayload = { ...msgPayload, images };
@@ -746,7 +746,7 @@ async function _submitComposerDraft() {
           signal: sendStart.signal,
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
-            conv, (selectedInjectMode ? msgPayload : ownedImagePayload || msgPayload),
+            conv, (ownedImagePayload || msgPayload),
             sendConfig, buildTurnSubmissionExtra({
               commandId: draft.commandId,
               settings: sendSettings,

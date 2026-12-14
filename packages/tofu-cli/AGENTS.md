@@ -8,7 +8,7 @@ owner (`docs/RUST_REWRITE_EVIDENCE.md`).
   invokes `tofu_manager` library entrypoints directly in-process with zero
   extra fork, retaining signal-pipe shutdown (`SIGTERM`/`SIGINT`) and in-place
   `/reload` re-exec with preserved resident-service descriptors.
-- **Native lifecycle controller (`src/ctl.rs`, `src/approval.rs`,
+- **Native lifecycle controller (`src/ctl/`, `src/approval.rs`,
   `src/login_url.rs`, `src/support_bundle.rs`)**: `tofu ctl
   <start|stop|restart|status|reload|logs|health|doctor|ensure|install-recovery|login-url|support-bundle|inspect-conversation|prepare-frontend>`
   speaks loopback HTTP directly to `tofu-manager` (`src/http_client.rs`, no

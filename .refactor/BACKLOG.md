@@ -97,12 +97,12 @@
   - **Action**: Move inline `#[cfg(test)] mod tests { ... }` (>250 LOC) into sibling `tests.rs` files (`#[cfg(test)] mod tests;`) so production source files fit cleanly in <=800 LOC for single-read LLM comprehension.
   - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-oauth -p tofu-tasks -p tofu-runtime-ops -p tofu-cli -p tofu-mcp -p tofu-resource-fabric -p tofu-db && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-12: Decompose `packages/tofu-db/src/semantic_executor/compile_domains.rs` (8,080 LOC — #1 largest prod file, L2)**
+- [x] **[DONE] `a6108f890` P1-12: Decompose `packages/tofu-db/src/semantic_executor/compile_domains.rs` (8,079 LOC -> 17 domain modules <=740 LOC, #1 largest prod file, L2)**
   - **Target**: `packages/tofu-db/src/semantic_executor/compile_domains/`
   - **Action**: Split into per-domain submodules (`mod.rs`, `artifacts.rs`, `records.rs`, `projects_logs.rs`, `paper.rs`, `research_knowledge.rs`, `scheduler_timers.rs`, `orchestration_swarm.rs`, and remaining domain compilers in lines 4500–8080) keeping each module cohesive and <800 LOC.
   - **Verify**: `make test-tofudb && make architecture-check`
 
-- [ ] **[TODO] P1-13: Decompose `tofu-channels-router/src/channels/outbox.rs` (3,107 LOC), `tofu-node/src/commands/project.rs` (3,823 LOC), and `tofu-cli/src/ctl.rs` (2,982 LOC) (L2)**
+- [ ] **[IN_PROGRESS] P1-13: Decompose `tofu-channels-router/src/channels/outbox.rs` (3,107 LOC), `tofu-node/src/commands/project.rs` (3,823 LOC), and `tofu-cli/src/ctl.rs` (2,982 LOC) (L2)**
   - **Target**: `packages/tofu-channels-router/src/channels/outbox/`, `packages/tofu-node/src/commands/project/`, `packages/tofu-cli/src/ctl/`
   - **Action**: Split each monolith into semantic domain submodules plus sibling `tests.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-cli && make architecture-check`

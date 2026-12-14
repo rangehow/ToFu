@@ -50,8 +50,8 @@ use super::intent_stall::{
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
-    EventSink, LedgerFrame, ProviderPort, ProviderRequest, StoreError, StreamItem, ToolPort,
-    WorkingFactWireInput, FILE_WRITE_PREPARED,
+    EventSink, HarnessHook, HookDecision, LedgerFrame, ProviderPort, ProviderRequest, StoreError,
+    StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
 use super::redaction::{
     redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor,
@@ -135,9 +135,19 @@ pub struct RuntimeOptions<'a> {
     pub require_action_on_open_work: bool,
     /// When true (production hosts that only inspect counts/summary and persist
     /// events directly through `DurableStore`), omit retaining every
-    /// `ProviderRequest` and emitted `Value` event in `SessionOutcome` to avoid
-    /// quadratic heap retention across long multi-round Turns.
+    /// `ProviderRequest`, emitted `Value` event, and raw usage round in
+    /// `SessionOutcome` to avoid quadratic heap retention across long Turns.
     pub omit_trace_history: bool,
+    /// Composable lifecycle hooks executed around tool calls and round boundaries.
+    pub hooks: Vec<Arc<dyn HarnessHook>>,
+}
+
+impl RuntimeOptions<'_> {
+    /// Attach a composable [`HarnessHook`] to observe rounds and observe/intercept tool calls.
+    pub fn with_hook(mut self, hook: Arc<dyn HarnessHook>) -> Self {
+        self.hooks.push(hook);
+        self
+    }
 }
 
 pub struct LedgerBinding<'a> {
@@ -261,6 +271,20 @@ enum RoundEnd {
     },
 }
 
+/// Compact per-call metadata maintained regardless of `omit_trace_history` so
+/// ledger spans, checkpoint cut analysis, and intent-stall checks run in O(1).
+#[derive(Debug, Clone)]
+struct CompactToolMeta {
+    round: u32,
+    name: String,
+    arguments: String,
+    is_error: bool,
+    effect_state: Option<super::tool_effect::EffectState>,
+    result_is_interrupted: bool,
+    /// Populated only when `is_error == true` (for non-retryable stall checks).
+    error_reason: String,
+}
+
 struct Loop<'a> {
     config: &'a SessionConfig,
     ports: &'a Ports<'a>,
@@ -287,6 +311,8 @@ struct Loop<'a> {
     next_tool_round_num: u32,
     last_request_round: u32,
     bounded_tool_receipt_error: Option<StoreError>,
+    tool_call_meta: HashMap<String, CompactToolMeta>,
+    tool_outcome_order: Vec<String>,
     trace: SessionOutcome,
 }
 
@@ -354,6 +380,8 @@ pub fn run_with_runtime(
         next_tool_round_num: 1,
         last_request_round: 1,
         bounded_tool_receipt_error: None,
+        tool_call_meta: HashMap::new(),
+        tool_outcome_order: Vec::new(),
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -440,6 +468,7 @@ impl Loop<'_> {
                         } => {
                             compacted = adopted;
                             if adopted {
+                                self.ports.tools.on_context_compacted();
                                 if let Some(summary) = scheduled {
                                     applied_scheduled_request = Some(summary.request_id.clone());
                                 }
@@ -594,6 +623,10 @@ impl Loop<'_> {
                                     applied_scheduled_request.as_deref(),
                                 );
                             }
+                            let active_model = self.fallback.model_for_request(false).to_owned();
+                            for hook in &self.runtime.hooks {
+                                hook.on_round_complete(round, &active_model, 0, &finish_reason);
+                            }
                             return self.settle_done(round, &finish_reason);
                         }
                         self.flush_events();
@@ -638,6 +671,15 @@ impl Loop<'_> {
                         return self.settle_storage_failure(&error);
                     }
                     self.checkpoint(None);
+                    let active_model = self.fallback.model_for_request(false).to_owned();
+                    for hook in &self.runtime.hooks {
+                        hook.on_round_complete(
+                            round,
+                            &active_model,
+                            tool_calls.len(),
+                            &finish_reason,
+                        );
+                    }
                     self.emit(
                         "round_end",
                         json!({"roundNum": round, "reason": "tool_calls"}),
@@ -845,6 +887,7 @@ impl Loop<'_> {
             }
         }
         if tickets.sync_fallback_episodes > 0 || tickets.sync_fallback_eras > 0 {
+            self.ports.tools.on_context_compacted();
             self.emit(
                 "compaction",
                 json!({
@@ -889,22 +932,36 @@ impl Loop<'_> {
     fn ledger_span(&self, message: &Message) -> Value {
         match message.role {
             Role::Tool => {
-                let target_call_id = message.tool_call_id.as_deref().unwrap_or("");
-                let (tool_name, is_error) = self
-                    .trace
-                    .tools
-                    .iter()
-                    .rev()
-                    .find(|record| record.call.id == target_call_id)
-                    .map(|record| (record.call.name.clone(), record.is_error))
+                let call_id = message.tool_call_id.as_deref().unwrap_or_default();
+                let (mut tool_name, mut tool_arguments_json, is_error) = self
+                    .tool_call_meta
+                    .get(call_id)
+                    .map(|meta| (meta.name.clone(), meta.arguments.clone(), meta.is_error))
                     .unwrap_or_default();
-                json!({
+                // During bootstrap backfill from prior turns, `tool_call_meta`
+                // has not seen historical calls: recover `tool_name` and
+                // `arguments_json` from the matching prior assistant `tool_calls`.
+                if tool_name.is_empty() && !call_id.is_empty() {
+                    if let Some(found) = self.history.iter().rev().find_map(|msg| {
+                        (msg.role == Role::Assistant)
+                            .then(|| msg.tool_calls.iter().find(|c| c.id == call_id))
+                            .flatten()
+                    }) {
+                        tool_name = found.name.clone();
+                        tool_arguments_json = found.arguments.clone();
+                    }
+                }
+                let mut span = json!({
                     "role": "tool_result",
                     "content_text": message.content,
                     "tool_call_id": message.tool_call_id,
                     "tool_name": tool_name,
                     "is_error": is_error,
-                })
+                });
+                if !tool_arguments_json.is_empty() {
+                    span["tool_arguments_json"] = Value::String(tool_arguments_json);
+                }
+                span
             }
             Role::Assistant => {
                 let reasoning: Vec<Value> = message
@@ -998,7 +1055,9 @@ impl Loop<'_> {
                 .trace
                 .usage_totals
                 .record_round(round, model, "SUMMARY", &usage);
-            self.trace.usage_rounds.push(usage);
+            if !self.runtime.omit_trace_history {
+                self.trace.usage_rounds.push(usage);
+            }
             if self.runtime.emit_round_usage {
                 self.emit("round_usage", fields);
             }
@@ -1104,6 +1163,7 @@ impl Loop<'_> {
             let cancel = self.cancel;
             let enable_spec = !planner_text_only
                 && self.runtime.enable_streaming_tool_exec
+                && self.runtime.hooks.is_empty()
                 && attempt == 0
                 && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
@@ -1310,7 +1370,9 @@ impl Loop<'_> {
                     let _ = handle.join();
                     let (emitter, trace_events) = delta_shared.take_emitter_and_trace();
                     self.emitter = emitter;
-                    self.trace.events.extend(trace_events);
+                    if !self.runtime.omit_trace_history {
+                        self.trace.events.extend(trace_events);
+                    }
                 }
                 let keep_spec = matches!(
                     outcome,
@@ -1576,6 +1638,7 @@ impl Loop<'_> {
                     let tokens_after = super::context::estimate_messages_tokens(&next_view);
                     if tokens_after < tokens_before {
                         self.request_messages = Some(next_view);
+                        self.ports.tools.on_context_compacted();
                         self.emit(
                             "compaction",
                             json!({
@@ -1674,7 +1737,9 @@ impl Loop<'_> {
                 .trace
                 .usage_totals
                 .record_round(round, model, "SUMMARY", &usage);
-            self.trace.usage_rounds.push(usage);
+            if !self.runtime.omit_trace_history {
+                self.trace.usage_rounds.push(usage);
+            }
             if self.runtime.emit_round_usage {
                 self.emit("round_usage", fields);
             }
@@ -1687,6 +1752,7 @@ impl Loop<'_> {
                 self.flush_events();
                 let after_messages = self.request_messages.as_ref().unwrap_or(&self.history);
                 if super::context::estimate_messages_tokens(after_messages) < tokens_before {
+                    self.ports.tools.on_context_compacted();
                     OverflowHeal::Shrank
                 } else {
                     OverflowHeal::Unshrinkable
@@ -1716,7 +1782,7 @@ impl Loop<'_> {
     /// attempt; a retried attempt announces them after its reset.
     fn record_reply_usage(&mut self, round: u32, model: &str, usage: &Value) {
         let has_usage = usage.as_object().is_some_and(|m| !m.is_empty());
-        if has_usage {
+        if has_usage && !self.runtime.omit_trace_history {
             self.trace.usage_rounds.push(usage.clone());
         }
         let tag = if model != self.config.primary_model {
@@ -2279,6 +2345,33 @@ impl Loop<'_> {
                         }
                     }
                 }
+            }
+
+            // 2b. Optional composable `HarnessHook::before_tool` interception before effect entry.
+            if let Some(reason) =
+                self.runtime
+                    .hooks
+                    .iter()
+                    .find_map(|hook| match hook.before_tool(round, call) {
+                        HookDecision::Continue => None,
+                        HookDecision::Refuse { reason } => Some(reason),
+                    })
+            {
+                let planned = plan_effect(
+                    call,
+                    i64::from(tool_round_num),
+                    policy,
+                    EffectScope::Attempt,
+                    op_id,
+                );
+                rejections[index] = Some(Value::Object(build_rejection_map(
+                    "hook_refused",
+                    &call.name,
+                    &call.arguments,
+                    &reason,
+                )));
+                settled[index] = Some((planned.effect, ToolRun::RefusedBeforeEntry { reason }));
+                continue;
             }
 
             // 3. Plan durable effect intent and commit before entry.
@@ -2872,6 +2965,30 @@ impl Loop<'_> {
             complete_obj.insert("_rejected".into(), Value::Object(rej.clone()));
         }
         self.emit("tool_complete", Value::Object(complete_obj));
+        for hook in &self.runtime.hooks {
+            hook.after_tool(round, call, &result, is_error);
+        }
+        let result_is_interrupted = is_error
+            && (result.contains("interrupted")
+                || result.contains("cancelled")
+                || result.contains("paused"));
+        let compact = CompactToolMeta {
+            round,
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            is_error,
+            effect_state: Some(effect.state),
+            result_is_interrupted,
+            error_reason: if is_error {
+                result.clone()
+            } else {
+                String::new()
+            },
+        };
+        if !self.tool_call_meta.contains_key(&call.id) {
+            self.tool_outcome_order.push(call.id.clone());
+        }
+        self.tool_call_meta.insert(call.id.clone(), compact);
         self.history.push(std::sync::Arc::new(Message::tool_result(
             &call.id,
             result.clone(),
@@ -2931,29 +3048,29 @@ impl Loop<'_> {
 
     /// The Turn's tool rounds as the intent-stall classifier reads them.
     fn tool_round_outcomes(&self) -> Vec<ToolRoundOutcome> {
-        self.trace
-            .tools
+        self.tool_outcome_order
             .iter()
-            .map(|record| {
-                let status = if record.is_error { "error" } else { "done" };
+            .filter_map(|call_id| self.tool_call_meta.get(call_id))
+            .map(|meta| {
+                let status = if meta.is_error { "error" } else { "done" };
                 ToolRoundOutcome {
-                    tool_name: record.call.name.clone(),
-                    batch: u64::from(record.round),
-                    round_num: Some(i64::from(record.round)),
+                    tool_name: meta.name.clone(),
+                    batch: u64::from(meta.round),
+                    round_num: Some(i64::from(meta.round)),
                     status: status.into(),
                     rejected: None,
                     rejection_kind: None,
                     results: vec![ToolResultMeta {
                         not_run: false,
                         badge: String::new(),
-                        result_type: if record.is_error {
+                        result_type: if meta.is_error {
                             "error".into()
                         } else {
                             String::new()
                         },
                         exit_code: None,
                         rejected: false,
-                        reason: record.result.clone(),
+                        reason: meta.error_reason.clone(),
                     }],
                 }
             })
@@ -2988,8 +3105,8 @@ impl Loop<'_> {
         let mut any_cut = false;
         let mut ids = Vec::with_capacity(announced.len());
         for call in announced {
-            let record = self.trace.tools.iter().rev().find(|r| r.call.id == call.id);
-            let committed_state = record.and_then(|r| r.effect.as_ref()).map(|e| e.state);
+            let meta = self.tool_call_meta.get(&call.id);
+            let committed_state = meta.and_then(|m| m.effect_state);
             let call_was_cut = !answered_ids.contains(call.id.as_str())
                 || matches!(
                     committed_state,
@@ -2999,12 +3116,7 @@ impl Loop<'_> {
                             | super::tool_effect::EffectState::NotStarted
                     )
                 )
-                || record.is_some_and(|r| {
-                    r.is_error
-                        && (r.result.contains("interrupted")
-                            || r.result.contains("cancelled")
-                            || r.result.contains("paused"))
-                });
+                || meta.is_some_and(|m| m.result_is_interrupted);
             if call_was_cut {
                 any_cut = true;
             }
@@ -4040,5 +4152,342 @@ mod streaming_delta_tests {
             .map(|e| e["seq"].as_u64().unwrap())
             .collect();
         assert_eq!(seqs, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn harness_hook_observes_rounds_and_can_refuse_tool_before_entry() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ScriptedProvider(AtomicUsize);
+        impl ProviderPort for ScriptedProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let calls = vec![
+                            ToolCall {
+                                id: "c-allow".into(),
+                                name: "read_file".into(),
+                                arguments: r#"{"path":"a.rs"}"#.into(),
+                            },
+                            ToolCall {
+                                id: "c-deny".into(),
+                                name: "forbidden_tool".into(),
+                                arguments: r#"{"x":1}"#.into(),
+                            },
+                        ];
+                        for c in &calls {
+                            on_item(StreamItem::ToolCall(c.clone()));
+                        }
+                        ProviderOutcome::Completed {
+                            text: String::new(),
+                            tool_calls: calls,
+                            finish_reason: "tool_calls".into(),
+                            usage: json!({"prompt_tokens": 50, "completion_tokens": 10}),
+                            reasoning_blocks: Vec::new(),
+                        }
+                    }
+                    _ => {
+                        let saw_refusal = request.messages.iter().any(|m| {
+                            m.role == Role::Tool
+                                && m.tool_call_id.as_deref() == Some("c-deny")
+                                && m.content.contains("blocked by policy hook")
+                        });
+                        let text = if saw_refusal {
+                            "done-ok [END_TURN: done]"
+                        } else {
+                            "missing-refusal [END_TURN: done]"
+                        };
+                        on_item(StreamItem::Text(text.into()));
+                        ProviderOutcome::Completed {
+                            text: text.into(),
+                            tool_calls: Vec::new(),
+                            finish_reason: "stop".into(),
+                            usage: json!({"prompt_tokens": 70, "completion_tokens": 5}),
+                            reasoning_blocks: Vec::new(),
+                        }
+                    }
+                }
+            }
+        }
+
+        struct CountingToolPort(AtomicUsize);
+        impl ToolPort for CountingToolPort {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ToolRun::Finished {
+                    output: format!("ran:{}", call.name),
+                    is_error: false,
+                }
+            }
+        }
+
+        struct AuditAndBlockHook {
+            after_seen: Mutex<Vec<(u32, String, bool)>>,
+            rounds_seen: Mutex<Vec<(u32, usize, String)>>,
+        }
+        impl HarnessHook for AuditAndBlockHook {
+            fn before_tool(&self, _round: u32, call: &ToolCall) -> HookDecision {
+                if call.name == "forbidden_tool" {
+                    HookDecision::Refuse {
+                        reason: "permission denied: blocked by policy hook".into(),
+                    }
+                } else {
+                    HookDecision::Continue
+                }
+            }
+            fn after_tool(&self, round: u32, call: &ToolCall, _result: &str, is_error: bool) {
+                self.after_seen
+                    .lock()
+                    .unwrap()
+                    .push((round, call.name.clone(), is_error));
+            }
+            fn on_round_complete(
+                &self,
+                round: u32,
+                _model: &str,
+                tool_call_count: usize,
+                finish_reason: &str,
+            ) {
+                self.rounds_seen.lock().unwrap().push((
+                    round,
+                    tool_call_count,
+                    finish_reason.to_owned(),
+                ));
+            }
+        }
+
+        struct NullStore;
+        impl DurableStore for NullStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        let hook = Arc::new(AuditAndBlockHook {
+            after_seen: Mutex::new(Vec::new()),
+            rounds_seen: Mutex::new(Vec::new()),
+        });
+        let tools = CountingToolPort(AtomicUsize::new(0));
+        let provider = ScriptedProvider(AtomicUsize::new(0));
+        let store = NullStore;
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let cfg = SessionConfig {
+            task_id: "t-hook".into(),
+            attempt_id: "a-hook".into(),
+            turn_id: "turn-hook".into(),
+            owner_user_id: 1,
+            primary_model: "gpt-5.4".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let runtime = RuntimeOptions {
+            omit_trace_history: true,
+            ..Default::default()
+        }
+        .with_hook(Arc::clone(&hook) as Arc<dyn HarnessHook>);
+
+        let outcome = run_with_runtime(
+            &cfg,
+            vec![Message::text(Role::User, "go")],
+            String::new(),
+            &Ports {
+                provider: &provider,
+                tools: &tools,
+                store: &store,
+                sink: &sink,
+                redactor: &redactor,
+                pause: &|_| {},
+            },
+            &runtime,
+            &CancelToken::new(),
+        );
+        assert!(outcome.terminal_committed);
+        assert_eq!(outcome.content, "done-ok");
+        assert_eq!(
+            tools.0.load(Ordering::SeqCst),
+            1,
+            "forbidden_tool must never enter ToolPort::run"
+        );
+        // omit_trace_history: true keeps trace vectors empty while preserving request_count and usage_totals.
+        assert_eq!(outcome.request_count, 2);
+        assert!(outcome.requests.is_empty());
+        assert!(outcome.events.is_empty());
+        assert!(outcome.usage_rounds.is_empty());
+        assert_eq!(outcome.usage_totals.input_tokens, 120);
+        assert_eq!(outcome.usage_totals.output_tokens, 15);
+        assert_eq!(
+            *hook.after_seen.lock().unwrap(),
+            vec![
+                (1, "read_file".to_owned(), false),
+                (1, "forbidden_tool".to_owned(), true),
+            ]
+        );
+        assert_eq!(
+            *hook.rounds_seen.lock().unwrap(),
+            vec![(1, 2, "tool_calls".to_owned()), (2, 0, "stop".to_owned())]
+        );
+    }
+
+    #[test]
+    fn ledger_span_recovers_tool_name_and_arguments_during_bootstrap_backfill() {
+        struct DummyProvider;
+        impl ProviderPort for DummyProvider {
+            fn stream(
+                &self,
+                _: &ProviderRequest,
+                _: &mut dyn FnMut(StreamItem),
+                _: &CancelToken,
+            ) -> ProviderOutcome {
+                unreachable!()
+            }
+        }
+        struct DummyTools;
+        impl ToolPort for DummyTools {
+            fn effect_class(&self, _: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _: &ToolCall, _: &CancelToken) -> ToolRun {
+                unreachable!()
+            }
+        }
+        struct DummyStore;
+        impl DurableStore for DummyStore {
+            fn commit_tool_intent(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn commit_tool_settlement(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn save_checkpoint(&self, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn record_events(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn settle_terminal(&self, _: &Value, _: &Value) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn take_steers(&self) -> Result<Vec<Value>, StoreError> {
+                Ok(Vec::new())
+            }
+            fn confirm_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+        let cfg = SessionConfig {
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            turn_id: "u".into(),
+            owner_user_id: 1,
+            primary_model: "m".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+        let provider = DummyProvider;
+        let tools = DummyTools;
+        let store = DummyStore;
+        let sink = RecordingSink(Mutex::new(Vec::new()));
+        let redactor = super::super::redaction::ExactValueRedactor::new([]);
+        let ports = Ports {
+            provider: &provider,
+            tools: &tools,
+            store: &store,
+            sink: &sink,
+            redactor: &redactor,
+            pause: &|_| {},
+        };
+        let runtime = RuntimeOptions::default();
+        let cancel = CancelToken::new();
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls = vec![ToolCall {
+            id: "hist-call-1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+        }];
+        let tool_msg = Message::tool_result("hist-call-1", "fn main() {}");
+        let state = Loop {
+            config: &cfg,
+            ports: &ports,
+            runtime: &runtime,
+            cancel: &cancel,
+            emitter: Emitter::new("t", "a"),
+            fallback: FallbackState::new("m", ""),
+            ledger: SteerLedger::default(),
+            settlement: TurnSettlement::new(),
+            pending_events: Vec::new(),
+            request_messages: None,
+            history: vec![Arc::new(assistant), Arc::new(tool_msg.clone())],
+            turn_retries: 0,
+            stall_nudges: 0,
+            live_text: String::new(),
+            deadline_usage_unconfirmed: false,
+            tool_limit: None,
+            admitted_tool_calls: 0,
+            next_tool_round_num: 1,
+            last_request_round: 1,
+            bounded_tool_receipt_error: None,
+            tool_call_meta: HashMap::new(),
+            tool_outcome_order: Vec::new(),
+            trace: SessionOutcome {
+                kind: TerminalKind::Error,
+                terminal_committed: false,
+                settlement_error: None,
+                pending_terminal: None,
+                pending_steer_acks: Vec::new(),
+                pending_steer_requeues: Vec::new(),
+                control_errors: Vec::new(),
+                finish_reason: None,
+                content: String::new(),
+                error_kind: None,
+                error_detail: None,
+                request_count: 0,
+                requests: Vec::new(),
+                tools: Vec::new(),
+                fallbacks: Vec::new(),
+                billing_labels: Vec::new(),
+                usage_rounds: Vec::new(),
+                usage_totals: TurnUsageTotals::default(),
+                events: Vec::new(),
+                messages: Vec::new(),
+            },
+        };
+        let span = state.ledger_span(&tool_msg);
+        assert_eq!(span["tool_name"], "read_file");
+        assert_eq!(span["tool_arguments_json"], r#"{"path":"src/lib.rs"}"#);
     }
 }

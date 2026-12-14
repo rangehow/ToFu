@@ -2050,7 +2050,7 @@ fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
         &cancel,
     );
     assert!(matches!(launch, ToolRun::RefusedBeforeEntry { reason }
-        if reason.contains("requires an admitted zero-price local model")));
+        if reason.contains("requires an admitted model route")));
     let lookup = json!({"swarm_key":format!("swarm:{OWNER_ID}:conv-swarm")});
     assert!(client
         .query("swarm.session.get", lookup.as_object(), None, None)

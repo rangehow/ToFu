@@ -262,6 +262,7 @@ impl CoreSessionLauncher {
             ledger,
             require_action_on_open_work,
             omit_trace_history: true,
+            ..Default::default()
         };
         let mut messages = task.messages.clone();
         self.factory.enrich_messages(task, &mut messages);

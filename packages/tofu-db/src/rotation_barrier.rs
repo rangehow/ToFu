@@ -88,6 +88,21 @@ impl RotationBarrier {
             .unwrap_or_else(|error| error.into_inner());
         *guard
     }
+
+    /// Block event-driven until the generation advances past `since` (on
+    /// rotation prepare, publication lane release, or driver shutdown).
+    /// Performs zero wakeups while idle.
+    pub(crate) fn wait(&self, since: u64) -> u64 {
+        let guard = self
+            .generation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let guard = self
+            .condvar
+            .wait_while(guard, |generation| *generation == since)
+            .unwrap_or_else(|error| error.into_inner());
+        *guard
+    }
 }
 
 #[cfg(test)]
@@ -152,5 +167,30 @@ mod tests {
         assert_eq!(observed, since);
         assert!(began.elapsed() >= Duration::from_millis(10));
         assert!(began.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn event_driven_wait_blocks_without_polling_and_wakes_immediately_on_signal() {
+        let barrier = Arc::new(RotationBarrier::new());
+        let since = barrier.generation();
+        let waiter = Arc::clone(&barrier);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let observed = waiter.wait(since);
+            tx.send((observed, Instant::now())).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(60)).is_err(),
+            "event-driven wait must stay asleep while idle"
+        );
+        let signaled_at = Instant::now();
+        barrier.signal_install();
+        let (observed, woke_at) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(observed > since);
+        assert!(
+            woke_at.saturating_duration_since(signaled_at) < Duration::from_millis(50),
+            "rotation barrier wait did not wake immediately on signal"
+        );
+        handle.join().unwrap();
     }
 }

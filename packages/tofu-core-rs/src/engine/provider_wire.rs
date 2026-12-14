@@ -1107,7 +1107,9 @@ fn read_http1_head_with_connection<R: BufRead>(
                     if let Ok(secs) = value.parse::<u64>() {
                         retry_after_secs = Some(secs);
                     }
-                } else if name.eq_ignore_ascii_case("connection") {
+                } else if name.eq_ignore_ascii_case("connection")
+                    || name.eq_ignore_ascii_case("proxy-connection")
+                {
                     for token in value.split(',') {
                         let t = token.trim();
                         if t.eq_ignore_ascii_case("close") {
@@ -1150,6 +1152,41 @@ enum BodyFraming {
 pub struct Http1BodyReader<R: BufRead> {
     reader: R,
     framing: BodyFraming,
+    line_buf: String,
+}
+
+fn consume_crlf_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::Result<()> {
+    line_buf.clear();
+    let n = reader.read_line(line_buf)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "chunked HTTP body truncated before chunk terminator",
+        ));
+    }
+    if line_buf != "\r\n" && line_buf != "\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed HTTP chunk terminator",
+        ));
+    }
+    Ok(())
+}
+
+fn consume_trailers_into<R: BufRead>(reader: &mut R, line_buf: &mut String) -> io::Result<()> {
+    loop {
+        line_buf.clear();
+        let n = reader.read_line(line_buf)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "chunked HTTP body truncated before trailer terminator",
+            ));
+        }
+        if line_buf == "\r\n" || line_buf == "\n" {
+            return Ok(());
+        }
+    }
 }
 
 impl<R: BufRead> Http1BodyReader<R> {
@@ -1165,7 +1202,11 @@ impl<R: BufRead> Http1BodyReader<R> {
         } else {
             BodyFraming::CloseDelimited
         };
-        Self { reader, framing }
+        Self {
+            reader,
+            framing,
+            line_buf: String::new(),
+        }
     }
 
     fn is_reusable_eof(&self) -> bool {
@@ -1178,40 +1219,6 @@ impl<R: BufRead> Http1BodyReader<R> {
     fn into_inner_reader(self) -> R {
         self.reader
     }
-
-    fn consume_crlf(&mut self) -> io::Result<()> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "chunked HTTP body truncated before chunk terminator",
-            ));
-        }
-        if line != "\r\n" && line != "\n" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "malformed HTTP chunk terminator",
-            ));
-        }
-        Ok(())
-    }
-
-    fn consume_trailers(&mut self) -> io::Result<()> {
-        loop {
-            let mut line = String::new();
-            let n = self.reader.read_line(&mut line)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "chunked HTTP body truncated before trailer terminator",
-                ));
-            }
-            if line == "\r\n" || line == "\n" {
-                return Ok(());
-            }
-        }
-    }
 }
 
 impl<R: BufRead> Read for Http1BodyReader<R> {
@@ -1219,8 +1226,10 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
         if buf.is_empty() {
             return Ok(0);
         }
+        let reader = &mut self.reader;
+        let line_buf = &mut self.line_buf;
         match &mut self.framing {
-            BodyFraming::CloseDelimited => self.reader.read(buf),
+            BodyFraming::CloseDelimited => reader.read(buf),
             BodyFraming::ContentLength(remaining) => {
                 if *remaining == 0 {
                     return Ok(0);
@@ -1228,7 +1237,7 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
                 let limit = usize::try_from(*remaining)
                     .unwrap_or(usize::MAX)
                     .min(buf.len());
-                let n = self.reader.read(&mut buf[..limit])?;
+                let n = reader.read(&mut buf[..limit])?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1249,17 +1258,17 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
                 if *remaining_in_chunk == 0 {
                     if *need_crlf {
                         *need_crlf = false;
-                        self.consume_crlf()?;
+                        consume_crlf_into(reader, line_buf)?;
                     }
-                    let mut size_line = String::new();
-                    let n = self.reader.read_line(&mut size_line)?;
+                    line_buf.clear();
+                    let n = reader.read_line(line_buf)?;
                     if n == 0 {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "chunked HTTP body truncated before next chunk size",
                         ));
                     }
-                    let hex_token = size_line
+                    let hex_token = line_buf
                         .trim_end_matches(['\r', '\n'])
                         .split(';')
                         .next()
@@ -1272,37 +1281,22 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
                         )
                     })?;
                     if size == 0 {
-                        self.consume_trailers()?;
-                        if let BodyFraming::Chunked { eof, .. } = &mut self.framing {
-                            *eof = true;
-                        }
+                        consume_trailers_into(reader, line_buf)?;
+                        *eof = true;
                         return Ok(0);
                     }
-                    if let BodyFraming::Chunked {
-                        remaining_in_chunk,
-                        need_crlf,
-                        ..
-                    } = &mut self.framing
-                    {
-                        *remaining_in_chunk = size;
-                        *need_crlf = true;
-                    }
+                    *remaining_in_chunk = size;
+                    *need_crlf = true;
                 }
-                let remaining = match &mut self.framing {
-                    BodyFraming::Chunked {
-                        remaining_in_chunk, ..
-                    } => remaining_in_chunk,
-                    _ => unreachable!(),
-                };
-                let limit = (*remaining).min(buf.len());
-                let n = self.reader.read(&mut buf[..limit])?;
+                let limit = (*remaining_in_chunk).min(buf.len());
+                let n = reader.read(&mut buf[..limit])?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "chunked HTTP body truncated mid-chunk",
                     ));
                 }
-                *remaining -= n;
+                *remaining_in_chunk -= n;
                 Ok(n)
             }
         }
@@ -1361,22 +1355,23 @@ fn reject_header_injection(field: &str, value: &str) -> Result<(), TransportFail
     Ok(())
 }
 
-fn encode_http1_post_request(
+fn encode_http1_post_headers(
     target: &str,
     host_header: &str,
     request: &SealedRequest,
     trace_id: &str,
 ) -> Result<Vec<u8>, TransportFailure> {
-    encode_http1_post_request_mode(target, host_header, request, trace_id, false, None)
+    encode_http1_post_headers_mode(target, host_header, request, trace_id, false, None, false)
 }
 
-fn encode_http1_post_request_mode(
+fn encode_http1_post_headers_mode(
     target: &str,
     host_header: &str,
     request: &SealedRequest,
     trace_id: &str,
     keep_alive: bool,
     proxy_authorization: Option<&str>,
+    proxy_connection_keep_alive: bool,
 ) -> Result<Vec<u8>, TransportFailure> {
     reject_header_injection("request target", target)?;
     reject_header_injection("Host header", host_header)?;
@@ -1385,14 +1380,17 @@ fn encode_http1_post_request_mode(
         reject_header_injection("Proxy-Authorization header", auth)?;
     }
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-    let mut wire = Vec::with_capacity(256 + request.payload.len());
+    let mut headers = Vec::with_capacity(256);
     let _ = write!(
-        wire,
+        headers,
         "POST {target} HTTP/1.1\r\nHost: {host_header}\r\nConnection: {conn_hdr}\r\nContent-Length: {}\r\n",
         request.payload.len()
     );
+    if proxy_connection_keep_alive {
+        let _ = write!(headers, "Proxy-Connection: {conn_hdr}\r\n");
+    }
     if let Some(auth) = proxy_authorization {
-        let _ = write!(wire, "Proxy-Authorization: {auth}\r\n");
+        let _ = write!(headers, "Proxy-Authorization: {auth}\r\n");
     }
     let mut has_trace = false;
     for (name, value) in &request.headers {
@@ -1409,23 +1407,60 @@ fn encode_http1_post_request_mode(
         if name.eq_ignore_ascii_case("x-request-id") {
             has_trace = true;
         }
-        let _ = write!(wire, "{name}: {value}\r\n");
+        let _ = write!(headers, "{name}: {value}\r\n");
     }
     if !has_trace && !trace_id.is_empty() {
-        let _ = write!(wire, "X-Request-Id: {trace_id}\r\n");
+        let _ = write!(headers, "X-Request-Id: {trace_id}\r\n");
     }
-    wire.extend_from_slice(b"\r\n");
-    wire.extend_from_slice(&request.payload);
-    Ok(wire)
+    headers.extend_from_slice(b"\r\n");
+    Ok(headers)
+}
+
+fn write_all_vectored_pair<W: Write>(
+    stream: &mut W,
+    mut head: &[u8],
+    mut body: &[u8],
+) -> io::Result<()> {
+    while !head.is_empty() || !body.is_empty() {
+        let written = if !head.is_empty() && !body.is_empty() {
+            let bufs = [io::IoSlice::new(head), io::IoSlice::new(body)];
+            stream.write_vectored(&bufs)
+        } else if !head.is_empty() {
+            stream.write(head)
+        } else {
+            stream.write(body)
+        };
+        match written {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole HTTP request",
+                ));
+            }
+            Ok(n) => {
+                if n <= head.len() {
+                    head = &head[n..];
+                } else {
+                    let rem = n - head.len();
+                    head = &[];
+                    body = &body[rem..];
+                }
+            }
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    stream.flush()
 }
 
 fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
     mut stream: S,
-    wire: &[u8],
+    headers: &[u8],
+    body: &[u8],
     guard: CancelGuard,
     cancel: &CancelToken,
 ) -> Result<StreamingHttpBody, TransportFailure> {
-    if let Err(err) = stream.write_all(wire).and_then(|()| stream.flush()) {
+    if let Err(err) = write_all_vectored_pair(&mut stream, headers, body) {
         return Err(if cancel.is_cancelled() {
             TransportFailure::Cancelled
         } else {
@@ -2270,6 +2305,13 @@ impl Write for PooledTransportStream {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Plain(tcp) => tcp.write_vectored(bufs),
+            Self::Tls(tls) => tls.write_vectored(bufs),
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Plain(tcp) => tcp.flush(),
@@ -2591,13 +2633,14 @@ impl HttpStreamingTransport {
     fn send_on_stream(
         &self,
         mut stream: PooledTransportStream,
-        wire: &[u8],
+        headers: &[u8],
+        body: &[u8],
         guard: CancelGuard,
         cancel: &CancelToken,
         pool_key: KeepAliveKey,
         reusable_route: bool,
     ) -> Result<StreamingHttpBody, TransportFailure> {
-        if let Err(err) = stream.write_all(wire).and_then(|()| stream.flush()) {
+        if let Err(err) = write_all_vectored_pair(&mut stream, headers, body) {
             return Err(if cancel.is_cancelled() {
                 TransportFailure::Cancelled
             } else {
@@ -2639,7 +2682,8 @@ impl HttpStreamingTransport {
         proxy: Option<&ParsedProxy>,
     ) -> Result<StreamingHttpBody, TransportFailure> {
         let is_http_proxy = proxy.is_some_and(ParsedProxy::is_http);
-        let request_target = if target.scheme == HttpScheme::Http && is_http_proxy {
+        let plain_via_http_proxy = target.scheme == HttpScheme::Http && is_http_proxy;
+        let request_target = if plain_via_http_proxy {
             request.url.as_str()
         } else {
             target.path.as_str()
@@ -2649,14 +2693,15 @@ impl HttpStreamingTransport {
         } else {
             None
         };
-        let keep_alive = proxy.is_none();
-        let wire = encode_http1_post_request_mode(
+        let keep_alive = true;
+        let headers = encode_http1_post_headers_mode(
             request_target,
             &target.host_header(),
             request,
             trace_id,
             keep_alive,
             proxy_authorization,
+            plain_via_http_proxy,
         )?;
         let pool_key = KeepAliveKey {
             scheme: target.scheme,
@@ -2665,12 +2710,8 @@ impl HttpStreamingTransport {
             proxy: proxy.map(ParsedProxy::authority),
         };
 
-        // 1. Try reusing a warm keep-alive TCP/TLS connection from the pool.
-        let cached = if keep_alive {
-            self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key))
-        } else {
-            None
-        };
+        // 1. Try reusing a warm keep-alive TCP/TLS (or proxied tunnel) connection from the pool.
+        let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
         if let Some(stream) = cached {
             if let Ok(cancel_socket) = stream.try_clone_socket() {
                 let guard = cancel.on_cancel(move || {
@@ -2679,7 +2720,15 @@ impl HttpStreamingTransport {
                 if cancel.is_cancelled() {
                     return Err(TransportFailure::Cancelled);
                 }
-                match self.send_on_stream(stream, &wire, guard, cancel, pool_key.clone(), true) {
+                match self.send_on_stream(
+                    stream,
+                    &headers,
+                    &request.payload,
+                    guard,
+                    cancel,
+                    pool_key.clone(),
+                    true,
+                ) {
                     Ok(body) => return Ok(body),
                     Err(TransportFailure::Cancelled) => return Err(TransportFailure::Cancelled),
                     // Pooled idle connection closed by peer before response headers -> redial fresh.
@@ -2693,7 +2742,15 @@ impl HttpStreamingTransport {
         let (stream, guard) = self
             .dial_fresh_with_proxy(target, proxy, cancel)
             .map_err(TransportFailure::from)?;
-        self.send_on_stream(stream, &wire, guard, cancel, pool_key, keep_alive)
+        self.send_on_stream(
+            stream,
+            &headers,
+            &request.payload,
+            guard,
+            cancel,
+            pool_key,
+            keep_alive,
+        )
     }
 
     fn report_route(
@@ -2853,7 +2910,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                 _ => None,
             };
             let is_http_proxy = proxy.as_ref().is_some_and(ParsedProxy::is_http);
-            let request_target = if target.scheme == HttpScheme::Http && is_http_proxy {
+            let plain_via_http_proxy = target.scheme == HttpScheme::Http && is_http_proxy;
+            let request_target = if plain_via_http_proxy {
                 request.url.as_str()
             } else {
                 target.path.as_str()
@@ -2863,14 +2921,15 @@ impl StreamingTransportPort for HttpStreamingTransport {
             } else {
                 None
             };
-            let keep_alive = proxy.is_none();
-            let wire = encode_http1_post_request_mode(
+            let keep_alive = true;
+            let headers = encode_http1_post_headers_mode(
                 request_target,
                 &target.host_header(),
                 request,
                 trace_id,
                 keep_alive,
                 proxy_authorization,
+                plain_via_http_proxy,
             )?;
             let pool_key = KeepAliveKey {
                 scheme: target.scheme,
@@ -2880,9 +2939,10 @@ impl StreamingTransportPort for HttpStreamingTransport {
             };
             let started = Instant::now();
 
-            // Reuse keep-alive stream only for direct routes; a stale pooled socket
-            // falls through to fresh dial on the same admitted route.
-            if keep_alive {
+            // Reuse keep-alive stream for direct and proxied routes keyed by
+            // (scheme, host, port, proxy); a stale pooled socket falls through
+            // to a fresh dial on the same admitted route.
+            {
                 let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
                 if let Some(stream) = cached {
                     if let Ok(cancel_socket) = stream.try_clone_socket() {
@@ -2894,7 +2954,8 @@ impl StreamingTransportPort for HttpStreamingTransport {
                         }
                         match self.send_on_stream(
                             stream,
-                            &wire,
+                            &headers,
+                            &request.payload,
                             guard,
                             cancel,
                             pool_key.clone(),
@@ -2945,7 +3006,15 @@ impl StreamingTransportPort for HttpStreamingTransport {
             };
 
             // Once bytes are written on an established stream, never replay on another route.
-            match self.send_on_stream(stream, &wire, guard, cancel, pool_key, keep_alive) {
+            match self.send_on_stream(
+                stream,
+                &headers,
+                &request.payload,
+                guard,
+                cancel,
+                pool_key,
+                keep_alive,
+            ) {
                 Ok(body) => {
                     if body.status == 407 && proxy.is_some() {
                         Self::report_route(
@@ -3041,8 +3110,8 @@ impl StreamingTransportPort for Http1LoopbackTransport {
             return Err(TransportFailure::Cancelled);
         }
         let (path, host) = request_path_and_host(&request.url, self.addr);
-        let wire = encode_http1_post_request(&path, &host, request, trace_id)?;
-        write_and_open_http1_stream(stream, &wire, guard, cancel)
+        let headers = encode_http1_post_headers(&path, &host, request, trace_id)?;
+        write_and_open_http1_stream(stream, &headers, &request.payload, guard, cancel)
     }
 }
 
@@ -3839,12 +3908,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             messages,
             round: request.round,
         };
-        let extended_cache_ttl = std::env::var("CACHE_EXTENDED_TTL").ok().is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
+        let mut merged_extras = self.wire_extras.clone().unwrap_or_default();
+        // Derive extended cache TTL strictly from the route/profile latched at
+        // conversation/epoch start (zero per-round ambient env polling).
+        let latched_extended_ttl = merged_extras
+            .shift_remove("_extended_cache_ttl")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let profile_extended_ttl = target
+            .inference_profile
+            .as_ref()
+            .and_then(|p| p.get("features"))
+            .and_then(|f| f.get("extended_cache_ttl"))
+            .and_then(Value::as_str)
+            == Some("supported");
+        let extended_cache_ttl = latched_extended_ttl || profile_extended_ttl;
         let default_profiles =
             default_gateway_profiles(&target.base_url, target.protocol, &target.wire_model_id);
         let route = RouteSpec {
@@ -3884,7 +3962,6 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             },
             reasoning: effective_reasoning,
         };
-        let mut merged_extras = self.wire_extras.clone().unwrap_or_default();
         if !self.lineage.is_empty()
             && !merged_extras.contains_key("_prompt_cache_key")
             && supports_openai_prompt_cache_key(
@@ -3904,7 +3981,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         if metered_protocol.is_some_and(|protocol| protocol != target.protocol) {
             return Err("The metered request protocol does not match the admitted route".into());
         }
-        if metered_protocol == Some(Protocol::OpenAi) {
+        let stream_usage_unsupported = target
+            .inference_profile
+            .as_ref()
+            .and_then(|p| p.get("features"))
+            .and_then(Value::as_object)
+            .is_some_and(|features| {
+                features
+                    .get("stream_include_usage")
+                    .or_else(|| features.get("stream_options"))
+                    .and_then(Value::as_str)
+                    == Some("unsupported")
+            });
+        if metered_protocol == Some(Protocol::OpenAi)
+            || (target.protocol == Protocol::OpenAi && !stream_usage_unsupported)
+        {
             merged_extras.insert("_tofuMeteredStreamUsage".into(), json!(true));
         }
         let extras_ref = (!merged_extras.is_empty()).then_some(&merged_extras);
@@ -4446,24 +4537,37 @@ fn is_geo_blocked_http_error(status: u16, detail: &str) -> bool {
         || lower.contains("country, region, or territory not supported")
 }
 
-fn default_gateway_profiles(base_url: &str, protocol: Protocol, wire_model_id: &str) -> Vec<Value> {
-    if protocol == Protocol::Anthropic || crate::route::is_claude(wire_model_id) {
-        let host = url::Url::parse(base_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
-            .unwrap_or_default();
-        if !host.is_empty() {
-            return vec![json!({
-                "match": {"host": host},
-                "traits": {
-                    "tool_name_budget_bytes": {
-                        "anthropic": {"claude": 448}
-                    }
-                }
-            })];
-        }
+/// Default gateway profile traits for third-party Anthropic-protocol Claude
+/// gateways (e.g. FRIDAY / Bedrock-backed proxies) whose upstream enforces a
+/// 448-byte tool-name list budget (`route.rs::tool_name_budget_bytes`).
+///
+/// Direct `api.anthropic.com` / `*.anthropic.com` endpoints and loopback mocks
+/// do not carry this gateway constraint and return an empty profile list.
+pub fn default_gateway_profiles(
+    base_url: &str,
+    protocol: Protocol,
+    wire_model_id: &str,
+) -> Vec<Value> {
+    if protocol != Protocol::Anthropic || !crate::route::is_claude(wire_model_id) {
+        return Vec::new();
     }
-    Vec::new()
+    let host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if host.is_empty()
+        || host == "anthropic.com"
+        || host.ends_with(".anthropic.com")
+        || target_is_loopback(&host)
+    {
+        return Vec::new();
+    }
+    vec![json!({
+        "hosts": [host],
+        "traits": {
+            "anthropic_claude_tool_name_budget_bytes": 448
+        }
+    })]
 }
 
 fn supports_openai_prompt_cache_key(
@@ -4622,5 +4726,242 @@ mod context_overflow_classification_tests {
             map_parsed_outcome(&raised, String::new(), true),
             ProviderOutcome::ContextOverflow { .. }
         ));
+    }
+
+    #[test]
+    fn default_gateway_profiles_matches_route_schema_for_gateways_and_excludes_direct_anthropic() {
+        let gateway_url = "https://aigc.sankuai.com/v1";
+        let profiles =
+            default_gateway_profiles(gateway_url, Protocol::Anthropic, "claude-sonnet-4-5");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0]["hosts"], json!(["aigc.sankuai.com"]));
+        assert_eq!(
+            profiles[0]["traits"]["anthropic_claude_tool_name_budget_bytes"],
+            json!(448)
+        );
+        let route = RouteSpec {
+            base_url: gateway_url,
+            api_key: "sk-test",
+            gateway_profiles: &profiles,
+            inference_profile: None,
+            extended_cache_ttl: false,
+            lineage: "",
+            working_dir: "",
+        };
+        assert_eq!(
+            crate::route::tool_name_budget_bytes(&route, "anthropic", "claude-sonnet-4-5"),
+            448
+        );
+
+        // Build >448 bytes of tool names including discovery gateway pair and verify sealing caps <= 448.
+        let mut tools = vec![
+            json!({"type":"function","function":{"name":"search_tools","description":"search","parameters":{"type":"object","properties":{}}}}),
+            json!({"type":"function","function":{"name":"execute","description":"exec","parameters":{"type":"object","properties":{}}}}),
+        ];
+        for i in 0..25 {
+            tools.push(json!({
+                "type": "function",
+                "function": {
+                    "name": format!("custom_deliverable_tool_name_{i:02}"),
+                    "description": "d",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }));
+        }
+        let req = ProviderRequest::new(
+            "claude-sonnet-4-5".into(),
+            vec![Message::text(super::super::types::Role::User, "hi")],
+            1,
+            true,
+        );
+        let options = RequestOptions {
+            protocol: Protocol::Anthropic,
+            route,
+            max_tokens: 1024,
+            temperature: None,
+            tools: Some(&tools),
+            reasoning: None,
+        };
+        let prepared = prepare(&req, &options).expect("sealed gateway request");
+        let name_bytes: usize = prepared.sealed.tool_names.iter().map(|n| n.len() + 1).sum();
+        assert!(
+            name_bytes <= 448,
+            "gateway tool_names bytes ({name_bytes}) must fit 448-byte budget"
+        );
+        assert!(prepared
+            .sealed
+            .tool_names
+            .iter()
+            .any(|n| n == "search_tools"));
+        assert!(prepared.sealed.tool_names.iter().any(|n| n == "execute"));
+
+        // Direct api.anthropic.com MUST return 0 budget.
+        let direct_profiles = default_gateway_profiles(
+            "https://api.anthropic.com/v1",
+            Protocol::Anthropic,
+            "claude-sonnet-4-5",
+        );
+        assert!(direct_profiles.is_empty());
+        let direct_route = RouteSpec {
+            base_url: "https://api.anthropic.com/v1",
+            api_key: "sk-test",
+            gateway_profiles: &direct_profiles,
+            inference_profile: None,
+            extended_cache_ttl: false,
+            lineage: "",
+            working_dir: "",
+        };
+        assert_eq!(
+            crate::route::tool_name_budget_bytes(&direct_route, "anthropic", "claude-sonnet-4-5"),
+            0
+        );
+        // Non-Anthropic and loopback also return empty.
+        assert!(
+            default_gateway_profiles(gateway_url, Protocol::OpenAi, "claude-sonnet-4-5").is_empty()
+        );
+        assert!(default_gateway_profiles(
+            "http://127.0.0.1:8080/v1",
+            Protocol::Anthropic,
+            "claude-sonnet-4-5"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn http_streaming_transport_reuses_keep_alive_connection_through_http_proxy() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = proxy_listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            for idx in 1..=2 {
+                let mut req_line = String::new();
+                assert!(reader.read_line(&mut req_line).unwrap() > 0);
+                assert!(
+                    req_line
+                        .starts_with("POST http://upstream.example/v1/chat/completions HTTP/1.1"),
+                    "unexpected proxy request line: {req_line}"
+                );
+                let mut content_len = 0usize;
+                let mut saw_keep_alive = false;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                        break;
+                    }
+                    let lower = hdr.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("connection:") && lower.contains("keep-alive") {
+                        saw_keep_alive = true;
+                    }
+                }
+                assert!(
+                    saw_keep_alive,
+                    "proxied request #{idx} must request keep-alive"
+                );
+                let mut req_body = vec![0u8; content_len];
+                reader.read_exact(&mut req_body).unwrap();
+                let resp_body = format!("chunk-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                writer.write_all(resp.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let transport = HttpStreamingTransport::new()
+            .unwrap()
+            .with_http_proxy(&format!("http://{proxy_addr}"))
+            .unwrap();
+        let req = SealedRequest {
+            url: "http://upstream.example/v1/chat/completions".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            payload: br#"{"ok":true}"#.to_vec(),
+            tool_names: Vec::new(),
+        };
+        let cancel = CancelToken::new();
+        for idx in 1..=2 {
+            let mut body = transport
+                .open_stream(&req, &format!("trace-{idx}"), &cancel)
+                .unwrap();
+            assert_eq!(body.status, 200);
+            let mut text = String::new();
+            body.reader.read_to_string(&mut text).unwrap();
+            assert_eq!(text, format!("chunk-{idx}"));
+            drop(body);
+        }
+        server.join().unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "proxied HTTP/1.1 requests must reuse the pooled proxy socket"
+        );
+    }
+
+    #[test]
+    fn openai_streaming_always_emits_stream_options_unless_declared_unsupported() {
+        let make_provider = |profile: Option<Value>| {
+            let target = WireEndpointTarget {
+                protocol: Protocol::OpenAi,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "sk-test".into(),
+                wire_model_id: "gpt-5.4".into(),
+                max_tokens: 1024,
+                inference_profile: profile,
+                extra_headers: Vec::new(),
+            };
+            let mut routes = HashMap::new();
+            routes.insert("gpt-5.4".into(), vec![target]);
+            ResilientStreamingProvider {
+                transport: Arc::new(HttpStreamingTransport::new().unwrap()),
+                routes,
+                temperature: None,
+                tools: None,
+                reasoning: None,
+                lineage: "conv-1".into(),
+                working_dir: String::new(),
+                trace_id: "test-stream-options".into(),
+                sleep_fn: None,
+                circuit_breaker: None,
+                wire_extras: None,
+                retry: RetryBackoffConfig::default(),
+            }
+        };
+        let req = ProviderRequest::new(
+            "gpt-5.4".into(),
+            vec![Message::text(super::super::types::Role::User, "hello")],
+            1,
+            false,
+        );
+        let p_default = make_provider(None);
+        let target_default = &p_default.routes["gpt-5.4"][0];
+        let prep = p_default
+            .prepare_for_target(&req, target_default, None, None, true, false)
+            .unwrap();
+        let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
+        assert_eq!(body["stream_options"]["include_usage"], json!(true));
+
+        let p_unsup = make_provider(Some(json!({
+            "features": {"stream_include_usage": "unsupported"}
+        })));
+        let target_unsup = &p_unsup.routes["gpt-5.4"][0];
+        let prep_unsup = p_unsup
+            .prepare_for_target(&req, target_unsup, None, None, true, false)
+            .unwrap();
+        let body_unsup: Value = serde_json::from_slice(&prep_unsup.sealed.payload).unwrap();
+        assert!(body_unsup.get("stream_options").is_none());
     }
 }

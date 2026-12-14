@@ -176,13 +176,13 @@ fn handed_off_child_keeps_its_original_execution_deadline() {
             Ok(())
         });
     }
-    let mut child = command.spawn().unwrap();
+    let child = command.spawn().unwrap();
     let identity = capture_pid(child.id()).unwrap();
-    let (_stop_sender, stop_receiver) = mpsc::channel();
+    let state = HandoffStopState::new(true);
+    let _stop = HandoffStop::new(None, Arc::clone(&state));
     let deadline = Instant::now() + Duration::from_millis(20);
     let (status, timed_out, interrupted) =
-        wait_for_handoff_stop(&mut child, identity, stop_receiver, || true, Some(deadline))
-            .unwrap();
+        wait_for_handoff_stop(child, identity, state, Some(deadline)).unwrap();
     assert!(Instant::now() >= deadline);
     assert!(matches!(
         status.signal(),
@@ -190,6 +190,61 @@ fn handed_off_child_keeps_its_original_execution_deadline() {
     ));
     assert!(timed_out);
     assert!(!interrupted);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn handed_off_child_reacts_immediately_to_normal_exit_and_stop() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use tofu_process_identity::checkpoint_writer::capture_pid;
+
+    // 1. Immediate normal exit reaction (no 10ms polling lag).
+    let child = Command::new("/bin/true").spawn().unwrap();
+    let identity = capture_pid(child.id()).unwrap();
+    let state = HandoffStopState::new(true);
+    let _stop = HandoffStop::new(None, Arc::clone(&state));
+    let t0 = Instant::now();
+    let (status, timed_out, interrupted) =
+        wait_for_handoff_stop(child, identity, state, Some(t0 + Duration::from_secs(10))).unwrap();
+    assert!(status.success());
+    assert!(!timed_out);
+    assert!(!interrupted);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "event-driven wait must return promptly on exit"
+    );
+
+    // 2. Immediate stop-signal reaction while blocked on long-lived child.
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("60");
+    // SAFETY: only async-signal-safe setsid runs before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    let identity = capture_pid(child.id()).unwrap();
+    let state = HandoffStopState::new(true);
+    let stop = HandoffStop::new(None, Arc::clone(&state));
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        assert!(stop.request());
+    });
+    let t1 = Instant::now();
+    let (_status, timed_out, interrupted) =
+        wait_for_handoff_stop(child, identity, state, Some(t1 + Duration::from_secs(30))).unwrap();
+    stopper.join().unwrap();
+    assert!(!timed_out);
+    assert!(interrupted);
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "event-driven stop must interrupt long child promptly"
+    );
 }
 
 #[test]

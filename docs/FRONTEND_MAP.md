@@ -30,6 +30,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 | --- | --- | --- | --- | --- | --- |
 | `command-palette` | `frontend/src/surfaces/command-palette/` | yes | yes | yes | yes |
 | `conv-refs` | `frontend/src/surfaces/conv-refs/` | yes | yes | no | yes |
+| `conversation-dock` | `frontend/src/surfaces/conversation-dock/` | yes | yes | yes | yes |
 | `log-clean` | `frontend/src/surfaces/log-clean/` | yes | yes | no | yes |
 | `onboarding` | `frontend/src/surfaces/onboarding/` | yes | yes | no | yes |
 | `resource-hub` | `frontend/src/surfaces/resource-hub/` | yes | yes | yes | yes |

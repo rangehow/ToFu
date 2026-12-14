@@ -27,6 +27,39 @@ pub struct ReasoningBlock {
     pub provider_hint: Option<String>,
 }
 
+#[derive(Default)]
+struct CachedBase64(std::sync::OnceLock<std::sync::Arc<str>>);
+
+impl CachedBase64 {
+    fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    fn get_or_init(&self, encode: impl FnOnce() -> String) -> &str {
+        self.0
+            .get_or_init(|| std::sync::Arc::from(encode()))
+            .as_ref()
+    }
+}
+
+impl Clone for CachedBase64 {
+    fn clone(&self) -> Self {
+        let cloned = Self::new();
+        if let Some(existing) = self.0.get() {
+            let _ = cloned.0.set(std::sync::Arc::clone(existing));
+        }
+        cloned
+    }
+}
+
+impl PartialEq for CachedBase64 {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CachedBase64 {}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum MessageImage {
     Reference(ImageReference),
@@ -38,6 +71,7 @@ pub struct VerifiedImage {
     reference: ImageReference,
     mime: &'static str,
     bytes: std::sync::Arc<[u8]>,
+    encoded_data_uri: CachedBase64,
 }
 
 impl std::fmt::Debug for MessageImage {
@@ -65,6 +99,7 @@ impl MessageImage {
             reference,
             mime,
             bytes: bytes.into(),
+            encoded_data_uri: CachedBase64::new(),
         })
     }
 
@@ -75,14 +110,16 @@ impl MessageImage {
         }
     }
 
-    pub(super) fn data_uri(&self) -> Option<String> {
+    pub(super) fn data_uri(&self) -> Option<&str> {
         match self {
             Self::Reference(_) => None,
-            Self::Verified(image) => Some(format!(
-                "data:{};base64,{}",
-                image.mime,
-                STANDARD.encode(&image.bytes)
-            )),
+            Self::Verified(image) => Some(image.encoded_data_uri.get_or_init(|| {
+                format!(
+                    "data:{};base64,{}",
+                    image.mime,
+                    STANDARD.encode(&image.bytes)
+                )
+            })),
         }
     }
 }
@@ -98,6 +135,7 @@ pub struct VerifiedVideo {
     reference: VideoReference,
     mime: String,
     bytes: std::sync::Arc<[u8]>,
+    encoded_b64: CachedBase64,
 }
 
 impl std::fmt::Debug for MessageVideo {
@@ -121,6 +159,7 @@ impl MessageVideo {
             reference,
             mime,
             bytes: bytes.into(),
+            encoded_b64: CachedBase64::new(),
         })
     }
 
@@ -131,10 +170,15 @@ impl MessageVideo {
         }
     }
 
-    pub(super) fn inline_data(&self) -> Option<(&str, String)> {
+    pub(super) fn inline_data(&self) -> Option<(&str, &str)> {
         match self {
             Self::Reference(_) => None,
-            Self::Verified(video) => Some((&video.mime, STANDARD.encode(&video.bytes))),
+            Self::Verified(video) => Some((
+                &video.mime,
+                video
+                    .encoded_b64
+                    .get_or_init(|| STANDARD.encode(&video.bytes)),
+            )),
         }
     }
 }

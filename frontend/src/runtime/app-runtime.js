@@ -51,12 +51,8 @@ import { createComposerOptionsSheet } from '../composer-options-sheet';
 // Temporary lexical bridge; remove when the sidebar presentation migrates to TypeScript.
 import { createBackgroundActivityController } from '../background-activity-controller';
 
-import { createAgentSidebarDock, backgroundAgentContextHost } from '../agent-sidebar-dock';
-
-import { agentDockProjection } from '../agent-sidebar-dock-projection';
 import { coordinatorWorkerStatus } from '../features/coordinator-worker-status';
 
-import { swarmMessagesProjection } from '../conversation/presentation/swarm-messages-projection';
 import { createBackgroundActivityEvidenceObserver } from '../conversation/presentation/background-command-completion';
 import { createSidebarSearchController } from '../sidebar-search-controller';
 import { createBackendAvailabilityMonitor } from '../backend-availability-monitor';
@@ -4435,6 +4431,10 @@ const ExportImages = (() => {
     },
     refreshConversationFiles: function () {
       _hideFilesButton();
+    },
+    getConversationFiles: function () {
+      return _loaded && typeof _loaded.getConversationFiles === "function"
+        ? _loaded.getConversationFiles() : [];
     },
   };
 })();
@@ -12076,6 +12076,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
     if (typeof reconcileTurnInlineEditors === 'function') {
       reconcileTurnInlineEditors();
     }
+    runtimeScope.syncConversationDock?.();
   },
 });
 
@@ -17138,9 +17139,10 @@ function _mirrorRailGeometry() {
    * one grant). .chat-inner's inline value overrides the stylesheet's 232px
    * fallback; clearing it (no rail) restores the stylesheet default. */
   const paneW = cont ? cont.clientWidth : 0;
+  const dockOpen = document.body.classList.contains('conv-dock-open');
   const msgMeasure = parseFloat(
     getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
-  const granted = _adaptiveRailWidth(paneW, msgMeasure);
+  const granted = dockOpen ? 0 : _adaptiveRailWidth(paneW, msgMeasure);
   const rw = granted > 0 ? granted + 'px' : '';
   const rg = granted > 0 ? _RAIL_GAP + 'px' : '';
   /* Skip the write when unchanged — a no-op setProperty still invalidates
@@ -17491,6 +17493,9 @@ const _cinemaDirectorController = (() => {
     onVisibilityChange: () => {
       if (typeof _scheduleReflow === 'function') _scheduleReflow();
     },
+    onSnapshotChange: () => {
+      runtimeScope.syncConversationDock?.();
+    },
   };
   const ensure = () => {
     if (instance) return Promise.resolve(instance);
@@ -17539,6 +17544,21 @@ const _cinemaDirectorController = (() => {
     },
     closeDrawer() {
       instance?.closeDrawer();
+    },
+    getSnapshot() {
+      return instance ? instance.getSnapshot?.() ?? null : null;
+    },
+    openSlideStudio(deckPath, convId, page) {
+      if (instance) { instance.openSlideStudio?.(deckPath, convId, page); return; }
+      void ensure().then((ctrl) => ctrl?.openSlideStudio?.(deckPath, convId, page));
+    },
+    openVideoTheater(src, caption, opts) {
+      if (instance) { instance.openVideoTheater?.(src, caption, opts); return; }
+      void ensure().then((ctrl) => ctrl?.openVideoTheater?.(src, caption, opts));
+    },
+    previewImage(src, caption) {
+      if (instance) { instance.previewImage?.(src, caption); return; }
+      void ensure().then((ctrl) => ctrl?.previewImage?.(src, caption));
     },
   };
 })();
@@ -17894,6 +17914,7 @@ function _startBuildWatch() {
       openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
+      toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
       closeApply: closeApplyModal, closePreview,
       closeMemory: () => runtimeScope.closeMemoryModal?.(),
       closeUpdate: () => runtimeScope.closeUpdateModal?.(),
@@ -18742,6 +18763,7 @@ function loadCompactionHistory(conversationId) {
   function _doUpdate() {
     const s = _ensureBar();
     if (s) s.update(_meterSnapshot());
+    runtimeScope.syncConversationDock?.();
   }
 
   /* Existing event entry point retained; compactions update quietly. */
@@ -18829,28 +18851,47 @@ let backgroundConversationActivity = new Map();
   let _state = null;
 
   let _dock = null;
+  let _dockBundle = null;
+  let _dockBundleLoading = false;
+
+  function _ensureDockBundle() {
+    if (_dockBundle) return _dockBundle;
+    if (_dockBundleLoading || _disposed) return null;
+    const loader = runtimeScope._loadAgentDockBundle;
+    if (typeof loader !== 'function') return null;
+    _dockBundleLoading = true;
+    Promise.resolve(loader()).then((mod) => {
+      _dockBundleLoading = false;
+      if (_disposed || !mod) return;
+      _dockBundle = mod;
+      _updateDock();
+    }, () => {
+      _dockBundleLoading = false;
+    });
+    return null;
+  }
 
   function _mountDock() {
-    if (_disposed) return;
+    if (_disposed || !_dockBundle) return;
     const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
     const input = runtimeScope.ConversationTurnRead?.latest?.(
       convId, turn => ['human', 'critic', 'virtual_user'].includes(turn.actor), 'main',
     );
-    const host = backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
-    if (!_dock && host) _dock = createAgentSidebarDock({ host, translate: _tt });
+    const host = _dockBundle.backgroundAgentContextHost(document.getElementById('chatInner'), convId, input?.turnId);
+    if (!_dock && host) _dock = _dockBundle.createAgentSidebarDock({ host, translate: _tt });
     _dock?.mount(host);
   }
 
-  function _updateDock() {
-    if (_disposed) return;
-    _mountDock();
-    if (!_dock) return;
+  function _readDockAgentItems() {
+    if (_disposed) return [];
     const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
     const conv = getConvById(convId);
-    // Temporary retained rendering ports; remove when swarm cards migrate.
     const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
     const swarms = summarizeBackgroundActivity(_last, convId).swarms;
-    _dock.update(convId || '', agentDockProjection({
+    if (!turns.length && !swarms.length) return [];
+    const bundle = _ensureDockBundle();
+    if (!bundle) return [];
+    return bundle.agentDockProjection({
       turns,
       swarms,
       recover: (...args) => _recoverSwarmAgents(...args),
@@ -18859,8 +18900,27 @@ let backgroundConversationActivity = new Map();
       openConversation: loadConversation,
       stopAgent: _stopAgent,
       translate: _tt,
-    }), swarmMessagesProjection(turns, swarms));
+    });
+  }
+
+  function _updateDock() {
+    if (_disposed) return;
+    const convId = typeof activeConvId !== 'undefined' ? activeConvId : '';
+    const conv = getConvById(convId);
+    // Temporary retained rendering ports; remove when swarm cards migrate.
+    const turns = conv ? runtimeScope.ConversationSwarmPresentation?.candidates(conv) || [] : [];
+    const swarms = summarizeBackgroundActivity(_last, convId).swarms;
+    if (turns.length || swarms.length || _dock) {
+      const bundle = _ensureDockBundle();
+      if (bundle) {
+        _mountDock();
+        if (_dock) {
+          _dock.update(convId || '', _readDockAgentItems(), bundle.swarmMessagesProjection(turns, swarms));
+        }
+      }
+    }
     _demandDockReconciliation(convId || '', turns);
+    runtimeScope.syncConversationDock?.();
   }
 
   /* The dock lists launches whose panels may never render (older Turns), so
@@ -19197,6 +19257,8 @@ let backgroundConversationActivity = new Map();
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
+  runtimeScope.readDockAgentItems = _readDockAgentItems;
+  runtimeScope.readDockBackgroundCommands = (convId) => summarizeBackgroundActivity(_last, convId).commands;
 
   // Render/mount only: commits and the rail track pass never start reads.
   runtimeScope.renderBackgroundAgents = _updateDock;
@@ -20346,6 +20408,7 @@ let backgroundConversationActivity = new Map();
     _liveGit = null;
     _liveTodos = [];
     _scheduleCtxPatch();
+    runtimeScope.syncConversationDock?.();
   }
 
   /* Ingest a project status payload's git fields into the live branch
@@ -20545,6 +20608,7 @@ let backgroundConversationActivity = new Map();
         }
       }
     } catch (_e) { /* best-effort reconcile; settled rails already correct */ }
+    runtimeScope.syncConversationDock?.();
   }
 
   function _scheduleCtxPatch() {
@@ -20564,6 +20628,7 @@ let backgroundConversationActivity = new Map();
   runtimeScope.applyProjectGitState = applyProjectGitState;
   runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
   runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
+  runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
 
   /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
    * mutation observers (re)bound by every pass for layout changes. Scrolling
@@ -22861,6 +22926,15 @@ Object.assign(runtimeScope, {
   _modelBrand,
   _modelRoutingDropdownModels,
   _modelShortName,
+  _mirrorRailGeometry,
+  _providerDisplayName,
+  convIsBusy,
+  resolveTurnServingRoute,
+  presentTurnReasoningMapping,
+  presentTurnExecutionTiming,
+  readProjectState: () => projectState,
+  readMemoryEnabled: () => (typeof memoryEnabled !== 'undefined' && Boolean(memoryEnabled)),
+  cinemaDirectorController: _cinemaDirectorController,
   _orchestrationFlowCatalog,
   _paperModelPickerState,
   _populateModelDropdown,

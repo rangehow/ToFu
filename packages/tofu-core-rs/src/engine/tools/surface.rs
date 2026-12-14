@@ -2795,7 +2795,8 @@ const DELIVERABLE_TOOL_NAMES: &[&str] = &[
 
 /// Read-only planning, pre-spend budget quoting, and visual/quantitative QA tools
 /// searchable on demand by Lead / Coordinator roles (`GlobalRouterL0`,
-/// `AttendedCoordinator`, `ProjectCoordinatorL1`) with zero eager wire token bloat.
+/// `AttendedCoordinator`, `ProjectCoordinatorL1`) and read-only `TaskWorkerL2`
+/// reviewer workers with zero eager wire token bloat.
 const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
     "paper_audit",
     "inspect_image",
@@ -2825,17 +2826,30 @@ const LEAD_DELIVERABLE_READ_TOOLS: &[&str] = &[
 
 /// Return searchable-only deliverable tool schemas:
 /// - `SessionRole::Unspecified`: full modeless Cinema, Slides/PPTX, and Report suite.
+/// - `SessionRole::TaskWorkerL2`: full suite when write-enabled, or read-only QA/planning
+///   suite when read-only (`deferred_deliverable_tool_specs_for`), keeping Round-0 wire
+///   schemas lean while preserving 100% capability via `search_tools` + `execute`.
 /// - Coordination Leads (`GlobalRouterL0`, `AttendedCoordinator`, `ProjectCoordinatorL1`):
 ///   read-only planning, pre-spend cost quoting, and visual/quantitative QA suite so
 ///   Leads can outline, quote/approve budgets, and audit Worker deliverables without
 ///   bloating eager wire schemas or running direct production mutations.
 pub fn deferred_deliverable_tool_specs(role: SessionRole) -> Vec<Value> {
+    deferred_deliverable_tool_specs_for(role, true)
+}
+
+/// Role- and write-capability-scoped deferred deliverable tool schemas.
+pub fn deferred_deliverable_tool_specs_for(
+    role: SessionRole,
+    can_write_worker: bool,
+) -> Vec<Value> {
     let names: &[&str] = match role {
         SessionRole::Unspecified => DELIVERABLE_TOOL_NAMES,
-        SessionRole::GlobalRouterL0
+        SessionRole::TaskWorkerL2 if can_write_worker => DELIVERABLE_TOOL_NAMES,
+        SessionRole::TaskWorkerL2
+        | SessionRole::GlobalRouterL0
         | SessionRole::AttendedCoordinator
         | SessionRole::ProjectCoordinatorL1 => LEAD_DELIVERABLE_READ_TOOLS,
-        SessionRole::Watchdog | SessionRole::TaskWorkerL2 => return Vec::new(),
+        SessionRole::Watchdog => return Vec::new(),
     };
     let catalog = all_tool_specifications_ref();
     names
@@ -3052,6 +3066,9 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
             );
         }
         SessionRole::TaskWorkerL2 => {
+            // Keep Round-0 wire schemas lean: omit duplicate aliases (`find_files` -> `glob`,
+            // `multi_edit` -> `edit_file`; dispatch routes remain live) and defer all 23
+            // deliverable tools behind `search_tools` + `execute`.
             push_unique(
                 specs,
                 catalog,
@@ -3059,7 +3076,6 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "read_file",
                     "list_files",
                     "glob",
-                    "find_files",
                     "grep_search",
                     "repo_map",
                     "code_symbols",
@@ -3073,29 +3089,6 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "list_artifacts",
                     "search_memories",
                     "project_memory",
-                    "inspect_image",
-                    "inspect_video",
-                    "slides_plan",
-                    "slides_qa",
-                    "slides_import",
-                    "cinema_analyze_reference",
-                    "cinema_check_clip",
-                    "cinema_audio_analyze",
-                    "cinema_cost_quote",
-                    "cinema_taste_summary",
-                    "motion_video_env_check",
-                    "motion_video_storyboard_check",
-                    "motion_video_check",
-                    "motion_video_probe",
-                    "paper_check",
-                    "paper_citation_audit",
-                    "paper_cite_search",
-                    "paper_layout",
-                    "paper_propose_edits",
-                    "paper_scaffold",
-                    "paper_review",
-                    "paper_read",
-                    "browser_preview_page",
                     "resource_brief",
                 ],
             );
@@ -3106,46 +3099,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     &[
                         "write_file",
                         "edit_file",
-                        "multi_edit",
                         "delete_file",
                         "move_file",
                         "apply_patch",
                         "run_command",
-                        "cinema_lock_anchor",
-                        "cinema_prepare_first_frame",
-                        "cinema_retime_clip",
-                        "cinema_render_cutlist",
-                        "cinema_mux_av",
-                        "cinema_compare_versions",
-                        "cinema_score_render",
-                        "cinema_blender_render",
-                        "motion_video_render",
-                        "motion_video_concat",
-                        "motion_video_narrate",
-                        "motion_video_mux",
-                        "edit_video",
-                        "revert_video",
-                        "generate_image",
-                        "generate_video",
-                        "generate_audio_stem",
-                        "generate_speech",
-                        "produce_slides",
-                        "edit_slides",
-                        "patch_slides",
-                        "restyle_slides",
-                        "revert_slides",
-                        "slides_to_video",
-                        "produce_report",
-                        "paper_frame",
-                        "paper_figure",
-                        "paper_table",
-                        "paper_algorithm",
-                        "paper_compile",
-                        "paper_audit",
-                        "paper_build",
-                        "paper_cite_insert",
-                        "paper_import_arxiv",
-                        "browser_download_url_to_server",
                     ],
                 );
                 if opts.has_git_workspace {
@@ -3159,9 +3116,11 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         }
         SessionRole::Unspecified => {
             // Only expose filesystem, git, and shell execution tools when the
-            // conversation is bound to an explicit project workspace; plain
-            // unattached chats keep wire schemas ultra-lean and discover
-            // deliverable tools (Cinema, Slides/PPTX, Reports) via `search_tools`.
+            // conversation is bound to an explicit project workspace. Both
+            // attached and unattached chats keep Round-0 wire schemas lean by
+            // omitting duplicate aliases (`find_files` / `multi_edit`, dispatch
+            // stays live) and deferring all 23 deliverable tools (Cinema,
+            // Slides/PPTX, Reports, Media inspection) behind `search_tools` + `execute`.
             if opts.has_project_workspace {
                 push_unique(
                     specs,
@@ -3170,12 +3129,10 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "read_file",
                         "write_file",
                         "edit_file",
-                        "multi_edit",
                         "delete_file",
                         "move_file",
                         "apply_patch",
                         "glob",
-                        "find_files",
                         "grep_search",
                         "repo_map",
                         "code_symbols",
@@ -3188,65 +3145,6 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                         "store_artifact",
                         "read_artifact",
                         "list_artifacts",
-                        "inspect_image",
-                        "inspect_video",
-                        "cinema_analyze_reference",
-                        "cinema_lock_anchor",
-                        "cinema_prepare_first_frame",
-                        "cinema_check_clip",
-                        "cinema_retime_clip",
-                        "cinema_render_cutlist",
-                        "cinema_mux_av",
-                        "cinema_compare_versions",
-                        "cinema_audio_analyze",
-                        "cinema_score_render",
-                        "cinema_cost_quote",
-                        "cinema_taste_summary",
-                        "cinema_blender_render",
-                        "motion_video_env_check",
-                        "motion_video_storyboard_check",
-                        "motion_video_check",
-                        "motion_video_render",
-                        "motion_video_probe",
-                        "motion_video_concat",
-                        "motion_video_narrate",
-                        "motion_video_mux",
-                        "edit_video",
-                        "revert_video",
-                        "generate_image",
-                        "generate_video",
-                        "generate_audio_stem",
-                        "generate_speech",
-                        "slides_plan",
-                        "produce_slides",
-                        "edit_slides",
-                        "patch_slides",
-                        "restyle_slides",
-                        "revert_slides",
-                        "slides_to_video",
-                        "slides_import",
-                        "slides_qa",
-                        "produce_report",
-                        "paper_frame",
-                        "paper_figure",
-                        "paper_table",
-                        "paper_algorithm",
-                        "paper_compile",
-                        "paper_audit",
-                        "paper_build",
-                        "paper_check",
-                        "paper_citation_audit",
-                        "paper_cite_insert",
-                        "paper_cite_search",
-                        "paper_import_arxiv",
-                        "paper_layout",
-                        "paper_propose_edits",
-                        "paper_scaffold",
-                        "paper_review",
-                        "paper_read",
-                        "browser_preview_page",
-                        "browser_download_url_to_server",
-                        "update_search_settings",
                     ],
                 );
                 if code_exec {
@@ -4139,7 +4037,8 @@ mod tests {
         }
         assert!(deferred_deliverable_tool_specs(SessionRole::Watchdog).is_empty());
 
-        // Read-only Reviewer Worker gets visual/QA tools without mutating production tools.
+        // Read-only Reviewer Worker gets visual/QA tools via deferred search (zero Round-0 wire
+        // bloat) and is strictly blocked from mutating production tools.
         let mut ro_worker = Vec::new();
         advertise_role_tools(
             &mut ro_worker,
@@ -4154,7 +4053,12 @@ mod tests {
                 mcp_tools: &[],
             },
         );
-        let ro_names: HashSet<&str> = ro_worker
+        let ro_eager_names: HashSet<&str> = ro_worker
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        let ro_deferred = deferred_deliverable_tool_specs_for(SessionRole::TaskWorkerL2, false);
+        let ro_deferred_names: HashSet<&str> = ro_deferred
             .iter()
             .filter_map(|s| s["function"]["name"].as_str())
             .collect();
@@ -4165,18 +4069,41 @@ mod tests {
             "cinema_check_clip",
             "cinema_audio_analyze",
         ] {
-            assert!(ro_names.contains(expected), "ro worker missing {expected}");
+            assert!(
+                !ro_eager_names.contains(expected),
+                "ro worker should defer {expected} off Round-0 wire"
+            );
+            assert!(
+                ro_deferred_names.contains(expected),
+                "ro worker missing deferred {expected}"
+            );
         }
         for forbidden in ["produce_slides", "generate_speech", "cinema_mux_av"] {
             assert!(
-                !ro_names.contains(forbidden),
+                !ro_eager_names.contains(forbidden) && !ro_deferred_names.contains(forbidden),
                 "ro worker should not expose {forbidden}"
             );
         }
-        assert!(w_names.contains("generate_speech"));
-        assert!(w_names.contains("cinema_mux_av"));
-        assert!(w_names.contains("patch_slides"));
-        assert!(w_names.contains("restyle_slides"));
+        let write_deferred = deferred_deliverable_tool_specs_for(SessionRole::TaskWorkerL2, true);
+        let write_deferred_names: HashSet<&str> = write_deferred
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            "generate_speech",
+            "cinema_mux_av",
+            "patch_slides",
+            "restyle_slides",
+        ] {
+            assert!(
+                !w_names.contains(expected),
+                "write worker should defer {expected} off Round-0 wire"
+            );
+            assert!(
+                write_deferred_names.contains(expected),
+                "write worker missing deferred {expected}"
+            );
+        }
 
         // Modeless progressive disclosure: ordinary unattached chats keep eager wire tools
         // ultra-lean while exposing Cinema, Slides/PPTX, and Report tools via `search_tools`.
@@ -4239,16 +4166,110 @@ mod tests {
             .executable_catalog
             .iter()
             .any(|s| s["function"]["name"] == "produce_slides"));
-        assert!(w_names.contains("produce_slides"));
-        assert!(w_names.contains("slides_plan"));
-        assert!(w_names.contains("cinema_cost_quote"));
-        assert!(w_names.contains("produce_report"));
-        assert!(w_names.contains("paper_frame"));
-        assert!(w_names.contains("paper_figure"));
-        assert!(w_names.contains("paper_table"));
-        assert!(w_names.contains("paper_algorithm"));
-        assert!(w_names.contains("paper_compile"));
-        assert!(w_names.contains("paper_audit"));
+        // Deliverables (Slides, Cinema, Paper Studio, Reports) and duplicate aliases
+        // (`find_files`, `multi_edit`) are omitted from Round-0 eager wire schemas for
+        // TaskWorkerL2 and workspace chats, while all deliverables remain searchable/executable
+        // via `search_tools` + `execute`.
+        for deferred_name in [
+            "produce_slides",
+            "slides_plan",
+            "revert_slides",
+            "slides_to_video",
+            "cinema_cost_quote",
+            "produce_report",
+            "paper_frame",
+            "paper_figure",
+            "paper_table",
+            "paper_algorithm",
+            "paper_compile",
+            "paper_audit",
+        ] {
+            assert!(
+                !w_names.contains(deferred_name),
+                "write worker should defer {deferred_name} off Round-0 wire"
+            );
+        }
+        assert!(!w_names.contains("find_files"));
+        assert!(!w_names.contains("multi_edit"));
+        assert!(w_names.contains("glob"));
+        assert!(w_names.contains("edit_file"));
+
+        let worker_deferred = deferred_deliverable_tool_specs_for(SessionRole::TaskWorkerL2, true);
+        assert_eq!(worker_deferred.len(), DELIVERABLE_TOOL_NAMES.len());
+        let worker_proj = reconcile_turn_tool_surface_with_deferred(
+            worker_specs,
+            &worker_deferred,
+            &cfg,
+            7,
+            "conv-worker-deferred",
+            0,
+            None,
+            &[],
+        );
+        assert!(worker_proj.search_gateway_active);
+        assert!(!worker_proj.wire_visible_names.contains("produce_slides"));
+        assert!(!worker_proj.wire_visible_names.contains("cinema_cost_quote"));
+        assert!(!worker_proj.wire_visible_names.contains("paper_compile"));
+        for expected in [
+            "produce_slides",
+            "cinema_cost_quote",
+            "produce_report",
+            "revert_slides",
+            "slides_to_video",
+            "paper_frame",
+            "paper_figure",
+            "paper_table",
+            "paper_algorithm",
+            "paper_compile",
+            "paper_audit",
+        ] {
+            assert!(
+                worker_proj
+                    .executable_catalog
+                    .iter()
+                    .any(|s| s["function"]["name"] == expected),
+                "write worker executable_catalog missing deferred {expected}"
+            );
+        }
+
+        // Read-only TaskWorkerL2 receives only read-only deferred deliverables.
+        let ro_deferred = deferred_deliverable_tool_specs_for(SessionRole::TaskWorkerL2, false);
+        assert!(ro_deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "inspect_image"));
+        assert!(ro_deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "paper_audit"));
+        assert!(!ro_deferred
+            .iter()
+            .any(|s| s["function"]["name"] == "produce_slides"));
+
+        // Workspace-attached Unspecified chat also defers deliverables & omits duplicate aliases.
+        let mut attached_specs = Vec::new();
+        advertise_role_tools(
+            &mut attached_specs,
+            &ToolSurfaceOptions {
+                role: SessionRole::Unspecified,
+                config: &cfg,
+                ledger_active: false,
+                can_write_worker: false,
+                has_git_workspace: true,
+                conversation_input_allowed: true,
+                has_project_workspace: true,
+                mcp_tools: &[],
+            },
+        );
+        let attached_names: HashSet<&str> = attached_specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str())
+            .collect();
+        assert!(!attached_names.contains("produce_slides"));
+        assert!(!attached_names.contains("cinema_cost_quote"));
+        assert!(!attached_names.contains("paper_compile"));
+        assert!(!attached_names.contains("find_files"));
+        assert!(!attached_names.contains("multi_edit"));
+        assert!(attached_names.contains("glob"));
+        assert!(attached_names.contains("edit_file"));
     }
 
     #[test]

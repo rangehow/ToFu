@@ -44,7 +44,7 @@ pub(in crate::routes) const PAYROLL_DAY_PROJECTION_NAMESPACE: &str =
 /// Existing storage protocol document limit (`MAX_LEGACY_DOCUMENT_BYTES` in
 /// `contracts/tofudb_ir_v1.json`: 8 MiB).
 const MAX_PERSISTED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
-const PROJECTION_SCHEMA_VERSION: u32 = 1;
+const PROJECTION_SCHEMA_VERSION: u32 = 2;
 
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
@@ -804,17 +804,27 @@ fn attribute_conversation(row: &Value, bindings: &BindingDirectory) -> Option<Co
         .and_then(Value::as_object)
         .or_else(|| row.get("settings").and_then(Value::as_object));
     let coord_id = settings
-        .and_then(|s| s.get("coordinatorId"))
+        .and_then(|s| {
+            s.get("coordinatorId")
+                .or_else(|| s.get("_coordinatorSource"))
+                .or_else(|| s.get("parentConversationId"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     let raw_project = settings
         .and_then(|s| {
-            s.get("projectPath")
+            s.get("canonicalProjectPath")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    s.get("projectPath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                })
                 .or_else(|| {
                     s.get("projectPaths")
                         .and_then(Value::as_array)
@@ -979,9 +989,12 @@ async fn read_office_payroll(
         (
             "settings_keys".to_owned(),
             json!([
+                "canonicalProjectPath",
                 "projectPath",
                 "projectPaths",
                 "coordinatorId",
+                "_coordinatorSource",
+                "parentConversationId",
                 "folderId",
                 "model",
                 "preset"
@@ -1832,5 +1845,52 @@ mod tests {
             "BENCH_P2_PAYROLL cold_fresh: turn_usage={} rpcs={} wall_ms={:.3} | cold_after_restart: turn_usage={} rpcs={} wall_ms={:.3} | single_conv_change: turn_usage={} rpcs={} wall_ms={:.3}",
             cold_tu, cold_rpcs, cold_ms, restart_tu, restart_rpcs, restart_ms, single_tu, single_rpcs, single_ms
         );
+    }
+
+    #[test]
+    fn attribute_conversation_rolls_worktree_workers_and_children_into_owning_project() {
+        let mut bindings = BindingDirectory {
+            router_path: "/data/router/1".to_owned(),
+            router_conv: "coordinator-router".to_owned(),
+            watchdog_path: "/data/router/1/.tofu-watchdog".to_owned(),
+            watchdog_conv: "coordinator-watchdog".to_owned(),
+            by_project: HashMap::new(),
+            by_coordinator: HashMap::new(),
+        };
+        bindings
+            .by_project
+            .insert("/repo/tofu".to_owned(), "coordinator-tofu".to_owned());
+        bindings
+            .by_coordinator
+            .insert("coordinator-tofu".to_owned(), "/repo/tofu".to_owned());
+
+        // Worktree worker with `projectPath` inside `data/worktrees/asgn-1` and `canonicalProjectPath` = `/repo/tofu`.
+        let worktree_worker = json!({
+            "id": "worker-wt-1",
+            "settings": {
+                "projectPath": "/repo/tofu/data/worktrees/asgn-1",
+                "canonicalProjectPath": "/repo/tofu",
+                "_coordinatorSource": "coordinator-tofu",
+            }
+        });
+        let attr = attribute_conversation(&worktree_worker, &bindings).expect("worktree worker attributed");
+        assert_eq!(attr.dept_key, "/repo/tofu");
+        assert_eq!(attr.dept_kind, "project");
+        assert_eq!(attr.coordinator_id.as_deref(), Some("coordinator-tofu"));
+        assert!(!attr.is_lead);
+
+        // Child conversation created via `conversation_create` with `parentConversationId` = Lead ID and no `canonicalProjectPath`.
+        let child_conv = json!({
+            "id": "conv-child-1",
+            "settings": {
+                "projectPath": "/repo/tofu/data/worktrees/asgn-2",
+                "parentConversationId": "coordinator-tofu",
+            }
+        });
+        let child_attr = attribute_conversation(&child_conv, &bindings).expect("child conv attributed");
+        assert_eq!(child_attr.dept_key, "/repo/tofu");
+        assert_eq!(child_attr.dept_kind, "project");
+        assert_eq!(child_attr.coordinator_id.as_deref(), Some("coordinator-tofu"));
+        assert!(!child_attr.is_lead);
     }
 }

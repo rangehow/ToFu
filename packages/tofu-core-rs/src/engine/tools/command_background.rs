@@ -329,13 +329,22 @@ pub(super) fn poll(
                         &port.conversation_id,
                     )
                 });
+                let quiescing = port
+                    .registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.is_quiescing());
                 if cancel.is_cancelled() {
                     return ToolRun::Cancelled { entered: true };
                 }
-                if done || steer_waiting || Instant::now() >= deadline {
+                if done || steer_waiting || quiescing || Instant::now() >= deadline {
                     if steer_waiting {
                         if let Some(obj) = snapshot.as_object_mut() {
                             obj.insert("interrupted_by_steer".to_owned(), json!(true));
+                        }
+                    }
+                    if quiescing {
+                        if let Some(obj) = snapshot.as_object_mut() {
+                            obj.insert("interrupted_by_quiesce".to_owned(), json!(true));
                         }
                     }
                     return ToolRun::Finished {

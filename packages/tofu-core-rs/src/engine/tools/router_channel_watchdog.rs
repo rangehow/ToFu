@@ -4191,6 +4191,18 @@ pub(super) fn tool_watchdog_message(cc: &CoordinationContext<'_>, args: &Value) 
 
 // ── Live Watchdog Signal Producer & Turn-Boundary Message Drain ──────────────
 
+/// Ephemeral automated probe / live-E2E test conversation IDs that should not
+/// accumulate permanent Watchdog alert backlogs.
+pub(crate) fn is_ephemeral_probe_conversation_id(conversation_id: &str) -> bool {
+    let lower = conversation_id.trim().to_ascii_lowercase();
+    lower.starts_with("live-e2e-")
+        || lower.starts_with("probe-")
+        || lower.starts_with("ag-auto-")
+        || lower.starts_with("ag-live-")
+        || lower.starts_with("ag-prev-")
+        || lower.starts_with("codex-live-verify-")
+}
+
 /// Emit a structured open fault signal into `watchdog.signals.v1` when a turn,
 /// provider route, billing gate, or outbox delivery fails. Deduplicated by
 /// `(kind, conversation_id, code)` so repeated faults update in place cleanly.
@@ -4202,7 +4214,11 @@ pub(crate) fn emit_watchdog_fault_signal(
     code: &str,
     detail: &str,
 ) {
-    if owner == 0 || conversation_id.is_empty() {
+    if owner == 0
+        || conversation_id.is_empty()
+        || (matches!(kind, "turn_failure" | "embedded_turn_failure")
+            && is_ephemeral_probe_conversation_id(conversation_id))
+    {
         return;
     }
     let key = format!(
@@ -4678,13 +4694,28 @@ pub(super) fn tool_resume_stalled_continuation(
         };
     }
     let doc = read_conversation_doc(cc.storage.client, owner, &conv_id, false).ok();
-    let proj = doc
+    let stored_proj = doc
         .as_ref()
         .and_then(|d| d.get("settings").or_else(|| d["metadata"].get("settings")))
         .and_then(|s| s.get("projectPath"))
         .and_then(Value::as_str)
-        .map(normalize_project_path)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            args.get("project_path")
+                .or_else(|| args.get("projectPath"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_default();
+    let proj = if stored_proj.is_empty() {
+        String::new()
+    } else {
+        normalize_project_path(&stored_proj)
+    };
     let role = if cc
         .data_root
         .is_some_and(|r| proj == router_home_path(r, owner))
@@ -4703,22 +4734,35 @@ pub(super) fn tool_resume_stalled_continuation(
     let mut cfg = Map::new();
     cfg.insert("model".into(), json!(model));
     cfg.insert("sessionRole".into(), json!(role));
-    if !proj.is_empty() {
-        cfg.insert("projectPath".into(), json!(proj));
-        cfg.insert("workspace".into(), json!(proj));
+    let effective_proj = if !stored_proj.is_empty() {
+        &stored_proj
+    } else {
+        &proj
+    };
+    if !effective_proj.is_empty() {
+        cfg.insert("projectPath".into(), json!(effective_proj));
+        cfg.insert("workspace".into(), json!(effective_proj));
         if let Ok(row) = record_get(
             cc.storage.client,
             owner,
             COORDINATION_BINDING_NAMESPACE,
-            &binding_key(owner, &proj),
-        ) {
+            &binding_key(owner, effective_proj),
+        )
+        .or_else(|_| {
+            record_get(
+                cc.storage.client,
+                owner,
+                COORDINATION_BINDING_NAMESPACE,
+                &binding_key(owner, &proj),
+            )
+        }) {
             if let Some(rev) = row.get("version").and_then(Value::as_u64) {
                 cfg.insert("coordinatorBindingRevision".into(), json!(rev));
             }
         }
     }
     let text = format!(
-        "[Watchdog Stalled-Lead Resume]\nReason: {reason}\nInspect pending Workers (`get_project_workers`) and your task board (`update_task_progress`), review any completed Worker results, or dispatch ready work."
+        "[Watchdog Stalled-Lead Resume]\nReason: {reason}\nInspect active work (`conversations_snapshot(active_only=true)` / `get_project_workers`) and your task board (`update_task_progress`), review any completed Worker results, or fan out all independent ready tasks in parallel."
     );
     let resume_cmd = args
         .get("idempotency_key")
@@ -5247,5 +5291,37 @@ mod unit_tests {
             panic!("watchdog_notify_router must succeed");
         };
         assert!(notify_out.contains("\"ok\":true"), "{notify_out}");
+    }
+
+    #[test]
+    fn emit_watchdog_fault_signal_skips_ephemeral_probe_conversations() {
+        assert!(is_ephemeral_probe_conversation_id("live-e2e-1765700000"));
+        assert!(is_ephemeral_probe_conversation_id("probe-smoke-1"));
+        assert!(is_ephemeral_probe_conversation_id("ag-auto-99"));
+        assert!(is_ephemeral_probe_conversation_id("codex-live-verify-42"));
+        assert!(!is_ephemeral_probe_conversation_id("coordinator-3f091eb9"));
+        assert!(!is_ephemeral_probe_conversation_id("worker-abcd1234"));
+
+        let db = RcwDb::start("ephemeral-probe-filter", 7);
+        let client = db.client();
+        emit_watchdog_fault_signal(
+            &client,
+            7,
+            "turn_failure",
+            "live-e2e-ephemeral-1",
+            "upstream_error",
+            "simulated probe error",
+        );
+        emit_watchdog_fault_signal(
+            &client,
+            7,
+            "turn_failure",
+            "worker-real-1",
+            "upstream_error",
+            "real worker error",
+        );
+        let rows = record_list_all(&client, 7, WATCHDOG_SIGNALS_NAMESPACE, Some("sig:")).unwrap();
+        assert_eq!(rows.len(), 1, "only real worker signal should be stored");
+        assert_eq!(rows[0]["value"]["conversation_id"], "worker-real-1");
     }
 }

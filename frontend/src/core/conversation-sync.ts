@@ -626,7 +626,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
         const status = cause && typeof cause === 'object' && 'status' in cause
           ? Number((cause as { status?: unknown }).status)
           : 0;
-        const definitiveRejection = status === 401 || status === 403 || status === 404 || status === 410;
+        const definitiveRejection = status === 401 || status === 403 || status === 404 || status === 410 || status === 500;
         if (definitiveRejection && !isTransientApiFailure(cause)) {
           this.shouldConnect = false;
           this.clearReconnectTimer();

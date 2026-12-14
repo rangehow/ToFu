@@ -5526,6 +5526,28 @@ function _convStatusFlags(c) {
   };
 }
 
+runtimeScope.conversationLiveActivity = function (convId) {
+  if (!convId || !Array.isArray(conversations)) return null;
+  const conv = conversations.find((item) => item && item.id === convId);
+  if (!conv) return null;
+  const flags = _convStatusFlags(conv);
+  if (flags.streaming) {
+    return {
+      label: flags.liveActivity?.label || t('sidebar.answering'),
+      title: flags.liveActivity?.title || flags.liveActivity?.label || t('sidebar.answering'),
+      streaming: true,
+    };
+  }
+  if (flags.background?.label) {
+    return {
+      label: flags.background.label,
+      title: flags.background.title || flags.background.label,
+      streaming: !flags.background.queuedOnly,
+    };
+  }
+  return null;
+};
+
 /**
  * Build the dot + status-tag HTML for a row given its status flags.
  * Priority: awaiting-human > translating > memory-prefetch > streaming.
@@ -5562,11 +5584,13 @@ function _convStatusHtml(f) {
   } else if (f.memoryPrefetching) {
     statusTag = `<span class="conv-status-tag conv-status-memprefetch">${t('sidebar.memoryPrefetchTag')}</span>`;
   } else if (f.streaming) {
+    const liveLabel = f.liveActivity?.label;
+    const liveTitle = f.liveActivity?.title || liveLabel || t('sidebar.answering');
     statusTag = f.unconfirmed
-      ? `<span class="conv-status-tag conv-state-unconfirmed" title="${t('sidebar.stateUnconfirmed')}">${t('sidebar.syncingTag')}</span>`
+      ? `<span class="conv-status-tag conv-state-unconfirmed" title="${escapeHtml(liveTitle || t('sidebar.stateUnconfirmed'))}">${t('sidebar.syncingTag')}</span>`
       : f.rateLimited
-        ? `<span class="conv-status-tag conv-status-ratelimit" title="${t('sidebar.rateLimited')}">${t('sidebar.rateLimitedTag')}</span>`
-        : `<span class="conv-status-tag conv-status-streaming">${t('sidebar.answering')}</span>`;
+        ? `<span class="conv-status-tag conv-status-ratelimit" title="${escapeHtml(liveTitle || t('sidebar.rateLimited'))}">${t('sidebar.rateLimitedTag')}</span>`
+        : `<span class="conv-status-tag conv-status-streaming" title="${escapeHtml(liveTitle)}">${escapeHtml(liveLabel || t('sidebar.answering'))}</span>`;
   } else if (f.errored) {
     statusTag = `<span class="conv-status-tag conv-status-error" title="${t('sidebar.errorState')}">${t('sidebar.errorTag')}</span>`;
   } else if (f.waiting && !f.background) {

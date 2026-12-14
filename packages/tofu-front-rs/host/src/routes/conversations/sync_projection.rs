@@ -28,6 +28,150 @@ fn parse_window_uint(
     Ok(v)
 }
 
+/// Fallback for huge or non-linear branched conversations whose full
+/// `turn.sync.snapshot` exceeds the 64 MiB frame cap (`database_resource_exhausted`):
+/// fetches a bounded tail window on the `"main"` lane via `turn.sync.page`
+/// (with `sync_sequence` handshake and halving on resource exhaustion) plus
+/// O(1) `conversation.get(derive_messages: false)` and `queue.list`.
+async fn build_bounded_page_sync_fallback(
+    routes: &NativeRoutes,
+    user_id: i64,
+    conv_id: &str,
+    initial_limit: i64,
+    max_projection_bytes: i64,
+) -> Option<Value> {
+    let mut page_limit = initial_limit.clamp(1, 96);
+    let mut expected_seq = 0_u64;
+    let mut stale_retries = 0_u8;
+    let mut page_obj = loop {
+        let mut payload = Map::new();
+        payload.insert("conversation_id".to_owned(), Value::String(conv_id.to_owned()));
+        payload.insert("user_id".to_owned(), Value::from(user_id));
+        payload.insert("lane_id".to_owned(), Value::String("main".to_owned()));
+        payload.insert("before_ordinal".to_owned(), Value::from(i64::MAX));
+        payload.insert("limit".to_owned(), Value::from(page_limit));
+        payload.insert("sync_sequence".to_owned(), Value::from(expected_seq));
+        if max_projection_bytes > 0 {
+            payload.insert(
+                "max_projection_bytes".to_owned(),
+                Value::from(max_projection_bytes),
+            );
+        }
+        match routes.query("turn.sync.page", payload).await {
+            Ok(Value::Null) => return Some(Value::Null),
+            Ok(Value::Object(obj)) => {
+                if obj.get("stale").and_then(Value::as_bool) == Some(true) {
+                    if let Some(head) = obj.get("syncSequence").and_then(Value::as_u64) {
+                        if head != expected_seq && stale_retries < 3 {
+                            expected_seq = head;
+                            stale_retries += 1;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
+                break obj;
+            }
+            Err(err) if err.is_resource_bound_refusal() && page_limit > 1 => {
+                page_limit = (page_limit / 2).max(1);
+                continue;
+            }
+            _ => return None,
+        }
+    };
+
+    let mut conv_payload = Map::new();
+    conv_payload.insert("conversation_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert("user_id".to_owned(), Value::from(user_id));
+    conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
+
+    let mut queue_payload = Map::new();
+    queue_payload.insert("conversation_id".to_owned(), Value::String(conv_id.to_owned()));
+    queue_payload.insert("user_id".to_owned(), Value::from(user_id));
+
+    let (conv_res, queue_res) = tokio::join!(
+        routes.query("conversation.get", conv_payload),
+        routes.query("queue.list", queue_payload),
+    );
+    let settings = conv_res
+        .ok()
+        .and_then(|doc| {
+            doc.get("metadata")
+                .and_then(|m| m.get("settings"))
+                .or_else(|| doc.get("settings"))
+                .cloned()
+        })
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let queue_items = queue_res
+        .ok()
+        .map(|raw| match raw {
+            Value::Array(items) => items,
+            Value::Object(obj) => obj
+                .get("items")
+                .or_else(|| obj.get("queueItems"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+
+    let next_before_ordinal = page_obj
+        .remove("nextBeforeOrdinal")
+        .unwrap_or(Value::Null);
+    let has_more = page_obj
+        .remove("hasMore")
+        .as_ref()
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let total_turns = page_obj
+        .remove("totalTurns")
+        .unwrap_or_else(|| Value::from(0));
+    let lane_id = page_obj
+        .remove("laneId")
+        .unwrap_or_else(|| Value::String("main".to_owned()));
+
+    let mut synthesized = Map::new();
+    synthesized.insert(
+        "conversationId".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
+    if let Some(v) = page_obj.remove("conversationRevision") {
+        synthesized.insert("conversationRevision".to_owned(), v);
+    }
+    if let Some(v) = page_obj.remove("syncSequence") {
+        synthesized.insert("syncSequence".to_owned(), v);
+    }
+    if let Some(v) = page_obj.remove("authorityEpoch") {
+        synthesized.insert("authorityEpoch".to_owned(), v);
+    }
+    if let Some(v) = page_obj.remove("headDigest") {
+        synthesized.insert("headDigest".to_owned(), v);
+    }
+    synthesized.insert("settings".to_owned(), settings);
+    synthesized.insert(
+        "turns".to_owned(),
+        page_obj.remove("turns").unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    synthesized.insert(
+        "attempts".to_owned(),
+        page_obj
+            .remove("attempts")
+            .unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    synthesized.insert("queueItems".to_owned(), Value::Array(queue_items));
+    synthesized.insert(
+        "turnWindow".to_owned(),
+        json!({
+            "laneId": lane_id,
+            "nextBeforeOrdinal": if has_more { next_before_ordinal } else { Value::Null },
+            "hasMore": has_more,
+            "totalTurns": total_turns,
+        }),
+    );
+    Some(Value::Object(synthesized))
+}
+
 pub(super) async fn handle_sync_snapshot(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -210,6 +354,29 @@ pub(super) async fn handle_sync_snapshot(
                 if let Some(lim) = cur_limit.filter(|&l| l > 1) {
                     cur_limit = Some((lim / 2).max(1));
                     continue;
+                }
+                if cur_limit.is_none() {
+                    // Long-lived Coordinator conversations exceed the 64 MiB
+                    // unbounded full-history frame cap; downgrade cleanly to a
+                    // bounded reverse tail window instead of returning HTTP 500.
+                    cur_limit = Some(64);
+                    continue;
+                }
+                // Even `turn_limit = 1` hit `database_resource_exhausted` (for
+                // example a non-linear branched Coordinator conversation where
+                // `turn.sync.snapshot` fell back to a full-history scan). Fall
+                // back to bounded `turn.sync.page` on `"main"` lane + O(1)
+                // `conversation.get(derive_messages: false)` + `queue.list`.
+                if let Some(synthesized) = build_bounded_page_sync_fallback(
+                    routes,
+                    user_id,
+                    conv_id,
+                    cur_limit.unwrap_or(16),
+                    max_projection_bytes,
+                )
+                .await
+                {
+                    break synthesized;
                 }
                 return Some(native_storage_error_response(
                     method,

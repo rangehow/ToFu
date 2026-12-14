@@ -876,7 +876,24 @@ impl NativeEnginePortsFactory {
                     .and_then(Value::as_str)
                     .is_some_and(|p| !p.trim().is_empty());
                 let mut deferred_deliverables = Vec::new();
-                if !caller_supplied_tools {
+                if !caller_supplied_tools || role != SessionRole::Unspecified {
+                    let ws = self.workspace(task);
+                    let surface_opts = tofu_core_rs::engine::tools::surface::ToolSurfaceOptions {
+                        role,
+                        config: ctx_obj,
+                        ledger_active,
+                        can_write_worker: false,
+                        has_git_workspace: ws.join(".git").exists(),
+                        conversation_input_allowed:
+                            ProductionToolPort::permits_conversation_input(Some(ctx_obj)),
+                        has_project_workspace,
+                        mcp_tools: &[],
+                    };
+                    deferred_deliverables.extend(
+                        tofu_core_rs::engine::tools::surface::deferred_role_tool_specs(
+                            &surface_opts,
+                        ),
+                    );
                     let surface_profile =
                         tofu_core_rs::engine::tools::SurfaceProfile::resolve(role, ctx_obj);
                     if role == SessionRole::Unspecified && !has_project_workspace {

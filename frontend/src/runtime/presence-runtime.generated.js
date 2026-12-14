@@ -368,6 +368,7 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
     } : undefined,
 
     changed: function () { if (typeof renderConversationList === 'function') renderConversationList(); },
+    liveActivity: function (id) { return runtimeScope.conversationLiveActivity?.(id) || null; },
     canCreate: function () { return typeof getActiveFolderId === 'function' && !!getActiveFolderId(); },
     create: async function (ports, binding) {
       var folderId = typeof getActiveFolderId === 'function' ? getActiveFolderId() : '';
@@ -430,6 +431,7 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
     ensure: function () { return Api.project.ensureGlobalRouter(); },
     open: openRouterConversation,
     activeConversationId: activeRouterConversationId,
+    liveActivity: function (id) { return runtimeScope.conversationLiveActivity?.(id) || null; },
     notifyError: notifyRouterError,
     changed: routerIdentityChanged,
     // Ensuring the main coordinator also turns its health checks on (docs/ROUTER.md R7).

@@ -85,6 +85,10 @@ impl BackgroundPollEvents {
         });
     }
 
+    pub(in crate::engine) fn notify_all(&self) {
+        self.notify(|_| true, None);
+    }
+
     pub(in crate::engine) fn command_settled(
         &self,
         owner: u64,
@@ -316,5 +320,19 @@ mod tests {
         events.swarm_changed(1, "conversation", owned, "swarm", "run");
         assert_eq!(waiter.receiver.try_recv(), Ok(()));
         assert_eq!(waiter.receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn notify_all_wakes_every_active_waiter_immediately_on_quiesce() {
+        let events = BackgroundPollEvents::default();
+        let owned = scope(42);
+        let w1 = events.subscribe(1, "lead-1", owned, "task-1");
+        let w2 = events.subscribe(1, "lead-2", owned, "task-2");
+        assert_eq!(w1.receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(w2.receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        events.notify_all();
+        assert_eq!(w1.receiver.try_recv(), Ok(()));
+        assert_eq!(w2.receiver.try_recv(), Ok(()));
     }
 }

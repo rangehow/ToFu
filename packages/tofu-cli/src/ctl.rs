@@ -1117,6 +1117,7 @@ struct InspectOptions {
     json: bool,
     raw: bool,
     full: bool,
+    tools: bool,
     lines: usize,
     no_logs: bool,
     logs_dir: Option<PathBuf>,
@@ -1138,6 +1139,7 @@ fn parse_inspect_options(args: &[String]) -> Result<InspectOptions, String> {
     let mut json = false;
     let mut raw = false;
     let mut full = false;
+    let mut tools = false;
     let mut lines = INSPECT_DEFAULT_LOG_LINES;
     let mut no_logs = false;
     let mut logs_dir = None;
@@ -1189,6 +1191,7 @@ fn parse_inspect_options(args: &[String]) -> Result<InspectOptions, String> {
                 json = true;
             }
             "--full" => full = true,
+            "--tools" => tools = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}` for inspect-conversation"))
             }
@@ -1218,6 +1221,7 @@ fn parse_inspect_options(args: &[String]) -> Result<InspectOptions, String> {
         json,
         raw,
         full,
+        tools,
         lines: if no_logs { 0 } else { lines },
         no_logs,
         logs_dir,
@@ -1245,17 +1249,27 @@ fn inspect_logs(project: &Path, options: &InspectOptions) -> Value {
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return json!([]);
     };
-    let mut paths: Vec<PathBuf> = entries
+    let mut paths: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
             path.extension()
                 .is_some_and(|ext| ext == "log" || ext == "jsonl")
         })
+        .map(|path| {
+            let modified = path
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (modified, path)
+        })
         .collect();
-    paths.sort();
+    // Newest log files first, and newest matching lines within each file first,
+    // so live runtime logs (server-console.log, native-storage-host.log) are
+    // never drowned out by older alphabetically-earlier files like access.log.
+    paths.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let short: String = options.conv_id.chars().take(8).collect();
-    for path in paths {
+    for (_, path) in paths {
         if matches.len() >= options.lines {
             break;
         }
@@ -1272,7 +1286,7 @@ fn inspect_logs(project: &Path, options: &InspectOptions) -> Value {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        for line in text.lines() {
+        for line in text.lines().rev() {
             if matches.len() >= options.lines {
                 break;
             }
@@ -1425,15 +1439,33 @@ fn inspect_api(origin: &str, options: &InspectOptions) -> Result<(Value, i32), S
     .filter(|reply| (200..300).contains(&reply.status))
     .map(|reply| reply.json)
     .unwrap_or(Value::Null);
-    Ok((
-        json!({
-            "source": "authenticated-application-api",
-            "apiUrl": origin,
-            "conversation": conversation.json,
-            "compactions": compactions,
-        }),
-        0,
-    ))
+    let tail = if options.tools {
+        http_client::request_json_with_headers_unbounded(
+            &host,
+            port,
+            "GET",
+            &format!("{conversation_path}/tail?turns=20&include_tool_details=true"),
+            None,
+            &headers,
+            60.0,
+        )
+        .ok()
+        .filter(|reply| (200..300).contains(&reply.status))
+        .map(|reply| reply.json)
+        .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let mut payload = json!({
+        "source": "authenticated-application-api",
+        "apiUrl": origin,
+        "conversation": conversation.json,
+        "compactions": compactions,
+    });
+    if !tail.is_null() {
+        payload["tail"] = tail;
+    }
+    Ok((payload, 0))
 }
 
 fn inspect_summary_value<'a>(document: &'a Value, keys: &[&str]) -> Option<&'a Value> {
@@ -1443,10 +1475,12 @@ fn inspect_summary_value<'a>(document: &'a Value, keys: &[&str]) -> Option<&'a V
     })
 }
 
-fn print_inspect_summary(report: &Value) {
+fn print_inspect_summary(report: &Value, show_tools: bool) {
     let conversation = report.get("conversation").unwrap_or(&Value::Null);
-    let metadata =
-        inspect_summary_value(conversation, &["metadata", "conversation"]).unwrap_or(&Value::Null);
+    let data_doc = conversation.get("data").unwrap_or(conversation);
+    let metadata = inspect_summary_value(conversation, &["metadata", "conversation"])
+        .filter(|v| v.is_object())
+        .unwrap_or(data_doc);
     let messages = inspect_summary_value(conversation, &["messages"])
         .and_then(Value::as_array)
         .map(Vec::len);
@@ -1455,10 +1489,8 @@ fn print_inspect_summary(report: &Value) {
         metadata
             .get("id")
             .and_then(Value::as_str)
-            .or_else(|| report
-                .get("conversation")
-                .and_then(|doc| doc.get("id"))
-                .and_then(Value::as_str))
+            .or_else(|| data_doc.get("id").and_then(Value::as_str))
+            .or_else(|| conversation.get("id").and_then(Value::as_str))
             .unwrap_or("(not reported)")
     );
     println!(
@@ -1512,6 +1544,67 @@ fn print_inspect_summary(report: &Value) {
             println!("Probes      : {}", hits.join(", "));
         }
     }
+    if show_tools {
+        let tail_data = report
+            .get("tail")
+            .and_then(|t| t.get("data").or(Some(t)))
+            .unwrap_or(&Value::Null);
+        if let Some(run_state) = tail_data.get("run_state").and_then(Value::as_str) {
+            println!("Run state   : {run_state}");
+        }
+        if let Some(turns) = tail_data.get("turns").and_then(Value::as_array) {
+            println!("Recent turns: {}", turns.len());
+            for turn in turns {
+                let role = turn.get("role").and_then(Value::as_str).unwrap_or("?");
+                let status = turn.get("status").and_then(Value::as_str).unwrap_or("?");
+                let tid = turn.get("turn_id").and_then(Value::as_str).unwrap_or("?");
+                let tools = turn.get("tools").and_then(Value::as_array);
+                let tool_count = tools.map(Vec::len).unwrap_or(0);
+                println!("  [{role}/{status}] {tid} (tools={tool_count})");
+                if let Some(tools) = tools {
+                    for tool in tools {
+                        let name = tool
+                            .get("name")
+                            .or_else(|| tool.get("tool"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("?");
+                        let tstatus = tool
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("?");
+                        let args_str = tool
+                            .get("args_preview")
+                            .or_else(|| tool.get("arguments"))
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default();
+                        let clipped: String = args_str.chars().take(160).collect();
+                        if clipped.is_empty() {
+                            println!("    - {name} ({tstatus})");
+                        } else {
+                            println!("    - {name} ({tstatus}): {clipped}");
+                        }
+                    }
+                }
+            }
+        } else if let Some(msgs) = inspect_summary_value(conversation, &["messages"]).and_then(Value::as_array) {
+            for msg in msgs.iter().rev().take(20).rev() {
+                if let Some(rounds) = msg.get("toolRounds").and_then(Value::as_array) {
+                    if !rounds.is_empty() {
+                        let mid = msg.get("_msgId").and_then(Value::as_str).unwrap_or("?");
+                        println!("  [assistant] {mid} (toolRounds={})", rounds.len());
+                        for r in rounds {
+                            let name = r.get("toolName").and_then(Value::as_str).unwrap_or("?");
+                            let status = r.get("status").and_then(Value::as_str).unwrap_or("?");
+                            println!("    - {name} ({status})");
+                        }
+                    }
+                }
+            }
+        }
+    }
     let logs = report.get("logs").and_then(Value::as_array);
     println!("Log lines   : {}", logs.map(Vec::len).unwrap_or(0));
     if let Some(logs) = logs {
@@ -1527,7 +1620,7 @@ fn print_inspect_summary(report: &Value) {
 
 fn cmd_inspect_conversation(config: &CtlConfig, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Usage: tofu ctl inspect-conversation CONVERSATION_ID [--db PATH | --api-url URL] [--api-token-env NAME] [--user-id N] [--json] [--full] [--raw] [--lines N | --no-logs] [--logs-dir DIR]");
+        println!("Usage: tofu ctl inspect-conversation CONVERSATION_ID [--db PATH | --api-url URL] [--api-token-env NAME] [--user-id N] [--tools] [--json] [--full] [--raw] [--lines N | --no-logs] [--logs-dir DIR]");
         return 0;
     }
     let mut options = match parse_inspect_options(args) {
@@ -1598,7 +1691,7 @@ fn cmd_inspect_conversation(config: &CtlConfig, args: &[String]) -> i32 {
     } else if options.full {
         println!("{}", python_pretty(&report));
     } else {
-        print_inspect_summary(&report);
+        print_inspect_summary(&report, options.tools);
     }
     if options.no_logs && !options.json {
         eprintln!("(--no-logs: matching log lines were not scanned)");
@@ -2977,5 +3070,57 @@ mod tests {
         assert_eq!(rendered.matches("# tofu_manager").count(), 2);
         assert!(rendered.contains("'/srv/my tofu'"));
         assert!(rendered.contains("ctl ensure --project '/srv/my tofu'"));
+    }
+
+    #[test]
+    fn inspect_options_supports_tools_and_logs_prioritize_newest_files_and_lines() {
+        let parsed = parse_inspect_options(&[
+            "coordinator-abc12345".to_owned(),
+            "--tools".to_owned(),
+            "--lines".to_owned(),
+            "3".to_owned(),
+        ])
+        .expect("parse --tools");
+        assert!(parsed.tools);
+        assert_eq!(parsed.conv_id, "coordinator-abc12345");
+        assert_eq!(parsed.lines, 3);
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-ctl-logs-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_log = dir.join("access.log");
+        let new_log = dir.join("server-console.log");
+        std::fs::write(&old_log, "2026-12-01 old line coordinator-abc12345\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &new_log,
+            "2026-12-14 line-1 coordinator-abc12345\n2026-12-14 line-2 coordinator-abc12345\n",
+        )
+        .unwrap();
+
+        let opts = InspectOptions {
+            conv_id: "coordinator-abc12345".to_owned(),
+            db: None,
+            api_url: None,
+            api_token_env: None,
+            user_id: None,
+            json: false,
+            raw: false,
+            full: false,
+            tools: true,
+            lines: 2,
+            no_logs: false,
+            logs_dir: Some(dir.clone()),
+        };
+        let logs = inspect_logs(&dir, &opts);
+        let arr = logs.as_array().expect("logs array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["file"], "server-console.log");
+        assert!(arr[0]["line"].as_str().unwrap().contains("line-2"));
+        assert!(arr[1]["line"].as_str().unwrap().contains("line-1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

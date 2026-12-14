@@ -436,7 +436,7 @@ pub(super) fn read_conversation_doc(
     let payload = json!({
         "conv_id": conv_id,
         "user_id": owner,
-        "include_messages": include_messages,
+        "derive_messages": include_messages,
     });
     client
         .query("conversation.get", payload.as_object(), None, None)
@@ -2144,6 +2144,22 @@ pub(super) fn tool_delegate_project_work(
     worker_cfg.insert("workerReadOnly".into(), json!(read_only));
     worker_cfg.insert(DELEGATED_WORKER_SCOPE_KEY.into(), scope.clone());
 
+    let parent_folder_id = read_conversation_doc(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+        false,
+    )
+    .ok()
+    .and_then(|doc| {
+        doc.get("settings")
+            .or_else(|| doc.pointer("/metadata/settings"))
+            .and_then(|s| s.get("folderId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     let mut defaults_settings = json!({
         "model": worker_model,
         "projectPath": worker_workspace_str,
@@ -2155,6 +2171,9 @@ pub(super) fn tool_delegate_project_work(
         "codeExecEnabled": !read_only,
         "workerReadOnly": read_only,
     });
+    if let Some(ref fid) = parent_folder_id {
+        defaults_settings["folderId"] = json!(fid);
+    }
     if let Some(ref ext_sel) = external_runtime_selection {
         defaults_settings["externalRuntime"] = ext_sel.clone();
     }
@@ -2398,10 +2417,10 @@ pub(super) fn tool_delegate_project_work(
 
     let note = if let Some(ref loop_id) = review_loop_id {
         format!(
-            "Worker is executing asynchronously inside independent review loop {loop_id}. Poll {loop_id} (not the author assignment) to advance review rounds and await final pass or impasse."
+            "Worker is executing asynchronously inside independent review loop {loop_id}. Pass all pending loop_ids together in one poll (or yield for settlement wakeup) to advance review rounds until pass or impasse."
         )
     } else {
-        "Worker is executing asynchronously with workspace/shell and charter-granted resource tools and will automatically wake you upon completion; you may also check status via poll or get_project_workers.".to_owned()
+        "Worker is executing asynchronously with workspace/shell and charter-granted resource tools and will automatically wake you upon completion; dispatch any remaining independent tasks now and yield (or inspect via conversations_snapshot / conversation_watch instead of blocking poll waits).".to_owned()
     };
     let mut tool_output = json!({
         "ok": true,
@@ -3037,6 +3056,42 @@ pub fn settle_delegated_worker_turn(
     );
 }
 
+/// Update a delegated Worker's assignment record when a planned restart hands
+/// execution off seamlessly to a storage-issued successor attempt, keeping the
+/// assignment `running` without emitting a spurious `status=cancelled` notice.
+pub fn record_delegated_worker_restart_handoff(
+    client: &StorageV2Client,
+    owner: u64,
+    scope: &Value,
+    previous_attempt_id: &str,
+    successor_attempt_id: &str,
+) {
+    let Some(assignment_id) = scope["assignmentId"].as_str() else {
+        return;
+    };
+    if let Ok(Some((stored_key, mut doc, version))) = find_assignment(client, owner, assignment_id)
+    {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.entry("owner".to_owned())
+                .or_insert_with(|| json!(owner));
+            obj.insert("status".into(), json!("running"));
+            obj.insert("attempt_id".into(), json!(successor_attempt_id));
+            obj.insert("restart_resumed_from".into(), json!(previous_attempt_id));
+            obj.insert("updated_at".into(), json!(now_iso()));
+        }
+        let cmd = format!("worker-restart-handoff:{assignment_id}:{successor_attempt_id}");
+        let _ = record_put(
+            client,
+            owner,
+            WORKER_ASSIGNMENT_NAMESPACE,
+            &stored_key,
+            doc,
+            version,
+            &cmd,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn settle_delegated_worker_attempt(
     client: &StorageV2Client,
@@ -3101,11 +3156,29 @@ pub fn settle_delegated_worker_attempt(
                 .map(str::to_owned);
         }
         let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
+        // Idempotent terminal settlement fence: if this exact terminal outcome
+        // (or a prior terminal notification for the same assignment+status) was
+        // already persisted and delivered to the parent Lead, do not re-emit a
+        // duplicate `[Worker Settlement Notice]`.
+        let already_notified_status = doc
+            .get("parent_notified_status")
+            .and_then(Value::as_str);
+        let already_notified_attempt = doc
+            .get("parent_notified_attempt_id")
+            .and_then(Value::as_str);
+        if already_notified_status == Some(mapped_status)
+            && (already_notified_attempt == Some(attempt_token)
+                || matches!(mapped_status, "completed" | "cancelled"))
+        {
+            return;
+        }
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("owner".to_owned())
                 .or_insert_with(|| json!(owner));
             obj.insert("status".into(), json!(mapped_status));
             obj.insert("settled_attempt_id".into(), json!(attempt_token));
+            obj.insert("parent_notified_attempt_id".into(), json!(attempt_token));
+            obj.insert("parent_notified_status".into(), json!(mapped_status));
             obj.insert("updated_at".into(), json!(now_iso()));
             obj.insert("completed_at".into(), json!(now_iso()));
             obj.insert("head_commit".into(), json!(head_sha));
@@ -3123,7 +3196,7 @@ pub fn settle_delegated_worker_attempt(
             }
         }
         let cmd = format!("worker-settle:{assignment_id}:{attempt_token}:{mapped_status}");
-        let _ = record_put(
+        if record_put(
             client,
             owner,
             WORKER_ASSIGNMENT_NAMESPACE,
@@ -3131,7 +3204,13 @@ pub fn settle_delegated_worker_attempt(
             doc,
             version,
             &cmd,
-        );
+        )
+        .is_err()
+        {
+            // Another concurrent settlement call already won the version CAS on
+            // this assignment record; skip emitting a duplicate parent wake.
+            return;
+        }
     }
 
     let (auto_launched_deps, blocked_deps) = release_dependent_assignments(
@@ -5187,12 +5266,37 @@ pub(super) fn tool_create_conversation(cc: &CoordinationContext<'_>, args: &Valu
             )
         });
     let now_ms = now_unix_ms();
+    let parent_folder_id = read_conversation_doc(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+        false,
+    )
+    .ok()
+    .and_then(|doc| {
+        doc.get("settings")
+            .or_else(|| doc.pointer("/metadata/settings"))
+            .and_then(|s| s.get("folderId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     let mut settings = Map::new();
     if let Some(ref p) = project_path {
         settings.insert("projectPath".into(), json!(p));
     }
     if let Some(ref m) = model {
         settings.insert("model".into(), json!(m));
+    }
+    if !cc.storage.conversation_id.is_empty() {
+        settings.insert("parentConversationId".into(), json!(cc.storage.conversation_id));
+        if cc.role.is_coordination_role() {
+            settings.insert("_coordinatorSource".into(), json!(cc.storage.conversation_id));
+        }
+    }
+    if let Some(ref fid) = parent_folder_id {
+        settings.insert("folderId".into(), json!(fid));
     }
 
     if let Some(initial) = args
@@ -5338,14 +5442,46 @@ pub(super) fn tool_control_conversation(cc: &CoordinationContext<'_>, args: &Val
             if let Ok(doc) =
                 read_conversation_doc(cc.storage.client, cc.storage.owner_user_id, conv_id, false)
             {
-                if let Some(proj) = doc
+                if let Some(settings) = doc
                     .get("settings")
                     .or_else(|| doc["metadata"].get("settings"))
-                    .and_then(|s| s.get("projectPath"))
-                    .and_then(Value::as_str)
+                    .and_then(Value::as_object)
                 {
-                    cfg.insert("projectPath".into(), json!(proj));
-                    cfg.insert("workspace".into(), json!(proj));
+                    if let Some(proj) = settings
+                        .get("projectPath")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        cfg.insert("projectPath".into(), json!(proj));
+                        cfg.insert("workspace".into(), json!(proj));
+                    }
+                    if let Some(role) = settings
+                        .get("sessionRole")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        cfg.insert("sessionRole".into(), json!(role));
+                    } else if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
+                        cfg.insert("sessionRole".into(), json!("global_router_l0"));
+                    } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
+                        cfg.insert("sessionRole".into(), json!("watchdog"));
+                    } else if settings
+                        .get("_coordinatorProvision")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
+                    } else if let (Some(root), Some(proj)) = (
+                        cc.data_root,
+                        settings.get("projectPath").and_then(Value::as_str),
+                    ) {
+                        let norm = normalize_project_path(proj);
+                        if norm == router_home_path(root, cc.storage.owner_user_id) {
+                            cfg.insert("sessionRole".into(), json!("global_router_l0"));
+                        } else if norm == watchdog_home_path(root, cc.storage.owner_user_id) {
+                            cfg.insert("sessionRole".into(), json!("watchdog"));
+                        }
+                    }
                 }
             }
             let cmd = args

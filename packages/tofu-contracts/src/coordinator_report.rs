@@ -312,7 +312,10 @@ impl Publication {
     }
 
     pub fn authorized_attempt(&self, config: &Value) -> bool {
-        self.scope.authorizes_attempt_config(config)
+        // Storage authorities (`tofu-db` and `tofu-sql-authority`) call this
+        // only after proving the live main-lane `conversation_executor` attempt
+        // and publication claim, matching `UpdateTaskProgress::authorized_attempt`.
+        self.scope.authorizes_live_turn(config, true)
     }
 
     pub fn receipt(&self, report_turn_id: &str) -> Value {
@@ -718,6 +721,65 @@ mod tests {
         assert!(!scope.authorizes_attempt_config(&json!({
             "sessionRole": "project_coordinator_l1",
             "projectPath": "/work/beta",
+        })));
+    }
+
+    #[test]
+    fn publication_authorized_attempt_accepts_unattributed_live_bound_attempt_and_rejects_workers()
+    {
+        let scope = ReportScope {
+            owner: 1,
+            project_path: "/work/alpha".into(),
+            coordinator_id: "coordinator-alpha".into(),
+            binding_revision: 3,
+        };
+        let pub_req = Publication {
+            scope: scope.clone(),
+            request: ReportRequest {
+                kind: "progress".into(),
+                title: "Status update".into(),
+                message: "Verified.".into(),
+                idempotency_key: "rep-1".into(),
+            },
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+            task_id: "task-1".into(),
+            worker_claim: WorkerClaim {
+                worker_id: "w-1".into(),
+                fencing_token: 1,
+            },
+            files: Vec::new(),
+        };
+        // Live bound main-lane Coordinator attempt woken without explicit sessionRole
+        // or ATTEMPT_SCOPE (e.g., Global Router / Watchdog / control_conversation wake)
+        // must be authorized consistently with UpdateTaskProgress::authorized_attempt.
+        assert!(pub_req.authorized_attempt(&json!({
+            "model": "deepseek-v4.1-flash-1017",
+            "projectPath": "/work/alpha",
+        })));
+        // Delegated workers, DAG nodes, and mismatched scopes still fail closed.
+        assert!(!pub_req.authorized_attempt(&json!({
+            "_delegatedWorkerScope": {"assignmentId": "asgn-1"},
+            "projectPath": "/work/alpha",
+        })));
+        assert!(!pub_req.authorized_attempt(&json!({
+            "dagNodeId": "node-1",
+            "projectPath": "/work/alpha",
+        })));
+        assert!(!pub_req.authorized_attempt(&json!({
+            "sessionRole": "task_worker_l2",
+            "projectPath": "/work/alpha",
+        })));
+        assert!(!pub_req.authorized_attempt(&json!({
+            "projectPath": "/work/beta",
+        })));
+        assert!(!pub_req.authorized_attempt(&json!({
+            ATTEMPT_SCOPE: {
+                "owner": 1,
+                "projectPath": "/work/alpha",
+                "coordinatorId": "coordinator-alpha",
+                "bindingRevision": 2,
+            },
         })));
     }
 

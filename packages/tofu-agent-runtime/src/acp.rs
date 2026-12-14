@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 pub const DRIVER: &str = "acp";
 pub const OPENCODE_DRIVER: &str = "opencode_acp";
+/// Single source of truth for the ACP protocol handshake liveness deadline
+/// (process boot + `initialize` + `session/new`, documented in
+/// `docs/modules/auth_providers_billing.md`).
+pub const ACP_CONNECT_LIVENESS_DEADLINE: Duration = Duration::from_secs(30);
 const PROTOCOL: &str = "acp-v1";
 const AUTH_REQUIRED: i64 = -32000;
 const CHILD_ENV: &[&str] = &[
@@ -187,6 +191,21 @@ impl AcpRuntime {
 
     pub fn probe_until(&mut self, deadline: Instant) -> RuntimeProbe {
         self.with_request_deadline(deadline, Self::probe)
+    }
+
+    /// Open a session bounded by the ACP handshake liveness deadline so a
+    /// wedged vendor CLI cannot hang an agent turn indefinitely before
+    /// `SupplyHealthLedger` / `FallbackToNative` can take over.
+    pub fn open_session_until(
+        &mut self,
+        deadline: Instant,
+        conversation_id: &str,
+        workspace: &str,
+        metadata: &BTreeMap<String, Value>,
+    ) -> Result<RuntimeSession, RuntimeError> {
+        self.with_request_deadline(deadline, |runtime| {
+            runtime.open_session(conversation_id, workspace, metadata)
+        })
     }
 
     pub fn offers_agent_authentication(&self, method: &str) -> bool {

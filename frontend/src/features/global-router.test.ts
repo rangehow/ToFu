@@ -9,7 +9,11 @@ const available: RouterState = { projectPath: '/data/router/1', conversationId: 
   availability: 'available', capabilities, workerModel: '' };
 const unbound: RouterState = { ...available, conversationId: '', revision: 0, availability: 'unbound' };
 
-function setup(read: RouterState | Error | Promise<RouterState>, ensure: RouterState | Error = available) {
+function setup(
+  read: RouterState | Error | Promise<RouterState>,
+  ensure: RouterState | Error = available,
+  extra?: Partial<GlobalRouterPorts>,
+) {
   let active = '';
   const ports: GlobalRouterPorts = {
     read: vi.fn(() => (read instanceof Error ? Promise.reject(read) : Promise.resolve(read))),
@@ -27,6 +31,7 @@ function setup(read: RouterState | Error | Promise<RouterState>, ensure: RouterS
       list: vi.fn(async () => ({ instructions: [], nextCursor: null })),
       pause: vi.fn(), resume: vi.fn(), cancel: vi.fn(),
     },
+    ...extra,
   };
   const sidebar = document.createElement('div'), header = document.createElement('div');
   const contributed = document.createElement('details');
@@ -256,6 +261,25 @@ describe('Global Router entry (the main coordinator)', () => {
     expect(card.isConnected).toBe(false);
     expect(view.isConnected).toBe(false);
     expect(contributed.isConnected).toBe(false);
+  });
+
+  it('surfaces live activity on the card when running and restores idle meta cleanly', async () => {
+    let live: { label: string; title?: string; streaming?: boolean } | null = {
+      label: 'delegate_project_work',
+      title: 'delegate_project_work · deepseek-v4.1-flash',
+      streaming: true,
+    };
+    const { entry, card } = setup(available, available, {
+      liveActivity: (id) => (id === 'coordinator-router' ? live : null),
+    });
+    await settle();
+    expect(card.dataset.liveBusy).toBe('true');
+    expect(card.querySelector('.coordination-leader-meta')?.textContent).toBe('delegate_project_work');
+    expect(card.title).toContain('delegate_project_work · deepseek-v4.1-flash');
+    live = null;
+    entry.refresh();
+    expect(card.hasAttribute('data-live-busy')).toBe(false);
+    expect(card.querySelector('.coordination-leader-meta')?.getAttribute('data-i18n')).toBe('globalRouter.entryMeta');
   });
 });
 

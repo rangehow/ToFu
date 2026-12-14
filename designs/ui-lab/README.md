@@ -37,4 +37,4 @@ npm run audit:ui -- \
 2. **WCAG contrast**: alpha-composites real browser paints up the ancestor chain and flags controls below `4.5:1`.
 3. **Duplicate controls**: flags repeated visible button labels inside the same chrome region (`topbar`, `sidebar`, `composer`).
 4. **Layout overflow**: checks `scrollWidth <= innerWidth + 1` on both desktop and `390px` mobile.
-5. **Architecture debt telemetry**: reports `static/styles.css` & `static/settings.css` budget usage, `[data-theme=...]` override count outside `00-design-tokens.css`, `!important` count, and `data-surface` provenance coverage.
+5. **Architecture debt telemetry**: reports `static/styles.css` & lazy settings CSS budget usage, `[data-theme=...]` override count outside `00-design-tokens.css`, `!important` count, and `data-surface` provenance coverage.

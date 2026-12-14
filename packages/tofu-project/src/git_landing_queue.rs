@@ -1668,6 +1668,11 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
         let doc: Value = serde_json::from_slice(&fs::read(queue_document(&main)).unwrap()).unwrap();
         assert_eq!(doc["records"]["writer"]["state"], json!("queued"));
         assert_eq!(doc["records"]["writer"]["sourceTip"], receipt["sourceTip"]);
+        // Reporting the verdict must not invent the driver it reports missing.
+        assert!(!main
+            .join(".git")
+            .join("tofu-merge-queue.driver.lock")
+            .exists());
     }
 
     #[test]

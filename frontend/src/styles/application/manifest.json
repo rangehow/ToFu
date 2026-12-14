@@ -7,31 +7,16 @@
       "path": "00-design-tokens.css"
     },
     {
+      "path": "01-brand-icon.css",
+      "responsibility": "Shared model/provider brand badge box, critical because the badge renders before any feature sheet"
+    },
+    {
       "path": "03-rich-surfaces.css",
       "responsibility": "Composable native response surfaces"
     },
     {
       "path": "18-artifact-review.css",
       "responsibility": "Version-bound owner review within the artifact panel"
-    },
-    {
-      "path": "18-artifact-file-card.css",
-      "responsibility": "Published attachment card and presentation page preview within the artifact panel"
-    },
-    {
-      "path": "03-rich-response.css"
-    },
-    {
-      "path": "03-rich-choices.css",
-      "responsibility": "Owner-bound human guidance layout"
-    },
-    {
-      "path": "03-rich-citations.css",
-      "responsibility": "Supplied-source citation chips and preview dialogs"
-    },
-    {
-      "path": "03-data-chart.css",
-      "responsibility": "Native bounded numeric data charts"
     },
     {
       "path": "01-shell-navigation.css"
@@ -67,14 +52,6 @@
     {
       "path": "32-agent-sidebar-dock.css",
       "responsibility": "Keyed background-agent dock and responsive right-hand rail"
-    },
-    {
-      "path": "35-global-router.css",
-      "responsibility": "Main coordinator (Global Router) card slot, its compact conversation header and the compact Router controls it hosts: Worker model, standing instructions and health checks"
-    },
-    {
-      "path": "35-router-watchdog.css",
-      "responsibility": "Health checks (Router Watchdog) fold body in the main coordinator's header (one sentence and the way into its chat), and the Watchdog conversation header"
     },
     {
       "path": "02-inspector-tool-anchors.css",
@@ -187,10 +164,6 @@
       "responsibility": "Live result preview, prerequisites and shared keyframes"
     },
     {
-      "path": "08-preview-modal.css",
-      "responsibility": "Image and text attachment preview"
-    },
-    {
       "path": "08-conversation-signals.css",
       "responsibility": "Proactive, fallback and latency signals"
     },
@@ -209,18 +182,6 @@
     {
       "path": "08-round-cards.css",
       "responsibility": "Unified and parallel round cards; compact program disclosures"
-    },
-    {
-      "path": "08-timer-receipt-shell.css",
-      "responsibility": "Timer receipt state, identity and disclosures"
-    },
-    {
-      "path": "08-timer-receipt-metadata.css",
-      "responsibility": "Timer verification instruction, command and cadence"
-    },
-    {
-      "path": "08-timer-receipt-evidence.css",
-      "responsibility": "Timer checks, full failure evidence and countdown"
     },
     {
       "path": "08-tool-group-timeline.css",
@@ -345,14 +306,6 @@
     {
       "path": "09-turn-activity.css",
       "responsibility": "Turn activity rows and execution failures"
-    },
-    {
-      "path": "09-workunit.css",
-      "responsibility": "WorkUnit status, page gallery and motion cards"
-    },
-    {
-      "path": "09-workunit-outline.css",
-      "responsibility": "Interactive slide outline review"
     },
     {
       "path": "09-browser-command.css",
@@ -505,9 +458,6 @@
     },
     {
       "path": "23-reading-responsive.css"
-    },
-    {
-      "path": "23-reading-editor.css"
     },
     {
       "path": "23-reading-background.css"
@@ -798,6 +748,81 @@
       "path": "21-local-knowledge.css",
       "responsibility": "Local Knowledge workbench modal and Settings Knowledge tab, demand-loaded with Knowledge Base",
       "featureEntry": "frontend/src/features/settings/knowledge-tab.ts"
+    },
+    {
+      "path": "08-preview-modal.css",
+      "responsibility": "Image and text attachment preview, demand-loaded with attachment preview lifecycle",
+      "featureEntry": "frontend/src/attachment-preview-lifecycle.ts"
+    },
+    {
+      "path": "09-cinema-studio.css",
+      "responsibility": "Deliverable Studio bar, inline cinema previews, budget approval, tasting grid, lightbox, interactive slide studio and video theater",
+      "featureEntry": "frontend/src/conversation/ui/cinema-director/controller.ts"
+    },
+    {
+      "path": "03-rich-response.css",
+      "responsibility": "Rich-response cards and layout, demand-loaded with rich-response renderer",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "03-rich-choices.css",
+      "responsibility": "Owner-bound human guidance layout, demand-loaded with rich-response renderer",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "03-rich-citations.css",
+      "responsibility": "Supplied-source citation chips and preview dialogs, demand-loaded with rich-response renderer and evidence presenter",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "03-data-chart.css",
+      "responsibility": "Native bounded numeric data charts, demand-loaded with rich-response renderer",
+      "featureEntry": "frontend/src/rich-response/renderer.ts"
+    },
+    {
+      "path": "18-artifact-file-card.css",
+      "responsibility": "Published attachment card and presentation page preview, demand-loaded with artifact delivery",
+      "featureEntry": "frontend/src/rich-response/artifact-delivery.ts"
+    },
+    {
+      "path": "08-timer-receipt-shell.css",
+      "responsibility": "Timer receipt state, identity and disclosures, demand-loaded with timer card presenter",
+      "featureEntry": "frontend/src/conversation/ui/timer-card/index.ts"
+    },
+    {
+      "path": "08-timer-receipt-metadata.css",
+      "responsibility": "Timer verification instruction, command and cadence, demand-loaded with timer card presenter",
+      "featureEntry": "frontend/src/conversation/ui/timer-card/index.ts"
+    },
+    {
+      "path": "08-timer-receipt-evidence.css",
+      "responsibility": "Timer checks, full failure evidence and countdown, demand-loaded with timer card presenter",
+      "featureEntry": "frontend/src/conversation/ui/timer-card/index.ts"
+    },
+    {
+      "path": "09-workunit.css",
+      "responsibility": "WorkUnit status, page gallery and motion cards, demand-loaded with WorkUnit tracker",
+      "featureEntry": "frontend/src/conversation/ui/work-unit/tracker.ts"
+    },
+    {
+      "path": "09-workunit-outline.css",
+      "responsibility": "Interactive slide outline review, demand-loaded with WorkUnit tracker",
+      "featureEntry": "frontend/src/conversation/ui/work-unit/tracker.ts"
+    },
+    {
+      "path": "23-reading-editor.css",
+      "responsibility": "In-place turn inline editor, demand-loaded on edit",
+      "featureEntry": "frontend/src/conversation/ui/turn-inline-editor.ts"
+    },
+    {
+      "path": "35-global-router.css",
+      "responsibility": "Main coordinator (Global Router) card slot and controls, demand-loaded with presence",
+      "featureEntry": "frontend/src/features/global-router.ts"
+    },
+    {
+      "path": "35-router-watchdog.css",
+      "responsibility": "Health checks (Router Watchdog) fold and header, demand-loaded with presence",
+      "featureEntry": "frontend/src/features/router-watchdog.ts"
     }
   ]
 }

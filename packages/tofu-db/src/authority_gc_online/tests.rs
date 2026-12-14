@@ -2056,3 +2056,34 @@ fn epochs_reclaim_overflowed_garbage_and_keep_overflowed_live_blocks() {
     }
     assert_live_value(&database, &key, b"live-value");
 }
+
+#[test]
+fn idle_gc_driver_sleeps_until_deadline_and_wakes_immediately_on_expedite() {
+    let (_vfs, database) = authority();
+    let mut collector =
+        OnlineGarbageCollector::with_min_epoch_interval(test_budget(), Duration::from_millis(10));
+    collector.defer_first_epoch(Duration::from_secs(3600));
+    let handle = collector.handle();
+    let driver =
+        OnlineGarbageCollectionDriver::start_with_collector(&database, collector, false).unwrap();
+    // Stays idle during long boot grace without running an epoch.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(driver.observer().metrics().epochs_completed, 0);
+    // Expedite doorbell unparks the sleeping driver immediately instead of waiting for any poll.
+    let signaled = Instant::now();
+    handle.request_expedited_epoch();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while driver.observer().metrics().epochs_completed == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "GC driver did not wake on expedite doorbell"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let elapsed = signaled.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "expedited GC wake + epoch took unexpectedly long: {elapsed:?}"
+    );
+    driver.stop_and_join().unwrap();
+}

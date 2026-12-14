@@ -295,3 +295,145 @@ fn missing_labels_refuse_the_candidate() {
         .iter()
         .any(|reason| reason.contains("missing labels: windows")));
 }
+
+#[test]
+fn large_inventory_1000_nodes_5000_resources_10000_grants_parity_and_speed() {
+    use crate::access::{AccessKind, AccessPath};
+    use crate::domain::{Grant, HomeRecord, NodePolicy, NodeRole, WorkspaceRoot};
+    use crate::ids::{AccessId, GrantId};
+    use crate::path::RootPath;
+
+    let read_cap = capability(WORKSPACE_READ);
+    let mut nodes = Vec::with_capacity(1_000);
+    let mut grants = Vec::with_capacity(10_000);
+    let mut grant_seq = 0usize;
+
+    for n in 0..1_000usize {
+        let node_id = NodeId::parse(format!("node-{n:04}")).unwrap();
+        let mut resources = Vec::with_capacity(5);
+        for r in 0..5usize {
+            let res_id = ResourceId::parse(format!("res-{n:04}-{r}")).unwrap();
+            resources.push(Resource {
+                id: res_id.clone(),
+                node_id: node_id.clone(),
+                kind: ResourceKind::Workspace,
+                name: format!("ws-{n}-{r}"),
+                declared: BTreeSet::from([read_cap.clone()]),
+                available: BTreeSet::from([read_cap.clone()]),
+                health: Health::Healthy,
+                workspace: Some(WorkspaceRoot {
+                    root: RootPath::parse(format!("/srv/n{n}/r{r}")).unwrap(),
+                    filesystem_id: format!("fs-{n}-{r}"),
+                    read_only: false,
+                }),
+                model_service: None,
+                compute: None,
+                service: None,
+                browser: None,
+            });
+            for g in 0..2usize {
+                grant_seq += 1;
+                grants.push(Grant {
+                    id: GrantId::parse(format!("grant-{grant_seq:05}")).unwrap(),
+                    node_id: node_id.clone(),
+                    resource_id: res_id.clone(),
+                    capabilities: BTreeSet::from([read_cap.clone()]),
+                    path_prefix: if g == 1 { "sub".into() } else { String::new() },
+                    expires_at: None,
+                    revoked: false,
+                });
+            }
+        }
+        let mut roles = BTreeSet::from([NodeRole::Execution]);
+        let access_kind = if n == 0 {
+            roles.insert(NodeRole::Home);
+            AccessKind::Local
+        } else {
+            AccessKind::Ssh
+        };
+        nodes.push(Node {
+            id: node_id,
+            name: format!("Node {n}"),
+            labels: if n == 777 {
+                BTreeSet::from(["gpu-rack".to_owned()])
+            } else {
+                BTreeSet::new()
+            },
+            roles,
+            access: vec![AccessPath {
+                id: AccessId::parse(format!("acc-{n:04}")).unwrap(),
+                kind: access_kind,
+                enabled: true,
+                authorized: true,
+                health: Health::Healthy,
+                ssh: None,
+                service: None,
+            }],
+            resources,
+            policy: NodePolicy::default(),
+        });
+    }
+
+    let inventory = Inventory {
+        home: HomeRecord {
+            node_id: NodeId::parse("node-0000").unwrap(),
+            name: "Home".into(),
+        },
+        nodes,
+        grants,
+        workspaces: Vec::new(),
+        services: Vec::new(),
+        manifests: Vec::new(),
+        network_observations: Vec::new(),
+        network_exports: Vec::new(),
+        task_network_grants: Vec::new(),
+    };
+
+    let mut request = PlacementRequest {
+        policy: PlacementPolicy {
+            mode: PlacementMode::AnyEligible,
+            node_id: None,
+            capability: Some(read_cap.clone()),
+        },
+        operation: OperationKind::Read,
+        required_capabilities: BTreeSet::from([read_cap]),
+        workspace_id: None,
+        path: None,
+        resource_id: None,
+        preferred_nodes: vec![NodeId::parse("node-0777").unwrap()],
+        required_labels: BTreeSet::from(["gpu-rack".to_owned()]),
+        signals: BTreeMap::new(),
+    };
+    request.signals.insert(
+        NodeId::parse("node-0777").unwrap(),
+        PlacementSignals {
+            free_ratio: Some(0.99),
+            cost_ratio: Some(0.05),
+        },
+    );
+
+    let started = std::time::Instant::now();
+    let decision = place(&inventory, &request, now()).unwrap();
+    let elapsed = started.elapsed();
+
+    assert_eq!(decision.node_id.as_str(), "node-0777");
+    assert_eq!(decision.resource_id.as_str(), "res-0777-0");
+
+    let index = inventory.index();
+    let (node777, res777) = index
+        .resource(&ResourceId::parse("res-0777-0").unwrap())
+        .unwrap();
+    assert_eq!(
+        inventory.usable_capabilities(res777, now()),
+        index.usable_capabilities(res777, now())
+    );
+    assert_eq!(
+        index.usable_capabilities(res777, now()),
+        index.usable_capabilities_on_node(node777, res777, now())
+    );
+    assert_eq!(place_indexed(&index, &request, now()).unwrap(), decision);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "indexed placement on 1k nodes / 5k resources / 10k grants took {elapsed:?}"
+    );
+}

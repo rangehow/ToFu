@@ -10,6 +10,76 @@ use super::store::ProjectMemoryStore;
 use super::types::*;
 use super::validation::*;
 
+struct ValidatedCreateMemoryRequest {
+    id: Option<String>,
+    kind: MemoryKind,
+    title: String,
+    summary: String,
+    body: String,
+    tags: Vec<String>,
+    related_paths: Vec<String>,
+    evidence: Vec<EvidenceAnchor>,
+    trust: Option<TrustClass>,
+    review_state: Option<ReviewState>,
+    visibility: Visibility,
+    supersedes_id: Option<String>,
+    source_fingerprint: Option<String>,
+    author_agent: Option<String>,
+    actor: ActorClass,
+}
+
+fn validate_create_item_request(
+    req: CreateMemoryRequest,
+) -> Result<ValidatedCreateMemoryRequest, ProjectMemoryError> {
+    let title = req.title.trim().to_owned();
+    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS || title.contains('\n') {
+        return Err(ProjectMemoryError::BadRequest(format!(
+            "title must be a single non-empty line <= {MAX_TITLE_CHARS} chars"
+        )));
+    }
+    let body = req.body.trim().to_owned();
+    if body.is_empty() || body.chars().count() > MAX_BODY_CHARS {
+        return Err(ProjectMemoryError::BadRequest(format!(
+            "body must be non-empty and <= {MAX_BODY_CHARS} chars"
+        )));
+    }
+    let summary = derive_summary(req.summary.as_deref(), &body, &title);
+    let tags = normalize_tags(&req.tags)?;
+    let related_paths = normalize_related_paths(&req.related_paths)?;
+    let visibility = req.visibility.unwrap_or(Visibility::RepoShared);
+    if visibility == Visibility::OwnerPrivate {
+        return Err(ProjectMemoryError::BadRequest(
+            "owner-private memories must be stored in owner global memory, never in shared .tofu/memory/".into(),
+        ));
+    }
+
+    let tags_joined = tags.join(" ");
+    check_no_secrets(&[
+        ("title", title.as_str()),
+        ("summary", summary.as_str()),
+        ("body", body.as_str()),
+        ("tags", tags_joined.as_str()),
+    ])?;
+
+    Ok(ValidatedCreateMemoryRequest {
+        id: req.id,
+        kind: req.kind,
+        title,
+        summary,
+        body,
+        tags,
+        related_paths,
+        evidence: req.evidence,
+        trust: req.trust,
+        review_state: req.review_state,
+        visibility,
+        supersedes_id: req.supersedes_id,
+        source_fingerprint: req.source_fingerprint,
+        author_agent: req.author_agent,
+        actor: req.actor,
+    })
+}
+
 impl ProjectMemoryStore {
     /// Create a new durable project memory card (and optionally supersede an old card atomically).
     pub fn create_item(
@@ -26,40 +96,35 @@ impl ProjectMemoryStore {
         &self,
         req: CreateMemoryRequest,
     ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
-        let title = req.title.trim().to_owned();
-        if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS || title.contains('\n') {
-            return Err(ProjectMemoryError::BadRequest(format!(
-                "title must be a single non-empty line <= {MAX_TITLE_CHARS} chars"
-            )));
-        }
-        let body = req.body.trim().to_owned();
-        if body.is_empty() || body.chars().count() > MAX_BODY_CHARS {
-            return Err(ProjectMemoryError::BadRequest(format!(
-                "body must be non-empty and <= {MAX_BODY_CHARS} chars"
-            )));
-        }
-        let summary = derive_summary(req.summary.as_deref(), &body, &title);
-        let tags = normalize_tags(&req.tags)?;
-        let related_paths = normalize_related_paths(&req.related_paths)?;
-        let visibility = req.visibility.unwrap_or(Visibility::RepoShared);
-        if visibility == Visibility::OwnerPrivate {
-            return Err(ProjectMemoryError::BadRequest(
-                "owner-private memories must be stored in owner global memory, never in shared .tofu/memory/".into(),
-            ));
-        }
-
-        check_no_secrets(&[
-            ("title", title.clone()),
-            ("summary", summary.clone()),
-            ("body", body.clone()),
-            ("tags", tags.join(" ")),
-        ])?;
-
+        let validated = validate_create_item_request(req)?;
         self.ensure_initialized_locked(None)?;
-        let existing_items = self.scan_active_dir_items_unlocked()?;
-        let existing_ids: HashSet<String> = existing_items.iter().map(|i| i.id.clone()).collect();
+        let mut existing_ids = self.scan_active_item_ids_unlocked();
         let mut tombstones = self.read_tombstones_unlocked()?;
+        let item = self.create_validated_item_no_rebuild_locked(
+            validated,
+            &mut existing_ids,
+            &mut tombstones,
+        )?;
+        self.rebuild_index_and_manifest_unlocked()?;
+        Ok(item)
+    }
 
+    pub(crate) fn create_item_no_rebuild_locked(
+        &self,
+        req: CreateMemoryRequest,
+        existing_ids: &mut HashSet<String>,
+        tombstones: &mut Vec<TombstoneEntry>,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
+        let validated = validate_create_item_request(req)?;
+        self.create_validated_item_no_rebuild_locked(validated, existing_ids, tombstones)
+    }
+
+    fn create_validated_item_no_rebuild_locked(
+        &self,
+        req: ValidatedCreateMemoryRequest,
+        existing_ids: &mut HashSet<String>,
+        tombstones: &mut Vec<TombstoneEntry>,
+    ) -> Result<ProjectMemoryItem, ProjectMemoryError> {
         // Check tombstone resurrection guard for non-owner actors.
         if let Some(ref fp) = req.source_fingerprint {
             if let Some(tomb) = tombstones
@@ -95,12 +160,12 @@ impl ProjectMemoryStore {
                     }
                     if req.actor.is_owner() {
                         tombstones.retain(|t| t.id != valid);
-                        self.write_tombstones_unlocked(&tombstones)?;
+                        self.write_tombstones_unlocked(tombstones)?;
                     }
                 }
                 valid
             }
-            _ => generate_item_id(req.kind, &title, &existing_ids),
+            _ => generate_item_id(req.kind, &req.title, existing_ids),
         };
 
         let trust = match req.trust {
@@ -155,13 +220,13 @@ impl ProjectMemoryStore {
             schema: PROJECT_MEMORY_SCHEMA.to_owned(),
             id: id.clone(),
             kind: req.kind,
-            title,
-            summary,
+            title: req.title,
+            summary: req.summary,
             status: MemoryStatus::Active,
             status_reason: None,
             trust,
             review_state,
-            visibility,
+            visibility: req.visibility,
             revision: 1,
             owner_locked,
             created_at: now.clone(),
@@ -169,8 +234,8 @@ impl ProjectMemoryStore {
             valid_from: Some(now.clone()),
             invalidated_at: None,
             superseded_by: None,
-            tags,
-            related_paths,
+            tags: req.tags,
+            related_paths: req.related_paths,
             evidence: req.evidence,
             source_fingerprint: req.source_fingerprint,
             recurrence_count: 1,
@@ -178,7 +243,7 @@ impl ProjectMemoryStore {
                 .author_agent
                 .unwrap_or_else(|| format!("tofu-{}", req.actor.as_str())),
             updated_by: req.actor,
-            body,
+            body: req.body,
         };
 
         let target_path = self.item_path(item.kind, &item.id);
@@ -207,7 +272,7 @@ impl ProjectMemoryStore {
             .map_err(ProjectMemoryError::Io)?;
         }
 
-        self.rebuild_index_and_manifest_unlocked()?;
+        existing_ids.insert(item.id.clone());
         Ok(item)
     }
 
@@ -345,11 +410,12 @@ impl ProjectMemoryStore {
             item.owner_locked = true;
         }
 
+        let tags_joined = item.tags.join(" ");
         check_no_secrets(&[
-            ("title", item.title.clone()),
-            ("summary", item.summary.clone()),
-            ("body", item.body.clone()),
-            ("tags", item.tags.join(" ")),
+            ("title", item.title.as_str()),
+            ("summary", item.summary.as_str()),
+            ("body", item.body.as_str()),
+            ("tags", tags_joined.as_str()),
         ])?;
 
         item.revision = item.revision.saturating_add(1);

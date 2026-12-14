@@ -124,7 +124,7 @@ pub fn dot_f32_u8(query: &[f32], codes: &[u8]) -> f32 {
 }
 
 #[inline]
-pub(super) fn sum_u8(codes: &[u8]) -> u32 {
+pub(crate) fn sum_u8(codes: &[u8]) -> u32 {
     let mut total = 0u32;
     for &c in codes {
         total = total.wrapping_add(u32::from(c));

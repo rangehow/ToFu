@@ -10,9 +10,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::pycompat::{
-    canonical_image_ref, execution_identity, execution_llm_round, is_synthetic_inbox_round,
-    legacy_route_snapshot, py_eq, py_json_dumps, py_str, py_strip, py_truthy, strict_int,
-    trim_tool_round_for_persist,
+    canonical_image_ref, identity_text, is_synthetic_inbox_round, legacy_route_snapshot, py_eq,
+    py_json_dumps, py_str, py_strip, py_truthy, strict_int, trim_tool_round_for_persist,
+    MAX_LLM_ROUND_TEXT_CHARS,
 };
 use crate::turn_contracts::{
     bound_projection_completion_previews, legacy_turn_image_payload_desc, normalize_handoff_round,
@@ -1050,7 +1050,7 @@ fn fallback_block_id(segment: &Map<String, Value>, position: usize) -> String {
         return format!("{stype}:terminal");
     }
     if let Some(lr) = segment.get("llmRound").and_then(strict_int) {
-        let (attempt_id, task_id) = execution_identity(&Value::Object(segment.clone()));
+        let (attempt_id, task_id) = execution_identity_map(segment);
         let scope = if !attempt_id.is_empty() {
             attempt_id
         } else {
@@ -1479,6 +1479,32 @@ fn tool_segment_id_counts(segments: &[Map<String, Value>]) -> HashMap<String, us
     counts
 }
 
+fn execution_identity_map(map: &Map<String, Value>) -> (String, String) {
+    let attempt = map
+        .get("attemptId")
+        .filter(|v| py_truthy(v))
+        .or_else(|| map.get("_attemptId"));
+    let task = map
+        .get("taskId")
+        .filter(|v| py_truthy(v))
+        .or_else(|| map.get("_taskId"));
+    (identity_text(attempt), identity_text(task))
+}
+
+fn execution_llm_round_map(map: &Map<String, Value>) -> Option<Value> {
+    let raw = map.get("llmRound")?;
+    if let Some(i) = strict_int(raw) {
+        return Some(Value::from(i));
+    }
+    if let Some(s) = raw.as_str() {
+        let normalized = py_strip(s);
+        if !normalized.is_empty() && normalized.chars().count() <= MAX_LLM_ROUND_TEXT_CHARS {
+            return Some(Value::String(normalized.to_owned()));
+        }
+    }
+    None
+}
+
 fn tool_segment_matches_round(segment: &Map<String, Value>, round: &Map<String, Value>) -> bool {
     let seg_id = segment
         .get("id")
@@ -1521,10 +1547,8 @@ fn tool_segment_matches_round(segment: &Map<String, Value>, round: &Map<String, 
     {
         return false;
     }
-    let seg_val = Value::Object(segment.clone());
-    let rnd_val = Value::Object(round.clone());
-    let (seg_att, seg_task) = execution_identity(&seg_val);
-    let (rnd_att, rnd_task) = execution_identity(&rnd_val);
+    let (seg_att, seg_task) = execution_identity_map(segment);
+    let (rnd_att, rnd_task) = execution_identity_map(round);
     if !seg_att.is_empty() && !rnd_att.is_empty() && seg_att != rnd_att {
         return false;
     }
@@ -1544,10 +1568,70 @@ fn tool_segment_matches_round(segment: &Map<String, Value>, round: &Map<String, 
     if !seg_scope.is_empty() && !rnd_scope.is_empty() && seg_scope != rnd_scope {
         return false;
     }
-    let seg_lr = execution_llm_round(&seg_val);
-    let rnd_lr = execution_llm_round(&rnd_val);
+    let seg_lr = execution_llm_round_map(segment);
+    let rnd_lr = execution_llm_round_map(round);
     if let (Some(a), Some(b)) = (seg_lr, rnd_lr) {
         if !py_eq(&a, &b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn segment_result_matches_round(seg_result: Option<&Value>, round: &Map<String, Value>) -> bool {
+    let Some(Value::Object(sm_res)) = seg_result else {
+        return false;
+    };
+    let source = round.get("result").and_then(Value::as_object);
+    let explicitly_compacted = round_has_explicit_payload_compaction(round);
+    let src_has_content = source.is_some_and(|s| s.contains_key("content"));
+    let src_has_model_content = source.is_some_and(|s| s.contains_key("modelContent"));
+    let src_has_status = source.is_some_and(|s| s.contains_key("status"));
+
+    let expected_content =
+        if (explicitly_compacted || !src_has_content) && round.contains_key("toolContent") {
+            round.get("toolContent")
+        } else {
+            source.and_then(|s| s.get("content"))
+        };
+    let expected_model_content =
+        if round.get("toolModelContent").is_some_and(|v| !v.is_null()) && !explicitly_compacted {
+            round.get("toolModelContent")
+        } else if explicitly_compacted {
+            None
+        } else {
+            source.and_then(|s| s.get("modelContent"))
+        };
+    let expected_status =
+        if (explicitly_compacted || !src_has_status) && round.contains_key("status") {
+            round.get("status")
+        } else {
+            source.and_then(|s| s.get("status"))
+        };
+
+    let mut expected_len = source.map_or(0, Map::len);
+    if expected_content.is_some() && !src_has_content {
+        expected_len += 1;
+    }
+    if expected_model_content.is_some() && !src_has_model_content {
+        expected_len += 1;
+    } else if expected_model_content.is_none() && src_has_model_content {
+        expected_len -= 1;
+    }
+    if expected_status.is_some() && !src_has_status {
+        expected_len += 1;
+    }
+    if sm_res.len() != expected_len {
+        return false;
+    }
+    for (k, v) in sm_res {
+        let expected = match k.as_str() {
+            "content" => expected_content,
+            "modelContent" => expected_model_content,
+            "status" => expected_status,
+            _ => source.and_then(|s| s.get(k)),
+        };
+        if !expected.is_some_and(|ev| py_eq(v, ev)) {
             return false;
         }
     }
@@ -1906,6 +1990,44 @@ pub fn turn_without_provider_replay(turn: &Value) -> (Value, bool) {
     (Value::Object(out), true)
 }
 
+fn items_without_keys_in_place(items: &mut Value, keys: &[&str]) -> bool {
+    let Some(arr) = items.as_array_mut() else {
+        return false;
+    };
+    let mut any_changed = false;
+    for item in arr.iter_mut() {
+        if let Some(map) = item.as_object_mut() {
+            for k in keys {
+                if map.shift_remove(*k).is_some() {
+                    any_changed = true;
+                }
+            }
+        }
+    }
+    any_changed
+}
+
+/// Zero-clone in-place counterpart of [`turn_without_provider_replay`].
+pub fn turn_without_provider_replay_in_place(turn: &mut Value) -> bool {
+    let Some(proj) = turn
+        .as_object_mut()
+        .and_then(|map| map.get_mut("projection"))
+        .and_then(Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for (field, keys) in [
+        ("toolRounds", BROWSER_PRIVATE_TOOL_ROUND_FIELDS),
+        ("segments", BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS),
+    ] {
+        if let Some(val) = proj.get_mut(field) {
+            changed |= items_without_keys_in_place(val, keys);
+        }
+    }
+    changed
+}
+
 // --- Browser reference views ---
 
 fn closed_world_mapping(value: &Value, fields: &[&str]) -> (Value, bool) {
@@ -2193,9 +2315,8 @@ pub fn projection_with_reference_tool_segments(
                 referenced_segments.push(src.clone());
                 continue;
             }
-            let expected_res = Value::Object(segment_result_from_round(round_map));
             if !tool_segment_matches_round(sm, round_map)
-                || !py_eq(sm.get("result").unwrap_or(&Value::Null), &expected_res)
+                || !segment_result_matches_round(sm.get("result"), round_map)
             {
                 referenced_segments.push(src.clone());
                 continue;
@@ -2226,6 +2347,241 @@ pub fn projection_with_reference_tool_segments(
         out.insert("timingTrace".into(), browser_timing_trace);
     }
     (Value::Object(out), true)
+}
+
+fn closed_world_mapping_in_place(value: &mut Value, fields: &[&str]) -> bool {
+    let Some(map) = value.as_object_mut() else {
+        return false;
+    };
+    let before = map.len();
+    map.retain(|k, _| fields.contains(&k.as_str()));
+    map.len() != before
+}
+
+fn timing_trace_for_browser_in_place(trace: &mut Value) -> bool {
+    let Some(map) = trace.as_object_mut() else {
+        return false;
+    };
+    let keep_spans = map
+        .get("spans")
+        .and_then(Value::as_array)
+        .is_some_and(|spans| {
+            spans.iter().any(|s| {
+                s.as_object()
+                    .and_then(|m| m.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("compaction")
+            })
+        });
+    let before = map.len();
+    map.retain(|k, _| {
+        BROWSER_TIMING_TRACE_FIELDS.contains(&k.as_str()) || (keep_spans && k == "spans")
+    });
+    map.len() != before
+}
+
+fn api_round_usage_for_browser_in_place(usage: &mut Value) -> bool {
+    let Some(map) = usage.as_object_mut() else {
+        return false;
+    };
+    let before = map.len();
+    map.retain(|k, _| BROWSER_API_ROUND_USAGE_FIELDS.contains(&k.as_str()));
+    let mut changed = map.len() != before;
+    if let Some(disp) = map.get_mut("_dispatch") {
+        changed |= closed_world_mapping_in_place(disp, BROWSER_API_ROUND_DISPATCH_FIELDS);
+    }
+    changed
+}
+
+fn api_rounds_for_browser_in_place(api_rounds: &mut Value) -> bool {
+    let Some(arr) = api_rounds.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for source in arr.iter_mut() {
+        let Some(map) = source.as_object_mut() else {
+            continue;
+        };
+        if let Some(wb) = map.get_mut("writeBreakdown") {
+            changed |= closed_world_mapping_in_place(wb, BROWSER_API_ROUND_WRITE_BREAKDOWN_FIELDS);
+        }
+        if let Some(pa) = map.get_mut("promptAdmission") {
+            changed |= closed_world_mapping_in_place(pa, BROWSER_API_ROUND_PROMPT_ADMISSION_FIELDS);
+        }
+        if let Some(usage) = map.get_mut("usage") {
+            changed |= api_round_usage_for_browser_in_place(usage);
+        }
+        let mut remove_cost = false;
+        if let Some(Value::Object(cm)) = map.get_mut("cost") {
+            let before = cm.len();
+            cm.retain(|k, _| BROWSER_API_ROUND_COST_FIELDS.contains(&k.as_str()));
+            if cm.len() != before {
+                changed = true;
+                if cm.is_empty() {
+                    remove_cost = true;
+                }
+            }
+        }
+        if remove_cost {
+            map.shift_remove("cost");
+        }
+    }
+    changed
+}
+
+fn trim_tool_round_for_persist_in_place(map: &mut Map<String, Value>) -> bool {
+    let mut changed = map.shift_remove("_toolResultPublicationClosed").is_some();
+    if map.get("status").and_then(Value::as_str) == Some("done") {
+        for k in [
+            "_partialOutput",
+            "_partialOutputTotalChars",
+            "_partialOutputTruncated",
+        ] {
+            if map.shift_remove(k).is_some() {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn tool_rounds_for_browser_in_place(tool_rounds: &mut Value, omit_provider_replay: bool) -> bool {
+    if !tool_rounds.is_array() {
+        return false;
+    }
+    let restorable = unique_rounds_by_call_id(Some(tool_rounds));
+    let Some(arr) = tool_rounds.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for (idx, source) in arr.iter_mut().enumerate() {
+        let Some(src_map) = source.as_object_mut() else {
+            continue;
+        };
+        let trim_c = trim_tool_round_for_persist_in_place(src_map);
+        let raw_cid = src_map
+            .get("toolCallId")
+            .filter(|v| py_truthy(v))
+            .map(py_str)
+            .unwrap_or_default();
+        let cid = py_strip(&raw_cid);
+        let omit_round_replay = omit_provider_replay && restorable.get(cid).copied() == Some(idx);
+        let mut private_c = false;
+        if omit_round_replay {
+            for k in BROWSER_PRIVATE_TOOL_ROUND_FIELDS {
+                if src_map.shift_remove(*k).is_some() {
+                    private_c = true;
+                }
+            }
+        }
+        changed |= trim_c || private_c;
+    }
+    changed
+}
+
+/// Zero-clone in-place counterpart of [`projection_with_reference_tool_segments`].
+pub fn projection_with_reference_tool_segments_in_place(
+    stable_projection: &mut Value,
+    status: &str,
+) -> bool {
+    if !BROWSER_TERMINAL_TURN_STATUSES.contains(&status) {
+        return false;
+    }
+    let Some(proj) = stable_projection.as_object_mut() else {
+        return false;
+    };
+    let completed = status == "completed";
+
+    let rounds_c = proj
+        .get_mut("toolRounds")
+        .is_some_and(|r| tool_rounds_for_browser_in_place(r, true));
+    let api_rounds_c = proj
+        .get_mut("apiRounds")
+        .is_some_and(api_rounds_for_browser_in_place);
+    let trace_c = proj
+        .get_mut("timingTrace")
+        .is_some_and(timing_trace_for_browser_in_place);
+
+    let mut segments_changed = false;
+    if proj.get("segments").is_some_and(Value::is_array) {
+        // Temporarily swap out `segments` while preserving its exact slot in `proj`,
+        // allowing immutable borrows of `toolRounds` alongside in-place segment mutation.
+        let mut segments_val = std::mem::take(proj.get_mut("segments").expect("segments exists"));
+        let rounds_by_id = unique_rounds_by_call_id(proj.get("toolRounds"));
+        let rounds_arr = proj.get("toolRounds").and_then(Value::as_array);
+
+        if let Some(segs) = segments_val.as_array_mut() {
+            let mut seg_id_counts: HashMap<String, usize> = HashMap::new();
+            for seg in segs.iter() {
+                if let Some(m) = seg.as_object() {
+                    if m.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let raw = m
+                            .get("id")
+                            .filter(|v| py_truthy(v))
+                            .map(py_str)
+                            .unwrap_or_default();
+                        let cid = py_strip(&raw).to_owned();
+                        if !cid.is_empty() {
+                            *seg_id_counts.entry(cid).or_default() += 1;
+                        }
+                    }
+                }
+            }
+
+            for src in segs.iter_mut() {
+                let Some(sm) = src.as_object_mut() else {
+                    continue;
+                };
+                let stype = sm.get("type").and_then(Value::as_str).unwrap_or("");
+                if stype == "thinking" {
+                    for k in BROWSER_PRIVATE_THINKING_SEGMENT_FIELDS {
+                        if sm.shift_remove(*k).is_some() {
+                            segments_changed = true;
+                        }
+                    }
+                    continue;
+                }
+                if stype != "tool_use" {
+                    continue;
+                }
+                let raw_cid = sm
+                    .get("id")
+                    .filter(|v| py_truthy(v))
+                    .map(py_str)
+                    .unwrap_or_default();
+                let cid = py_strip(&raw_cid);
+                let round_opt = rounds_by_id
+                    .get(cid)
+                    .and_then(|&idx| rounds_arr.and_then(|a| a.get(idx)))
+                    .and_then(Value::as_object);
+                let Some(round_map) = round_opt else {
+                    continue;
+                };
+                let round_status = round_map
+                    .get("status")
+                    .filter(|v| py_truthy(v))
+                    .map(py_str)
+                    .unwrap_or_default();
+                if seg_id_counts.get(cid).copied() != Some(1)
+                    || (!completed && round_status != "done")
+                {
+                    continue;
+                }
+                if !tool_segment_matches_round(sm, round_map)
+                    || !segment_result_matches_round(sm.get("result"), round_map)
+                {
+                    continue;
+                }
+                sm.shift_remove("input");
+                sm.insert("result".into(), Value::Object(Map::new()));
+                sm.insert("roundRef".into(), Value::String(cid.to_owned()));
+                segments_changed = true;
+            }
+        }
+        *proj.get_mut("segments").expect("segments slot preserved") = segments_val;
+    }
+
+    segments_changed || rounds_c || api_rounds_c || trace_c
 }
 
 // --- Restoring browser evidence ---
@@ -2407,6 +2763,166 @@ pub fn turns_with_shared_tool_documents(stable_turns: &Value) -> (Value, Map<Str
     (Value::Array(projected_turns), shared_docs)
 }
 
+/// Zero-clone in-place counterpart of [`turns_with_shared_tool_documents`].
+pub fn turns_with_shared_tool_documents_in_place(turns: &mut [Value]) -> Map<String, Value> {
+    let mut positions: Vec<(usize, usize, &'static str)> = Vec::new();
+    let mut doc_keys: Vec<Option<String>> = Vec::new();
+    let mut waiting_by_size: HashMap<usize, (usize, String)> = HashMap::new();
+    let mut shared_sizes: HashSet<usize> = HashSet::new();
+
+    'outer: for (t_idx, turn) in turns.iter().enumerate() {
+        let Some(tm) = turn.as_object() else {
+            continue;
+        };
+        let status = tm
+            .get("status")
+            .filter(|v| py_truthy(v))
+            .map(py_str)
+            .unwrap_or_default();
+        if !SHARED_TOOL_DOCUMENT_TURN_STATUSES.contains(&status.as_str()) {
+            continue;
+        }
+        let Some(rounds) = tm
+            .get("projection")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("toolRounds"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for (r_idx, r) in rounds.iter().enumerate() {
+            let Some(rm) = r.as_object() else {
+                continue;
+            };
+            if rm.contains_key(SNAPSHOT_DOCUMENT_REFS_FIELD) {
+                continue;
+            }
+            for field in ["toolContent", "results"] {
+                let Some(val) = rm.get(field) else {
+                    continue;
+                };
+                // Worst-case JSON expansion for ensure_ascii=false is 6x per byte + 2 quotes.
+                if let Value::String(s) = val {
+                    if s.len().saturating_mul(6).saturating_add(2) < SHARED_TOOL_DOCUMENT_MIN_BYTES
+                    {
+                        continue;
+                    }
+                }
+                let encoded = py_json_dumps(val, true, false, true);
+                let size = encoded.len();
+                if size < SHARED_TOOL_DOCUMENT_MIN_BYTES {
+                    continue;
+                }
+                let pos = positions.len();
+                positions.push((t_idx, r_idx, field));
+                doc_keys.push(None);
+                if shared_sizes.contains(&size) {
+                    doc_keys[pos] = Some(shared_doc_key(&encoded));
+                } else if let Some((first_pos, first_enc)) = waiting_by_size.remove(&size) {
+                    doc_keys[first_pos] = Some(shared_doc_key(&first_enc));
+                    doc_keys[pos] = Some(shared_doc_key(&encoded));
+                    shared_sizes.insert(size);
+                } else {
+                    waiting_by_size.insert(size, (pos, encoded));
+                }
+                if positions.len() >= SHARED_TOOL_DOCUMENT_MAX_REFERENCES {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    waiting_by_size.clear();
+
+    if shared_sizes.is_empty() {
+        return Map::new();
+    }
+
+    let mut candidates: Vec<(usize, usize, &'static str, String)> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut sample_pos: HashMap<String, (usize, usize, &'static str)> = HashMap::new();
+    let mut collisions: HashSet<String> = HashSet::new();
+
+    for ((t_idx, r_idx, field), key_opt) in positions.into_iter().zip(doc_keys) {
+        let Some(dk) = key_opt else {
+            continue;
+        };
+        let val = &turns[t_idx]["projection"]["toolRounds"][r_idx][field];
+        if let Some(&(st, sr, sf)) = sample_pos.get(&dk) {
+            let sample = &turns[st]["projection"]["toolRounds"][sr][sf];
+            if !py_eq(sample, val) {
+                collisions.insert(dk.clone());
+            }
+        } else {
+            sample_pos.insert(dk.clone(), (t_idx, r_idx, field));
+        }
+        *counts.entry(dk.clone()).or_default() += 1;
+        candidates.push((t_idx, r_idx, field, dk));
+    }
+
+    let mut eligible: HashSet<String> = HashSet::new();
+    for (_, _, _, dk) in &candidates {
+        if eligible.contains(dk)
+            || collisions.contains(dk)
+            || counts.get(dk).copied().unwrap_or(0) < 2
+        {
+            continue;
+        }
+        if eligible.len() >= SHARED_TOOL_DOCUMENT_MAX_DOCUMENTS {
+            break;
+        }
+        eligible.insert(dk.clone());
+    }
+    if eligible.is_empty() {
+        return Map::new();
+    }
+
+    let mut refs_by_round: HashMap<(usize, usize), Map<String, Value>> = HashMap::new();
+    let mut shared_docs = Map::new();
+    for (t_idx, r_idx, field, dk) in candidates {
+        if !eligible.contains(&dk) {
+            continue;
+        }
+        if let Some(rm) = turns[t_idx]
+            .as_object_mut()
+            .and_then(|tm| tm.get_mut("projection"))
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("toolRounds"))
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.get_mut(r_idx))
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(removed) = rm.shift_remove(field) {
+                if !shared_docs.contains_key(&dk) {
+                    shared_docs.insert(dk.clone(), removed);
+                }
+            }
+        }
+        refs_by_round
+            .entry((t_idx, r_idx))
+            .or_default()
+            .insert(field.into(), Value::String(dk));
+    }
+
+    for ((t_idx, r_idx), field_refs) in refs_by_round {
+        if let Some(rm) = turns[t_idx]
+            .as_object_mut()
+            .and_then(|tm| tm.get_mut("projection"))
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("toolRounds"))
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| arr.get_mut(r_idx))
+            .and_then(Value::as_object_mut)
+        {
+            rm.insert(
+                SNAPSHOT_DOCUMENT_REFS_FIELD.into(),
+                Value::Object(field_refs),
+            );
+        }
+    }
+
+    shared_docs
+}
+
 /// Python `urllib.parse.quote(s, safe="")` (keeps `A-Z a-z 0-9 _ . - ~`).
 fn url_quote_strict(s: &str) -> String {
     const SAFE_SET: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -2548,6 +3064,109 @@ pub fn turns_with_lazy_legacy_images(
         projected_turns.push(Value::Object(new_turn));
     }
     Value::Array(projected_turns)
+}
+
+/// Zero-clone in-place counterpart of [`turns_with_lazy_legacy_images`].
+pub fn turns_with_lazy_legacy_images_in_place(
+    turns: &mut [Value],
+    conversation_id: &str,
+    owner_cache_scope: &str,
+) {
+    if conversation_id.is_empty()
+        || conversation_id.chars().count() > 256
+        || owner_cache_scope.is_empty()
+        || owner_cache_scope.chars().count() > 64
+    {
+        return;
+    }
+    let has_any_images = turns.iter().any(|t| {
+        t.as_object()
+            .and_then(|tm| tm.get("projection"))
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("images"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    });
+    if !has_any_images {
+        return;
+    }
+
+    let mut tid_counts: HashMap<String, usize> = HashMap::new();
+    for t in turns.iter() {
+        if let Some(tid) = t
+            .as_object()
+            .and_then(|m| m.get("turnId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            *tid_counts.entry(tid.to_owned()).or_default() += 1;
+        }
+    }
+    let encoded_conv = url_quote_strict(conversation_id);
+    let encoded_scope = url_quote_strict(owner_cache_scope);
+    for turn in turns.iter_mut() {
+        let Some(tm) = turn.as_object_mut() else {
+            continue;
+        };
+        if tm.get("status").and_then(Value::as_str) != Some("completed") {
+            continue;
+        }
+        let Some(tid) = tm
+            .get("turnId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(rev) = tm.get("projectionRevision").and_then(strict_int) else {
+            continue;
+        };
+        if tid_counts.get(&tid).copied() != Some(1) || rev < 1 {
+            continue;
+        }
+        let Some(images) = tm
+            .get_mut("projection")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut("images"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let encoded_tid = url_quote_strict(&tid);
+        for (img_idx, image) in images.iter_mut().enumerate() {
+            let uploaded_ref = image
+                .as_object()
+                .and_then(|m| m.get("url"))
+                .map(canonical_image_ref)
+                .unwrap_or_default();
+            if !uploaded_ref.is_empty() {
+                if let Some(im) = image.as_object_mut() {
+                    im.shift_remove("base64");
+                    im.insert("url".into(), Value::String(uploaded_ref.clone()));
+                    im.insert("preview".into(), Value::String(uploaded_ref));
+                }
+                continue;
+            }
+            let desc = if img_idx < MAX_TURN_IMAGES {
+                legacy_turn_image_payload_desc(image)
+            } else {
+                None
+            };
+            if desc.is_none_or(|d| d.encoded_length < MIN_LAZY_TURN_IMAGE_ENCODED_CHARS) {
+                continue;
+            }
+            if let Some(im) = image.as_object_mut() {
+                im.shift_remove("base64");
+                im.insert(
+                    "preview".into(),
+                    Value::String(format!(
+                        "/api/v4/conversations/{encoded_conv}/turns/{encoded_tid}/images/{img_idx}?projectionRevision={rev}&ownerScope={encoded_scope}"
+                    )),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3150,5 +3769,157 @@ mod tests {
         // Duplicate turnId and running turn remain untouched
         assert_eq!(out[1]["projection"]["images"][0]["base64"], large_b64);
         assert_eq!(out[3]["projection"]["images"][0]["base64"], large_b64);
+    }
+
+    #[test]
+    fn in_place_projection_variants_match_allocating_counterparts_byte_for_byte() {
+        let large_doc = "repeated-payload-content-0123456789\n".repeat(60);
+        let large_b64 = "A".repeat(MIN_LAZY_TURN_IMAGE_ENCODED_CHARS + 32);
+        let turns_fixture = json!([
+            {
+                "turnId": "t-1",
+                "status": "completed",
+                "projectionRevision": 5,
+                "projection": {
+                    "segments": [
+                        {"type": "thinking", "blockId": "think:1", "text": "reason", "signature": "priv-sig"},
+                        {
+                            "type": "tool_use",
+                            "id": "call-1",
+                            "blockId": "tool:call-1",
+                            "name": "read_files",
+                            "input": {"path": "a.rs"},
+                            "result": {"content": large_doc, "status": "done", "ok": true}
+                        },
+                        {"type": "text", "blockId": "text:terminal", "text": "done"}
+                    ],
+                    "toolRounds": [
+                        {
+                            "toolName": "read_files",
+                            "toolCallId": "call-1",
+                            "status": "done",
+                            "toolArgs": {"path": "a.rs"},
+                            "toolContent": large_doc,
+                            "result": {"content": large_doc, "ok": true},
+                            "_toolResultPublicationClosed": true,
+                            "_partialOutput": "part",
+                            "thinkingSignature": "sig-1",
+                            "_responsesItems": [{"x": 1}]
+                        }
+                    ],
+                    "apiRounds": [
+                        {
+                            "model": "claude-sonnet-4-5",
+                            "usage": {"input_tokens": 100, "extra": 1, "_dispatch": {"key": "k", "secret": "s"}},
+                            "writeBreakdown": {"write": 10, "drop": 2},
+                            "promptAdmission": {"action": "ok", "drop": 3},
+                            "cost": {"costUsd": 0.1, "costCny": 0.72}
+                        },
+                        {
+                            "model": "claude-sonnet-4-5",
+                            "cost": {"onlyPrivate": 1}
+                        }
+                    ],
+                    "timingTrace": {
+                        "totalMs": 420,
+                        "extraDrop": true,
+                        "spans": [{"kind": "llm", "ms": 400}]
+                    },
+                    "images": [
+                        {"url": "/api/images/u.png", "base64": large_b64},
+                        {"base64": large_b64, "mimeType": "image/png"}
+                    ]
+                }
+            },
+            {
+                "turnId": "t-2",
+                "status": "completed",
+                "projectionRevision": 6,
+                "projection": {
+                    "segments": [
+                        {
+                            "type": "tool_use",
+                            "id": "call-2",
+                            "blockId": "tool:call-2",
+                            "name": "read_files",
+                            "input": {"path": "b.rs"},
+                            "result": {"content": large_doc, "status": "done", "ok": true}
+                        }
+                    ],
+                    "toolRounds": [
+                        {
+                            "toolName": "read_files",
+                            "toolCallId": "call-2",
+                            "status": "done",
+                            "toolArgs": {"path": "b.rs"},
+                            "toolContent": large_doc,
+                            "result": {"content": large_doc, "ok": true}
+                        }
+                    ]
+                }
+            },
+            {
+                "turnId": "t-live",
+                "status": "running",
+                "projectionRevision": 7,
+                "projection": {
+                    "segments": [
+                        {"type": "thinking", "blockId": "think:live", "text": "live", "signature": "sig-live"}
+                    ],
+                    "toolRounds": [
+                        {
+                            "toolName": "read_files",
+                            "toolCallId": "call-live",
+                            "status": "running",
+                            "thinkingSignature": "sig-live",
+                            "_anthropicContentBlocks": [1]
+                        }
+                    ]
+                }
+            }
+        ]);
+
+        // Reference allocating pipeline
+        let mut expected_turns = turns_fixture.as_array().unwrap().clone();
+        for turn in &mut expected_turns {
+            let status = turn["status"].as_str().unwrap_or_default().to_owned();
+            let (proj, changed) =
+                projection_with_reference_tool_segments(&turn["projection"], &status);
+            if changed {
+                turn["projection"] = proj;
+            }
+            let (pub_turn, r_changed) = turn_without_provider_replay(turn);
+            if r_changed {
+                *turn = pub_turn;
+            }
+        }
+        let expected_after_imgs = turns_with_lazy_legacy_images(
+            &Value::Array(expected_turns),
+            &json!("conv/1"),
+            "scope:1",
+        );
+        let (expected_final, expected_docs) =
+            turns_with_shared_tool_documents(&expected_after_imgs);
+
+        // In-place zero-clone pipeline
+        let mut actual_turns = turns_fixture.as_array().unwrap().clone();
+        for turn in &mut actual_turns {
+            let status = turn["status"].as_str().unwrap_or_default().to_owned();
+            if let Some(proj) = turn.as_object_mut().and_then(|t| t.get_mut("projection")) {
+                projection_with_reference_tool_segments_in_place(proj, &status);
+            }
+            turn_without_provider_replay_in_place(turn);
+        }
+        turns_with_lazy_legacy_images_in_place(&mut actual_turns, "conv/1", "scope:1");
+        let actual_docs = turns_with_shared_tool_documents_in_place(&mut actual_turns);
+
+        assert_eq!(
+            serde_json::to_string(&Value::Array(actual_turns)).unwrap(),
+            serde_json::to_string(&expected_final).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&Value::Object(actual_docs)).unwrap(),
+            serde_json::to_string(&Value::Object(expected_docs)).unwrap()
+        );
     }
 }

@@ -49,11 +49,12 @@ mod tests;
 
 pub use distance::{cosine_distance, dot_f32_u8, dot_product, l2_norm, l2_squared, sum_f32};
 pub(crate) use distance::{
-    metric_distance, sq8_distance, stored_distance, to_vector_hit, validate_vector,
+    metric_distance, sq8_distance, stored_distance, sum_u8, to_vector_hit, validate_vector,
 };
 pub use index::VectorIndex;
 pub(crate) use quantization::{
-    decode_neighbors_into, decode_stored_vector, QueryVector, Sq8Params, StoredVector,
+    decode_fp32_slice_into, decode_neighbors_into, parse_raw_vvec_header, DecodedRawVvec,
+    QueryVector, Sq8Params, StoredVector,
 };
 pub use quantization::{encode_sq8_with_fp32, QuantizedVector};
 pub(crate) use schema::effective_ef_search;

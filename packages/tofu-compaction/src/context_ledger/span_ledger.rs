@@ -453,8 +453,8 @@ pub fn build_episode_span_slice(
 
 #[cfg(test)]
 mod compaction_slice_tests {
+    use super::super::l1_skeleton::calibrated_token_count;
     use super::*;
-    use crate::turn::l1_skeleton::calibrated_token_count;
 
     fn span(seq: SeqNo, group: u64, role: SpanRole, text: &str) -> SpanRecord {
         let cost = calibrated_token_count(text);

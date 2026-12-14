@@ -33,17 +33,76 @@ impl BackgroundCommandScope {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) struct HandoffStopState {
+    stop_replies: Vec<mpsc::Sender<bool>>,
+    stop_disconnected: bool,
+    waiter_exited: bool,
+    streams_closed: bool,
+    child_exited: Option<io::Result<std::process::ExitStatus>>,
+}
+
+#[cfg(target_os = "linux")]
+impl HandoffStopState {
+    pub(super) fn new(streams_closed: bool) -> Arc<(Mutex<Self>, Condvar)> {
+        Arc::new((
+            Mutex::new(Self {
+                stop_replies: Vec::new(),
+                stop_disconnected: false,
+                waiter_exited: false,
+                streams_closed,
+                child_exited: None,
+            }),
+            Condvar::new(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct HandoffStopChannel {
+    state: Arc<(Mutex<HandoffStopState>, Condvar)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HandoffStopChannel {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stop_disconnected = true;
+        cv.notify_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(in crate::engine) struct HandoffStop {
     pub(super) scope: Option<BackgroundCommandScope>,
-    requests: mpsc::Sender<mpsc::Sender<bool>>,
+    channel: Arc<HandoffStopChannel>,
 }
 
 #[cfg(target_os = "linux")]
 impl HandoffStop {
+    pub(super) fn new(
+        scope: Option<BackgroundCommandScope>,
+        state: Arc<(Mutex<HandoffStopState>, Condvar)>,
+    ) -> Self {
+        Self {
+            scope,
+            channel: Arc::new(HandoffStopChannel { state }),
+        }
+    }
+
     pub(in crate::engine) fn request(&self) -> bool {
         let (reply, result) = mpsc::channel();
-        self.requests.send(reply).is_ok() && result.recv().unwrap_or(false)
+        {
+            let (lock, cv) = &*self.channel.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.waiter_exited {
+                return false;
+            }
+            guard.stop_replies.push(reply);
+            cv.notify_all();
+        }
+        result.recv().unwrap_or(false)
     }
 }
 
@@ -54,62 +113,234 @@ pub(in crate::engine) enum BackgroundStopTarget {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn wait_for_handoff_stop(
-    child: &mut Child,
-    identity: Value,
-    requests: mpsc::Receiver<mpsc::Sender<bool>>,
-    streams_finished: impl Fn() -> bool,
-    deadline: Option<Instant>,
-) -> io::Result<(std::process::ExitStatus, bool, bool)> {
-    use super::super::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
+fn signal_verified_process_group_term(pid: u32, identity: &Value) -> bool {
     use tofu_process_identity::checkpoint_writer::capture_pid;
 
+    let group = pid as libc::pid_t;
+    // SAFETY: verify the held unreaped Child still owns this isolated process group.
+    capture_pid(pid).as_ref() == Some(identity)
+        && unsafe {
+            libc::getsid(group) == group
+                && libc::getpgid(group) == group
+                && libc::kill(-group, libc::SIGTERM) == 0
+        }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_child_waiter(
+    mut child: Child,
+    state: Arc<(Mutex<HandoffStopState>, Condvar)>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let res = child.wait();
+        let (lock, cv) = &*state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.child_exited = Some(res);
+        cv.notify_all();
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn reap_after_sigterm(
+    group: libc::pid_t,
+    state: &Arc<(Mutex<HandoffStopState>, Condvar)>,
+    waiter: JoinHandle<()>,
+) -> io::Result<std::process::ExitStatus> {
+    use super::super::tools::command::REAP_GRACE_MS;
+
+    let (lock, cv) = &**state;
+    let grace_deadline = Instant::now() + Duration::from_millis(REAP_GRACE_MS);
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.child_exited.is_none() {
+        let now = Instant::now();
+        if now >= grace_deadline {
+            break;
+        }
+        let (next, _) = cv
+            .wait_timeout(guard, grace_deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    if guard.child_exited.is_none() {
+        // SAFETY: the same direct Child remains unreaped in `waiter` and reserves
+        // the process group identity; SIGKILL cleans up lingering members.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    while guard.child_exited.is_none() {
+        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    let res = guard
+        .child_exited
+        .take()
+        .unwrap_or_else(|| Err(io::Error::other("missing child exit result")));
+    drop(guard);
+    let _ = waiter.join();
+    res
+}
+
+#[cfg(target_os = "linux")]
+struct HandoffWaitExitGuard(Arc<(Mutex<HandoffStopState>, Condvar)>);
+
+#[cfg(target_os = "linux")]
+impl Drop for HandoffWaitExitGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.waiter_exited = true;
+        let replies = std::mem::take(&mut guard.stop_replies);
+        cv.notify_all();
+        drop(guard);
+        for reply in replies {
+            let _ = reply.send(false);
+        }
+    }
+}
+
+/// Zero-polling event-driven wait for a handed-off background child process.
+///
+/// Blocks on a `Condvar` until stdout/stderr pipes close, a stop request arrives,
+/// or `deadline` expires (0 idle wakeups/sec), then waits on a dedicated blocking
+/// `child.wait()` waiter thread for sub-millisecond exit/stop reaction while
+/// preserving the unreaped `Child` PID/PGID reservation throughout.
+#[cfg(target_os = "linux")]
+pub(super) fn wait_for_handoff_stop(
+    mut child: Child,
+    identity: Value,
+    state: Arc<(Mutex<HandoffStopState>, Condvar)>,
+    deadline: Option<Instant>,
+) -> io::Result<(std::process::ExitStatus, bool, bool)> {
+    use super::super::tools::command::REAP_GRACE_MS;
+
+    let _exit_guard = HandoffWaitExitGuard(Arc::clone(&state));
     let pid = child.id();
     let group = pid as libc::pid_t;
+    let (lock, cv) = &*state;
+
+    // Phase 1: Descendants may still own stdout/stderr pipes after the leader exits.
+    // Retain the unreaped Child until those streams close or the group is stopped/timed out.
     loop {
-        let poll = Duration::from_millis(COMMAND_POLL_MS);
-        let remaining = deadline.map_or(poll, |at| {
-            at.saturating_duration_since(Instant::now()).min(poll)
-        });
-        let reply = match requests.recv_timeout(remaining) {
-            Ok(reply) => Some(reply),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return child.wait().map(|status| (status, false, false))
-            }
-        };
-        // Descendants may still own the pipes after the leader exits. Retain
-        // the unreaped Child until those streams close or the group is stopped.
-        if streams_finished() {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, false, false));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.streams_closed && guard.stop_replies.is_empty() && !guard.stop_disconnected {
+            if let Some(at) = deadline {
+                let now = Instant::now();
+                if now >= at {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, at.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            } else {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         }
+        let replies = std::mem::take(&mut guard.stop_replies);
         let timed_out = deadline.is_some_and(|at| Instant::now() >= at);
-        if reply.is_none() && !timed_out {
+        let disconnected = guard.stop_disconnected;
+        let streams_closed = guard.streams_closed;
+        drop(guard);
+
+        if !replies.is_empty() || timed_out {
+            let signalled = signal_verified_process_group_term(pid, &identity);
+            for reply in replies {
+                let _ = reply.send(signalled && !timed_out);
+            }
+            if signalled {
+                // Keep the direct Child unreaped throughout the single grace window
+                // so the process group identity stays reserved until SIGKILL finishes.
+                thread::sleep(Duration::from_millis(REAP_GRACE_MS));
+                // SAFETY: the same direct Child remains unreaped and reserves the
+                // process group identity, even if the leader exited on TERM.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+                return child.wait().map(|status| (status, timed_out, !timed_out));
+            }
+            if timed_out {
+                return child.wait().map(|status| (status, false, false));
+            }
             continue;
         }
-        // SAFETY: verify the held Child still owns this isolated process group.
-        let signalled = capture_pid(pid).as_ref() == Some(&identity)
-            && unsafe {
-                libc::getsid(group) == group
-                    && libc::getpgid(group) == group
-                    && libc::kill(-group, libc::SIGTERM) == 0
-            };
-        if let Some(reply) = reply {
-            // Best-effort reply: caller may have dropped its receiver; still reap the child.
-            let _ = reply.send(signalled && !timed_out);
+        if streams_closed {
+            break;
         }
-        if signalled {
-            drop(requests);
-            thread::sleep(Duration::from_millis(REAP_GRACE_MS));
-            // SAFETY: the same direct Child remains unreaped and reserves the
-            // process group identity, even if the leader exited on TERM.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
-            return child.wait().map(|status| (status, timed_out, !timed_out));
-        }
-        if timed_out {
+        if disconnected {
             return child.wait().map(|status| (status, false, false));
+        }
+    }
+
+    // Phase 2: All streams have reached EOF; check fast path or block via dedicated waiter thread.
+    if let Some(status) = child.try_wait()? {
+        return Ok((status, false, false));
+    }
+    let waiter = spawn_child_waiter(child, Arc::clone(&state));
+    loop {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.child_exited.is_none()
+            && guard.stop_replies.is_empty()
+            && !guard.stop_disconnected
+        {
+            if let Some(at) = deadline {
+                let now = Instant::now();
+                if now >= at {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(guard, at.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            } else {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if let Some(res) = guard.child_exited.take() {
+            let replies = std::mem::take(&mut guard.stop_replies);
+            drop(guard);
+            for reply in replies {
+                let _ = reply.send(false);
+            }
+            let _ = waiter.join();
+            return res.map(|status| (status, false, false));
+        }
+        let replies = std::mem::take(&mut guard.stop_replies);
+        let timed_out = deadline.is_some_and(|at| Instant::now() >= at);
+        let disconnected = guard.stop_disconnected;
+        drop(guard);
+
+        if !replies.is_empty() || timed_out {
+            let signalled = signal_verified_process_group_term(pid, &identity);
+            for reply in replies {
+                let _ = reply.send(signalled && !timed_out);
+            }
+            if signalled {
+                return reap_after_sigterm(group, &state, waiter)
+                    .map(|status| (status, timed_out, !timed_out));
+            }
+            if timed_out {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.child_exited.is_none() {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                let res = guard
+                    .child_exited
+                    .take()
+                    .unwrap_or_else(|| Err(io::Error::other("missing child exit result")));
+                drop(guard);
+                let _ = waiter.join();
+                return res.map(|status| (status, false, false));
+            }
+            continue;
+        }
+        if disconnected {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.child_exited.is_none() {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            let res = guard
+                .child_exited
+                .take()
+                .unwrap_or_else(|| Err(io::Error::other("missing child exit result")));
+            drop(guard);
+            let _ = waiter.join();
+            return res.map(|status| (status, false, false));
         }
     }
 }
@@ -218,7 +449,7 @@ impl BackgroundCommandHandle {
         command_id: String,
         command: String,
         pid: u32,
-        mut child: Child,
+        child: Child,
         stdout_handle: Option<JoinHandle<String>>,
         stderr_handle: Option<JoinHandle<String>>,
         services: Option<super::super::tools::command_services::CommandServiceLease>,
@@ -248,19 +479,17 @@ impl BackgroundCommandHandle {
             .as_ref()
             .and_then(super::super::tools::command_background::Completion::storage_scope);
         #[cfg(target_os = "linux")]
-        let (handoff_stop, handoff_receiver) = (handoff_scope.is_some()
+        let (handoff_stop, handoff_wait) = (handoff_scope.is_some()
             || completion.as_ref().is_some_and(
                 super::super::tools::command_background::Completion::captures_handoff,
             ))
         .then(|| {
             let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id())?;
-            let (requests, receiver) = mpsc::channel();
+            let streams_already_closed = stdout_handle.is_none() && stderr_handle.is_none();
+            let state = HandoffStopState::new(streams_already_closed);
             Some((
-                HandoffStop {
-                    scope: handoff_scope,
-                    requests,
-                },
-                (identity, receiver),
+                HandoffStop::new(handoff_scope, Arc::clone(&state)),
+                (identity, state),
             ))
         })
         .flatten()
@@ -270,7 +499,7 @@ impl BackgroundCommandHandle {
             .as_ref()
             .map(super::super::tools::command_background::Completion::poll_notifier);
         let reaper = thread::spawn(move || {
-            let wait = |child: &mut Child| {
+            let wait = |mut child: Child| {
                 let (status, timed_out) = match completion.as_ref() {
                     Some(completion) => completion.wait_for_exit(child),
                     None => (child.wait().ok(), false),
@@ -278,38 +507,69 @@ impl BackgroundCommandHandle {
                 (status, timed_out, false)
             };
             #[cfg(target_os = "linux")]
-            let (status, timed_out, interrupted) = if let Some((identity, receiver)) =
-                handoff_receiver
-            {
-                let deadline = completion
-                    .as_ref()
-                    .and_then(super::super::tools::command_background::Completion::deadline);
-                let streams_finished = || {
-                    stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                        && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
+            let ((status, timed_out, interrupted), pipe_collector) =
+                if let Some((identity, state)) = handoff_wait {
+                    let pipe_collector = if stdout_handle.is_some() || stderr_handle.is_some() {
+                        let pipe_state = Arc::clone(&state);
+                        Some(thread::spawn(move || {
+                            let stdout = stdout_handle
+                                .and_then(|reader| reader.join().ok())
+                                .unwrap_or_default();
+                            let stderr = stderr_handle
+                                .and_then(|reader| reader.join().ok())
+                                .unwrap_or_default();
+                            let (lock, cv) = &*pipe_state;
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.streams_closed = true;
+                            cv.notify_all();
+                            (stdout, stderr)
+                        }))
+                    } else {
+                        None
+                    };
+                    let deadline = completion
+                        .as_ref()
+                        .and_then(super::super::tools::command_background::Completion::deadline);
+                    let outcome = match wait_for_handoff_stop(child, identity, state, deadline) {
+                        Ok((status, timed_out, interrupted)) => {
+                            (Some(status), timed_out, interrupted)
+                        }
+                        Err(_) => (None, false, false),
+                    };
+                    (outcome, pipe_collector)
+                } else {
+                    let outcome = wait(child);
+                    let pipe_collector = if stdout_handle.is_some() || stderr_handle.is_some() {
+                        Some(thread::spawn(move || {
+                            let stdout = stdout_handle
+                                .and_then(|reader| reader.join().ok())
+                                .unwrap_or_default();
+                            let stderr = stderr_handle
+                                .and_then(|reader| reader.join().ok())
+                                .unwrap_or_default();
+                            (stdout, stderr)
+                        }))
+                    } else {
+                        None
+                    };
+                    (outcome, pipe_collector)
                 };
-                match wait_for_handoff_stop(
-                    &mut child,
-                    identity,
-                    receiver,
-                    streams_finished,
-                    deadline,
-                ) {
-                    Ok((status, timed_out, interrupted)) => (Some(status), timed_out, interrupted),
-                    Err(_) => (None, false, false),
-                }
-            } else {
-                wait(&mut child)
-            };
             #[cfg(not(target_os = "linux"))]
-            let (status, timed_out, interrupted) = wait(&mut child);
+            let (status, timed_out, interrupted) = wait(child);
             drop(services);
-            let stdout = stdout_handle
-                .and_then(|reader| reader.join().ok())
+            #[cfg(target_os = "linux")]
+            let (stdout, stderr) = pipe_collector
+                .and_then(|collector| collector.join().ok())
                 .unwrap_or_default();
-            let stderr = stderr_handle
-                .and_then(|reader| reader.join().ok())
-                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let (stdout, stderr) = (
+                stdout_handle
+                    .and_then(|reader| reader.join().ok())
+                    .unwrap_or_default(),
+                stderr_handle
+                    .and_then(|reader| reader.join().ok())
+                    .unwrap_or_default(),
+            );
             *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = match completion.as_ref() {
                 Some(completion) => completion.exit_code(status),
                 None => status.and_then(|status| status.code()),

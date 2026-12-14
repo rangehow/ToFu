@@ -61,7 +61,7 @@ export interface StageOptions {
 export function mountStage(host:HTMLElement,options:StageOptions) {
   host.classList.add('evo-stage');host.tabIndex=0;host.setAttribute('aria-label',options.label);
   const canvas=document.createElement('canvas');canvas.className='evo-stage-canvas';canvas.setAttribute('aria-hidden','true');
-  const layer=document.createElement('div');layer.className='evo-stage-targets';
+  const layer=document.createElement('div');layer.className='evo-stage-targets';layer.style.transformOrigin='0 0';
   host.replaceChildren(canvas,layer);
   const ctx=canvas.getContext('2d');
   const painter=createPainter(options.fontFamily||window.getComputedStyle(host).fontFamily||'sans-serif');
@@ -122,7 +122,7 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     dpr=window.devicePixelRatio||1;
     const w=Math.round(width*dpr),h=Math.round(height*dpr);
     if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;metrics.resizes++;}
-    resizeCamera(camera,width,height);signature='';loop.wake();
+    resizeCamera(camera,width,height);loop.wake();
   }
   function frame(now:number):SceneFrame {
     const scale=cameraScale(camera),origin=worldToScreen(camera,{x:0,y:0});
@@ -175,10 +175,14 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
   }
   function syncTargets(){
     if(!scene)return;
-    const targets=scene.targets(),scale=cameraScale(camera),origin=worldToScreen(camera,{x:0,y:0});
-    const sameView=origin.x===lastOriginX&&origin.y===lastOriginY&&scale===lastScale;
-    if(signature&&sameView&&(targets===lastTargets||sameTargets(lastSnapshot,targets)))return;
-    lastTargets=targets;lastOriginX=origin.x;lastOriginY=origin.y;lastScale=scale;
+    const scale=cameraScale(camera),origin=worldToScreen(camera,{x:0,y:0});
+    if(origin.x!==lastOriginX||origin.y!==lastOriginY||scale!==lastScale){
+      lastOriginX=origin.x;lastOriginY=origin.y;lastScale=scale;
+      layer.style.transform=`translate3d(${origin.x}px, ${origin.y}px, 0) scale(${scale})`;
+    }
+    const targets=scene.targets();
+    if(signature&&(targets===lastTargets||sameTargets(lastSnapshot,targets)))return;
+    lastTargets=targets;
     lastSnapshot=targets.map(t=>({...t,data:t.data?{...t.data}:undefined}));
     signature='synced';
     const keep=new Set<string>();
@@ -193,9 +197,11 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
         buttons.set(target.id,button);
       }
       if(layer.children[index]!==button)layer.insertBefore(button,layer.children[index]||null);
-      const corner=worldToScreen(camera,{x:target.x,y:target.y});
-      button.style.left=`${corner.x}px`;button.style.top=`${corner.y}px`;
-      button.style.width=`${target.width*scale}px`;button.style.height=`${target.height*scale}px`;
+      const left=`${target.x}px`,top=`${target.y}px`,width=`${target.width}px`,height=`${target.height}px`;
+      if(button.style.left!==left)button.style.left=left;
+      if(button.style.top!==top)button.style.top=top;
+      if(button.style.width!==width)button.style.width=width;
+      if(button.style.height!==height)button.style.height=height;
       if(button.getAttribute('aria-label')!==target.label)button.setAttribute('aria-label',target.label);
       if(target.pressed===undefined)button.removeAttribute('aria-pressed');else button.setAttribute('aria-pressed',String(target.pressed));
       if(target.current)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
@@ -268,7 +274,7 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
     setScene(next:Scene){
       if(disposed)return;
       scene=next;camera.worldWidth=next.width;camera.worldHeight=next.height;resetCamera(camera);
-      userCamera=false;hover='';focus='';signature='';
+      userCamera=false;hover='';focus='';signature='';lastTargets=undefined;lastSnapshot=undefined;lastOriginX=NaN;lastOriginY=NaN;lastScale=NaN;
       buttons.forEach(button=>button.remove());buttons.clear();
       next.setStill?.(still());loop.wake();
     },
@@ -276,7 +282,7 @@ export function mountStage(host:HTMLElement,options:StageOptions) {
       if(next.top===targetInsets.top&&next.right===targetInsets.right&&next.bottom===targetInsets.bottom&&next.left===targetInsets.left)return;
       targetInsets={...next};
       if(still()||!scene){insets={...next};setInsets(camera,insets);}
-      signature='';loop.wake();
+      loop.wake();
     },
     setMotionPaused(paused:boolean){motionPaused=paused;host.dataset.motion=paused?'paused':'live';scene?.setStill?.(still());loop.wake();},
     still,

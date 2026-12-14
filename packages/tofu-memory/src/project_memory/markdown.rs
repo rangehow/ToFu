@@ -49,31 +49,69 @@ pub(super) struct CardFrontmatter {
     updated_by: ActorClass,
 }
 
+#[derive(Serialize)]
+struct CardFrontmatterRef<'a> {
+    schema: &'static str,
+    id: &'a str,
+    kind: MemoryKind,
+    title: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    summary: &'a str,
+    status: MemoryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_reason: Option<&'a str>,
+    trust: TrustClass,
+    review_state: ReviewState,
+    visibility: Visibility,
+    revision: u64,
+    owner_locked: bool,
+    created_at: &'a str,
+    updated_at: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_from: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidated_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    tags: &'a [String],
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    related_paths: &'a [String],
+    #[serde(skip_serializing_if = "<[EvidenceAnchor]>::is_empty")]
+    evidence: &'a [EvidenceAnchor],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_fingerprint: Option<&'a str>,
+    recurrence_count: u64,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    author_agent: &'a str,
+    updated_by: ActorClass,
+}
+
 pub fn render_memory_card_markdown(item: &ProjectMemoryItem) -> String {
-    let fm = CardFrontmatter {
-        schema: PROJECT_MEMORY_SCHEMA.to_owned(),
-        id: item.id.clone(),
+    let fm = CardFrontmatterRef {
+        schema: PROJECT_MEMORY_SCHEMA,
+        id: &item.id,
         kind: item.kind,
-        title: item.title.clone(),
-        summary: item.summary.clone(),
+        title: &item.title,
+        summary: &item.summary,
         status: item.status,
-        status_reason: item.status_reason.clone(),
+        status_reason: item.status_reason.as_deref(),
         trust: item.trust,
         review_state: item.review_state,
         visibility: item.visibility,
         revision: item.revision,
         owner_locked: item.owner_locked,
-        created_at: item.created_at.clone(),
-        updated_at: item.updated_at.clone(),
-        valid_from: item.valid_from.clone(),
-        invalidated_at: item.invalidated_at.clone(),
-        superseded_by: item.superseded_by.clone(),
-        tags: item.tags.clone(),
-        related_paths: item.related_paths.clone(),
-        evidence: item.evidence.clone(),
-        source_fingerprint: item.source_fingerprint.clone(),
+        created_at: &item.created_at,
+        updated_at: &item.updated_at,
+        valid_from: item.valid_from.as_deref(),
+        invalidated_at: item.invalidated_at.as_deref(),
+        superseded_by: item.superseded_by.as_deref(),
+        tags: &item.tags,
+        related_paths: &item.related_paths,
+        evidence: &item.evidence,
+        source_fingerprint: item.source_fingerprint.as_deref(),
         recurrence_count: item.recurrence_count,
-        author_agent: item.author_agent.clone(),
+        author_agent: &item.author_agent,
         updated_by: item.updated_by,
     };
     let yaml = serde_yaml::to_string(&fm).unwrap_or_default();
@@ -293,11 +331,19 @@ pub(super) struct StateFrontmatter {
     updated_by: ActorClass,
 }
 
+#[derive(Serialize)]
+struct StateFrontmatterRef<'a> {
+    schema: &'static str,
+    revision: u64,
+    updated_at: &'a str,
+    updated_by: ActorClass,
+}
+
 pub fn render_state_markdown(state: &ProjectStateDoc) -> String {
-    let fm = StateFrontmatter {
-        schema: "tofu.project_memory.state.v1".to_owned(),
+    let fm = StateFrontmatterRef {
+        schema: "tofu.project_memory.state.v1",
         revision: state.revision,
-        updated_at: state.updated_at.clone(),
+        updated_at: &state.updated_at,
         updated_by: state.updated_by,
     };
     let yaml = serde_yaml::to_string(&fm).unwrap_or_default();
@@ -422,10 +468,16 @@ pub(super) struct RulesFrontmatter {
     rules: Vec<RuleEntry>,
 }
 
+#[derive(Serialize)]
+struct RulesFrontmatterRef<'a> {
+    schema: &'static str,
+    rules: &'a [RuleEntry],
+}
+
 pub fn render_rules_markdown(rules: &[RuleEntry]) -> String {
-    let fm = RulesFrontmatter {
-        schema: "tofu.project_memory.rules.v1".to_owned(),
-        rules: rules.to_vec(),
+    let fm = RulesFrontmatterRef {
+        schema: "tofu.project_memory.rules.v1",
+        rules,
     };
     let yaml = serde_yaml::to_string(&fm).unwrap_or_default();
     let yaml_trimmed = yaml.trim_start_matches("---\n").trim_end();

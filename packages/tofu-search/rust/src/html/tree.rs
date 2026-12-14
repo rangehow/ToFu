@@ -7,7 +7,9 @@
 //! whitespace-only string collapse). Nodes live in an arena; `decompose`
 //! detaches a subtree from its parent like BeautifulSoup does.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::chars;
 
@@ -109,13 +111,17 @@ impl Dom {
         }
     }
 
+    /// Borrowed string view of a non-list attribute, avoiding cloning `Attr::One`.
+    pub fn attr_cow(&self, id: usize, key: &str) -> Option<Cow<'_, str>> {
+        self.attr(id, key).map(|value| match value {
+            Attr::One(text) => Cow::Borrowed(text.as_str()),
+            Attr::List(items) => Cow::Owned(items.join(" ")),
+        })
+    }
+
     /// `tag.get(key)` as the string a non-list attribute holds.
     pub fn attr_str(&self, id: usize, key: &str) -> Option<String> {
-        self.attr(id, key).map(|value| match value {
-            Attr::One(text) => text.clone(),
-            // `str(list)` never occurs for the attributes queried this way.
-            Attr::List(items) => items.join(" "),
-        })
+        self.attr_cow(id, key).map(Cow::into_owned)
     }
 
     /// Pre-order descendants (BeautifulSoup `.descendants`).
@@ -130,14 +136,27 @@ impl Dom {
     }
 
     pub fn find_all_named(&self, id: usize, name: &str) -> Vec<usize> {
-        self.descendants(id)
-            .into_iter()
-            .filter(|&n| self.name(n) == Some(name))
-            .collect()
+        let mut out = Vec::new();
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            if self.name(node) == Some(name) {
+                out.push(node);
+            }
+            stack.extend(self.nodes[node].children.iter().rev());
+        }
+        out
     }
 
+    /// Short-circuiting DFS lookup for the first descendant element named `name`.
     pub fn find_named(&self, id: usize, name: &str) -> Option<usize> {
-        self.find_all_named(id, name).into_iter().next()
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            if self.name(node) == Some(name) {
+                return Some(node);
+            }
+            stack.extend(self.nodes[node].children.iter().rev());
+        }
+        None
     }
 
     pub fn has_ancestor_named(&self, id: usize, names: &[&str]) -> bool {
@@ -170,27 +189,78 @@ impl Dom {
         }
     }
 
-    /// `tag.get_text(separator, strip)`.
+    /// `tag.get_text(separator, strip)` in a single streaming DFS without intermediate node lists.
     pub fn get_text(&self, id: usize, separator: &str, strip: bool) -> String {
         let types = self.interesting(id);
-        let mut parts: Vec<&str> = Vec::new();
-        for node in self.descendants(id) {
-            if let Data::Str { kind, text } = &self.nodes[node].data {
-                if !types.contains(kind) {
-                    continue;
+        let mut out = String::new();
+        let mut any = false;
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            match &self.nodes[node].data {
+                Data::Str { kind, text } => {
+                    if !types.contains(kind) {
+                        continue;
+                    }
+                    let value = if strip {
+                        text.trim_matches(chars::is_space)
+                    } else {
+                        text.as_str()
+                    };
+                    if strip && value.is_empty() {
+                        continue;
+                    }
+                    if any && !separator.is_empty() {
+                        out.push_str(separator);
+                    }
+                    out.push_str(value);
+                    any = true;
                 }
-                let value = if strip {
-                    text.trim_matches(chars::is_space)
-                } else {
-                    text
-                };
-                if strip && value.is_empty() {
-                    continue;
+                Data::Element { .. } => {
+                    stack.extend(self.nodes[node].children.iter().rev());
                 }
-                parts.push(value);
             }
         }
-        parts.join(separator)
+        out
+    }
+
+    /// Short-circuiting check equivalent to `get_text(id, "", strip).chars().count() > threshold`.
+    pub fn text_char_len_exceeds(&self, id: usize, strip: bool, threshold: usize) -> bool {
+        let mut count = 0usize;
+        self.visit_text(id, strip, |value| {
+            count += value.chars().count();
+            count <= threshold
+        });
+        count > threshold
+    }
+
+    /// Visit visible text fragments under `id` in document order (matching `get_text`),
+    /// stopping early if `f` returns `false`.
+    pub fn visit_text(&self, id: usize, strip: bool, mut f: impl FnMut(&str) -> bool) {
+        let types = self.interesting(id);
+        let mut stack: Vec<usize> = self.nodes[id].children.iter().rev().copied().collect();
+        while let Some(node) = stack.pop() {
+            match &self.nodes[node].data {
+                Data::Str { kind, text } => {
+                    if !types.contains(kind) {
+                        continue;
+                    }
+                    let value = if strip {
+                        text.trim_matches(chars::is_space)
+                    } else {
+                        text.as_str()
+                    };
+                    if strip && value.is_empty() {
+                        continue;
+                    }
+                    if !f(value) {
+                        return;
+                    }
+                }
+                Data::Element { .. } => {
+                    stack.extend(self.nodes[node].children.iter().rev());
+                }
+            }
+        }
     }
 }
 
@@ -225,7 +295,7 @@ impl Builder {
         Builder {
             dom: Dom { nodes: vec![root] },
             stack: vec![ROOT],
-            open_counter: HashMap::new(),
+            open_counter: HashMap::default(),
             preserve_whitespace: Vec::new(),
             string_containers: Vec::new(),
             data: String::new(),
@@ -252,7 +322,11 @@ impl Builder {
 
     fn push_tag(&mut self, id: usize, name: &str) {
         self.stack.push(id);
-        *self.open_counter.entry(name.to_owned()).or_insert(0) += 1;
+        if let Some(count) = self.open_counter.get_mut(name) {
+            *count += 1;
+        } else {
+            self.open_counter.insert(name.to_owned(), 1);
+        }
         if name == "pre" || name == "textarea" {
             self.preserve_whitespace.push(id);
         }
@@ -302,10 +376,10 @@ impl Builder {
         self.has_data = false;
         if self.preserve_whitespace.is_empty()
             && text
-                .chars()
-                .all(|c| matches!(c, ' ' | '\n' | '\t' | '\x0c' | '\r'))
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\n' | b'\t' | 0x0c | b'\r'))
         {
-            text = if text.contains('\n') {
+            text = if text.as_bytes().contains(&b'\n') {
                 "\n".to_owned()
             } else {
                 " ".to_owned()

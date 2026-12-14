@@ -273,6 +273,18 @@ export function drawWageStack(ctx: Ctx, x: number, y: number, tier: WageTier, li
   ctx.globalAlpha = base;
 }
 
+const badgeTextWidths = new Map<string, number>();
+
+function measureBadgeWidth(ctx: Ctx, font: string, label: string): number {
+  const key = `${font}\0${label}`;
+  let width = badgeTextWidths.get(key);
+  if (width === undefined) {
+    width = ctx.measureText(label).width;
+    badgeTextWidths.set(key, width);
+  }
+  return width;
+}
+
 /** Orbiting micro-agent orbs + compact badge for a conversation running active swarm sub-agents. */
 export function drawSwarmOrbs(ctx: Ctx, x: number, y: number, running: number, queued: number, t: number, family: string) {
   const total = running + queued;
@@ -290,8 +302,9 @@ export function drawSwarmOrbs(ctx: Ctx, x: number, y: number, running: number, q
   }
   ctx.globalAlpha = base;
   const label = `⚡${total}`;
-  ctx.font = `700 8px ${family}`;
-  const w = Math.max(16, ctx.measureText(label).width + 6);
+  const font = `700 8px ${family}`;
+  ctx.font = font;
+  const w = Math.max(16, measureBadgeWidth(ctx, font, label) + 6);
   rr(ctx, x - w / 2, y - 11, w, 10.5, 5.2);
   ctx.fillStyle = '#251c16'; ctx.fill();
   ctx.strokeStyle = running > 0 ? '#5fd37a' : '#9aa7ff'; ctx.lineWidth = 0.85; ctx.stroke();
@@ -305,8 +318,9 @@ export function drawTerminalBadge(ctx: Ctx, x: number, y: number, count: number,
   if (count <= 0) return;
   const base = ctx.globalAlpha;
   const label = count > 1 ? `>_${count}` : '>_';
-  ctx.font = `700 7.5px ${family}`;
-  const w = Math.max(15, ctx.measureText(label).width + 6);
+  const font = `700 7.5px ${family}`;
+  ctx.font = font;
+  const w = Math.max(15, measureBadgeWidth(ctx, font, label) + 6);
   rr(ctx, x - w / 2, y - 5, w, 10, 2.5);
   ctx.fillStyle = '#181c22'; ctx.fill();
   ctx.strokeStyle = '#68d391'; ctx.lineWidth = 0.8; ctx.stroke();

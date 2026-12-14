@@ -39,15 +39,16 @@ use std::sync::{Arc, RwLock};
 use serde_json::Value;
 
 use crate::bm25::{
-    decode_posting, decode_u64_le, unique_query_terms, Bm25Index, CorpusStats, DocMeta,
+    decode_posting, decode_u64_le, unique_query_terms, Bm25Index, CorpusStats, DocMetaHeader,
     SearchFilter, SearchHit, BM25_B, BM25_K1,
 };
 use crate::hybrid::{apply_temporal_boost, HybridHit, HybridIndex, HybridQuery};
 use crate::kv::KvRead;
 use crate::vector::{
-    decode_neighbors_into, decode_stored_vector, effective_ef_search, metric_distance,
-    sq8_distance, stored_distance, to_vector_hit, validate_vector, DistanceMetric, QueryVector,
-    Sq8Params, StoredVector, VectorHit, VectorIndex, VectorIndexMeta, EXACT_SCAN_THRESHOLD,
+    decode_fp32_slice_into, decode_neighbors_into, effective_ef_search, metric_distance,
+    parse_raw_vvec_header, sq8_distance, stored_distance, sum_u8, to_vector_hit, validate_vector,
+    DecodedRawVvec, DistanceMetric, QueryVector, Sq8Params, StoredVector, VectorHit, VectorIndex,
+    VectorIndexMeta, EXACT_SCAN_THRESHOLD,
 };
 use crate::{IndexError, IndexScope};
 
@@ -754,15 +755,16 @@ impl LoadedBm25 {
             });
         }
 
-        // 1. Load and parse all DocMeta records (already ordered lexicographically by doc_id),
-        // streamed so the whole corpus is never materialized as cloned rows first.
+        // 1. Load and parse all DocMeta header records (already ordered lexicographically by doc_id),
+        // streamed and skipping `terms: Vec<String>` so the whole corpus is never materialized first.
         let doc_prefix = index.doc_prefix();
-        let mut docs: Vec<LoadedDoc> = Vec::new();
+        let mut docs: Vec<LoadedDoc> =
+            Vec::with_capacity(usize::try_from(stats.doc_count).unwrap_or(0));
         kv.scan_prefix_each(&doc_prefix, &mut |key, val| {
             let doc_id_bytes = &key[doc_prefix.len()..];
             let doc_id_key = std::str::from_utf8(doc_id_bytes)
                 .map_err(|e| IndexError::Codec(format!("non-UTF8 doc_id in doc key: {e}")))?;
-            let meta: DocMeta = serde_json::from_slice(val).map_err(|e| {
+            let meta: DocMetaHeader = serde_json::from_slice(val).map_err(|e| {
                 IndexError::Codec(format!("failed to decode DocMeta for '{doc_id_key}': {e}"))
             })?;
             docs.push(LoadedDoc {
@@ -1214,6 +1216,185 @@ enum VectorSlab {
     },
 }
 
+/// Streams raw `vvec` records directly into a flat [`VectorSlab::Sq8`] or [`VectorSlab::Fp32`]
+/// without allocating an intermediate `Vec<Option<StoredVector>>` or per-vector heap buffers,
+/// falling back seamlessly to [`VectorSlab::Mixed`] only on heterogeneous/sparse/out-of-order data.
+enum VectorSlabBuilder {
+    Uninitialized,
+    Sq8 {
+        params: Vec<Sq8Params>,
+        codes: Vec<u8>,
+        next_slot: usize,
+    },
+    Fp32 {
+        norms: Vec<f32>,
+        data: Vec<f32>,
+        next_slot: usize,
+    },
+    Mixed {
+        vectors: Vec<Option<StoredVector>>,
+    },
+}
+
+impl VectorSlabBuilder {
+    fn convert_to_mixed(&mut self, num_nodes: usize, dim: usize) -> &mut Vec<Option<StoredVector>> {
+        let prev = std::mem::replace(self, Self::Uninitialized);
+        let vectors = match prev {
+            Self::Mixed { vectors } => vectors,
+            Self::Uninitialized => vec![None; num_nodes],
+            Self::Sq8 {
+                params,
+                codes,
+                next_slot,
+            } => {
+                let mut vectors = vec![None; num_nodes];
+                for i in 0..next_slot {
+                    let slice = &codes[i * dim..(i + 1) * dim];
+                    vectors[i] = Some(StoredVector::Sq8 {
+                        params: params[i],
+                        code_sum: sum_u8(slice),
+                        codes: slice.to_vec(),
+                    });
+                }
+                vectors
+            }
+            Self::Fp32 {
+                norms,
+                data,
+                next_slot,
+            } => {
+                let mut vectors = vec![None; num_nodes];
+                for i in 0..next_slot {
+                    vectors[i] = Some(StoredVector::Fp32 {
+                        norm: norms[i],
+                        values: data[i * dim..(i + 1) * dim].to_vec(),
+                    });
+                }
+                vectors
+            }
+        };
+        *self = Self::Mixed { vectors };
+        match self {
+            Self::Mixed { vectors } => vectors,
+            _ => unreachable!(),
+        }
+    }
+
+    fn push_raw(
+        &mut self,
+        slot: usize,
+        raw: &[u8],
+        num_nodes: usize,
+        dim: usize,
+    ) -> Result<(), IndexError> {
+        let decoded = parse_raw_vvec_header(raw, dim)?;
+        match (self, decoded) {
+            (this @ Self::Uninitialized, DecodedRawVvec::Sq8 { params, codes }) if slot == 0 => {
+                let mut params_vec = Vec::with_capacity(num_nodes);
+                let mut codes_vec = Vec::with_capacity(num_nodes.saturating_mul(dim));
+                params_vec.push(params);
+                codes_vec.extend_from_slice(codes);
+                *this = Self::Sq8 {
+                    params: params_vec,
+                    codes: codes_vec,
+                    next_slot: 1,
+                };
+                Ok(())
+            }
+            (this @ Self::Uninitialized, DecodedRawVvec::Fp32 { norm, raw_f32 }) if slot == 0 => {
+                let mut norms_vec = Vec::with_capacity(num_nodes);
+                let mut data_vec = Vec::with_capacity(num_nodes.saturating_mul(dim));
+                decode_fp32_slice_into(raw_f32, &mut data_vec)?;
+                norms_vec.push(norm);
+                *this = Self::Fp32 {
+                    norms: norms_vec,
+                    data: data_vec,
+                    next_slot: 1,
+                };
+                Ok(())
+            }
+            (
+                Self::Sq8 {
+                    params,
+                    codes,
+                    next_slot,
+                },
+                DecodedRawVvec::Sq8 {
+                    params: p,
+                    codes: c,
+                },
+            ) if slot == *next_slot => {
+                params.push(p);
+                codes.extend_from_slice(c);
+                *next_slot += 1;
+                Ok(())
+            }
+            (
+                Self::Fp32 {
+                    norms,
+                    data,
+                    next_slot,
+                },
+                DecodedRawVvec::Fp32 { norm, raw_f32 },
+            ) if slot == *next_slot => {
+                let prev_len = data.len();
+                if let Err(err) = decode_fp32_slice_into(raw_f32, data) {
+                    data.truncate(prev_len);
+                    return Err(err);
+                }
+                norms.push(norm);
+                *next_slot += 1;
+                Ok(())
+            }
+            (this, other) => {
+                let stored = match other {
+                    DecodedRawVvec::Sq8 { params, codes } => StoredVector::Sq8 {
+                        params,
+                        code_sum: sum_u8(codes),
+                        codes: codes.to_vec(),
+                    },
+                    DecodedRawVvec::Fp32 { norm, raw_f32 } => {
+                        let mut values = Vec::with_capacity(dim);
+                        decode_fp32_slice_into(raw_f32, &mut values)?;
+                        StoredVector::Fp32 { norm, values }
+                    }
+                    DecodedRawVvec::Sq8WithFp32 { params, raw_f32 } => {
+                        let mut values = Vec::with_capacity(dim);
+                        decode_fp32_slice_into(raw_f32, &mut values)?;
+                        StoredVector::Sq8WithFp32 { params, values }
+                    }
+                };
+                let vectors = this.convert_to_mixed(num_nodes, dim);
+                vectors[slot] = Some(stored);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(mut self, num_nodes: usize, dim: usize) -> VectorSlab {
+        if num_nodes == 0 {
+            return VectorSlab::Empty;
+        }
+        match self {
+            Self::Sq8 {
+                params,
+                codes,
+                next_slot,
+            } if next_slot == num_nodes => VectorSlab::Sq8 { params, codes },
+            Self::Fp32 {
+                norms,
+                data,
+                next_slot,
+            } if next_slot == num_nodes => VectorSlab::Fp32 { norms, data },
+            Self::Mixed { vectors } => VectorSlab::Mixed { vectors },
+            _ => {
+                let vectors = std::mem::take(self.convert_to_mixed(num_nodes, dim));
+                VectorSlab::Mixed { vectors }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct UpperLayerCsr {
     /// Sorted ascending by `node_slot`: `(node_slot, offset, len)`.
@@ -1273,13 +1454,10 @@ impl LoadedVector {
         }
         let num_nodes = internal_ids.len();
 
-        // 2. Scan `vvec/<u64_be>` and pack into a contiguous `VectorSlab` (Sq8 / Fp32 / Mixed),
-        // streamed.
+        // 2. Scan `vvec/<u64_be>` and stream directly into a contiguous `VectorSlab`
+        // (Sq8 / Fp32 / Mixed) without materializing an intermediate `Vec<Option<StoredVector>>`.
         let vvec_prefix = index.vvec_prefix();
-        let mut decoded_slots: Vec<Option<StoredVector>> = vec![None; num_nodes];
-        let mut all_sq8 = num_nodes > 0;
-        let mut all_fp32 = num_nodes > 0;
-        let mut loaded_count = 0usize;
+        let mut slab_builder = VectorSlabBuilder::Uninitialized;
 
         kv.scan_prefix_each(&vvec_prefix, &mut |key, val| {
             if key.len() != vvec_prefix.len() + 8 {
@@ -1295,58 +1473,10 @@ impl LoadedVector {
                     "missing vdoc entry for internal vector id {id}"
                 )));
             };
-            let stored = decode_stored_vector(val, dim)?;
-            match &stored {
-                StoredVector::Sq8 { .. } => {
-                    all_fp32 = false;
-                }
-                StoredVector::Fp32 { .. } => {
-                    all_sq8 = false;
-                }
-                StoredVector::Sq8WithFp32 { .. } => {
-                    all_sq8 = false;
-                    all_fp32 = false;
-                }
-            }
-            if decoded_slots[slot as usize].is_none() {
-                loaded_count += 1;
-            }
-            decoded_slots[slot as usize] = Some(stored);
-            Ok(())
+            slab_builder.push_raw(slot as usize, val, num_nodes, dim)
         })?;
 
-        let slab = if num_nodes == 0 {
-            VectorSlab::Empty
-        } else if loaded_count == num_nodes && all_sq8 {
-            let mut params = Vec::with_capacity(num_nodes);
-            let mut codes = Vec::with_capacity(num_nodes.saturating_mul(dim));
-            for slot_vec in decoded_slots {
-                if let Some(StoredVector::Sq8 {
-                    params: p,
-                    codes: c,
-                    ..
-                }) = slot_vec
-                {
-                    params.push(p);
-                    codes.extend_from_slice(&c);
-                }
-            }
-            VectorSlab::Sq8 { params, codes }
-        } else if loaded_count == num_nodes && all_fp32 {
-            let mut norms = Vec::with_capacity(num_nodes);
-            let mut data = Vec::with_capacity(num_nodes.saturating_mul(dim));
-            for slot_vec in decoded_slots {
-                if let Some(StoredVector::Fp32 { norm, values }) = slot_vec {
-                    norms.push(norm);
-                    data.extend_from_slice(&values);
-                }
-            }
-            VectorSlab::Fp32 { norms, data }
-        } else {
-            VectorSlab::Mixed {
-                vectors: decoded_slots,
-            }
-        };
+        let slab = slab_builder.finish(num_nodes, dim);
 
         let entry_slot = meta
             .entry_point
@@ -2134,5 +2264,49 @@ mod tests {
         // Exactly one BM25 load (3 scans) + one vector load (2 scans),
         // however the eight first-callers raced.
         assert_eq!(scans.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn streaming_vector_slab_builder_handles_uniform_mixed_and_sparse_corpora() {
+        let scope = IndexScope::for_tenant("slab", "parity").unwrap();
+
+        // 1. Uniform Fp32 -> VectorSlab::Fp32
+        let mut kv_fp32 = MemKv::new();
+        let idx_fp32 = VectorIndex::cosine(scope.clone());
+        idx_fp32
+            .upsert_vector(&mut kv_fp32, "a", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        idx_fp32
+            .upsert_vector(&mut kv_fp32, "b", &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+        let loaded_fp32 = LoadedVector::load(&idx_fp32, &kv_fp32).unwrap();
+        assert!(matches!(loaded_fp32.slab, VectorSlab::Fp32 { .. }));
+
+        // 2. Uniform Sq8 -> VectorSlab::Sq8
+        let mut kv_sq8 = MemKv::new();
+        let idx_sq8 = VectorIndex::cosine_sq8(scope.clone());
+        idx_sq8
+            .upsert_vector(&mut kv_sq8, "a", &[1.0, 0.0, 0.0, 0.0])
+            .unwrap();
+        idx_sq8
+            .upsert_vector(&mut kv_sq8, "b", &[0.0, 1.0, 0.0, 0.0])
+            .unwrap();
+        let loaded_sq8 = LoadedVector::load(&idx_sq8, &kv_sq8).unwrap();
+        assert!(matches!(loaded_sq8.slab, VectorSlab::Sq8 { .. }));
+
+        // 3. Mixed Fp32 + Sq8 -> VectorSlab::Mixed with bit-for-bit search parity
+        let mut kv_mixed = kv_fp32.fork();
+        idx_sq8
+            .upsert_vector(&mut kv_mixed, "c", &[0.7, 0.7, 0.0, 0.0])
+            .unwrap();
+        let loaded_mixed = LoadedVector::load(&idx_sq8, &kv_mixed).unwrap();
+        assert!(matches!(loaded_mixed.slab, VectorSlab::Mixed { .. }));
+        let cache = HybridReadCache::new();
+        let q = [0.8, 0.6, 0.0, 0.0];
+        let direct = idx_sq8.search_vectors(&kv_mixed, &q, 3).unwrap();
+        let cached = idx_sq8
+            .search_vectors_cached(&kv_mixed, &cache, kv_mixed.root_fingerprint(), &q, 3)
+            .unwrap();
+        assert_eq!(direct, cached);
     }
 }

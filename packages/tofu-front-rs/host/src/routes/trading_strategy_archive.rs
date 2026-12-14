@@ -8,7 +8,7 @@ use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::{Number, Value};
 use std::collections::BTreeMap;
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     TradingStrategyAggregate, TradingStrategyArchive, TradingStrategyObservation,
     TradingStrategyPerformance, TradingStrategyRecord,
 };

@@ -270,9 +270,9 @@ pub fn synthesize_deterministic_era(
 
 #[cfg(test)]
 mod tests {
+    use super::super::l1_skeleton::{build_l1_content_stub, compact_tool_arguments_json};
+    use super::super::span_ledger::ToolCallSpec;
     use super::*;
-    use crate::turn::l1_skeleton::{build_l1_content_stub, compact_tool_arguments_json};
-    use crate::turn::span_ledger::ToolCallSpec;
 
     fn assistant_with_calls(calls: Vec<(&str, &str, &str)>) -> SpanRecord {
         let tool_calls: Vec<ToolCallSpec> = calls

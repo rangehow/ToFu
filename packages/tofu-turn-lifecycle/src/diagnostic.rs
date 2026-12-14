@@ -728,6 +728,8 @@ mod tests {
         let mut doc = json!({
             "isStreaming": true,
             "activeTaskId": "t1",
+            "_runId": "r1",
+            "approvalRequired": true,
             "toolRounds": [{"status": "running"}, {"status": "done"}],
             "timingTrace": {"status": "running", "running": true},
             "segments": [{"type": "tool_use", "result": {"status": "streaming"}}]
@@ -735,6 +737,8 @@ mod tests {
         terminalize_restored_projection(&mut doc);
         assert!(doc.get("isStreaming").is_none());
         assert!(doc.get("activeTaskId").is_none());
+        assert!(doc.get("_runId").is_none());
+        assert!(doc.get("approvalRequired").is_none());
         assert_eq!(doc["toolRounds"][0]["status"], "aborted");
         assert_eq!(doc["toolRounds"][1]["status"], "done");
         assert_eq!(doc["timingTrace"]["status"], "aborted");
@@ -743,11 +747,401 @@ mod tests {
     }
 
     #[test]
-    fn cursor_roundtrip_works() {
+    fn diagnostic_payload_validates_all_kinds_and_rejects_invalid_fields() {
+        let tok = "a".repeat(64);
+
+        let hdr = diagnostic_payload(
+            &json!(" conv-1 "),
+            &json!(7),
+            "header",
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(
+            hdr,
+            json!({"conv_id": "conv-1", "user_id": 7, "kind": "header"})
+        );
+
+        let turn = diagnostic_payload(
+            &json!("conv-1"),
+            &json!(7),
+            "turn",
+            &json!(3),
+            &json!(1),
+            &Value::Null,
+            &Value::Null,
+            &Value::Null,
+        )
+        .unwrap();
+        assert_eq!(turn["revision"], 3);
+        assert_eq!(turn["index"], 1);
+
+        let chunk = diagnostic_payload(
+            &json!("conv-1"),
+            &json!(7),
+            "chunk",
+            &json!(3),
+            &json!(1),
+            &json!(0),
+            &Value::Null,
+            &json!(tok),
+        )
+        .unwrap();
+        assert_eq!(chunk["limit"], CHUNK_BYTES);
+        assert_eq!(chunk["source_token"], tok);
+
+        // Rejection matrix: bad kind, disallowed field on header, bad token, missing requireds, limit out of range.
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(1),
+                "bogus",
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null
+            ),
+            Err(RpcError::bad_request(
+                "kind must be header, turn or chunk",
+                Some("kind".to_owned())
+            ))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("  "),
+                &json!(1),
+                "header",
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null
+            ),
+            Err(RpcError::bad_request(
+                "conversation_id is required",
+                Some("conversation_id".to_owned())
+            ))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(0),
+                "header",
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null
+            ),
+            Err(RpcError::value("user_id must be a positive integer"))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(1),
+                "header",
+                &json!(0),
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null
+            ),
+            Err(RpcError::bad_request(
+                "invalid revision for header diagnostic read",
+                Some("revision".to_owned())
+            ))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(1),
+                "turn",
+                &json!(1),
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null
+            ),
+            Err(RpcError::bad_request(
+                "revision and index are required for turn/chunk reads",
+                None
+            ))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(1),
+                "chunk",
+                &json!(1),
+                &json!(0),
+                &json!(0),
+                &Value::Null,
+                &json!("short")
+            ),
+            Err(RpcError::bad_request(
+                "invalid source_token for diagnostic read",
+                Some("source_token".to_owned())
+            ))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(1),
+                "chunk",
+                &json!(1),
+                &json!(0),
+                &Value::Null,
+                &Value::Null,
+                &json!(tok)
+            ),
+            Err(RpcError::bad_request(
+                "offset and source_token are required for chunk reads",
+                None
+            ))
+        );
+        assert_eq!(
+            diagnostic_payload(
+                &json!("c"),
+                &json!(1),
+                "chunk",
+                &json!(1),
+                &json!(0),
+                &json!(0),
+                &json!(CHUNK_BYTES + 1),
+                &json!(tok)
+            ),
+            Err(RpcError::bad_request(
+                format!("limit must be between 1 and {CHUNK_BYTES}"),
+                Some("limit".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn message_page_usage_list_and_catalog_validators_enforce_boundaries() {
+        let doc = json!({"message_page": {"start": 5, "end": 10, "total_count": 10}});
+        assert_eq!(validate_message_page_start(&doc, 5, None), Ok(5));
+        assert_eq!(validate_message_page_start(&doc, 5, Some(10)), Ok(5));
+        assert_eq!(
+            validate_message_page_start(&doc, 5, Some(9)),
+            Err(RpcError::runtime(
+                "conversation transcript changed during a windowed read"
+            ))
+        );
+        assert_eq!(
+            validate_message_page_start(&doc, 4, None),
+            Err(RpcError::runtime("conversation message page is malformed"))
+        );
+
+        let usage_req = validate_turn_usage_payload(
+            &json!(" c1 "),
+            &json!(2),
+            &json!(10),
+            &json!(20),
+            &json!(64),
+        )
+        .unwrap();
+        assert_eq!(usage_req["conv_id"], "c1");
+        assert_eq!(
+            validate_turn_usage_payload(
+                &json!("c1"),
+                &json!(2),
+                &json!(20),
+                &json!(20),
+                &json!(64)
+            ),
+            Err(RpcError::value("timestamp_gte must precede timestamp_lt"))
+        );
+        assert_eq!(
+            validate_turn_usage_payload(
+                &json!("c1"),
+                &json!(2),
+                &json!(10),
+                &json!(20),
+                &json!(300)
+            ),
+            Err(RpcError::value(
+                "title_fallback_characters must be between 0 and 256"
+            ))
+        );
+
+        let good_proj = json!({
+            "metadata": {"id": "c1", "title": "T", "settings": {}, "created_at": 1, "updated_at": 2},
+            "message_count": 2,
+            "title_fallback": "",
+            "turns": [{"index": 1, "usage": {"tokens": 10}}]
+        });
+        assert_eq!(validate_turn_usage_projection(&good_proj), Ok(()));
+        let mut bad_idx = good_proj.clone();
+        bad_idx["turns"][0]["index"] = json!(2);
+        assert_eq!(
+            validate_turn_usage_projection(&bad_idx),
+            Err(RpcError::runtime(
+                "conversation turn usage projection is malformed"
+            ))
+        );
+
+        let list_req = build_list_payload(
+            &json!(1),
+            &json!(["c1", " c2 "]),
+            &json!("/repo"),
+            &json!("  hello "),
+            &json!(100),
+            &Value::Null,
+            &json!(500.0),
+            "updated_at",
+            &json!(25),
+            true,
+            &json!(["projectPath"]),
+        )
+        .unwrap();
+        assert_eq!(list_req["ids"], json!(["c1", "c2"]));
+        assert_eq!(list_req["title_contains"], "hello");
+        assert_eq!(list_req["created_at_lt"], 500);
+        assert_eq!(
+            build_list_payload(
+                &json!(1),
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                &Value::Null,
+                "updated_at",
+                &json!(10_001),
+                false,
+                &Value::Null
+            ),
+            Err(RpcError::value("limit must be between 0 and 10000"))
+        );
+
+        let page_args = validate_catalog_page_args(
+            &json!(1),
+            &json!(50),
+            &json!(" f1 "),
+            &json!(1000),
+            &json!("c9"),
+            &json!(["k"]),
+        )
+        .unwrap();
+        assert_eq!(page_args["folder_id"], "f1");
+        assert_eq!(
+            validate_catalog_page_args(
+                &json!(1),
+                &json!(50),
+                &Value::Null,
+                &Value::Null,
+                &json!("c9"),
+                &Value::Null
+            ),
+            Err(RpcError::value("before_id requires before_updated_at"))
+        );
+
+        let qk =
+            validate_catalog_query_key(&json!(1), &json!(10), &json!(" updated_at "), &Value::Null)
+                .unwrap();
+        assert_eq!(qk["order_by"], "updated_at");
+        assert_eq!(
+            validate_catalog_query_key(&json!(1), &json!(10), &json!("  "), &Value::Null),
+            Err(RpcError::value("order_by is required"))
+        );
+    }
+
+    #[test]
+    fn cursor_codec_project_conv_page_and_scheduled_compaction_validation() {
         let scope = project_conv_scope_key(1, "/repo");
         let cur = project_conv_encode_cursor(&scope, 1700000, "conv_1");
-        let (ts, id) = project_conv_decode_cursor(Some(&cur), &scope).unwrap();
-        assert_eq!(ts, Some(1700000));
-        assert_eq!(id, "conv_1");
+        assert_eq!(
+            project_conv_decode_cursor(Some(&cur), &scope),
+            Ok((Some(1700000), "conv_1".to_owned()))
+        );
+        assert_eq!(
+            project_conv_decode_cursor(None, &scope),
+            Ok((None, String::new()))
+        );
+        assert_eq!(
+            project_conv_decode_cursor(Some(&cur), "wrong-scope"),
+            Err(RpcError::value("Invalid project conversation cursor"))
+        );
+        assert_eq!(
+            project_conv_decode_cursor(Some("%%%invalid%%%"), &scope),
+            Err(RpcError::value("Invalid project conversation cursor"))
+        );
+
+        let items = vec![
+            json!({"id": "c-arch", "updated_at": 300, "settings": {"projectPath": "/repo", "archived": true}}),
+            json!({"id": "c-ro", "updated_at": 290, "settings": {"projectPath": "/repo", "readOnly": true}}),
+            json!({"id": "c-other", "updated_at": 280, "settings": {"projectPath": "/elsewhere"}}),
+            json!({"id": "c-1", "title": "Main", "msg_count": 4, "created_at": 100, "updated_at": 200, "settings": {"projectPath": "/repo", "_coordinatorSource": "coord-a", "folderId": "f1"}}),
+            json!({"id": "c-2", "title": "", "msg_count": 1, "created_at": 90, "updated_at": 150, "settings": {"projectPath": "/repo"}}),
+        ];
+        let page = project_conv_build_page(
+            1,
+            "/repo",
+            &scope,
+            Some(500),
+            "c-0",
+            &items,
+            true,
+            None,
+            &["c-1".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(page["coverage"], "page");
+        assert_eq!(page["conversations"].as_array().unwrap().len(), 2);
+        assert_eq!(page["conversations"][0]["busy"], true);
+        assert_eq!(page["conversations"][0]["coordinatorId"], "coord-a");
+        assert_eq!(page["conversations"][1]["title"], "c-2");
+        assert_eq!(page["missingOriginIds"], json!(["c-2"]));
+        assert!(page["nextCursor"].is_string());
+
+        // Non-advancing cursor is refused.
+        assert_eq!(
+            project_conv_build_page(
+                1,
+                "/repo",
+                &scope,
+                Some(150),
+                "c-2",
+                &items,
+                true,
+                None,
+                &[]
+            ),
+            Err(RpcError::runtime(
+                "Conversation catalog returned a nonadvancing cursor"
+            ))
+        );
+
+        // Scheduled compaction key & row validation.
+        let key = scheduled_compaction_key("conv-1", 7);
+        assert!(key.starts_with("7:"));
+        assert_eq!(
+            validate_scheduled_compaction_row(&Value::Null, "conv-1", 7),
+            Ok(json!({"marker": null, "version": 0}))
+        );
+        let good_row = json!({
+            "version": 2,
+            "value": {"owner": 7, "conversationId": "conv-1", "requestId": "req-1"}
+        });
+        assert_eq!(
+            validate_scheduled_compaction_row(&good_row, "conv-1", 7).unwrap()["version"],
+            2
+        );
+        let wrong_owner = json!({
+            "version": 2,
+            "value": {"owner": 8, "conversationId": "conv-1", "requestId": "req-1"}
+        });
+        assert_eq!(
+            validate_scheduled_compaction_row(&wrong_owner, "conv-1", 7),
+            Err(RpcError::storage_integrity(
+                "Invalid scheduled compaction marker"
+            ))
+        );
     }
 }

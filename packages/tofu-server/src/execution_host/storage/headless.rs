@@ -168,7 +168,10 @@ impl NativeEnginePortsFactory {
         } else {
             self.provider(&routed)?
         };
-        Ok(self.headless_engine_ports(provider, Arc::new(tools), Arc::new(store)))
+        let context_schemas =
+            crate::execution_host::engine::extract_context_tool_schemas(&task.context);
+        let tool_schemas = (!context_schemas.is_empty()).then_some(context_schemas);
+        Ok(self.headless_engine_ports(provider, Arc::new(tools), Arc::new(store), tool_schemas))
     }
 
     pub(super) fn owner_wire_targets(

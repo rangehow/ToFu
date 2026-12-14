@@ -287,33 +287,41 @@ pub(super) async fn handle_list_conversations(
     }
 
     // The cached representation includes pagination and optional prefetch data.
-    // Hash directly without cloning `data_obj`; negotiate gzip via the shared
-    // static_http authority and check both strong and `-gz` tags on 304.
+    // When `If-None-Match` is present, keep the hash-only 304 fast path; when
+    // absent, serialize sorted UTF-8 envelope bytes and hash the `data` slice
+    // in one single pass with zero-copy gzip `Bytes`.
     let data_val = Value::Object(data_obj);
-    let etag = sorted_json_sha256_hex(&data_val);
-    let gz_tag = format!("{etag}-gz");
-
-    if if_none_match_matches(headers, &etag, true) || if_none_match_matches(headers, &gz_tag, true)
-    {
-        let mut response = Response::new(full_body(Bytes::new()));
-        *response.status_mut() = StatusCode::NOT_MODIFIED;
-        response.headers_mut().insert(
-            http::header::VARY,
-            HeaderValue::from_static("Accept-Encoding"),
-        );
-        return response;
-    }
-
-    let raw_body = encode_v4_envelope_bytes(&data_val, request_id, now_millis());
-    let (body, active_tag, is_gzip) = if crate::static_http::accepts_gzip(headers) {
-        if let Some(gz) = crate::static_http::gzip_if_smaller(&raw_body) {
-            (gz.to_vec(), gz_tag, true)
-        } else {
-            (raw_body, etag, false)
+    let (raw_body, etag) = if headers.contains_key(http::header::IF_NONE_MATCH) {
+        let etag = sorted_json_sha256_hex(&data_val);
+        let gz_tag = format!("{etag}-gz");
+        if if_none_match_matches(headers, &etag, true)
+            || if_none_match_matches(headers, &gz_tag, true)
+        {
+            let mut response = Response::new(full_body(Bytes::new()));
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            response.headers_mut().insert(
+                http::header::VARY,
+                HeaderValue::from_static("Accept-Encoding"),
+            );
+            return response;
         }
+        (
+            encode_v4_envelope_bytes(&data_val, request_id, now_millis()),
+            etag,
+        )
     } else {
-        (raw_body, etag, false)
+        crate::routes::encode_v4_envelope_and_utf8_sha256(&data_val, request_id, now_millis())
     };
+    let (body, active_tag, is_gzip): (Bytes, String, bool) =
+        if crate::static_http::accepts_gzip(headers) {
+            if let Some(gz) = crate::static_http::gzip_if_smaller(&raw_body) {
+                (gz, format!("{etag}-gz"), true)
+            } else {
+                (Bytes::from(raw_body), etag, false)
+            }
+        } else {
+            (Bytes::from(raw_body), etag, false)
+        };
     let mut extra = Vec::with_capacity(4);
     if let Ok(value) = HeaderValue::from_str(&format!("\"{active_tag}\"")) {
         extra.push((ETAG, value));
@@ -1212,4 +1220,174 @@ pub(super) async fn handle_search_conversations(
         }),
         request_id,
     )
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use crate::routes::ApiStoragePort;
+    use http::header::ACCEPT_ENCODING;
+    use http_body_util::BodyExt as _;
+    use std::hint::black_box;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    #[ignore]
+    #[tokio::test]
+    async fn bench_p2_conditional_read_and_list_500_convs() {
+        let docs: Vec<Value> = (0..500usize)
+            .map(|i| {
+                json!({
+                    "metadata": {
+                        "id": format!("conv-{i:04}"),
+                        "title": format!("性能优化与系统架构讨论 #{i} — Tofu Workspace"),
+                        "created_at": 1_790_000_000_000_i64 + i as i64 * 1000,
+                        "updated_at": 1_800_000_000_000_i64 - i as i64 * 1000,
+                        "msg_count": (i % 40) + 1,
+                        "rev": (i % 20) + 1,
+                        "folder_id": if i % 3 == 0 { Value::String(format!("folder-{}", i % 10)) } else { Value::Null },
+                        "settings": {
+                            "model": "claude-sonnet-4-5",
+                            "preset": "high",
+                            "projectPath": format!("/workspace/project-{}", i % 8),
+                            "coordinatorId": if i % 4 == 0 { Value::String("lead-00".to_owned()) } else { Value::Null }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        let catalog_payload = json!({
+            "items": docs.iter().map(|d| project_metadata(d["metadata"].as_object().unwrap(), true)).collect::<Vec<_>>(),
+            "page": { "hasMore": false, "totalCount": 500 }
+        });
+
+        let plain_headers = HeaderMap::new();
+        let mut gz_headers = HeaderMap::new();
+        gz_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, deflate"));
+
+        let iters = 50usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let resp = v4_conditional_read_response(
+                &Method::GET,
+                &plain_headers,
+                &catalog_payload,
+                "req-bench",
+            );
+            black_box(resp.status());
+        }
+        let cond_plain_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let resp = v4_conditional_read_response(
+                &Method::GET,
+                &gz_headers,
+                &catalog_payload,
+                "req-bench-gz",
+            );
+            black_box(resp.status());
+        }
+        let cond_gz_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        struct BenchListStore {
+            docs: Vec<Value>,
+        }
+        impl ApiStoragePort for BenchListStore {
+            fn query(
+                &self,
+                operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                match operation {
+                    "conversation.list" => Ok(json!({
+                        "items": self.docs,
+                        "total_count": self.docs.len(),
+                        "has_more": false,
+                    })),
+                    "worker_job.active.list" => Ok(Value::Array(Vec::new())),
+                    _ => Ok(Value::Null),
+                }
+            }
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+
+        let routes = NativeRoutes::with_store(Arc::new(BenchListStore { docs }));
+        let auth = AuthContext {
+            key_id: "bench".to_owned(),
+            name: "bench".to_owned(),
+            scopes: BTreeSet::from(["conversations".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: "1".to_owned(),
+            tenant_id: Some("default".to_owned()),
+        };
+
+        let t2 = Instant::now();
+        let mut last_etag = String::new();
+        for _ in 0..iters {
+            let resp = handle_list_conversations(
+                &routes,
+                &Method::GET,
+                "/api/v4/conversations",
+                Some("limit=500"),
+                &plain_headers,
+                Some(&auth),
+                "req-list",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            last_etag = resp
+                .headers()
+                .get(ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            black_box(bytes.len());
+        }
+        let list_plain_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        for _ in 0..iters {
+            let resp = handle_list_conversations(
+                &routes,
+                &Method::GET,
+                "/api/v4/conversations",
+                Some("limit=500"),
+                &gz_headers,
+                Some(&auth),
+                "req-list-gz",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            black_box(bytes.len());
+        }
+        let list_gz_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH_P2_ENVELOPES(500 convs, 50 iters) v4_cond_plain_ms={:.3} ({:.3}/call) | v4_cond_gz_ms={:.3} ({:.3}/call) | list_plain_ms={:.3} ({:.3}/call) | list_gz_ms={:.3} ({:.3}/call) etag={}",
+            cond_plain_ms,
+            cond_plain_ms / iters as f64,
+            cond_gz_ms,
+            cond_gz_ms / iters as f64,
+            list_plain_ms,
+            list_plain_ms / iters as f64,
+            list_gz_ms,
+            list_gz_ms / iters as f64,
+            last_etag
+        );
+    }
 }

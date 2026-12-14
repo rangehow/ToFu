@@ -337,3 +337,79 @@ fn plan_effect_row_inspection_covers_not_found_conflict_unsupported_schema_and_i
         })
     );
 }
+
+#[test]
+fn lazy_tool_results_in_place_matches_allocating_version_exactly() {
+    let large_read = "line of read output 0123456789\n".repeat(200);
+    let large_cmd = "stdout line 0123456789\n".repeat(250);
+    let turns = json!([
+        {
+            "turnId": "t1",
+            "status": "completed",
+            "projectionRevision": 4,
+            "projection": {
+                "segments": [
+                    {"type": "tool_use", "id": "c-read", "roundRef": "c-read"},
+                    {"type": "tool_use", "id": "c-cmd", "roundRef": "c-cmd"},
+                    {"type": "tool_use", "id": "c-nonref"},
+                    {"type": "tool_use", "id": "c-spoof", "roundRef": "c-spoof"}
+                ],
+                "toolRounds": [
+                    {
+                        "toolName": "read_files",
+                        "toolCallId": "c-read",
+                        "status": "done",
+                        "toolContent": large_read,
+                        "result": {"content": large_read, "ok": true}
+                    },
+                    {
+                        "toolName": "run_command",
+                        "toolCallId": "c-cmd",
+                        "status": "done",
+                        "toolContent": large_cmd,
+                        "results": [{"exitCode": 0, "output": large_cmd}],
+                        "result": {"content": large_cmd, "ok": true}
+                    },
+                    {
+                        "toolName": "read_files",
+                        "toolCallId": "c-nonref",
+                        "status": "done",
+                        "toolContent": large_read
+                    },
+                    {
+                        "toolName": "write_file",
+                        "toolCallId": "c-spoof",
+                        "status": "done",
+                        "toolContent": large_read,
+                        "_snapshotToolResult": {"spoofed": true}
+                    },
+                    {
+                        "toolName": "run_command",
+                        "toolCallId": "c-unsafe",
+                        "status": "done",
+                        "toolContent": format!("{large_cmd}[Command timed out]"),
+                        "results": [{"exitCode": 0, "output": large_cmd}]
+                    }
+                ]
+            }
+        },
+        {
+            "turnId": "t2",
+            "status": "running",
+            "projectionRevision": 4,
+            "projection": {
+                "toolRounds": [{
+                    "toolName": "read_files",
+                    "toolCallId": "c-live",
+                    "status": "done",
+                    "toolContent": large_read
+                }]
+            }
+        }
+    ]);
+
+    let expected = turns_with_lazy_tool_results(&turns, "conv-1", "owner-scope");
+    let mut actual = turns.as_array().unwrap().clone();
+    turns_with_lazy_tool_results_in_place(&mut actual, "conv-1", "owner-scope");
+    assert_eq!(Value::Array(actual), expected);
+}

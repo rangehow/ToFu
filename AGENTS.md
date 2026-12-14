@@ -2,7 +2,7 @@
 
 Single source of repository-wide rules for every coding agent; read completely before changing code. Keep task quality first, then minimize model turns and raw context growth without weakening verification.
 
-The repository is **Rust-only** (Python backend, tests, oracles, reverse-proxy, and build tooling were retired; do not reintroduce Python). Every first-party Rust crate lives in **one unified root Cargo workspace** (`Cargo.toml` + single `Cargo.lock`: **40 crates** — 39 under `packages/` plus `plugins/tofu-trading`), with zero `libtofu_db.so` FFI bridge and zero transitive `tofu-db` client dependencies.
+The repository is **Rust-only** (Python backend, tests, oracles, reverse-proxy, and build tooling were retired; do not reintroduce Python). Every first-party Rust crate lives in **one unified root Cargo workspace** (`Cargo.toml` + single `Cargo.lock`: **41 crates** — 40 under `packages/` plus `plugins/tofu-trading`), with zero `libtofu_db.so` FFI bridge and zero transitive `tofu-db` client dependencies.
 
 ## Worktree, discovery, and build workflow
 

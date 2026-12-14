@@ -380,7 +380,20 @@
          * the scroll height, which a track's own extent could feed. */
         const end = Math.max(transcript.getBoundingClientRect().bottom,
           contR.top + cont.clientTop + paneClientH - cont.scrollTop);
-        const railedHosts = new Set(live.map((rail) => rail.parentElement));
+        /* Pre-index the next visible railed sibling per host in one linear pass
+         * (querySelectorAll preserves DOM order), eliminating O(N^2) sibling scans
+         * while preserving exact per-lane sibling boundaries. */
+        const nextHostByHost = new Map();
+        const lastHostByLane = new Map();
+        for (const rail of live) {
+          const host = rail.parentElement;
+          const lane = host?.parentElement;
+          if (!host || !lane) continue;
+          const prev = lastHostByLane.get(lane);
+          if (prev && prev !== host) nextHostByHost.set(prev, host);
+          lastHostByLane.set(lane, host);
+        }
+        const hostTopCache = new Map();
         /* Every .tctx-card inside one container shares the same padding/border
          * tokens, so read computed insets once per container instead of per rail. */
         let sharedInsets = null;
@@ -391,11 +404,14 @@
            * ends this one. Sibling hosts keep independent lanes from
            * constraining each other. Hidden/empty rails never reserve a
            * boundary. */
-          for (let el = host.nextElementSibling; el; el = el.nextElementSibling) {
-            if (railedHosts.has(el)) {
-              nextTop = el.getBoundingClientRect().top;
-              break;
+          const nextHost = nextHostByHost.get(host);
+          if (nextHost) {
+            let cachedTop = hostTopCache.get(nextHost);
+            if (cachedTop === undefined) {
+              cachedTop = nextHost.getBoundingClientRect().top;
+              hostTopCache.set(nextHost, cachedTop);
             }
+            nextTop = cachedTop;
           }
           const card = rail.querySelector(':scope > .tctx-card');
           let insets = 0;
@@ -602,6 +618,7 @@
     _liveGit = null;
     _liveTodos = [];
     _scheduleCtxPatch();
+    runtimeScope.syncConversationDock?.();
   }
 
   /* Ingest a project status payload's git fields into the live branch
@@ -801,6 +818,7 @@
         }
       }
     } catch (_e) { /* best-effort reconcile; settled rails already correct */ }
+    runtimeScope.syncConversationDock?.();
   }
 
   function _scheduleCtxPatch() {
@@ -820,6 +838,7 @@
   runtimeScope.applyProjectGitState = applyProjectGitState;
   runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
   runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
+  runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
 
   /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
    * mutation observers (re)bound by every pass for layout changes. Scrolling

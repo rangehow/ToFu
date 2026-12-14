@@ -2052,7 +2052,12 @@ mod tests {
             delivery_id: &key,
             workspace: &Value::Null,
         };
-        assert!(deliver_assignment_delta(root, delta(), |_| false, &env).is_err());
+        let denied = deliver_assignment_delta(root, delta(), |_| false, &env)
+            .expect_err("out-of-scope file must be refused");
+        assert!(
+            matches!(denied, ProjectError::Permission(ref msg) | ProjectError::Runtime(ref msg) if !msg.is_empty()),
+            "unexpected refusal for out-of-scope delivery: {denied:?}"
+        );
         assert!(!root.join("delivered.txt").exists());
         let apply = || {
             deliver_assignment_delta(root, delta(), |path| path == "delivered.txt", &env).unwrap()
@@ -2119,7 +2124,11 @@ mod tests {
         assert_eq!(git(root, &["rev-parse", "HEAD"]), checkpoint);
         assert_eq!(apply().unwrap()["commit"], delivered["commit"]);
         git(root, &["update-ref", "refs/heads/main", &base, &checkpoint]);
-        assert!(apply().is_err());
+        let stale_err = apply().expect_err("rewound ref must refuse re-delivery");
+        assert!(
+            matches!(stale_err, ProjectError::WorkspaceBusy(ref msg) if msg.contains("no longer contains the reviewed delivery")),
+            "unexpected error after rewinding main ref: {stale_err:?}"
+        );
         assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
     }
 

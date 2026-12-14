@@ -31,6 +31,7 @@ pub use markdown::{
     parse_memory_card_markdown, parse_rules_markdown, parse_state_markdown, render_index_markdown,
     render_memory_card_markdown, render_rules_markdown, render_state_markdown,
 };
+pub(crate) use store::{apply_rule_mutation_in_memory, apply_state_update_in_memory};
 pub use store::ProjectMemoryStore;
 pub use types::{
     ActorClass, ConversationSyncWatermark, CreateMemoryRequest, DeleteResult, EvidenceAnchor,

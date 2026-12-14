@@ -440,3 +440,297 @@ pub struct RuntimeProbe {
     #[serde(default)]
     pub issue: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn empty_caps() -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            context_authority: ContextAuthority::External,
+            supports_model_round: false,
+            supports_system_prompt: false,
+            supports_context_injection: false,
+            supports_native_resume: false,
+            supports_native_fork: false,
+            supports_native_compaction: false,
+            supports_steering: false,
+            supports_mcp: false,
+            supports_approvals: false,
+            supports_usage: false,
+            supports_background_execution: false,
+            protocol_version: String::new(),
+            evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn runtime_error_kinds_retryability_and_display_cover_every_variant() {
+        let cases = [
+            (
+                RuntimeError::unsupported("supports_mcp"),
+                "runtime_unsupported",
+                false,
+                "runtime does not support supports_mcp",
+            ),
+            (
+                RuntimeError::unavailable("agent_cli_closed"),
+                "runtime_unavailable",
+                true,
+                "runtime unavailable: agent_cli_closed",
+            ),
+            (
+                RuntimeError::auth_required("antigravity_login_required"),
+                "runtime_auth_required",
+                false,
+                "runtime login required: antigravity_login_required",
+            ),
+            (
+                RuntimeError::protocol("invalid frame"),
+                "runtime_protocol_error",
+                false,
+                "runtime protocol error: invalid frame",
+            ),
+            (
+                RuntimeError::Rpc { code: -32601 },
+                "runtime_rpc_error",
+                false,
+                "runtime rejected a request (code -32601)",
+            ),
+            (
+                RuntimeError::Cancelled,
+                "runtime_cancelled",
+                false,
+                "runtime turn cancelled",
+            ),
+            (
+                RuntimeError::invalid("driver is required"),
+                "runtime_invalid_input",
+                false,
+                "invalid runtime input: driver is required",
+            ),
+        ];
+        for (err, expected_kind, expected_retryable, expected_display) in cases {
+            assert_eq!(err.kind(), expected_kind);
+            assert_eq!(err.retryable(), expected_retryable);
+            assert_eq!(err.to_string(), expected_display);
+        }
+    }
+
+    #[test]
+    fn capabilities_supports_require_and_missing_cover_all_declared_names() {
+        let mut caps = empty_caps();
+        for name in CAPABILITY_NAMES {
+            assert!(!caps.supports(name), "{name} should start false");
+            assert_eq!(caps.require(name), Err(RuntimeError::unsupported(name)));
+        }
+        assert!(!caps.supports("unknown_capability"));
+        assert_eq!(
+            caps.require("unknown_capability"),
+            Err(RuntimeError::unsupported("unknown_capability"))
+        );
+        assert_eq!(
+            caps.missing(CAPABILITY_NAMES),
+            CAPABILITY_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+
+        caps.supports_model_round = true;
+        caps.supports_system_prompt = true;
+        caps.supports_context_injection = true;
+        caps.supports_native_resume = true;
+        caps.supports_native_fork = true;
+        caps.supports_native_compaction = true;
+        caps.supports_steering = true;
+        caps.supports_mcp = true;
+        caps.supports_approvals = true;
+        caps.supports_usage = true;
+        caps.supports_background_execution = true;
+
+        for name in CAPABILITY_NAMES {
+            assert!(caps.supports(name), "{name} should be supported");
+            assert_eq!(caps.require(name), Ok(()));
+        }
+        assert!(caps.missing(CAPABILITY_NAMES).is_empty());
+        assert_eq!(
+            caps.missing(&["supports_mcp", "nonexistent"]),
+            vec!["nonexistent".to_string()]
+        );
+    }
+
+    #[test]
+    fn binding_session_and_turn_request_validation_enforce_exact_contracts() {
+        let mut binding = RuntimeBinding {
+            runtime_instance_id: "  ".to_string(),
+            driver: "codex_app_server".to_string(),
+            environment_id: "local".to_string(),
+            executable: String::new(),
+            cwd: String::new(),
+            model_provider: String::new(),
+            options: BTreeMap::from([
+                ("home".to_string(), json!("/tmp/home")),
+                ("count".to_string(), json!(42)),
+            ]),
+        };
+        assert_eq!(
+            binding.validate(),
+            Err(RuntimeError::invalid("runtime_instance_id is required"))
+        );
+        binding.runtime_instance_id = "rt-1".to_string();
+        binding.driver = "\n".to_string();
+        assert_eq!(
+            binding.validate(),
+            Err(RuntimeError::invalid("driver is required"))
+        );
+        binding.driver = "codex_app_server".to_string();
+        assert_eq!(binding.validate(), Ok(()));
+        assert_eq!(binding.option_string("home").as_deref(), Some("/tmp/home"));
+        assert_eq!(binding.option_string("count"), None);
+        assert_eq!(binding.option_string("missing"), None);
+        assert_eq!(binding.option_value("count"), Some(&json!(42)));
+        assert_eq!(binding.option_value("missing"), None);
+
+        let mut session = RuntimeSession {
+            runtime_instance_id: "".to_string(),
+            external_session_id: "ext-1".to_string(),
+            conversation_id: "conv-1".to_string(),
+            environment_id: "local".to_string(),
+            workspace_id: String::new(),
+            generation: 1,
+            metadata: BTreeMap::new(),
+        };
+        assert_eq!(
+            session.validate(),
+            Err(RuntimeError::invalid("runtime_instance_id is required"))
+        );
+        session.runtime_instance_id = "rt-1".to_string();
+        session.external_session_id = "  ".to_string();
+        assert_eq!(
+            session.validate(),
+            Err(RuntimeError::invalid("external_session_id is required"))
+        );
+        session.external_session_id = "ext-1".to_string();
+        session.generation = 0;
+        assert_eq!(
+            session.validate(),
+            Err(RuntimeError::invalid("generation must be positive"))
+        );
+        session.generation = 1;
+        assert_eq!(session.validate(), Ok(()));
+
+        for policy in ["never", "on-request", "untrusted"] {
+            let req = TurnRequest {
+                text: "do work".to_string(),
+                model: String::new(),
+                workspace: String::new(),
+                approval_policy: policy.to_string(),
+                metadata: BTreeMap::new(),
+            };
+            assert_eq!(req.validate(), Ok(()));
+        }
+        let blank_req = TurnRequest {
+            text: "   \n ".to_string(),
+            model: String::new(),
+            workspace: String::new(),
+            approval_policy: "never".to_string(),
+            metadata: BTreeMap::new(),
+        };
+        assert_eq!(
+            blank_req.validate(),
+            Err(RuntimeError::invalid("an agent turn needs nonempty text"))
+        );
+        let bad_policy = TurnRequest {
+            text: "hello".to_string(),
+            model: String::new(),
+            workspace: String::new(),
+            approval_policy: "always".to_string(),
+            metadata: BTreeMap::new(),
+        };
+        assert_eq!(
+            bad_policy.validate(),
+            Err(RuntimeError::invalid("unsupported approval policy"))
+        );
+    }
+
+    #[test]
+    fn usage_is_known_only_when_token_counts_are_present() {
+        let mut usage = RuntimeUsage {
+            cached_input_tokens: Some(50),
+            reasoning_output_tokens: Some(10),
+            cost_usd: Some(0.01),
+            source: "test".to_string(),
+            ..RuntimeUsage::default()
+        };
+        assert!(!usage.is_known());
+        usage.input_tokens = Some(1);
+        assert!(usage.is_known());
+
+        let out_only = RuntimeUsage {
+            output_tokens: Some(2),
+            ..RuntimeUsage::default()
+        };
+        assert!(out_only.is_known());
+
+        let total_only = RuntimeUsage {
+            total_tokens: Some(3),
+            ..RuntimeUsage::default()
+        };
+        assert!(total_only.is_known());
+    }
+
+    #[test]
+    fn event_kinds_and_runtime_event_serde_preserve_wire_names_and_deny_unknown_fields() {
+        let all_kinds = [
+            (EventKind::TurnStarted, "turn.started"),
+            (EventKind::TurnCompleted, "turn.completed"),
+            (EventKind::AgentMessage, "item.agent_message"),
+            (EventKind::AgentMessageDelta, "item.agent_message.delta"),
+            (EventKind::Reasoning, "item.reasoning"),
+            (EventKind::Command, "item.command"),
+            (EventKind::FileChange, "item.file_change"),
+            (EventKind::Plan, "item.plan"),
+            (EventKind::ToolCall, "item.tool_call"),
+            (EventKind::ApprovalRequested, "approval.requested"),
+            (EventKind::Usage, "usage.updated"),
+            (EventKind::Compaction, "context.compacted"),
+            (EventKind::Warning, "warning"),
+            (EventKind::Error, "error"),
+        ];
+        for (kind, wire) in all_kinds {
+            let ev = RuntimeEvent::new(kind, "t-1", 4).with_payload(json!({"k": "v"}));
+            let val = serde_json::to_value(&ev).unwrap();
+            assert_eq!(val["kind"], json!(wire));
+            assert_eq!(val["origin"], json!("runtime_native"));
+            assert_eq!(val["turn_id"], json!("t-1"));
+            assert_eq!(val["sequence"], json!(4));
+            assert_eq!(val["payload"], json!({"k": "v"}));
+            let decoded: RuntimeEvent = serde_json::from_value(val).unwrap();
+            assert_eq!(decoded, ev);
+        }
+
+        // Default deserialization fills expected defaults and rejects unknown fields.
+        let binding: RuntimeBinding = serde_json::from_value(json!({
+            "runtime_instance_id": "rt-1",
+            "driver": "acp"
+        }))
+        .unwrap();
+        assert_eq!(binding.environment_id, "local");
+
+        let unknown_err = serde_json::from_value::<RuntimeBinding>(json!({
+            "runtime_instance_id": "rt-1",
+            "driver": "acp",
+            "unexpected": true
+        }))
+        .unwrap_err();
+        assert!(
+            unknown_err.to_string().contains("unknown field"),
+            "expected deny_unknown_fields error, got: {unknown_err}"
+        );
+
+        let turn_req: TurnRequest = serde_json::from_value(json!({"text": "hi"})).unwrap();
+        assert_eq!(turn_req.approval_policy, "never");
+    }
+}

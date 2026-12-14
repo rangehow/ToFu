@@ -2050,7 +2050,7 @@ fn retained_swarm_and_artifact_tools_work_against_real_tofudb() {
         &cancel,
     );
     assert!(matches!(launch, ToolRun::RefusedBeforeEntry { reason }
-        if reason.contains("requires an admitted zero-price local model")));
+        if reason.contains("requires an admitted model route")));
     let lookup = json!({"swarm_key":format!("swarm:{OWNER_ID}:conv-swarm")});
     assert!(client
         .query("swarm.session.get", lookup.as_object(), None, None)
@@ -3162,7 +3162,7 @@ fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_bar
     assert_eq!(outer_par["llmRound"], 0);
 
     // Children carry human-readable query, toolArgs, execute_calls source, and parentToolCallId
-    // pointing back to the outer execute gateway call for crash-recovery attribution.
+    // pointing at their outer execute call (without programCallId, which is program-mode only).
     for cid in ["batch-read-a", "batch-read-b"] {
         let child = rounds
             .iter()
@@ -3173,6 +3173,7 @@ fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_bar
         assert_eq!(child["status"], "done");
         assert!(child["roundNum"].as_i64().unwrap() >= 8_700_000);
         assert_eq!(child["parentToolCallId"], "call-exec-par");
+        assert!(child.get("programCallId").is_none());
         assert!(!child["query"].as_str().unwrap().starts_with('{'));
     }
     let write_child = rounds
@@ -3183,6 +3184,7 @@ fn session_execute_json_batch_streams_parallel_sequential_and_mutating_child_bar
     assert_eq!(write_child["llmRound"], 1);
     assert_eq!(write_child["status"], "done");
     assert_eq!(write_child["parentToolCallId"], "call-exec-seq");
+    assert!(write_child.get("programCallId").is_none());
 
     drop(client);
     drop(db);

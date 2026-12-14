@@ -3,11 +3,10 @@ use std::fs;
 use std::path::{Component, Path};
 use std::sync::{LazyLock, Mutex};
 
-use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::redact::{bare_provider_secret_findings, refusal_message, secret_findings};
+use crate::redact::{all_secret_findings_slices, refusal_message};
 use crate::storage::make_memory_id;
 
 use super::markdown::{render_memory_card_markdown, render_rules_markdown, render_state_markdown};
@@ -106,19 +105,8 @@ pub fn normalize_relative_repo_path(raw: &str) -> Result<String, ProjectMemoryEr
     Ok(parts.join("/"))
 }
 
-pub(super) fn check_no_secrets(fields: &[(&str, String)]) -> Result<(), ProjectMemoryError> {
-    let mut map = Map::new();
-    for (k, v) in fields {
-        if !v.is_empty() {
-            map.insert((*k).to_owned(), Value::String(v.clone()));
-        }
-    }
-    let mut findings = secret_findings(&map);
-    for finding in bare_provider_secret_findings(&map) {
-        if !findings.contains(&finding) {
-            findings.push(finding);
-        }
-    }
+pub(crate) fn check_no_secrets(fields: &[(&str, &str)]) -> Result<(), ProjectMemoryError> {
+    let findings = all_secret_findings_slices(fields);
     if !findings.is_empty() {
         return Err(ProjectMemoryError::SecretRefused(refusal_message(
             &findings,

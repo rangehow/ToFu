@@ -652,9 +652,12 @@ pub(in crate::routes) async fn handle_task_stream(
             }
         }
     }
-    let (owned, is_active, native_terminal) = match native_snapshot {
-        Some(snapshot) if snapshot.is_terminal() => (None, false, Some(snapshot)),
-        Some(_) => (None, true, None),
+    let (owned, is_active, native_terminal, stream_conv_id) = match native_snapshot {
+        Some(snapshot) if snapshot.is_terminal() => {
+            let cid = snapshot.conv_id.clone();
+            (None, false, Some(snapshot), cid)
+        }
+        Some(snapshot) => (None, true, None, snapshot.conv_id),
         None => {
             let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
                 Ok(res) => res,
@@ -670,8 +673,26 @@ pub(in crate::routes) async fn handle_task_stream(
                     ));
                 }
             };
+            let cid = owned
+                .as_ref()
+                .and_then(|(record, _)| {
+                    record
+                        .get("conv_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            record
+                                .get("metadata")
+                                .and_then(Value::as_object)
+                                .and_then(|m| m.get("convId").or_else(|| m.get("conv_id")))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
             let is_active = has_active_worker_for_task(routes, owner, task_id).await;
-            (owned, is_active, None)
+            (owned, is_active, None, cid)
         }
     };
     if owned.is_none() && !is_active && native_terminal.is_none() {
@@ -761,14 +782,19 @@ pub(in crate::routes) async fn handle_task_stream(
     tokio::spawn(async move {
         struct TaskNotifierGuard {
             task_id: String,
+            owner: i64,
+            conv_id: String,
             notifier: Option<Arc<Notify>>,
         }
 
         impl TaskNotifierGuard {
-            fn new(task_id: String) -> Self {
+            fn new(task_id: String, owner: i64, conv_id: String) -> Self {
                 let notifier = task_notifier(&task_id);
+                crate::routes::register_scoped_task_notifier(owner, &conv_id, &notifier);
                 Self {
                     task_id,
+                    owner,
+                    conv_id,
                     notifier: Some(notifier),
                 }
             }
@@ -782,10 +808,11 @@ pub(in crate::routes) async fn handle_task_stream(
             fn drop(&mut self) {
                 self.notifier.take();
                 prune_dead_task_notifier(&self.task_id);
+                crate::routes::prune_scoped_task_notifier(self.owner, &self.conv_id);
             }
         }
 
-        let notifier_guard = TaskNotifierGuard::new(task_id_owned.clone());
+        let notifier_guard = TaskNotifierGuard::new(task_id_owned.clone(), owner, stream_conv_id);
         let mut cursor = native_terminal
             .as_ref()
             .map_or(requested_cursor, |snapshot| {
@@ -795,10 +822,10 @@ pub(in crate::routes) async fn handle_task_stream(
             });
         let mut settled = false;
         let mut last_heartbeat = tokio::time::Instant::now();
-        // When a durable commit wake broker is wired, commits wake this stream
-        // immediately via `ConversationWakeBroker` -> `wake_all_task_streams()`,
-        // so the cross-process safety fallback runs at 1s instead of hot 200ms
-        // double-RPC polling. Mock/unattached test stores keep 200ms.
+        // When a durable commit wake broker is wired, commits wake matching
+        // `(owner, conv_id)` streams via `ConversationWakeBroker` ->
+        // `wake_task_streams_for_scopes(...)`, so the cross-process safety
+        // fallback runs at 1s instead of hot 200ms double-RPC polling.
         let poll_interval = if has_wake_broker {
             Duration::from_secs(1)
         } else {

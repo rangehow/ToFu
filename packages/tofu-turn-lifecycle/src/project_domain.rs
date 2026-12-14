@@ -1094,24 +1094,144 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mailbox_head_normalization_and_ticket_position_work() {
+    fn mailbox_head_normalization_validation_locators_and_rendering_work() {
         let binding = json!({"owner": 1, "project": "/p", "recipient": "c1"});
-        let head = normalize_and_validate_head(
-            &Value::Null,
-            &binding,
-            10,
-            &["submitted".to_owned(), "input_confirmed".to_owned()],
-            &["accepted".to_owned()],
-            4000,
-        )
-        .unwrap();
+        let states = vec!["submitted".to_owned(), "input_confirmed".to_owned()];
+        let decisions = vec!["accepted".to_owned(), "rejected".to_owned()];
+
+        let head =
+            normalize_and_validate_head(&Value::Null, &binding, 10, &states, &decisions, 4000)
+                .unwrap();
         assert_eq!(head["sealed"], 0);
         assert_eq!(head["ticketBase"], 0);
         assert_eq!(ticket_position(&head, 1), 0);
+
+        // Ticketed head with voided tickets adjusts ticket_position cleanly.
+        let ticketed = normalize_and_validate_head(
+            &json!({
+                "binding": binding,
+                "sealed": 1,
+                "unlocated": 0,
+                "ticketBase": 10,
+                "tickets": 3,
+                "voided": [2],
+                "stalled": 4,
+                "open": [
+                    {"id": "m1", "state": "submitted", "content": "hi", "sender": "s1", "revision": 1, "kind": "consult", "decision": null},
+                    {"id": "m2", "state": "input_confirmed", "content": "ok", "sender": "s2", "revision": 2, "kind": "report", "decision": "accepted"}
+                ]
+            }),
+            &binding,
+            10,
+            &states,
+            &decisions,
+            4000,
+        )
+        .unwrap();
+        assert_eq!(ticketed["ticketed"], true);
+        assert_eq!(ticket_position(&ticketed, 1), 10);
+        assert_eq!(ticket_position(&ticketed, 3), 11); // ticket 2 was voided
+
+        // Integrity refusals: mismatched binding, non-monotonic voided, broken conservation equation.
+        assert_eq!(
+            normalize_and_validate_head(
+                &json!({"binding": {"owner": 999}, "messages": [], "sealed": 0, "unlocated": 0}),
+                &binding,
+                10,
+                &states,
+                &decisions,
+                4000
+            ),
+            Err(RpcError::storage_integrity("Invalid project mailbox"))
+        );
+        assert_eq!(
+            normalize_and_validate_head(
+                &json!({"binding": binding, "sealed": 0, "unlocated": 0, "ticketBase": 0, "tickets": 2, "voided": [2, 1], "open": []}),
+                &binding,
+                10,
+                &states,
+                &decisions,
+                4000
+            ),
+            Err(RpcError::storage_integrity("Invalid project mailbox"))
+        );
+
+        // claim_locator boundaries.
+        assert_eq!(
+            claim_locator(&json!({"ticket": 1})),
+            Ok(("ticket".to_owned(), 1))
+        );
+        assert_eq!(
+            claim_locator(&json!({"segment": 0})),
+            Ok(("segment".to_owned(), 0))
+        );
+        assert_eq!(
+            claim_locator(&json!({"ticket": 0})),
+            Err(RpcError::storage_integrity(
+                "Invalid project message locator"
+            ))
+        );
+        assert_eq!(
+            claim_locator(&json!({"segment": -1})),
+            Err(RpcError::storage_integrity(
+                "Invalid project message locator"
+            ))
+        );
+        assert_eq!(
+            claim_locator(&json!({"ticket": 1, "segment": 0})),
+            Err(RpcError::storage_integrity(
+                "Invalid project message locator"
+            ))
+        );
+
+        // prepare_submit_message & is_message_id & HTML-escaped block rendering.
+        let mkey = mailbox_binding_key(1, "/p", "c1");
+        let prep = prepare_submit_message(
+            &mkey,
+            "sender-1",
+            &json!({
+                "content": "Check <script> & \"quotes\"",
+                "idempotency_key": "idem-1",
+                "kind": "consult",
+                "reply_to": "prev-1",
+                "attachments": [{"attachmentId": "att1", "name": "a<b>.png", "mimeType": "image/png"}]
+            }),
+            "task-9",
+            "/other/proj",
+            5000,
+            4000,
+            8000,
+        )
+        .unwrap();
+        assert!(is_message_id(&prep["message_id"]));
+        assert!(!is_message_id(&json!("NOT-A-UUID")));
+        let block = render_project_message_block(&prep["message"], "[Cross-project]", Some("lead"));
+        assert!(block.contains("sender-role=\"lead\""));
+        assert!(block.contains("sender-project=\"/other/proj\""));
+        assert!(block.contains("[Cross-project]\nCheck &lt;script&gt; &amp; &quot;quotes&quot;"));
+        assert!(block.contains("attachment_ref=\"att_media_att1\""));
+        assert!(block.contains("name=\"a&lt;b&gt;.png\""));
+        assert!(render_wake_notice(3).contains("3 project message(s) wait for you"));
+
+        assert_eq!(
+            prepare_submit_message(
+                &mkey,
+                "s1",
+                &json!({"content": "   ", "idempotency_key": "k"}),
+                "t",
+                "",
+                1,
+                100,
+                100
+            ),
+            Err(RpcError::project_message(
+                "Invalid message content, kind or idempotency identity"
+            ))
+        );
     }
 
     #[test]
-    fn project_brain_work_id_and_summary_work() {
+    fn project_brain_projections_titles_checkers_and_context_rendering_work() {
         assert!(deterministic_work_id("task-1").starts_with("pw_"));
         assert_eq!(deterministic_work_id("task-1").len(), 27);
         let summary = compose_work_result_summary(
@@ -1121,5 +1241,153 @@ mod tests {
             &[json!({"content": "Run tests", "status": "completed"})],
         );
         assert_eq!(summary, "All done\n完成项: Run tests");
+
+        // title_candidate priority chain: active todo > unfinished todo > goal > query > path > default.
+        assert_eq!(
+            title_candidate(
+                &json!({"goalTitle": "G", "lastUserQuery": "Q"}),
+                Some(&[
+                    json!({"status": "pending", "content": "Unfin"}),
+                    json!({"status": "in_progress", "content": "Active\nline2"})
+                ]),
+                "src/lib.rs"
+            ),
+            ("Active".to_owned(), TITLE_TODO_ACTIVE)
+        );
+        assert_eq!(
+            title_candidate(
+                &json!({"goalTitle": "G", "lastUserQuery": "Q"}),
+                Some(&[json!({"status": "pending", "content": "Unfin"})]),
+                "src/lib.rs"
+            ),
+            ("Unfin".to_owned(), TITLE_TODO_UNFINISHED)
+        );
+        assert_eq!(
+            title_candidate(&json!({"config": {"goalTitle": "G"}}), None, "p"),
+            ("G".to_owned(), TITLE_GOAL)
+        );
+        assert_eq!(
+            title_candidate(&json!({"lastUserQuery": "Q"}), None, "p"),
+            ("Q".to_owned(), TITLE_REQUEST)
+        );
+        assert_eq!(
+            title_candidate(&json!({}), None, "src/main.rs"),
+            ("src/main.rs".to_owned(), TITLE_PATH)
+        );
+        assert_eq!(
+            title_candidate(&json!({}), None, ""),
+            ("Project work".to_owned(), TITLE_PATH)
+        );
+
+        // tool_succeeded object and string heuristics.
+        assert!(tool_succeeded(&json!({"ok": true})));
+        assert!(!tool_succeeded(&json!({"ok": false})));
+        assert!(!tool_succeeded(&json!({"ok": true, "error": "boom"})));
+        assert!(!tool_succeeded(&json!("Error: failed to read")));
+        assert!(!tool_succeeded(&json!("❌ denied")));
+        assert!(tool_succeeded(&json!("ok: 3 lines written")));
+
+        // Board, feed, status, checker catalog, and context rendering.
+        let proj = json!({
+            "projectKey": "/repo",
+            "headSequence": 10,
+            "workItems": [
+                {"id": "w1", "status": "active", "conversationId": "c-peer", "title": "Peer task", "startedAt": 100, "changedPaths": ["a.rs"]},
+                {"id": "w2", "status": "completed", "conversationId": "c-self", "finishedAt": 90, "changedPaths": ["1.rs","2.rs","3.rs","4.rs","5.rs","6.rs"]},
+                {"id": "w3", "status": "failed", "conversationId": "c-other", "finishedAt": 110}
+            ],
+            "narratives": [
+                {"sequence": 1, "kind": "note", "text": "old"},
+                {"sequence": 5, "kind": "decision", "text": "use rust"},
+                {"sequence": 8, "kind": "work_result", "workId": "w2", "conversationId": "c-self", "text": "done\n完成项: tests"}
+            ],
+            "charter": {"decisions": [{"text": "No Python", "checkerRef": {"id": "chk1", "version": 2}}]},
+            "watch": [{"text": "Monitor CI", "status": "active"}, {"text": "Done", "status": "closed"}],
+            "checkers": [
+                {"checkerId": "chk1", "version": 1, "enabled": true},
+                {"checkerId": "chk1", "version": 2, "enabled": false},
+                {"checkerId": "chk2", "version": 1, "enabled": true}
+            ]
+        });
+        let board = project_board_projection(&proj);
+        assert_eq!(board["active"].as_array().unwrap().len(), 1);
+        assert_eq!(board["recentOutcomes"][0]["id"], "w3"); // sorted desc by finishedAt
+        let feed = project_feed_projection(&proj, 1, 1);
+        assert_eq!(feed["events"].as_array().unwrap().len(), 1);
+        assert_eq!(feed["events"][0]["sequence"], 8);
+        let status = project_status_projection(&proj);
+        assert_eq!(status["activeCount"], 1);
+        assert_eq!(status["recentOutcomeCount"], 2);
+        assert_eq!(status["checkerCount"], 2);
+        assert_eq!(status["watchCount"], 2);
+
+        let catalog = project_checker_catalog(&proj);
+        assert_eq!(catalog["items"][0]["version"], 1);
+        let enabled = select_enabled_checkers(proj["checkers"].as_array().unwrap());
+        // chk1 latest version (v2) is disabled -> excluded; only chk2 remains!
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0]["checkerId"], "chk2");
+
+        let live = HashSet::from(["c-peer".to_owned(), "c-self".to_owned()]);
+        let ctx = render_project_context(
+            &proj,
+            proj["narratives"].as_array().unwrap(),
+            &Map::from_iter([("c-self".to_owned(), json!("Main"))]),
+            "c-self",
+            Some(&live),
+        );
+        assert!(ctx.contains("[Project Context]"));
+        assert!(ctx.contains("本会话「Main」(c-self) 完成了: tests"));
+        assert!(ctx.contains("(+1 more)"));
+        assert!(ctx.contains("Executable Charter:"));
+        assert!(ctx.contains("[checker chk1@2]"));
+        assert!(ctx.contains("Watch:\n- Monitor CI"));
+        assert!(ctx.contains("Active work:\n- Peer task (c-peer, paths: a.rs)"));
+
+        // validate_checker_definition & coordination helpers.
+        let valid_chk = validate_checker_definition(&json!({
+            "checkerId": " lint ",
+            "version": 1,
+            "label": " Clippy ",
+            "argv": ["cargo", "clippy"],
+            "pathGlobs": ["**/*.rs"],
+            "timeoutMs": 60_000
+        }))
+        .unwrap();
+        assert_eq!(valid_chk["checkerId"], "lint");
+        assert_eq!(valid_chk["cwd"], ".");
+        assert_eq!(valid_chk["enabled"], true);
+        assert_eq!(
+            validate_checker_definition(
+                &json!({"checkerId": "", "version": 1, "label": "x", "argv": ["a"], "pathGlobs": ["*"], "timeoutMs": 100})
+            ),
+            Err(RpcError::value(
+                "checkerId, positive version, and label are required"
+            ))
+        );
+        assert_eq!(
+            validate_checker_definition(
+                &json!({"checkerId": "c", "version": 1, "label": "x", "argv": ["a"], "pathGlobs": ["*"], "timeoutMs": 50})
+            ),
+            Err(RpcError::value("timeoutMs must be between 100 and 3600000"))
+        );
+
+        let (norm_p, cid_key) = coordination_identity(7, &json!("/repo/sub/")).unwrap();
+        assert_eq!(norm_p, "/repo/sub");
+        assert!(cid_key.starts_with("7:"));
+        assert_eq!(
+            coordination_identity(7, &json!("   ")),
+            Err(RpcError::value("path must contain 1–4096 characters"))
+        );
+
+        let r_intent = report_intent_key(&json!({"owner": 1, "projectPath": "/p"}), "k1");
+        assert!(r_intent.starts_with(&report_head_key(1, "/p")));
+        assert!(coordination_request_lines(&Value::Null, true).is_empty());
+        assert!(
+            coordination_request_lines(&json!({"steerId": "st-9"}), true)
+                .contains("source_steer_id=\"st-9\"")
+        );
+        assert!(coordination_request_lines(&json!({"turnId": "t-9"}), true)
+            .contains("source_turn_id=\"t-9\""));
     }
 }

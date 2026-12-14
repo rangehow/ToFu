@@ -5,7 +5,7 @@ use crate::kv::{KvRead, KvWrite};
 use crate::{validate_doc_id, IndexError, IndexScope};
 
 use super::distance::{to_vector_hit, validate_vector};
-use super::hnsw::max_links_for_level;
+use super::hnsw::{max_links_for_level, HnswPruneScratch, HnswSearchScratch};
 use super::quantization::{
     decode_neighbors_into, decode_u64_le, encode_fp32_vector, encode_neighbors, QuantizedVector,
     QueryVector, StoredVector,
@@ -120,18 +120,8 @@ impl VectorIndex {
     }
 
     #[inline]
-    pub(super) fn vdoc_key(&self, internal_id: u64) -> Vec<u8> {
-        self.scope.join_key2(b"vdoc/", &internal_id.to_be_bytes())
-    }
-
-    #[inline]
     pub(crate) fn vvec_prefix(&self) -> Vec<u8> {
         self.scope.join_key(b"vvec/")
-    }
-
-    #[inline]
-    pub(super) fn vvec_key(&self, internal_id: u64) -> Vec<u8> {
-        self.scope.join_key2(b"vvec/", &internal_id.to_be_bytes())
     }
 
     #[inline]
@@ -151,28 +141,17 @@ impl VectorIndex {
         out
     }
 
-    #[inline]
-    pub(super) fn vnode_key(&self, internal_id: u64, level: u8) -> Vec<u8> {
-        let prefix = self.scope.as_bytes();
-        let mut out = Vec::with_capacity(prefix.len() + 1 + 6 + 8 + 1 + 1);
-        out.extend_from_slice(prefix);
-        out.push(b'/');
-        out.extend_from_slice(b"vnode/");
-        out.extend_from_slice(&internal_id.to_be_bytes());
-        out.push(b'/');
-        out.push(level);
-        out
-    }
-
     /// Reads the persisted [`VectorIndexMeta`], or `None` if no vectors are indexed.
     pub fn metadata<K: KvRead + ?Sized>(
         &self,
         kv: &K,
     ) -> Result<Option<VectorIndexMeta>, IndexError> {
-        match kv.get(&self.vmeta_key())? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(VectorIndexMeta::decode(&bytes)?)),
-        }
+        let mut out = None;
+        kv.get_with(&self.vmeta_key(), &mut |bytes| {
+            out = Some(VectorIndexMeta::decode(bytes)?);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// Inserts or replaces the embedding for `doc_id`, maintaining the full HNSW graph.
@@ -205,8 +184,26 @@ impl VectorIndex {
             }
         }
 
+        self.upsert_vector_validated(kv, doc_id, vector, initial_meta)
+    }
+
+    /// Inserts or replaces a pre-validated embedding using pre-loaded `initial_meta`.
+    ///
+    /// Callers MUST have validated `doc_id`, `vector`, and `initial_meta` dimension/metric
+    /// compatibility before calling this method.
+    pub(crate) fn upsert_vector_validated<K: KvWrite + ?Sized>(
+        &self,
+        kv: &mut K,
+        doc_id: &str,
+        vector: &[f32],
+        initial_meta: Option<VectorIndexMeta>,
+    ) -> Result<(), IndexError> {
+        let dim = u32::try_from(vector.len())
+            .map_err(|_| IndexError::InvalidVector("vector length exceeds u32::MAX".to_string()))?;
+
         // If `doc_id` already exists, cleanly remove the old graph node before re-linking.
-        let mut meta = if kv.get(&self.vid_key(doc_id))?.is_some() {
+        let vid_key = self.vid_key(doc_id);
+        let mut meta = if kv.get_with(&vid_key, &mut |_| Ok(()))? {
             let prev_next = initial_meta.map(|m| m.next_internal_id);
             self.delete_vector(kv, doc_id)?;
             match self.metadata(kv)? {
@@ -260,13 +257,17 @@ impl VectorIndex {
             }
         };
 
-        kv.put(self.vid_key(doc_id), new_id.to_le_bytes().to_vec())?;
-        kv.put(self.vdoc_key(new_id), doc_id.as_bytes().to_vec())?;
-        kv.put(self.vvec_key(new_id), encoded_vec)?;
+        let mut scratch = KeyScratch::new(&self.scope);
+        kv.put(vid_key, new_id.to_le_bytes().to_vec())?;
+        kv.put(
+            scratch.vdoc_key(new_id).to_vec(),
+            doc_id.as_bytes().to_vec(),
+        )?;
+        kv.put(scratch.vvec_key(new_id).to_vec(), encoded_vec)?;
 
         let Some(entry_point) = meta.entry_point else {
             for lc in 0..=node_level {
-                kv.put(self.vnode_key(new_id, lc), Vec::new())?;
+                kv.put(scratch.vnode_key(new_id, lc).to_vec(), Vec::new())?;
             }
             meta.entry_point = Some(new_id);
             meta.max_level = node_level;
@@ -276,8 +277,12 @@ impl VectorIndex {
         };
 
         let dim_usize = meta.dim as usize;
-        let mut scratch = KeyScratch::new(&self.scope);
         let mut neighbors_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
+        let mut selected_neighbors: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0);
+        let mut pruned_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0);
+        let mut layer_candidates: Vec<(f32, u64)> = Vec::with_capacity(HNSW_EF_CONSTRUCTION);
+        let mut search_scratch = HnswSearchScratch::with_ef(HNSW_EF_CONSTRUCTION);
+        let mut prune_scratch = HnswPruneScratch::new();
         let mut cache: HashMap<u64, Option<StoredVector>> = HashMap::new();
         cache.insert(new_id, Some(new_stored));
 
@@ -301,56 +306,68 @@ impl VectorIndex {
         // Phase 2: Beam search and heuristic bidirectional linking on layers `min(L, max_level)..=0`.
         let connect_top = node_level.min(meta.max_level);
         for lc in (0..=connect_top).rev() {
-            let candidates = self.search_layer_cached(
+            self.search_layer_cached_into(
                 kv,
                 &mut scratch,
                 &mut neighbors_buf,
                 &mut cache,
+                &mut search_scratch,
                 dim_usize,
                 meta.metric,
                 &qv,
                 curr_ep,
                 HNSW_EF_CONSTRUCTION,
                 lc,
+                &mut layer_candidates,
             )?;
 
             let m_max = max_links_for_level(lc);
-            let neighbors = self.select_neighbors_heuristic(
+            self.select_neighbors_heuristic_into(
                 kv,
                 &mut scratch,
                 &mut cache,
+                &mut prune_scratch,
                 dim_usize,
                 meta.metric,
-                &candidates,
+                &layer_candidates,
                 m_max,
+                &mut selected_neighbors,
             )?;
 
-            kv.put(self.vnode_key(new_id, lc), encode_neighbors(&neighbors))?;
+            kv.put(
+                scratch.vnode_key(new_id, lc).to_vec(),
+                encode_neighbors(&selected_neighbors),
+            )?;
 
-            for &nb_id in &neighbors {
+            for &nb_id in &selected_neighbors {
                 self.read_neighbors_into(kv, &mut scratch, nb_id, lc, &mut neighbors_buf)?;
                 if !neighbors_buf.contains(&new_id) {
                     neighbors_buf.push(new_id);
                 }
-                let updated_links = if neighbors_buf.len() > m_max {
-                    let cand_copy = neighbors_buf.clone();
-                    self.prune_neighbors_for_node(
+                let updated_links: &[u64] = if neighbors_buf.len() > m_max {
+                    self.prune_neighbors_for_node_into(
                         kv,
                         &mut scratch,
                         &mut cache,
+                        &mut prune_scratch,
                         dim_usize,
                         meta.metric,
                         nb_id,
-                        &cand_copy,
+                        &neighbors_buf,
                         m_max,
-                    )?
+                        &mut pruned_buf,
+                    )?;
+                    &pruned_buf
                 } else {
-                    neighbors_buf.clone()
+                    &neighbors_buf
                 };
-                kv.put(self.vnode_key(nb_id, lc), encode_neighbors(&updated_links))?;
+                kv.put(
+                    scratch.vnode_key(nb_id, lc).to_vec(),
+                    encode_neighbors(updated_links),
+                )?;
             }
 
-            if let Some(&(_, closest_id)) = candidates.first() {
+            if let Some(&(_, closest_id)) = layer_candidates.first() {
                 curr_ep = closest_id;
             }
         }
@@ -358,7 +375,7 @@ impl VectorIndex {
         // Phase 3: Promote `new_id` if its deterministic level exceeds the current graph height.
         if node_level > meta.max_level {
             for lc in (meta.max_level + 1)..=node_level {
-                kv.put(self.vnode_key(new_id, lc), Vec::new())?;
+                kv.put(scratch.vnode_key(new_id, lc).to_vec(), Vec::new())?;
             }
             meta.entry_point = Some(new_id);
             meta.max_level = node_level;
@@ -394,11 +411,10 @@ impl VectorIndex {
             )));
         };
 
-        // Read every layer belonging to `del_id`.
+        // Read every layer belonging to `del_id` via streaming scan.
         let node_prefix = self.vnode_node_prefix(del_id);
-        let layer_entries = kv.scan_prefix(&node_prefix)?;
-        let mut deleted_layers: Vec<(u8, Vec<u64>)> = Vec::with_capacity(layer_entries.len());
-        for (key, val) in layer_entries {
+        let mut deleted_layers: Vec<(u8, Vec<u64>)> = Vec::new();
+        kv.scan_prefix_each(&node_prefix, &mut |key, val| {
             if key.len() != node_prefix.len() + 1 {
                 return Err(IndexError::Codec(
                     "malformed vnode key length during delete".to_string(),
@@ -406,21 +422,25 @@ impl VectorIndex {
             }
             let lc = key[node_prefix.len()];
             let mut neighbors = Vec::new();
-            decode_neighbors_into(&val, &mut neighbors)?;
+            decode_neighbors_into(val, &mut neighbors)?;
             deleted_layers.push((lc, neighbors));
-        }
+            Ok(())
+        })?;
+
+        let mut scratch = KeyScratch::new(&self.scope);
 
         // Delete the node's own keys first so subsequent live checks recognize `del_id` as gone.
         for &(lc, _) in &deleted_layers {
-            kv.delete(&self.vnode_key(del_id, lc))?;
+            kv.delete(scratch.vnode_key(del_id, lc))?;
         }
         kv.delete(&self.vid_key(doc_id))?;
-        kv.delete(&self.vdoc_key(del_id))?;
-        kv.delete(&self.vvec_key(del_id))?;
+        kv.delete(scratch.vdoc_key(del_id))?;
+        kv.delete(scratch.vvec_key(del_id))?;
 
         let dim_usize = meta.dim as usize;
-        let mut scratch = KeyScratch::new(&self.scope);
         let mut nb_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0 + 1);
+        let mut pruned_buf: Vec<u64> = Vec::with_capacity(HNSW_M_MAX0);
+        let mut prune_scratch = HnswPruneScratch::new();
         let mut cache: HashMap<u64, Option<StoredVector>> = HashMap::new();
         let mut top_layer_live_peer: Option<u64> = None;
 
@@ -448,32 +468,37 @@ impl VectorIndex {
 
                 // Reconnect `nb_id` to surviving 1-hop peers so deleting a bridge node never
                 // fragments the graph.
-                let updated = if nb_buf.len() < m_max && live_peers.len() > 1 {
-                    let mut candidate_set = nb_buf.clone();
+                let updated: &[u64] = if nb_buf.len() < m_max && live_peers.len() > 1 {
                     for &peer_id in &live_peers {
-                        if peer_id != nb_id && !candidate_set.contains(&peer_id) {
-                            candidate_set.push(peer_id);
+                        if peer_id != nb_id && !nb_buf.contains(&peer_id) {
+                            nb_buf.push(peer_id);
                         }
                     }
-                    if candidate_set.len() > m_max {
-                        self.prune_neighbors_for_node(
+                    if nb_buf.len() > m_max {
+                        self.prune_neighbors_for_node_into(
                             kv,
                             &mut scratch,
                             &mut cache,
+                            &mut prune_scratch,
                             dim_usize,
                             meta.metric,
                             nb_id,
-                            &candidate_set,
+                            &nb_buf,
                             m_max,
-                        )?
+                            &mut pruned_buf,
+                        )?;
+                        &pruned_buf
                     } else {
-                        candidate_set
+                        &nb_buf
                     }
                 } else {
-                    nb_buf.clone()
+                    &nb_buf
                 };
 
-                kv.put(self.vnode_key(nb_id, lc), encode_neighbors(&updated))?;
+                kv.put(
+                    scratch.vnode_key(nb_id, lc).to_vec(),
+                    encode_neighbors(updated),
+                )?;
             }
         }
 

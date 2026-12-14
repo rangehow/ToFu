@@ -450,7 +450,7 @@ impl Server {
     /// Release process/port budget exactly once on ownership loss.
     fn retire_owned_workers(&self) {
         for (project, manager) in &self.managers {
-            if !manager.worker_running() && !manager.front_door_running() {
+            if !manager.worker_running() {
                 continue;
             }
             let result = manager.stop("supervisor-ownership-lost");

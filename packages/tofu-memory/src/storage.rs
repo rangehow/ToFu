@@ -1,8 +1,9 @@
 //! Pure-Rust storage domain logic, record assembly, eligibility, CRUD transforms,
 //! snapshot serialization/merging, and direct filesystem memory scanning.
 
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -1755,8 +1756,254 @@ pub fn persist_snapshot_file(
     fs_util::atomic_write_text(&path, &payload, Some(0o600), false)
 }
 
-/// Pure-Rust bounded file read + parse for standalone Rust callers (`tofu-engine` / CLI).
-pub fn read_memory_file_native(
+fn project_memory_record_owned(
+    mut memory: Map<String, Value>,
+    record_view: &str,
+) -> Map<String, Value> {
+    if record_view == "complete" {
+        return memory;
+    }
+    let keep_status = !is_active_lesson(&memory);
+    let keep_sensitive = memory.get("sensitive").map(json_truthy).unwrap_or(false);
+    let mut record = Map::with_capacity(MEMORY_RETRIEVAL_RECORD_KEYS.len() + 2);
+    for &key in MEMORY_RETRIEVAL_RECORD_KEYS {
+        if let Some(v) = memory.remove(key) {
+            record.insert(key.to_string(), v);
+        }
+    }
+    if keep_status {
+        if let Some(v) = memory.remove("status") {
+            record.insert("status".into(), v);
+        }
+    }
+    if keep_sensitive {
+        record.insert("sensitive".into(), Value::Bool(true));
+    }
+    record
+}
+
+/// Scan-scoped cache for `PATH`, `env_present`, and binary resolution so directory
+/// scans do not re-read the process environment or re-stat `PATH` on every card.
+struct ScanEnvCache {
+    path_env: Option<String>,
+    env_present: Option<HashSet<String>>,
+    bin_cache: HashMap<String, bool>,
+    platform: &'static str,
+}
+
+impl ScanEnvCache {
+    fn new() -> Self {
+        Self {
+            path_env: None,
+            env_present: None,
+            bin_cache: HashMap::new(),
+            platform: current_python_platform(),
+        }
+    }
+
+    fn has_binary(&mut self, binary: &str) -> bool {
+        if let Some(&cached) = self.bin_cache.get(binary) {
+            return cached;
+        }
+        let path_env = self
+            .path_env
+            .get_or_insert_with(|| std::env::var("PATH").unwrap_or_default());
+        let found = which_on_path(binary, path_env);
+        self.bin_cache.insert(binary.to_owned(), found);
+        found
+    }
+
+    fn has_env(&mut self, var: &str) -> bool {
+        let env_present = self.env_present.get_or_insert_with(|| {
+            std::env::vars()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, _)| k)
+                .collect()
+        });
+        env_present.contains(var)
+    }
+
+    fn check_eligible(&mut self, mem: &Map<String, Value>) -> (bool, Vec<String>) {
+        if record_is_requirement_free(mem) {
+            return (true, Vec::new());
+        }
+        let mut reasons = Vec::new();
+        for binary in coerce_str_list(mem.get("requires_bins")) {
+            if !self.has_binary(&binary) {
+                reasons.push(format!("binary `{binary}` not found on PATH"));
+            }
+        }
+        let any_bins = coerce_str_list(mem.get("requires_any_bins"));
+        if !any_bins.is_empty() && !any_bins.iter().any(|b| self.has_binary(b)) {
+            reasons.push(format!("none of `{}` found on PATH", any_bins.join("`/`")));
+        }
+        for var in coerce_str_list(mem.get("requires_env")) {
+            if !self.has_env(&var) {
+                reasons.push(format!("env var `{var}` not set"));
+            }
+        }
+        let required_os = coerce_str_list(mem.get("requires_os"));
+        if !required_os.is_empty() && !required_os.iter().any(|o| o == self.platform) {
+            let repr_list: Vec<String> = required_os
+                .iter()
+                .map(|o| crate::contracts::py_repr_str(o))
+                .collect();
+            reasons.push(format!(
+                "requires OS in [{}]; current={}",
+                repr_list.join(", "),
+                self.platform
+            ));
+        }
+        (reasons.is_empty(), reasons)
+    }
+}
+
+/// Append a single line (including trailing `\n` if present) into `out`, stopping at
+/// `max_chars` complete UTF-8 code points so an unbounded line never forces a full-file read.
+fn append_line_up_to_chars(
+    reader: &mut BufReader<File>,
+    max_chars: usize,
+    out: &mut Vec<u8>,
+) -> Option<usize> {
+    let mut chars_seen = 0usize;
+    loop {
+        let available = reader.fill_buf().ok()?;
+        if available.is_empty() {
+            break;
+        }
+        let mut consumed = 0usize;
+        let mut done = false;
+        for &b in available {
+            let is_lead = (b & 0xC0) != 0x80;
+            if is_lead && chars_seen >= max_chars {
+                done = true;
+                break;
+            }
+            if is_lead {
+                chars_seen += 1;
+            }
+            consumed += 1;
+            if b == b'\n' {
+                done = true;
+                break;
+            }
+        }
+        out.extend_from_slice(&available[..consumed]);
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    Some(chars_seen)
+}
+
+/// Append up to `max_chars` complete UTF-8 code points across newlines into `out`.
+fn append_up_to_chars(
+    reader: &mut BufReader<File>,
+    max_chars: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if max_chars == 0 {
+        return Some(());
+    }
+    let mut chars_seen = 0usize;
+    loop {
+        let available = reader.fill_buf().ok()?;
+        if available.is_empty() {
+            break;
+        }
+        let mut consumed = 0usize;
+        let mut done = false;
+        for &b in available {
+            let is_lead = (b & 0xC0) != 0x80;
+            if is_lead && chars_seen >= max_chars {
+                done = true;
+                break;
+            }
+            if is_lead {
+                chars_seen += 1;
+            }
+            consumed += 1;
+        }
+        out.extend_from_slice(&available[..consumed]);
+        reader.consume(consumed);
+        if done {
+            break;
+        }
+    }
+    Some(())
+}
+
+/// Stream only the frontmatter envelope (and optional bounded body prefix) from disk
+/// so `!include_body` scans never read markdown bodies.
+fn read_bounded_memory_source(
+    filepath: &Path,
+    include_body: bool,
+    body_char_limit: Option<usize>,
+) -> Option<String> {
+    if include_body && body_char_limit.is_none() {
+        return fs::read_to_string(filepath).ok();
+    }
+    let file = File::open(filepath).ok()?;
+    let mut reader = BufReader::new(file);
+    let limit = body_char_limit.unwrap_or(0);
+    let first_budget = if include_body {
+        MEMORY_FRONTMATTER_READ_MAX_CHARS.min(limit.max(4))
+    } else {
+        MEMORY_FRONTMATTER_READ_MAX_CHARS
+    };
+    let first_cap = if include_body {
+        first_budget.max(limit).saturating_add(1)
+    } else {
+        first_budget.saturating_add(1)
+    };
+    let mut buf = Vec::new();
+    let first_chars = append_line_up_to_chars(&mut reader, first_cap, &mut buf)?;
+    let first_str = std::str::from_utf8(&buf).ok()?;
+    if first_chars > first_budget {
+        if include_body {
+            return Some(first_str.chars().take(limit).collect());
+        }
+        if first_str.starts_with("---") {
+            return None;
+        }
+        return Some(String::new());
+    }
+    if first_str.trim() != "---" {
+        if !include_body {
+            return Some(String::new());
+        }
+        if first_chars >= limit {
+            return Some(first_str.chars().take(limit).collect());
+        }
+        append_up_to_chars(&mut reader, limit - first_chars, &mut buf)?;
+        return String::from_utf8(buf).ok();
+    }
+
+    let mut retained = first_chars;
+    loop {
+        let remaining_fm = MEMORY_FRONTMATTER_READ_MAX_CHARS.saturating_sub(retained);
+        let line_start = buf.len();
+        let count = append_line_up_to_chars(&mut reader, remaining_fm.saturating_add(1), &mut buf)?;
+        if buf.len() == line_start {
+            return Some(String::new());
+        }
+        if retained + count > MEMORY_FRONTMATTER_READ_MAX_CHARS {
+            return None;
+        }
+        retained += count;
+        let line_str = std::str::from_utf8(&buf[line_start..]).ok()?;
+        if line_str.trim() == "---" {
+            if include_body && limit > 0 {
+                append_up_to_chars(&mut reader, limit, &mut buf)?;
+            }
+            return String::from_utf8(buf).ok();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_memory_file_native_with_env(
     filepath: &Path,
     scope: &str,
     package_dir: Option<&Path>,
@@ -1764,14 +2011,10 @@ pub fn read_memory_file_native(
     include_body: bool,
     body_char_limit: Option<usize>,
     record_view: &str,
+    env_cache: &mut ScanEnvCache,
 ) -> Option<Map<String, Value>> {
     validate_memory_record_view(record_view, include_body).ok()?;
-    let raw = fs::read_to_string(filepath).ok()?;
-    let text = if include_body && body_char_limit.is_none() {
-        raw
-    } else {
-        slice_bounded_memory_source(&raw, include_body, body_char_limit)?
-    };
+    let text = read_bounded_memory_source(filepath, include_body, body_char_limit)?;
     let (meta, body) = parse_frontmatter(&text);
     let mut catalog_id = String::new();
     let mut origin: Option<Map<String, Value>> = None;
@@ -1825,68 +2068,36 @@ pub fn read_memory_file_native(
         origin.as_ref(),
         sidecar_allow_implicit,
     );
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    let env_present: HashSet<String> = std::env::vars()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, _)| k)
-        .collect();
-    let (eligible, reasons) =
-        check_memory_eligible(&mem, &path_env, &env_present, current_python_platform());
+    let (eligible, reasons) = env_cache.check_eligible(&mem);
     mem.insert("eligible".into(), Value::Bool(eligible));
     mem.insert(
         "ineligible_reasons".into(),
         Value::Array(reasons.into_iter().map(Value::String).collect()),
     );
-    Some(project_memory_record(&mem, record_view))
+    Some(project_memory_record_owned(mem, record_view))
 }
 
-fn slice_bounded_memory_source(
-    raw: &str,
+/// Pure-Rust bounded file read + parse for standalone Rust callers (`tofu-engine` / CLI).
+pub fn read_memory_file_native(
+    filepath: &Path,
+    scope: &str,
+    package_dir: Option<&Path>,
+    memory_id_override: Option<&str>,
     include_body: bool,
     body_char_limit: Option<usize>,
-) -> Option<String> {
-    let limit = body_char_limit.unwrap_or(0);
-    let mut lines = raw.split_inclusive('\n');
-    let first = lines.next().unwrap_or("");
-    let first_budget = if include_body {
-        MEMORY_FRONTMATTER_READ_MAX_CHARS.min(limit.max(4))
-    } else {
-        MEMORY_FRONTMATTER_READ_MAX_CHARS
-    };
-    if first.chars().count() > first_budget {
-        if include_body {
-            return Some(first.chars().take(limit).collect());
-        }
-        if first.starts_with("---") {
-            return None;
-        }
-        return Some(String::new());
-    }
-    if first.trim() != "---" {
-        if !include_body {
-            return Some(String::new());
-        }
-        return Some(raw.chars().take(limit).collect());
-    }
-    let mut retained = first.chars().count();
-    let mut byte_end = first.len();
-    for line in lines {
-        let count = line.chars().count();
-        if retained + count > MEMORY_FRONTMATTER_READ_MAX_CHARS {
-            return None;
-        }
-        retained += count;
-        byte_end += line.len();
-        if line.trim() == "---" {
-            let env = &raw[..byte_end];
-            if !include_body {
-                return Some(env.to_string());
-            }
-            let body_prefix: String = raw[byte_end..].chars().take(limit).collect();
-            return Some(format!("{env}{body_prefix}"));
-        }
-    }
-    Some(String::new())
+    record_view: &str,
+) -> Option<Map<String, Value>> {
+    let mut env_cache = ScanEnvCache::new();
+    read_memory_file_native_with_env(
+        filepath,
+        scope,
+        package_dir,
+        memory_id_override,
+        include_body,
+        body_char_limit,
+        record_view,
+        &mut env_cache,
+    )
 }
 
 /// Pure-Rust directory scanner for standalone Rust callers (`tofu-engine` / CLI).
@@ -1896,41 +2107,47 @@ pub fn scan_memory_dir_native(
     include_body: bool,
     record_view: &str,
 ) -> Vec<Map<String, Value>> {
+    if validate_memory_record_view(record_view, include_body).is_err() {
+        return Vec::new();
+    }
     let Ok(read_dir) = fs::read_dir(dirpath) else {
         return Vec::new();
     };
-    let mut entries: Vec<(String, PathBuf)> = read_dir
+    let mut entries: Vec<(String, PathBuf, fs::FileType)> = read_dir
         .filter_map(Result::ok)
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
             if name.starts_with('.') {
                 return None;
             }
-            Some((name, e.path()))
+            let file_type = e.file_type().ok()?;
+            Some((name, e.path(), file_type))
         })
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut env_cache = ScanEnvCache::new();
     let mut flat_records = Vec::new();
     let mut pkg_candidates = Vec::new();
-    for (name, path) in entries {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if name.ends_with(".md") && meta.file_type().is_file() {
-            if let Some(rec) =
-                read_memory_file_native(&path, scope, None, None, include_body, None, record_view)
-            {
+    for (name, path, file_type) in entries {
+        if name.ends_with(".md") && file_type.is_file() {
+            if let Some(rec) = read_memory_file_native_with_env(
+                &path,
+                scope,
+                None,
+                None,
+                include_body,
+                None,
+                record_view,
+                &mut env_cache,
+            ) {
                 flat_records.push(rec);
             }
-        } else {
-            pkg_candidates.push((name, path, meta));
+        } else if file_type.is_dir() {
+            pkg_candidates.push((name, path));
         }
     }
-    for (name, path, meta) in pkg_candidates {
-        if !meta.file_type().is_dir() {
-            continue;
-        }
+    for (name, path) in pkg_candidates {
         if scope == "project" && name == "global" {
             continue;
         }
@@ -1939,7 +2156,7 @@ pub fn scan_memory_dir_native(
             .map(|m| m.file_type().is_file())
             .unwrap_or(false)
         {
-            if let Some(rec) = read_memory_file_native(
+            if let Some(rec) = read_memory_file_native_with_env(
                 &skill_md,
                 scope,
                 Some(&path),
@@ -1947,6 +2164,7 @@ pub fn scan_memory_dir_native(
                 include_body,
                 None,
                 record_view,
+                &mut env_cache,
             ) {
                 flat_records.push(rec);
             }
@@ -2384,6 +2602,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(truncated["body"], "Always ru");
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_scan_memory_dir_retrieval() {
+        use std::time::Instant;
+
+        let tmp = TempDirGuard::new("bench-scan-500");
+        let dir = tmp.0.join("memories");
+        fs::create_dir_all(&dir).unwrap();
+        let body_padding = "This is detailed procedural guidance for engineering workflows and verification steps.\n".repeat(95);
+        for i in 0..500usize {
+            let extra = if i % 10 == 0 {
+                "requires_bins:\n  - sh\nrequires_env:\n  - PATH\n"
+            } else {
+                ""
+            };
+            let content = format!(
+                "---\nname: Memory Card {i}\ndescription: Retrieval description for card number {i} covering domain {d}\nenabled: true\ntags:\n  - rust\n  - perf\n{extra}---\n\n# Card {i}\n{body_padding}",
+                d = i % 17,
+            );
+            fs::write(dir.join(format!("card_{i:04}.md")), content).unwrap();
+        }
+
+        // Warm once to avoid cold page-cache skew.
+        let warm = scan_memory_dir_native(&dir, "project", false, "retrieval");
+        assert_eq!(warm.len(), 500);
+
+        let iters = 10usize;
+        let start = Instant::now();
+        let mut total_eligible = 0usize;
+        for _ in 0..iters {
+            let records = scan_memory_dir_native(&dir, "project", false, "retrieval");
+            assert_eq!(records.len(), 500);
+            total_eligible += records
+                .iter()
+                .filter(|r| r.get("eligible") == Some(&Value::Bool(true)))
+                .count();
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "[BENCH] tofu-memory::scan_memory_dir_native (500 x ~8KB md, include_body=false, retrieval): {:.2} ms/scan (eligible_total={})",
+            elapsed_ms, total_eligible
+        );
     }
 
     #[test]

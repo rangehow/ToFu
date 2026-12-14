@@ -290,8 +290,8 @@ pub(super) fn decode_sq8_params(bytes: &[u8]) -> Result<Sq8Params, IndexError> {
     })
 }
 
-pub(super) fn decode_fp32_slice(bytes: &[u8], expected_dim: usize) -> Result<Vec<f32>, IndexError> {
-    let mut values = Vec::with_capacity(expected_dim);
+pub(crate) fn decode_fp32_slice_into(bytes: &[u8], out: &mut Vec<f32>) -> Result<(), IndexError> {
+    out.reserve(bytes.len() / 4);
     for chunk in bytes.chunks_exact(4) {
         let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if !v.is_finite() {
@@ -299,9 +299,94 @@ pub(super) fn decode_fp32_slice(bytes: &[u8], expected_dim: usize) -> Result<Vec
                 "corrupted non-finite f32 in stored vector".to_string(),
             ));
         }
-        values.push(v);
+        out.push(v);
     }
+    Ok(())
+}
+
+pub(super) fn decode_fp32_slice(bytes: &[u8], expected_dim: usize) -> Result<Vec<f32>, IndexError> {
+    let mut values = Vec::with_capacity(expected_dim);
+    decode_fp32_slice_into(bytes, &mut values)?;
     Ok(values)
+}
+
+/// Zero-copy parsed view over a raw `vvec` binary payload, enabling streaming
+/// direct-to-slab decoding without per-vector intermediate allocations.
+pub(crate) enum DecodedRawVvec<'a> {
+    Fp32 {
+        norm: f32,
+        raw_f32: &'a [u8],
+    },
+    Sq8 {
+        params: Sq8Params,
+        codes: &'a [u8],
+    },
+    Sq8WithFp32 {
+        params: Sq8Params,
+        raw_f32: &'a [u8],
+    },
+}
+
+pub(crate) fn parse_raw_vvec_header(
+    bytes: &[u8],
+    expected_dim: usize,
+) -> Result<DecodedRawVvec<'_>, IndexError> {
+    let fp32_payload_bytes = expected_dim
+        .checked_mul(4)
+        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
+    let legacy_len = 4usize
+        .checked_add(fp32_payload_bytes)
+        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
+    let tagged_fp32_len = 5usize
+        .checked_add(fp32_payload_bytes)
+        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
+    let sq8_len = 14usize
+        .checked_add(expected_dim)
+        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
+    let sq8_rerank_len = sq8_len
+        .checked_add(fp32_payload_bytes)
+        .ok_or_else(|| IndexError::Codec("vector byte length overflow".to_string()))?;
+
+    let len = bytes.len();
+    if len == legacy_len {
+        let norm = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if !norm.is_finite() || norm < 0.0 {
+            return Err(IndexError::Codec("corrupted cached L2 norm".to_string()));
+        }
+        return Ok(DecodedRawVvec::Fp32 {
+            norm,
+            raw_f32: &bytes[4..],
+        });
+    }
+    if len == tagged_fp32_len && bytes[0] == VEC_TAG_FP32 {
+        let norm = f32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        if !norm.is_finite() || norm < 0.0 {
+            return Err(IndexError::Codec("corrupted cached L2 norm".to_string()));
+        }
+        return Ok(DecodedRawVvec::Fp32 {
+            norm,
+            raw_f32: &bytes[5..],
+        });
+    }
+    if len == sq8_len && bytes[0] == VEC_TAG_SQ8 && bytes[1] == 0x00 {
+        let params = decode_sq8_params(&bytes[2..14])?;
+        return Ok(DecodedRawVvec::Sq8 {
+            params,
+            codes: &bytes[14..],
+        });
+    }
+    if len == sq8_rerank_len && bytes[0] == VEC_TAG_SQ8_RERANK && bytes[1] == 0x00 {
+        let params = decode_sq8_params(&bytes[2..14])?;
+        return Ok(DecodedRawVvec::Sq8WithFp32 {
+            params,
+            raw_f32: &bytes[14 + expected_dim..],
+        });
+    }
+
+    Err(IndexError::Codec(format!(
+        "invalid {expected_dim}-dim vector payload (len={len}, tag={:#04x})",
+        bytes.first().copied().unwrap_or(0)
+    )))
 }
 
 /// Decodes any self-describing (`0x01`/`0x02`/`0x03`) or legacy untagged FP32 vector payload.

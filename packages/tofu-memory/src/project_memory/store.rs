@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -303,6 +303,32 @@ impl ProjectMemoryStore {
         None
     }
 
+    pub(crate) fn scan_active_item_ids_unlocked(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for kind in MemoryKind::all() {
+            let dir = self.memory_root.join(kind.subdir());
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if name.len() > 3 && name[name.len() - 3..].eq_ignore_ascii_case(".md") {
+                    ids.insert(name[..name.len() - 3].to_owned());
+                }
+            }
+        }
+        ids
+    }
+
     pub(super) fn scan_active_dir_items_unlocked(
         &self,
     ) -> Result<Vec<ProjectMemoryItem>, ProjectMemoryError> {
@@ -314,12 +340,12 @@ impl ProjectMemoryStore {
             };
             let mut paths: Vec<PathBuf> = entries
                 .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.is_file()
-                        && p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
                 })
                 .collect();
             paths.sort();
@@ -336,13 +362,7 @@ impl ProjectMemoryStore {
                 items.push(parse_memory_card_markdown(stem, kind, &raw));
             }
         }
-        items.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.trust.cmp(&b.trust))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_active_items(&mut items);
         Ok(items)
     }
 
@@ -500,24 +520,53 @@ impl ProjectMemoryStore {
     pub(crate) fn rebuild_index_and_manifest_unlocked(
         &self,
     ) -> Result<ProjectMemoryManifest, ProjectMemoryError> {
-        let items = self.scan_active_dir_items_unlocked()?;
+        let mut items = self.scan_active_dir_items_unlocked()?;
         let state = self.read_state_unlocked()?;
-        let rules = self.read_rules_unlocked()?;
+        let mut rules = self.read_rules_unlocked()?;
         let tombstones = self.read_tombstones_unlocked()?;
         let mut manifest = self
             .read_manifest_unlocked()?
             .ok_or_else(|| ProjectMemoryError::Io("manifest missing during rebuild".into()))?;
-        let digest = compute_tree_digest(&state, &rules, &items, &tombstones);
-        let index_md = render_index_markdown(&manifest, &state, &rules, &items);
-        atomic_write_text(&self.index_path(), &index_md, None, true)
-            .map_err(ProjectMemoryError::Io)?;
-        if manifest.content_digest != digest {
+        self.rebuild_index_and_manifest_from_parts_unlocked(
+            &mut manifest,
+            &state,
+            &mut rules,
+            &mut items,
+            &tombstones,
+            true,
+            false,
+        )?;
+        Ok(manifest)
+    }
+
+    pub(crate) fn rebuild_index_and_manifest_from_parts_unlocked(
+        &self,
+        manifest: &mut ProjectMemoryManifest,
+        state: &ProjectStateDoc,
+        rules: &mut [RuleEntry],
+        items: &mut [ProjectMemoryItem],
+        tombstones: &[TombstoneEntry],
+        write_index: bool,
+        force_write_manifest: bool,
+    ) -> Result<(), ProjectMemoryError> {
+        sort_active_items(items);
+        rules.sort_by(|a, b| a.key.cmp(&b.key));
+        let digest = compute_tree_digest(state, rules, items, tombstones);
+        let digest_changed = manifest.content_digest != digest;
+        if write_index || digest_changed {
+            let index_md = render_index_markdown(manifest, state, rules, items);
+            atomic_write_text(&self.index_path(), &index_md, None, true)
+                .map_err(ProjectMemoryError::Io)?;
+        }
+        if digest_changed {
             manifest.content_digest = digest;
             manifest.revision = manifest.revision.saturating_add(1);
             manifest.updated_at = now_iso_utc();
-            self.write_manifest_unlocked(&manifest)?;
+            self.write_manifest_unlocked(manifest)?;
+        } else if force_write_manifest {
+            self.write_manifest_unlocked(manifest)?;
         }
-        Ok(manifest)
+        Ok(())
     }
 
     /// Update structured sections of `STATE.md` (with revision CAS and secret scan).
@@ -539,45 +588,7 @@ impl ProjectMemoryStore {
     ) -> Result<ProjectStateDoc, ProjectMemoryError> {
         self.ensure_initialized_locked(None)?;
         let mut state = self.read_state_unlocked()?;
-        if let Some(expected) = req.expected_revision {
-            if state.revision != expected {
-                return Err(ProjectMemoryError::Conflict(format!(
-                    "STATE.md revision conflict: expected {expected}, actual {}",
-                    state.revision
-                )));
-            }
-        }
-        if let Some(obj) = req.objective {
-            state.objective = obj.trim().chars().take(4000).collect();
-        }
-        if let Some(items) = req.active_focus {
-            state.active_focus = clean_state_lines(items);
-        }
-        if let Some(items) = req.open_threads {
-            state.open_threads = clean_state_lines(items);
-        }
-        if let Some(items) = req.blockers {
-            state.blockers = clean_state_lines(items);
-        }
-        if let Some(items) = req.recent_milestones {
-            state.recent_milestones = clean_state_lines(items);
-        }
-        if let Some(snap) = req.compaction_snapshot {
-            state.compaction_snapshot = snap.trim().chars().take(4000).collect();
-        }
-
-        check_no_secrets(&[
-            ("objective", state.objective.clone()),
-            ("active_focus", state.active_focus.join("\n")),
-            ("open_threads", state.open_threads.join("\n")),
-            ("blockers", state.blockers.join("\n")),
-            ("recent_milestones", state.recent_milestones.join("\n")),
-            ("compaction_snapshot", state.compaction_snapshot.clone()),
-        ])?;
-
-        state.revision = state.revision.saturating_add(1);
-        state.updated_at = now_iso_utc();
-        state.updated_by = actor;
+        apply_state_update_in_memory(&mut state, req, actor)?;
         self.write_state_unlocked(&state)?;
         self.rebuild_index_and_manifest_unlocked()?;
         Ok(state)
@@ -604,80 +615,15 @@ impl ProjectMemoryStore {
         actor: ActorClass,
         source_conversation_id: Option<&str>,
     ) -> Result<Vec<RuleEntry>, ProjectMemoryError> {
-        let valid_key = validate_rule_key(key)?;
+        let _ = validate_rule_key(key)?;
         self.ensure_initialized_locked(None)?;
         let mut rules = self.read_rules_unlocked()?;
-        let existing_idx = rules.iter().position(|r| r.key == valid_key);
-
-        if let Some(idx) = existing_idx {
-            if rules[idx].owner_locked && !actor.is_owner() {
-                return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
-                    "rule {valid_key:?} is owner-locked and cannot be modified by {}",
-                    actor.as_str()
-                )));
-            }
+        let changed =
+            apply_rule_mutation_in_memory(&mut rules, key, value, actor, source_conversation_id)?;
+        if changed {
+            self.write_rules_unlocked(&rules)?;
+            self.rebuild_index_and_manifest_unlocked()?;
         }
-
-        match value.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(val_text) => {
-                if val_text.chars().count() > MAX_RULE_VALUE_CHARS {
-                    return Err(ProjectMemoryError::BadRequest(format!(
-                        "rule value exceeds {MAX_RULE_VALUE_CHARS} chars"
-                    )));
-                }
-                check_no_secrets(&[
-                    ("rule_key", valid_key.clone()),
-                    ("rule_value", val_text.to_owned()),
-                ])?;
-                let now = now_iso_utc();
-                let trust = if actor.is_owner() {
-                    TrustClass::OwnerStated
-                } else {
-                    TrustClass::Inferred
-                };
-                let owner_locked = actor.is_owner();
-                if let Some(idx) = existing_idx {
-                    if rules[idx].value == val_text
-                        && rules[idx].owner_locked == owner_locked
-                        && rules[idx].trust == trust
-                    {
-                        return Ok(rules);
-                    }
-                    let rev = rules[idx].revision.saturating_add(1);
-                    rules[idx] = RuleEntry {
-                        key: valid_key,
-                        value: val_text.to_owned(),
-                        trust,
-                        owner_locked,
-                        revision: rev,
-                        updated_by: actor,
-                        updated_at: now,
-                        source_conversation_id: source_conversation_id.map(str::to_owned),
-                    };
-                } else {
-                    rules.push(RuleEntry {
-                        key: valid_key,
-                        value: val_text.to_owned(),
-                        trust,
-                        owner_locked,
-                        revision: 1,
-                        updated_by: actor,
-                        updated_at: now,
-                        source_conversation_id: source_conversation_id.map(str::to_owned),
-                    });
-                }
-            }
-            None => {
-                if let Some(idx) = existing_idx {
-                    rules.remove(idx);
-                } else {
-                    return Ok(rules);
-                }
-            }
-        }
-
-        self.write_rules_unlocked(&rules)?;
-        self.rebuild_index_and_manifest_unlocked()?;
         Ok(rules)
     }
 
@@ -696,5 +642,148 @@ impl ProjectMemoryStore {
         manifest.updated_at = now_iso_utc();
         self.write_manifest_unlocked(&manifest)?;
         Ok(manifest)
+    }
+}
+
+pub(crate) fn sort_active_items(items: &mut [ProjectMemoryItem]) {
+    items.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.trust.cmp(&b.trust))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+pub(crate) fn apply_state_update_in_memory(
+    state: &mut ProjectStateDoc,
+    req: UpdateStateRequest,
+    actor: ActorClass,
+) -> Result<(), ProjectMemoryError> {
+    if let Some(expected) = req.expected_revision {
+        if state.revision != expected {
+            return Err(ProjectMemoryError::Conflict(format!(
+                "STATE.md revision conflict: expected {expected}, actual {}",
+                state.revision
+            )));
+        }
+    }
+    let mut candidate = state.clone();
+    if let Some(obj) = req.objective {
+        candidate.objective = obj.trim().chars().take(4000).collect();
+    }
+    if let Some(items) = req.active_focus {
+        candidate.active_focus = clean_state_lines(items);
+    }
+    if let Some(items) = req.open_threads {
+        candidate.open_threads = clean_state_lines(items);
+    }
+    if let Some(items) = req.blockers {
+        candidate.blockers = clean_state_lines(items);
+    }
+    if let Some(items) = req.recent_milestones {
+        candidate.recent_milestones = clean_state_lines(items);
+    }
+    if let Some(snap) = req.compaction_snapshot {
+        candidate.compaction_snapshot = snap.trim().chars().take(4000).collect();
+    }
+
+    let af = candidate.active_focus.join("\n");
+    let ot = candidate.open_threads.join("\n");
+    let bl = candidate.blockers.join("\n");
+    let rm = candidate.recent_milestones.join("\n");
+    check_no_secrets(&[
+        ("objective", candidate.objective.as_str()),
+        ("active_focus", af.as_str()),
+        ("open_threads", ot.as_str()),
+        ("blockers", bl.as_str()),
+        ("recent_milestones", rm.as_str()),
+        (
+            "compaction_snapshot",
+            candidate.compaction_snapshot.as_str(),
+        ),
+    ])?;
+
+    candidate.revision = candidate.revision.saturating_add(1);
+    candidate.updated_at = now_iso_utc();
+    candidate.updated_by = actor;
+    *state = candidate;
+    Ok(())
+}
+
+pub(crate) fn apply_rule_mutation_in_memory(
+    rules: &mut Vec<RuleEntry>,
+    key: &str,
+    value: Option<&str>,
+    actor: ActorClass,
+    source_conversation_id: Option<&str>,
+) -> Result<bool, ProjectMemoryError> {
+    let valid_key = validate_rule_key(key)?;
+    let existing_idx = rules.iter().position(|r| r.key == valid_key);
+
+    if let Some(idx) = existing_idx {
+        if rules[idx].owner_locked && !actor.is_owner() {
+            return Err(ProjectMemoryError::ForbiddenOwnerLocked(format!(
+                "rule {valid_key:?} is owner-locked and cannot be modified by {}",
+                actor.as_str()
+            )));
+        }
+    }
+
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val_text) => {
+            if val_text.chars().count() > MAX_RULE_VALUE_CHARS {
+                return Err(ProjectMemoryError::BadRequest(format!(
+                    "rule value exceeds {MAX_RULE_VALUE_CHARS} chars"
+                )));
+            }
+            check_no_secrets(&[("rule_key", valid_key.as_str()), ("rule_value", val_text)])?;
+            let now = now_iso_utc();
+            let trust = if actor.is_owner() {
+                TrustClass::OwnerStated
+            } else {
+                TrustClass::Inferred
+            };
+            let owner_locked = actor.is_owner();
+            if let Some(idx) = existing_idx {
+                if rules[idx].value == val_text
+                    && rules[idx].owner_locked == owner_locked
+                    && rules[idx].trust == trust
+                {
+                    return Ok(false);
+                }
+                let rev = rules[idx].revision.saturating_add(1);
+                rules[idx] = RuleEntry {
+                    key: valid_key,
+                    value: val_text.to_owned(),
+                    trust,
+                    owner_locked,
+                    revision: rev,
+                    updated_by: actor,
+                    updated_at: now,
+                    source_conversation_id: source_conversation_id.map(str::to_owned),
+                };
+            } else {
+                rules.push(RuleEntry {
+                    key: valid_key,
+                    value: val_text.to_owned(),
+                    trust,
+                    owner_locked,
+                    revision: 1,
+                    updated_by: actor,
+                    updated_at: now,
+                    source_conversation_id: source_conversation_id.map(str::to_owned),
+                });
+            }
+            Ok(true)
+        }
+        None => {
+            if let Some(idx) = existing_idx {
+                rules.remove(idx);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
     }
 }

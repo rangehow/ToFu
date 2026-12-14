@@ -370,9 +370,10 @@ fn clamp_counter(val: Option<&Value>) -> i64 {
     }
 }
 
-fn load_usage_state(routes: &NativeRoutes) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
-    let path = routes.config_dir().join("usage.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+fn load_usage_state_from_path(
+    path: &std::path::Path,
+) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return BTreeMap::new();
     };
     let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
@@ -451,6 +452,15 @@ fn load_usage_state(routes: &NativeRoutes) -> BTreeMap<String, BTreeMap<String, 
         }
     }
     sanitized
+}
+
+async fn load_usage_state_async(
+    routes: &NativeRoutes,
+) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
+    let path = routes.config_dir().join("usage.json");
+    tokio::task::spawn_blocking(move || load_usage_state_from_path(&path))
+        .await
+        .unwrap_or_default()
 }
 
 fn parse_days(query: Option<&str>, default: i64) -> i64 {
@@ -604,14 +614,15 @@ pub(crate) async fn handle(
         let include_background =
             requested_key.is_empty() || principal.is_some_and(|ctx| ctx.key_id == requested_key);
         let target_key = bounded_label(&target_key, MAX_KEY_ID_CHARS, "_anon");
-        let state = load_usage_state(routes);
         let end = utc_today_day_num();
         let start = end - (days - 1);
-        let background = if include_background {
-            load_background_usage_window(routes, owner_id, start, end).await
-        } else {
-            BackgroundUsageWindow::default()
-        };
+        let (state, background) = tokio::join!(load_usage_state_async(routes), async {
+            if include_background {
+                load_background_usage_window(routes, owner_id, start, end).await
+            } else {
+                BackgroundUsageWindow::default()
+            }
+        });
         let mut out_days = Vec::with_capacity(days as usize);
         let mut total_req: i64 = 0;
         let mut total_tok: i64 = 0;
@@ -674,10 +685,12 @@ pub(crate) async fn handle(
         ));
     }
     let days = parse_days(query, 7);
-    let state = load_usage_state(routes);
     let end = utc_today_day_num();
     let start = end - (days - 1);
-    let background = load_background_usage_window(routes, owner_id, start, end).await;
+    let (state, background) = tokio::join!(
+        load_usage_state_async(routes),
+        load_background_usage_window(routes, owner_id, start, end),
+    );
     let mut daily = Vec::with_capacity(days as usize);
     let mut per_key: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     for d in start..=end {

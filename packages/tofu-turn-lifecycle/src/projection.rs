@@ -1448,45 +1448,149 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delta_text_and_injections_work() {
+    fn delta_text_injections_provenance_and_file_changes_work() {
+        // When _turnVisibleRunTurnIds is set, delta_text_fields preserves previous content & thinking.
+        let (c_vis, t_vis) = delta_text_fields(
+            &json!({"_turnVisibleRunTurnIds": ["r1"], "content": "ignored", "thinking": "ignored"}),
+            &json!({"content": "prev-c", "thinking": "prev-t"}),
+        );
+        assert_eq!(c_vis, json!("prev-c"));
+        assert_eq!(t_vis, json!("prev-t"));
+
         let (c, t) = delta_text_fields(
             &json!({"content": "hi", "thinking": null}),
             &json!({"content": "old", "thinking": "prev"}),
         );
         assert_eq!(c, json!("hi"));
         assert_eq!(t, json!("prev"));
+        assert_eq!(
+            later_turn_preview_from_projection(&json!({"content": "\n  first line\nsecond"})),
+            "first line"
+        );
+        assert_eq!(later_turn_preview_from_projection(&json!({})), "");
 
         let recs = projection_injection_records(
-            &json!([{"round": 1}, {"round": 1}, {"blockId": "custom"}]),
+            &json!([{"round": 1}, {"round": 1}, {"round": -1}, {"blockId": "custom"}, {"blockId": "custom"}]),
             "notes",
         );
         assert_eq!(recs[0]["blockId"], "injection:notes:round-1");
         assert_eq!(recs[1]["blockId"], "injection:notes:round-1~2");
-        assert_eq!(recs[2]["blockId"], "custom");
+        assert_eq!(recs[2]["blockId"], "injection:notes:round-unknown");
+        assert_eq!(recs[3]["blockId"], "custom");
+        assert_eq!(recs[4]["blockId"], "custom~2");
+
+        // projection_provenance merges fields and emits blockId="provenance"; empty returns false.
+        let (changed0, _) = projection_provenance(&json!({}), &json!({}));
+        assert!(!changed0);
+        let (changed1, prov) = projection_provenance(
+            &json!({"_memoryPrefetch": {"count": 2}, "_mcpLoginHint": null}),
+            &json!({"preferencesApplied": ["compact"]}),
+        );
+        assert!(changed1);
+        assert_eq!(prov["blockId"], "provenance");
+        assert_eq!(prov["memoryPrefetch"], json!({"count": 2}));
+        assert_eq!(prov["preferencesApplied"], json!(["compact"]));
+
+        // is_host_file_change, local_undo_available, file_changes_block
+        assert!(is_host_file_change(
+            &json!({"source": "local", "rootPath": "/repo"})
+        ));
+        assert!(!is_host_file_change(
+            &json!({"source": "remote", "rootPath": "/repo"})
+        ));
+        assert!(!is_host_file_change(
+            &json!({"source": "local", "rootPath": "remote:box/repo"})
+        ));
+        assert!(local_undo_available(
+            &json!([{"source": "local", "rootPath": "/repo"}]),
+            false
+        ));
+        assert!(!local_undo_available(
+            &json!([{"source": "local", "rootPath": "/repo"}]),
+            true
+        ));
+        assert!(!local_undo_available(
+            &json!([{"source": "local", "rootPath": "/repo", "undoAvailable": false}]),
+            false
+        ));
+
+        let fc = file_changes_block(
+            "task-1",
+            &json!({
+                "modifiedFiles": 5,
+                "modifiedFilesTruncated": true,
+                "modifiedFileList": [{"source": "local", "rootPath": "/repo", "path": "a.rs"}],
+                "fileChanges": {
+                    "taskId": "task-1",
+                    "files": [{"source": "local", "rootPath": "/repo", "path": "a.rs"}],
+                    "state": "undone",
+                    "commandId": "cmd-9"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(fc["blockId"], "file-changes");
+        assert_eq!(fc["count"], 5);
+        assert_eq!(fc["truncated"], true);
+        assert_eq!(fc["undoAvailable"], false);
+        assert_eq!(fc["state"], "undone");
+        assert_eq!(fc["commandId"], "cmd-9");
     }
 
     #[test]
-    fn steer_merge_protects_settled_state_and_strips_author() {
+    fn steer_merge_and_committed_author_restoration_protect_authority() {
         let prev = json!([
             {"blockId": "s1", "deliveryState": "delivered", "author": {"turnId": "t1"}},
-            {"blockId": "s2", "deliveryState": "pending"}
+            {"blockId": "s2", "deliveryState": "pending"},
+            {"blockId": "s3", "deliveryState": "queued", "author": {"turnId": "t2"}}
         ]);
         let local = json!([
             {"blockId": "s1", "deliveryState": "pending", "author": {"forged": true}},
-            {"blockId": "s2", "deliveryState": "delivered", "author": {"forged": true}}
+            {"blockId": "s2", "deliveryState": "delivered", "author": {"forged": true}},
+            {"blockId": "s3", "deliveryState": "delivered", "author": {"forged": true}}
         ]);
         let merged = merge_user_steer_records(&prev, &local);
         assert_eq!(merged[0]["deliveryState"], "delivered");
         assert_eq!(merged[0]["author"], json!({"turnId": "t1"}));
         assert_eq!(merged[1]["deliveryState"], "delivered");
         assert!(merged[1].get("author").is_none());
+        // Settled -> different settled state (queued -> delivered) is refused.
+        assert_eq!(merged[2]["deliveryState"], "queued");
+
+        let authority = json!({
+            "_userSteerInjects": [
+                {"blockId": "s1", "author": {"turnId": "t1"}}
+            ]
+        });
+        let client_edit = json!({
+            "_userSteerInjects": [
+                {"blockId": "s1", "author": {"forged": true}},
+                {"blockId": "s2", "author": {"forged": true}}
+            ]
+        });
+        let (changed, restored) = projection_with_committed_steer_authors(&client_edit, &authority);
+        assert!(changed);
+        assert_eq!(
+            restored["_userSteerInjects"][0]["author"],
+            json!({"turnId": "t1"})
+        );
+        assert!(restored["_userSteerInjects"][1].get("author").is_none());
+        let (changed_again, _) = projection_with_committed_steer_authors(&restored, &authority);
+        assert!(!changed_again);
     }
 
     #[test]
-    fn batch_progress_merge_handles_out_of_order_failures() {
+    fn batch_progress_trim_frame_overflow_and_validation_work() {
         let rows = json!([{"attemptId": "a1", "taskId": "t1", "toolCallId": "c1", "roundNum": 1, "status": "running"}]);
         let task = json!({"_attemptId": "a1", "id": "t1"});
         let ev1 = json!({"type": "tool_progress", "toolCallId": "c1", "roundNum": 1, "batchTotal": 4, "batchDone": 3, "batchOk": false});
+        assert!(is_batch_item_progress(&ev1));
+        assert!(!task_event_projection_is_progress(&ev1));
+        assert!(task_event_projection_is_progress(&json!({"type": "delta"})));
+        assert!(task_event_projection_is_progress(
+            &json!({"type": "tool_progress"})
+        ));
+
         let r1 = merge_batch_progress(rows.as_array().unwrap(), &json!([]), &task, &ev1);
         assert_eq!(r1[0]["_batchDone"], 3);
         assert_eq!(r1[0]["_batchFailed"], 1);
@@ -1496,5 +1600,313 @@ mod tests {
         assert_eq!(r2[0]["_batchDone"], 3);
         assert_eq!(r2[0]["_batchFailed"], 2);
         assert_eq!(r2[0]["_batchFailedOrdinals"], "[1,3]");
+
+        // Terminal event clears _batchFailedOrdinals while keeping _batchDone/_batchFailed.
+        let r3 = merge_batch_progress(
+            &[
+                json!({"attemptId": "a1", "taskId": "t1", "toolCallId": "c1", "roundNum": 1, "status": "done"}),
+            ],
+            &Value::Array(r2),
+            &task,
+            &json!({"type": "done"}),
+        );
+        assert!(r3[0].get("_batchFailedOrdinals").is_none());
+        assert_eq!(r3[0]["_batchFailed"], 2);
+
+        // trim_tool_round_copy & segments_without_round_mirror
+        let trimmed = trimmed_tool_rounds(&[json!({
+            "status": "done",
+            "_toolResultPublicationClosed": true,
+            "_partialOutput": "partial",
+            "_partialOutputTotalChars": 7,
+            "_partialOutputTruncated": false,
+            "toolName": "grep"
+        })]);
+        assert_eq!(trimmed[0], json!({"status": "done", "toolName": "grep"}));
+        let clean_segs =
+            segments_without_round_mirror(&[json!({"type": "tool_use", "_round": {"x": 1}})]);
+        assert_eq!(clean_segs[0], json!({"type": "tool_use"}));
+
+        // Frame overflow, budget refusal, evidence reference, and projection state validation.
+        assert!(is_frame_overflow_error("storage_payload_too_large", ""));
+        assert!(is_frame_overflow_error(
+            "database_protocol_error",
+            "Frame exceeds the size limit"
+        ));
+        assert!(!is_frame_overflow_error(
+            "database_protocol_error",
+            "syntax error"
+        ));
+        assert!(is_settleable_budget_refusal(
+            "database_resource_exhausted",
+            SETTLEABLE_BUDGET_REFUSAL
+        ));
+        assert!(refused_frame_is_loggable(
+            "database_resource_exhausted",
+            SETTLEABLE_BUDGET_REFUSAL,
+            true,
+            false
+        ));
+        assert!(!refused_frame_is_loggable(
+            "database_resource_exhausted",
+            SETTLEABLE_BUDGET_REFUSAL,
+            true,
+            true
+        ));
+
+        let ev_payload = projection_update_event_payload(
+            &json!("running"),
+            "tool_call",
+            &json!({"big": "payload"}),
+            Some(&json!({"task_id": "t1", "sequence": 7, "event": {"k": 1}})),
+            &["tool_call".to_owned()],
+            &["tool_call".to_owned()],
+            "evidenceRef",
+        );
+        assert_eq!(
+            ev_payload["evidenceRef"],
+            json!({"taskId": "t1", "sequence": 7})
+        );
+        assert!(ev_payload.get("event").is_none());
+
+        let valid_state = json!({
+            "projectionRevision": 2,
+            "projection": {"_userSteerInjects": [{"blockId": "b1"}]},
+            "attemptId": "att-1",
+            "userId": 7,
+            "turnId": "turn-1",
+            "segmentsStable": true
+        });
+        assert!(validate_task_projection_state(
+            &valid_state,
+            "att-1",
+            7,
+            "turn-1"
+        ));
+        assert!(!validate_task_projection_state(
+            &valid_state,
+            "att-2",
+            7,
+            "turn-1"
+        ));
+        assert!(!validate_task_projection_state(
+            &valid_state,
+            "att-1",
+            8,
+            "turn-1"
+        ));
+        assert!(!validate_task_projection_state(
+            &valid_state,
+            "att-1",
+            7,
+            "turn-2"
+        ));
+        assert!(!validate_task_projection_state(
+            &json!({"projectionRevision": -1, "projection": {}}),
+            "att-1",
+            7,
+            ""
+        ));
+
+        let steers = executor_written_steers(
+            &json!({"_attemptId": "att-1", "_turnProjectionState": valid_state}),
+        )
+        .unwrap();
+        assert_eq!(steers.0, 2);
+        assert_eq!(steers.1.len(), 1);
+        assert!(executor_written_steers(
+            &json!({"_attemptId": "att-other", "_turnProjectionState": valid_state})
+        )
+        .is_none());
+
+        let meta = build_projection_state_meta(
+            &json!({"convId": "c1", "_turnId": "t1"}),
+            &json!({"actor": "assistant"}),
+            "att-1",
+            7,
+            4,
+            true,
+        );
+        assert_eq!(meta["conversationId"], "c1");
+        assert_eq!(meta["turnId"], "t1");
+        assert_eq!(meta["projectionRevision"], 4);
+    }
+
+    #[test]
+    fn task_projection_fold_frame_plan_recovery_blocker_context_and_settlement_work() {
+        let task = json!({
+            "id": "t1",
+            "content": "hello",
+            "thinking": "plan",
+            "model": "gpt-5.4",
+            "_memoryPrefetch": {"hit": true},
+            "modifiedFiles": 1,
+            "modifiedFileList": [{"source": "local", "rootPath": "/repo", "path": "a.rs"}],
+            "_bgCommandInjects": [{"blockId": "bg-1", "round": 1}]
+        });
+        let base = task_projection_base_pure(&task, &json!({}), None, false, &[]);
+        assert_eq!(base["content"], "hello");
+        assert_eq!(base["model"], "gpt-5.4");
+        let full = task_projection_tail_pure(
+            &base,
+            &task,
+            &json!({}),
+            Some(&json!({"type": "background_command_inject"})),
+            Some(&json!({"blockId": "bg-1", "status": "done", "round": 1})),
+        );
+        assert_eq!(full["_bgCommandInjects"].as_array().unwrap().len(), 1);
+        assert_eq!(full["_bgCommandInjects"][0]["status"], "done");
+        assert_eq!(full["provenance"]["blockId"], "provenance");
+        assert_eq!(full["fileChanges"]["count"], 1);
+
+        // frame_projection_plan modes: noop (aborted/terminal), batch_patch, slim, full.
+        let batch_ev = json!({"type": "tool_progress", "toolCallId": "c1", "roundNum": 1, "batchTotal": 2, "batchDone": 1});
+        assert_eq!(
+            frame_projection_plan(
+                &json!({"aborted": true}),
+                &json!({}),
+                &batch_ev,
+                true,
+                false
+            )["mode"],
+            "noop"
+        );
+        let running_prev = json!({"toolRounds": [{"attemptId": "a1", "taskId": "t1", "toolCallId": "c1", "roundNum": 1, "status": "running"}]});
+        assert_eq!(
+            frame_projection_plan(
+                &json!({"_attemptId": "a1", "id": "t1"}),
+                &running_prev,
+                &batch_ev,
+                true,
+                false
+            )["mode"],
+            "batch_patch"
+        );
+        // Slim flips to full on first non-empty content transition when circuit is closed.
+        assert_eq!(
+            frame_projection_plan(
+                &json!({"content": "first"}),
+                &json!({"content": ""}),
+                &json!({"type": "delta"}),
+                true,
+                false
+            )["mode"],
+            "full"
+        );
+        assert_eq!(
+            frame_projection_plan(
+                &json!({"content": "next"}),
+                &json!({"content": "first"}),
+                &json!({"type": "delta"}),
+                true,
+                false
+            )["mode"],
+            "slim"
+        );
+
+        // automatic_recovery_blocker covers git_guard, non-automatic policy, protocol_conversion, non-retryable, and retryable None.
+        assert_eq!(
+            automatic_recovery_blocker(&json!({}), Some(&json!({"kind": "git_guard"}))).unwrap()
+                ["kind"],
+            "git_guard"
+        );
+        assert_eq!(
+            automatic_recovery_blocker(
+                &json!({"context": "request-prepare", "detail": "protocol_conversion: bad schema"}),
+                None
+            )
+            .unwrap()["retryPolicy"]["automatic"],
+            false
+        );
+        assert_eq!(
+            automatic_recovery_blocker(
+                &json!({"retryable": false, "code": "task_start_failed"}),
+                None
+            ),
+            None
+        );
+        assert!(automatic_recovery_blocker(
+            &json!({"retryable": false, "code": "bad_request"}),
+            None
+        )
+        .is_some());
+
+        // select_turn_context_indices handles fresh planExecution vs branched lane inheritance.
+        let turns = vec![
+            json!({"turnId": "t0", "laneId": "main", "ordinal": 0}),
+            json!({"turnId": "t1", "laneId": "main", "ordinal": 1}),
+            json!({"turnId": "t2", "laneId": "branch-1", "parentTurnId": "t0", "ordinal": 0}),
+            json!({"turnId": "t3", "laneId": "branch-1", "parentTurnId": "t2", "ordinal": 1}),
+        ];
+        let sel = select_turn_context_indices(&turns, "t3").unwrap();
+        assert_eq!(sel["indices"], json!([0, 2, 3]));
+        assert_eq!(sel["freshContext"], false);
+
+        let fresh_turns = vec![
+            json!({"turnId": "t0", "laneId": "main", "ordinal": 0}),
+            json!({"turnId": "t1", "laneId": "main", "ordinal": 1, "projection": {"planExecution": {"contextMode": "fresh"}, "usageRecovery": {}}}),
+            json!({"turnId": "t2", "laneId": "main", "parentTurnId": "t1", "ordinal": 2}),
+        ];
+        let sel_fresh = select_turn_context_indices(&fresh_turns, "t2").unwrap();
+        assert_eq!(sel_fresh["indices"], json!([1, 2]));
+        assert_eq!(sel_fresh["freshContext"], true);
+        assert_eq!(sel_fresh["hasUsageRecovery"], true);
+
+        // format_later_turn_closure sorts by (createdAt, laneId, ordinal).
+        let closure = format_later_turn_closure(&[
+            json!({"turnId": "tb", "laneId": "main", "ordinal": 2, "createdAt": 200, "actor": "assistant", "projection": {"content": "later"}}),
+            json!({"turnId": "ta", "laneId": "main", "ordinal": 1, "createdAt": 100, "actor": "human", "projection": {"content": "first"}}),
+        ]);
+        assert_eq!(closure["count"], 2);
+        assert_eq!(closure["turnIds"], json!(["ta", "tb"]));
+
+        // settlement_fallback_error & build_settlement_payload with answer_guidance.
+        let fb = settlement_fallback_error(
+            "internal_fence_abort",
+            "",
+            false,
+            "",
+            &Value::Null,
+            &Value::Null,
+            "gpt-5",
+        );
+        assert_eq!(fb["kind"], "storage_fence");
+        let settlement = build_settlement_payload(
+            "interrupted",
+            "interrupted",
+            "human_guidance",
+            "tool_gap",
+            Some("paused"),
+            Some("tool_calls"),
+            &Value::Null,
+            false,
+            true,
+            true,
+            1,
+            Some(0),
+            Some("missing_tool_result"),
+            &json!({"toolName": "ask_human", "status": "awaiting_human", "guidanceId": "g-1", "toolCallId": "tc-1", "guidanceQuestion": "Proceed?"}),
+            Some(1),
+            Some(&json!([0])),
+            &json!(["a0"]),
+            "t-next",
+            "att-next",
+        );
+        let ops: Vec<&str> = settlement["resumeOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["operation"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                "continue",
+                "checkpoint_resume",
+                "answer_guidance",
+                "regenerate"
+            ]
+        );
+        assert_eq!(settlement["continuation"]["attemptId"], "att-next");
     }
 }

@@ -13,22 +13,150 @@ use crate::error::StorageError;
 
 pub use tofu_contracts::legacy_json::{orjson_float, python_float_repr};
 
+const BB: u8 = b'b'; // \x08
+const TT: u8 = b't'; // \x09
+const NN: u8 = b'n'; // \x0A
+const FF: u8 = b'f'; // \x0C
+const RR: u8 = b'r'; // \x0D
+const QU: u8 = b'"'; // \x22
+const BS: u8 = b'\\'; // \x5C
+const UU: u8 = b'u'; // \x00..\x1F except the ones above
+
+// Lookup table of escape sequences matching serde_json / orjson string escaping.
+static ESCAPE: [u8; 256] = [
+    //   1   2   3   4   5   6   7   8   9   A   B   C   D   E   F
+    UU, UU, UU, UU, UU, UU, UU, UU, BB, TT, NN, UU, FF, RR, UU, UU, // 0
+    UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, UU, // 1
+    0, 0, QU, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 2
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 3
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 4
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, BS, 0, 0, 0, // 5
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 6
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 7
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 8
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 9
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // A
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // B
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // C
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // D
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // E
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // F
+];
+
+static DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+#[inline]
 fn write_string(out: &mut Vec<u8>, text: &str) {
-    serde_json::to_writer(&mut *out, text).expect("string serialization cannot fail");
+    out.push(b'"');
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escape = ESCAPE[b as usize];
+        if escape == 0 {
+            continue;
+        }
+        if start < i {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if escape == UU {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
+        } else {
+            out.extend_from_slice(&[b'\\', escape]);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
+}
+
+#[inline]
+fn write_u64(out: &mut Vec<u8>, mut value: u64) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    while value >= 100 {
+        let idx = ((value % 100) as usize) * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[idx];
+        buf[pos + 1] = DEC_DIGITS_LUT[idx + 1];
+    }
+    if value < 10 {
+        pos -= 1;
+        buf[pos] = b'0' + value as u8;
+    } else {
+        let idx = (value as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_DIGITS_LUT[idx];
+        buf[pos + 1] = DEC_DIGITS_LUT[idx + 1];
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+#[inline]
+fn write_i64(out: &mut Vec<u8>, value: i64) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    write_u64(out, value.unsigned_abs());
 }
 
 fn write_number(out: &mut Vec<u8>, number: &Number) {
     if let Some(integer) = number.as_i64() {
-        out.extend_from_slice(integer.to_string().as_bytes());
+        write_i64(out, integer);
     } else if let Some(integer) = number.as_u64() {
-        out.extend_from_slice(integer.to_string().as_bytes());
+        write_u64(out, integer);
     } else {
         let value = number.as_f64().expect("a JSON number is integral or finite");
         out.extend_from_slice(orjson_float(value).as_bytes());
     }
 }
 
-fn write_value(out: &mut Vec<u8>, value: &Value, sort_keys: bool) {
+fn write_map<'a>(
+    out: &mut Vec<u8>,
+    map: &'a Map<String, Value>,
+    sort_keys: bool,
+    sort_buf: &mut Vec<(&'a str, &'a Value)>,
+) {
+    out.push(b'{');
+    if !sort_keys || map.len() <= 1 {
+        for (index, (key, item)) in map.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            write_string(out, key);
+            out.push(b':');
+            write_value(out, item, sort_keys, sort_buf);
+        }
+        out.push(b'}');
+        return;
+    }
+    let base = sort_buf.len();
+    sort_buf.extend(map.iter().map(|(k, v)| (k.as_str(), v)));
+    // Python sorts str keys by code point; UTF-8 byte order agrees.
+    sort_buf[base..].sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    let end = sort_buf.len();
+    for idx in base..end {
+        if idx > base {
+            out.push(b',');
+        }
+        let (key, item) = sort_buf[idx];
+        write_string(out, key);
+        out.push(b':');
+        write_value(out, item, sort_keys, sort_buf);
+    }
+    sort_buf.truncate(base);
+    out.push(b'}');
+}
+
+fn write_value<'a>(out: &mut Vec<u8>, value: &'a Value, sort_keys: bool, sort_buf: &mut Vec<(&'a str, &'a Value)>) {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(true) => out.extend_from_slice(b"true"),
@@ -41,34 +169,19 @@ fn write_value(out: &mut Vec<u8>, value: &Value, sort_keys: bool) {
                 if index > 0 {
                     out.push(b',');
                 }
-                write_value(out, item, sort_keys);
+                write_value(out, item, sort_keys, sort_buf);
             }
             out.push(b']');
         }
-        Value::Object(map) => {
-            out.push(b'{');
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            if sort_keys {
-                // Python sorts str keys by code point; UTF-8 byte order agrees.
-                entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-            }
-            for (index, (key, item)) in entries.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                write_string(out, key);
-                out.push(b':');
-                write_value(out, item, sort_keys);
-            }
-            out.push(b'}');
-        }
+        Value::Object(map) => write_map(out, map, sort_keys, sort_buf),
     }
 }
 
 /// `orjson.dumps(value)`.
 pub fn dumps(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
-    write_value(&mut out, value, false);
+    let mut sort_buf = Vec::new();
+    write_value(&mut out, value, false, &mut sort_buf);
     out
 }
 
@@ -76,7 +189,24 @@ pub fn dumps(value: &Value) -> Vec<u8> {
 /// `packages/tofu-storage-client/src`.
 pub fn dumps_sorted(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
-    write_value(&mut out, value, true);
+    let mut sort_buf = Vec::new();
+    write_value(&mut out, value, true, &mut sort_buf);
+    out
+}
+
+/// `orjson.dumps(map)` without cloning `Map` into a temporary `Value::Object`.
+pub fn dumps_map(map: &Map<String, Value>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut sort_buf = Vec::new();
+    write_map(&mut out, map, false, &mut sort_buf);
+    out
+}
+
+/// `orjson.dumps(map, option=orjson.OPT_SORT_KEYS)` without cloning `Map`.
+pub fn dumps_map_sorted(map: &Map<String, Value>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut sort_buf = Vec::new();
+    write_map(&mut out, map, true, &mut sort_buf);
     out
 }
 
@@ -244,5 +374,67 @@ mod tests {
             "{\"a\":{\"é\":\"\\u0000\\u001f\u{2028}\\\"\\\\/\"},\"b\":1,\"c\":[]}"
         );
         assert_eq!(String::from_utf8(dumps(&value)).unwrap().chars().nth(2), Some('b'));
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_json_dumps_large() {
+        use std::time::Instant;
+
+        let items: Vec<Value> = (0..4000i64)
+            .map(|i| {
+                json!({
+                    "id": format!("item-{i:05}"),
+                    "sequence": i,
+                    "timestamp": 1760000000000i64 + i * 17,
+                    "status": if i % 2 == 0 { "completed" } else { "active" },
+                    "metrics": {"tokens": i * 31, "latencyMs": i % 997, "ratio": 0.75},
+                    "tags": ["rust", "sqlite", "postgres", "perf"],
+                    "summary": format!("Summary text for record {i} describing deterministic storage projection state."),
+                })
+            })
+            .collect();
+        let doc = json!({
+            "version": 1,
+            "ownerUserId": 42,
+            "items": items,
+        });
+
+        let iters = 30usize;
+        let start = Instant::now();
+        let mut raw_len = 0usize;
+        let mut last_raw = Vec::new();
+        for _ in 0..iters {
+            last_raw = dumps(&doc);
+            raw_len += last_raw.len();
+        }
+        let dumps_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let start2 = Instant::now();
+        let mut last_sorted = Vec::new();
+        for _ in 0..iters {
+            last_sorted = dumps_sorted(&doc);
+        }
+        let sorted_ms = start2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let mut h1: u64 = 0xcbf29ce484222325;
+        for &b in &last_raw {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x100000001b3);
+        }
+        let mut h2: u64 = 0xcbf29ce484222325;
+        for &b in &last_sorted {
+            h2 ^= b as u64;
+            h2 = h2.wrapping_mul(0x100000001b3);
+        }
+        eprintln!(
+            "[BENCH] tofu-sql-authority::json::dumps ({}B doc): {:.3} ms/call (fnv64={:016x}); dumps_sorted: {:.3} ms/call (fnv64={:016x}, total={})",
+            last_raw.len(),
+            dumps_ms,
+            h1,
+            sorted_ms,
+            h2,
+            raw_len
+        );
     }
 }

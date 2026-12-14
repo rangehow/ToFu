@@ -8,7 +8,7 @@ use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::{Map, Value};
 use std::{future::Future, pin::Pin};
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     GetTradingProviderMarketHistoryParams as HistoryQuery, TradingProviderMarketHistory,
 };
 use tofu_storage_client::trading_archive::valid_trading_date;
@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(parsed.code, "000001");
         assert_eq!(
             parsed.market,
-            tofu_contracts::generated_api_v1::TradingAssetMarket::SZ
+            tofu_api_contracts::generated_api_v1::TradingAssetMarket::SZ
         );
         for invalid in [
             format!("{valid}&market=fund"),

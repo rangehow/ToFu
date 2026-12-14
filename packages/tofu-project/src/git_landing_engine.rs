@@ -3360,3 +3360,158 @@ pub fn bl_commit_tree_rust(
 pub fn bl_overlap_advice() -> &'static str {
     OVERLAP_ADVICE
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_run(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn generated_integration_families_roots_commands_and_conflicts_classified() {
+        assert_eq!(
+            gi_output_family("frontend/src/i18n/contract.generated.ts"),
+            Some("i18n")
+        );
+        assert_eq!(gi_output_family("packages/tofu-project/src/lib.rs"), None);
+        assert!(gi_vite_graph_path("static/vite"));
+        assert!(gi_vite_graph_path("static/vite/assets/app.js"));
+        assert!(!gi_vite_graph_path("static/vite2/app.js"));
+
+        let affected = gi_affected_families(&[
+            "frontend/src/i18n/locales/en.json".into(),
+            "frontend/src/runtime/sections/chat.js".into(),
+            "frontend/src/styles/application/main.css".into(),
+            "README.md".into(),
+        ]);
+        assert_eq!(affected, vec!["i18n", "runtime", "styles"]);
+
+        let roots = gi_family_roots(&["i18n".into()]).unwrap();
+        assert!(roots.iter().any(|r| r.contains("i18n")), "{roots:?}");
+
+        let bad_fam = gi_family_roots(&["nonexistent_family".into()]).unwrap_err();
+        assert_eq!(
+            bad_fam,
+            ProjectError::Key("unknown generated family: nonexistent_family".into())
+        );
+
+        let check_cmd = gi_command("i18n", true, "python3").unwrap();
+        assert_eq!(check_cmd[0], "node");
+        assert_eq!(check_cmd[2], "--check");
+        let write_cmd = gi_command("i18n", false, "python3").unwrap();
+        assert_eq!(write_cmd[2], "--write");
+        assert!(matches!(
+            gi_command("bogus", true, "python3"),
+            Err(ProjectError::Key(ref m)) if m.contains("bogus")
+        ));
+
+        let classified = gi_classify_conflicts(&[
+            "frontend/src/i18n/contract.generated.ts".into(),
+            "designs/ui/previews/home.png".into(),
+        ])
+        .expect("all paths regenerable or preview");
+        assert_eq!(classified.0, vec!["i18n"]);
+        assert_eq!(classified.1, vec!["designs/ui/previews/home.png"]);
+        assert_eq!(
+            gi_classify_conflicts(&["packages/tofu-project/src/lib.rs".into()]),
+            None
+        );
+
+        let cat = gi_catalog();
+        assert!(cat["GENERATORS"].is_object());
+        assert!(bl_overlap_advice().contains("Uncommitted edits"));
+    }
+
+    #[test]
+    fn bl_resolve_top_fast_forward_and_in_memory_merge_tree_in_temp_repo() {
+        let dir = TempDirGuard::new("landing-engine-unit-").unwrap();
+        let root = dir.path();
+        git_run(root, &["init", "-b", "main"]);
+        git_run(root, &["config", "user.name", "Test"]);
+        git_run(root, &["config", "user.email", "test@example.test"]);
+        fs::write(root.join("base.txt"), "base\n").unwrap();
+        git_run(root, &["add", "base.txt"]);
+        git_run(root, &["commit", "-m", "base"]);
+        let base_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "-b", "feat"]);
+        fs::write(root.join("feat.txt"), "feat\n").unwrap();
+        git_run(root, &["add", "feat.txt"]);
+        git_run(root, &["commit", "-m", "feat"]);
+        let feat_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "main"]);
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let top_s = root.to_str().unwrap();
+
+        let resolved = bl_resolve_top_and_label_rust(Some(top_s), top_s, "feat", &env).unwrap();
+        assert_eq!(resolved["label"], "feat");
+        assert_eq!(resolved["is_branch"], true);
+
+        // main -> feat is fast-forwardable
+        let ff = bl_fast_forward_check_rust(top_s, &base_sha, &feat_sha, "refs/heads/main", &env)
+            .unwrap();
+        assert_eq!(ff["status"], "ff", "{ff}");
+        assert!(ff["tree"].as_str().unwrap().len() == 40);
+
+        // Diverge main with a disjoint change -> not_ff, but clean in-memory merge-tree
+        fs::write(root.join("main.txt"), "main\n").unwrap();
+        git_run(root, &["add", "main.txt"]);
+        git_run(root, &["commit", "-m", "main diverge"]);
+        let main_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        let not_ff =
+            bl_fast_forward_check_rust(top_s, &main_sha, &feat_sha, "refs/heads/main", &env)
+                .unwrap();
+        assert_eq!(not_ff["status"], "not_ff");
+
+        let merged = bl_merge_tree_in_memory_rust(top_s, &main_sha, &feat_sha, &env).unwrap();
+        assert_eq!(merged["status"], "ok", "{merged}");
+        assert!(merged["tree"].as_str().unwrap().len() == 40);
+
+        // Now create a conflicting branch modifying base.txt on both sides -> conflict detected
+        git_run(root, &["checkout", "-b", "conflict-b", &base_sha]);
+        fs::write(root.join("base.txt"), "branch-edit\n").unwrap();
+        git_run(root, &["add", "base.txt"]);
+        git_run(root, &["commit", "-m", "conflict branch"]);
+        let conflict_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        git_run(root, &["checkout", "main"]);
+        fs::write(root.join("base.txt"), "main-edit\n").unwrap();
+        git_run(root, &["add", "base.txt"]);
+        git_run(root, &["commit", "-m", "main edit"]);
+        let main_conflict_sha = git_run(root, &["rev-parse", "HEAD"]);
+
+        let conflicted =
+            bl_merge_tree_in_memory_rust(top_s, &main_conflict_sha, &conflict_sha, &env).unwrap();
+        assert_eq!(conflicted["status"], "refused", "{conflicted}");
+        assert!(
+            conflicted["reason"]
+                .as_str()
+                .unwrap()
+                .contains("conflicts with the current branch"),
+            "{conflicted}"
+        );
+        assert!(
+            conflicted["paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "base.txt"),
+            "{conflicted}"
+        );
+    }
+}

@@ -3,6 +3,10 @@
 import { t } from '../i18n';
 import { resolveBrowserLocalStorage } from '../core/browser-storage';
 import { featureRegistry } from '../feature-registry';
+import { getRuntimeService } from '../runtime/app-runtime.js';
+import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
+import { createDailyEndpoints } from '../api/endpoint-registry/daily';
+import { createOauthEndpoints } from '../api/endpoint-registry/oauth';
 import {
   CODEX_RESET_NOTICE_PUSH_CHANNEL,
   CODEX_RESET_NOTICE_PUSH_TASK_ID,
@@ -72,6 +76,9 @@ function shellHidden(): boolean {
 
 function startSubscriptionResetNotice(): void {
   if (resetNoticeController) return;
+  const apiRoot = getRuntimeService('Api') ?? (window as Window & { Api?: unknown }).Api;
+  attachLazyEndpoints(apiRoot, 'oauth', createOauthEndpoints);
+  attachLazyEndpoints(apiRoot, 'daily', createDailyEndpoints);
   const translate = t as unknown as (
     key: string,
     values?: Record<string, unknown>,

@@ -27,8 +27,6 @@ use crate::write_lease_arbiter::{
     decide_write_isolation, normalize_scope_prefix, scope_sets_intersect, WriteIsolationMode,
 };
 
-pub const MAX_DAG_NODES: usize = 128;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeInputSpec {
@@ -176,11 +174,8 @@ pub fn compile_dag_plan(
     source_directive_id: Option<String>,
     raw_specs: Vec<NodeInputSpec>,
 ) -> Result<BTreeMap<String, DagTaskNode>, String> {
-    if raw_specs.is_empty() || raw_specs.len() > MAX_DAG_NODES {
-        return Err(format!(
-            "DAG must contain 1..={MAX_DAG_NODES} nodes, got {}",
-            raw_specs.len()
-        ));
+    if raw_specs.is_empty() {
+        return Err("DAG must contain at least 1 node, got 0".to_owned());
     }
 
     let mut specs_by_id: BTreeMap<String, NodeInputSpec> = BTreeMap::new();
@@ -1460,5 +1455,21 @@ mod tests {
             compute_spawn_idempotency_key("/repo", 1, "n", 0),
             compute_spawn_idempotency_key("/repo", 1, "n", 1)
         );
+    }
+
+    #[test]
+    fn dag_compilation_imposes_no_arbitrary_node_count_ceiling() {
+        let specs: Vec<NodeInputSpec> = (0..256)
+            .map(|idx| {
+                spec(
+                    &format!("n{idx:03}"),
+                    vec![],
+                    vec![],
+                    vec![&format!("dir_{idx:03}")],
+                )
+            })
+            .collect();
+        let compiled = compile_dag_plan(1, None, specs).unwrap();
+        assert_eq!(compiled.len(), 256);
     }
 }

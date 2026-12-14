@@ -2583,4 +2583,149 @@ mod tests {
         assert_eq!(shlex_quote("hello world"), "'hello world'");
         assert_eq!(shlex_quote("it's"), "'it'\"'\"'s'");
     }
+
+    #[test]
+    fn gom_counts_record_and_gie_index_rules_work_end_to_end() {
+        let counts = gom_parse_object_counts(
+            "count: 120\nsize: 480\nin-pack: 5000\npacks: 3\nsize-pack: 12000\n",
+        );
+        assert_eq!(counts["count"], 120);
+        assert_eq!(counts["packs"], 3);
+        let formatted = gom_format_counts("before", &Value::Object(counts.clone()));
+        assert_eq!(
+            formatted,
+            "before: loose=120 loose_kib=480 packs=3 pack_kib=12000 garbage=0"
+        );
+
+        let dir = crate::tempdir_guard::TempDirGuard::new("gom-rec-").unwrap();
+        let common_str = dir.path().to_str().unwrap();
+        assert_eq!(gom_read_record(common_str), Value::Null);
+        gom_record_pass(
+            common_str,
+            &json!({"count": 0, "packs": 1, "in-pack": 5120}),
+            14,
+            1005.0,
+            1000,
+        )
+        .unwrap();
+        let rec = gom_read_record(common_str);
+        assert_eq!(rec["looseAfter"], 0);
+        assert_eq!(rec["packsAfter"], 1);
+        assert_eq!(rec["expireDays"], 14);
+
+        assert!(gie_observes_index("status", &[]));
+        assert!(gie_observes_index("diff", &["--cached".into()]));
+        assert!(!gie_observes_index("log", &["-n".into(), "5".into()]));
+        assert!(!gie_refreshes_despite_optional_locks("status", &[]));
+        assert!(gie_refreshes_despite_optional_locks("diff", &[]));
+        assert!(gie_refreshes_despite_optional_locks(
+            "describe",
+            &["--dirty".into()]
+        ));
+    }
+
+    #[test]
+    fn delivery_state_transitions_conflict_formatting_and_landing_notices() {
+        assert_eq!(
+            del_turn_outcome(
+                &json!({"attemptId": "a1", "status": "interrupted"}),
+                &json!({"currentAttemptId": "a1", "settlement": {"cause": "server_restart"}}),
+                "retry_after_restart",
+                &["user_abort".into()],
+            ),
+            "retry_after_restart"
+        );
+        assert_eq!(
+            del_turn_outcome(
+                &json!({"attemptId": "a1", "status": "failed"}),
+                &json!({"currentAttemptId": "a1", "settlement": {"cause": "user_abort"}}),
+                "retry_after_restart",
+                &["user_abort".into()],
+            ),
+            "cancelled"
+        );
+        assert_eq!(
+            del_turn_outcome(
+                &json!({"attemptId": "old", "status": "failed"}),
+                &json!({"currentAttemptId": "new"}),
+                "retry_after_restart",
+                &[],
+            ),
+            ""
+        );
+
+        let perm = del_classify_exception("Operation is forbidden by policy", Some("publish"));
+        assert_eq!(perm["state"], "failed");
+        assert_eq!(perm["phase"], "publish");
+        let transient = del_classify_exception("transient lock timeout", None);
+        assert_eq!(transient["state"], "blocked");
+        assert_eq!(transient["phase"], "checkpoint");
+
+        assert_eq!(
+            del_resume_row_plan(
+                &json!({"state": "completed"}),
+                &json!({"state": "delivered"})
+            ),
+            "delivered"
+        );
+        assert_eq!(
+            del_resume_row_plan(
+                &json!({"state": "running"}),
+                &json!({"state": "pending", "phase": "checkpoint"})
+            ),
+            "settle"
+        );
+        assert_eq!(
+            del_resume_row_plan(
+                &json!({"state": "completed"}),
+                &json!({"state": "blocked", "phase": "publish"})
+            ),
+            "deliver"
+        );
+        assert_eq!(
+            del_resume_row_plan(&json!({"state": "completed"}), &json!({"state": "failed"})),
+            "skip"
+        );
+
+        let msg = tdd_format_merge_conflict(
+            &["src/a.rs".into(), "static/app-runtime.js".into()],
+            &json!({"src/a.rs": "both modified"}),
+            &["static/app-runtime.js".into()],
+        );
+        assert!(msg.contains("src/a.rs (both modified)"), "{msg}");
+        assert!(msg.contains("1 generated outputs rebuild"), "{msg}");
+
+        let no_chg = tdd_delivered_without_publication(
+            Some("cp1"),
+            &json!({}),
+            "head1",
+            false,
+            "cp1",
+            false,
+            false,
+        );
+        assert_eq!(no_chg["state"], "delivered");
+        assert_eq!(no_chg["phase"], "no_changes");
+
+        let shared_notice = radar_format_landing_notice(
+            "feat/x",
+            "refs/heads/main",
+            "abcdef1234567890",
+            "Add feature",
+            &["src/lib.rs".into()],
+            true,
+        );
+        assert!(shared_notice.contains("feat/x landed on main (merge abcdef1234"));
+        assert!(shared_notice.contains("shared checkout"));
+
+        let branch_notice = radar_format_landing_notice(
+            "feat/x",
+            "refs/heads/main",
+            "abcdef1234567890",
+            "Add feature",
+            &["src/lib.rs".into()],
+            false,
+        );
+        assert!(branch_notice.contains("Merge main into your branch"));
+    }
 }

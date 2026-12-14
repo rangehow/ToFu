@@ -63,15 +63,16 @@ pub(crate) fn v4_envelope_json(data_json: &str, request_id: &str, server_time_ms
 pub(crate) fn json_bytes_response(
     method: &Method,
     status: StatusCode,
-    bytes: Vec<u8>,
+    bytes: impl Into<Bytes>,
     cache_control: Option<&str>,
     extra_headers: &[(HeaderName, HeaderValue)],
 ) -> Response<BoxBody> {
+    let bytes: Bytes = bytes.into();
     let len = bytes.len();
     let body = if method == Method::HEAD {
         full_body(Bytes::new())
     } else {
-        full_body(Bytes::from(bytes))
+        full_body(bytes)
     };
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -112,8 +113,13 @@ pub(crate) fn sort_json_value(value: &Value) -> Value {
 }
 
 /// Write recursively key-sorted compact UTF-8 JSON directly from `&Value`
-/// without cloning any `Value` or `String` keys.
-fn write_sorted_json_utf8(value: &Value, out: &mut Vec<u8>) {
+/// without cloning any `Value` or `String` keys, reusing a single scratch
+/// stack across nested objects to avoid per-object `Vec` allocations.
+fn write_sorted_json_utf8_with_scratch<'a>(
+    value: &'a Value,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<(&'a str, &'a Value)>,
+) {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(true) => out.extend_from_slice(b"true"),
@@ -130,26 +136,251 @@ fn write_sorted_json_utf8(value: &Value, out: &mut Vec<u8>) {
                 if idx > 0 {
                     out.push(b',');
                 }
-                write_sorted_json_utf8(item, out);
+                write_sorted_json_utf8_with_scratch(item, out, scratch);
             }
             out.push(b']');
         }
         Value::Object(map) => {
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let start = scratch.len();
+            scratch.extend(map.iter().map(|(k, v)| (k.as_str(), v)));
+            scratch[start..].sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let end = scratch.len();
             out.push(b'{');
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
+            for idx in start..end {
+                if idx > start {
                     out.push(b',');
                 }
+                let (k, v) = scratch[idx];
                 let _ = serde_json::to_writer(&mut *out, k);
                 out.push(b':');
-                write_sorted_json_utf8(v, out);
+                write_sorted_json_utf8_with_scratch(v, out, scratch);
             }
             out.push(b'}');
+            scratch.truncate(start);
         }
     }
+}
+
+fn write_sorted_json_utf8(value: &Value, out: &mut Vec<u8>) {
+    let mut scratch = Vec::with_capacity(32);
+    write_sorted_json_utf8_with_scratch(value, out, &mut scratch);
+}
+
+/// Write a JSON string into UTF-8 `out` while simultaneously hashing its
+/// ASCII-escaped (`ensure_ascii=True`) form into `hasher` in a single pass.
+fn write_utf8_and_hash_ascii_str(s: &str, out: &mut Vec<u8>, hasher: &mut Sha256) {
+    if s.is_ascii() {
+        let start = out.len();
+        let _ = serde_json::to_writer(&mut *out, s);
+        hasher.update(&out[start..]);
+        return;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    hasher.update(b"\"");
+    let bytes = s.as_bytes();
+    let mut clean_start = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if (0x20..=0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            idx += 1;
+            continue;
+        }
+        if clean_start < idx {
+            let chunk = &bytes[clean_start..idx];
+            out.extend_from_slice(chunk);
+            hasher.update(chunk);
+        }
+        if b < 0x80 {
+            let esc: &[u8] = match b {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x0c => b"\\f",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                ctrl => {
+                    let buf = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(ctrl >> 4) as usize],
+                        HEX[(ctrl & 0x0f) as usize],
+                    ];
+                    out.extend_from_slice(&buf);
+                    hasher.update(buf);
+                    idx += 1;
+                    clean_start = idx;
+                    continue;
+                }
+            };
+            out.extend_from_slice(esc);
+            hasher.update(esc);
+            idx += 1;
+            clean_start = idx;
+        } else {
+            let ch = s[idx..].chars().next().expect("valid utf-8 boundary");
+            let utf8_len = ch.len_utf8();
+            out.extend_from_slice(&bytes[idx..idx + utf8_len]);
+            let cp = ch as u32;
+            if cp <= 0xffff {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    HEX[((cp >> 12) & 0x0f) as usize],
+                    HEX[((cp >> 8) & 0x0f) as usize],
+                    HEX[((cp >> 4) & 0x0f) as usize],
+                    HEX[(cp & 0x0f) as usize],
+                ];
+                hasher.update(esc);
+            } else {
+                let adj = cp - 0x1_0000;
+                let hi = 0xd800 + (adj >> 10);
+                let lo = 0xdc00 + (adj & 0x3ff);
+                let esc = [
+                    b'\\',
+                    b'u',
+                    HEX[((hi >> 12) & 0x0f) as usize],
+                    HEX[((hi >> 8) & 0x0f) as usize],
+                    HEX[((hi >> 4) & 0x0f) as usize],
+                    HEX[(hi & 0x0f) as usize],
+                    b'\\',
+                    b'u',
+                    HEX[((lo >> 12) & 0x0f) as usize],
+                    HEX[((lo >> 8) & 0x0f) as usize],
+                    HEX[((lo >> 4) & 0x0f) as usize],
+                    HEX[(lo & 0x0f) as usize],
+                ];
+                hasher.update(esc);
+            }
+            idx += utf8_len;
+            clean_start = idx;
+        }
+    }
+    if clean_start < bytes.len() {
+        let chunk = &bytes[clean_start..];
+        out.extend_from_slice(chunk);
+        hasher.update(chunk);
+    }
+    out.push(b'"');
+    hasher.update(b"\"");
+}
+
+/// Single-pass sorted UTF-8 JSON serializer + pre-envelope ASCII SHA-256 hasher.
+/// Sorts every JSON object once (reusing `scratch`) and writes `out` while
+/// hashing the exact pre-envelope ASCII payload (with optional root `"ok":true`).
+fn write_sorted_json_utf8_and_hash_ascii<'a>(
+    value: &'a Value,
+    out: &mut Vec<u8>,
+    hasher: &mut Sha256,
+    inject_root_ok: bool,
+    scratch: &mut Vec<(&'a str, &'a Value)>,
+) {
+    match value {
+        Value::Null => {
+            out.extend_from_slice(b"null");
+            hasher.update(b"null");
+        }
+        Value::Bool(true) => {
+            out.extend_from_slice(b"true");
+            hasher.update(b"true");
+        }
+        Value::Bool(false) => {
+            out.extend_from_slice(b"false");
+            hasher.update(b"false");
+        }
+        Value::Number(num) => {
+            let start = out.len();
+            let _ = serde_json::to_writer(&mut *out, num);
+            hasher.update(&out[start..]);
+        }
+        Value::String(s) => write_utf8_and_hash_ascii_str(s, out, hasher),
+        Value::Array(items) => {
+            out.push(b'[');
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                    hasher.update(b",");
+                }
+                write_sorted_json_utf8_and_hash_ascii(item, out, hasher, false, scratch);
+            }
+            out.push(b']');
+            hasher.update(b"]");
+        }
+        Value::Object(map) => {
+            let start = scratch.len();
+            scratch.extend(map.iter().map(|(k, v)| (k.as_str(), v)));
+            let need_ok = inject_root_ok && !map.contains_key("ok");
+            scratch[start..].sort_unstable_by(|a, b| a.0.cmp(b.0));
+            let end = scratch.len();
+            out.push(b'{');
+            hasher.update(b"{");
+            let mut out_emitted = false;
+            let mut hash_emitted = false;
+            let mut ok_emitted = !need_ok;
+            for idx in start..end {
+                let (k, v) = scratch[idx];
+                if !ok_emitted && k > "ok" {
+                    if hash_emitted {
+                        hasher.update(b",");
+                    }
+                    hasher.update(b"\"ok\":true");
+                    hash_emitted = true;
+                    ok_emitted = true;
+                }
+                if out_emitted {
+                    out.push(b',');
+                }
+                if hash_emitted {
+                    hasher.update(b",");
+                }
+                write_utf8_and_hash_ascii_str(k, out, hasher);
+                out.push(b':');
+                hasher.update(b":");
+                write_sorted_json_utf8_and_hash_ascii(v, out, hasher, false, scratch);
+                out_emitted = true;
+                hash_emitted = true;
+            }
+            if !ok_emitted {
+                if hash_emitted {
+                    hasher.update(b",");
+                }
+                hasher.update(b"\"ok\":true");
+            }
+            out.push(b'}');
+            hasher.update(b"}");
+            scratch.truncate(start);
+        }
+    }
+}
+
+fn encode_v4_envelope_and_etag_ascii(
+    data: &Value,
+    request_id: &str,
+    server_time_ms: i64,
+) -> (Vec<u8>, String) {
+    let rid = if request_id.is_empty() {
+        "unassigned"
+    } else {
+        request_id
+    };
+    let mut out = Vec::with_capacity(256);
+    let mut hasher = Sha256::new();
+    let mut scratch = Vec::with_capacity(32);
+    out.extend_from_slice(b"{\"data\":");
+    write_sorted_json_utf8_and_hash_ascii(data, &mut out, &mut hasher, true, &mut scratch);
+    hasher.update(b"\n");
+    out.extend_from_slice(b",\"meta\":{\"requestId\":");
+    let _ = serde_json::to_writer(&mut out, rid);
+    out.extend_from_slice(b",\"serverTimeMs\":");
+    let _ = write!(&mut out, "{server_time_ms}");
+    out.extend_from_slice(b"}}");
+    let digest = hex::encode(hasher.finalize());
+    (out, digest)
 }
 
 /// Stream a JSON-escaped ASCII string (matching `serde_json` + Python
@@ -380,6 +611,33 @@ pub(crate) fn encode_v4_envelope_bytes(
     build_v4_envelope_bytes(data, request_id, server_time_ms)
 }
 
+/// Single-pass sorted UTF-8 envelope encoding + SHA-256 of the sorted UTF-8
+/// `data` slice (byte-identical to [`sorted_json_sha256_hex`] +
+/// [`encode_v4_envelope_bytes`], in one traversal and one contiguous hash).
+pub(crate) fn encode_v4_envelope_and_utf8_sha256(
+    data: &Value,
+    request_id: &str,
+    server_time_ms: i64,
+) -> (Vec<u8>, String) {
+    let rid = if request_id.is_empty() {
+        "unassigned"
+    } else {
+        request_id
+    };
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"data\":");
+    let data_start = out.len();
+    write_sorted_json_utf8(data, &mut out);
+    let data_end = out.len();
+    let etag = hex::encode(Sha256::digest(&out[data_start..data_end]));
+    out.extend_from_slice(b",\"meta\":{\"requestId\":");
+    let _ = serde_json::to_writer(&mut out, rid);
+    out.extend_from_slice(b",\"serverTimeMs\":");
+    let _ = write!(&mut out, "{server_time_ms}");
+    out.extend_from_slice(b"}}");
+    (out, etag)
+}
+
 /// Build a projected API v4 non-conditional response (mutations `POST`/`PUT`/
 /// `PATCH`/`DELETE` and `201 Created`) matching `packages/tofu-front-rs/host/src/routes/envelopes.rs`:
 /// wraps recursively sorted `data` in `{"data":...,"meta":{"requestId":...,"serverTimeMs":...}}`
@@ -449,41 +707,52 @@ pub(crate) fn v4_conditional_read_response(
     data: &Value,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let mut hasher = Sha256::new();
-    hash_sorted_json_ascii(data, &mut hasher, true);
-    hasher.update(b"\n");
-    let digest = hex::encode(hasher.finalize());
+    let (raw_body, digest) = if headers.contains_key(IF_NONE_MATCH) {
+        // Hash-only fast path so 304 Not Modified avoids envelope allocation.
+        let mut hasher = Sha256::new();
+        hash_sorted_json_ascii(data, &mut hasher, true);
+        hasher.update(b"\n");
+        let digest = hex::encode(hasher.finalize());
+        let tag = &digest[..32];
+        let weak_etag = format!("W/\"{tag}\"");
+        if if_none_match_matches(headers, tag, true) {
+            let mut response = Response::new(full_body(Bytes::new()));
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            if let Ok(value) = HeaderValue::from_str(&weak_etag) {
+                response.headers_mut().insert(ETAG, value);
+            }
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+            response
+                .headers_mut()
+                .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+            return response;
+        }
+        (
+            build_v4_envelope_bytes(data, request_id, now_millis()),
+            digest,
+        )
+    } else {
+        // Single-pass sorted UTF-8 body + ASCII pre-envelope ETag digest.
+        encode_v4_envelope_and_etag_ascii(data, request_id, now_millis())
+    };
     let tag = &digest[..32];
     let weak_etag = format!("W/\"{tag}\"");
-    if if_none_match_matches(headers, tag, true) {
-        let mut response = Response::new(full_body(Bytes::new()));
-        *response.status_mut() = StatusCode::NOT_MODIFIED;
-        if let Ok(value) = HeaderValue::from_str(&weak_etag) {
-            response.headers_mut().insert(ETAG, value);
-        }
-        response
-            .headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
-        response
-            .headers_mut()
-            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-        return response;
-    }
-    let raw_body = build_v4_envelope_bytes(data, request_id, now_millis());
     let mut extra = Vec::with_capacity(3);
     if let Ok(value) = HeaderValue::from_str(&weak_etag) {
         extra.push((ETAG, value));
     }
     extra.push((VARY, HeaderValue::from_static("Accept-Encoding")));
-    let body = if accepts_gzip(headers) {
+    let body: Bytes = if accepts_gzip(headers) {
         if let Some(gz) = gzip_if_smaller(&raw_body) {
             extra.push((CONTENT_ENCODING, HeaderValue::from_static("gzip")));
-            gz.to_vec()
+            gz
         } else {
-            raw_body
+            Bytes::from(raw_body)
         }
     } else {
-        raw_body
+        Bytes::from(raw_body)
     };
     json_bytes_response(
         method,
@@ -1355,6 +1624,18 @@ mod tests {
             legacy_hasher.update(b"\n");
             let legacy_hex = hex::encode(legacy_hasher.finalize());
             assert_eq!(fast_hex, legacy_hex);
+
+            // 2b. Single-pass envelope + ASCII ETag matches two-pass byte-for-byte.
+            let (sp_env, sp_ascii_hex) =
+                encode_v4_envelope_and_etag_ascii(&sample, "req-sp", 12345);
+            assert_eq!(sp_ascii_hex, legacy_hex);
+            assert_eq!(sp_env, build_v4_envelope_bytes(&sample, "req-sp", 12345));
+
+            // 2c. Single-pass envelope + UTF-8 SHA-256 matches two-pass byte-for-byte.
+            let (sp_utf8_env, sp_utf8_hex) =
+                encode_v4_envelope_and_utf8_sha256(&sample, "req-sp", 12345);
+            assert_eq!(sp_utf8_hex, sorted_json_sha256_hex(&sample));
+            assert_eq!(sp_utf8_env, sp_env);
         }
 
         // 3. Large conditional read negotiates gzip and preserves identical weak ETag for instant 304.

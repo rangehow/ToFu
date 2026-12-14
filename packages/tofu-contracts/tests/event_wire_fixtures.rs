@@ -280,7 +280,7 @@ fn newly_contracted_push_channels_and_update_done_validate_real_wire_shapes() {
 }
 
 #[test]
-fn tofusql_query_is_retired_and_native_only_operations_are_in_catalog() {
+fn tofusql_query_is_retired_and_context_ledger_operations_have_full_sql_parity() {
     use tofu_contracts::generated_storage_operations::{
         storage_operation, STORAGE_OPERATIONS, STORAGE_OPERATION_COUNT,
     };
@@ -288,11 +288,23 @@ fn tofusql_query_is_retired_and_native_only_operations_are_in_catalog() {
 
     assert_eq!(STORAGE_OPERATIONS.len(), STORAGE_OPERATION_COUNT);
     assert!(storage_operation("tofusql.query").is_none());
-    assert_eq!(NATIVE_ONLY_STORAGE_OPERATIONS.len(), 8);
-    for (op, _) in NATIVE_ONLY_STORAGE_OPERATIONS {
+    assert!(
+        NATIVE_ONLY_STORAGE_OPERATIONS.is_empty(),
+        "all storage catalog operations should have TofuDB + SQL authority parity"
+    );
+    for op in [
+        "turn.compaction.load_slice",
+        "turn.compaction.seal_episode",
+        "turn.compaction.seal_era",
+        "turn.frame.fold",
+        "turn.ledger.append_group",
+        "turn.ledger.compile_view",
+        "turn.ledger.recall_span",
+        "turn.rule_board.mutate",
+    ] {
         assert!(
             storage_operation(op).is_some(),
-            "native-only operation {op} missing from catalog"
+            "unified context ledger operation {op} missing from catalog"
         );
     }
 }

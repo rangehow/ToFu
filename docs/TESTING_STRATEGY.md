@@ -188,9 +188,9 @@ endpoint and the behavior a production request actually reaches:
   document its non-API owner.
 - `tofu-xtask contracts` renders `contracts/api_v1.yaml` from
   `contracts/api_v1.paths.yaml` plus
-  `packages/tofu-contracts/src/openapi_components.rs`, and generates
+  `packages/tofu-api-contracts/src/openapi_components.rs`, and generates
   `OPERATIONS` plus the endpoint index from
-  `packages/tofu-contracts/src/route_registry.rs`.
+  `packages/tofu-api-contracts/src/route_registry.rs`.
   `tofu-contracts::api_contract` rechecks the generated index independently.
 
 When adding a route, run the nearest audit above in addition to the focused

@@ -11,6 +11,48 @@ use super::index::VectorIndex;
 use super::quantization::{decode_neighbors_into, decode_stored_vector, QueryVector, StoredVector};
 use super::schema::{DistanceMetric, KeyScratch, VectorHit, HNSW_M, HNSW_M_MAX0};
 
+/// Reusable scratch buffers for HNSW beam search, avoiding per-layer heap churn.
+pub(super) struct HnswSearchScratch {
+    visited: HashSet<u64>,
+    candidates: BinaryHeap<MinCand>,
+    results: BinaryHeap<MaxCand>,
+}
+
+impl HnswSearchScratch {
+    pub(super) fn with_ef(ef: usize) -> Self {
+        Self {
+            visited: HashSet::with_capacity(ef.saturating_mul(4)),
+            candidates: BinaryHeap::with_capacity(ef.saturating_mul(2)),
+            results: BinaryHeap::with_capacity(ef + 1),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.visited.clear();
+        self.candidates.clear();
+        self.results.clear();
+    }
+}
+
+/// Reusable scratch buffers for HNSW heuristic pruning, avoiding per-neighbor allocations.
+pub(super) struct HnswPruneScratch {
+    scored: Vec<(f32, u64)>,
+    seen: HashSet<u64>,
+    selected: Vec<(f32, u64)>,
+    discarded: Vec<(f32, u64)>,
+}
+
+impl HnswPruneScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            scored: Vec::with_capacity(HNSW_M_MAX0 + 1),
+            seen: HashSet::with_capacity(HNSW_M_MAX0 + 1),
+            selected: Vec::with_capacity(HNSW_M_MAX0),
+            discarded: Vec::with_capacity(HNSW_M_MAX0),
+        }
+    }
+}
+
 impl VectorIndex {
     pub(super) fn exact_scan_unfiltered<K: KvRead + ?Sized>(
         &self,
@@ -22,10 +64,9 @@ impl VectorIndex {
         limit: usize,
     ) -> Result<Vec<VectorHit>, IndexError> {
         let prefix = self.vvec_prefix();
-        let rows = kv.scan_prefix(&prefix)?;
-        let mut scored: Vec<(f32, u64)> = Vec::with_capacity(rows.len());
+        let mut scored: Vec<(f32, u64)> = Vec::new();
 
-        for (key, val) in rows {
+        kv.scan_prefix_each(&prefix, &mut |key, val| {
             if key.len() != prefix.len() + 8 {
                 return Err(IndexError::Codec(
                     "malformed vvec key length during exact scan".to_string(),
@@ -35,9 +76,10 @@ impl VectorIndex {
             id_bytes.copy_from_slice(&key[prefix.len()..]);
             let internal_id = u64::from_be_bytes(id_bytes);
 
-            let dist = distance_from_raw_vvec(&val, dim, metric, qv)?;
+            let dist = distance_from_raw_vvec(val, dim, metric, qv)?;
             scored.push((dist, internal_id));
-        }
+            Ok(())
+        })?;
 
         if scored.is_empty() {
             return Ok(Vec::new());
@@ -88,10 +130,9 @@ impl VectorIndex {
         F: FnMut(&str) -> Result<bool, IndexError>,
     {
         let prefix = self.vvec_prefix();
-        let rows = kv.scan_prefix(&prefix)?;
         let mut scored: Vec<(f32, String)> = Vec::new();
 
-        for (key, val) in rows {
+        kv.scan_prefix_each(&prefix, &mut |key, val| {
             if key.len() != prefix.len() + 8 {
                 return Err(IndexError::Codec(
                     "malformed vvec key length during exact scan".to_string(),
@@ -103,12 +144,13 @@ impl VectorIndex {
 
             let doc_id = self.get_doc_id_scratch(kv, scratch, internal_id)?;
             if !predicate(&doc_id)? {
-                continue;
+                return Ok(());
             }
 
-            let dist = distance_from_raw_vvec(&val, dim, metric, qv)?;
+            let dist = distance_from_raw_vvec(val, dim, metric, qv)?;
             scored.push((dist, doc_id));
-        }
+            Ok(())
+        })?;
 
         scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(limit);
@@ -277,46 +319,51 @@ impl VectorIndex {
         Ok(sorted)
     }
 
-    pub(super) fn search_layer_cached<K: KvRead + ?Sized>(
+    pub(super) fn search_layer_cached_into<K: KvRead + ?Sized>(
         &self,
         kv: &K,
         scratch: &mut KeyScratch,
         neighbors_buf: &mut Vec<u64>,
         cache: &mut HashMap<u64, Option<StoredVector>>,
+        search: &mut HnswSearchScratch,
         dim: usize,
         metric: DistanceMetric,
         qv: &QueryVector<'_>,
         entry_point: u64,
         ef: usize,
         level: u8,
-    ) -> Result<Vec<(f32, u64)>, IndexError> {
-        let mut visited: HashSet<u64> = HashSet::with_capacity(ef.saturating_mul(4));
-        let mut candidates: BinaryHeap<MinCand> = BinaryHeap::with_capacity(ef.saturating_mul(2));
-        let mut results: BinaryHeap<MaxCand> = BinaryHeap::with_capacity(ef + 1);
+        out: &mut Vec<(f32, u64)>,
+    ) -> Result<(), IndexError> {
+        search.clear();
+        out.clear();
 
         if let Some(ep_dist) =
             self.distance_to_node_cached(kv, scratch, cache, dim, metric, qv, entry_point)?
         {
-            visited.insert(entry_point);
-            candidates.push(MinCand {
+            search.visited.insert(entry_point);
+            search.candidates.push(MinCand {
                 dist: ep_dist,
                 id: entry_point,
             });
-            results.push(MaxCand {
+            search.results.push(MaxCand {
                 dist: ep_dist,
                 id: entry_point,
             });
         }
 
-        while let Some(curr) = candidates.pop() {
-            let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-            if curr.dist > farthest && results.len() >= ef {
+        while let Some(curr) = search.candidates.pop() {
+            let farthest = search
+                .results
+                .peek()
+                .map(|r| r.dist)
+                .unwrap_or(f32::INFINITY);
+            if curr.dist > farthest && search.results.len() >= ef {
                 break;
             }
 
             self.read_neighbors_into(kv, scratch, curr.id, level, neighbors_buf)?;
             for &nb_id in neighbors_buf.iter() {
-                if !visited.insert(nb_id) {
+                if !search.visited.insert(nb_id) {
                     continue;
                 }
                 let Some(d) =
@@ -324,20 +371,24 @@ impl VectorIndex {
                 else {
                     continue;
                 };
-                let farthest = results.peek().map(|r| r.dist).unwrap_or(f32::INFINITY);
-                if d < farthest || results.len() < ef {
-                    candidates.push(MinCand { dist: d, id: nb_id });
-                    results.push(MaxCand { dist: d, id: nb_id });
-                    if results.len() > ef {
-                        results.pop();
+                let farthest = search
+                    .results
+                    .peek()
+                    .map(|r| r.dist)
+                    .unwrap_or(f32::INFINITY);
+                if d < farthest || search.results.len() < ef {
+                    search.candidates.push(MinCand { dist: d, id: nb_id });
+                    search.results.push(MaxCand { dist: d, id: nb_id });
+                    if search.results.len() > ef {
+                        search.results.pop();
                     }
                 }
             }
         }
 
-        let mut sorted: Vec<(f32, u64)> = results.into_iter().map(|c| (c.dist, c.id)).collect();
-        sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        Ok(sorted)
+        out.extend(search.results.drain().map(|c| (c.dist, c.id)));
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(())
     }
 
     pub(super) fn search_layer_filtered_zerocopy<K, F>(
@@ -422,29 +473,32 @@ impl VectorIndex {
     }
 
     /// Malkov & Yashunin Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC`, `keepPrunedConnections = true`).
-    pub(super) fn select_neighbors_heuristic<K: KvRead + ?Sized>(
+    pub(super) fn select_neighbors_heuristic_into<K: KvRead + ?Sized>(
         &self,
         kv: &K,
         scratch: &mut KeyScratch,
         cache: &mut HashMap<u64, Option<StoredVector>>,
+        prune: &mut HnswPruneScratch,
         dim: usize,
         metric: DistanceMetric,
         sorted_candidates: &[(f32, u64)],
         max_m: usize,
-    ) -> Result<Vec<u64>, IndexError> {
+        out: &mut Vec<u64>,
+    ) -> Result<(), IndexError> {
+        out.clear();
         if sorted_candidates.is_empty() || max_m == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         for &(_, cand_id) in sorted_candidates {
             self.ensure_vector_loaded(kv, scratch, cache, dim, cand_id)?;
         }
 
-        let mut selected: Vec<(f32, u64)> = Vec::with_capacity(max_m);
-        let mut discarded: Vec<(f32, u64)> = Vec::new();
+        prune.selected.clear();
+        prune.discarded.clear();
 
         for &(cand_dist, cand_id) in sorted_candidates {
-            if selected.len() >= max_m {
+            if prune.selected.len() >= max_m {
                 break;
             }
             let Some(Some(cand_vec)) = cache.get(&cand_id) else {
@@ -452,7 +506,7 @@ impl VectorIndex {
             };
 
             let mut diverse = true;
-            for &(_, sel_id) in &selected {
+            for &(_, sel_id) in &prune.selected {
                 if let Some(Some(sel_vec)) = cache.get(&sel_id) {
                     let inter_dist = stored_pair_distance(metric, cand_vec, sel_vec);
                     if inter_dist < cand_dist {
@@ -463,36 +517,40 @@ impl VectorIndex {
             }
 
             if diverse {
-                selected.push((cand_dist, cand_id));
+                prune.selected.push((cand_dist, cand_id));
             } else {
-                discarded.push((cand_dist, cand_id));
+                prune.discarded.push((cand_dist, cand_id));
             }
         }
 
         // `keepPrunedConnections = true`: fill remaining slots with closest discarded candidates.
-        for &(cand_dist, cand_id) in &discarded {
-            if selected.len() >= max_m {
+        for &(cand_dist, cand_id) in &prune.discarded {
+            if prune.selected.len() >= max_m {
                 break;
             }
-            selected.push((cand_dist, cand_id));
+            prune.selected.push((cand_dist, cand_id));
         }
 
-        Ok(selected.into_iter().map(|(_, id)| id).collect())
+        out.extend(prune.selected.iter().map(|&(_, id)| id));
+        Ok(())
     }
 
-    pub(super) fn prune_neighbors_for_node<K: KvRead + ?Sized>(
+    pub(super) fn prune_neighbors_for_node_into<K: KvRead + ?Sized>(
         &self,
         kv: &K,
         scratch: &mut KeyScratch,
         cache: &mut HashMap<u64, Option<StoredVector>>,
+        prune: &mut HnswPruneScratch,
         dim: usize,
         metric: DistanceMetric,
         owner_id: u64,
         candidate_ids: &[u64],
         max_m: usize,
-    ) -> Result<Vec<u64>, IndexError> {
+        out: &mut Vec<u64>,
+    ) -> Result<(), IndexError> {
+        out.clear();
         if !self.ensure_vector_loaded(kv, scratch, cache, dim, owner_id)? {
-            return Ok(Vec::new());
+            return Ok(());
         }
         for &cid in candidate_ids {
             if cid != owner_id {
@@ -501,23 +559,58 @@ impl VectorIndex {
         }
 
         let Some(Some(owner_vec)) = cache.get(&owner_id) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
 
-        let mut scored: Vec<(f32, u64)> = Vec::with_capacity(candidate_ids.len());
-        let mut seen: HashSet<u64> = HashSet::with_capacity(candidate_ids.len());
+        prune.scored.clear();
+        prune.seen.clear();
         for &cid in candidate_ids {
-            if cid == owner_id || !seen.insert(cid) {
+            if cid == owner_id || !prune.seen.insert(cid) {
                 continue;
             }
             if let Some(Some(cvec)) = cache.get(&cid) {
                 let d = stored_pair_distance(metric, owner_vec, cvec);
-                scored.push((d, cid));
+                prune.scored.push((d, cid));
             }
         }
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        prune
+            .scored
+            .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        self.select_neighbors_heuristic(kv, scratch, cache, dim, metric, &scored, max_m)
+        // All candidate vectors are already loaded into `cache` above; run
+        // heuristic selection directly from `prune.scored` without re-borrowing `prune`.
+        prune.selected.clear();
+        prune.discarded.clear();
+        for &(cand_dist, cand_id) in &prune.scored {
+            if prune.selected.len() >= max_m {
+                break;
+            }
+            let Some(Some(cand_vec)) = cache.get(&cand_id) else {
+                continue;
+            };
+            let mut diverse = true;
+            for &(_, sel_id) in &prune.selected {
+                if let Some(Some(sel_vec)) = cache.get(&sel_id) {
+                    if stored_pair_distance(metric, cand_vec, sel_vec) < cand_dist {
+                        diverse = false;
+                        break;
+                    }
+                }
+            }
+            if diverse {
+                prune.selected.push((cand_dist, cand_id));
+            } else {
+                prune.discarded.push((cand_dist, cand_id));
+            }
+        }
+        for &(cand_dist, cand_id) in &prune.discarded {
+            if prune.selected.len() >= max_m {
+                break;
+            }
+            prune.selected.push((cand_dist, cand_id));
+        }
+        out.extend(prune.selected.iter().map(|&(_, id)| id));
+        Ok(())
     }
 
     pub(super) fn find_highest_level_node<K: KvRead + ?Sized>(
@@ -525,10 +618,9 @@ impl VectorIndex {
         kv: &K,
     ) -> Result<(Option<u64>, u8), IndexError> {
         let prefix = self.vdoc_prefix();
-        let rows = kv.scan_prefix(&prefix)?;
         let mut best: Option<(u8, u64)> = None;
 
-        for (key, val) in rows {
+        kv.scan_prefix_each(&prefix, &mut |key, val| {
             if key.len() != prefix.len() + 8 {
                 return Err(IndexError::Codec(
                     "malformed vdoc key length during entry point scan".to_string(),
@@ -537,7 +629,7 @@ impl VectorIndex {
             let mut id_bytes = [0u8; 8];
             id_bytes.copy_from_slice(&key[prefix.len()..]);
             let id = u64::from_be_bytes(id_bytes);
-            let doc_id = std::str::from_utf8(&val)
+            let doc_id = std::str::from_utf8(val)
                 .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc value: {e}")))?;
             let level = Self::level_for_doc_id(doc_id);
             match best {
@@ -549,7 +641,8 @@ impl VectorIndex {
                 }
                 _ => {}
             }
-        }
+            Ok(())
+        })?;
 
         Ok(match best {
             Some((level, id)) => (Some(id), level),
@@ -563,13 +656,19 @@ impl VectorIndex {
         scratch: &mut KeyScratch,
         internal_id: u64,
     ) -> Result<String, IndexError> {
-        let Some(bytes) = kv.get(scratch.vdoc_key(internal_id))? else {
-            return Err(IndexError::Codec(format!(
+        let mut out = None;
+        kv.get_with(scratch.vdoc_key(internal_id), &mut |bytes| {
+            let s = std::str::from_utf8(bytes).map_err(|e| {
+                IndexError::Codec(format!("non-UTF8 vdoc for id {internal_id}: {e}"))
+            })?;
+            out = Some(s.to_owned());
+            Ok(())
+        })?;
+        out.ok_or_else(|| {
+            IndexError::Codec(format!(
                 "missing vdoc entry for internal vector id {internal_id}"
-            )));
-        };
-        String::from_utf8(bytes)
-            .map_err(|e| IndexError::Codec(format!("non-UTF8 vdoc for id {internal_id}: {e}")))
+            ))
+        })
     }
 
     #[cfg(test)]
@@ -591,10 +690,10 @@ impl VectorIndex {
         out: &mut Vec<u64>,
     ) -> Result<(), IndexError> {
         out.clear();
-        match kv.get(scratch.vnode_key(internal_id, level))? {
-            None => Ok(()),
-            Some(bytes) => decode_neighbors_into(&bytes, out),
-        }
+        kv.get_with(scratch.vnode_key(internal_id, level), &mut |bytes| {
+            decode_neighbors_into(bytes, out)
+        })?;
+        Ok(())
     }
 
     pub(super) fn ensure_vector_loaded<K: KvRead + ?Sized>(
@@ -608,17 +707,14 @@ impl VectorIndex {
         if let Some(entry) = cache.get(&internal_id) {
             return Ok(entry.is_some());
         }
-        match kv.get(scratch.vvec_key(internal_id))? {
-            None => {
-                cache.insert(internal_id, None);
-                Ok(false)
-            }
-            Some(bytes) => {
-                let stored = decode_stored_vector(&bytes, dim)?;
-                cache.insert(internal_id, Some(stored));
-                Ok(true)
-            }
-        }
+        let mut decoded = None;
+        kv.get_with(scratch.vvec_key(internal_id), &mut |bytes| {
+            decoded = Some(decode_stored_vector(bytes, dim)?);
+            Ok(())
+        })?;
+        let present = decoded.is_some();
+        cache.insert(internal_id, decoded);
+        Ok(present)
     }
 
     pub(super) fn distance_to_node_zerocopy<K: KvRead + ?Sized>(
@@ -630,10 +726,12 @@ impl VectorIndex {
         qv: &QueryVector<'_>,
         internal_id: u64,
     ) -> Result<Option<f32>, IndexError> {
-        match kv.get(scratch.vvec_key(internal_id))? {
-            None => Ok(None),
-            Some(bytes) => Ok(Some(distance_from_raw_vvec(&bytes, dim, metric, qv)?)),
-        }
+        let mut dist = None;
+        kv.get_with(scratch.vvec_key(internal_id), &mut |bytes| {
+            dist = Some(distance_from_raw_vvec(bytes, dim, metric, qv)?);
+            Ok(())
+        })?;
+        Ok(dist)
     }
 
     pub(super) fn distance_to_node_cached<K: KvRead + ?Sized>(

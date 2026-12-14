@@ -1451,8 +1451,14 @@ mod tests {
     #[test]
     fn receipts_and_acceptance_validation() {
         assert_eq!(receipt_relative_path(&json!("a/b.py")).unwrap(), "a/b.py");
-        assert!(receipt_relative_path(&json!("../x")).is_err());
-        assert!(receipt_relative_path(&json!("/etc/passwd")).is_err());
+        assert_eq!(
+            receipt_relative_path(&json!("../x")).unwrap_err(),
+            ProjectError::FileReceipt("Project file receipt must be root-relative".into())
+        );
+        assert_eq!(
+            receipt_relative_path(&json!("/etc/passwd")).unwrap_err(),
+            ProjectError::FileReceipt("Project file receipt must be root-relative".into())
+        );
 
         let rec = da_gate_record(
             &"a".repeat(40),
@@ -1470,5 +1476,101 @@ mod tests {
             Some("pytest"),
         );
         assert_eq!(proj["status"], "verified");
+    }
+
+    #[test]
+    fn workspace_bindings_discovery_verification_index_and_staging_helpers() {
+        let dir = crate::tempdir_guard::TempDirGuard::new("ws-meta-").unwrap();
+        let repo = dir.path().join("repo");
+        let git_dir = repo.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let wt = dir.path().join("wt-1");
+        fs::create_dir_all(&wt).unwrap();
+
+        let repo_s = repo.to_str().unwrap();
+        let wt_s = wt.to_str().unwrap();
+        let git_s = git_dir.to_str().unwrap();
+
+        assert_eq!(wt_main_worktree(git_s), repo_s);
+        assert!(wt_has_main_checkout(git_s));
+
+        // Write, read, lookup by root, list bound roots, and clear bindings
+        let written_path =
+            binding_write(repo_s, "conv-a", wt_s, "feat/a", 1, 1_700_000_000, None).unwrap();
+        assert!(Path::new(&written_path).exists());
+        let read = binding_read(repo_s, "conv-a", None).expect("binding readable");
+        assert_eq!(read["branch"], "feat/a");
+        assert!(binding_for_root(repo_s, wt_s, None).is_some());
+        assert_eq!(binding_bound_roots(repo_s, "conv-other", None).len(), 1);
+        assert!(binding_bound_roots(repo_s, "conv-a", None).is_empty());
+        assert_eq!(binding_clear_path_bindings(repo_s, wt_s, None), 1);
+        assert!(binding_read(repo_s, "conv-a", None).is_none());
+
+        // Discovery record validation & ancestors
+        assert!(disc_relative("src/lib.rs"));
+        assert!(!disc_relative("../escape"));
+        assert!(!disc_relative("/abs"));
+        let known: HashSet<String> = ["a".into(), "a/b".into()].into_iter().collect();
+        assert_eq!(disc_ancestors_in("a/b/c/d.rs", &known), vec!["a", "a/b"]);
+
+        // Verification index path selection & checksum determinism
+        assert!(vi_is_test_root_path("tests/unit.rs"));
+        assert!(!vi_is_test_root_path("src/lib.rs"));
+        let inv = vec!["src/a.rs".into(), "src/b.rs".into(), "tests/t.rs".into()];
+        assert_eq!(
+            vi_select_paths(&inv, &["src/a.rs".into(), "src/a.rs".into()]).unwrap(),
+            vec!["src/a.rs"]
+        );
+        let c1 = vi_checksum(&json!({"a": "1", "b": "2"}));
+        let c2 = vi_checksum(&json!({"b": "2", "a": "1"}));
+        assert_eq!(c1, c2);
+
+        // Receipt write decoding accepts requested path and rejects unauthorized paths outside requested set
+        let valid_change = json!({
+            "path": "src/a.rs",
+            "changeId": "a".repeat(32),
+            "action": "written",
+            "sourceHash": "b".repeat(64),
+        });
+        let envelope = json!({
+            "file_receipts_version": 1,
+            "output": "ok",
+            "file_changes": [valid_change],
+        });
+        let decoded = receipt_decode_write(&envelope, &[json!("src/a.rs")], 10).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0]["path"], "src/a.rs");
+        let outside_err =
+            receipt_decode_write(&envelope, &[json!("src/other.rs")], 10).unwrap_err();
+        assert_eq!(
+            outside_err,
+            ProjectError::FileReceipt(
+                "Project write receipt is outside the requested write set".into()
+            )
+        );
+        let bad_ver = json!({"file_receipts_version": 2, "output": "ok", "file_changes": []});
+        assert_eq!(
+            receipt_decode_write(&bad_ver, &[], 10).unwrap_err(),
+            ProjectError::FileReceipt("Invalid project write receipt envelope".into())
+        );
+
+        // Staging / head entry parsing (NUL-terminated -z git output)
+        let head = sr_parse_head_entry(
+            "100644 blob deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\tsrc/a.rs\0",
+            "src/a.rs",
+        )
+        .expect("parses ls-tree -z head entry");
+        assert_eq!(head["mode"], "100644");
+        assert!(sr_is_staged(
+            "100644 1111111111111111111111111111111111111111 0\tsrc/a.rs\0",
+            "src/a.rs",
+            Some(&head)
+        ));
+        assert!(!sr_is_staged(
+            "100644 deadbeefdeadbeefdeadbeefdeadbeefdeadbeef 0\tsrc/a.rs\0",
+            "src/a.rs",
+            Some(&head)
+        ));
     }
 }

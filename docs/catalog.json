@@ -347,9 +347,6 @@
       "path": "contracts/native_html_projection_abi_v1.json"
     },
     {
-      "path": "contracts/native_html_projection_abi_v1.h"
-    },
-    {
       "path": "contracts/native_token_count_abi_v1.json"
     },
     {
@@ -392,9 +389,6 @@
       "path": "contracts/native_checkpoint_storage_abi_v1.json"
     },
     {
-      "path": "contracts/native_checkpoint_storage_abi_v1.h"
-    },
-    {
       "path": "contracts/channels_v1.schema.json"
     },
     {
@@ -434,9 +428,6 @@
     {
       "path": "contracts/era_rollup_payload_v1.schema.json",
       "guard": "packages/tofu-core-rs/src/engine/seal_codec.rs"
-    },
-    {
-      "path": "contracts/native_commit_watch_abi_v1.h"
     },
     {
       "path": "contracts/native_storage_connection_v2.json"

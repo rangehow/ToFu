@@ -55,10 +55,10 @@ const APPEND_ONLY_ATTRIBUTE: &str = "tofu-append-only";
 
 // ── Temp directory RAII guard ────────────────────────────────────────────────
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn new(prefix: &str) -> ProjectResult<Self> {
+    pub(crate) fn new(prefix: &str) -> ProjectResult<Self> {
         let base = std::env::temp_dir();
         let pid = std::process::id();
         for _ in 0..64 {
@@ -78,7 +78,7 @@ impl TempDirGuard {
         Err(ProjectError::os("failed to allocate temporary directory"))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -120,23 +120,23 @@ fn replan_json() -> Value {
     json!({ "status": "replan" })
 }
 
-struct GitOut {
-    code: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct GitOut {
+    pub(crate) code: i32,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 impl GitOut {
-    fn stdout_str(&self) -> String {
+    pub(crate) fn stdout_str(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 
-    fn stderr_str(&self) -> String {
+    pub(crate) fn stderr_str(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
 }
 
-fn cl_git(
+pub(crate) fn cl_git(
     cwd: &Path,
     args: &[&str],
     caller_env: &HashMap<String, String>,
@@ -207,7 +207,11 @@ fn cl_git(
     Ok(go)
 }
 
-fn cl_rev(top: &Path, revision: &str, env: &HashMap<String, String>) -> ProjectResult<String> {
+pub(crate) fn cl_rev(
+    top: &Path,
+    revision: &str,
+    env: &HashMap<String, String>,
+) -> ProjectResult<String> {
     let spec = format!("{revision}^{{commit}}");
     Ok(cl_git(
         top,
@@ -251,7 +255,7 @@ fn cl_operations_in_progress(
     Ok(busy)
 }
 
-fn bl_is_ancestor(
+pub(crate) fn bl_is_ancestor(
     top: &Path,
     ancestor: &str,
     descendant: &str,
@@ -275,7 +279,7 @@ fn bl_is_ancestor(
     Ok(out.code == 0)
 }
 
-fn bl_common_dir(start: &Path, env: &HashMap<String, String>) -> ProjectResult<PathBuf> {
+pub(crate) fn bl_common_dir(start: &Path, env: &HashMap<String, String>) -> ProjectResult<PathBuf> {
     let raw = cl_git(
         start,
         &["rev-parse", "--git-common-dir"],

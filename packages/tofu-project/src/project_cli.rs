@@ -7,12 +7,14 @@ use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
+use crate::delivery_harness::{DeliveryHarness, DeliveryOptions};
+use crate::delivery_manifest::validate_manifest_report;
 use crate::git_landing_engine::{publication, queue::LandingQueue};
 use crate::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
 use crate::landing_source_pin::{self, SourcePin};
 
 const USAGE: &str = "\
-tofu-project-cli — pure-Rust project landing, workspace folder preparation, and landing-queue CLI
+tofu-project-cli — pure-Rust project landing, workspace folder preparation, landing-queue, and deterministic delivery CLI
 
 USAGE:
   tofu-project-cli land <BRANCH> [--into <CHECKOUT>] [--resolution-dir <DIRECTORY>]
@@ -24,6 +26,10 @@ USAGE:
   tofu-project-cli landing-queue-status --into <CHECKOUT>
   tofu-project-cli drain-landing-queue --into <CHECKOUT>
   tofu-project-cli serve-landing-queue --into <CHECKOUT> --repair-dispatcher <EXECUTABLE>
+  tofu-project-cli deliver <BRANCH> [--into <CHECKOUT>] [--owner <CONVERSATION>] [--user-id <ID>] [--manifest <PATH>] [--no-self-rebuild] [--retry-ship]
+  tofu-project-cli drain-delivery [--into <CHECKOUT>] [--manifest <PATH>] [--no-self-rebuild] [--retry-ship]
+  tofu-project-cli delivery-status [--into <CHECKOUT>] [--manifest <PATH>]
+  tofu-project-cli validate-delivery-manifest [--into <CHECKOUT>] [--manifest <PATH>]
   tofu-project-cli version
 ";
 
@@ -217,6 +223,108 @@ fn run_landing_queue(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn run_delivery_harness(args: &[String]) -> Result<bool, String> {
+    let command = args[0].as_str();
+    let (branch, rest) = if command == "deliver" {
+        let branch = args
+            .get(1)
+            .filter(|value| !value.starts_with('-'))
+            .ok_or("deliver requires a branch")?;
+        (Some(branch.as_str()), &args[2..])
+    } else {
+        (None, &args[1..])
+    };
+    let mut checkout: Option<std::path::PathBuf> = None;
+    let mut manifest: Option<std::path::PathBuf> = None;
+    let mut owner: Option<String> = None;
+    let mut user_id: Option<i64> = None;
+    let mut allow_self_rebuild = true;
+    let mut retry_ship = false;
+
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        match rest[idx].as_str() {
+            "--into" => {
+                let value = rest.get(idx + 1).ok_or("--into requires a checkout path")?;
+                if checkout.replace(std::path::PathBuf::from(value)).is_some() {
+                    return Err("duplicate delivery option: --into".into());
+                }
+                idx += 2;
+            }
+            "--manifest" => {
+                let value = rest.get(idx + 1).ok_or("--manifest requires a file path")?;
+                if manifest.replace(std::path::PathBuf::from(value)).is_some() {
+                    return Err("duplicate delivery option: --manifest".into());
+                }
+                idx += 2;
+            }
+            "--owner" if command == "deliver" => {
+                let value = rest.get(idx + 1).ok_or("--owner requires a value")?;
+                if owner.replace(value.clone()).is_some() {
+                    return Err("duplicate delivery option: --owner".into());
+                }
+                idx += 2;
+            }
+            "--user-id" if command == "deliver" => {
+                let value = rest.get(idx + 1).ok_or("--user-id requires a value")?;
+                let parsed = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or("--user-id requires a positive integer")?;
+                if user_id.replace(parsed).is_some() {
+                    return Err("duplicate delivery option: --user-id".into());
+                }
+                idx += 2;
+            }
+            "--no-self-rebuild" if matches!(command, "deliver" | "drain-delivery") => {
+                allow_self_rebuild = false;
+                idx += 1;
+            }
+            "--retry-ship" if matches!(command, "deliver" | "drain-delivery") => {
+                retry_ship = true;
+                idx += 1;
+            }
+            option => return Err(format!("unexpected delivery option: {option}")),
+        }
+    }
+
+    let checkout =
+        checkout.map_or_else(|| env::current_dir().map_err(|error| error.to_string()), Ok)?;
+    let environment = env::vars().collect();
+
+    if command == "validate-delivery-manifest" {
+        let report = validate_manifest_report(&checkout, manifest.as_deref(), &environment)
+            .map_err(|error| error.to_json_string())?;
+        println!("{report}");
+        return Ok(true);
+    }
+
+    let harness = DeliveryHarness::open(&checkout, manifest.as_deref(), environment)
+        .map_err(|error| error.to_json_string())?;
+    let opts = DeliveryOptions {
+        manifest_path: manifest,
+        allow_self_rebuild,
+        retry_ship,
+        cli_args: args.to_vec(),
+    };
+    let result = match command {
+        "deliver" => harness.deliver(
+            branch.expect("delivery branch"),
+            owner.as_deref().unwrap_or("delivery-harness"),
+            user_id.unwrap_or(1),
+            &opts,
+        ),
+        "drain-delivery" => harness.drain(&opts),
+        "delivery-status" => harness.status(),
+        _ => unreachable!(),
+    }
+    .map_err(|error| error.to_json_string())?;
+
+    println!("{result}");
+    Ok(matches!(result["status"].as_str(), Some("ok" | "queued")))
+}
+
 pub fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     run_from_args(&args)
@@ -237,6 +345,19 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
                 println!("{report}");
                 ExitCode::SUCCESS
             }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if matches!(
+        args[0].as_str(),
+        "deliver" | "drain-delivery" | "delivery-status" | "validate-delivery-manifest"
+    ) {
+        return match run_delivery_harness(args) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::FAILURE

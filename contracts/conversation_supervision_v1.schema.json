@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tofu.local/contracts/conversation_supervision_v1.schema.json",
+  "title": "ToFu Conversation Supervision Contract v1",
+  "description": "Single source of truth for the five standard multi-conversation supervision primitives (conversations_snapshot, conversation_tail, conversation_create, conversation_intervene, conversation_watch), their v4 HTTP API, LLM built-in tools, event-driven wakeup subscriptions, audit trail, and anti-cycle invariants.",
+  "x-tofu-contract": "tofu.conversation-supervision/v1",
+  "x-tofu-namespaces": {
+    "watch": "conversation.supervision.watch.v1",
+    "audit": "conversation.supervision.audit.v1",
+    "edges": "conversation.supervision.edges.v1"
+  },
+  "x-tofu-primitives": [
+    "conversations_snapshot",
+    "conversation_tail",
+    "conversation_create",
+    "conversation_intervene",
+    "conversation_watch"
+  ],
+  "x-tofu-error-codes": [
+    "self_control_forbidden",
+    "supervision_cycle_forbidden",
+    "no_pending_question",
+    "ambiguous_pending_question",
+    "conversation_not_found",
+    "watch_not_found"
+  ],
+  "type": "object",
+  "$defs": {
+    "RunState": {
+      "type": "string",
+      "enum": [
+        "running",
+        "waiting_bg",
+        "waiting_for_user",
+        "stalled",
+        "failed",
+        "idle"
+      ]
+    },
+    "WatchEvent": {
+      "type": "string",
+      "enum": [
+        "waiting_for_user",
+        "stalled",
+        "failed",
+        "completed"
+      ]
+    },
+    "InterventionAction": {
+      "type": "string",
+      "enum": [
+        "follow_up",
+        "steer",
+        "answer",
+        "resume",
+        "stop",
+        "abort"
+      ]
+    },
+    "PendingQuestionOption": {
+      "type": "object",
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" }
+      }
+    },
+    "PendingQuestion": {
+      "type": "object",
+      "required": ["guidance_id", "source", "tool_name", "question"],
+      "properties": {
+        "guidance_id": { "type": "string" },
+        "source": { "type": "string", "enum": ["turn_gate", "decision_question"] },
+        "tool_name": { "type": "string" },
+        "turn_id": { "type": ["string", "null"] },
+        "attempt_id": { "type": ["string", "null"] },
+        "projection_revision": { "type": ["integer", "null"] },
+        "question": { "type": "string" },
+        "response_type": { "type": "string" },
+        "options": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PendingQuestionOption" }
+        },
+        "recommendation": { "type": ["string", "null"] },
+        "blocking": { "type": "boolean" }
+      }
+    },
+    "ConversationSnapshotItem": {
+      "type": "object",
+      "required": ["conv_id", "title", "project_path", "run_state", "state_sig"],
+      "properties": {
+        "conv_id": { "type": "string" },
+        "title": { "type": "string" },
+        "project_path": { "type": "string" },
+        "model": { "type": ["string", "null"] },
+        "run_state": { "$ref": "#/$defs/RunState" },
+        "rev": { "type": ["integer", "null"] },
+        "updated_at": { "type": ["integer", "null"] },
+        "latest_turn_id": { "type": ["string", "null"] },
+        "latest_attempt_id": { "type": ["string", "null"] },
+        "active_jobs": { "type": "array", "items": { "type": "object" } },
+        "active_bg_commands": { "type": "array", "items": { "type": "object" } },
+        "pending_questions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PendingQuestion" }
+        },
+        "last_assistant_summary": { "type": ["string", "null"] },
+        "last_error": { "type": ["object", "null"] },
+        "is_self": { "type": "boolean" },
+        "state_sig": { "type": "string" }
+      }
+    },
+    "WatchSubscription": {
+      "type": "object",
+      "required": ["watch_id", "owner", "subscriber_conv_id", "targets", "events", "once", "active"],
+      "properties": {
+        "watch_id": { "type": "string" },
+        "owner": { "type": "integer", "minimum": 1 },
+        "subscriber_conv_id": { "type": "string" },
+        "subscriber_role": { "type": "string" },
+        "targets": { "type": "array", "items": { "type": "string" } },
+        "events": { "type": "array", "items": { "$ref": "#/$defs/WatchEvent" } },
+        "once": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "created_at_ms": { "type": "integer" },
+        "last_triggered_at_ms": { "type": ["integer", "null"] },
+        "trigger_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SupervisionAuditRecord": {
+      "type": "object",
+      "required": ["audit_id", "owner", "target_conv_id", "action", "outcome", "at_ms"],
+      "properties": {
+        "audit_id": { "type": "string" },
+        "owner": { "type": "integer", "minimum": 1 },
+        "tenant_id": { "type": ["string", "null"] },
+        "actor_conv_id": { "type": ["string", "null"] },
+        "actor_role": { "type": "string" },
+        "actor_source": { "type": "string", "enum": ["tool", "http", "cli"] },
+        "target_conv_id": { "type": "string" },
+        "action": { "type": "string" },
+        "reason": { "type": "string" },
+        "idempotency_key": { "type": ["string", "null"] },
+        "guidance_id": { "type": ["string", "null"] },
+        "outcome": { "type": "string" },
+        "details": { "type": "object" },
+        "at_ms": { "type": "integer" }
+      }
+    }
+  }
+}

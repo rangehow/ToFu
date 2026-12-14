@@ -50,6 +50,8 @@ mod metered_text;
 pub mod native_execution;
 pub mod server;
 pub mod storage;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod timer_model_check;
 mod timer_schedule;
 

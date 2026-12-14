@@ -31,7 +31,6 @@ fn sqlite_swarm_isolates_sibling_failure_and_preserves_both_archives() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_isolates_sibling_failure_and_preserves_both_archives() {
     verify_independent_swarm_roster(false);
 }
@@ -42,7 +41,6 @@ fn sqlite_poll_reads_only_the_current_conversations_swarm() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_poll_reads_only_the_current_conversations_swarm() {
     verify_swarm_poll(false, PollProbe::Immediate);
 }
@@ -53,7 +51,6 @@ fn sqlite_swarm_poll_waits_for_the_actual_member_completion() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_waits_for_the_actual_member_completion() {
     verify_swarm_poll(false, PollProbe::Wait);
 }
@@ -64,7 +61,6 @@ fn sqlite_swarm_poll_stop_interrupts_the_wait_without_stopping_the_member() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_stop_interrupts_the_wait_without_stopping_the_member() {
     verify_swarm_poll(false, PollProbe::Stop);
 }
@@ -75,7 +71,6 @@ fn sqlite_swarm_poll_waits_for_a_member_on_another_resident() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_waits_for_a_member_on_another_resident() {
     verify_swarm_poll(false, PollProbe::CrossResident);
 }
@@ -86,7 +81,6 @@ fn sqlite_swarm_poll_stop_interrupts_the_remote_wait() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_stop_interrupts_the_remote_wait() {
     verify_swarm_poll(false, PollProbe::CrossResidentStop);
 }
@@ -207,7 +201,6 @@ fn sqlite_swarm_stops_an_exact_running_member() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_stops_an_exact_running_member() {
     verify_swarm_member_stop(false);
 }
@@ -331,7 +324,6 @@ fn sqlite_native_swarm_dispatch_runs_the_advertised_worker() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_swarm_dispatch_archives_two_fenced_local_runs_after_restart() {
     let root = scratch("native-swarm-dispatch");
     let db = start_native_authority(&root, false);
@@ -473,7 +465,7 @@ fn assert_archived_tool_scope(
     assert!(batch["results"][1]["final_answer"].is_null());
 }
 
-pub(super) fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
+pub(super) fn connect(root: &Path, db: &NativeAuthority) -> (Value, StorageV2Client) {
     let connection = json!({
         "host":"127.0.0.1","port":db.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
@@ -664,7 +656,7 @@ fn run_roster_with_poll(
     let mut catalog = super::paper_podcast_reads::routing(address, false, revision);
     // This text fixture carries the full ordinary tool catalog and its tool
     // receipts through a second parent model round.
-    let text_context_window = 32_768;
+    let text_context_window = 128_000;
     catalog["document"]["models"][0]["context_window"] = json!(text_context_window);
     catalog["document"]["offerings"][0]["context_window"] = json!(text_context_window);
     catalog["document"]["offerings"][0]["actual_pricing"] = json!({
@@ -731,9 +723,15 @@ fn run_roster_with_poll(
                     .iter()
                     .any(|m| m["role"] == "user" && m["content"] == member.objective)
             });
-            let receipt = request["messages"]
-                .as_array()
-                .unwrap()
+            let history = request["messages"].as_array().unwrap();
+            // On TofuDB's unified context ledger (`turn.ledger.*`), earlier turns'
+            // `tool` messages remain in `history`; inspect only the current turn's
+            // slice starting at the latest non-meta `user` prompt.
+            let current_turn = history
+                .iter()
+                .rposition(|m| m["role"] == "user")
+                .map_or(history.as_slice(), |idx| &history[idx..]);
+            let receipt = current_turn
                 .iter()
                 .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
                 .and_then(|m| m["content"].as_str())
@@ -742,24 +740,28 @@ fn run_roster_with_poll(
                         panic!("Invalid Swarm tool reply {text:?}: {error}")
                     })
                 });
-            let history = request["messages"].as_array().unwrap();
-            let poll_reply = history.iter().rev().find(|message| {
+            let poll_reply = current_turn.iter().rev().find(|message| {
                 message["role"] == "tool"
                     && message["tool_call_id"]
                         .as_str()
                         .is_some_and(|id| id.starts_with("swarm-poll-"))
             });
-            let followup = history
-                .last()
+            let followup = current_turn
+                .first()
+                .filter(|message| message["role"] == "user")
                 .and_then(|message| message["content"].as_str())
-                .and_then(|text| match text {
-                    "Poll the finished fixture member." => Some("swarm-poll-completed"),
-                    "Poll the foreign fixture member." => Some("swarm-poll-foreign"),
-                    "Poll the fixture member from an unrelated run." => {
-                        Some("swarm-poll-wrong-run")
-                    }
-                    "Wait for the remote fixture member." => Some("swarm-poll-live"),
-                    _ => None,
+                .and_then(|text| {
+                    [
+                        ("Poll the finished fixture member.", "swarm-poll-completed"),
+                        ("Poll the foreign fixture member.", "swarm-poll-foreign"),
+                        (
+                            "Poll the fixture member from an unrelated run.",
+                            "swarm-poll-wrong-run",
+                        ),
+                        ("Wait for the remote fixture member.", "swarm-poll-live"),
+                    ]
+                    .into_iter()
+                    .find_map(|(prompt, id)| text.trim_end().ends_with(prompt).then_some(id))
                 });
             if let Some(child) = child {
                 assert!(request["tools"].is_null() || request["tools"] == json!([]));

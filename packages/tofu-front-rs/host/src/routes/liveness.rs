@@ -107,6 +107,7 @@ impl NativeRoutes {
         if let Some(broker) = &self.wake_broker {
             broker.wake(owner_user_id, conv_id, None);
         }
+        super::conversations::supervision::wake_all_watch_streams();
         if let Some(hub) = &self.push_hub {
             let kind = if deleted {
                 "conv_deleted"

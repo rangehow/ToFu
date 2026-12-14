@@ -269,8 +269,32 @@ fn turn_digest(turn_id: &str) -> [u8; 32] {
     digest(b"tofu-db:turn-search:turn:v1\0", &[turn_id.as_bytes()])
 }
 
+const BLOOM_GRAM_DOMAIN: &[u8] = b"tofu-db:turn-search:gram:v1\0";
+const POSTING_GRAM_DOMAIN: &[u8] = b"tofu-db:turn-search:gram-posting:v1\0";
+
+#[inline]
+fn short_domain_digest(domain: &[u8], gram: &[u8]) -> [u8; 32] {
+    // 1..3 Unicode scalars are at most 12 UTF-8 bytes; domain (<=36) + 8-byte
+    // length + 12-byte gram <= 56 bytes, fitting a single 64-byte BLAKE3 block
+    // without initializing a 1,912-byte `blake3::Hasher`.
+    let total = domain.len() + 8 + gram.len();
+    if total <= 64 {
+        let mut buf = [0u8; 64];
+        buf[..domain.len()].copy_from_slice(domain);
+        buf[domain.len()..domain.len() + 8].copy_from_slice(&gram.len().to_be_bytes());
+        buf[domain.len() + 8..total].copy_from_slice(gram);
+        *blake3::hash(&buf[..total]).as_bytes()
+    } else {
+        digest(domain, &[gram])
+    }
+}
+
+fn bloom_gram_digest(gram: &[u8]) -> [u8; 32] {
+    short_domain_digest(BLOOM_GRAM_DOMAIN, gram)
+}
+
 fn gram_digest(gram: &[u8]) -> [u8; 32] {
-    digest(b"tofu-db:turn-search:gram-posting:v1\0", &[gram])
+    short_domain_digest(POSTING_GRAM_DOMAIN, gram)
 }
 
 enum GramList {
@@ -1030,7 +1054,11 @@ struct CachedGram {
 
 const GRAM_CACHE_ENTRIES: usize = 256;
 
-fn visit_gram_widths(value: &str, widths: &[usize], mut consume: impl FnMut(&[u8])) {
+fn visit_gram_widths_try(
+    value: &str,
+    widths: &[usize],
+    mut consume: impl FnMut(usize, &[u8]) -> io::Result<bool>,
+) -> io::Result<()> {
     // An exact, direct-mapped cache: collisions evict, never skip a distinct
     // gram. Its 3,328 stack bytes die with this chunk, regardless of text size.
     let mut cache = [CachedGram {
@@ -1050,9 +1078,19 @@ fn visit_gram_widths(value: &str, widths: &[usize], mut consume: impl FnMut(&[u8
             }
             cached.bytes[..gram.len()].copy_from_slice(gram);
             cached.length = gram.len() as u8;
-            consume(gram);
+            if !consume(width, gram)? {
+                return Ok(());
+            }
         }
     }
+    Ok(())
+}
+
+fn visit_gram_widths(value: &str, widths: &[usize], mut consume: impl FnMut(&[u8])) {
+    let _ = visit_gram_widths_try(value, widths, |_, gram| {
+        consume(gram);
+        Ok(true)
+    });
 }
 
 fn visit_cached_grams(value: &str, consume: impl FnMut(&[u8])) {
@@ -1063,6 +1101,13 @@ fn visit_cached_grams(value: &str, consume: impl FnMut(&[u8])) {
 // stay selective; the bloom path keeps its width-2/3 discipline.
 fn visit_posting_grams(value: &str, consume: impl FnMut(&[u8])) {
     visit_gram_widths(value, &[1, 2, 3], consume);
+}
+
+fn visit_posting_grams_try(
+    value: &str,
+    mut consume: impl FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<()> {
+    visit_gram_widths_try(value, &[1, 2, 3], |_, gram| consume(gram))
 }
 
 // Read-modify-write one conversation scope into one gram's packed
@@ -1093,14 +1138,13 @@ fn add_gram_posting(
             GramList::Entries(entries) => (entries, raw.len()),
         },
     };
-    if entries.contains(&scope_id) {
+    let Err(insert_at) = entries.binary_search(&scope_id) else {
         return Ok(());
-    }
+    };
     let (value, value_bytes) = if entries.len() >= GRAM_LIST_MAX_ENTRIES {
         (vec![FORMAT_VERSION, 1], 2usize)
     } else {
-        entries.push(scope_id);
-        entries.sort_unstable();
+        entries.insert(insert_at, scope_id);
         let value = encode_gram_entries(&entries)?;
         let value_bytes = value.len();
         (value, value_bytes)
@@ -1168,6 +1212,7 @@ struct GramEmission {
     excluded: bool,
     tripped: bool,
     ops: usize,
+    scope_id: Option<u64>,
     seen: std::collections::HashSet<[u8; 32]>,
 }
 
@@ -1177,9 +1222,68 @@ impl GramEmission {
             excluded: false,
             tripped: false,
             ops: 0,
+            scope_id: None,
             seen: std::collections::HashSet::new(),
         }
     }
+
+    fn resolve_scope_id(
+        &mut self,
+        database: &AuthorityDatabase,
+        transaction: &mut AuthorityTransaction,
+        scope_digest: &[u8; 32],
+    ) -> io::Result<u64> {
+        if let Some(id) = self.scope_id {
+            return Ok(id);
+        }
+        let id = generation_dictionary::lookup(database, transaction, scope_digest)?
+            .ok_or_else(|| invalid_data("search scope dictionary assignment is missing"))?;
+        self.scope_id = Some(id);
+        Ok(id)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gram_list(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    grams: &[[u8; 32]],
+    scope_digest: &[u8; 32],
+    base_bytes: u64,
+    maximum_logical_bytes_per_owner: u64,
+    gram_delta: &mut i64,
+    emission: &mut GramEmission,
+    stop: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<()> {
+    if emission.excluded || emission.tripped || grams.is_empty() {
+        return Ok(());
+    }
+    let scope_id = emission.resolve_scope_id(database, transaction, scope_digest)?;
+    for gram in grams {
+        check_search_stop(stop)?;
+        emission.ops += 1;
+        if emission.ops > GRAM_APPEND_OP_CAP {
+            let exclusion_key = key(transaction, GRAM_EXCLUSION_NAMESPACE, scope_digest)?;
+            *gram_delta += exclusion_key.key_bytes().len() as i64;
+            database.entity_put(transaction, exclusion_key, Vec::new())?;
+            emission.excluded = true;
+            return Ok(());
+        }
+        add_gram_posting(
+            database,
+            transaction,
+            gram,
+            scope_id,
+            base_bytes,
+            maximum_logical_bytes_per_owner,
+            gram_delta,
+            &mut emission.tripped,
+        )?;
+        if emission.tripped {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1197,14 +1301,12 @@ fn emit_text_grams(
     if emission.excluded || emission.tripped {
         return Ok(());
     }
-    let scope_id = generation_dictionary::lookup(database, transaction, scope_digest)?
-        .ok_or_else(|| invalid_data("search scope dictionary assignment is missing"))?;
-    let mut grams = Vec::new();
-    visit_posting_grams(lowered, |gram| grams.push(gram_digest(gram)));
-    for gram in grams {
+    let scope_id = emission.resolve_scope_id(database, transaction, scope_digest)?;
+    visit_posting_grams_try(lowered, |raw_gram| {
         check_search_stop(stop)?;
+        let gram = gram_digest(raw_gram);
         if !emission.seen.insert(gram) {
-            continue;
+            return Ok(true);
         }
         emission.ops += 1;
         if emission.ops > GRAM_APPEND_OP_CAP {
@@ -1212,7 +1314,7 @@ fn emit_text_grams(
             *gram_delta += exclusion_key.key_bytes().len() as i64;
             database.entity_put(transaction, exclusion_key, Vec::new())?;
             emission.excluded = true;
-            return Ok(());
+            return Ok(false);
         }
         add_gram_posting(
             database,
@@ -1224,11 +1326,8 @@ fn emit_text_grams(
             gram_delta,
             &mut emission.tripped,
         )?;
-        if emission.tripped {
-            return Ok(());
-        }
-    }
-    Ok(())
+        Ok(!emission.tripped)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1244,20 +1343,19 @@ fn retract_text_grams(
 ) -> io::Result<()> {
     let scope_id = generation_dictionary::lookup(database, transaction, scope_digest)?
         .ok_or_else(|| invalid_data("search scope dictionary assignment is missing"))?;
-    let mut grams = Vec::new();
-    visit_posting_grams(lowered, |gram| grams.push(gram_digest(gram)));
-    for gram in grams {
+    visit_posting_grams_try(lowered, |raw_gram| {
         check_search_stop(stop)?;
         if *ops >= GRAM_REMOVE_OP_CAP {
-            return Ok(());
+            return Ok(false);
         }
+        let gram = gram_digest(raw_gram);
         if !seen.insert(gram) {
-            continue;
+            return Ok(true);
         }
         *ops += 1;
         remove_gram_posting(database, transaction, &gram, scope_id, gram_delta)?;
-    }
-    Ok(())
+        Ok(*ops < GRAM_REMOVE_OP_CAP)
+    })
 }
 
 fn insert_posting_grams(lowered: &str, grams: &mut std::collections::HashSet<[u8; 32]>) {
@@ -1266,15 +1364,19 @@ fn insert_posting_grams(lowered: &str, grams: &mut std::collections::HashSet<[u8
     });
 }
 
+#[inline]
+fn bloom_set_gram(bloom: &mut [u8; BLOOM_BYTES], gram: &[u8]) {
+    let hash = bloom_gram_digest(gram);
+    for index in 0..BLOOM_HASHES {
+        let offset = index * 2;
+        let bit = u16::from_be_bytes([hash[offset], hash[offset + 1]]) as usize % (BLOOM_BYTES * 8);
+        bloom[bit / 8] |= 1 << (bit % 8);
+    }
+}
+
 fn bloom_add(bloom: &mut [u8; BLOOM_BYTES], value: &str) {
     visit_cached_grams(value, |gram| {
-        let hash = digest(b"tofu-db:turn-search:gram:v1\0", &[gram]);
-        for index in 0..BLOOM_HASHES {
-            let offset = index * 2;
-            let bit =
-                u16::from_be_bytes([hash[offset], hash[offset + 1]]) as usize % (BLOOM_BYTES * 8);
-            bloom[bit / 8] |= 1 << (bit % 8);
-        }
+        bloom_set_gram(bloom, gram);
     });
 }
 
@@ -1282,10 +1384,7 @@ fn bloom_query_bits(value: &str) -> Vec<usize> {
     let width = if value.chars().count() >= 3 { 3 } else { 2 };
     let mut bits = Vec::new();
     for (start, end) in gram_ranges(value, width) {
-        let hash = digest(
-            b"tofu-db:turn-search:gram:v1\0",
-            &[&value.as_bytes()[start..end]],
-        );
+        let hash = bloom_gram_digest(&value.as_bytes()[start..end]);
         for index in 0..BLOOM_HASHES {
             let offset = index * 2;
             let bit =
@@ -1293,6 +1392,8 @@ fn bloom_query_bits(value: &str) -> Vec<usize> {
             bits.push(bit);
         }
     }
+    bits.sort_unstable();
+    bits.dedup();
     bits
 }
 
@@ -1886,8 +1987,10 @@ impl OpenTurnSearchProjection {
             built_generation,
             bloom: [0; BLOOM_BYTES],
         };
-        bloom_add(&mut header.bloom, &conversation_id.to_lowercase());
-        bloom_add(&mut header.bloom, &title.to_lowercase());
+        let lowered_id = conversation_id.to_lowercase();
+        let lowered_title = title.to_lowercase();
+        bloom_add(&mut header.bloom, &lowered_id);
+        bloom_add(&mut header.bloom, &lowered_title);
         *usage = usage
             .checked_add(header_charge(&header)?)
             .filter(|n| *n <= self.maximum_logical_bytes_per_owner)
@@ -1897,7 +2000,7 @@ impl OpenTurnSearchProjection {
                 )
             })?;
         let digest = scope_digest(conversation_id, &header.scope);
-        let (_, dictionary_bytes) = generation_dictionary::allocate(
+        let (scope_id, dictionary_bytes) = generation_dictionary::allocate(
             &self.database,
             transaction,
             &digest,
@@ -1907,7 +2010,8 @@ impl OpenTurnSearchProjection {
             crate::resource_exhaustion::accounting_overflow("search dictionary usage overflow")
         })?;
         let mut emission = self.scope_emission(transaction, &digest)?;
-        for lowered in [title.to_lowercase(), conversation_id.to_lowercase()] {
+        emission.scope_id = Some(scope_id);
+        for lowered in [lowered_title, lowered_id] {
             emit_text_grams(
                 &self.database,
                 transaction,
@@ -2273,8 +2377,14 @@ impl OpenTurnSearchProjection {
                 .ok_or_else(|| invalid_data("search item charge is malformed"))?
         };
         let mut row_bytes = 0u64;
-        match &item.content {
-            ScopeItemContent::Hidden => state.complete = true,
+        let (mut encoded_rows, state_bytes) = match &item.content {
+            ScopeItemContent::Hidden => {
+                state.complete = true;
+                let rows = encode_item(&state)?;
+                let state_bytes =
+                    item_rows_bytes(transaction, &conversation_id, &scope, item.key, &rows)?;
+                (rows, state_bytes)
+            }
             ScopeItemContent::Oversized => {
                 state.oversized = true;
                 state.complete = true;
@@ -2282,6 +2392,10 @@ impl OpenTurnSearchProjection {
                     .incomplete_items
                     .checked_add(1)
                     .ok_or_else(|| invalid_data("search coverage count overflow"))?;
+                let rows = encode_item(&state)?;
+                let state_bytes =
+                    item_rows_bytes(transaction, &conversation_id, &scope, item.key, &rows)?;
+                (rows, state_bytes)
             }
             ScopeItemContent::Documents { documents, last } => {
                 // The state row's final size is known before any document is
@@ -2315,7 +2429,9 @@ impl OpenTurnSearchProjection {
                     }
                 }
                 state.complete = *last;
-                let state_bytes = record_bytes(transaction, &state)?;
+                let rows = encode_item(&state)?;
+                let state_bytes =
+                    item_rows_bytes(transaction, &conversation_id, &scope, item.key, &rows)?;
                 let state_growth = state_bytes
                     .checked_sub(previous_charge.saturating_sub(previous_rows))
                     .ok_or_else(|| invalid_data("search item state shrank"))?;
@@ -2346,9 +2462,9 @@ impl OpenTurnSearchProjection {
                             )
                         })?;
                 }
+                (rows, state_bytes)
             }
-        }
-        let state_bytes = record_bytes(transaction, &state)?;
+        };
         state.charged_bytes = previous_rows
             .checked_add(row_bytes)
             .and_then(|n| n.checked_add(state_bytes))
@@ -2357,7 +2473,12 @@ impl OpenTurnSearchProjection {
             .charged_bytes
             .checked_sub(previous_charge)
             .ok_or_else(|| invalid_data("search item charge shrank"))?;
-        self.store_item(transaction, header, encode_item(&state)?, item.key)?;
+        // Patch the fixed-width `charged_bytes` field at bytes [11..19] in place
+        // (format: version[1] + kind[1] + flags[1] + revision[8] + charged_bytes[8]),
+        // avoiding two redundant full item-entry re-encodes.
+        encoded_rows.state[11..19].copy_from_slice(&state.charged_bytes.to_be_bytes());
+        debug_assert_eq!(encoded_rows, encode_item(&state).unwrap());
+        self.store_item(transaction, header, encoded_rows, item.key)?;
         header.item_bytes = header
             .item_bytes
             .checked_add(delta)
@@ -2392,9 +2513,36 @@ impl OpenTurnSearchProjection {
         {
             return Err(invalid_input("invalid bounded search chunk"));
         }
+        let meta_key = turn_meta_key(
+            transaction,
+            &header.conversation_id,
+            &header.scope,
+            document.ordinal,
+            &document.turn_id,
+            document.chunk_index,
+        )?;
+        if self.database.entity_get(transaction, &meta_key)?.is_some() {
+            return Err(invalid_input("search projection page repeats a turn"));
+        }
         let lowered = document.search_text.to_lowercase();
         let mut bloom = [0; BLOOM_BYTES];
-        bloom_add(&mut bloom, &lowered);
+        let mut pending_grams: Vec<[u8; 32]> = Vec::new();
+        let collect_postings = !emission.excluded && !emission.tripped;
+        let max_new_grams = (GRAM_APPEND_OP_CAP + 1).saturating_sub(emission.ops);
+        // Single fused pass over widths [1, 2, 3]: populate chunk bloom (widths 2/3)
+        // and collect unique unseen posting gram digests inline up to the append cap.
+        visit_gram_widths_try(&lowered, &[1, 2, 3], |width, gram| {
+            if width >= 2 {
+                bloom_set_gram(&mut bloom, gram);
+            }
+            if collect_postings && pending_grams.len() < max_new_grams {
+                let digest = gram_digest(gram);
+                if emission.seen.insert(digest) {
+                    pending_grams.push(digest);
+                }
+            }
+            Ok(true)
+        })?;
         for (target, source) in header.bloom.iter_mut().zip(bloom) {
             *target |= source;
         }
@@ -2420,17 +2568,6 @@ impl OpenTurnSearchProjection {
             role: document.role.clone(),
             match_field: document.match_field.clone(),
         };
-        let meta_key = turn_meta_key(
-            transaction,
-            &header.conversation_id,
-            &header.scope,
-            document.ordinal,
-            &document.turn_id,
-            document.chunk_index,
-        )?;
-        if self.database.entity_get(transaction, &meta_key)?.is_some() {
-            return Err(invalid_input("search projection page repeats a turn"));
-        }
         let meta_bytes = encode_meta(&meta)?;
         let mut added = (meta_key.key_bytes().len() + meta_bytes.len()) as u64;
         self.database
@@ -2449,10 +2586,10 @@ impl OpenTurnSearchProjection {
             self.database
                 .entity_put(transaction, chunk_key, chunk.to_vec())?;
         }
-        emit_text_grams(
+        emit_gram_list(
             &self.database,
             transaction,
-            &lowered,
+            &pending_grams,
             digest,
             usage.checked_add(added).ok_or_else(|| {
                 crate::resource_exhaustion::accounting_overflow("search projection usage overflow")

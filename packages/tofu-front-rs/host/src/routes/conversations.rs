@@ -71,6 +71,7 @@ mod queue_and_branches;
 mod read_list;
 mod reference_export;
 mod settings_resolution;
+pub(crate) mod supervision;
 mod sync_projection;
 mod turn_artifacts;
 mod turn_mutations;
@@ -139,7 +140,13 @@ pub(super) const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
 
 const HEADER_X_TOTAL_COUNT: HeaderName = HeaderName::from_static("x-total-count");
 
-const RESERVED_CONVERSATION_SINGLE_SEGMENTS: [&str; 2] = ["pending-resume", "search"];
+const RESERVED_CONVERSATION_SINGLE_SEGMENTS: [&str; 5] = [
+    "pending-resume",
+    "search",
+    "snapshot",
+    "watches",
+    "watch-events",
+];
 
 const SIDECAR_BLOCK_FIELDS: &[(&str, &str)] = &[
     ("origin", "origin"),
@@ -269,12 +276,19 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             }
         }
     }
+    if path == "/api/v4/conversations" {
+        return method == Method::POST;
+    }
     if let Some(rest) = path.strip_prefix("/api/v4/conversations/") {
         if rest.is_empty() {
             return false;
         }
         let parts: Vec<&str> = rest.split('/').collect();
         return match parts.as_slice() {
+            ["watches"] => method == Method::POST,
+            ["watches", raw_watch_id] => {
+                method == Method::DELETE && percent_decode_segment(raw_watch_id).is_some()
+            }
             [raw_id] => {
                 method == Method::DELETE
                     && !RESERVED_CONVERSATION_SINGLE_SEGMENTS.contains(raw_id)
@@ -286,7 +300,10 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             [raw_id, "settings", "resolve"] => {
                 method == Method::PATCH && percent_decode_segment(raw_id).is_some()
             }
-            [raw_id, "restore"] | [raw_id, "clone"] | [raw_id, "compact"] => {
+            [raw_id, "restore"]
+            | [raw_id, "clone"]
+            | [raw_id, "compact"]
+            | [raw_id, "intervene"] => {
                 method == Method::POST && percent_decode_segment(raw_id).is_some()
             }
             ["branches", "classify"] | ["config", "resolve"] | ["settings", "resolve"] => {
@@ -498,13 +515,21 @@ pub(crate) async fn handle(
     }
 
     if path == "/api/v4/conversations" {
-        if !matches!(method, &Method::GET | &Method::HEAD) {
-            return None;
-        }
-        return Some(
-            handle_list_conversations(routes, method, path, query, headers, principal, request_id)
+        return match *method {
+            Method::GET | Method::HEAD => Some(
+                handle_list_conversations(
+                    routes, method, path, query, headers, principal, request_id,
+                )
                 .await,
-        );
+            ),
+            Method::POST => Some(
+                supervision::handle_create_conversation(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            ),
+            _ => None,
+        };
     }
     let rest = path.strip_prefix("/api/v4/conversations/")?;
     if rest.is_empty() {
@@ -512,6 +537,55 @@ pub(crate) async fn handle(
     }
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
+        ["snapshot"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                supervision::handle_conversations_snapshot(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        ["watches"] => match *method {
+            Method::GET | Method::HEAD => Some(
+                supervision::handle_list_watches(
+                    routes, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            ),
+            Method::POST => Some(
+                supervision::handle_create_watch(
+                    routes, method, path, headers, body, principal, request_id,
+                )
+                .await,
+            ),
+            _ => None,
+        },
+        ["watches", raw_watch_id] => {
+            if method != Method::DELETE {
+                return None;
+            }
+            let watch_id = percent_decode_segment(raw_watch_id)?;
+            Some(
+                supervision::handle_delete_watch(
+                    routes, &watch_id, method, path, principal, request_id,
+                )
+                .await,
+            )
+        }
+        ["watch-events"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            Some(
+                supervision::handle_watch_events_sse(
+                    routes, method, path, query, principal, request_id,
+                )
+                .await,
+            )
+        }
         ["search"] => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
@@ -552,6 +626,30 @@ pub(crate) async fn handle(
             Some(
                 handle_conversation_preview(
                     routes, &conv_id, method, path, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "tail"] => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                supervision::handle_conversation_tail(
+                    routes, &conv_id, method, path, query, headers, principal, request_id,
+                )
+                .await,
+            )
+        }
+        [raw_conv_id, "intervene"] => {
+            if method != Method::POST {
+                return None;
+            }
+            let conv_id = percent_decode_segment(raw_conv_id)?;
+            Some(
+                supervision::handle_intervene_conversation(
+                    routes, &conv_id, method, path, headers, body, principal, request_id,
                 )
                 .await,
             )

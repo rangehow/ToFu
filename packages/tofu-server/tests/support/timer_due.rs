@@ -347,7 +347,6 @@ fn sqlite_timer_due_advances_on_startup_and_committed_wake() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_timer_due_advances_on_startup_and_committed_wake() {
     let root = scratch("tofudb-timer-due");
     let authority = start_native_authority(&root, false);

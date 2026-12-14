@@ -15,7 +15,6 @@ fn sqlite_persists_reading_state_for_retained_paper() {
 }
 
 #[test]
-#[ignore = "requires standalone TofuDB in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_persists_reading_state_for_retained_paper() {
     verify(false);
 }

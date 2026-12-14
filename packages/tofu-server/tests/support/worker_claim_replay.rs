@@ -76,7 +76,6 @@ fn sqlite_lost_claim_reply_replays_the_committed_fence() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_lost_claim_reply_replays_the_committed_fence() {
     verify_lost_claim_reply(false);
 }

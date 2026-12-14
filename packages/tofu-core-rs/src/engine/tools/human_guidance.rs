@@ -182,6 +182,7 @@ impl ProductionToolPort {
         let conversation = self.conversation_id.clone();
         let turn = turn_id.clone();
         let client = Arc::clone(client);
+        let watch_client = Arc::clone(&client);
         let tenant_id = client.tenant_id();
         let target = self
             .task_id
@@ -220,24 +221,54 @@ impl ProductionToolPort {
             .ok_or("human guidance ID is already pending")?;
 
         let prompt_question = question.clone();
+        let watch_conv = self.conversation_id.clone();
+        let watch_turn = turn_id.clone();
+        let watch_gid = guidance_id.clone();
+        let watch_question = question.clone();
+        let watch_response_type = response_type.clone();
+        let watch_options = options.clone();
+        let watch_tool_name = call.name.clone();
+        let watch_data_root = self.data_root.clone();
         Ok(Some(PreparedHumanGuidance {
             question,
             response_type,
             options,
-            wait: Box::new(move || loop {
-                if cancel.is_cancelled() {
-                    return ToolRun::Cancelled { entered: true };
-                }
-                if let Some(response) = waiter.wait_timeout(Duration::from_millis(50)) {
-                    return ToolRun::Finished {
-                        output: json!({
-                            "guidance_id": guidance_id,
-                            "question": prompt_question,
-                            "response": response,
-                        })
-                        .to_string(),
-                        is_error: false,
-                    };
+            wait: Box::new(move || {
+                // `session.rs` enters `wait` only after `human_guidance_request` is committed
+                // to durable storage, so firing watch dispatch here has zero race condition:
+                // subscribers immediately observe the open question and can wake the live gate.
+                let _ = super::conversation_supervision::dispatch_conversation_watch_transition(
+                    &watch_client,
+                    owner,
+                    &watch_conv,
+                    tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser,
+                    Some(&watch_turn),
+                    Some(&watch_gid),
+                    json!({
+                        "guidance_id": watch_gid,
+                        "source": "turn_gate",
+                        "tool_name": watch_tool_name,
+                        "question": watch_question,
+                        "response_type": watch_response_type,
+                        "options": watch_options,
+                    }),
+                    watch_data_root.as_deref(),
+                );
+                loop {
+                    if cancel.is_cancelled() {
+                        return ToolRun::Cancelled { entered: true };
+                    }
+                    if let Some(response) = waiter.wait_timeout(Duration::from_millis(50)) {
+                        return ToolRun::Finished {
+                            output: json!({
+                                "guidance_id": guidance_id,
+                                "question": prompt_question,
+                                "response": response,
+                            })
+                            .to_string(),
+                            is_error: false,
+                        };
+                    }
                 }
             }),
         }))

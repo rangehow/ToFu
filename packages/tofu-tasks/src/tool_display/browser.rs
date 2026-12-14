@@ -127,7 +127,7 @@ pub(crate) fn format_browser_start(tool_name: &str, m: &Map<String, Value>) -> O
             let shown = if q.is_empty() { "all" } else { q.as_str() };
             format!("Search history [{shown}]")
         }
-        "browser_close_tab" => {
+        "browser_close_tab" | "browser_close" => {
             if tid.is_some_and(|v| !v.is_null()) {
                 format!("Close {}", lbl())
             } else if let Some(Value::Array(ids)) = m.get("tabIds").or_else(|| m.get("tab_ids")) {

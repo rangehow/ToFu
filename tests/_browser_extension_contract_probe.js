@@ -28,6 +28,7 @@ function listeners() {
 }
 
 const debuggerEvents = listeners();
+const tabCreatedEvents = listeners();
 const tabRemovedEvents = listeners();
 const operations = [];
 const createdTabOptions = [];
@@ -61,6 +62,7 @@ const chrome = {
     onReferenceFragmentUpdated: listeners(),
   },
   tabs: {
+    onCreated: tabCreatedEvents,
     onRemoved: tabRemovedEvents,
     onUpdated: listeners(),
     create: async (options) => {
@@ -1969,6 +1971,9 @@ const probes = {
   'preseedAddress:prefixConfigured': preseedAddressProbe,
   'preseedAddress:prefixPreseed': preseedAddressProbe,
   pageObservation: () => require('./support/browser_observation_probe.cjs')({context, chrome, vm}),
+  ...Object.fromEntries(['zeroDomPollution', 'pageExecute', 'automationInheritance', 'missingCommands'].map(name => [
+    `overhaul:${name}`, () => require('./support/browser_overhaul_probe.cjs')(
+      {context, chrome, vm, tabCreatedEvents, sessionData, mode: `overhaul:${name}`})])),
   frameAuthority: () => require('./support/browser_frame_authority_probe.cjs')({context, chrome, vm}),
   ...Object.fromEntries(['loading', 'retry', 'after', 'normal', 'subframe',
     'requestedSubframe', 'requestedDocument', 'noDocumentId', 'noFrameId',

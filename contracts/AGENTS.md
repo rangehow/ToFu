@@ -93,6 +93,7 @@ Authority by surface:
 | `contracts/request_inspector_projection_v1.json` | `packages/tofu-db/src/generated_request_inspector_projection.rs` |
 | `contracts/native_checkpoint_control_v1.schema.json` | `packages/tofu-db/src/generated_checkpoint_transport.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json` |
 | `contracts/tool_result_surfaces_v1.json` | `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts` |
+| `contracts/browser_command_timeouts_v1.json` | `packages/tofu-browser/src/generated_command_timeouts.rs`, `browser_extension/worker/command-timeouts.generated.js` |
 | `contracts/native_checkpoint_storage_abi_v1.json` | `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs` |
 
 Frontend-only contract scripts in `package.json` (`npm run generate:i18n`,

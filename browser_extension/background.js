@@ -13,6 +13,7 @@
  */
 
 importScripts(
+  'worker/command-timeouts.generated.js',
   'worker/server-url.js',
   'worker/main-document.js',
   'worker/result-outbox.js',
@@ -27,7 +28,6 @@ importScripts(
 const FETCH_TIMEOUT    = 12000;   // Abort fetch after 12s (server long-polls 8s)
 const POLL_INTERVAL    = 0;       // 0ms gap between long-polls (server blocks 8s, so no busy-loop)
 const POLL_RETRY_DELAY = 3000;    // ms to wait after an error before retrying
-const COMMAND_TIMEOUT  = 25000;   // Per-command execution timeout
 // 401 handling: a wrong/missing bridge secret will NEVER succeed, so retrying
 // at a fixed cadence just floods the server's auth log (measured ~400 401s per
 // hour on 2026-08-01 from this very loop). Back off exponentially and park at a
@@ -37,23 +37,13 @@ const AUTH_RETRY_BASE_DELAY = 9000;    // first 401 retry (~POLL_RETRY_DELAY × 
 const AUTH_RETRY_MAX_DELAY  = 300000;  // parked probe cadence (5 min)
 const AUTH_GIVE_UP_AFTER    = 5;       // consecutive 401s → needs-re-pair state
 const UPGRADE_RETRY_DELAY   = 300000;  // old protocol cannot heal by busy retry
-// Some commands can legitimately take longer than the default; override here.
-const COMMAND_TIMEOUT_OVERRIDES = {
-  fetch_url: 35000,       // navigation + bounded SPA/network settle
-  research_url: 80000,    // bounded scroll/pagination + network/body capture
-  devtools: 35000,        // bounded console observation / debugger command
-  screenshot_tab: 55000,  // full-page CDP capture + lazy-load wait
-  wait_download: 65000,
-  execute_js: 100000,     // single-pass whole-form fill (fill+verify+submit) must
-                          // finish inside the 120s server command ceiling; the
-                          // default 25s killed large forms mid-fill
-  fetch_file_to_server: 125000, // bounded browser response → server stream
-};
+// COMMAND_TIMEOUT and COMMAND_TIMEOUT_OVERRIDES are loaded from
+// worker/command-timeouts.generated.js (contracts/browser_command_timeouts_v1.json).
 const PROTOCOL_VERSION = 2;
 const BROWSER_CAPABILITIES = [
-  'tabs', 'navigate', 'read', 'snapshot', 'click', 'drag', 'som_overlay', 'fill', 'press',
-  'select', 'scroll', 'wait', 'execute', 'iframes', 'frame_authority', 'network_capture',
-  'network_body', 'deep_collect', 'research_hints', 'research_origin_guard',
+  'tabs', 'navigate', 'read', 'snapshot', 'snapshot_identity', 'click', 'drag', 'som_overlay',
+  'fill', 'press', 'select', 'scroll', 'wait', 'execute', 'iframes', 'frame_authority',
+  'network_capture', 'network_body', 'deep_collect', 'research_hints', 'research_origin_guard',
   'devtools_console', 'js_debugger',
   'upload', 'file_export', 'downloads', 'screenshot', 'cookie_match', 'cookie_presence',
 ];
@@ -85,6 +75,7 @@ let _temporaryTabRecovery = null;
 const AUTOMATION_TAB_SESSION_KEY = 'automationTabIds';
 const AUTOMATION_TAB_LEDGER_MAX = 32;
 const _automationTabIds = new Set();
+const _forgottenAutomationTabIds = new Set();
 let _automationTabLedgerTail = Promise.resolve();
 let _automationTabRestore = null;
 
@@ -232,6 +223,19 @@ chrome.webNavigation.onHistoryStateUpdated.addListener(
   _invalidateRecentNetworkOnUncapturedNavigation);
 chrome.webNavigation.onReferenceFragmentUpdated.addListener(
   _invalidateRecentNetworkOnUncapturedNavigation);
+if (chrome.tabs && chrome.tabs.onCreated && typeof chrome.tabs.onCreated.addListener === 'function') {
+  chrome.tabs.onCreated.addListener((tab) => {
+    if (!tab || !Number.isInteger(tab.id) || tab.id <= 0) return;
+    const openerId = Number(tab.openerTabId);
+    if (!Number.isInteger(openerId) || openerId <= 0) return;
+    if (_isOwnServerTab(tab)) return;
+    _restoreAutomationTabs().then(() => {
+      if (_automationTabIds.has(openerId) && !_temporaryTabIds.has(tab.id)) {
+        _rememberAutomationTab(tab.id);
+      }
+    }).catch(() => {});
+  });
+}
 chrome.tabs.onRemoved.addListener((tabId) => {
   _recentNetworkByTab.delete(Number(tabId));
   _recentDevtoolsByTab.delete(Number(tabId));
@@ -697,9 +701,21 @@ function executeAndReport(command, connection = bridgeConnection()) {
   return bridgeCommands.execute(command, connection);
 }
 
+function _tofuError(message, phase = 'runtime', extra = {}) {
+  const err = new Error(String(message || 'Browser command failed'));
+  err.tofuPhase = phase;
+  if (extra && extra.code) err.tofuCode = String(extra.code);
+  if (extra && extra.stack) err.tofuStack = String(extra.stack);
+  if (extra && extra.page && typeof extra.page === 'object') err.tofuPage = extra.page;
+  return err;
+}
+
 function withTimeout(promise, ms, timeoutMsg) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(timeoutMsg)), ms);
+    const timer = setTimeout(
+      () => reject(_tofuError(timeoutMsg, 'timeout', { code: 'extension_command_timeout' })),
+      ms,
+    );
     promise.then(
       (val) => { clearTimeout(timer); resolve(val); },
       (err) => { clearTimeout(timer); reject(err); },
@@ -742,6 +758,9 @@ async function executeCommand(type, params, temporaryTabs, connection = bridgeCo
     case 'summarize_page': return cmdSummarizePage(params);
     case 'get_app_state':  return cmdGetAppState(params);
     case 'download':       return cmdDownload(params, connection);
+    case 'download_url':   return cmdDownloadUrl(params);
+    case 'resolve_download_url': return cmdResolveDownloadUrl(params);
+    case 'site_capability': return cmdSiteCapability(params, temporaryTabs, connection);
     case 'notify':         return cmdNotify(params);
     case 'fetch_url':      return cmdFetchUrl(params, temporaryTabs, connection);
     case 'fetch_file_to_server': return cmdFetchFileToServer(params, connection);
@@ -751,6 +770,7 @@ async function executeCommand(type, params, temporaryTabs, connection = bridgeCo
     case 'page_snapshot':  return cmdPageSnapshot(params);
     case 'page_som_overlay': return cmdPageSomOverlay(params);
     case 'page_click':     return cmdPageClick(params);
+    case 'page_check':     return cmdPageCheck(params);
     case 'page_drag':      return cmdPageDrag(params);
     case 'page_fill':      return cmdPageFill(params);
     case 'page_press':     return cmdPagePress(params);
@@ -761,7 +781,7 @@ async function executeCommand(type, params, temporaryTabs, connection = bridgeCo
     case 'network_capture_stop': return cmdNetworkCaptureStop(params);
     case 'wait_download':  return cmdWaitDownload(params, connection);
     default:
-      throw new Error(`Unknown command: ${type}`);
+      throw _tofuError(`Unknown command: ${type}`, 'precheck', { code: 'unknown_command' });
   }
 }
 
@@ -777,6 +797,17 @@ async function cmdListTabs(params) {
   if (params.url) queryOpts.url = params.url;
 
   const tabs = await chrome.tabs.query(queryOpts);
+  if (Object.keys(queryOpts).length === 0 && tabs.length > 0 && _automationTabIds.size > 0) {
+    const openIds = new Set(tabs.map(t => Number(t.id)));
+    let pruned = false;
+    for (const id of [..._automationTabIds]) {
+      if (!openIds.has(id)) {
+        _automationTabIds.delete(id);
+        pruned = true;
+      }
+    }
+    if (pruned) _persistAutomationTabs();
+  }
   return tabs.map(t => ({
     id: t.id,
     title: t.title || '',
@@ -1128,6 +1159,21 @@ function _executeInPage(code) {
 
 const FULL_PAGE_MAX_HEIGHT_PX = 16000;  // Chrome texture/CDP safety cap
 
+async function _cleanupSomOverlay(tabId) {
+  if (tabId == null) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: Number(tabId) },
+      func: () => {
+        const root = document.getElementById('tofu-som-overlay-root');
+        if (root) root.remove();
+      },
+    });
+  } catch (_) {
+    // Best-effort cleanup; never fail a screenshot on protected/closed tabs.
+  }
+}
+
 async function cmdScreenshotTab(params) {
   await _assertExpectedDomain(params);
   const format   = params.format || 'png';
@@ -1147,35 +1193,41 @@ async function cmdScreenshotTab(params) {
   // activation, no focus stealing. Only the last-resort captureVisibleTab path
   // must bring the tab to the front (the visible "navigation" flicker), so it
   // runs solely when every CDP attempt fails (e.g. DevTools already attached).
-  if (fullPage) {
-    try {
-      return await _screenshotFullPageCDP(tabId, format, quality);
-    } catch (err) {
-      console.warn('[Screenshot] Full-page CDP failed, trying viewport CDP:', err && err.message);
+  try {
+    if (fullPage) {
       try {
-        const res = await _screenshotViewportCDP(tabId, format, quality);
-        res.fallbackReason = String((err && err.message) || err || 'full-page CDP failed');
-        return res;
-      } catch (err2) {
-        console.warn('[Screenshot] Viewport CDP failed, falling back to captureVisibleTab:', err2 && err2.message);
-        const res = await _screenshotViewport(tabId, format, quality);
-        res.fullPage = false;
-        res.fallbackReason = String((err2 && err2.message) || err2 || 'CDP unavailable');
-        return res;
+        return await _screenshotFullPageCDP(tabId, format, quality);
+      } catch (err) {
+        console.warn('[Screenshot] Full-page CDP failed, trying viewport CDP:', err && err.message);
+        try {
+          const res = await _screenshotViewportCDP(tabId, format, quality);
+          res.fallbackReason = String((err && err.message) || err || 'full-page CDP failed');
+          return res;
+        } catch (err2) {
+          console.warn('[Screenshot] Viewport CDP failed, falling back to captureVisibleTab:', err2 && err2.message);
+          const res = await _screenshotViewport(tabId, format, quality);
+          res.fullPage = false;
+          res.fallbackReason = String((err2 && err2.message) || err2 || 'CDP unavailable');
+          return res;
+        }
       }
     }
-  }
 
-  // Viewport-only request: still prefer the background CDP capture so we don't
-  // yank the tab to the foreground; only fall back to captureVisibleTab if CDP
-  // can't attach.
-  try {
-    return await _screenshotViewportCDP(tabId, format, quality);
-  } catch (err) {
-    console.warn('[Screenshot] Viewport CDP failed, falling back to captureVisibleTab:', err && err.message);
-    const res = await _screenshotViewport(tabId, format, quality);
-    res.fallbackReason = String((err && err.message) || err || 'CDP unavailable');
-    return res;
+    // Viewport-only request: still prefer the background CDP capture so we don't
+    // yank the tab to the foreground; only fall back to captureVisibleTab if CDP
+    // can't attach.
+    try {
+      return await _screenshotViewportCDP(tabId, format, quality);
+    } catch (err) {
+      console.warn('[Screenshot] Viewport CDP failed, falling back to captureVisibleTab:', err && err.message);
+      const res = await _screenshotViewport(tabId, format, quality);
+      res.fallbackReason = String((err && err.message) || err || 'CDP unavailable');
+      return res;
+    }
+  } finally {
+    if (params.keepOverlay !== true) {
+      await _cleanupSomOverlay(tabId);
+    }
   }
 }
 
@@ -2178,10 +2230,26 @@ function _pageInteraction(operation, args) {
     return null;
   }
 
-  function _actionablePoint(selector, scrollTo, forwardTarget) {
-    const el = document.querySelector(selector);
-    if (!el) return { error: `Element not found: ${selector}`, targetCode: TARGET.NOT_FOUND };
-    if (!el.isConnected) return { error: 'Element left the document', targetCode: TARGET.DETACHED };
+  function _queryTarget(selector, ref) {
+    if (ref) {
+      const reg = document[Symbol.for('tofu.pageRefRegistry')];
+      const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+      const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+      if (resolved && resolved.isConnected !== false) return resolved;
+      const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return document.querySelector(`[data-tofu-ref="${escaped}"]`);
+    }
+    return selector ? document.querySelector(selector) : null;
+  }
+
+  function _actionablePoint(selector, scrollTo, forwardTarget, ref) {
+    const el = _queryTarget(selector, ref);
+    if (!el) {
+      return ref
+        ? { error: `Element ref "${ref}" is no longer in the document. Take a fresh browser_snapshot.`, targetCode: TARGET.DETACHED }
+        : { error: `Element not found: ${selector}`, targetCode: TARGET.NOT_FOUND };
+    }
+    if (el.isConnected === false) return { error: 'Element left the document', targetCode: TARGET.DETACHED };
 
     // Forwarding: a custom-control wrapper carries the hidden input it drives.
     // Prefer interacting with the real control; fall back to the wrapper when
@@ -2234,8 +2302,8 @@ function _pageInteraction(operation, args) {
     };
   }
 
-  function _locateElement(selector, scrollTo, forwardTarget) {
-    const res = _actionablePoint(selector, scrollTo, forwardTarget);
+  function _locateElement(selector, scrollTo, forwardTarget, ref) {
+    const res = _actionablePoint(selector, scrollTo, forwardTarget, ref);
     if (res.error) return { error: res.error, targetCode: res.targetCode, obscuring: res.obscuring };
     return { x: res.x, y: res.y, tag: res.tag, text: res.text, forwarded: res.forwarded };
   }
@@ -2497,20 +2565,21 @@ function _pageInteraction(operation, args) {
 // hidden input and classifies failures with the TARGET_* taxonomy.
 
 
-async function _cdpLocate(tabId, selector, scrollTo, forwardTarget) {
+async function _cdpLocate(tabId, selector, scrollTo, forwardTarget, ref) {
+  // Run locator in ISOLATED world so ref resolution reads the isolated-world
+  // registry directly with zero DOM attribute writes.
   const results = await chrome.scripting.executeScript({
     target: { tabId },
-    world: 'MAIN',
     func: _pageInteraction,
-    args: ['_locateElement', [selector, scrollTo, forwardTarget || null]],
+    args: ['_locateElement', [selector || null, scrollTo, forwardTarget || null, ref || null]],
   });
   const loc = results && results[0] && results[0].result;
   if (!loc) throw new Error('No result from locator script');
   return loc;
 }
 
-async function _cdpClick(tabId, selector, rightClick, scrollTo, forwardTarget) {
-  const loc = await _cdpLocate(tabId, selector, scrollTo, forwardTarget);
+async function _cdpClick(tabId, selector, rightClick, scrollTo, forwardTarget, ref) {
+  const loc = await _cdpLocate(tabId, selector, scrollTo, forwardTarget, ref);
   if (loc.error) return { clicked: false, error: loc.error, targetCode: loc.targetCode, obscuring: loc.obscuring };
   const button = rightClick ? 'right' : 'left';
   const buttons = rightClick ? 2 : 1;
@@ -2644,18 +2713,20 @@ async function _cdpKeyboard(tabId, keys, selector) {
 
 async function cmdClickElement(params) {
   const tabId = params.tabId;
-  if (tabId == null) throw new Error('No tabId specified');
-  if (!params.selector) throw new Error('No selector specified');
+  if (tabId == null) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  if (!params.selector && !params.ref) {
+    throw _tofuError('No selector or ref specified', 'precheck', { code: 'missing_target' });
+  }
 
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
   } catch (e) {
-    throw new Error(`Tab ${tabId} not found: ${e.message}`);
+    throw _tofuError(`Tab ${tabId} not found: ${e.message}`, 'precheck', { code: 'tab_not_found' });
   }
 
   if (tab.url && isProtectedUrl(tab.url)) {
-    throw new Error(`Cannot interact with protected page: ${tab.url}`);
+    throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
   }
 
   const forwardTarget = params.forwardTarget || null;
@@ -2664,20 +2735,25 @@ async function cmdClickElement(params) {
   // input for the common top-frame path.
   if (params.frameId == null) {
     try {
-      return await _cdpClick(tabId, params.selector,
+      return await _cdpClick(tabId, params.selector || null,
                              params.rightClick || false, params.scrollTo !== false,
-                             forwardTarget);
+                             forwardTarget, params.ref || null);
     } catch (err) {
       console.warn('[Bridge] CDP click failed, falling back to synthetic events:',
                    err && err.message);
     }
   }
 
+  const resolved = await _resolvePageSelector(params);
+  if (resolved.error) {
+    return { clicked: false, error: resolved.error, targetCode: resolved.targetCode || 'TARGET_DETACHED' };
+  }
+
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params),
     world: 'MAIN',
     func: _pageInteraction,
-    args: ['_clickElement', [params.selector, params.rightClick || false, params.scrollTo !== false,
+    args: ['_clickElement', [resolved.selector, params.rightClick || false, params.scrollTo !== false,
            forwardTarget]],
   });
 
@@ -2885,34 +2961,45 @@ function _keyboardInput(keys, selector) {
 
 async function cmdWaitForElement(params) {
   const tabId = params.tabId;
-  if (tabId == null) throw new Error('No tabId specified');
-  if (!params.selector && params.time == null) {
-    throw new Error('Either selector or time must be specified');
+  if (tabId == null) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  if (!params.selector && !params.ref && params.time == null) {
+    throw _tofuError('Either selector, ref, or time must be specified', 'precheck', { code: 'missing_wait_target' });
   }
 
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
   } catch (e) {
-    throw new Error(`Tab ${tabId} not found: ${e.message}`);
+    throw _tofuError(`Tab ${tabId} not found: ${e.message}`, 'precheck', { code: 'tab_not_found' });
   }
   if (tab.url && isProtectedUrl(tab.url)) {
-    throw new Error(`Cannot interact with protected page: ${tab.url}`);
+    throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
   }
   await _assertExpectedDomain(params, tab);
 
-  const timeout = params.timeout || 5000; // Default 5s
-  const interval = params.interval || 100; // Poll every 100ms
+  const condition = String(params.condition || 'present').toLowerCase();
+  const allowedConditions = new Set(['present', 'attached', 'visible', 'hidden', 'detached', 'clickable']);
+  if (!allowedConditions.has(condition)) {
+    throw _tofuError(`Invalid wait condition: ${condition}`, 'precheck', { code: 'invalid_condition' });
+  }
 
+  // Time-only wait: never query the DOM with a null selector.
+  if (!params.selector && !params.ref && params.time != null) {
+    const waitMs = Math.max(0, Math.min(60000, Number(params.time) * 1000));
+    await new Promise(resolve => setTimeout(resolve, waitMs));
+    return { found: true, waited: waitMs, reason: 'time_elapsed' };
+  }
+
+  const timeout = Math.max(100, Math.min(60000, Number(params.timeout) || 5000));
+  const interval = Math.max(50, Math.min(1000, Number(params.interval) || 100));
   const startTime = Date.now();
 
   while (Date.now() - startTime < timeout) {
     try {
       const results = await chrome.scripting.executeScript({
         target: _pageTarget(params),
-        world: 'MAIN',
         func: _checkElement,
-        args: [params.selector, params.condition || 'present'],
+        args: [params.selector || null, condition, params.ref || null],
       });
 
       if (results && results[0] && results[0].result) {
@@ -2921,14 +3008,13 @@ async function cmdWaitForElement(params) {
       }
     } catch (e) {
       if (params.expectedDocumentId) throw e;
-      // Element check failed, continue waiting
+      // Element check failed (e.g. during navigation), continue waiting
     }
 
-    // If just waiting for time, check less frequently
-    if (params.time) {
+    if (params.time != null) {
       const elapsed = Date.now() - startTime;
-      if (elapsed >= params.time * 1000) {
-        return { found: true, waited: params.time * 1000, reason: 'time_elapsed' };
+      if (elapsed >= Number(params.time) * 1000) {
+        return { found: true, waited: Number(params.time) * 1000, reason: 'time_elapsed' };
       }
     }
 
@@ -2937,35 +3023,67 @@ async function cmdWaitForElement(params) {
 
   return {
     found: false,
-    selector: params.selector,
-    timeout: timeout,
-    error: `Element not found within ${timeout}ms`,
+    selector: params.selector || null,
+    ref: params.ref || null,
+    condition,
+    timeout,
+    error: `Condition '${condition}' not satisfied within ${timeout}ms`,
   };
 }
 
-function _checkElement(selector, condition) {
-  const el = document.querySelector(selector);
+function _checkElement(selector, condition, ref) {
+  let el = null;
+  if (ref) {
+    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) {
+      el = resolved;
+    } else {
+      const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      el = document.querySelector(`[data-tofu-ref="${escaped}"]`);
+    }
+  } else if (selector) {
+    el = document.querySelector(selector);
+  }
 
-  if (!el) {
-    return { found: false, selector };
+  const attached = !!(el && el.isConnected !== false);
+  if (!attached) {
+    if (condition === 'detached' || condition === 'hidden') {
+      return { found: true, selector, ref, condition, attached: false, visible: false };
+    }
+    return { found: false, selector, ref, condition, attached: false, visible: false };
   }
 
   const rect = el.getBoundingClientRect();
-  const isVisible = rect.width > 0 && rect.height > 0;
+  const style = window.getComputedStyle(el);
+  const isVisible = rect.width > 0 && rect.height > 0 &&
+    style.display !== 'none' &&
+    style.visibility !== 'hidden' &&
+    style.visibility !== 'collapse' &&
+    style.opacity !== '0';
 
-  if (condition === 'present') {
-    return { found: true, selector, visible: isVisible };
-  } else if (condition === 'visible') {
-    return { found: isVisible, selector, visible: isVisible };
-  } else if (condition === 'clickable') {
-    const style = window.getComputedStyle(el);
+  if (condition === 'detached') {
+    return { found: false, selector, ref, condition, attached: true, visible: isVisible };
+  }
+  if (condition === 'hidden') {
+    return { found: !isVisible, selector, ref, condition, attached: true, visible: isVisible };
+  }
+  if (condition === 'present' || condition === 'attached') {
+    return { found: true, selector, ref, condition, attached: true, visible: isVisible };
+  }
+  if (condition === 'visible') {
+    return { found: isVisible, selector, ref, condition, attached: true, visible: isVisible };
+  }
+  if (condition === 'clickable') {
     const isClickable = isVisible &&
       style.pointerEvents !== 'none' &&
-      el.offsetParent !== null;
-    return { found: isClickable, selector, visible: isVisible, clickable: isClickable };
+      !el.disabled &&
+      !(el.closest && el.closest('[disabled],fieldset[disabled]'));
+    return { found: isClickable, selector, ref, condition, attached: true, visible: isVisible, clickable: isClickable };
   }
 
-  return { found: true, selector, visible: isVisible };
+  return { found: true, selector, ref, condition, attached: true, visible: isVisible };
 }
 
 // ══════════════════════════════════════════
@@ -3470,13 +3588,17 @@ function _recoverTemporaryTabs() {
 
 /* Automation-tab ownership. Chrome cannot tell "a tab the agent opened" from
  * "a tab the human opened"; the extension records that fact at the only
- * moment it is known (the create) and replays it to the server in list_tabs.
- * The ledger is advisory for targeting, never an authority: losing it costs
- * one extra background tab, it never grants access to a user tab. */
+ * moment it is known (the create, or onCreated inheriting openerTabId) and
+ * replays it to the server in list_tabs. Persists after session restore so an
+ * MV3 wake never clobbers previously recorded automation tabs. */
 function _persistAutomationTabs() {
-  const ids = [..._automationTabIds].slice(-AUTOMATION_TAB_LEDGER_MAX);
-  const write = _automationTabLedgerTail.catch(() => false).then(() =>
-    chrome.storage.session.set({[AUTOMATION_TAB_SESSION_KEY]: ids}));
+  const write = _automationTabLedgerTail
+    .catch(() => false)
+    .then(() => _restoreAutomationTabs())
+    .then(() => {
+      const ids = [..._automationTabIds].slice(-AUTOMATION_TAB_LEDGER_MAX);
+      return chrome.storage.session.set({[AUTOMATION_TAB_SESSION_KEY]: ids});
+    });
   _automationTabLedgerTail = write.catch(() => {});
   return _automationTabLedgerTail;
 }
@@ -3484,12 +3606,23 @@ function _persistAutomationTabs() {
 function _rememberAutomationTab(tabId) {
   const id = Number(tabId);
   if (!Number.isInteger(id) || id <= 0) return;
+  _forgottenAutomationTabIds.delete(id);
   _automationTabIds.add(id);
   _persistAutomationTabs();
 }
 
 function _forgetAutomationTab(tabId) {
-  if (_automationTabIds.delete(Number(tabId))) _persistAutomationTabs();
+  const id = Number(tabId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  _forgottenAutomationTabIds.add(id);
+  const had = _automationTabIds.delete(id);
+  if (had || !_automationTabRestore) {
+    _persistAutomationTabs();
+  } else {
+    _restoreAutomationTabs().then(() => {
+      if (_automationTabIds.delete(id)) _persistAutomationTabs();
+    }).catch(() => {});
+  }
 }
 
 function _restoreAutomationTabs() {
@@ -3499,7 +3632,9 @@ function _restoreAutomationTabs() {
         const data = await chrome.storage.session.get(AUTOMATION_TAB_SESSION_KEY);
         const ids = data && data[AUTOMATION_TAB_SESSION_KEY];
         for (const id of (Array.isArray(ids) ? ids : [])) {
-          if (Number.isInteger(id) && id > 0) _automationTabIds.add(id);
+          if (Number.isInteger(id) && id > 0 && !_forgottenAutomationTabIds.has(id)) {
+            _automationTabIds.add(id);
+          }
         }
       } catch (_) {
         // A missing ledger only means the server opens its own tab again.
@@ -4567,13 +4702,92 @@ async function _assertExpectedDomain(params, knownTab) {
   }
 }
 
+function _resolveRefInPage(ref) {
+  const esc = (s) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+    ? CSS.escape(s)
+    : String(s).replace(/([^\w-])/g, '\\$1');
+  const reg = document[Symbol.for('tofu.pageRefRegistry')];
+  let el = null;
+  if (reg && reg.byRef) {
+    const entry = reg.byRef.get(ref);
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) el = resolved;
+  }
+  if (!el) {
+    const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const legacy = document.querySelector(`[data-tofu-ref="${escaped}"]`);
+    if (legacy && legacy.isConnected !== false) el = legacy;
+  }
+  if (!el) {
+    return {
+      error: `Element ref "${ref}" is no longer in the document. Take a fresh browser_snapshot.`,
+      targetCode: 'TARGET_DETACHED',
+    };
+  }
+  const unique = (sel) => {
+    try {
+      const list = document.querySelectorAll(sel);
+      return list.length === 1 && list[0] === el;
+    } catch (_) {
+      return false;
+    }
+  };
+  if (el.id) {
+    const byId = '#' + esc(el.id);
+    if (unique(byId)) return { selector: byId };
+  }
+  const parts = [];
+  let node = el;
+  while (node && node.nodeType === 1 && node !== document.documentElement) {
+    const tag = node.tagName.toLowerCase();
+    if (node.id) {
+      const anchor = '#' + esc(node.id);
+      const candidate = [anchor, ...parts].join(' > ');
+      if (unique(candidate)) return { selector: candidate };
+    }
+    let idx = 1;
+    let sib = node.previousElementSibling;
+    while (sib) {
+      if (sib.tagName === node.tagName) idx += 1;
+      sib = sib.previousElementSibling;
+    }
+    parts.unshift(`${tag}:nth-of-type(${idx})`);
+    const candidate = parts.join(' > ');
+    if (unique(candidate)) return { selector: candidate };
+    node = node.parentElement;
+  }
+  const full = ['html', ...parts].join(' > ');
+  if (unique(full)) return { selector: full };
+  return {
+    error: `Could not derive a unique CSS selector for ref "${ref}" without mutating the page DOM.`,
+    targetCode: 'TARGET_NOT_FOUND',
+  };
+}
+
+async function _resolvePageSelector(params) {
+  if (params.ref) {
+    const results = await chrome.scripting.executeScript({
+      target: _pageTarget(params),
+      func: _resolveRefInPage,
+      args: [String(params.ref)],
+    });
+    const resolved = results && results[0] && results[0].result;
+    if (!resolved) {
+      return { error: `Element ref "${params.ref}" could not be resolved.`, targetCode: 'TARGET_DETACHED' };
+    }
+    return resolved;
+  }
+  if (params.selector) return { selector: String(params.selector) };
+  throw _tofuError('selector or ref is required', 'precheck', { code: 'missing_target' });
+}
+
 function _selectorForPageParams(params) {
   if (params.ref) {
     const escaped = String(params.ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     return `[data-tofu-ref="${escaped}"]`;
   }
   if (params.selector) return String(params.selector);
-  throw new Error('selector or ref is required');
+  throw _tofuError('selector or ref is required', 'precheck', { code: 'missing_target' });
 }
 
 async function cmdPageState(params) {
@@ -4608,6 +4822,13 @@ function _snapshotPage(maxElements, format, scope, expectedOrigin) {
     button: 'button', submit: 'button', reset: 'button', image: 'button', file: 'button',
     checkbox: 'checkbox', radio: 'radio', range: 'slider', number: 'spinbutton', search: 'searchbox',
   };
+  const REG_KEY = Symbol.for('tofu.pageRefRegistry');
+  let registry = document[REG_KEY];
+  if (!registry || !registry.byRef || typeof registry.byRef.get !== 'function' ||
+      !registry.byEl || typeof registry.byEl.get !== 'function') {
+    registry = { byRef: new Map(), byEl: new WeakMap() };
+    try { document[REG_KEY] = registry; } catch (_) {}
+  }
   const elements = [];
   const lines = [];
   const viewport = scope === 'viewport';
@@ -4659,12 +4880,13 @@ function _snapshotPage(maxElements, format, scope, expectedOrigin) {
     const disabled = el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true';
     let ref = '';
     if (!compact || role !== 'heading') {
-      ref = el.getAttribute('data-tofu-ref');
+      ref = registry.byEl.get(el) || el.getAttribute('data-tofu-ref') || '';
       if (!ref) {
         prefix ??= 't' + Date.now().toString(36) + '-' + crypto.getRandomValues(new Uint32Array(1))[0].toString(36);
         ref = prefix + '-' + next++;
-        el.setAttribute('data-tofu-ref', ref);
       }
+      registry.byEl.set(el, ref);
+      registry.byRef.set(ref, typeof WeakRef === 'function' ? new WeakRef(el) : el);
     }
     if (compact) {
       const control = ref ? ref + ' [' + role + ']' : '[' + role + ']';
@@ -4761,6 +4983,13 @@ function _renderSomOverlay(show, maxElements) {
   if (existing) existing.remove();
   if (!show) return {shown: false, count: 0, marks: []};
 
+  const REG_KEY = Symbol.for('tofu.pageRefRegistry');
+  let registry = document[REG_KEY];
+  if (!registry || !registry.byRef || typeof registry.byRef.get !== 'function' ||
+      !registry.byEl || typeof registry.byEl.get !== 'function') {
+    registry = { byRef: new Map(), byEl: new WeakMap() };
+    try { document[REG_KEY] = registry; } catch (_) {}
+  }
   const root = document.createElement('div');
   root.id = ROOT_ID;
   root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
@@ -4775,12 +5004,13 @@ function _renderSomOverlay(show, maxElements) {
     if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) continue;
     const st = getComputedStyle(el);
     if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') continue;
-    let ref = el.getAttribute('data-tofu-ref');
+    let ref = registry.byEl.get(el) || el.getAttribute('data-tofu-ref') || '';
     if (!ref) {
       prefix ??= 'som' + Date.now().toString(36);
       ref = prefix + '-' + idx;
-      el.setAttribute('data-tofu-ref', ref);
     }
+    registry.byEl.set(el, ref);
+    registry.byRef.set(ref, typeof WeakRef === 'function' ? new WeakRef(el) : el);
     const box = document.createElement('div');
     box.style.cssText = `position:fixed;left:${Math.round(rect.left)}px;top:${Math.round(rect.top)}px;width:${Math.round(rect.width)}px;height:${Math.round(rect.height)}px;border:1.5px solid #ff3b30;box-sizing:border-box;pointer-events:none;`;
     const badge = document.createElement('span');
@@ -4799,6 +5029,12 @@ function _renderSomOverlay(show, maxElements) {
     idx += 1;
   }
   document.documentElement.appendChild(root);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      const node = document.getElementById(ROOT_ID);
+      if (node) node.remove();
+    }, { once: true });
+  }
   return {shown: true, count: marks.length, marks};
 }
 
@@ -4820,7 +5056,9 @@ async function cmdPageClick(params) {
   await _assertExpectedDomain(params);
   if (!params.ref && !params.selector && typeof params.x === 'number' && typeof params.y === 'number') {
     const tab = await chrome.tabs.get(Number(params.tabId));
-    if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+    if (tab.url && isProtectedUrl(tab.url)) {
+      throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+    }
     const results = await chrome.scripting.executeScript({
       target: _pageTarget(params),
       world: 'MAIN',
@@ -4830,10 +5068,123 @@ async function cmdPageClick(params) {
     const result = results && results[0] && results[0].result;
     return {value: result || {clicked: false}, page: await cmdPageState(params)};
   }
-  const result = await cmdClickElement(Object.assign({}, params, {
-    selector: _selectorForPageParams(params),
-  }));
+  const result = await cmdClickElement(Object.assign({}, params));
   return {value: result, page: await cmdPageState(params)};
+}
+
+function _findCheckableSelectorInPage(textQuery) {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const needle = norm(textQuery);
+  if (!needle) return { error: 'text is required', targetCode: 'TARGET_NOT_FOUND' };
+  const esc = (s) => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+    ? CSS.escape(s)
+    : String(s).replace(/([^\w-])/g, '\\$1');
+  const uniqueSelectorFor = (el) => {
+    const unique = (sel) => {
+      try {
+        const list = document.querySelectorAll(sel);
+        return list.length === 1 && list[0] === el;
+      } catch (_) { return false; }
+    };
+    if (el.id) {
+      const byId = '#' + esc(el.id);
+      if (unique(byId)) return byId;
+    }
+    const parts = [];
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.documentElement) {
+      const tag = node.tagName.toLowerCase();
+      if (node.id) {
+        const cand = ['#' + esc(node.id), ...parts].join(' > ');
+        if (unique(cand)) return cand;
+      }
+      let idx = 1;
+      let sib = node.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === node.tagName) idx += 1;
+        sib = sib.previousElementSibling;
+      }
+      parts.unshift(`${tag}:nth-of-type(${idx})`);
+      const cand = parts.join(' > ');
+      if (unique(cand)) return cand;
+      node = node.parentElement;
+    }
+    return ['html', ...parts].join(' > ');
+  };
+  const labelFor = (el) => {
+    const parts = [];
+    if (el.getAttribute('aria-label')) parts.push(el.getAttribute('aria-label'));
+    const lb = (el.getAttribute('aria-labelledby') || '').match(/\S+/g) || [];
+    for (const id of lb) {
+      const n = document.getElementById(id);
+      if (n) parts.push(n.innerText || n.textContent || '');
+    }
+    if (el.labels && el.labels.length) {
+      for (const l of el.labels) parts.push(l.innerText || l.textContent || '');
+    }
+    const wrap = el.closest && el.closest('label');
+    if (wrap) parts.push(wrap.innerText || wrap.textContent || '');
+    parts.push(el.innerText || el.textContent || '');
+    return norm(parts.join(' '));
+  };
+  const candidates = Array.from(document.querySelectorAll(
+    'input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="radio"],[role="switch"],label'
+  ));
+  let partial = null;
+  for (const el of candidates) {
+    const text = labelFor(el);
+    if (!text) continue;
+    if (text === needle) return { selector: uniqueSelectorFor(el) };
+    if (!partial && text.includes(needle)) partial = el;
+  }
+  if (partial) return { selector: uniqueSelectorFor(partial) };
+  return { error: `Checkable control not found matching text: ${textQuery}`, targetCode: 'TARGET_NOT_FOUND' };
+}
+
+async function cmdPageCheck(params) {
+  const tabId = Number(params.tabId);
+  if (!tabId) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url && isProtectedUrl(tab.url)) {
+    throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  }
+  await _assertExpectedDomain(params, tab);
+
+  let resolved;
+  if (params.ref || params.selector) {
+    resolved = await _resolvePageSelector(params);
+  } else if (params.text) {
+    const found = await chrome.scripting.executeScript({
+      target: _pageTarget(params),
+      func: _findCheckableSelectorInPage,
+      args: [String(params.text)],
+    });
+    resolved = (found && found[0] && found[0].result) || {
+      error: `Checkable control not found matching text: ${params.text}`,
+      targetCode: 'TARGET_NOT_FOUND',
+    };
+  } else {
+    throw _tofuError('selector, ref, or text is required', 'precheck', { code: 'missing_target' });
+  }
+
+  if (resolved.error) {
+    return {
+      value: { applied: false, checked: false, error: resolved.error, targetCode: resolved.targetCode || 'TARGET_NOT_FOUND' },
+      page: await cmdPageState(params),
+    };
+  }
+
+  const results = await chrome.scripting.executeScript({
+    target: _pageTarget(params),
+    world: 'MAIN',
+    func: _pageInteraction,
+    args: ['_setChecked', [resolved.selector, params.forwardTarget || null,
+           params.checked !== false, params.scrollTo !== false]],
+  });
+  const value = (results && results[0] && results[0].result) || {
+    applied: false, checked: false, error: 'No result from script',
+  };
+  return { value, page: await cmdPageState(params) };
 }
 
 async function cmdPageDrag(params) {
@@ -4852,8 +5203,12 @@ async function cmdPageDrag(params) {
 
 async function cmdPageFill(params) {
   await _assertExpectedDomain(params);
+  const resolved = await _resolvePageSelector(params);
+  if (resolved.error) {
+    return { value: { success: false, error: resolved.error, targetCode: resolved.targetCode }, page: await cmdPageState(params) };
+  }
   const result = await cmdTypeText(Object.assign({}, params, {
-    selector: _selectorForPageParams(params), text: String(params.value == null ? '' : params.value),
+    selector: resolved.selector, text: String(params.value == null ? '' : params.value),
     clearFirst: true, pressEnter: false,
   }));
   return {value: result, page: await cmdPageState(params)};
@@ -4862,15 +5217,38 @@ async function cmdPageFill(params) {
 async function cmdPagePress(params) {
   await _assertExpectedDomain(params);
   const p = Object.assign({}, params);
-  if (params.ref || params.selector) p.selector = _selectorForPageParams(params);
+  if (params.ref || params.selector) {
+    const resolved = await _resolvePageSelector(params);
+    if (resolved.error) {
+      return { value: { success: false, error: resolved.error, targetCode: resolved.targetCode }, page: await cmdPageState(params) };
+    }
+    p.selector = resolved.selector;
+  }
   const result = await cmdKeyboardInput(p);
   return {value: result, page: await cmdPageState(params)};
 }
 
-function _selectPageOption(selector, value) {
-  const el = document.querySelector(selector);
-  if (!el) return {error: `Element not found: ${selector}`};
-  if (!(el instanceof HTMLSelectElement)) return {error: 'Target is not a select element'};
+function _selectPageOption(selector, value, ref) {
+  let el = null;
+  if (ref) {
+    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) {
+      el = resolved;
+    } else {
+      const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      el = document.querySelector(`[data-tofu-ref="${escaped}"]`);
+    }
+  } else if (selector) {
+    el = document.querySelector(selector);
+  }
+  if (!el) {
+    return ref
+      ? { error: `Element ref "${ref}" is no longer in the document. Take a fresh browser_snapshot.`, targetCode: 'TARGET_DETACHED' }
+      : { error: `Element not found: ${selector}`, targetCode: 'TARGET_NOT_FOUND' };
+  }
+  if (!(el instanceof HTMLSelectElement)) return {error: 'Target is not a select element', targetCode: 'TARGET_NOT_SELECTABLE'};
   const wanted = Array.isArray(value) ? value.map(String) : [String(value)];
   for (const option of el.options) option.selected = wanted.includes(option.value);
   el.dispatchEvent(new Event('input', {bubbles: true}));
@@ -4880,45 +5258,253 @@ function _selectPageOption(selector, value) {
 
 async function cmdPageSelect(params) {
   const tab = await chrome.tabs.get(Number(params.tabId));
-  if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot interact with protected page: ${tab.url}`);
+  if (tab.url && isProtectedUrl(tab.url)) {
+    throw _tofuError(`Cannot interact with protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  }
   await _assertExpectedDomain(params, tab);
+  if (!params.ref && !params.selector) {
+    throw _tofuError('selector or ref is required', 'precheck', { code: 'missing_target' });
+  }
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params), func: _selectPageOption,
-    args: [_selectorForPageParams(params), params.value],
+    args: [params.selector || null, params.value, params.ref || null],
   });
   const result = results && results[0] && results[0].result;
-  if (result && result.error) throw new Error(result.error);
+  if (result && result.error) {
+    throw _tofuError(result.error, 'precheck', { code: result.targetCode || 'select_failed', page: await cmdPageState(params).catch(() => null) });
+  }
   return {value: result, page: await cmdPageState(params)};
 }
 
-async function cmdPageExecute(params) {
-  if (!params.expression) throw new Error('No expression specified');
-  const tab = await chrome.tabs.get(Number(params.tabId));
-  if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot execute on protected page: ${tab.url}`);
-  await _assertExpectedDomain(params, tab);
-  const results = await chrome.scripting.executeScript({
-    target: _pageTarget(params), world: 'MAIN', func: _executeInPageWithArgs,
-    args: [String(params.expression), params.args == null ? {} : params.args],
-  });
-  const value = results && results[0] && results[0].result;
-  if (value && value.__error) throw new Error(value.message || 'Page execution failed');
-  return {value, page: await cmdPageState(params)};
+async function _cdpPageExecute(tabId, rawScript, execArgs) {
+  const argsJson = JSON.stringify(JSON.stringify(execArgs));
+  const serializer = `((v)=>{const s=new WeakSet();const f=(x,d)=>{if(x===undefined)return null;if(x===null||typeof x==='boolean'||typeof x==='string')return typeof x==='string'&&x.length>200000?x.slice(0,200000)+'…[truncated]':x;if(typeof x==='number')return Number.isFinite(x)?x:String(x);if(typeof x==='bigint')return x.toString();if(typeof x==='function')return '[Function'+(x.name?' '+x.name:'')+']';if(x instanceof Error)return{name:x.name,message:x.message,stack:String(x.stack||'').slice(0,1200)};if(x instanceof Date)return x.toISOString();if(x instanceof RegExp)return String(x);if(typeof Node!=='undefined'&&x instanceof Node)return{__node:(x.tagName||x.nodeName||'node').toLowerCase(),id:x.id||undefined,text:String(x.innerText||x.textContent||'').trim().slice(0,200)};if(d>=8)return String(x);if(typeof x==='object'){if(s.has(x))return '[Circular]';s.add(x);if(Array.isArray(x))return x.slice(0,500).map(i=>f(i,d+1));if(x instanceof Set)return Array.from(x).slice(0,500).map(i=>f(i,d+1));if(x instanceof Map)return Object.fromEntries(Array.from(x.entries()).slice(0,200).map(([k,val])=>[String(k),f(val,d+1)]));const o={};let n=0;for(const k of Object.keys(x)){if(++n>200)break;try{o[k]=f(x[k],d+1);}catch{o[k]='[Unreadable]';}}return o;}return String(x);};return f(v,0);})`;
+  const exprSource = `((async (args) => { "use strict"; const __r = await (\n${rawScript}\n); return ${serializer}(__r); })(JSON.parse(${argsJson})))`;
+  const bodySource = `((async (args) => { "use strict"; const __r = await (async () => {\n${rawScript}\n})(); return ${serializer}(__r); })(JSON.parse(${argsJson})))`;
+
+  return _cdpRun(tabId, async (target) => {
+    const evalOnce = async (expression) => chrome.debugger.sendCommand(target, 'Runtime.evaluate', {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+      userGesture: false,
+    });
+    const describeException = (ex) => {
+      const remote = ex && ex.exception;
+      const desc = (remote && remote.description) || (ex && ex.text) || 'Uncaught exception';
+      const firstLine = String(desc).split('\n')[0] || 'Uncaught exception';
+      const isSyntax = /SyntaxError/i.test(firstLine) || (remote && remote.className === 'SyntaxError');
+      return {
+        isSyntax,
+        code: (remote && remote.className) || (isSyntax ? 'SyntaxError' : 'Error'),
+        message: firstLine,
+        stack: String(desc).slice(0, 1500),
+      };
+    };
+
+    let resp = await evalOnce(exprSource);
+    if (resp && resp.exceptionDetails) {
+      const info = describeException(resp.exceptionDetails);
+      if (info.isSyntax) {
+        resp = await evalOnce(bodySource);
+        if (resp && resp.exceptionDetails) {
+          const info2 = describeException(resp.exceptionDetails);
+          return {
+            __error: true,
+            phase: info2.isSyntax ? 'compile' : 'runtime',
+            code: info2.code,
+            message: info2.message,
+            stack: info2.stack,
+          };
+        }
+      } else {
+        return {
+          __error: true,
+          phase: 'runtime',
+          code: info.code,
+          message: info.message,
+          stack: info.stack,
+        };
+      }
+    }
+    const r = resp && resp.result;
+    const val = (r && Object.prototype.hasOwnProperty.call(r, 'value'))
+      ? r.value
+      : (r && r.unserializableValue != null ? String(r.unserializableValue) : null);
+    return { __ok: true, value: val, world: 'MAIN_CDP' };
+  }, 'page_execute');
 }
 
-function _executeInPageWithArgs(expression, args) {
+async function cmdPageExecute(params) {
+  const rawScript = params.code != null
+    ? String(params.code)
+    : (params.expression != null ? String(params.expression) : '');
+  if (!rawScript.trim()) {
+    throw _tofuError('No code or expression specified', 'precheck', { code: 'missing_script' });
+  }
+  const tabId = Number(params.tabId);
+  if (!tabId) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url && isProtectedUrl(tab.url)) {
+    throw _tofuError(`Cannot execute on protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  }
+  await _assertExpectedDomain(params, tab);
+  const execArgs = params.args == null ? {} : params.args;
+
+  const results = await chrome.scripting.executeScript({
+    target: _pageTarget(params),
+    world: 'MAIN',
+    func: _executePageScript,
+    args: [rawScript, execArgs],
+  });
+  let outcome = results && results[0] && results[0].result;
+  let world = 'MAIN';
+
+  if (outcome && outcome.__cspBlocked) {
+    // Page CSP forbids new Function/eval in MAIN world. CDP Runtime.evaluate
+    // runs in MAIN world and bypasses page CSP completely.
+    if (params.frameId == null) {
+      try {
+        outcome = await _cdpPageExecute(tabId, rawScript, execArgs);
+        world = 'MAIN_CDP';
+      } catch (cdpErr) {
+        const page = await cmdPageState(params).catch(() => null);
+        throw _tofuError(
+          `Page Content Security Policy blocks eval/new Function and Chrome DevTools Protocol could not attach (${cdpErr && cdpErr.message ? cdpErr.message : String(cdpErr)}). Close DevTools on this tab or use browser_snapshot / browser_extract_text instead.`,
+          'compile',
+          { code: 'csp_blocked', page },
+        );
+      }
+    } else {
+      const page = await cmdPageState(params).catch(() => null);
+      throw _tofuError(
+        `Iframe Content Security Policy blocks eval/new Function: ${outcome.message || 'unsafe-eval forbidden'}`,
+        'compile',
+        { code: 'csp_blocked', page },
+      );
+    }
+  }
+
+  const page = await cmdPageState(params).catch(() => null);
+  if (!outcome) {
+    throw _tofuError('Page script returned no result', 'runtime', { code: 'empty_result', page });
+  }
+  if (outcome.__error) {
+    throw _tofuError(
+      outcome.message || 'Page execution failed',
+      outcome.phase || 'runtime',
+      { code: outcome.code || 'Error', stack: outcome.stack || '', page },
+    );
+  }
+  return {
+    value: outcome.__ok ? outcome.value : outcome,
+    world,
+    page,
+  };
+}
+
+async function _executePageScript(script, args) {
+  const serialize = (input) => {
+    const seen = new WeakSet();
+    const walk = (x, depth) => {
+      if (x === undefined) return null;
+      if (x === null || typeof x === 'boolean') return x;
+      if (typeof x === 'string') return x.length > 200000 ? x.slice(0, 200000) + '…[truncated]' : x;
+      if (typeof x === 'number') return Number.isFinite(x) ? x : String(x);
+      if (typeof x === 'bigint') return x.toString();
+      if (typeof x === 'function') return '[Function' + (x.name ? ' ' + x.name : '') + ']';
+      if (x instanceof Error) return { name: x.name, message: x.message, stack: String(x.stack || '').slice(0, 1200) };
+      if (x instanceof Date) return x.toISOString();
+      if (x instanceof RegExp) return String(x);
+      if (typeof Node !== 'undefined' && x instanceof Node) {
+        return {
+          __node: (x.tagName || x.nodeName || 'node').toLowerCase(),
+          id: x.id || undefined,
+          text: String(x.innerText || x.textContent || '').trim().slice(0, 200),
+        };
+      }
+      if (depth >= 8) return String(x);
+      if (typeof x === 'object') {
+        if (seen.has(x)) return '[Circular]';
+        seen.add(x);
+        if (Array.isArray(x)) return x.slice(0, 500).map(item => walk(item, depth + 1));
+        if (x instanceof Set) return Array.from(x).slice(0, 500).map(item => walk(item, depth + 1));
+        if (x instanceof Map) {
+          return Object.fromEntries(Array.from(x.entries()).slice(0, 200).map(([k, v]) => [String(k), walk(v, depth + 1)]));
+        }
+        const out = {};
+        let count = 0;
+        for (const k of Object.keys(x)) {
+          if (++count > 200) break;
+          try { out[k] = walk(x[k], depth + 1); } catch (_) { out[k] = '[Unreadable]'; }
+        }
+        return out;
+      }
+      return String(x);
+    };
+    return walk(input, 0);
+  };
+
+  const isCspError = (err) => {
+    if (!err) return false;
+    const msg = String(err.message || err);
+    return err.name === 'EvalError' || /Content Security Policy|unsafe-eval|'eval'/i.test(msg);
+  };
+
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  let fn = null;
   try {
-    // The executable body and structured arguments travel separately.  This
-    // prevents query/filter values from being interpolated into JavaScript.
-    return (new Function('args', `"use strict"; return (${expression});`))(args);
-  } catch (e) {
-    return {__error: true, message: e.message || String(e)};
+    fn = new AsyncFunction('args', `"use strict"; return (\n${script}\n);`);
+  } catch (exprErr) {
+    if (isCspError(exprErr)) {
+      return { __cspBlocked: true, message: exprErr.message || String(exprErr) };
+    }
+    try {
+      fn = new AsyncFunction('args', `"use strict";\n${script}\n`);
+    } catch (bodyErr) {
+      if (isCspError(bodyErr)) {
+        return { __cspBlocked: true, message: bodyErr.message || String(bodyErr) };
+      }
+      return {
+        __error: true,
+        phase: 'compile',
+        code: (bodyErr && bodyErr.name) || 'SyntaxError',
+        message: (bodyErr && bodyErr.message) || (exprErr && exprErr.message) || String(bodyErr),
+      };
+    }
+  }
+
+  try {
+    const raw = await fn(args);
+    return { __ok: true, value: serialize(raw) };
+  } catch (runErr) {
+    return {
+      __error: true,
+      phase: 'runtime',
+      code: (runErr && runErr.name) || 'Error',
+      message: (runErr && runErr.message) || String(runErr),
+      stack: runErr && runErr.stack ? String(runErr.stack).slice(0, 1500) : '',
+    };
   }
 }
 
-function _uploadPageFile(selector, base64, filename, mimeType) {
-  const input = document.querySelector(selector);
+function _uploadPageFile(selector, base64, filename, mimeType, ref) {
+  let input = null;
+  if (ref) {
+    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) {
+      input = resolved;
+    } else {
+      const escaped = String(ref).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      input = document.querySelector(`[data-tofu-ref="${escaped}"]`);
+    }
+  } else if (selector) {
+    input = document.querySelector(selector);
+  }
   if (!input || !(input instanceof HTMLInputElement) || input.type !== 'file') {
-    return {error: 'Target is not a file input'};
+    return {error: 'Target is not a file input', targetCode: 'TARGET_NOT_EDITABLE'};
   }
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -4933,19 +5519,370 @@ function _uploadPageFile(selector, base64, filename, mimeType) {
 
 async function cmdPageUpload(params) {
   if (!params.data || String(params.data).length > 28 * 1024 * 1024) {
-    throw new Error('Upload data is missing or exceeds the 20 MB decoded limit');
+    throw _tofuError('Upload data is missing or exceeds the 20 MB decoded limit', 'precheck', { code: 'invalid_upload' });
   }
   const tab = await chrome.tabs.get(Number(params.tabId));
-  if (tab.url && isProtectedUrl(tab.url)) throw new Error(`Cannot upload on protected page: ${tab.url}`);
+  if (tab.url && isProtectedUrl(tab.url)) {
+    throw _tofuError(`Cannot upload on protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  }
   await _assertExpectedDomain(params, tab);
+  if (!params.ref && !params.selector) {
+    throw _tofuError('selector or ref is required', 'precheck', { code: 'missing_target' });
+  }
   const results = await chrome.scripting.executeScript({
     target: _pageTarget(params), func: _uploadPageFile,
-    args: [_selectorForPageParams(params), String(params.data),
-           String(params.filename || 'upload.bin'), String(params.mimeType || '')],
+    args: [params.selector || null, String(params.data),
+           String(params.filename || 'upload.bin'), String(params.mimeType || ''), params.ref || null],
   });
   const result = results && results[0] && results[0].result;
-  if (result && result.error) throw new Error(result.error);
+  if (result && result.error) {
+    throw _tofuError(result.error, 'precheck', { code: result.targetCode || 'upload_failed', page: await cmdPageState(params).catch(() => null) });
+  }
   return {value: result, page: await cmdPageState(params)};
+}
+
+// ══════════════════════════════════════════
+//  Download URL Resolution, Authenticated Download, and Site Capabilities
+// ══════════════════════════════════════════
+
+function _resolveDownloadUrlInPage(ref, selector, textQuery) {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const extractUrl = (el) => {
+    if (!el) return '';
+    const direct = el.getAttribute && (
+      el.getAttribute('href') ||
+      el.getAttribute('data-download-url') ||
+      el.getAttribute('data-url') ||
+      el.getAttribute('data-href')
+    );
+    if (direct) return direct;
+    if (el.href && typeof el.href === 'string') return el.href;
+    const ancestorLink = el.closest && el.closest('a[href]');
+    if (ancestorLink && ancestorLink.getAttribute('href')) return ancestorLink.getAttribute('href');
+    const childLink = el.querySelector && el.querySelector('a[href]');
+    if (childLink && childLink.getAttribute('href')) return childLink.getAttribute('href');
+    const form = el.closest && el.closest('form[action]');
+    if (form && form.getAttribute('action')) return form.getAttribute('action');
+    return '';
+  };
+
+  let el = null;
+  if (ref) {
+    const reg = document[Symbol.for('tofu.pageRefRegistry')];
+    const entry = reg && reg.byRef ? reg.byRef.get(ref) : null;
+    const resolved = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
+    if (resolved && resolved.isConnected !== false) el = resolved;
+  }
+  if (!el && selector) {
+    el = document.querySelector(selector);
+  }
+  if (!el && textQuery) {
+    const needle = norm(textQuery).toLowerCase();
+    const candidates = Array.from(document.querySelectorAll(
+      'a[href],button,[role="link"],[role="button"],[data-download-url],[data-url],[data-href]'
+    ));
+    let partial = null;
+    for (const node of candidates) {
+      const label = norm(
+        (node.getAttribute('aria-label') || '') + ' ' +
+        (node.getAttribute('title') || '') + ' ' +
+        (node.innerText || node.textContent || '')
+      ).toLowerCase();
+      if (!label) continue;
+      if (label === needle) { el = node; break; }
+      if (!partial && label.includes(needle)) partial = node;
+    }
+    if (!el) el = partial;
+  }
+  if (!el) {
+    return { error: 'No matching download element found on the page.' };
+  }
+  const raw = extractUrl(el);
+  if (!raw) {
+    return { error: 'Matched element has no recoverable download URL.' };
+  }
+  let resolvedUrl;
+  try {
+    resolvedUrl = new URL(raw, location.href).href;
+  } catch (_) {
+    return { error: `Invalid download URL: ${raw}` };
+  }
+  if (!/^https?:\/\//i.test(resolvedUrl)) {
+    return { error: `Non-HTTP(S) download URL is not supported: ${resolvedUrl}` };
+  }
+  return {
+    url: resolvedUrl,
+    tag: el.tagName ? el.tagName.toLowerCase() : '',
+    text: norm(el.innerText || el.getAttribute('aria-label') || '').slice(0, 160),
+    filename: (el.getAttribute && el.getAttribute('download')) || '',
+  };
+}
+
+async function cmdResolveDownloadUrl(params) {
+  const tabId = Number(params.tabId);
+  if (!tabId) throw _tofuError('No tabId specified', 'precheck', { code: 'missing_tab_id' });
+  if (!params.ref && !params.selector && !params.text) {
+    throw _tofuError('selector, ref, or text is required to resolve a download URL', 'precheck', { code: 'missing_target' });
+  }
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url && isProtectedUrl(tab.url)) {
+    throw _tofuError(`Cannot read protected page: ${tab.url}`, 'precheck', { code: 'protected_url' });
+  }
+  await _assertExpectedDomain(params, tab);
+  const results = await chrome.scripting.executeScript({
+    target: _pageTarget(params),
+    func: _resolveDownloadUrlInPage,
+    args: [params.ref || null, params.selector || null, params.text || null],
+  });
+  const res = results && results[0] && results[0].result;
+  if (!res || res.error) {
+    throw _tofuError((res && res.error) || 'Failed to resolve download URL', 'precheck', { code: 'download_url_not_found' });
+  }
+  return res;
+}
+
+// 2 MiB binary ceiling keeps base64 (~2.67 MiB) comfortably inside the bridge's
+// 4 MiB MAX_POLL_BODY_BYTES protocol limit (use fetch_file_to_server for larger files).
+const MAX_DOWNLOAD_URL_BYTES = 2 * 1024 * 1024;
+
+function _bytesToBase64(bytes) {
+  const chunkSize = 8192;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
+async function cmdDownloadUrl(params) {
+  const rawUrl = String(params.url || '').trim();
+  if (!/^https?:\/\//i.test(rawUrl)) {
+    throw _tofuError('download_url requires an http:// or https:// URL', 'precheck', { code: 'invalid_url' });
+  }
+  if (isProtectedUrl(rawUrl)) {
+    throw _tofuError(`Cannot download protected URL: ${rawUrl}`, 'precheck', { code: 'protected_url' });
+  }
+  const resp = await fetch(rawUrl, { credentials: 'include', redirect: 'follow' });
+  const finalUrl = resp.url || rawUrl;
+  if (isProtectedUrl(finalUrl)) {
+    if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel().catch(() => {});
+    throw _tofuError(`Download redirected to protected URL: ${finalUrl}`, 'precheck', { code: 'protected_url' });
+  }
+  if (!resp.ok) {
+    if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel().catch(() => {});
+    throw _tofuError(`Download failed with HTTP ${resp.status} for ${finalUrl}`, 'runtime', { code: `http_${resp.status}` });
+  }
+  let bytes;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_DOWNLOAD_URL_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw _tofuError(
+          `Downloaded payload exceeds the ${MAX_DOWNLOAD_URL_BYTES / (1024 * 1024)} MiB bridge receipt limit`,
+          'runtime',
+          { code: 'payload_too_large' },
+        );
+      }
+      chunks.push(value);
+    }
+    bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength > MAX_DOWNLOAD_URL_BYTES) {
+      throw _tofuError(
+        `Downloaded payload exceeds the ${MAX_DOWNLOAD_URL_BYTES / (1024 * 1024)} MiB bridge receipt limit`,
+        'runtime',
+        { code: 'payload_too_large' },
+      );
+    }
+    bytes = buf;
+  }
+  return {
+    dataBase64: _bytesToBase64(bytes),
+    bytes: bytes.byteLength,
+    contentType: (resp.headers && resp.headers.get && resp.headers.get('content-type')) || 'application/octet-stream',
+    finalUrl,
+    status: resp.status,
+  };
+}
+
+const SITE_CAPABILITY_DOMAINS = Object.freeze({
+  github: ['github.com', 'api.github.com'],
+  arxiv: ['arxiv.org', 'export.arxiv.org'],
+  openreview: ['openreview.net', 'api2.openreview.net'],
+  linear: ['linear.app'],
+  notion: ['notion.so', 'www.notion.so'],
+  jira: ['atlassian.net'],
+});
+
+function _hostMatchesSiteDomains(hostname, domains) {
+  const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  return domains.some((d) => host === d || host.endsWith('.' + d));
+}
+
+function _resolveSiteCapabilityTarget(site, operation, siteParams) {
+  const domains = SITE_CAPABILITY_DOMAINS[site];
+  if (!domains) {
+    throw _tofuError(`Unsupported site capability: ${site}`, 'precheck', { code: 'unsupported_site' });
+  }
+  const p = (siteParams && typeof siteParams === 'object') ? siteParams : {};
+  const explicitUrl = typeof p.url === 'string' ? p.url.trim() : '';
+  if (explicitUrl) {
+    let parsed;
+    try { parsed = new URL(explicitUrl); } catch (_) {
+      throw _tofuError(`Invalid site URL: ${explicitUrl}`, 'precheck', { code: 'invalid_url' });
+    }
+    if (!/^https?:$/i.test(parsed.protocol) || !_hostMatchesSiteDomains(parsed.hostname, domains)) {
+      throw _tofuError(`URL host '${parsed.hostname}' is outside allowed domains for site '${site}'`, 'precheck', { code: 'domain_mismatch' });
+    }
+    return { url: parsed.href, preferJson: parsed.hostname.startsWith('api.') || parsed.hostname.startsWith('api2.') };
+  }
+
+  const enc = (v) => encodeURIComponent(String(v || '').trim());
+  const owner = String(p.owner || p.org || '').trim();
+  const repo = String(p.repo || '').trim();
+  const num = p.number != null ? String(p.number).trim() : '';
+  const query = String(p.query || p.q || '').trim();
+
+  if (site === 'github') {
+    if (operation === 'read_issue' && owner && repo && num) {
+      return { url: `https://api.github.com/repos/${enc(owner)}/${enc(repo)}/issues/${enc(num)}`, fallbackUrl: `https://github.com/${enc(owner)}/${enc(repo)}/issues/${enc(num)}`, preferJson: true };
+    }
+    if (operation === 'read_pr' && owner && repo && num) {
+      return { url: `https://api.github.com/repos/${enc(owner)}/${enc(repo)}/pulls/${enc(num)}`, fallbackUrl: `https://github.com/${enc(owner)}/${enc(repo)}/pull/${enc(num)}`, preferJson: true };
+    }
+    if (operation === 'list_notifications') {
+      return { url: 'https://github.com/notifications', preferJson: false };
+    }
+    if (operation === 'search_code' && query) {
+      return { url: `https://github.com/search?q=${enc(query)}&type=code`, preferJson: false };
+    }
+    throw _tofuError(`github.${operation} requires 'url' or structured parameters (e.g., owner/repo/number or query).`, 'precheck', { code: 'missing_site_params' });
+  }
+  if (site === 'arxiv') {
+    const id = String(p.id || p.paperId || p.arxivId || '').trim();
+    if (operation === 'read_abs' && id) {
+      return { url: `https://arxiv.org/abs/${enc(id)}`, preferJson: false };
+    }
+    if (operation === 'list_recent') {
+      const cat = String(p.category || 'cs.AI').trim();
+      return { url: `https://arxiv.org/list/${enc(cat)}/recent`, preferJson: false };
+    }
+    throw _tofuError(`arxiv.${operation} requires 'url' or 'id'/'category'.`, 'precheck', { code: 'missing_site_params' });
+  }
+  if (site === 'openreview') {
+    const forum = String(p.forum || p.forumId || p.id || '').trim();
+    if ((operation === 'read_forum' || operation === 'list_reviews') && forum) {
+      return {
+        url: `https://api2.openreview.net/notes?forum=${enc(forum)}`,
+        fallbackUrl: `https://openreview.net/forum?id=${enc(forum)}`,
+        preferJson: true,
+      };
+    }
+    throw _tofuError(`openreview.${operation} requires 'url' or 'forum'/'id'.`, 'precheck', { code: 'missing_site_params' });
+  }
+  if (site === 'linear') {
+    const workspace = String(p.workspace || '').trim();
+    const issueId = String(p.issueId || p.identifier || p.id || '').trim();
+    if (operation === 'read_issue' && workspace && issueId) {
+      return { url: `https://linear.app/${enc(workspace)}/issue/${enc(issueId)}`, preferJson: false };
+    }
+    if (operation === 'list_issues' && workspace) {
+      return { url: `https://linear.app/${enc(workspace)}/issues`, preferJson: false };
+    }
+    throw _tofuError(`linear.${operation} requires 'url' or 'workspace' (+ 'issueId').`, 'precheck', { code: 'missing_site_params' });
+  }
+  if (site === 'notion') {
+    if (operation === 'search_pages' && query) {
+      return { url: `https://www.notion.so/search?q=${enc(query)}`, preferJson: false };
+    }
+    throw _tofuError(`notion.${operation} requires 'url'${operation === 'search_pages' ? " or 'query'" : ''}.`, 'precheck', { code: 'missing_site_params' });
+  }
+  if (site === 'jira') {
+    const tenant = String(p.tenant || p.domain || '').trim();
+    const issueKey = String(p.issueKey || p.key || '').trim();
+    if (tenant && /^[a-z0-9-]+$/i.test(tenant)) {
+      if (operation === 'read_issue' && issueKey) {
+        return { url: `https://${tenant}.atlassian.net/browse/${enc(issueKey)}`, preferJson: false };
+      }
+      if (operation === 'search_issues' && query) {
+        return { url: `https://${tenant}.atlassian.net/issues/?jql=${enc(query)}`, preferJson: false };
+      }
+    }
+    throw _tofuError(`jira.${operation} requires 'url' or 'tenant' + ('issueKey' or 'query').`, 'precheck', { code: 'missing_site_params' });
+  }
+  throw _tofuError(`Unsupported site operation: ${site}.${operation}`, 'precheck', { code: 'unsupported_operation' });
+}
+
+async function cmdSiteCapability(params, temporaryTabs = _createTemporaryTabScope(), connection = bridgeConnection()) {
+  const site = String(params.site || '').trim().toLowerCase();
+  const operation = String(params.operation || '').trim();
+  if (!site || !operation) {
+    throw _tofuError('site_capability requires both site and operation', 'precheck', { code: 'missing_site_or_operation' });
+  }
+  const target = _resolveSiteCapabilityTarget(site, operation, params.params || {});
+  const domains = SITE_CAPABILITY_DOMAINS[site];
+
+  if (target.preferJson) {
+    try {
+      const resp = await fetch(target.url, {
+        credentials: 'include',
+        redirect: 'follow',
+        headers: { Accept: 'application/json' },
+      });
+      const finalHost = (() => { try { return new URL(resp.url || target.url).hostname; } catch (_) { return ''; } })();
+      if (resp.ok && _hostMatchesSiteDomains(finalHost, domains)) {
+        const ct = String((resp.headers && resp.headers.get && resp.headers.get('content-type')) || '');
+        if (/json/i.test(ct)) {
+          const data = await resp.json();
+          return {
+            ok: true,
+            site,
+            operation,
+            transport: 'json_api',
+            url: resp.url || target.url,
+            data,
+            observation: { site, operation, url: resp.url || target.url, transport: 'json_api', ok: true },
+          };
+        }
+      }
+    } catch (_) {
+      // Fall through to rendered browser fetch if JSON API requires web session or failed.
+    }
+  }
+
+  const pageUrl = target.fallbackUrl || target.url;
+  const fetched = await cmdFetchUrl({ url: pageUrl, maxChars: 40000 }, temporaryTabs, connection);
+  return {
+    ok: true,
+    site,
+    operation,
+    transport: 'browser_fetch',
+    url: fetched.url || pageUrl,
+    title: fetched.title || '',
+    text: fetched.text || '',
+    status: fetched.httpStatus || null,
+    observation: {
+      site,
+      operation,
+      url: fetched.url || pageUrl,
+      transport: 'browser_fetch',
+      ok: true,
+    },
+  };
 }
 
 // ══════════════════════════════════════════

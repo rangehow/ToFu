@@ -24,7 +24,7 @@ struct Listener {
     scope: BackgroundCommandScope,
     task: String,
     changed: Mutex<BTreeSet<String>>,
-    swarm: Mutex<Option<(String, String)>>,
+    swarms: Mutex<BTreeSet<(String, String)>>,
     wake: mpsc::SyncSender<()>,
 }
 
@@ -50,7 +50,7 @@ impl BackgroundPollEvents {
             scope,
             task: task.to_owned(),
             changed: Mutex::new(BTreeSet::new()),
-            swarm: Mutex::new(None),
+            swarms: Mutex::new(BTreeSet::new()),
             wake,
         });
         let mut listeners = self
@@ -116,11 +116,11 @@ impl BackgroundPollEvents {
                     && listener.conversation == conversation
                     && listener.scope == scope
                     && listener
-                        .swarm
+                        .swarms
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .as_ref()
-                        .is_some_and(|(key, bound)| key == swarm_key && bound == run)
+                        .iter()
+                        .any(|(key, bound)| key == swarm_key && bound == run)
             },
             None,
         );
@@ -136,11 +136,11 @@ impl BackgroundPollEvents {
 
 impl BackgroundPollSubscription {
     pub(super) fn bind_swarm(&self, key: &str, run: &str) {
-        *self
-            .listener
-            .swarm
+        self.listener
+            .swarms
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some((key.to_owned(), run.to_owned()));
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((key.to_owned(), run.to_owned()));
     }
 
     pub(super) fn cancel_waker(&self) -> impl FnOnce() + Send + 'static {

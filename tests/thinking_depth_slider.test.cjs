@@ -1,12 +1,28 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const ts = require('typescript');
 const { JSDOM } = require('jsdom');
-const moduleUnderTest = { exports: {} };
-new Function('module', 'exports', ts.transpileModule(fs.readFileSync('frontend/src/features/thinking-depth-slider.ts', 'utf8'), {
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText)(moduleUnderTest, moduleUnderTest.exports);
+const tsCache = new Map();
+function loadTs(relPath) {
+  const full = path.resolve(relPath);
+  if (tsCache.has(full)) return tsCache.get(full).exports;
+  const mod = { exports: {} };
+  tsCache.set(full, mod);
+  const localRequire = (spec) => {
+    if (spec.startsWith('.')) {
+      const target = path.resolve(path.dirname(full), spec.endsWith('.ts') ? spec : `${spec}.ts`);
+      return loadTs(target);
+    }
+    return require(spec);
+  };
+  new Function('module', 'exports', 'require', ts.transpileModule(fs.readFileSync(full, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText)(mod, mod.exports, localRequire);
+  return mod.exports;
+}
+const moduleUnderTest = { exports: loadTs('frontend/src/features/thinking-depth-slider.ts') };
 const { createThinkingDepthSlider, displayThinkingDepth, effectiveThinkingDepth, THINKING_DEPTH_LEVELS } = moduleUnderTest.exports;
 const en = JSON.parse(fs.readFileSync('frontend/src/i18n/locales/en.json', 'utf8'));
 const zh = JSON.parse(fs.readFileSync('frontend/src/i18n/locales/zh.json', 'utf8'));

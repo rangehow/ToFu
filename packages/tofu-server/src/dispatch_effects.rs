@@ -964,11 +964,6 @@ pub struct NativeDispatchEffects {
     conversations: Option<Arc<dyn WorkerConversationPort>>,
     worktree_root: Option<PathBuf>,
     resident_control: Option<PathBuf>,
-    /// Per-repository lock held ONLY around short Git worktree admin metadata
-    /// registration/pruning (`.git/worktrees`, `.git/packed-refs.lock`,
-    /// `.git/config.lock`). Working-tree checkout, directory deletion, and
-    /// landing planning execute outside this lock.
-    repo_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Per-branch lock serializing duplicate replays of the same DAG attempt
     /// without blocking sibling wave workers on other branches.
     branch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -984,7 +979,6 @@ impl NativeDispatchEffects {
             conversations,
             worktree_root: None,
             resident_control: None,
-            repo_git_locks: Mutex::new(HashMap::new()),
             branch_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -1002,15 +996,7 @@ impl NativeDispatchEffects {
     }
 
     fn repo_lock(&self, project: &str) -> Arc<Mutex<()>> {
-        let mut guard = self
-            .repo_git_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            guard
-                .entry(project.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        tofu_project::git_lanes_engine::repo_admin_lock(std::path::Path::new(project))
     }
 
     fn branch_lock(&self, project: &str, branch: &str) -> Arc<Mutex<()>> {

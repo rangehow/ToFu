@@ -66,10 +66,7 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
  * track's optical center shares the row axis (the 27px compact switch + the
  * 12px label would otherwise settle ~2px high against flex centering). */
 .stg-provider-card-v2 .stg-provider-foot-actions .stg-toggle-row{height:32px;margin:0}
-/* Shift the compact track down ~2.5px so its optical center lands on the same
- * axis as the 32px trigger/button text baseline. Asymmetric padding moves the
- * track without changing the outer box. */
-.stg-provider-card-v2 .stg-provider-foot-actions .stg-toggle{padding-top:6px;padding-bottom:0}
+.stg-provider-card-v2 .stg-provider-foot-actions .stg-toggle{padding:0}
 .stg-provider-card-v2 .stg-models-section{margin-top:14px;padding-top:14px;border-top:1px solid var(--s-line,rgba(26,24,20,.08))}
 /* Capability chips — calm theme-aware semantic badges (AA contrast across Tofu/Dark/Light). */
 .stg-provider-card-v2 .stg-cap,.stg-v2-manager .stg-cap{padding:2px var(--space-2);border:1px solid var(--border);border-radius:var(--radius-pill);background:var(--surface-panel);color:var(--s-ink-soft);font-size:10px;font-weight:600;letter-spacing:.03em;text-transform:uppercase}
@@ -93,9 +90,9 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 
 /* Shared overlay shell — the 添加模型 picker and the model catalog both
    render inside this manager frame. */
-.stg-v2-manager-overlay{position:fixed;inset:0;z-index:12000;display:grid;place-items:center;padding:var(--space-6);background:rgba(10,12,14,.42);backdrop-filter:blur(2px)}
-.stg-v2-manager{display:grid;grid-template-rows:auto auto minmax(0,1fr);width:min(860px,94vw);max-height:min(760px,88vh);overflow:hidden;border:1px solid rgba(26,24,20,.18);border-radius:var(--s-radius-lg,14px);background:var(--s-white,#faf8f3);box-shadow:0 24px 70px rgba(26,24,20,.3),0 6px 22px rgba(26,24,20,.14)}
-.stg-v2-manager-head{display:flex;align-items:center;justify-content:space-between;padding:15px 18px;border-bottom:1px solid var(--s-line,rgba(26,24,20,.08));background:var(--s-cream,#f2ecda)}
+.stg-v2-manager-overlay{position:fixed;inset:0;z-index:12000;display:grid;place-items:center;padding:var(--space-6);background:var(--backdrop);backdrop-filter:blur(4px)}
+.stg-v2-manager{display:grid;grid-template-rows:auto auto minmax(0,1fr);width:min(860px,94vw);max-height:min(760px,88vh);overflow:hidden;border:1px solid var(--s-line-strong);border-radius:var(--s-radius-lg);background:var(--s-white);box-shadow:var(--shadow-modal)}
+.stg-v2-manager-head{display:flex;align-items:center;justify-content:space-between;padding:15px 18px;border-bottom:1px solid var(--s-line);background:var(--s-cream)}
 .stg-v2-manager-brand{display:flex;align-items:center;gap:10px}
 .stg-v2-manager-brand div{display:grid;gap:2px}
 .stg-v2-manager-brand strong{font-size:var(--font-size-lg)}
@@ -168,8 +165,8 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 .stg-local-endpoints-input:focus{outline:none;border-color:var(--s-gold,#c9993f);box-shadow:0 0 0 3px var(--s-gold-glow,rgba(201,153,63,.18))}
 .stg-local-endpoint-results{display:grid;gap:6px}
 .stg-local-endpoint-row{padding:6px var(--space-2);border-radius:8px;font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
-.stg-local-endpoint-row.is-ok{background:rgba(22,163,74,.08);color:#16a34a;border:1px solid rgba(22,163,74,.22)}
-.stg-local-endpoint-row.is-fail{background:rgba(239,68,68,.08);color:var(--s-blocked,#b42318);border:1px solid rgba(239,68,68,.22)}
+.stg-local-endpoint-row.is-ok{background:var(--success-bg);color:var(--success-text);border:1px solid var(--success-border)}
+.stg-local-endpoint-row.is-fail{background:var(--error-bg);color:var(--error-text);border:1px solid var(--error-border)}
 
 /* ── 添加模型 picker（矩阵 manage row 上方的二级弹层）── */
 .stg-v2-picker-overlay{z-index:12010}

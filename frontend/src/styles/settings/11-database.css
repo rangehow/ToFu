@@ -42,8 +42,9 @@
   margin-bottom: var(--space-4);
   padding: var(--space-4);
   border: var(--s-border);
-  border-radius: var(--s-radius);
+  border-radius: var(--s-radius-lg);
   background: var(--s-white);
+  box-shadow: var(--s-shadow-xs);
 }
 
 #settingsTab_database .db-card-head {

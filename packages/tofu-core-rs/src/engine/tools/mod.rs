@@ -2418,6 +2418,15 @@ impl ProductionToolPort {
                 "knowledge_list" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_knowledge_list(ctx, args, cancel)
                 }),
+                "knowledge_upsert" | "knowledge_write" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_knowledge_upsert(ctx, args, cancel)
+                }),
+                "orchestration_status" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_orchestration_status(ctx, args, cancel)
+                }),
+                "orchestration_run" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_orchestration_run(ctx, args, cancel)
+                }),
                 #[cfg(unix)]
                 "read_working_facts" | "record_working_fact" => {
                     let Some(scope) = &self.working_files else {

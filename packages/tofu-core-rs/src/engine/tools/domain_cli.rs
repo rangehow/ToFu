@@ -601,9 +601,321 @@ fn dispatch_paper(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
     }
 }
 
+fn slugify_report_filename(topic: &str) -> String {
+    let mut slug = String::with_capacity(topic.len().min(64));
+    let mut prev_dash = false;
+    for ch in topic.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 60 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "report.md".to_owned()
+    } else {
+        format!("{trimmed}.md")
+    }
+}
+
+fn build_report_markdown(
+    topic: &str,
+    title: &str,
+    depth: &str,
+    summary: Option<&str>,
+    content: Option<&str>,
+    sections: &[Value],
+    sources: &[String],
+    findings: &[String],
+    recommendations: &[String],
+    decision_appendix: Option<&Value>,
+) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("---\n");
+    out.push_str(&format!(
+        "title: {}\n",
+        serde_json::to_string(title).unwrap_or_else(|_| "\"Report\"".into())
+    ));
+    out.push_str(&format!(
+        "topic: {}\n",
+        serde_json::to_string(topic).unwrap_or_else(|_| "\"\"".into())
+    ));
+    out.push_str(&format!(
+        "depth: {}\n",
+        serde_json::to_string(depth).unwrap_or_else(|_| "\"standard\"".into())
+    ));
+    out.push_str("generated_by: \"tofu-research\"\n");
+    out.push_str("---\n\n");
+    out.push_str(&format!("# {title}\n\n"));
+
+    if let Some(s) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("## Executive Summary\n\n");
+        out.push_str(s);
+        out.push_str("\n\n");
+    }
+    if let Some(body) = content.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(body);
+        out.push_str("\n\n");
+    }
+    if !sections.is_empty() {
+        for (idx, sec) in sections.iter().enumerate() {
+            match sec {
+                Value::String(s) if !s.trim().is_empty() => {
+                    out.push_str(&format!("## {}\n\n", s.trim()));
+                }
+                Value::Object(obj) => {
+                    let heading = obj
+                        .get("heading")
+                        .or_else(|| obj.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Section {}", idx + 1));
+                    out.push_str(&format!("## {heading}\n\n"));
+                    if let Some(body) = obj
+                        .get("content")
+                        .or_else(|| obj.get("body"))
+                        .or_else(|| obj.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push_str(body);
+                        out.push_str("\n\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if content.map(str::trim).unwrap_or("").is_empty() {
+        out.push_str("## Scope & Overview\n\n");
+        out.push_str(&format!(
+            "Structured analysis report for **{topic}** (depth: `{depth}`).\n\n"
+        ));
+    }
+    if !findings.is_empty() {
+        out.push_str("## Key Findings\n\n");
+        for item in findings {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
+    }
+    if !recommendations.is_empty() {
+        out.push_str("## Recommendations\n\n");
+        for item in recommendations {
+            out.push_str(&format!("- {item}\n"));
+        }
+        out.push('\n');
+    }
+    if !sources.is_empty() {
+        out.push_str("## Sources & References\n\n");
+        for (idx, src) in sources.iter().enumerate() {
+            out.push_str(&format!("{}. {src}\n", idx + 1));
+        }
+        out.push('\n');
+    }
+    if let Some(appendix) = decision_appendix {
+        out.push_str("## Research Protocol Audit\n\n```json\n");
+        if let Ok(pretty) = serde_json::to_string_pretty(appendix) {
+            out.push_str(&pretty);
+            out.push('\n');
+        }
+        out.push_str("```\n");
+    }
+    out
+}
+
 fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
+    let research_err = |message: String| DomainCliError::Remote {
+        error_type: "ResearchError".to_owned(),
+        message,
+    };
     match op {
-        "research_run" | "research_plan" | "produce_report" => {
+        "produce_report" => {
+            let topic = payload
+                .get("topic")
+                .or_else(|| payload.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(topic) = topic {
+                let title = payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(topic);
+                let depth = payload
+                    .get("depth")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("standard");
+                let summary = payload
+                    .get("summary")
+                    .or_else(|| payload.get("executive_summary"))
+                    .and_then(Value::as_str);
+                let content = payload
+                    .get("content")
+                    .or_else(|| payload.get("markdown"))
+                    .or_else(|| payload.get("body"))
+                    .and_then(Value::as_str);
+                let sections: Vec<Value> = payload
+                    .get("sections")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let sources: Vec<String> = payload
+                    .get("sources")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let findings: Vec<String> = payload
+                    .get("findings")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let recommendations: Vec<String> = payload
+                    .get("recommendations")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let decision_appendix = if payload.get("protocol").is_some()
+                    || payload.get("runs").is_some()
+                {
+                    let protocol = payload.get("protocol").unwrap_or(payload);
+                    let runs = payload
+                        .get("runs")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let claims = payload
+                        .get("claims")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let history = payload.get("history");
+                    Some(json!({
+                        "decision": tofu_research::research::decisions::research_decision(protocol, runs, history),
+                        "manuscript_audit": tofu_research::research::decisions::manuscript_audit(runs, claims, history, Some(protocol)),
+                    }))
+                } else {
+                    None
+                };
+
+                let markdown = build_report_markdown(
+                    topic,
+                    title,
+                    depth,
+                    summary,
+                    content,
+                    &sections,
+                    &sources,
+                    &findings,
+                    &recommendations,
+                    decision_appendix.as_ref(),
+                );
+                let out_path = if let Some(explicit) = payload
+                    .get("out_path")
+                    .or_else(|| payload.get("output_path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    std::path::PathBuf::from(explicit)
+                } else {
+                    let ws = payload
+                        .get("workspace")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            research_err("produce_report requires `out_path` or a workspace".into())
+                        })?;
+                    Path::new(ws)
+                        .join("reports")
+                        .join(slugify_report_filename(topic))
+                };
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| research_err(format!("create report dir: {e}")))?;
+                }
+                let tmp_path = out_path.with_extension("md.tmp");
+                std::fs::write(&tmp_path, markdown.as_bytes())
+                    .map_err(|e| research_err(format!("write report tmp: {e}")))?;
+                std::fs::rename(&tmp_path, &out_path)
+                    .map_err(|e| research_err(format!("commit report file: {e}")))?;
+                let preview: String = markdown.chars().take(400).collect();
+                return Ok(json!({
+                    "ok": true,
+                    "topic": topic,
+                    "title": title,
+                    "depth": depth,
+                    "path": out_path.display().to_string(),
+                    "bytes": markdown.len(),
+                    "section_count": sections.len(),
+                    "source_count": sources.len(),
+                    "preview": preview,
+                }));
+            }
+            // Fallback when called with protocol/runs only (legacy research_run shape)
+            let protocol = payload.get("protocol").unwrap_or(payload);
+            let runs = payload
+                .get("runs")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let claims = payload
+                .get("claims")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let history = payload.get("history");
+            let decision =
+                tofu_research::research::decisions::research_decision(protocol, runs, history);
+            let audit = tofu_research::research::decisions::manuscript_audit(
+                runs,
+                claims,
+                history,
+                Some(protocol),
+            );
+            Ok(json!({
+                "ok": true,
+                "contract_version": tofu_research::research::program::PROGRAM_CONTRACT_VERSION,
+                "decision": decision,
+                "manuscript_audit": audit,
+            }))
+        }
+        "research_run" | "research_plan" => {
             let protocol = payload.get("protocol").unwrap_or(payload);
             let runs = payload
                 .get("runs")
@@ -656,69 +968,365 @@ fn dispatch_research(op: &str, payload: &Value) -> Result<Value, DomainCliError>
     }
 }
 
+fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    let mut files = 0usize;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".git" || name_str == "__pycache__" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if file_type.is_dir() {
+            files += copy_dir_recursive_safe(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target)
+                .map_err(|e| format!("copy {}: {e}", entry.path().display()))?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
+fn is_valid_skill_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn dispatch_knowledge_studio(op: &str, payload: &Value) -> Result<Value, DomainCliError> {
     let ks_err = |message: String| DomainCliError::Remote {
         error_type: "KnowledgeStudioError".to_owned(),
         message,
     };
+    let workspace_root = payload
+        .get("workspace")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
     match op {
         "skills_list" => {
-            let root = payload
+            let explicit = payload
                 .get("skills_dir")
                 .or_else(|| payload.get("path"))
                 .and_then(Value::as_str)
-                .unwrap_or(".agents/skills");
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut roots: Vec<std::path::PathBuf> = Vec::new();
+            if let Some(raw) = explicit {
+                let p = Path::new(raw);
+                if p.is_absolute() {
+                    roots.push(p.to_path_buf());
+                } else if let Some(ref ws) = workspace_root {
+                    roots.push(ws.join(p));
+                } else {
+                    roots.push(p.to_path_buf());
+                }
+            } else if let Some(ref ws) = workspace_root {
+                roots.push(ws.join(".agents/skills"));
+                roots.push(ws.join(".codex/skills"));
+            } else {
+                roots.push(std::path::PathBuf::from(".agents/skills"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
             let mut skills = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(root) {
-                for entry in entries.flatten() {
-                    let skill_md = entry.path().join("SKILL.md");
-                    if skill_md.is_file() {
-                        if let Ok(meta) =
-                            tofu_knowledge_studio::skills::installer::validate_skill_md(&skill_md)
-                        {
-                            skills.push(json!({
-                                "id": entry.file_name().to_string_lossy(),
-                                "path": skill_md.display().to_string(),
-                                "meta": Value::Object(meta),
-                            }));
+            for root in &roots {
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        let skill_dir = entry.path();
+                        let skill_md = skill_dir.join("SKILL.md");
+                        let id = entry.file_name().to_string_lossy().into_owned();
+                        if skill_md.is_file() && seen.insert(id.clone()) {
+                            if let Ok(meta) =
+                                tofu_knowledge_studio::skills::installer::validate_skill_md(
+                                    &skill_md,
+                                )
+                            {
+                                let hints =
+                                    tofu_knowledge_studio::skills::installer::detect_install_hints(
+                                        &skill_dir,
+                                    );
+                                skills.push(json!({
+                                    "id": id,
+                                    "root": skill_dir.display().to_string(),
+                                    "path": skill_md.display().to_string(),
+                                    "meta": Value::Object(meta),
+                                    "install_hints": hints,
+                                }));
+                            }
                         }
                     }
                 }
             }
-            Ok(json!({"ok": true, "root": root, "count": skills.len(), "skills": skills}))
+            let root_strings: Vec<String> =
+                roots.iter().map(|r| r.display().to_string()).collect();
+            Ok(json!({
+                "ok": true,
+                "root": root_strings.first().cloned().unwrap_or_default(),
+                "roots": root_strings,
+                "count": skills.len(),
+                "skills": skills,
+            }))
         }
         "skills_read" => {
             let path_str = payload
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ks_err("path to SKILL.md is required".into()))?;
-            let path = Path::new(path_str);
-            let raw = std::fs::read_to_string(path).map_err(|e| ks_err(e.to_string()))?;
+            let path_buf = {
+                let p = Path::new(path_str);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else if let Some(ref ws) = workspace_root {
+                    ws.join(p)
+                } else {
+                    p.to_path_buf()
+                }
+            };
+            let resolved = if path_buf.is_dir() {
+                path_buf.join("SKILL.md")
+            } else {
+                path_buf
+            };
+            let raw = std::fs::read_to_string(&resolved).map_err(|e| ks_err(e.to_string()))?;
             let (meta, body) = tofu_knowledge_studio::skills::parse_frontmatter(&raw);
-            let hints = path
+            let hints = resolved
                 .parent()
                 .map(tofu_knowledge_studio::skills::installer::detect_install_hints)
                 .unwrap_or_default();
             Ok(json!({
                 "ok": true,
-                "path": path_str,
+                "path": resolved.display().to_string(),
                 "frontmatter": Value::Object(meta),
                 "body": body,
                 "install_hints": hints,
             }))
         }
         "skills_manage" => {
-            let skill_root = payload
-                .get("skill_root")
-                .or_else(|| payload.get("path"))
+            let action = payload
+                .get("action")
                 .and_then(Value::as_str)
-                .ok_or_else(|| ks_err("skill_root is required".into()))?;
-            let sha = tofu_knowledge_studio::skills::installer::canonical_skill_content_sha256(
-                Path::new(skill_root),
-                16 * 1024 * 1024,
-            )
-            .map_err(|e| ks_err(e.to_string()))?;
-            Ok(json!({"ok": true, "skill_root": skill_root, "content_sha256": sha}))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("hash");
+            match action {
+                "hash" | "fingerprint" | "validate" | "install_hints" => {
+                    let skill_root = payload
+                        .get("skill_root")
+                        .or_else(|| payload.get("path"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| ks_err("skill_root is required".into()))?;
+                    let root_path = {
+                        let p = Path::new(skill_root);
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else if let Some(ref ws) = workspace_root {
+                            ws.join(p)
+                        } else {
+                            p.to_path_buf()
+                        }
+                    };
+                    let skill_md = root_path.join("SKILL.md");
+                    let meta = if skill_md.is_file() {
+                        Some(Value::Object(
+                            tofu_knowledge_studio::skills::installer::validate_skill_md(&skill_md)
+                                .map_err(|e| ks_err(e.to_string()))?,
+                        ))
+                    } else if action == "validate" {
+                        return Err(ks_err(format!(
+                            "SKILL.md not found under {}",
+                            root_path.display()
+                        )));
+                    } else {
+                        None
+                    };
+                    let sha =
+                        tofu_knowledge_studio::skills::installer::canonical_skill_content_sha256(
+                            &root_path,
+                            16 * 1024 * 1024,
+                        )
+                        .map_err(|e| ks_err(e.to_string()))?;
+                    let hints = tofu_knowledge_studio::skills::installer::detect_install_hints(
+                        &root_path,
+                    );
+                    Ok(json!({
+                        "ok": true,
+                        "action": action,
+                        "skill_root": root_path.display().to_string(),
+                        "content_sha256": sha,
+                        "meta": meta,
+                        "install_hints": hints,
+                    }))
+                }
+                "install" => {
+                    let source_raw = payload
+                        .get("source")
+                        .or_else(|| payload.get("skill_root"))
+                        .or_else(|| payload.get("path"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| ks_err("install requires `source` path or zip".into()))?;
+                    let source_path = {
+                        let p = Path::new(source_raw);
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else if let Some(ref ws) = workspace_root {
+                            ws.join(p)
+                        } else {
+                            p.to_path_buf()
+                        }
+                    };
+                    let skills_parent = if let Some(raw_dir) = payload
+                        .get("skills_dir")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        std::path::PathBuf::from(raw_dir)
+                    } else if let Some(ref ws) = workspace_root {
+                        ws.join(".agents/skills")
+                    } else {
+                        return Err(ks_err(
+                            "install requires `skills_dir` or an active workspace".into(),
+                        ));
+                    };
+                    let inferred_id = payload
+                        .get("skill_id")
+                        .or_else(|| payload.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            source_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_owned)
+                        })
+                        .ok_or_else(|| ks_err("could not infer skill_id".into()))?;
+                    if !is_valid_skill_id(&inferred_id) {
+                        return Err(ks_err(format!("invalid skill_id {inferred_id:?}")));
+                    }
+                    let dest = skills_parent.join(&inferred_id);
+                    let staging = skills_parent.join(format!(".staging-{inferred_id}"));
+                    let _ = std::fs::remove_dir_all(&staging);
+                    if source_path.is_file()
+                        && source_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                    {
+                        let ignored = std::collections::HashSet::new();
+                        tofu_knowledge_studio::skills::zip_safe::safe_extract_zip_file(
+                            &source_path,
+                            &staging,
+                            None,
+                            &ignored,
+                            16 * 1024 * 1024,
+                            "Skill package must be a valid zip archive",
+                        )
+                        .map_err(|e| {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            ks_err(e.to_string())
+                        })?;
+                    } else if source_path.is_dir() {
+                        copy_dir_recursive_safe(&source_path, &staging).map_err(|e| {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            ks_err(e)
+                        })?;
+                    } else {
+                        return Err(ks_err(format!(
+                            "skill source does not exist or is unsupported: {}",
+                            source_path.display()
+                        )));
+                    }
+                    let staged_md = staging.join("SKILL.md");
+                    let meta =
+                        tofu_knowledge_studio::skills::installer::validate_skill_md(&staged_md)
+                            .map_err(|e| {
+                                let _ = std::fs::remove_dir_all(&staging);
+                                ks_err(format!("invalid skill package: {e}"))
+                            })?;
+                    let sha =
+                        tofu_knowledge_studio::skills::installer::canonical_skill_content_sha256(
+                            &staging,
+                            16 * 1024 * 1024,
+                        )
+                        .map_err(|e| {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            ks_err(e.to_string())
+                        })?;
+                    if dest.exists() {
+                        std::fs::remove_dir_all(&dest).map_err(|e| ks_err(e.to_string()))?;
+                    }
+                    std::fs::rename(&staging, &dest).map_err(|e| ks_err(e.to_string()))?;
+                    let hints =
+                        tofu_knowledge_studio::skills::installer::detect_install_hints(&dest);
+                    Ok(json!({
+                        "ok": true,
+                        "action": "install",
+                        "id": inferred_id,
+                        "skill_root": dest.display().to_string(),
+                        "content_sha256": sha,
+                        "meta": Value::Object(meta),
+                        "install_hints": hints,
+                    }))
+                }
+                "uninstall" | "remove" => {
+                    let skill_id = payload
+                        .get("skill_id")
+                        .or_else(|| payload.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| ks_err("uninstall requires `skill_id`".into()))?;
+                    if !is_valid_skill_id(skill_id) {
+                        return Err(ks_err(format!("invalid skill_id {skill_id:?}")));
+                    }
+                    let skills_parent = if let Some(raw_dir) = payload
+                        .get("skills_dir")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        std::path::PathBuf::from(raw_dir)
+                    } else if let Some(ref ws) = workspace_root {
+                        ws.join(".agents/skills")
+                    } else {
+                        return Err(ks_err(
+                            "uninstall requires `skills_dir` or an active workspace".into(),
+                        ));
+                    };
+                    let target = skills_parent.join(skill_id);
+                    if !target.is_dir() {
+                        return Ok(json!({
+                            "ok": true,
+                            "action": "uninstall",
+                            "id": skill_id,
+                            "removed": false,
+                        }));
+                    }
+                    std::fs::remove_dir_all(&target).map_err(|e| ks_err(e.to_string()))?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "uninstall",
+                        "id": skill_id,
+                        "removed": true,
+                    }))
+                }
+                other => Err(ks_err(format!("unknown skills_manage action {other:?}"))),
+            }
         }
         "knowledge_upsert" => {
             let tokens = tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(payload)
@@ -1052,5 +1660,121 @@ mod tests {
             )
             .unwrap();
         assert_eq!(br["command"], "page_som_overlay");
+    }
+
+    #[test]
+    fn produce_report_and_skills_manage_execute_real_workspace_deliverables() {
+        let pool = DomainCliPool::new();
+        let cancel = CancelToken::new();
+        let scratch =
+            std::env::temp_dir().join(format!("tofu-tranche5-domain-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        // 1. produce_report writes a real structured Markdown report to workspace.
+        let report = pool
+            .call(
+                DomainKind::Research,
+                "produce_report",
+                &json!({
+                    "workspace": scratch.display().to_string(),
+                    "topic": "TofuDB Storage Parity",
+                    "depth": "deep",
+                    "summary": "Unified pure-Rust context ledger across TofuDB, SQLite, and PostgreSQL.",
+                    "sections": [
+                        {"heading": "Architecture", "content": "Shared LedgerStore trait inside tofu-compaction."},
+                        {"heading": "Verification", "content": "All 8 ledger operations verified end-to-end."}
+                    ],
+                    "sources": ["docs/STORAGE.md", "docs/CONTEXT_COMPACTION.md"],
+                    "findings": ["Zero NATIVE_ONLY_STORAGE_OPERATIONS remain."]
+                }),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(report["ok"], true);
+        let report_path = Path::new(report["path"].as_str().unwrap());
+        assert!(report_path.is_file(), "report must be written to disk");
+        let written = std::fs::read_to_string(report_path).unwrap();
+        assert!(written.contains("# TofuDB Storage Parity"));
+        assert!(written.contains("## Executive Summary"));
+        assert!(written.contains("Shared LedgerStore trait"));
+        assert!(written.contains("docs/STORAGE.md"));
+
+        // 2. skills_manage install -> skills_list -> skills_read -> validate -> uninstall.
+        let src_skill = scratch.join("source-skill");
+        std::fs::create_dir_all(&src_skill).unwrap();
+        std::fs::write(
+            src_skill.join("SKILL.md"),
+            "---\nname: sample-skill\ndescription: A verified local skill.\n---\n# Sample Skill\nRun cargo test.\n",
+        )
+        .unwrap();
+
+        let installed = pool
+            .call(
+                DomainKind::KnowledgeStudio,
+                "skills_manage",
+                &json!({
+                    "workspace": scratch.display().to_string(),
+                    "action": "install",
+                    "skill_id": "sample-skill",
+                    "source": src_skill.display().to_string(),
+                }),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(installed["ok"], true);
+        assert_eq!(installed["id"], "sample-skill");
+        assert!(installed["content_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64));
+
+        let listed = pool
+            .call(
+                DomainKind::KnowledgeStudio,
+                "skills_list",
+                &json!({"workspace": scratch.display().to_string()}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["skills"][0]["id"], "sample-skill");
+
+        let read = pool
+            .call(
+                DomainKind::KnowledgeStudio,
+                "skills_read",
+                &json!({
+                    "workspace": scratch.display().to_string(),
+                    "path": ".agents/skills/sample-skill"
+                }),
+                &cancel,
+            )
+            .unwrap();
+        assert!(read["body"].as_str().unwrap().contains("Run cargo test."));
+
+        let removed = pool
+            .call(
+                DomainKind::KnowledgeStudio,
+                "skills_manage",
+                &json!({
+                    "workspace": scratch.display().to_string(),
+                    "action": "uninstall",
+                    "skill_id": "sample-skill",
+                }),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(removed["removed"], true);
+        let listed_after = pool
+            .call(
+                DomainKind::KnowledgeStudio,
+                "skills_list",
+                &json!({"workspace": scratch.display().to_string()}),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(listed_after["count"], 0);
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

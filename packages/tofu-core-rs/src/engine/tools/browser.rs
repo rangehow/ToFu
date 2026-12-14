@@ -12,9 +12,13 @@ use sha2::{Digest, Sha256};
 use tofu_browser::access::{
     browser_tool_requires_write, check_site_scope, devtools_source_url, plan_tool_access_precheck,
 };
-use tofu_browser::bridge::{BridgePort, BrowserBridge, CommandAccess, CommandError, Device};
+use tofu_browser::bridge::{
+    BridgePort, BrowserBridge, CommandAccess, CommandError, Device, ExtensionCommandError,
+    ExtensionErrorPhase,
+};
 use tofu_browser::content::observed_url_str_with_policy;
 use tofu_browser::dispatch::normalize_browser_args;
+use tofu_browser::generated_command_timeouts::{bridge_wait_timeout, BRIDGE_POLL_WAIT_MS};
 use tofu_browser::network_evidence::{redact_json, redact_text, redact_url_str};
 use tofu_browser::pdf_print::{managed_chromium, pdf_print};
 use tofu_storage_client::StorageV2Client;
@@ -68,9 +72,12 @@ impl BrowserPageReader for ExtensionBrowserReader {
         );
         let value = browser_json(read)?;
         let text = value["text"].as_str().unwrap_or_default().to_string();
-        let _ = self
-            .tools
-            .run(owner, "browser_close", &json!({"tab_id": tab_id}), cancel);
+        let _ = self.tools.run(
+            owner,
+            "browser_close_tab",
+            &json!({"tab_id": tab_id}),
+            cancel,
+        );
         if text.trim().is_empty() {
             Err("browser returned no text".into())
         } else {
@@ -147,34 +154,37 @@ pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
         ("browser_select_option", "Select an option on a <select> dropdown by snapshot reference or CSS selector. Requires a browser write grant.", json!({
             "ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
         }), json!(["value"])),
-        ("browser_wait", "Wait for a CSS selector on the target page to become visible, hidden, attached, or detached.", json!({
+        ("browser_wait", "Wait for a CSS selector or snapshot ref on the target page to become visible, hidden, attached, or detached.", json!({
             "selector":{"type":"string"},
+            "ref":{"type":"string"},
             "condition":{"type":"string","enum":["visible","hidden","attached","detached"]},
             "timeout":{"type":"number","minimum":0.5,"maximum":60},
             "frame_id":{"type":"integer","minimum":0}
-        }), json!(["selector"])),
-        ("browser_execute_js", "Evaluate a scoped JavaScript expression in the target frame with structured args. Requires a browser write grant.", json!({
-            "expression":{"type":"string"},
+        }), json!([])),
+        ("browser_execute_js", "Execute scoped JavaScript (expression or multi-statement body, sync or async) in the target frame with structured args. Automatically bypasses page CSP via CDP when needed. Requires a browser write grant.", json!({
+            "code":{"type":"string","description":"JavaScript expression or function body to run in the page."},
+            "expression":{"type":"string","description":"Alias for code."},
+            "description":{"type":"string","description":"Short human-readable summary of what this script does."},
             "args":{"type":"object"},
             "frame_id":{"type":"integer","minimum":0}
-        }), json!(["expression"])),
+        }), json!([])),
         ("browser_drag", "Drag pointer from (from_x, from_y) to (to_x, to_y) in viewport coordinates (e.g. sliders, canvas, kanban cards). Requires a browser write grant.", json!({
             "from_x":{"type":"number","minimum":0},"from_y":{"type":"number","minimum":0},
             "to_x":{"type":"number","minimum":0},"to_y":{"type":"number","minimum":0},
             "steps":{"type":"integer","minimum":1,"maximum":30},
             "frame_id":{"type":"integer","minimum":0}
         }), json!(["from_x","from_y","to_x","to_y"])),
-        ("browser_som_overlay", "Toggle high-contrast numbered Set-of-Mark (SoM) visual badges over interactive elements so screenshots map directly to data-tofu-ref IDs and coordinates.", json!({
+        ("browser_som_overlay", "Toggle high-contrast numbered Set-of-Mark (SoM) visual badges over interactive elements so screenshots map directly to snapshot ref IDs and coordinates. Auto-cleared after browser_screenshot.", json!({
             "show":{"type":"boolean"},
             "max_elements":{"type":"integer","minimum":1,"maximum":250},
             "frame_id":{"type":"integer","minimum":0}
         }), json!([])),
-        ("browser_close", "Close a tab created for automation on this browser.", json!({}), json!(["tab_id"])),
-        ("browser_close_tab", "Close one or more browser automation tabs by their tab IDs.", json!({
-            "tab_ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Multiple tab IDs to close"}
+        ("browser_close_tab", "Close one or more browser automation tabs by tab_id or tab_ids. Safety boundary: only automation tabs (opened by the agent or opened from an automation tab) may be closed; user-opened tabs are never closed.", json!({
+            "tab_ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Multiple automation tab IDs to close"}
         }), json!([])),
-        ("browser_check", "Set a radio/checkbox/switch to an exact state (idempotent), by visible label text (preferred) or CSS selector. Requires a browser write grant.", json!({
+        ("browser_check", "Set a radio/checkbox/switch to an exact state (idempotent), by visible label text (preferred), snapshot ref, or CSS selector. Requires a browser write grant.", json!({
             "text":{"type":"string","description":"Visible label of the control, fuzzy matched."},
+            "ref":{"type":"string","description":"Snapshot element reference."},
             "selector":{"type":"string","description":"CSS selector of the control (explicit alternative to text)"},
             "checked":{"type":"boolean","description":"Target state (default true); false unchecks."},
             "scroll_to":{"type":"boolean","description":"Scroll the control into view first (default: true)"},
@@ -762,8 +772,9 @@ pub(crate) fn run_browser_site(
             output,
             is_error: true,
         },
-        Err(CommandError::Extension) => ToolRun::LostAfterEntry {
-            detail: "The extension did not confirm the browser_site capability call.".into(),
+        Err(CommandError::Extension(ext_err)) => ToolRun::Finished {
+            output: format_extension_error_json("browser_site", &ext_err),
+            is_error: true,
         },
     }
 }
@@ -1033,6 +1044,19 @@ pub(crate) fn run_browser_download_url_to_server(
                 cancel,
             ) {
                 Ok(resp) => {
+                    if let Some(final_url) = resp
+                        .get("finalUrl")
+                        .or_else(|| resp.get("final_url"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !bt.bridge.read_allowed(owner, final_url) {
+                            return refuse(
+                                "access_denied: browser read access is denied for the redirected download URL."
+                                    .into(),
+                            );
+                        }
+                    }
                     let Some(b64) = resp
                         .get("dataBase64")
                         .or_else(|| resp.get("data_base64"))
@@ -1143,6 +1167,97 @@ fn rendered_records(
     json!({"status":"captured","items":redact_json(&Value::Array(items), 60_000)})
 }
 
+fn format_extension_error_json(tool_name: &str, err: &ExtensionCommandError) -> String {
+    let mut payload = Map::new();
+    payload.insert("ok".into(), Value::Bool(false));
+    payload.insert("tool".into(), Value::String(tool_name.to_owned()));
+    payload.insert("phase".into(), Value::String(err.phase.as_str().to_owned()));
+    payload.insert("error".into(), Value::String(err.message.clone()));
+    if let Some(code) = err.code.as_deref().filter(|s| !s.is_empty()) {
+        payload.insert("code".into(), Value::String(code.to_owned()));
+    }
+    if let Some(stack) = err.stack.as_deref().filter(|s| !s.is_empty()) {
+        payload.insert("stack".into(), Value::String(stack.to_owned()));
+    }
+    if let Some(page) = err.page.as_ref() {
+        payload.insert("page".into(), page.clone());
+    }
+    Value::Object(payload).to_string()
+}
+
+fn redacted_page_summary(raw: Option<&Value>) -> Option<Value> {
+    let obj = raw?.as_object()?;
+    let mut out = Map::new();
+    if let Some(tid) = obj
+        .get("tabId")
+        .or_else(|| obj.get("tab_id"))
+        .and_then(Value::as_u64)
+    {
+        out.insert("tab_id".into(), json!(tid));
+    }
+    if let Some(u) = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("url".into(), json!(redact_url_str(u)));
+    }
+    if let Some(t) = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("title".into(), json!(redact_text(t)));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn target_code_is_precheck(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "TARGET_NOT_FOUND"
+                | "TARGET_DETACHED"
+                | "TARGET_NOT_VISIBLE"
+                | "TARGET_DISABLED"
+                | "TARGET_OBSCURED"
+                | "TARGET_NOT_EDITABLE"
+                | "TARGET_NOT_CHECKABLE"
+                | "TARGET_NOT_SELECTABLE"
+        )
+    )
+}
+
+fn value_error_to_extension_error(result: &Value, value: &Value) -> ExtensionCommandError {
+    let raw_msg = value["error"].as_str().unwrap_or("Browser action failed");
+    let code = value["targetCode"]
+        .as_str()
+        .or_else(|| value["code"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut message = redact_text(raw_msg);
+    if let Some(obscuring) = value["obscuring"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        message.push_str(&format!(" (obscured by {})", redact_text(obscuring)));
+    }
+    let phase = if target_code_is_precheck(code.as_deref()) {
+        ExtensionErrorPhase::Precheck
+    } else {
+        ExtensionErrorPhase::Runtime
+    };
+    ExtensionCommandError {
+        message,
+        phase,
+        code,
+        stack: None,
+        page: redacted_page_summary(result.get("page")),
+    }
+}
+
 impl BrowserTools {
     pub fn for_turn(bridge: &Arc<BrowserBridge>, context: &Value) -> Option<Self> {
         if !super::ProductionToolPort::permits_conversation_input(context.as_object())
@@ -1203,26 +1318,85 @@ impl BrowserTools {
         access: CommandAccess,
         cancel: &CancelToken,
     ) -> Result<Value, CommandError> {
-        let token = cancel.clone();
-        let window = if matches!(
+        self.command_with_window(
+            device,
             command,
-            "navigate" | "create_tab" | "read_tab" | "screenshot_tab"
-        ) {
-            60
-        } else {
-            30
-        };
+            capability,
+            params,
+            access,
+            bridge_wait_timeout(command),
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn command_with_window(
+        &self,
+        device: &Device,
+        command: &'static str,
+        capability: &'static str,
+        params: Value,
+        access: CommandAccess,
+        window: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Value, CommandError> {
+        let token = cancel.clone();
         let ticket = self.bridge.enqueue(
             device,
             command,
             capability,
             params,
             access,
-            Duration::from_secs(window),
+            window,
             Arc::new(move || token.is_cancelled()),
         )?;
         let _guard = cancel.on_cancel(ticket.cancellation());
         ticket.wait()
+    }
+
+    fn probe_post_loss_page_state(
+        &self,
+        owner: u64,
+        device: &Device,
+        tab_id: u64,
+        frame: i64,
+        before_url: &str,
+        before_doc_id: &str,
+        cancel: &CancelToken,
+    ) -> Option<String> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let state = self
+            .command_with_window(
+                device,
+                "page_state",
+                "frame_authority",
+                json!({"tabId": tab_id, "frameId": frame}),
+                CommandAccess::default(),
+                Duration::from_millis(BRIDGE_POLL_WAIT_MS),
+                cancel,
+            )
+            .ok()?;
+        let observed_url = http_url(&state["url"]).ok()?;
+        if !self.bridge.read_allowed(owner, observed_url) {
+            return None;
+        }
+        let title = redact_text(state["title"].as_str().unwrap_or_default());
+        let after_doc_id = state["frame"]["documentId"].as_str().unwrap_or_default();
+        let navigated = observed_url != before_url
+            || (!before_doc_id.is_empty()
+                && !after_doc_id.is_empty()
+                && after_doc_id != before_doc_id);
+        let nav_note = if navigated {
+            "page navigated or reloaded during command"
+        } else {
+            "page stayed on the same document"
+        };
+        Some(format!(
+            " Post-timeout reconciliation ({nav_note}): url=\"{}\", title=\"{title}\".",
+            redact_url_str(observed_url)
+        ))
     }
 
     fn tabs(&self, device: &Device, cancel: &CancelToken) -> Result<Vec<Value>, CommandError> {
@@ -1343,8 +1517,8 @@ impl BrowserTools {
             "press" => ("page_press", "press"),
             "select" => ("page_select", "select"),
             "wait" => ("wait_for_element", "wait"),
-            "drag" => ("page_drag", "click"),
-            "som_overlay" => ("page_som_overlay", "snapshot"),
+            "drag" => ("page_drag", "drag"),
+            "som_overlay" => ("page_som_overlay", "som_overlay"),
             "execute" => ("page_execute", "execute"),
             _ => unreachable!(),
         };
@@ -1353,7 +1527,42 @@ impl BrowserTools {
             read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
             write_url: write.then(|| frame_url.to_owned()),
         };
-        let mut result = self.command(device, command, capability, params, access, cancel)?;
+        let before_doc_id = frame_state["documentId"].as_str().unwrap_or_default();
+        let mut result = match self.command(device, command, capability, params, access, cancel) {
+            Ok(res) => res,
+            Err(CommandError::Lost(mut detail)) if write => {
+                if let Some(obs) = self.probe_post_loss_page_state(
+                    owner,
+                    device,
+                    tab_id,
+                    frame,
+                    parent_url,
+                    before_doc_id,
+                    cancel,
+                ) {
+                    detail.push_str(&obs);
+                }
+                return Err(CommandError::Lost(detail));
+            }
+            Err(CommandError::Extension(ext_err))
+                if write && ext_err.phase == ExtensionErrorPhase::Timeout =>
+            {
+                let mut detail = ext_err.message;
+                if let Some(obs) = self.probe_post_loss_page_state(
+                    owner,
+                    device,
+                    tab_id,
+                    frame,
+                    parent_url,
+                    before_doc_id,
+                    cancel,
+                ) {
+                    detail.push_str(&obs);
+                }
+                return Err(CommandError::Lost(detail));
+            }
+            Err(err) => return Err(err),
+        };
         if !self.bridge.read_allowed(owner, parent_url)
             || !self.bridge.read_allowed(owner, frame_url)
         {
@@ -1368,14 +1577,54 @@ impl BrowserTools {
                 &result
             };
             if value["error"].is_string() {
-                return Err(CommandError::Extension);
+                return Err(CommandError::Extension(value_error_to_extension_error(
+                    &result, value,
+                )));
             }
+            let page_summary = redacted_page_summary(result.get("page"))
+                .or_else(|| redacted_page_summary(Some(&state)));
             return Ok(match method {
-                "fill" => json!({"success":value["success"].as_bool().unwrap_or(false)}),
-                "click" => json!({"clicked":value["clicked"].as_bool().unwrap_or(false)}),
-                "scroll" => redact_json(value, 4_000),
-                "drag" => redact_json(value, 4_000),
-                _ => redact_json(value, 10_000),
+                "fill" => {
+                    let mut out = json!({"success": value["success"].as_bool().unwrap_or(false)});
+                    if let Some(page) = page_summary {
+                        out["page"] = page;
+                    }
+                    out
+                }
+                "click" => {
+                    let mut out = json!({"clicked": value["clicked"].as_bool().unwrap_or(false)});
+                    if let Some(page) = page_summary {
+                        out["page"] = page;
+                    }
+                    out
+                }
+                "execute" => {
+                    let mut out = json!({
+                        "ok": true,
+                        "value": redact_json(value, 10_000),
+                    });
+                    if let Some(world) = result.get("world").and_then(Value::as_str) {
+                        out["world"] = Value::String(world.to_owned());
+                    }
+                    if let Some(page) = page_summary {
+                        out["page"] = page;
+                    }
+                    out
+                }
+                "scroll" | "drag" => {
+                    let mut out = redact_json(value, 4_000);
+                    if let (Some(obj), Some(page)) = (out.as_object_mut(), page_summary) {
+                        obj.entry("page").or_insert(page);
+                    }
+                    out
+                }
+                _ => {
+                    let mut out = redact_json(value, 10_000);
+                    if let (Some(obj), Some(page)) = (out.as_object_mut(), page_summary) {
+                        obj.entry("page").or_insert(page);
+                    }
+                    out
+                }
             });
         }
         if method == "screenshot" {
@@ -1385,6 +1634,7 @@ impl BrowserTools {
                 .unwrap_or_default();
             let format = result["format"].as_str().unwrap_or("png");
             let redacted_url = redact_url_str(frame_url);
+            let title = redact_text(state["title"].as_str().unwrap_or_default());
             let width = result["width"].clone();
             let height = result["height"].clone();
             let (visually_staged, decoded_bytes) = if let Some((img, _mime, bytes)) =
@@ -1401,7 +1651,9 @@ impl BrowserTools {
             };
             return Ok(json!({
                 "ok": visually_staged,
+                "tab_id": tab_id,
                 "url": redacted_url,
+                "title": title,
                 "format": format,
                 "full_page": result["fullPage"].as_bool().unwrap_or(false),
                 "width": width,
@@ -1420,7 +1672,15 @@ impl BrowserTools {
             } else {
                 &result
             };
-            return Ok(redact_json(payload, 32_000));
+            let mut out = redact_json(payload, 32_000);
+            if let (Some(obj), Some(page)) = (
+                out.as_object_mut(),
+                redacted_page_summary(result.get("page"))
+                    .or_else(|| redacted_page_summary(Some(&state))),
+            ) {
+                obj.entry("page").or_insert(page);
+            }
+            return Ok(out);
         }
         let observed = if method == "snapshot" {
             &result["value"]
@@ -1433,12 +1693,22 @@ impl BrowserTools {
         }
         if method == "snapshot" {
             let identity = &observed["documentIdentity"];
+            if identity.is_null() {
+                let ver_note = self
+                    .bridge
+                    .device_ext_version(device)
+                    .map(|v| format!(" (v{v})"))
+                    .unwrap_or_default();
+                return Err(CommandError::RejectedResult(format!(
+                    "The connected Tofu Browser Bridge extension{ver_note} did not return documentIdentity for browser_snapshot. Reload or update the Chrome extension to v5.9.5+ (Settings → Browser Bridge) so snapshots carry verified frame identity."
+                )));
+            }
             if identity["tabId"] != json!(tab_id)
                 || identity["frameId"] != json!(frame)
                 || identity["documentId"] != frame_state["documentId"]
             {
-                return Err(refusal(
-                    "The snapshot did not come from the authorized document.",
+                return Err(CommandError::RejectedResult(
+                    "The page navigated or reloaded while capturing the snapshot. Run browser_snapshot again on the current page.".into(),
                 ));
             }
             let limit = plan["params"]["maxElements"]
@@ -1524,7 +1794,17 @@ impl BrowserTools {
                 })
                 .map(|row| redact_json(&row, 1000))
                 .collect::<Vec<_>>();
-            return Ok(json!({"client_id":device.id,"profile":device.profile,"tabs":tabs}));
+            let automation_tab_ids: Vec<u64> = tabs
+                .iter()
+                .filter(|row| row["automation"] == true)
+                .filter_map(|row| row["id"].as_u64())
+                .collect();
+            return Ok(json!({
+                "client_id": device.id,
+                "profile": device.profile,
+                "tabs": tabs,
+                "automation_tab_ids": automation_tab_ids,
+            }));
         }
 
         if matches!(name, "browser_navigate" | "browser_open") {
@@ -1708,13 +1988,45 @@ impl BrowserTools {
                     ));
                 }
             }
-            let validated = tofu_browser::page::validate_research_result(&result).unwrap_or(result);
-            return Ok(redact_json(&validated, 60_000));
+            if let Err(err) = tofu_browser::page::validate_research_result(&result) {
+                return Err(CommandError::RejectedResult(format!(
+                    "{}: {}",
+                    err.error_type, err.message
+                )));
+            }
+            return Ok(redact_json(&result, 60_000));
         }
 
         if matches!(name, "browser_close" | "browser_close_tab") {
             let mut targets = collect_close_tab_ids(args)?;
             let tabs = self.tabs(&device, cancel)?;
+            let closable_summary = || -> String {
+                let items: Vec<String> = tabs
+                    .iter()
+                    .filter(|row| {
+                        row["automation"] == true
+                            && row["isClient"] != true
+                            && http_url(&row["url"])
+                                .is_ok_and(|u| self.bridge.read_allowed(owner, u))
+                    })
+                    .filter_map(|row| {
+                        let tid = row["id"].as_u64()?;
+                        let title = redact_text(row["title"].as_str().unwrap_or_default());
+                        let title = title.trim();
+                        if title.is_empty() {
+                            Some(format!("tab_id={tid}"))
+                        } else {
+                            let short: String = title.chars().take(48).collect();
+                            Some(format!("tab_id={tid} (\"{short}\")"))
+                        }
+                    })
+                    .collect();
+                if items.is_empty() {
+                    "There are currently no open automation tabs to close.".into()
+                } else {
+                    format!("Closable automation tabs: [{}].", items.join(", "))
+                }
+            };
             if targets.is_empty() {
                 let mut owned = tabs
                     .iter()
@@ -1726,9 +2038,10 @@ impl BrowserTools {
                         );
                     }
                     _ => {
-                        return Err(refusal(
-                            "Run browser_list_tabs and pass tab_id or tab_ids to close.",
-                        ))
+                        return Err(refusal(&format!(
+                            "Specify tab_id or tab_ids to close. {}",
+                            closable_summary()
+                        )))
                     }
                 }
             }
@@ -1736,7 +2049,31 @@ impl BrowserTools {
                 if !tabs.iter().any(|row| {
                     row["id"] == json!(tid) && row["automation"] == true && row["isClient"] != true
                 }) {
-                    return Err(refusal("Only automation tabs may be closed by this tool."));
+                    let why = match tabs.iter().find(|row| row["id"] == json!(tid)) {
+                        Some(row) if row["isClient"] == true => {
+                            format!(
+                                "Tab {tid} is the Tofu client tab. Only automation tabs may be closed by this tool."
+                            )
+                        }
+                        Some(row) => {
+                            let title = redact_text(row["title"].as_str().unwrap_or_default());
+                            let title_note = if title.trim().is_empty() {
+                                String::new()
+                            } else {
+                                let short: String = title.trim().chars().take(60).collect();
+                                format!(" (\"{short}\")")
+                            };
+                            format!(
+                                "Tab {tid}{title_note} was opened by the user rather than created for automation. Only automation tabs may be closed by this tool to protect unsaved user work."
+                            )
+                        }
+                        None => {
+                            format!(
+                                "Tab {tid} was not found among open tabs. Only automation tabs may be closed by this tool."
+                            )
+                        }
+                    };
+                    return Err(refusal(&format!("{why} {}", closable_summary())));
                 }
             }
             if targets.len() == 1 && args.get("tab_ids").is_none() {
@@ -1775,9 +2112,13 @@ impl BrowserTools {
                 .get("selector")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
-            if !has_text && !has_sel {
+            let has_ref = args
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_text && !has_sel && !has_ref {
                 return Err(refusal(
-                    "browser_check requires 'text' (label) or 'selector'.",
+                    "browser_check requires 'text' (label), 'ref', or 'selector'.",
                 ));
             }
             let frame = args
@@ -1813,6 +2154,16 @@ impl BrowserTools {
                 write_url: requires_write.then(|| frame_url.to_owned()),
             };
             let result = self.command(&device, "page_check", "click", params, access, cancel)?;
+            let value = if result.get("value").is_some() {
+                &result["value"]
+            } else {
+                &result
+            };
+            if value["error"].is_string() {
+                return Err(CommandError::Extension(value_error_to_extension_error(
+                    &result, value,
+                )));
+            }
             return Ok(redact_json(&result, 8_000));
         }
 
@@ -1892,14 +2243,31 @@ impl BrowserTools {
         mut stage_image: impl FnMut(String, MessageImage),
     ) -> ToolRun {
         match self.perform(owner, name, args, cancel, &mut stage_image) {
-            Ok(result) => ToolRun::Finished { output: result.to_string(), is_error: false },
+            Ok(result) => ToolRun::Finished {
+                output: result.to_string(),
+                is_error: false,
+            },
             Err(CommandError::Refused(reason)) => ToolRun::RefusedBeforeEntry { reason },
             Err(CommandError::Cancelled { entered }) => ToolRun::Cancelled { entered },
             Err(CommandError::Lost(detail)) => ToolRun::LostAfterEntry { detail },
-            Err(CommandError::RejectedResult(output)) => ToolRun::Finished {output, is_error:true},
-            Err(CommandError::Extension) => ToolRun::LostAfterEntry {
-                detail: "The extension did not confirm the browser command. Inspect the page before retrying.".into(),
+            Err(CommandError::RejectedResult(output)) => ToolRun::Finished {
+                output,
+                is_error: true,
             },
+            Err(CommandError::Extension(ext_err)) => {
+                if ext_err.phase == ExtensionErrorPhase::Timeout
+                    && browser_tool_requires_write(name, Some(args))
+                {
+                    ToolRun::LostAfterEntry {
+                        detail: format!("{} Inspect the page before retrying.", ext_err.message),
+                    }
+                } else {
+                    ToolRun::Finished {
+                        output: format_extension_error_json(name, &ext_err),
+                        is_error: true,
+                    }
+                }
+            }
         }
     }
 }
@@ -2130,5 +2498,407 @@ mod tests {
         );
         assert!(output.contains("\"visually_staged\":true"), "{output}");
         assert!(!output.contains("data:image/png;base64,"), "{output}");
+    }
+
+    #[test]
+    fn every_browser_command_sent_by_rust_exists_in_extension_router_and_timeout_budget() {
+        use std::collections::HashSet;
+        use tofu_browser::generated_command_timeouts::{
+            bridge_wait_timeout, extension_command_timeout,
+        };
+
+        let bg_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../browser_extension/background.js");
+        let bg_src = fs::read_to_string(&bg_path).expect("read browser_extension/background.js");
+        let start = bg_src
+            .find("async function executeCommand(")
+            .expect("executeCommand present");
+        let end = bg_src[start..]
+            .find("default:")
+            .map(|o| start + o)
+            .expect("executeCommand default branch");
+        let switch_src = &bg_src[start..end];
+        let mut handled = HashSet::new();
+        for line in switch_src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("case '") {
+                if let Some(cmd) = rest.split('\'').next() {
+                    handled.insert(cmd.to_owned());
+                }
+            }
+        }
+
+        let required_commands = [
+            "list_tabs",
+            "page_state",
+            "page_snapshot",
+            "read_tab",
+            "page_click",
+            "page_check",
+            "page_drag",
+            "page_fill",
+            "page_press",
+            "page_select",
+            "page_execute",
+            "page_som_overlay",
+            "scroll_page",
+            "screenshot_tab",
+            "wait_for_element",
+            "navigate",
+            "create_tab",
+            "close_tab",
+            "get_cookies",
+            "get_history",
+            "research_url",
+            "site_capability",
+            "resolve_download_url",
+            "download_url",
+            "devtools",
+        ];
+        for cmd in required_commands {
+            assert!(
+                handled.contains(cmd),
+                "Rust browser tool sends '{cmd}' which is missing from background.js executeCommand()"
+            );
+            assert!(
+                bridge_wait_timeout(cmd) > extension_command_timeout(cmd),
+                "bridge_wait_timeout({cmd}) must strictly exceed extension_command_timeout({cmd})"
+            );
+        }
+
+        // Duplicate `browser_close` must not be advertised alongside `browser_close_tab`.
+        let specs = specifications();
+        assert!(specs.iter().any(|(n, _)| *n == "browser_close_tab"));
+        assert!(!specs.iter().any(|(n, _)| *n == "browser_close"));
+    }
+
+    #[test]
+    fn extension_structured_errors_and_post_loss_reconciliation_are_truthful() {
+        const PAGE: &str = "https://app.example/form";
+        let workspace = std::env::temp_dir().join(format!(
+            "tofu-browser-errors-{}-{}",
+            std::process::id(),
+            now_unix_ms_i64()
+        ));
+        let _ = fs::remove_dir_all(&workspace);
+        fs::create_dir(&workspace).unwrap();
+        fs::write(
+            workspace.join("browser_access.json"),
+            json!({
+                "users": {
+                    "7": {
+                        "write_grants": [{
+                            "domain": "app.example",
+                            "client_id": "laptop",
+                            "profile": "work",
+                            "expires_at": 4_102_444_800.0
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bridge = BrowserBridge::new(workspace.clone());
+        let extension = {
+            let bridge = Arc::clone(&bridge);
+            thread::spawn(move || {
+                let mut poll = json!({
+                    "clientId": "laptop",
+                    "profile": "work",
+                    "extVersion": "5.9.5",
+                    "protocolVersion": 2,
+                    "capabilities": ["execute", "click", "snapshot", "tabs", "read", "frame_authority"],
+                    "results": []
+                });
+                let respond = |poll: &mut Value,
+                               id: &Value,
+                               result: Value,
+                               error: Value,
+                               meta: Option<Value>| {
+                    let mut entry = json!({"id": id, "result": result, "error": error});
+                    if let Some(m) = meta {
+                        entry["errorMeta"] = m;
+                    }
+                    poll["results"] = json!([entry]);
+                };
+
+                // 1. browser_execute_js compile error -> Finished(is_error: true), NOT LostAfterEntry
+                let s1 = bridge.poll(7, &poll).unwrap();
+                respond(
+                    &mut poll,
+                    &s1["commands"][0]["id"],
+                    json!({
+                        "url": PAGE, "title": "Form Page",
+                        "frame": {"frameId": 0, "url": PAGE, "documentId": "doc-1"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+                let c1 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c1["commands"][0]["type"], "page_execute");
+                assert_eq!(c1["commands"][0]["params"]["code"], "const broken = ;");
+                respond(
+                    &mut poll,
+                    &c1["commands"][0]["id"],
+                    Value::Null,
+                    json!("Unexpected token ';'"),
+                    Some(
+                        json!({"phase": "compile", "code": "SyntaxError", "page": {"tabId": 11, "url": PAGE, "title": "Form Page"}}),
+                    ),
+                );
+
+                // 2. browser_click value["error"] (TARGET_DISABLED) -> Finished(is_error: true), NOT LostAfterEntry
+                let s2 = bridge.poll(7, &poll).unwrap();
+                respond(
+                    &mut poll,
+                    &s2["commands"][0]["id"],
+                    json!({
+                        "url": PAGE, "title": "Form Page",
+                        "frame": {"frameId": 0, "url": PAGE, "documentId": "doc-1"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+                let c2 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c2["commands"][0]["type"], "page_click");
+                respond(
+                    &mut poll,
+                    &c2["commands"][0]["id"],
+                    json!({
+                        "value": {"clicked": false, "error": "Element is disabled", "targetCode": "TARGET_DISABLED"},
+                        "page": {"tabId": 11, "url": PAGE, "title": "Form Page"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+
+                // 3. browser_execute_js write timeout -> probes page_state and returns LostAfterEntry with reconciliation
+                let s3 = bridge.poll(7, &poll).unwrap();
+                respond(
+                    &mut poll,
+                    &s3["commands"][0]["id"],
+                    json!({
+                        "url": PAGE, "title": "Form Page",
+                        "frame": {"frameId": 0, "url": PAGE, "documentId": "doc-1"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+                let c3 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c3["commands"][0]["type"], "page_execute");
+                respond(
+                    &mut poll,
+                    &c3["commands"][0]["id"],
+                    Value::Null,
+                    json!("Command 'page_execute' timed out after 100s"),
+                    Some(json!({"phase": "timeout", "code": "extension_command_timeout"})),
+                );
+                // Reconciliation page_state probe!
+                let s3_rec = bridge.poll(7, &poll).unwrap();
+                assert_eq!(s3_rec["commands"][0]["type"], "page_state");
+                respond(
+                    &mut poll,
+                    &s3_rec["commands"][0]["id"],
+                    json!({
+                        "url": "https://app.example/submitted", "title": "Order Confirmed",
+                        "frame": {"frameId": 0, "url": "https://app.example/submitted", "documentId": "doc-2"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+
+                // 4. browser_snapshot missing documentIdentity -> RejectedResult with v5.9.5 upgrade guidance
+                let s4 = bridge.poll(7, &poll).unwrap();
+                respond(
+                    &mut poll,
+                    &s4["commands"][0]["id"],
+                    json!({
+                        "url": PAGE, "title": "Form Page",
+                        "frame": {"frameId": 0, "url": PAGE, "documentId": "doc-1"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+                let c4 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c4["commands"][0]["type"], "page_snapshot");
+                respond(
+                    &mut poll,
+                    &c4["commands"][0]["id"],
+                    json!({
+                        "value": {"url": PAGE, "title": "Form Page", "text": "old extension"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+
+                // 5. browser_close_tab refusal lists closable automation tabs
+                let c5 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c5["commands"][0]["type"], "list_tabs");
+                respond(
+                    &mut poll,
+                    &c5["commands"][0]["id"],
+                    json!([
+                        {"id": 11, "title": "Research Tab", "url": PAGE, "automation": true, "isClient": false},
+                        {"id": 99, "title": "My Bank", "url": "https://bank.example/", "automation": false, "isClient": false}
+                    ]),
+                    Value::Null,
+                    None,
+                );
+
+                // 6. browser_research_page preserves full body and rejects cross_origin_redirect
+                let c6 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c6["commands"][0]["type"], "research_url");
+                respond(
+                    &mut poll,
+                    &c6["commands"][0]["id"],
+                    json!({
+                        "url": PAGE,
+                        "title": "Form Page",
+                        "collectedText": "Full deep research body",
+                        "research": {"stopReason": "complete", "pagesVisited": 2}
+                    }),
+                    Value::Null,
+                    None,
+                );
+
+                let c7 = bridge.poll(7, &poll).unwrap();
+                assert_eq!(c7["commands"][0]["type"], "research_url");
+                respond(
+                    &mut poll,
+                    &c7["commands"][0]["id"],
+                    json!({
+                        "url": PAGE,
+                        "title": "Redirected",
+                        "research": {"stopReason": "cross_origin_redirect"}
+                    }),
+                    Value::Null,
+                    None,
+                );
+
+                let _ = bridge.poll(7, &poll);
+            })
+        };
+
+        let ready = Instant::now() + Duration::from_secs(5);
+        while bridge.select_device(7, Some("laptop")).is_err() {
+            assert!(Instant::now() < ready, "fixture browser did not register");
+            thread::yield_now();
+        }
+        let browser = BrowserTools::for_turn(&bridge, &json!({})).unwrap();
+        let cancel = CancelToken::new();
+
+        // 1. Compile error -> Finished(is_error: true)
+        let r1 = browser.run(
+            7,
+            "browser_execute_js",
+            &json!({"tab_id": 11, "code": "const broken = ;"}),
+            &cancel,
+        );
+        match r1 {
+            ToolRun::Finished {
+                output,
+                is_error: true,
+            } => {
+                let v: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["ok"], false);
+                assert_eq!(v["phase"], "compile");
+                assert_eq!(v["code"], "SyntaxError");
+                assert_eq!(v["page"]["title"], "Form Page");
+            }
+            other => panic!("expected Finished(is_error: true) for compile error, got {other:?}"),
+        }
+
+        // 2. TARGET_DISABLED -> Finished(is_error: true, phase: precheck)
+        let r2 = browser.run(
+            7,
+            "browser_click",
+            &json!({"tab_id": 11, "selector": "#btn"}),
+            &cancel,
+        );
+        match r2 {
+            ToolRun::Finished {
+                output,
+                is_error: true,
+            } => {
+                let v: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["phase"], "precheck");
+                assert_eq!(v["code"], "TARGET_DISABLED");
+                assert!(v["error"].as_str().unwrap().contains("disabled"));
+            }
+            other => panic!("expected Finished(is_error: true) for TARGET_DISABLED, got {other:?}"),
+        }
+
+        // 3. Write timeout -> LostAfterEntry WITH post-timeout page_state reconciliation!
+        let r3 = browser.run(
+            7,
+            "browser_execute_js",
+            &json!({"tab_id": 11, "expression": "submitForm()"}),
+            &cancel,
+        );
+        match r3 {
+            ToolRun::LostAfterEntry { detail } => {
+                assert!(detail.contains("Post-timeout reconciliation"), "{detail}");
+                assert!(detail.contains("Order Confirmed"), "{detail}");
+                assert!(detail.contains("https://app.example/submitted"), "{detail}");
+            }
+            other => panic!("expected LostAfterEntry with reconciliation, got {other:?}"),
+        }
+
+        // 4. Snapshot missing documentIdentity -> Finished(is_error: true) with upgrade note
+        let r4 = browser.run(7, "browser_snapshot", &json!({"tab_id": 11}), &cancel);
+        match r4 {
+            ToolRun::Finished {
+                output,
+                is_error: true,
+            } => {
+                assert!(output.contains("documentIdentity"), "{output}");
+                assert!(output.contains("v5.9.5"), "{output}");
+            }
+            other => panic!(
+                "expected Finished(is_error: true) for missing documentIdentity, got {other:?}"
+            ),
+        }
+
+        // 5. Close user tab 99 -> RefusedBeforeEntry naming user tab & listing closable tab 11
+        let r5 = browser.run(7, "browser_close_tab", &json!({"tab_id": 99}), &cancel);
+        match r5 {
+            ToolRun::RefusedBeforeEntry { reason } => {
+                assert!(reason.contains("Only automation tabs"), "{reason}");
+                assert!(reason.contains("My Bank"), "{reason}");
+                assert!(reason.contains("tab_id=11"), "{reason}");
+            }
+            other => panic!("expected RefusedBeforeEntry for user tab, got {other:?}"),
+        }
+
+        // 6. Research preserves full body
+        let r6 = browser.run(7, "browser_research_page", &json!({"url": PAGE}), &cancel);
+        match r6 {
+            ToolRun::Finished {
+                output,
+                is_error: false,
+            } => {
+                let v: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(v["collectedText"], "Full deep research body");
+                assert_eq!(v["research"]["pagesVisited"], 2);
+            }
+            other => panic!("expected full research result, got {other:?}"),
+        }
+
+        // 7. Research cross_origin_redirect fails closed
+        let r7 = browser.run(7, "browser_research_page", &json!({"url": PAGE}), &cancel);
+        match r7 {
+            ToolRun::Finished {
+                output,
+                is_error: true,
+            } => {
+                assert!(output.contains("crossed its requested origin"), "{output}");
+            }
+            other => panic!("expected cross_origin_redirect to fail closed, got {other:?}"),
+        }
+
+        bridge.close();
+        extension.join().unwrap();
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

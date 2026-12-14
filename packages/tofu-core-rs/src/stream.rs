@@ -215,6 +215,17 @@ impl StreamParser {
         &self.accumulator.thinking
     }
 
+    /// Any provider-reported usage already observed mid-stream (e.g. Anthropic
+    /// `message_start` input/cache counts or Gemini `usageMetadata`).
+    pub fn partial_usage(&self) -> Option<Value> {
+        self.accumulator
+            .usage
+            .as_ref()
+            .filter(|m| !m.is_empty())
+            .cloned()
+            .map(Value::Object)
+    }
+
     /// Feed a newly arrived byte slice, emitting ready deltas immediately.
     pub fn feed(
         &mut self,

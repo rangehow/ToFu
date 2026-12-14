@@ -35,7 +35,6 @@ fn sqlite_oauth_account_metadata_commands() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_oauth_account_metadata_commands() {
     let root = scratch("tofudb-oauth-account-metadata");
     {

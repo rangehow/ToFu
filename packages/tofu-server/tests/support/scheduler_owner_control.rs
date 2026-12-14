@@ -322,7 +322,6 @@ fn sqlite_scheduler_owner_controls_preserve_project_grant_and_poll_history() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_scheduler_owner_controls_preserve_project_grant_and_poll_history() {
     let root = scratch("tofudb-scheduler-owner-control");
     let authority = start_native_authority(&root, false);

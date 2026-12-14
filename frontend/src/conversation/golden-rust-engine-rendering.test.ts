@@ -35,6 +35,8 @@ import {
 import { t } from '../i18n';
 import { iconHtml } from '../icons';
 import { escapeHtml } from '../html-safety';
+import { normalizeTokenUsage } from '../token-usage';
+import { presentTurnExecutionTiming } from './presentation/turn-finish';
 import {
   createTurnStore,
   type TurnSnapshotInput,
@@ -162,6 +164,7 @@ interface GoldenScenarioFixture {
   sqliteSettledSnapshot?: unknown;
   sqliteSettledTurnRead?: unknown;
   lazyToolResults?: Record<string, unknown>;
+  interruptedSnapshot?: unknown;
 }
 
 interface GoldenFixtureFile {
@@ -655,7 +658,7 @@ function assertLiveAndFreshDomMatch(replay: ReplayResult): void {
 // ── Test Suite ───────────────────────────────────────────────────────────────
 
 describe('Rust-to-Frontend Golden Streaming E2E Contract & Real DOM Suite', () => {
-  it('validates fixture header and strict contract schema across all 6 scenarios', () => {
+  it('validates fixture header and strict contract schema across all 7 scenarios', () => {
     expect(goldenFixture.format).toBe('tofu.golden-streaming-e2e/v1');
     const expectedScenarios = [
       'execute_json_batch',
@@ -664,6 +667,7 @@ describe('Rust-to-Frontend Golden Streaming E2E Contract & Real DOM Suite', () =
       'direct_mutating_command_and_edit',
       'multi_round_narration_and_storage_parity',
       'schema_rejection_and_legacy_initiator',
+      'telemetry_usage_cost_and_interrupted_accounting',
     ];
     expect(Object.keys(goldenFixture.scenarios).sort()).toEqual([...expectedScenarios].sort());
 
@@ -1049,6 +1053,189 @@ describe('Rust-to-Frontend Golden Streaming E2E Contract & Real DOM Suite', () =
       const layout = groupedTurnLayout(settledVmTurn);
       expect(layout?.panel?.toolCount).toBe(2);
       expect(layout?.panel?.errorCount).toBe(1);
+
+      assertLiveAndFreshDomMatch(replay);
+    } finally {
+      replay.cleanup();
+    }
+  });
+
+  it('Scenario 7 (telemetry_usage_cost_and_interrupted_accounting): real Rust usage/cost/timingTrace/lastRoundUsage render token & cost tags live, on reload, and on mid-stream user abort', () => {
+    const scenario = goldenFixture.scenarios.telemetry_usage_cost_and_interrupted_accounting;
+    expect(scenario).toBeDefined();
+    const replay = replayGoldenScenario('telemetry_usage_cost_and_interrupted_accounting');
+    try {
+      // Strictly validate interruptedSnapshot against conversation-sync.generated.ts schema too!
+      const interruptedSnap = decodeConversationSyncSnapshot(scenario.interruptedSnapshot);
+      const settledTurn = replay.settledSnapshot.turns.find((tr) => tr.turnId === scenario.turnId)!;
+      const liveTurn = replay.liveState.turnsById[scenario.turnId]!;
+      const interruptedTurn = interruptedSnap.turns.find((tr) => tr.actor === 'assistant')!;
+
+      // Live SSE replay and fresh reload produce identical telemetry projection!
+      expect(liveTurn.projection.model).toBe('claude-opus-4-6');
+      expect(settledTurn.projection.model).toBe('claude-opus-4-6');
+      expect(settledTurn.projection.providerId).toBe('anthropic-direct');
+      expect(settledTurn.projection.thinkingDepth).toBe('high');
+      expect(settledTurn.projection.timingTrace?.clockSource).toBe('server-monotonic');
+      expect(settledTurn.projection.timingTrace?.coverage).toBe('full');
+      expect(settledTurn.projection.timingTrace?.running).toBe(false);
+      expect(settledTurn.projection.lastRoundUsage?.tokensIn).toBe(10_100);
+      expect(settledTurn.projection.apiRounds?.length).toBe(2);
+
+      // Token normalizer parses real Rust projection cleanly!
+      const norm = normalizeTokenUsage(settledTurn.projection.usage);
+      expect(norm.totalInputTokens).toBe(19_800);
+      expect(norm.cacheReadTokens).toBe(17_700);
+      expect(norm.cacheWriteTokens).toBe(500);
+      expect(norm.outputTokens).toBe(570);
+      expect(norm.thinkingTokens).toBe(290);
+
+      // Server-monotonic timing presenter extracts valid durationMs (proves TofuDB preserved clockSource!).
+      const timing = presentTurnExecutionTiming(
+        settledTurn.projection.timingTrace,
+        settledTurn.updatedAt,
+        settledTurn.projection.timingTrace?.taskId,
+      );
+      expect(timing.durationMs).not.toBeNull();
+      expect(timing.settledAtMs).toBeGreaterThan(0);
+
+      // Load REAL finish_info.js + cost.js + context-bar.js into node:vm and render REAL Rust projections!
+      const costSource = readFileSync(
+        join(repoRoot, 'frontend/src/runtime/sections/core/cost.js'),
+        'utf8',
+      );
+      const finishInfoSource = readFileSync(
+        join(repoRoot, 'frontend/src/runtime/sections/ui/finish_info.js'),
+        'utf8',
+      );
+      const contextBarSource = readFileSync(
+        join(repoRoot, 'frontend/src/runtime/sections/context-bar.js'),
+        'utf8',
+      );
+      const promptTokensStart = contextBarSource.indexOf('function _promptTokensFromUsage(');
+      const promptTokensEnd = contextBarSource.indexOf('\n  }\n', promptTokensStart);
+      const promptTokensSnippet = contextBarSource.slice(promptTokensStart, promptTokensEnd + 4);
+
+      const enLocale = JSON.parse(
+        readFileSync(join(repoRoot, 'frontend/src/i18n/locales/en.json'), 'utf8'),
+      ) as Record<string, string>;
+      const tWithLocale = (key: string, vars?: Record<string, unknown>): string => {
+        let out = enLocale[key] ?? key;
+        if (vars) {
+          for (const [k, v] of Object.entries(vars)) {
+            out = out.replaceAll(`{${k}}`, String(v));
+          }
+        }
+        return out;
+      };
+      const telemetrySandbox: Record<string, unknown> = {
+        console,
+        Date,
+        Math,
+        JSON,
+        Object,
+        Array,
+        Map,
+        Set,
+        WeakMap,
+        Number,
+        String,
+        Boolean,
+        RegExp,
+        Error,
+        Promise,
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+        localStorage: { getItem: () => null, setItem: () => {} },
+        document: { getElementById: () => null, querySelectorAll: () => [] },
+        window: undefined,
+        runtimeScope: Object.create(null),
+        config: { model: 'claude-opus-4-6', defaultThinkingDepth: 'medium', thinkingDepth: 'high' },
+        serverModel: 'claude-opus-4-6',
+        _safeJsonParse: (s: string | null, fb: unknown) => {
+          try { return s ? JSON.parse(s) : fb; } catch { return fb; }
+        },
+        t: tWithLocale,
+        Icon: iconHtml,
+        escapeHtml,
+        normalizeTokenUsage,
+        presentTurnExecutionTiming,
+        _formatTurnDuration: (ms: number) => `${(ms / 1000).toFixed(1)}s`,
+        modelDisplayLabel: (m: string) => m,
+        formatModelName: (m: string) => m,
+        getModelLabel: (m: string) => m,
+      };
+      telemetrySandbox.window = telemetrySandbox;
+      vm.createContext(telemetrySandbox);
+      vm.runInContext(costSource, telemetrySandbox);
+      vm.runInContext(finishInfoSource, telemetrySandbox);
+      vm.runInContext(promptTokensSnippet, telemetrySandbox);
+      const renderFinishInfo = telemetrySandbox.renderFinishInfo as (msg: Record<string, unknown>) => string;
+      const promptTokensFromUsage = telemetrySandbox._promptTokensFromUsage as (u: unknown) => number;
+
+      // Context meter reads exact prompt tokens from Rust lastRoundUsage (step 1b), apiRounds[-1].usage (step 2), and aggregate usage (step 3).
+      expect(settledTurn.projection.lastRoundUsage?.tokensIn).toBe(10_100);
+      expect(promptTokensFromUsage(settledTurn.projection.apiRounds?.[1]?.usage)).toBe(10_100);
+      expect(promptTokensFromUsage(settledTurn.projection.usage)).toBe(19_800);
+
+      // 7a: Settled normal conversation renders token pill, CNY cost pill, cache savings, and server timing!
+      const completedHtml = renderFinishInfo({
+        ...settledTurn.projection,
+        _turnStatus: settledTurn.status,
+        _turnUpdatedAt: settledTurn.updatedAt,
+        _taskId: settledTurn.projection.timingTrace?.taskId,
+        _turnSettlement: settledTurn.settlement,
+      });
+      expect(completedHtml).toContain('class="token-tag"');
+      expect(completedHtml).toContain('19.8k');
+      expect(completedHtml).toContain('17.7k');
+      expect(completedHtml).toContain('1.6k');
+      expect(completedHtml).toContain('570');
+      expect(completedHtml).toContain('290');
+      expect(completedHtml).toContain('cost-savings');
+      expect(completedHtml).toContain('cost-tag');
+      expect(completedHtml).toContain('¥');
+      expect(completedHtml).not.toContain('NaN');
+      expect(completedHtml).not.toContain('undefined');
+      expect(completedHtml).toContain('finish-tag timing');
+
+      // 7b: Interrupted thinking stream (reproducing mxmguofz97n7r4) renders estimated token pill (~) & cost!
+      expect(interruptedTurn.status).toBe('interrupted');
+      expect(interruptedTurn.projection.usageComplete).toBe(false);
+      const interruptedHtml = renderFinishInfo({
+        ...interruptedTurn.projection,
+        _turnStatus: interruptedTurn.status,
+        _turnUpdatedAt: interruptedTurn.updatedAt,
+        _taskId: interruptedTurn.projection.timingTrace?.taskId,
+        _turnSettlement: interruptedTurn.settlement,
+      });
+      expect(interruptedHtml).toContain('class="token-tag"');
+      expect(interruptedHtml).toContain('~');
+      expect(interruptedHtml).toContain('cost-tag');
+      expect(interruptedHtml).toContain('¥');
+      expect(interruptedHtml).not.toContain('NaN');
+      expect(interruptedHtml).not.toContain('undefined');
+
+      // 7c: Historical camelCase-only Rust turn without settled `cost` STILL renders token pill cleanly!
+      const historicalHtml = renderFinishInfo({
+        usage: {
+          rounds: 1,
+          inputTokens: 4200,
+          outputTokens: 350,
+          totalTokens: 4550,
+          cacheReadTokens: 1000,
+          cacheWriteTokens: 0,
+          thinkingTokens: 120,
+          estimatedCostUsd: 0.025,
+        },
+        _conversationModel: 'claude-opus-4-6',
+        _turnStatus: 'completed',
+        _turnUpdatedAt: 1_700_000_000_000,
+      });
+      expect(historicalHtml).toContain('class="token-tag"');
+      expect(historicalHtml).toContain('4.2k');
+      expect(historicalHtml).toContain('350');
+      expect(historicalHtml).not.toContain('NaN');
 
       assertLiveAndFreshDomMatch(replay);
     } finally {

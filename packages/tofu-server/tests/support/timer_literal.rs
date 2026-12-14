@@ -280,7 +280,6 @@ fn sqlite_timer_literal_check_runs_and_rolls_back_on_failed_worker_settlement() 
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_timer_literal_check_uses_the_exact_owned_worker() {
     let root = scratch("tofudb-timer-literal");
     let authority = start_native_authority(&root, false);

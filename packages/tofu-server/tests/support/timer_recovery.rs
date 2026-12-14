@@ -161,7 +161,6 @@ fn sqlite_timer_startup_recovers_saved_readiness() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_timer_startup_recovers_saved_readiness() {
     let root = scratch("tofudb-saved-ready-timer");
     let authority = start_native_authority(&root, false);

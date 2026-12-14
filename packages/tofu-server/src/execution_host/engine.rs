@@ -94,6 +94,10 @@ pub trait EnginePortsFactory: Send + Sync {
         _messages: &mut Vec<tofu_core_rs::engine::types::Message>,
     ) {
     }
+
+    /// Optional hook invoked after a Turn settles so conversation watch
+    /// subscribers wake immediately in standalone `NativeExecutionHost` mode.
+    fn on_turn_settled(&self, _task: &StartRequest, _outcome: &SessionOutcome) {}
 }
 
 /// Opaque prepared launch payload built unlocked before admission locks are
@@ -281,6 +285,7 @@ impl CoreSessionLauncher {
             &runtime,
             &cancel,
         );
+        self.factory.on_turn_settled(task, &outcome);
         Ok(report_from_outcome(task, &outcome, control.event_count()))
     }
 }
@@ -740,4 +745,565 @@ pub(crate) fn extract_context_tool_schemas(context: &Value) -> HashMap<String, V
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution_host::ops::TaskIdentity;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+    use tofu_core_rs::engine::cost::TurnUsageTotals;
+    use tofu_core_rs::engine::memory_store::MemoryStore;
+    use tofu_core_rs::engine::ports::ProviderRequest;
+    use tofu_core_rs::engine::redaction::ExactValueRedactor;
+    use tofu_core_rs::engine::session::ToolRecord;
+    use tofu_core_rs::engine::settlement::TerminalCandidate;
+    use tofu_core_rs::engine::tool_effect::{
+        EffectScope, EffectState, ExecutionEffect, RecoveryPolicy,
+    };
+    use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolRun};
+
+    fn sample_request() -> StartRequest {
+        StartRequest {
+            identity: TaskIdentity {
+                owner_user_id: 7,
+                task_id: "task-engine-1".into(),
+                conversation_id: "conv-engine-1".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "attempt-1".into(),
+            },
+            model: "test-model".into(),
+            fallback_model: None,
+            auto_turn_retry_max: 0,
+            messages: vec![Message::text(Role::User, "hello")],
+            content: String::new(),
+            base_revision: 0,
+            context: json!({}),
+        }
+    }
+
+    fn base_outcome(kind: TerminalKind) -> SessionOutcome {
+        SessionOutcome {
+            kind,
+            terminal_committed: true,
+            settlement_error: None,
+            pending_terminal: None,
+            pending_steer_acks: Vec::new(),
+            pending_steer_requeues: Vec::new(),
+            control_errors: Vec::new(),
+            finish_reason: Some("stop".into()),
+            content: "ok".into(),
+            error_kind: None,
+            error_detail: None,
+            request_count: 1,
+            requests: Vec::new(),
+            tools: Vec::new(),
+            fallbacks: Vec::new(),
+            billing_labels: Vec::new(),
+            usage_rounds: Vec::new(),
+            usage_totals: TurnUsageTotals::default(),
+            messages: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn report_from_outcome_maps_terminals_error_sources_and_tool_previews() {
+        let req = sample_request();
+        let long_result = "x".repeat(450);
+        let mut done = base_outcome(TerminalKind::Done);
+        done.tools.push(ToolRecord {
+            round: 2,
+            call: ToolCall {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            effect: Some(ExecutionEffect {
+                operation_id: "op-1".into(),
+                state: EffectState::Returned,
+                recovery: RecoveryPolicy::ReadOnly,
+                scope: EffectScope::Attempt,
+                reconciliation: None,
+                inspection: None,
+            }),
+            is_error: false,
+            result: long_result,
+        });
+        let rep = report_from_outcome(&req, &done, 9);
+        assert_eq!(rep.terminal, "done");
+        assert!(rep.terminal_committed);
+        assert_eq!(rep.published_events, 9);
+        assert_eq!(rep.tools.len(), 1);
+        assert_eq!(rep.tools[0].result_chars, 450);
+        assert_eq!(rep.tools[0].result_preview.chars().count(), 300);
+        assert_eq!(rep.tools[0].effect_state.as_deref(), Some("returned"));
+
+        // settlement_error wins over pending_terminal detail.
+        let mut settled_err = base_outcome(TerminalKind::Error);
+        settled_err.terminal_committed = false;
+        settled_err.settlement_error = Some(StoreError {
+            code: "storage_down".into(),
+            message: "authority offline".into(),
+            transient: false,
+            not_dispatched: false,
+        });
+        settled_err.pending_terminal = Some(TerminalCandidate {
+            kind: TerminalKind::Error,
+            event: json!({"error": {"message": "ignored fallback"}}),
+            projection: json!({}),
+        });
+        let rep_err = report_from_outcome(&req, &settled_err, 3);
+        assert_eq!(rep_err.terminal, "error");
+        assert_eq!(rep_err.error_detail.as_deref(), Some("authority offline"));
+
+        // Without settlement_error, pending_terminal error.detail is extracted.
+        let mut fallback_err = base_outcome(TerminalKind::Error);
+        fallback_err.pending_terminal = Some(TerminalCandidate {
+            kind: TerminalKind::Error,
+            event: json!({"error": {"detail": "provider timed out"}}),
+            projection: json!({}),
+        });
+        assert_eq!(
+            report_from_outcome(&req, &fallback_err, 1)
+                .error_detail
+                .as_deref(),
+            Some("provider timed out")
+        );
+
+        let aborted = base_outcome(TerminalKind::Aborted);
+        assert_eq!(report_from_outcome(&req, &aborted, 0).terminal, "aborted");
+    }
+
+    #[test]
+    fn live_steer_store_merges_dedups_and_routes_live_vs_stored_steers() {
+        let store = Arc::new(MemoryStore::new());
+        let stored_only = json!({"blockId": "stored-1", "deliveryState": "pending", "text": "s1"});
+        let shared = json!({"blockId": "shared-1", "deliveryState": "pending", "text": "sh"});
+        let live_only = json!({"blockId": "live-1", "deliveryState": "pending", "text": "l1"});
+        let live_requeue = json!({"blockId": "live-2", "deliveryState": "pending", "text": "l2"});
+        store.push_steer(stored_only.clone());
+        store.push_steer(shared.clone());
+
+        let control = TaskControl::new(sample_request().identity);
+        assert!(control.enqueue_steer(shared.clone()));
+        assert!(control.enqueue_steer(live_only.clone()));
+        assert!(control.enqueue_steer(live_requeue.clone()));
+
+        let adapter = LiveSteerStore::new(
+            Arc::clone(&store) as Arc<dyn DurableStore>,
+            Arc::clone(&control),
+        );
+
+        // Passthrough durable commits reach the backing MemoryStore.
+        adapter
+            .commit_tool_intent(&json!({"type": "tool_effect", "id": "i1"}))
+            .expect("intent");
+        adapter
+            .commit_tool_settlement(&json!({"type": "tool_effect", "id": "s1"}))
+            .expect("settlement");
+        adapter
+            .save_checkpoint(&json!({"round": 1}))
+            .expect("checkpoint");
+        adapter
+            .save_compaction_archive(&json!({"archive_id": "a1"}))
+            .expect("archive");
+        adapter
+            .record_events(&[json!({"type": "delta"})])
+            .expect("events");
+        adapter
+            .settle_terminal(&json!({"type": "done"}), &json!({"content": "fin"}))
+            .expect("terminal");
+        assert_eq!(store.intents().len(), 1);
+        assert_eq!(store.settlements().len(), 1);
+        // MemoryStore's default save_compaction_archive forwards to save_checkpoint.
+        assert_eq!(store.checkpoints().len(), 2);
+        assert!(store.terminal().is_some());
+
+        // take_steers merges stored + live and deduplicates shared-1.
+        let taken = adapter.take_steers().expect("take steers");
+        let taken_ids: Vec<&str> = taken.iter().filter_map(|v| v["blockId"].as_str()).collect();
+        assert_eq!(taken_ids, vec!["stored-1", "shared-1", "live-1", "live-2"]);
+
+        // confirm_steers routes live-1 to TaskControl only and stored-1 to MemoryStore.
+        adapter
+            .confirm_steers(&[live_only.clone(), stored_only.clone()])
+            .expect("confirm mixed");
+        assert!(!control.live_block_ids().contains(&"live-1".to_owned()));
+        assert_eq!(store.snapshot()["confirmedSteers"], json!([stored_only]));
+
+        // Live-only confirm does not hit inner store.
+        adapter
+            .confirm_steers(&[shared])
+            .expect("confirm live only");
+        assert_eq!(
+            store.snapshot()["confirmedSteers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // requeue_steers routes live-2 to TaskControl and stored-1 to inner store.
+        adapter
+            .requeue_steers(&[live_requeue, stored_only.clone()])
+            .expect("requeue mixed");
+        assert!(!control.live_block_ids().contains(&"live-2".to_owned()));
+        assert_eq!(store.snapshot()["requeuedSteers"], json!([stored_only]));
+    }
+
+    #[test]
+    fn event_sinks_stamp_envelopes_preserve_existing_fields_and_fan_out_in_order() {
+        struct RecordingSink(Mutex<Vec<Value>>);
+        impl EventSink for RecordingSink {
+            fn publish(&self, event: &Value) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let first = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let second = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let control = TaskControl::new(sample_request().identity);
+
+        let envelope = Arc::new(TaskEnvelopeEventSink::new(
+            Arc::clone(&first) as Arc<dyn EventSink>,
+            "t-1".into(),
+            "c-1".into(),
+            "a-1".into(),
+        ));
+        let tee = TeeSink::new(vec![
+            envelope,
+            Arc::new(ControlEventSink::new(Arc::clone(&control))),
+            Arc::clone(&second) as Arc<dyn EventSink>,
+            Arc::new(NullEventSink),
+        ]);
+
+        // Non-object event passes through untouched.
+        tee.publish(&json!("raw-frame"));
+        // Missing envelope fields are stamped.
+        tee.publish(&json!({"type": "done"}));
+        // Existing snake_case / convId aliases are preserved without overwriting.
+        tee.publish(&json!({
+            "type": "delta",
+            "task_id": "keep-t",
+            "convId": "keep-c",
+            "attempt_id": "keep-a",
+        }));
+
+        let first_events = first.0.lock().unwrap().clone();
+        assert_eq!(first_events.len(), 3);
+        assert_eq!(first_events[0], json!("raw-frame"));
+        assert_eq!(
+            first_events[1],
+            json!({"type": "done", "taskId": "t-1", "conversationId": "c-1", "attemptId": "a-1"})
+        );
+        assert_eq!(first_events[2]["task_id"], "keep-t");
+        assert!(first_events[2].get("taskId").is_none());
+        assert_eq!(first_events[2]["convId"], "keep-c");
+        assert!(first_events[2].get("conversationId").is_none());
+        assert_eq!(first_events[2]["attempt_id"], "keep-a");
+        assert_eq!(control.event_count(), 3);
+        assert_eq!(second.0.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn embedded_approval_gate_handles_approve_deny_duplicate_cancel_and_direct_guidance() {
+        let registry = ActiveTurnRegistry::new();
+        let human_gates = PendingHumanGateRegistry::new();
+        let call = ToolCall {
+            id: "call-write".into(),
+            name: "write_file".into(),
+            arguments: "{}".into(),
+        };
+        let read_call = ToolCall {
+            id: "call-read".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+
+        let gate = EmbeddedApprovalGate {
+            require_tools: HashSet::from(["write_file".to_owned()]),
+            owner_user_id: 7,
+            task_id: "task-gate".into(),
+            registry: Some(Arc::clone(&registry)),
+            human_gates: Arc::clone(&human_gates),
+        };
+        assert!(gate.requires_approval(&call));
+        assert!(!gate.requires_approval(&read_call));
+
+        let wildcard_gate = EmbeddedApprovalGate {
+            require_tools: HashSet::from(["*".to_owned()]),
+            owner_user_id: 7,
+            task_id: "task-gate".into(),
+            registry: None,
+            human_gates: Arc::clone(&human_gates),
+        };
+        assert!(wildcard_gate.requires_approval(&read_call));
+
+        let cancel = CancelToken::new();
+        let _reg = registry
+            .register(ActiveTurnRegistration {
+                owner_user_id: 7,
+                task_id: "task-gate".into(),
+                conversation_id: "conv-gate".into(),
+                turn_id: "turn-1".into(),
+                attempt_id: "attempt-1".into(),
+                status: "running".into(),
+                cancel: cancel.clone(),
+                pid: None,
+            })
+            .expect("register active turn");
+
+        // Duplicate pending guidance ID is refused immediately.
+        let held = human_gates
+            .open_gate(7, "dup-id", &cancel)
+            .expect("first open succeeds");
+        assert_eq!(
+            gate.await_approval("dup-id", &call, &cancel),
+            ApprovalDecision::Denied("human guidance ID is already pending".into())
+        );
+        drop(held);
+
+        // Approve path restores status from waiting_human -> running.
+        let g_approve = Arc::new(gate);
+        let worker_gate = Arc::clone(&g_approve);
+        let worker_call = call.clone();
+        let worker_cancel = cancel.clone();
+        let approve_handle = std::thread::spawn(move || {
+            worker_gate.await_approval("gate-approve", &worker_call, &worker_cancel)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while human_gates
+            .resolve_owned(7, "gate-approve", "Yes")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gate-approve not opened"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(approve_handle.join().unwrap(), ApprovalDecision::Approved);
+
+        // Deny path includes tool name and human reason.
+        let worker_gate = Arc::clone(&g_approve);
+        let worker_call = call.clone();
+        let worker_cancel = cancel.clone();
+        let deny_handle = std::thread::spawn(move || {
+            worker_gate.await_approval("gate-deny", &worker_call, &worker_cancel)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while human_gates
+            .resolve_owned(7, "gate-deny", "do not overwrite")
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline, "gate-deny not opened");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            deny_handle.join().unwrap(),
+            ApprovalDecision::Denied(
+                "human denied approval for tool \"write_file\": do not overwrite".into()
+            )
+        );
+
+        // Direct guidance answer delivered via ActiveTurnRegistry resolves gate.
+        assert_eq!(
+            registry.resolve_guidance_owned(7, "task-gate", "approved"),
+            Some(json!({"resolved": true}))
+        );
+        assert_eq!(
+            g_approve.await_approval("gate-direct", &call, &cancel),
+            ApprovalDecision::Approved
+        );
+
+        // Cancel path returns ApprovalDecision::Cancelled.
+        let cancel_tok = CancelToken::new();
+        cancel_tok.cancel("user_abort");
+        assert_eq!(
+            g_approve.await_approval("gate-cancelled", &call, &cancel_tok),
+            ApprovalDecision::Cancelled
+        );
+    }
+
+    #[test]
+    fn resolve_approval_tools_and_extract_context_tool_schemas_enforce_role_and_shape() {
+        let explicit = resolve_approval_tools(&json!({
+            "requireApprovalTools": [" custom_tool ", "", "run_command"]
+        }));
+        assert_eq!(
+            explicit,
+            HashSet::from(["custom_tool".to_owned(), "run_command".to_owned()])
+        );
+
+        // autoApply: false with unspecified role adds all 7 mutating tools.
+        let manual = resolve_approval_tools(&json!({"autoApply": false}));
+        for tool in [
+            "write_file",
+            "edit_file",
+            "multi_edit",
+            "delete_file",
+            "move_file",
+            "apply_patch",
+            "run_command",
+        ] {
+            assert!(manual.contains(tool), "missing mutating tool {tool}");
+        }
+
+        // Named coordinator role or dagNodeId suppresses the autoApply fallback.
+        assert!(resolve_approval_tools(&json!({
+            "auto_apply": false,
+            "sessionRole": "project_coordinator_l1"
+        }))
+        .is_empty());
+        assert!(resolve_approval_tools(&json!({
+            "autoApply": false,
+            "dagNodeId": "node-1"
+        }))
+        .is_empty());
+
+        let schemas = extract_context_tool_schemas(&json!({
+            "tools": [
+                {"name": "flat_tool", "parameters": {"type": "object", "properties": {}}},
+                {"name": "   ", "parameters": {"type": "object"}},
+                {"name": "bad_params", "parameters": "not-an-object"}
+            ],
+            "provider": {
+                "tools": [
+                    {"type": "function", "function": {"name": "wrapped_tool", "parameters": {"type": "object"}}}
+                ]
+            }
+        }));
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas["flat_tool"]["type"], "object");
+        assert_eq!(schemas["wrapped_tool"]["type"], "object");
+    }
+
+    #[test]
+    fn core_session_launcher_validates_prepares_once_and_handles_mismatched_prepared_payload() {
+        struct StubProvider;
+        impl ProviderPort for StubProvider {
+            fn stream(
+                &self,
+                _request: &ProviderRequest,
+                _on_item: &mut dyn FnMut(tofu_core_rs::engine::ports::StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                ProviderOutcome::Completed {
+                    text: "prepared answer".into(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: json!({}),
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+        struct StubTools;
+        impl ToolPort for StubTools {
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: String::new(),
+                    is_error: false,
+                }
+            }
+        }
+        struct CountingFactory {
+            reject: bool,
+            ports_calls: AtomicUsize,
+            registry: Arc<ActiveTurnRegistry>,
+            barrier: Option<Arc<Barrier>>,
+        }
+        impl EnginePortsFactory for CountingFactory {
+            fn validate(&self, _task: &StartRequest) -> Result<(), HostError> {
+                if self.reject {
+                    return Err(HostError::ProviderNotConfigured);
+                }
+                Ok(())
+            }
+            fn ports(&self, _task: &StartRequest) -> Result<EnginePorts, HostError> {
+                self.ports_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(barrier) = &self.barrier {
+                    barrier.wait();
+                }
+                Ok(EnginePorts {
+                    provider: Arc::new(StubProvider),
+                    tools: Arc::new(StubTools),
+                    store: Arc::new(MemoryStore::new()),
+                    redactor: Arc::new(ExactValueRedactor::new(std::iter::empty::<(&str, &str)>())),
+                    ledger: None,
+                    compaction: None,
+                    context_budget: None,
+                    artifact_offloader: None,
+                    tool_schemas: None,
+                })
+            }
+            fn command_registry(&self) -> Option<&Arc<ActiveTurnRegistry>> {
+                Some(&self.registry)
+            }
+        }
+
+        // Validation refusal surfaces before ports construction.
+        let rejecting = Arc::new(CountingFactory {
+            reject: true,
+            ports_calls: AtomicUsize::new(0),
+            registry: ActiveTurnRegistry::new(),
+            barrier: None,
+        });
+        let launcher =
+            CoreSessionLauncher::new(Arc::clone(&rejecting) as Arc<dyn EnginePortsFactory>);
+        assert_eq!(
+            launcher.validate(&sample_request()),
+            Err(HostError::ProviderNotConfigured)
+        );
+        assert_eq!(
+            launcher.prepare(&sample_request()).err(),
+            Some(HostError::ProviderNotConfigured)
+        );
+        assert_eq!(rejecting.ports_calls.load(Ordering::SeqCst), 0);
+
+        // prepare() + launch_prepared() invokes ports() exactly once.
+        let factory = Arc::new(CountingFactory {
+            reject: false,
+            ports_calls: AtomicUsize::new(0),
+            registry: ActiveTurnRegistry::new(),
+            barrier: None,
+        });
+        let launcher =
+            CoreSessionLauncher::new(Arc::clone(&factory) as Arc<dyn EnginePortsFactory>);
+        let req = sample_request();
+        let prepared = launcher.prepare(&req).expect("prepare succeeds");
+        assert_eq!(factory.ports_calls.load(Ordering::SeqCst), 1);
+        let control = TaskControl::new(req.identity.clone());
+        let report = launcher
+            .launch_prepared(
+                &req,
+                prepared,
+                control,
+                CancelToken::new(),
+                Arc::new(NullEventSink),
+            )
+            .expect("launch_prepared succeeds");
+        assert_eq!(factory.ports_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.terminal, "done");
+        assert_eq!(report.content, "prepared answer");
+
+        // Mismatched PreparedLaunch payload falls back cleanly to factory.ports().
+        let control = TaskControl::new(req.identity.clone());
+        let fallback_report = launcher
+            .launch_prepared(
+                &req,
+                Box::new(42_usize),
+                control,
+                CancelToken::new(),
+                Arc::new(NullEventSink),
+            )
+            .expect("fallback launch_prepared succeeds");
+        assert_eq!(factory.ports_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_report.content, "prepared answer");
+    }
 }

@@ -30,7 +30,11 @@ interface SaveExportFeatureFlags {
 type SaveExportGlobals = Window & {
   Api?: {
     features?: { set(flags: Record<string, boolean>): Promise<{ json(): Promise<{ ok?: boolean }> } | null> };
-    serverConfig?: { update(payload: unknown): Promise<{ json(): Promise<{ ok?: boolean; error?: string }> } | null> };
+    serverConfig?: {
+      update(payload: unknown): Promise<{
+        json(): Promise<{ ok?: boolean; error?: string; detail?: string; title?: string }>;
+      } | null>;
+    };
   };
   config?: Record<string, unknown>;
   debugLog?: (message: string, level?: string) => void;
@@ -204,7 +208,11 @@ async function saveServerConfig(input: SettingsSaveInput, feedback: SettingsSave
   const credentials = await persistModelRoutingCredentialSecrets();
   const response = await bridge.Api?.serverConfig?.update(payload);
   const data = response ? await response.json() : null;
-  if (!data?.ok) throw new Error(data?.error || 'server-config save returned no acknowledgement');
+  if (!data?.ok) {
+    throw new Error(
+      data?.detail || data?.error || data?.title || 'server-config save returned no acknowledgement',
+    );
+  }
 
   // Check current intent before acknowledging a submitted plaintext field.
   const edited = !feedback.isCurrent() || feedback.wasEdited() || settingsSaveInputChanged(input);

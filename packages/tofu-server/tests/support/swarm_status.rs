@@ -18,7 +18,6 @@ fn sqlite_swarm_status_preserves_exact_resident_and_terminal_reads() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_status_preserves_exact_resident_and_terminal_reads() {
     verify_swarm_status(false);
 }

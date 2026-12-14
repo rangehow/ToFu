@@ -2462,18 +2462,32 @@ const _COST_CACHE_MAX = 512;
 const _COST_BATCH_MAX = 512;
 let _costBatchScheduled = false;
 
+function _usageCountsForCost(usage) {
+  if (!usage || typeof usage !== 'object') return { inp: 0, out: 0, cw: 0, cr: 0, thk: 0 };
+  if (typeof normalizeTokenUsage === 'function') {
+    const n = normalizeTokenUsage(usage);
+    return {
+      inp: n.totalInputTokens ?? n.inputTokens ?? 0,
+      out: n.outputTokens ?? 0,
+      cw: n.cacheWriteTokens ?? 0,
+      cr: n.cacheReadTokens ?? 0,
+      thk: n.thinkingTokens ?? 0,
+    };
+  }
+  return {
+    inp: usage.prompt_tokens || usage.input_tokens || usage.inputTokens || 0,
+    out: usage.completion_tokens || usage.output_tokens || usage.outputTokens || 0,
+    cw: usage.cache_write_tokens || usage.cache_creation_input_tokens || 0,
+    cr: usage.cache_read_tokens || usage.cache_read_input_tokens || 0,
+    thk: usage.reasoning_tokens || usage.thinking_tokens || 0,
+  };
+}
+
 function _costFingerprint(usage, modelId, providerId) {
   if (!usage) return '';
+  const { inp, out, cw, cr, thk } = _usageCountsForCost(usage);
   // Order-stable, compact key. Token counts uniquely identify the math.
-  return [
-    modelId || '',
-    providerId || '',
-    usage.prompt_tokens || usage.input_tokens || 0,
-    usage.completion_tokens || usage.output_tokens || 0,
-    usage.cache_write_tokens || usage.cache_creation_input_tokens || 0,
-    usage.cache_read_tokens || usage.cache_read_input_tokens || 0,
-    usage.reasoning_tokens || usage.thinking_tokens || 0,
-  ].join('|');
+  return [modelId || '', providerId || '', inp, out, cw, cr, thk].join('|');
 }
 
 function _resolveModelId(modelOrPreset) {
@@ -2559,11 +2573,7 @@ function _queueCostLookup(fp, usage, modelId, providerId) {
 function calcCostCny(usage, modelOrPreset, providerId) {
   if (!usage) return null;
   // Trivial-zero short-circuit (avoid even a fetch round-trip).
-  const inp = usage.prompt_tokens || usage.input_tokens || 0;
-  const out = usage.completion_tokens || usage.output_tokens || 0;
-  const cw  = usage.cache_write_tokens || usage.cache_creation_input_tokens || 0;
-  const cr  = usage.cache_read_tokens || usage.cache_read_input_tokens || 0;
-  const thk = usage.reasoning_tokens || usage.thinking_tokens || 0;
+  const { inp, out, cw, cr, thk } = _usageCountsForCost(usage);
   if (inp === 0 && out === 0 && cw === 0 && cr === 0 && thk === 0) return null;
 
   const modelId = _resolveModelId(modelOrPreset);
@@ -6074,10 +6084,10 @@ function _quotaWindowLabel(minutes) {
 
 function _quotaUsageTokens(usage) {
   if (!usage || typeof usage !== 'object') return 0;
-  const total = Number(usage.total_tokens);
+  const total = Number(usage.total_tokens ?? usage.totalTokens);
   if (Number.isFinite(total) && total >= 0) return total;
-  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
+  const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? usage.inputTokens ?? 0);
+  const output = Number(usage.completion_tokens ?? usage.output_tokens ?? usage.outputTokens ?? 0);
   return (Number.isFinite(input) && input > 0 ? input : 0)
     + (Number.isFinite(output) && output > 0 ? output : 0);
 }
@@ -6239,8 +6249,10 @@ function renderFinishInfo(msg, turnId) {
   const _mid = msg.model || msg.preset || msg.effort || "";
   const _pid = msg.provider_id || msg.providerId || "";
   const u = msg.usage || {};
+  const _settledCost = msg.cost || null;
+  const _tokens = normalizeTokenUsage(u, _settledCost);
   const fmt = (n) => (n >= 1000000 ? (n / 1000000).toFixed(1) + "m" : n >= 1000 ? (n / 1000).toFixed(1) + "k" : n.toString());
-  const thk = u.reasoning_tokens || u.thinking_tokens || 0;
+  const thk = _tokens.thinkingTokens ?? 0;
 
   // Model tag — auto-detect brand from model_id
   // The typed owner reads the canonical response-authoring round. It may use
@@ -6391,20 +6403,28 @@ function renderFinishInfo(msg, turnId) {
     }
   }
   if (u) {
-    const inp = u.prompt_tokens || u.input_tokens || 0;
-    const out = u.completion_tokens || u.output_tokens || 0;
+    const inp = _tokens.totalInputTokens ?? 0;
+    const out = _tokens.outputTokens ?? 0;
     // API rounds info
     const rounds = msg.apiRounds || [];
     const numRounds = rounds.length;
-    const _settledCost = msg.cost || null;
-    const _tokens = normalizeTokenUsage(u, _settledCost);
     const _tokenText = value => value === null ? t('finishInfo.unknownValue') : fmt(value);
-    if (Object.values(_tokens).some(value => value !== null)) {
+    const _emptyZeroRoundPlaceholder = u.rounds === 0
+      && !('prompt_tokens' in u)
+      && !_settledCost
+      && (_tokens.totalInputTokens ?? 0) === 0
+      && (_tokens.outputTokens ?? 0) === 0
+      && (_tokens.cacheReadTokens ?? 0) === 0
+      && (_tokens.cacheWriteTokens ?? 0) === 0
+      && thk === 0;
+    if (!_emptyZeroRoundPlaceholder
+        && Object.values(_tokens).some(value => value !== null)) {
       // Equal total input/output can have radically different prices when one
       // request reuses a warm prefix and another re-bills it uncached. Keep
       // the collapsed footer honest by showing the backend's convention-safe
       // split at a glance; the rich popover remains the per-round drill-down.
-      let tokText = escapeHtml(t('finishInfo.inputSplit', {
+      const _estPrefix = (u.estimated === true || msg.usageComplete === false) ? '~' : '';
+      let tokText = _estPrefix + escapeHtml(t('finishInfo.inputSplit', {
         total: _tokenText(_tokens.totalInputTokens),
         uncached: _tokenText(_tokens.inputTokens),
         cache: _tokenText(_tokens.cacheReadTokens),
@@ -6485,12 +6505,15 @@ function renderFinishInfo(msg, turnId) {
         }
       }
     }
-    const cw = u.cache_write_tokens || u.cache_creation_input_tokens || 0;
-    const cr = u.cache_read_tokens || u.cache_read_input_tokens || 0;
+    const cw = _tokens.cacheWriteTokens ?? 0;
+    const cr = _tokens.cacheReadTokens ?? 0;
     // Enhanced cost display with per-round breakdown.
     // Prefer cost from the authoritative settled-turn projection. Fall back
-    // to lazy calculation while the live terminal projection is arriving.
-    const costInfo = _settledCost || calcCostCny(u, _mid, _pid);
+    // to lazy calculation while the live terminal projection is arriving or
+    // for historical turns persisted without `projection.cost`.
+    const _costModel = _realModel || _mid || msg._conversationModel || "";
+    const _costProvider = _realProvider || _pid || msg._conversationProviderId || "";
+    const costInfo = _settledCost || calcCostCny(u, _costModel, _costProvider);
     if (costInfo && costInfo.costCny > 0) {
       /* Epic-E sub-8: the popover builds LAZILY on first open — the
        * builder lives in ui/finish_info_rich.js and the feature bridge
@@ -6498,7 +6521,7 @@ function renderFinishInfo(msg, turnId) {
        * Stash the build context by stable Turn identity; embed nothing. */
       if (turnId) _rememberCostContext(turnId, {
         costInfo, rounds, numRounds, u, inp, out, cw, cr, thk,
-        mid: _mid, pid: _pid, taskId: msg._taskId || '',
+        mid: _costModel, pid: _costProvider, taskId: msg._taskId || '',
         toolRounds: msg.toolRounds || [],
       });
       let savingsHtml = "";
@@ -6686,8 +6709,14 @@ function _renderToolRepairedBadge(round) {
 
 function _toolRejectionDescriptor(round) {
   const meta = (round && Array.isArray(round.results) ? round.results : [])[0] || {};
-  return (round && (round.rejection || round._rejected))
+  const raw = (round && (round.rejection || round._rejected))
     || meta.rejection || meta.rejected || meta._rejected || {};
+  if (!raw || typeof raw !== "object") return {};
+  const kind = String(raw.kind || "");
+  if (kind === "refused_before_entry" || kind === "tool_rejected") {
+    return Object.assign({}, raw, { kind: "" });
+  }
+  return raw;
 }
 
 /* A rejected call never ran, so its ARGUMENTS are the only record of what the
@@ -10483,9 +10512,15 @@ async function sendBranchMessage(text, images) {
     replyQuotes = getPendingReplyQuotes() || [];
     if (replyQuotes.length) clearReplyQuote();
   }
+  const rawImages = Array.isArray(images) ? images : [];
+  let normalizedImages = rawImages;
+  if (rawImages.length && typeof _ensureOwnedImageAttachment === 'function') {
+    normalizedImages = await Promise.all(rawImages.map((image) =>
+      _ensureOwnedImageAttachment(image)));
+  }
   const payload = {
     text: String(text || ''),
-    images: images || [],
+    images: normalizedImages,
     ...(replyQuotes.length ? { replyQuotes } : {}),
   };
   try {
@@ -10813,9 +10848,13 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
      * back through the positional compatibility message array: that would
      * make an otherwise keyed render depend on array order and a second
      * projection snapshot. */
+    const conv = typeof getConvById === 'function'
+      ? getConvById(turn.source.conversationId) : null;
     const finishProjection = {
       ...turn.source.projection,
       _conversationId: turn.source.conversationId,
+      _conversationModel: conv?.model || conv?.settings?.model || '',
+      _conversationProviderId: conv?.provider_id || conv?.settings?.preferredProviderId || '',
       ...(turn.taskId ? { _taskId: turn.taskId } : {}),
       _turnStatus: turn.status,
       _turnSettlement: turn.source.settlement || {},
@@ -11114,11 +11153,20 @@ const _conversationSurfaceController = createConversationSurfaceController({
         });
         if (isPublishedEntityRecord(turnsById)) unpriced.set(turnsById, list);
       }
+      const conv = typeof getConvById === 'function'
+        ? getConvById(state?.conversationId || (typeof activeConvId !== 'undefined' ? activeConvId : null))
+        : null;
+      const fallbackModel = conv?.model || conv?.settings?.model || '';
+      const fallbackProvider = conv?.provider_id || conv?.settings?.preferredProviderId || '';
       for (const [id, turn] of list) {
         let value = priced.get(turn);
         if (value === undefined) {
           const p = turn.projection;
-          const cost = calcCostCny(p.usage, p.model || '', p.providerId || p.provider_id || '');
+          const cost = calcCostCny(
+            p.usage,
+            p.model || fallbackModel,
+            p.providerId || p.provider_id || fallbackProvider,
+          );
           if (cost && cost.costCny > 0) priced.set(turn, value = String(cost.costCny));
         }
         if (value !== undefined) signatures.set(id, value);
@@ -11296,14 +11344,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       const mediaAttachment = projection.attachments?.find(
         (item) => item?.attachmentId === intent.operation,
       );
-      const isImage = /^image\//i.test(String(mediaAttachment?.mimeType || ''));
+      const isImage = mediaAttachment?.kind === 'image'
+        || /^image\//i.test(String(mediaAttachment?.mimeType || ''));
       const source = safeAttachmentUrl(mediaAttachment?.sourceUrl, isImage);
       if (source && isImage && typeof openImagePreview === 'function') openImagePreview(source);
       else if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
     else if (intent.type === 'open-video' && Number.isInteger(attachmentIndex)) {
+      const videoEntry = projection.videos?.[attachmentIndex];
       const source = safeAttachmentUrl(
-        projection.videos?.[attachmentIndex]?.video_url, false,
+        videoEntry?.sourceUrl || videoEntry?.video_url, false,
       );
       if (source && typeof openVideoUrl === 'function') openVideoUrl(source);
     }
@@ -13504,7 +13554,7 @@ async function _submitComposerDraft() {
     let ownedImagePayload;
     for (let submissionAttempt = 0; submissionAttempt < 2; submissionAttempt += 1) {
       try {
-        if (!selectedInjectMode && !ownedImagePayload && draft.images.length) {
+        if (!ownedImagePayload && draft.images.length) {
           const images = await Promise.all(draft.images.map((image) =>
             _ensureOwnedImageAttachment(image, sendStart.signal)));
           ownedImagePayload = { ...msgPayload, images };
@@ -13519,7 +13569,7 @@ async function _submitComposerDraft() {
           signal: sendStart.signal,
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
-            conv, (selectedInjectMode ? msgPayload : ownedImagePayload || msgPayload),
+            conv, (ownedImagePayload || msgPayload),
             sendConfig, buildTurnSubmissionExtra({
               commandId: draft.commandId,
               settings: sendSettings,
@@ -17745,11 +17795,11 @@ function loadCompactionHistory(conversationId) {
    * convention) prompt_tokens already includes cache. Mirrors ui.js:1853. */
   function _promptTokensFromUsage(u) {
     if (!u) return 0;
-    const inp = u.prompt_tokens || u.input_tokens || 0;
-    const cw  = u.cache_write_tokens || u.cache_creation_input_tokens || 0;
-    const cr  = u.cache_read_tokens  || u.cache_read_input_tokens  || 0;
-    if ((cw > 0 || cr > 0) && inp <= cw + cr) return inp + cw + cr;
-    return inp;
+    if (typeof normalizeTokenUsage === 'function') return normalizeTokenUsage(u).totalInputTokens ?? 0;
+    const inp = u.prompt_tokens || u.input_tokens || u.inputTokens || 0;
+    const cw = u.cache_write_tokens || u.cache_creation_input_tokens || u.cacheWriteTokens || 0;
+    const cr = u.cache_read_tokens || u.cache_read_input_tokens || u.cacheReadTokens || 0;
+    return (cw > 0 || cr > 0) && inp < cw + cr ? inp + cw + cr : inp;
   }
 
   /* Estimate the size of the prompt the model JUST received — the

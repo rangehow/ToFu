@@ -78,7 +78,6 @@ fn sqlite_automation_project_put_has_owned_cas_and_replay() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_automation_project_put_has_owned_cas_and_replay() {
     let root = scratch("tofudb-automation-project-put");
     let daemon = start_native_authority(&root, false);

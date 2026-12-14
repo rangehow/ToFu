@@ -1496,6 +1496,28 @@ mod tests {
     }
 
     #[test]
+    fn compile_turns_day_cost_uses_conversation_fallback_model_for_camel_case_turns() {
+        let pricing = default_pricing();
+        let turns = vec![json!({
+            "usage": {
+                "inputTokens": 1_000_000,
+                "outputTokens": 0,
+                "cacheReadTokens": 0
+            }
+        })];
+        let totals = compile_turns_day_cost(&turns, "deepseek-v3.2", &pricing, 7.0);
+        assert_eq!(totals.turns, 1);
+        assert_eq!(totals.api_rounds, 1);
+        assert_eq!(totals.input_tokens, 1_000_000);
+        // DeepSeek v3.2 input is ~$0.28/M (~2.0 CNY at 7.0), far below legacy $10/M (70 CNY).
+        assert!(
+            totals.cost_cny > 0.5 && totals.cost_cny < 5.0,
+            "expected deepseek fallback pricing, got {} CNY",
+            totals.cost_cny
+        );
+    }
+
+    #[test]
     fn attribute_conversation_separates_router_watchdog_projects_and_personal() {
         let mut by_project = HashMap::new();
         let mut by_coordinator = HashMap::new();

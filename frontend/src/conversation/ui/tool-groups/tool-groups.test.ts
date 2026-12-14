@@ -111,6 +111,30 @@ describe('active tool statuses across tool-groups, timeline, browser, and timer 
     },
   );
 
+  it('renders browser_execute_js expression alias and observed tabTitle cleanly', () => {
+    const presenter = createToolBrowserExecutionPresentation({
+      translate: (key => key) as Translator,
+    });
+    const html = presenter.renderBrowserExecutionHtml(
+      {
+        toolName: 'browser_execute_js',
+        toolCallId: 'b2',
+        roundNum: 2,
+        status: 'done',
+        toolArgs: { expression: 'document.title', description: 'Read page title' },
+        toolContent: '{"ok":true,"value":"Inbox"}',
+      },
+      { tabTitle: 'Inbox — Mail', badge: 'ok' },
+      { iconHtml: '', rootPillHtml: '', rightControlsHtml: '' },
+      { bodyExpanded: true, outputExpanded: false },
+    );
+    expect(html).toContain('Inbox — Mail');
+    expect(html).toContain('Read page title');
+    expect(html).toContain('document.title');
+    expect(html).toContain('data-cmd-key="b2"');
+    expect(html).toContain('ptool-cmd-ok');
+  });
+
   it.each(['searching', 'running', 'executing', 'pending'])(
     'renders renderTimerCard with status=%s as active with spinner and expanded body',
     status => {

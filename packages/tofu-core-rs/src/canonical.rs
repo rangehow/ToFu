@@ -1205,7 +1205,14 @@ mod tests {
         let messages = vec![
             json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}),
         ];
-        assert!(build_body(&messages, &spec()).is_err());
+        let err = build_body(&messages, &spec()).unwrap_err();
+        match err {
+            Error::Unsupported(reason) => assert!(
+                reason.contains("image") || reason.contains("media"),
+                "expected media/image refusal reason, got: {reason}"
+            ),
+            other => panic!("expected Error::Unsupported for unverified image_url, got: {other:?}"),
+        }
     }
 
     #[test]

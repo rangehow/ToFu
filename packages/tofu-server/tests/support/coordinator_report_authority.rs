@@ -54,7 +54,6 @@ fn sqlite_coordinator_report_publishes_exact_turn_head_and_retry() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_report_publishes_exact_turn_head_and_retry() {
     let root = scratch("tofudb-coordinator-report-authority");
     let authority = start_native_authority(&root, false);

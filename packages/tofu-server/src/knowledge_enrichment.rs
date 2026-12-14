@@ -283,3 +283,352 @@ fn invalid_receipt() -> StorageError {
         "Invalid Knowledge enrichment receipt",
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logging::LogLevel;
+    use crate::test_support::{
+        seed_local_routing, sse_chat_body, sse_tool_call_body, ScriptTransport, TestAuthority,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha256};
+    use tofu_core_rs::engine::provider_wire::TransportFailure;
+
+    const OWNER: u64 = 7;
+    const PNG_1X1_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQcwAAAAASUVORK5CYII=";
+
+    fn seed_visual_asset(
+        client: &StorageV2Client,
+        data_dir: &std::path::Path,
+        doc_id: &str,
+        asset_id: &str,
+        write_file: bool,
+    ) {
+        let image = STANDARD.decode(PNG_1X1_B64).expect("decode png");
+        let sha = format!("{:x}", Sha256::digest(&image));
+        let stored_name = format!("{asset_id}.png");
+        if write_file {
+            let assets_dir = data_dir.join(format!("knowledge-files/{OWNER}/assets"));
+            std::fs::create_dir_all(&assets_dir).unwrap();
+            std::fs::write(assets_dir.join(&stored_name), &image).unwrap();
+        }
+        client
+            .command(
+                "knowledge.settings.patch",
+                json!({"user_id": OWNER, "enabled": true, "visual_enrichment": true}).as_object(),
+                Some(&format!("consent-{asset_id}")),
+                None,
+            )
+            .expect("enable visual enrichment");
+        client
+            .command(
+                "knowledge.document.create",
+                json!({
+                    "user_id": OWNER,
+                    "document_id": doc_id,
+                    "document": {
+                        "id": doc_id,
+                        "name": "Fixture Image Doc",
+                        "kind": "image",
+                        "stored_name": format!("{doc_id}.png"),
+                        "sha256": sha,
+                        "size_bytes": image.len(),
+                        "method": "fixture",
+                        "text_chars": 5,
+                        "chunk_count": 1,
+                        "scope": "library",
+                        "created_at": 100,
+                        "updated_at": 100,
+                        "chunks": [{"ordinal": 0, "content": "image", "search_text": "image", "assets": [{"id": asset_id, "relation": "primary"}]}],
+                        "assets": [{
+                            "id": asset_id,
+                            "ordinal": 0,
+                            "kind": "image",
+                            "mime_type": "image/png",
+                            "stored_name": stored_name,
+                            "size_bytes": image.len(),
+                            "sha256": sha,
+                            "page": 1,
+                            "enrichment_status": "pending",
+                            "created_at": 100,
+                            "updated_at": 100,
+                        }],
+                    }
+                })
+                .as_object(),
+                Some(&format!("create-doc-{doc_id}")),
+                None,
+            )
+            .expect("create knowledge document");
+    }
+
+    fn setup_vision_route(client: &StorageV2Client, data_dir: &std::path::Path) {
+        let cfg = data_dir.join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("server_config.json"), "{}").unwrap();
+        seed_local_routing(
+            client,
+            OWNER,
+            "",
+            "fixture-vision",
+            &["vision"],
+            json!({"currency":"USD","unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":0}),
+            16_384,
+            256,
+        );
+    }
+
+    #[test]
+    fn drain_short_circuits_when_no_pending_assets_or_no_vision_route() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let worker = KnowledgeEnrichment::new(Arc::clone(&client), data_dir.path().to_path_buf());
+        let transport = ScriptTransport::new(vec![]);
+
+        // Fresh authority: no pending assets -> Ok(false), never calls claim.
+        assert!(!worker
+            .drain(
+                Arc::clone(&transport) as Arc<dyn StreamingTransportPort>,
+                &CancelToken::new(),
+            )
+            .expect("empty drain"));
+        assert!(!authority
+            .seen_operations()
+            .iter()
+            .any(|op| op == "knowledge.asset.claim"));
+
+        // Seed a pending asset, but no vision model route -> still Ok(false), never claims.
+        seed_visual_asset(
+            &client,
+            data_dir.path(),
+            "doc-no-route",
+            "asset-no-route",
+            true,
+        );
+        assert!(!worker
+            .drain(
+                Arc::clone(&transport) as Arc<dyn StreamingTransportPort>,
+                &CancelToken::new(),
+            )
+            .expect("no vision route"));
+        assert!(!authority
+            .seen_operations()
+            .iter()
+            .any(|op| op == "knowledge.asset.claim"));
+        assert_eq!(transport.calls(), 0);
+    }
+
+    #[test]
+    fn drain_settles_missing_ready_and_failed_assets_cleanly() {
+        // 1. Missing image file on disk -> settles as failed ("Stored image asset is missing") without calling provider.
+        {
+            let authority = TestAuthority::start(OWNER);
+            let client = authority.client();
+            let data_dir = tempfile::tempdir().expect("data dir");
+            setup_vision_route(&client, data_dir.path());
+            let worker =
+                KnowledgeEnrichment::new(Arc::clone(&client), data_dir.path().to_path_buf());
+            seed_visual_asset(
+                &client,
+                data_dir.path(),
+                "doc-missing",
+                "asset-missing",
+                false,
+            );
+            let unused_transport = ScriptTransport::new(vec![]);
+            assert!(!worker
+                .drain(
+                    Arc::clone(&unused_transport) as Arc<dyn StreamingTransportPort>,
+                    &CancelToken::new(),
+                )
+                .expect("missing asset settled"));
+            assert_eq!(unused_transport.calls(), 0);
+            let missing_asset = client
+                .query(
+                    "knowledge.asset.get",
+                    json!({"user_id": OWNER, "asset_id": "asset-missing"}).as_object(),
+                    None,
+                    None,
+                )
+                .expect("read missing asset");
+            assert_eq!(missing_asset["enrichment_status"], "failed");
+            assert_eq!(
+                missing_asset["enrichment_error"],
+                "Stored image asset is missing"
+            );
+        }
+
+        // 2. Valid image + valid vision reply -> settles as ready with model description.
+        {
+            let authority = TestAuthority::start(OWNER);
+            let client = authority.client();
+            let data_dir = tempfile::tempdir().expect("data dir");
+            setup_vision_route(&client, data_dir.path());
+            let worker =
+                KnowledgeEnrichment::new(Arc::clone(&client), data_dir.path().to_path_buf());
+            seed_visual_asset(&client, data_dir.path(), "doc-ready", "asset-ready", true);
+            let ready_transport = ScriptTransport::new(vec![Ok(sse_chat_body(
+                &["A crisp blue test pixel on a light background."],
+                "stop",
+                json!({"prompt_tokens": 32, "completion_tokens": 12}),
+            ))]);
+            assert!(!worker
+                .drain(
+                    Arc::clone(&ready_transport) as Arc<dyn StreamingTransportPort>,
+                    &CancelToken::new(),
+                )
+                .expect("ready asset settled"));
+            let ready_asset = client
+                .query(
+                    "knowledge.asset.get",
+                    json!({"user_id": OWNER, "asset_id": "asset-ready"}).as_object(),
+                    None,
+                    None,
+                )
+                .expect("read ready asset");
+            assert_eq!(
+                ready_transport.calls(),
+                1,
+                "ready_asset={ready_asset}, seen={:?}",
+                authority.seen_operations()
+            );
+            assert_eq!(ready_asset["enrichment_status"], "ready");
+            assert_eq!(
+                ready_asset["description"],
+                "A crisp blue test pixel on a light background."
+            );
+        }
+
+        // 3. Vision provider returns tool_calls (invalid) -> settles as failed.
+        {
+            let authority = TestAuthority::start(OWNER);
+            let client = authority.client();
+            let data_dir = tempfile::tempdir().expect("data dir");
+            setup_vision_route(&client, data_dir.path());
+            let worker =
+                KnowledgeEnrichment::new(Arc::clone(&client), data_dir.path().to_path_buf());
+            seed_visual_asset(&client, data_dir.path(), "doc-fail", "asset-fail", true);
+            let fail_transport = ScriptTransport::new(vec![Ok(sse_tool_call_body(
+                "unexpected_tool",
+                json!({"prompt_tokens": 32, "completion_tokens": 5}),
+            ))]);
+            assert!(!worker
+                .drain(
+                    Arc::clone(&fail_transport) as Arc<dyn StreamingTransportPort>,
+                    &CancelToken::new(),
+                )
+                .expect("failed asset settled"));
+            assert_eq!(fail_transport.calls(), 1);
+            let fail_asset = client
+                .query(
+                    "knowledge.asset.get",
+                    json!({"user_id": OWNER, "asset_id": "asset-fail"}).as_object(),
+                    None,
+                    None,
+                )
+                .expect("read failed asset");
+            assert_eq!(fail_asset["enrichment_status"], "failed");
+            assert_eq!(
+                fail_asset["enrichment_error"],
+                "The configured vision model did not return a complete description."
+            );
+        }
+    }
+
+    #[test]
+    fn describe_and_settle_handles_invalid_receipt_cancellation_and_stale_conflict() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        setup_vision_route(&client, data_dir.path());
+        let worker = KnowledgeEnrichment::new(Arc::clone(&client), data_dir.path().to_path_buf());
+        let route = worker.select_route().expect("vision route selected");
+
+        // Malformed claim row (missing id or non-positive updated_at) -> knowledge_enrichment_integrity.
+        let err = worker
+            .describe_and_settle(
+                &json!({"updated_at": 100.0}),
+                "intent-1",
+                &route,
+                ScriptTransport::new(vec![]) as Arc<dyn StreamingTransportPort>,
+                &CancelToken::new(),
+            )
+            .expect_err("missing id refused");
+        assert_eq!(err.code, "database_internal");
+        assert_eq!(err.wire_code, "knowledge_enrichment_integrity");
+
+        let err = worker
+            .describe_and_settle(
+                &json!({"id": "a1", "updated_at": 0.0}),
+                "intent-2",
+                &route,
+                ScriptTransport::new(vec![]) as Arc<dyn StreamingTransportPort>,
+                &CancelToken::new(),
+            )
+            .expect_err("zero updated_at refused");
+        assert_eq!(err.code, "database_internal");
+        assert_eq!(err.wire_code, "knowledge_enrichment_integrity");
+
+        // Pre-cancelled token returns Ok(()) without issuing knowledge.asset.update.
+        let cancelled = CancelToken::new();
+        cancelled.cancel("shutdown");
+        worker
+            .describe_and_settle(
+                &json!({"id": "a-cancel", "updated_at": 123.0}),
+                "intent-cancel",
+                &route,
+                ScriptTransport::new(vec![]) as Arc<dyn StreamingTransportPort>,
+                &cancelled,
+            )
+            .expect("cancelled settlement skips storage write");
+        assert!(!authority
+            .seen_operations()
+            .iter()
+            .any(|op| op == "knowledge.asset.update"));
+
+        // database_conflict on knowledge.asset.update (stale claim) is treated as benign Ok(()).
+        authority
+            .set_fault(|op, _| (op == "knowledge.asset.update").then_some("database_conflict"));
+        worker
+            .describe_and_settle(
+                &json!({"id": "a-conflict", "updated_at": 123.0}),
+                "intent-conflict",
+                &route,
+                ScriptTransport::new(vec![Err(TransportFailure::Cancelled)])
+                    as Arc<dyn StreamingTransportPort>,
+                &CancelToken::new(),
+            )
+            .expect("stale claim database_conflict handled cleanly");
+    }
+
+    #[test]
+    fn run_loop_exits_promptly_when_stop_is_signalled() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let worker = Arc::new(KnowledgeEnrichment::new(
+            Arc::clone(&client),
+            data_dir.path().to_path_buf(),
+        ));
+        let stop = Arc::new(Stop::default());
+        let logger = Logger::new(LogLevel::Error, None).expect("test logger");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let stop_trigger = Arc::clone(&stop);
+            let task = tokio::spawn(Arc::clone(&worker).run(Arc::clone(&stop), logger, || None));
+            tokio::task::yield_now().await;
+            stop_trigger.cancel();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("run loop exited before timeout")
+                .expect("run loop task joined cleanly");
+        });
+    }
+}

@@ -388,6 +388,9 @@ mod tests {
                     extra_headers: Vec::new(),
                     inference_profile: None,
                     max_tokens: 32,
+                    provider_id: String::new(),
+                    credential_id: String::new(),
+                    key_tail: String::new(),
                 }],
             )]
             .into(),
@@ -451,6 +454,9 @@ mod tests {
                     extra_headers: Vec::new(),
                     inference_profile: None,
                     max_tokens: 32,
+                    provider_id: String::new(),
+                    credential_id: String::new(),
+                    key_tail: String::new(),
                 }],
             )]
             .into(),

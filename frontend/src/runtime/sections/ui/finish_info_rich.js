@@ -18,7 +18,6 @@ const _CACHE_BREAK_KEYS = new Set([
   'system_prompt', 'tools', 'model', 'message_count',
   'server_side', 'no_cache_reuse', 'prefix_mutation',
 ]);
-
 const _CACHE_CAUSE_PHRASES = [
   ['Provider reported less prefix reuse (an upstream cache miss); captured wire-prefix hashes were identical. This is evidence about observed request fields, not proof of server causality, TTL expiry, or unobserved upstream transformations.',
    '供应商报告前缀复用减少（上游缓存未命中）；已捕获的发送前缀哈希一致。这仅是已观测请求字段的证据，不证明服务端因果、TTL 过期或未观测的上游转换。'],
@@ -222,7 +221,6 @@ function _cacheBreakReason(cb) {
   }
   return bits.join(t('finishInfo.listSep'));
 }
-
 function _cacheBreakState(cb) {
   if (!cb || typeof cb !== 'object') return '';
   const keys = Object.keys(cb);

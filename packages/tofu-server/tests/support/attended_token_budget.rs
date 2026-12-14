@@ -22,7 +22,6 @@ fn sqlite_attended_token_budget_refuses_before_model_transport() {
 }
 
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_attended_token_budget_refuses_before_model_transport() {
     let root = scratch("tofudb-attended-token-budget");
     let authority = start_native_authority(&root, false);

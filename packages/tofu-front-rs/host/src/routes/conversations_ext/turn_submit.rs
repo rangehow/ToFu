@@ -795,7 +795,7 @@ pub(super) async fn submit(
         | "laneId" | "injectMode" => false,
         "origin" => !value.is_null() && !value.is_object(),
         "actor" => value != "assistant",
-        "kind" => value != "reply",
+        "kind" => value != "reply" && value != "branch_reply",
         "inputActor" => value != "human",
         "inputKind" => value != "input",
         "requireParentIsLaneTail" | "requireParentNotStopped" => !value.is_boolean(),

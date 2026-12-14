@@ -590,20 +590,36 @@ fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
 }
 
 fn bridge_deps(top: &Path, checkout: &Path, caller_env: &HashMap<String, String>) {
+    let mut candidates: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
     for name in BRIDGED_DEPENDENCIES {
         let source = top.join(name);
         let target = checkout.join(name);
         if source.exists() && fs::symlink_metadata(&target).is_err() {
-            if let Ok(out) = lanes_git(
-                checkout,
-                &["check-ignore", "-q", "--no-index", name],
-                caller_env,
-                &[],
-                "",
-                None,
-                false,
-            ) {
-                if out.code == 0 {
+            candidates.push((name, source, target));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let mut stdin_buf = String::new();
+    for (name, _, _) in &candidates {
+        stdin_buf.push_str(name);
+        stdin_buf.push('\0');
+    }
+    if let Ok(out) = lanes_git(
+        checkout,
+        &["check-ignore", "--no-index", "-z", "--stdin"],
+        caller_env,
+        &[],
+        "",
+        Some(stdin_buf.as_bytes()),
+        false,
+    ) {
+        if out.code == 0 {
+            let stdout = out.stdout_str();
+            let ignored: HashSet<&str> = stdout.split('\0').filter(|s| !s.is_empty()).collect();
+            for (name, source, target) in candidates {
+                if ignored.contains(name) {
                     let _ = std::os::unix::fs::symlink(&source, &target);
                 }
             }
@@ -835,36 +851,78 @@ fn capture_working_tree(
     manifest: Option<&mut Value>,
 ) -> ProjectResult<Value> {
     let checkout_p = Path::new(checkout);
-    let head = lanes_git(
-        checkout_p,
-        &["rev-parse", "HEAD"],
-        caller_env,
-        &[],
-        "",
-        None,
-        true,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
-    let index_s = lanes_git(
-        checkout_p,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        caller_env,
-        &[],
-        "",
-        None,
-        true,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
-    let index_p = PathBuf::from(&index_s);
+    let (head, index_p) = if manifest.is_some() {
+        let head = lanes_git(
+            checkout_p,
+            &["rev-parse", "HEAD"],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?
+        .stdout_str()
+        .trim()
+        .to_owned();
+        (head, None)
+    } else {
+        let out = lanes_git(
+            checkout_p,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "index",
+                "HEAD",
+            ],
+            caller_env,
+            &[],
+            "",
+            None,
+            true,
+        )?
+        .stdout_str();
+        let mut lines = out.lines();
+        if let (Some(idx_line), Some(head_line), None) = (lines.next(), lines.next(), lines.next())
+        {
+            (
+                head_line.trim().to_owned(),
+                Some(PathBuf::from(idx_line.trim())),
+            )
+        } else {
+            let head = lanes_git(
+                checkout_p,
+                &["rev-parse", "HEAD"],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?
+            .stdout_str()
+            .trim()
+            .to_owned();
+            let index_s = lanes_git(
+                checkout_p,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )?
+            .stdout_str()
+            .trim()
+            .to_owned();
+            (head, Some(PathBuf::from(index_s)))
+        }
+    };
 
     let tmp = TempDirGuard::new("lane-wip-")?;
     let private = tmp.path().join("index");
     let priv_str = private.to_string_lossy().into_owned();
     let extra = [("GIT_INDEX_FILE", priv_str.as_str())];
+    let mut needs_flag_clear = false;
     if manifest.is_some() {
         lanes_git(
             checkout_p,
@@ -875,49 +933,52 @@ fn capture_working_tree(
             None,
             true,
         )?;
-    } else if index_p.exists() {
-        fs::copy(&index_p, &private)
+    } else if let Some(index_p) = index_p.as_ref().filter(|p| p.exists()) {
+        fs::copy(index_p, &private)
             .map_err(|e| ProjectError::os(format!("cannot copy git index: {e}")))?;
-        if let Ok(meta) = fs::metadata(&index_p) {
+        if let Ok(meta) = fs::metadata(index_p) {
             if let Ok(mtime) = meta.modified() {
                 if let Ok(f) = fs::OpenOptions::new().write(true).open(&private) {
                     let _ = f.set_modified(mtime);
                 }
             }
         }
+        needs_flag_clear = true;
     }
-    let entries_raw = lanes_git(
-        checkout_p,
-        &["ls-files", "-v", "-z"],
-        caller_env,
-        &extra,
-        "",
-        None,
-        true,
-    )?
-    .stdout_str();
-    let mut flagged = Vec::new();
-    for entry in entries_raw.split('\0') {
-        if entry.len() >= 2 {
-            let first = entry.as_bytes()[0] as char;
-            if first.is_ascii_lowercase() || first == 'S' {
-                flagged.push(&entry[2..]);
+    if needs_flag_clear {
+        let entries_raw = lanes_git(
+            checkout_p,
+            &["ls-files", "-v", "-z"],
+            caller_env,
+            &extra,
+            "",
+            None,
+            true,
+        )?
+        .stdout_str();
+        let mut flagged = Vec::new();
+        for entry in entries_raw.split('\0') {
+            if entry.len() >= 2 {
+                let first = entry.as_bytes()[0] as char;
+                if first.is_ascii_lowercase() || first == 'S' {
+                    flagged.push(&entry[2..]);
+                }
             }
         }
-    }
-    if !flagged.is_empty() {
-        let mut stdin_buf = flagged.join("\0");
-        stdin_buf.push('\0');
-        for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
-            lanes_git(
-                checkout_p,
-                &["update-index", flag, "-z", "--stdin"],
-                caller_env,
-                &extra,
-                "",
-                Some(stdin_buf.as_bytes()),
-                true,
-            )?;
+        if !flagged.is_empty() {
+            let mut stdin_buf = flagged.join("\0");
+            stdin_buf.push('\0');
+            for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+                lanes_git(
+                    checkout_p,
+                    &["update-index", flag, "-z", "--stdin"],
+                    caller_env,
+                    &extra,
+                    "",
+                    Some(stdin_buf.as_bytes()),
+                    true,
+                )?;
+            }
         }
     }
     if let Some(manifest) = manifest {
@@ -1188,6 +1249,7 @@ where
     Ok(json!({
         "path": target.to_string_lossy(),
         "recycled": recycled,
+        "head": start,
     }))
 }
 
@@ -1409,50 +1471,26 @@ pub fn lanes_save_wip(
     if let Some(replayed) = replayed_checkpoint_inner(cp, &branch, &tree, caller_env) {
         return Err(stale_err(&replayed, &branch));
     }
-    let existing = lanes_git(
+    let parent_spec = format!("{ref_name}^");
+    let tree_spec = format!("{ref_name}^{{tree}}");
+    let existing_check = lanes_git(
         cp,
-        &["rev-parse", "--verify", "--quiet", &ref_name],
+        &["rev-parse", "--quiet", &ref_name, &parent_spec, &tree_spec],
         caller_env,
         &[],
         "",
         None,
         false,
-    )?
-    .stdout_str()
-    .trim()
-    .to_owned();
-    if !existing.is_empty() {
-        let ep = lanes_git(
-            cp,
-            &["rev-parse", "--verify", "--quiet", &format!("{existing}^")],
-            caller_env,
-            &[],
-            "",
-            None,
-            false,
-        )?
-        .stdout_str()
-        .trim()
-        .to_owned();
-        let et = lanes_git(
-            cp,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{existing}^{{tree}}"),
-            ],
-            caller_env,
-            &[],
-            "",
-            None,
-            false,
-        )?
-        .stdout_str()
-        .trim()
-        .to_owned();
-        if ep == head && et == tree {
-            return Ok(Value::String(existing));
+    )?;
+    if existing_check.code == 0 {
+        let stdout = existing_check.stdout_str();
+        let mut lines = stdout.lines();
+        if let (Some(existing), Some(ep), Some(et), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        {
+            if ep.trim() == head && et.trim() == tree {
+                return Ok(Value::String(existing.trim().to_owned()));
+            }
         }
     }
     let msg = format!("Uncommitted work of lane {branch}");
@@ -1502,14 +1540,22 @@ pub fn lanes_commit_checkpoint(
     if branch.is_empty() {
         return Ok(Value::Null);
     }
-    let busy = operations_in_progress_rust(cp, caller_env)?;
+    let (busy_res, unmerged_res) = std::thread::scope(|s| {
+        let h_busy = s.spawn(|| operations_in_progress_rust(cp, caller_env));
+        let unmerged = unmerged_rust(cp, caller_env);
+        let busy = h_busy
+            .join()
+            .unwrap_or_else(|_| Err(lane_err("operations_in_progress worker panicked")));
+        (busy, unmerged)
+    });
+    let busy = busy_res?;
     if !busy.is_empty() {
         return Err(lane_err(format!(
             "the lane has an operation in progress ({})",
             busy.join(", ")
         )));
     }
-    if unmerged_rust(cp, caller_env)? {
+    if unmerged_res? {
         return Err(lane_err("the lane has unresolved merge conflicts"));
     }
     let (head, tree) = match captured {
@@ -2038,19 +2084,19 @@ pub fn lanes_branch_integrated(
     content_contained(Path::new(top), trunk, branch, caller_env)
 }
 
-pub fn branch_contained(
+fn branch_contained_with_tip(
     top: &Path,
     trunk: &str,
     branch: &str,
+    tip: &str,
     caller_env: &HashMap<String, String>,
-) -> (bool, i64) {
-    let tip = branch_tip(top, branch, caller_env);
+) -> (bool, i64, bool) {
     if tip.is_empty() {
-        return (false, 0);
+        return (false, 0, false);
     }
     if let Ok(anc) = lanes_git(
         top,
-        &["merge-base", "--is-ancestor", &tip, trunk],
+        &["merge-base", "--is-ancestor", tip, trunk],
         caller_env,
         &[],
         "",
@@ -2058,7 +2104,7 @@ pub fn branch_contained(
         false,
     ) {
         if anc.code == 0 {
-            return (true, 0);
+            return (true, 0, true);
         }
     }
     let range = format!("{trunk}..{branch}");
@@ -2088,7 +2134,7 @@ pub fn branch_contained(
     .unwrap_or(0);
     if merges > 0 {
         let c = content_contained(top, trunk, branch, caller_env);
-        return (c, if c { 0 } else { ahead_total });
+        return (c, if c { 0 } else { ahead_total }, false);
     }
     let Ok(cherry) = lanes_git(
         top,
@@ -2099,17 +2145,28 @@ pub fn branch_contained(
         None,
         false,
     ) else {
-        return (false, 1);
+        return (false, 1, false);
     };
     if cherry.code != 0 {
-        return (false, 1);
+        return (false, 1, false);
     }
     let ahead = cherry
         .stdout_str()
         .lines()
         .filter(|l| l.starts_with('+'))
         .count() as i64;
-    (ahead == 0, ahead)
+    (ahead == 0, ahead, false)
+}
+
+pub fn branch_contained(
+    top: &Path,
+    trunk: &str,
+    branch: &str,
+    caller_env: &HashMap<String, String>,
+) -> (bool, i64) {
+    let tip = branch_tip(top, branch, caller_env);
+    let (merged, ahead, _) = branch_contained_with_tip(top, trunk, branch, &tip, caller_env);
+    (merged, ahead)
 }
 
 fn wip_contained(top: &Path, trunk: &str, wip: &str, caller_env: &HashMap<String, String>) -> bool {
@@ -2168,17 +2225,81 @@ pub fn lanes_cleanup_merged(
     let mut clear_bindings: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let wt_out = lanes_git(
-        top_p,
-        &["worktree", "list", "--porcelain"],
-        caller_env,
-        &[],
-        "",
-        None,
-        true,
-    )?
-    .stdout_str();
+    let (wt_res, refs_res) = std::thread::scope(|s| {
+        let h_wt = s.spawn(|| {
+            lanes_git(
+                top_p,
+                &["worktree", "list", "--porcelain"],
+                caller_env,
+                &[],
+                "",
+                None,
+                true,
+            )
+        });
+        let refs = lanes_git(
+            top_p,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%09%(objectname)",
+                "refs/heads/",
+                WIP_REF_PREFIX,
+            ],
+            caller_env,
+            &[],
+            "",
+            None,
+            false,
+        );
+        let wt = h_wt
+            .join()
+            .unwrap_or_else(|_| Err(lane_err("worktree list worker panicked")));
+        (wt, refs)
+    });
+    let wt_out = wt_res?.stdout_str();
+    let mut branch_tips: HashMap<String, String> = HashMap::new();
+    let mut wip_refs: Vec<(String, String)> = Vec::new();
+    let mut wip_by_branch: HashMap<String, String> = HashMap::new();
+    if let Ok(refs_out) = refs_res {
+        for line in refs_out.stdout_str().lines() {
+            let Some((full_ref, oid)) = line.split_once('\t') else {
+                continue;
+            };
+            let oid = oid.trim();
+            if oid.is_empty() {
+                continue;
+            }
+            if let Some(branch) = full_ref.strip_prefix("refs/heads/") {
+                branch_tips.insert(branch.to_owned(), oid.to_owned());
+            } else if let Some(branch) = full_ref.strip_prefix(WIP_REF_PREFIX) {
+                wip_refs.push((full_ref.to_owned(), oid.to_owned()));
+                wip_by_branch.insert(branch.to_owned(), oid.to_owned());
+            }
+        }
+    }
 
+    enum CleanupItem {
+        Guarded(Value),
+        Inspect {
+            path_str: String,
+            branch: String,
+            in_active: bool,
+            tip: String,
+            wip: String,
+        },
+    }
+
+    struct InspectedWorktree {
+        merged: bool,
+        ahead: i64,
+        ancestor: bool,
+        status: Option<ProjectResult<GitOutput>>,
+        dry_run_wip_contained: bool,
+        clean_wip_unmerged: bool,
+    }
+
+    let mut plan: Vec<CleanupItem> = Vec::new();
+    let mut inspect_indices: Vec<usize> = Vec::new();
     for item in lanes_parse_checkouts(&wt_out) {
         let path_str = item.get("path").and_then(Value::as_str).unwrap_or("");
         let branch = item.get("branch").and_then(Value::as_str).unwrap_or("");
@@ -2197,32 +2318,44 @@ pub fn lanes_cleanup_merged(
             in_active,
         );
         if !guard.is_null() {
-            kept.push(guard);
+            plan.push(CleanupItem::Guarded(guard));
             continue;
         }
-        let (merged, ahead) = branch_contained(top_p, &trunk, branch, caller_env);
+        let tip = branch_tips.get(branch).cloned().unwrap_or_default();
+        let wip = wip_by_branch.get(branch).cloned().unwrap_or_default();
+        inspect_indices.push(plan.len());
+        plan.push(CleanupItem::Inspect {
+            path_str: path_str.to_owned(),
+            branch: branch.to_owned(),
+            in_active,
+            tip,
+            wip,
+        });
+    }
+
+    let inspect_one = |item: &CleanupItem| -> InspectedWorktree {
+        let CleanupItem::Inspect {
+            path_str,
+            branch,
+            tip,
+            wip,
+            ..
+        } = item
+        else {
+            unreachable!()
+        };
+        let (merged, ahead, ancestor) =
+            branch_contained_with_tip(top_p, &trunk, branch, tip, caller_env);
         if !merged {
-            kept.push(json!({
-                "branch": branch,
-                "checkout": path_str,
-                "reason": "unmerged-commits",
-                "ahead": ahead,
-            }));
-            continue;
+            return InspectedWorktree {
+                merged: false,
+                ahead,
+                ancestor,
+                status: None,
+                dry_run_wip_contained: false,
+                clean_wip_unmerged: false,
+            };
         }
-        let wip_ref = format!("{WIP_REF_PREFIX}{branch}");
-        let wip = lanes_git(
-            top_p,
-            &["rev-parse", "--verify", "--quiet", &wip_ref],
-            caller_env,
-            &[],
-            "",
-            None,
-            false,
-        )?
-        .stdout_str()
-        .trim()
-        .to_owned();
         let status = lanes_git(
             Path::new(path_str),
             &["status", "--porcelain", "--untracked-files=normal"],
@@ -2231,7 +2364,88 @@ pub fn lanes_cleanup_merged(
             "",
             None,
             false,
-        )?;
+        );
+        let (dry_run_wip_contained, clean_wip_unmerged) = match &status {
+            Ok(st) if st.code == 0 => {
+                let dirty = !st.stdout_str().trim().is_empty();
+                if dry_run {
+                    let wc =
+                        !dirty && !wip.is_empty() && wip_contained(top_p, &trunk, wip, caller_env);
+                    (wc, false)
+                } else if !dirty {
+                    let wu = !wip.is_empty() && !wip_contained(top_p, &trunk, wip, caller_env);
+                    (false, wu)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => (false, false),
+        };
+        InspectedWorktree {
+            merged: true,
+            ahead,
+            ancestor,
+            status: Some(status),
+            dry_run_wip_contained,
+            clean_wip_unmerged,
+        }
+    };
+
+    let mut inspected_by_plan_idx: HashMap<usize, InspectedWorktree> =
+        HashMap::with_capacity(inspect_indices.len());
+    if inspect_indices.len() <= 1 {
+        for &idx in &inspect_indices {
+            inspected_by_plan_idx.insert(idx, inspect_one(&plan[idx]));
+        }
+    } else {
+        let results: Vec<(usize, InspectedWorktree)> = std::thread::scope(|s| {
+            let handles: Vec<_> = inspect_indices
+                .iter()
+                .map(|&idx| {
+                    let item = &plan[idx];
+                    s.spawn(move || (idx, inspect_one(item)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("cleanup inspect worker panicked"))
+                .collect()
+        });
+        for (idx, res) in results {
+            inspected_by_plan_idx.insert(idx, res);
+        }
+    }
+
+    for (plan_idx, item) in plan.into_iter().enumerate() {
+        let (path_str, branch, in_active, tip, wip) = match item {
+            CleanupItem::Guarded(guard) => {
+                kept.push(guard);
+                continue;
+            }
+            CleanupItem::Inspect {
+                path_str,
+                branch,
+                in_active,
+                tip,
+                wip,
+            } => (path_str, branch, in_active, tip, wip),
+        };
+        let inspected = inspected_by_plan_idx
+            .remove(&plan_idx)
+            .expect("inspected entry present");
+        if !inspected.merged {
+            kept.push(json!({
+                "branch": branch,
+                "checkout": path_str,
+                "reason": "unmerged-commits",
+                "ahead": inspected.ahead,
+            }));
+            continue;
+        }
+        let wip_ref = format!("{WIP_REF_PREFIX}{branch}");
+        let status = inspected
+            .status
+            .expect("status checked for merged branch")?;
         if status.code != 0 {
             kept.push(json!({
                 "branch": branch,
@@ -2243,8 +2457,13 @@ pub fn lanes_cleanup_merged(
         }
         let dirty = !status.stdout_str().trim().is_empty();
         if dry_run {
-            let wc = !dirty && !wip.is_empty() && wip_contained(top_p, &trunk, &wip, caller_env);
-            let entry = ln_cleanup_dry_run_entry(branch, path_str, dirty, &wip, wc);
+            let entry = ln_cleanup_dry_run_entry(
+                &branch,
+                &path_str,
+                dirty,
+                &wip,
+                inspected.dry_run_wip_contained,
+            );
             let bucket = entry["bucket"].as_str().unwrap_or("kept");
             let ev = entry["entry"].clone();
             match bucket {
@@ -2265,7 +2484,7 @@ pub fn lanes_cleanup_merged(
                 }));
                 continue;
             }
-            match lanes_save_wip(path_str, None, caller_env) {
+            match lanes_save_wip(&path_str, None, caller_env) {
                 Ok(v) => {
                     saved_wip = v.as_str().unwrap_or("").to_owned();
                 }
@@ -2292,9 +2511,8 @@ pub fn lanes_cleanup_merged(
             }
             wip_unmerged =
                 !saved_wip.is_empty() && !wip_contained(top_p, &trunk, &saved_wip, caller_env);
-            let tip = branch_tip(top_p, branch, caller_env);
             lanes_git(
-                Path::new(path_str),
+                Path::new(&path_str),
                 &["reset", "--hard", &tip],
                 caller_env,
                 &[],
@@ -2303,7 +2521,7 @@ pub fn lanes_cleanup_merged(
                 true,
             )?;
             lanes_git(
-                Path::new(path_str),
+                Path::new(&path_str),
                 &["clean", "-fd"],
                 caller_env,
                 &[],
@@ -2312,24 +2530,13 @@ pub fn lanes_cleanup_merged(
                 true,
             )?;
         } else {
-            wip_unmerged = !wip.is_empty() && !wip_contained(top_p, &trunk, &wip, caller_env);
+            wip_unmerged = inspected.clean_wip_unmerged;
         }
-        let tip = branch_tip(top_p, branch, caller_env);
-        let ancestor = lanes_git(
-            top_p,
-            &["merge-base", "--is-ancestor", &tip, &trunk],
-            caller_env,
-            &[],
-            "",
-            None,
-            false,
-        )
-        .map(|o| o.code == 0)
-        .unwrap_or(false);
+        let ancestor = inspected.ancestor;
         let blocked = !force && in_active;
         let outcome = lanes_retire(
             top,
-            path_str,
+            &path_str,
             &tip,
             lane_root_str,
             has_free_space,
@@ -2337,13 +2544,13 @@ pub fn lanes_cleanup_merged(
             caller_env,
         )?;
         if outcome != "kept" {
-            clear_bindings.push(path_str.to_owned());
+            clear_bindings.push(path_str.clone());
         }
         let (delete_rc, delete_stderr) = if outcome != "kept" && !wip_unmerged {
             let del_flag = if ancestor { "-d" } else { "-D" };
             let d = lanes_git(
                 top_p,
-                &["branch", "-q", del_flag, branch],
+                &["branch", "-q", del_flag, &branch],
                 caller_env,
                 &[],
                 "",
@@ -2355,8 +2562,8 @@ pub fn lanes_cleanup_merged(
             (0, String::new())
         };
         let fin = ln_cleanup_finalize_entry(
-            branch,
-            path_str,
+            &branch,
+            &path_str,
             &outcome,
             wip_unmerged,
             &saved_wip,
@@ -2388,54 +2595,70 @@ pub fn lanes_cleanup_merged(
         }
     }
 
-    let refs_out = lanes_git(
-        top_p,
-        &["for-each-ref", "--format=%(refname)", WIP_REF_PREFIX],
-        caller_env,
-        &[],
-        "",
-        None,
-        false,
-    )?
-    .stdout_str();
-    for full_ref in refs_out.lines() {
-        let Some(branch) = full_ref.strip_prefix(WIP_REF_PREFIX) else {
-            continue;
-        };
-        if branch.is_empty() || seen.contains(branch) || skip_branches.contains(branch) {
-            continue;
-        }
-        let wip = lanes_git(
-            top_p,
-            &["rev-parse", "--verify", "--quiet", full_ref],
-            caller_env,
-            &[],
-            "",
-            None,
-            false,
-        )?
-        .stdout_str()
-        .trim()
-        .to_owned();
-        if wip.is_empty() {
-            continue;
-        }
-        let tip = branch_tip(top_p, branch, caller_env);
-        if !tip.is_empty() {
-            let (merged, ahead) = branch_contained(top_p, &trunk, branch, caller_env);
+    let orphan_candidates: Vec<(&str, &str, &str, Option<&str>)> = wip_refs
+        .iter()
+        .filter_map(|(full_ref, wip)| {
+            let branch = full_ref.strip_prefix(WIP_REF_PREFIX)?;
+            if branch.is_empty()
+                || wip.is_empty()
+                || seen.contains(branch)
+                || skip_branches.contains(branch)
+            {
+                return None;
+            }
+            let tip = branch_tips.get(branch).map(String::as_str);
+            Some((full_ref.as_str(), branch, wip.as_str(), tip))
+        })
+        .collect();
+
+    enum OrphanCheck {
+        UnmergedCommits(i64),
+        Ready { contained: bool },
+    }
+
+    let check_orphan = |(_, branch, wip, tip): &(&str, &str, &str, Option<&str>)| -> OrphanCheck {
+        if let Some(tip) = tip {
+            let (merged, ahead, _) =
+                branch_contained_with_tip(top_p, &trunk, branch, tip, caller_env);
             if !merged {
+                return OrphanCheck::UnmergedCommits(ahead);
+            }
+        }
+        OrphanCheck::Ready {
+            contained: wip_contained(top_p, &trunk, wip, caller_env),
+        }
+    };
+
+    let orphan_results: Vec<OrphanCheck> = if orphan_candidates.len() <= 1 {
+        orphan_candidates.iter().map(check_orphan).collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = orphan_candidates
+                .iter()
+                .map(|cand| s.spawn(move || check_orphan(cand)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("cleanup orphan wip worker panicked"))
+                .collect()
+        })
+    };
+
+    for ((full_ref, branch, wip, _), check) in orphan_candidates.into_iter().zip(orphan_results) {
+        let contained = match check {
+            OrphanCheck::UnmergedCommits(ahead) => {
                 kept.push(json!({
                     "branch": branch,
                     "checkout": "",
                     "reason": "unmerged-commits",
                     "ahead": ahead,
-                    "wip": truncate_chars(&wip, 12),
+                    "wip": truncate_chars(wip, 12),
                 }));
                 continue;
             }
-        }
-        let contained = wip_contained(top_p, &trunk, &wip, caller_env);
-        let entry = ln_cleanup_wip_ref_entry(branch, &wip, contained, dry_run);
+            OrphanCheck::Ready { contained } => contained,
+        };
+        let entry = ln_cleanup_wip_ref_entry(branch, wip, contained, dry_run);
         if entry
             .get("drop_wip")
             .and_then(Value::as_bool)

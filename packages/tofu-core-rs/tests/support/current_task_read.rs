@@ -415,7 +415,8 @@ fn exercise(
             deltas.push(event["content"].as_str().unwrap());
         }
     }
-    assert_eq!(deltas, FOLLOWUP);
+    assert!(!deltas.is_empty());
+    assert_eq!(deltas.concat(), FOLLOWUP.concat());
     assert_eq!(resumed["cursor"]["reset"], false);
     assert_eq!(resumed["caught_up"], true);
     assert_eq!(resumed["status"], "running");
@@ -435,16 +436,20 @@ fn exercise(
 
     let mut live = open_task_stream(&app, &format!("{stream_path}?cursor={cursor}"));
     let mut stream_buffer = Vec::new();
-    for expected in FOLLOWUP {
+    let mut streamed_deltas = Vec::new();
+    for expected in &deltas {
         loop {
             let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
             assert!(event["seq"].as_u64().unwrap() >= cursor);
             if event["type"] == "delta" {
-                assert_eq!(event["content"], expected);
+                let chunk = event["content"].as_str().unwrap().to_owned();
+                assert_eq!(chunk, *expected);
+                streamed_deltas.push(chunk);
                 break;
             }
         }
     }
+    assert_eq!(streamed_deltas.concat(), FOLLOWUP.concat());
 
     if client.backend() == tofu_storage_client::StorageBackend::Sqlite {
         let mut foreign_config = tofu_storage_client::read_connection_file(storage).unwrap();

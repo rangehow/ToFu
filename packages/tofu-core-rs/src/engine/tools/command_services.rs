@@ -257,8 +257,14 @@ mod tests {
         let pending = TcpStream::connect(endpoint).unwrap();
         pending.set_read_timeout(Some(timeout)).unwrap();
         drop(lease);
-        assert!(TcpStream::connect(endpoint).is_err());
-        assert!(TcpStream::connect(builds).is_err());
+        assert_eq!(
+            TcpStream::connect(endpoint).unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert_eq!(
+            TcpStream::connect(builds).unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
         match (&pending).read(&mut [0]) {
             Ok(0) => {}
             Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}

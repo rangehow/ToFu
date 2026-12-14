@@ -2652,10 +2652,9 @@ mod tests {
             .position(|w| w == "中".as_bytes())
             .expect("fixture carries a CJK title")
             + 1;
-        assert!(
-            std::str::from_utf8(&payload[..split]).is_err(),
-            "fixture must split a multi-byte UTF-8 sequence"
-        );
+        let utf8_err = std::str::from_utf8(&payload[..split])
+            .expect_err("fixture must split a multi-byte UTF-8 sequence");
+        assert_eq!(utf8_err.valid_up_to(), split - 1);
         let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         for part in [&payload[..split], &payload[split..]] {
             response.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());

@@ -1,5 +1,8 @@
 # Browser worker owners
 
+- `command-timeouts.generated.js`: generated single-authority command timeout
+  constants (`COMMAND_TIMEOUT`, `COMMAND_TIMEOUT_OVERRIDES`) rendered from
+  `contracts/browser_command_timeouts_v1.json` by `make contracts`.
 - `result-outbox.js`: transient server/device/profile queues and single-settlement
   receipts; leased results count as pending until acknowledged.
 - `poll-transport.js`: one request, abort/deadline, retry timer, HTTP classification

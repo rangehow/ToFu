@@ -2061,13 +2061,17 @@ mod restart_guard_tests {
         let dir = history_dir("kill-after-intent");
         let mut victim = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg("sleep 30")
-            .stdout(std::process::Stdio::null())
+            .arg("printf 'ready\\n'; exec /bin/sleep 30")
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn SIGKILL victim");
-        // Give the shell a moment to install itself as the sleep parent.
-        std::thread::sleep(Duration::from_millis(200));
+        // Deterministic readiness sentinel: wait until the child writes `ready\n`.
+        let mut ready_line = String::new();
+        let mut stdout =
+            std::io::BufReader::new(victim.stdout.take().expect("piped victim stdout"));
+        std::io::BufRead::read_line(&mut stdout, &mut ready_line).expect("read victim ready");
+        assert_eq!(ready_line.trim(), "ready");
         let pid = victim.id();
         seed_prior_boots(
             &dir,

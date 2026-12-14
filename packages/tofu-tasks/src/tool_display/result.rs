@@ -32,6 +32,9 @@ pub fn format_tool_result(
         "web_fetch" | "fetch_url" => format_web_fetch_result(&args_map, output, is_error),
         "todo_write" => format_todo_write_result(&args_map, output, is_error),
         "spawn_agents" | "spawn_subagent" => format_spawn_agents_result(output),
+        name if name.starts_with("browser_") => {
+            format_browser_result(name, &args_map, output, is_error)
+        }
         _ => ToolResultDisplay {
             query_override: None,
             results: None,
@@ -1047,5 +1050,81 @@ fn format_spawn_agents_result(output: &str) -> ToolResultDisplay {
         query_override: None,
         results: Some(vec![Value::Object(receipt)]),
         extra_fields,
+    }
+}
+
+// ── browser_* ────────────────────────────────────────────────────────────────
+
+fn format_browser_result(
+    tool_name: &str,
+    args: &Map<String, Value>,
+    output: &str,
+    is_error: bool,
+) -> ToolResultDisplay {
+    let empty = ToolResultDisplay {
+        query_override: None,
+        results: None,
+        extra_fields: Map::new(),
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(output.trim()) else {
+        if tool_name == "browser_execute_js" {
+            return ToolResultDisplay {
+                query_override: None,
+                results: Some(vec![json!({
+                    "badge": if is_error { "error" } else { "ok" },
+                })]),
+                extra_fields: Map::new(),
+            };
+        }
+        return empty;
+    };
+    let Some(obj) = parsed.as_object() else {
+        if tool_name == "browser_execute_js" {
+            return ToolResultDisplay {
+                query_override: None,
+                results: Some(vec![json!({
+                    "badge": if is_error { "error" } else { "ok" },
+                })]),
+                extra_fields: Map::new(),
+            };
+        }
+        return empty;
+    };
+
+    let observed_title = obj
+        .get("page")
+        .and_then(|p| p.get("title"))
+        .or_else(|| obj.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 240));
+
+    let query_override = observed_title.as_deref().and_then(|title| {
+        let mut enriched = args.clone();
+        enriched.insert("_tab_title".to_string(), Value::String(title.to_owned()));
+        super::browser::format_browser_start(tool_name, &enriched)
+    });
+
+    if tool_name == "browser_execute_js" {
+        let mut meta = Map::new();
+        meta.insert(
+            "badge".to_string(),
+            Value::String(if is_error { "error" } else { "ok" }.to_string()),
+        );
+        if let Some(title) = observed_title {
+            meta.insert("tabTitle".to_string(), Value::String(title));
+        }
+        return ToolResultDisplay {
+            query_override,
+            results: Some(vec![Value::Object(meta)]),
+            extra_fields: Map::new(),
+        };
+    }
+
+    ToolResultDisplay {
+        query_override,
+        results: None,
+        extra_fields: Map::new(),
     }
 }

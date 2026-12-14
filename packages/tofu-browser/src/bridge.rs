@@ -9,11 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::access::{extract_access_policy, has_write_grant_against, is_read_allowed_against};
+use crate::generated_command_timeouts::BRIDGE_POLL_WAIT_MS;
+use crate::network_evidence::{redact_json, redact_text};
 use crate::protocol::{normalize_capabilities, normalize_protocol_version, PROTOCOL_VERSION};
 use crate::stateful_ops::{is_passive_queue_command, OPERATOR_BAN_REFUSAL};
 
 pub const MAX_POLL_BODY_BYTES: usize = 4 * 1024 * 1024;
-pub const POLL_WAIT: Duration = Duration::from_secs(8);
+pub const POLL_WAIT: Duration = Duration::from_millis(BRIDGE_POLL_WAIT_MS);
 const CLIENT_LIVENESS: Duration = Duration::from_secs(30);
 const MAX_COMMANDS_PER_POLL: usize = 32;
 const MAX_RESULTS_PER_POLL: usize = 64;
@@ -122,12 +124,154 @@ pub struct Device {
     pub profile: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionErrorPhase {
+    Precheck,
+    Compile,
+    Runtime,
+    Timeout,
+    Unknown,
+}
+
+impl ExtensionErrorPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Precheck => "precheck",
+            Self::Compile => "compile",
+            Self::Runtime => "runtime",
+            Self::Timeout => "timeout",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn side_effects_possible(self) -> bool {
+        !matches!(self, Self::Precheck | Self::Compile)
+    }
+
+    pub fn from_wire(raw: Option<&str>, message: &str) -> Self {
+        match raw.map(str::trim).unwrap_or("") {
+            "precheck" => Self::Precheck,
+            "compile" => Self::Compile,
+            "runtime" => Self::Runtime,
+            "timeout" => Self::Timeout,
+            _ => infer_extension_error_phase(message),
+        }
+    }
+}
+
+fn infer_extension_error_phase(message: &str) -> ExtensionErrorPhase {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return ExtensionErrorPhase::Timeout;
+    }
+    if lower.contains("syntaxerror")
+        || lower.contains("evalerror")
+        || lower.contains("content security policy")
+        || lower.contains("unsafe-eval")
+    {
+        return ExtensionErrorPhase::Compile;
+    }
+    if lower.starts_with("unknown command:")
+        || lower.starts_with("no ")
+        || lower.contains("not found")
+        || lower.contains("protected page")
+        || lower.contains("protected url")
+        || lower.contains("page origin changed")
+        || lower.contains("cannot verify")
+        || lower.contains("authorization is required")
+        || lower.contains("is required")
+        || lower.contains("invalid target")
+        || lower.contains("invalid snapshot")
+        || lower.contains("invalid url")
+        || lower.contains("element not found")
+        || lower.contains("target is not")
+        || lower.contains("is disabled")
+        || lower.contains("is not visible")
+        || lower.contains("is obscured")
+    {
+        return ExtensionErrorPhase::Precheck;
+    }
+    ExtensionErrorPhase::Runtime
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionCommandError {
+    pub message: String,
+    pub phase: ExtensionErrorPhase,
+    pub code: Option<String>,
+    pub stack: Option<String>,
+    pub page: Option<Value>,
+}
+
+impl ExtensionCommandError {
+    pub fn from_receipt(receipt: &Value) -> Self {
+        let err_val = &receipt["error"];
+        let meta = receipt.get("errorMeta").and_then(Value::as_object);
+        let raw_message = if let Some(s) = err_val.as_str() {
+            s.trim().to_owned()
+        } else if let Some(obj) = err_val.as_object() {
+            obj.get("message")
+                .or_else(|| obj.get("error"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| err_val.to_string())
+        } else {
+            err_val.to_string()
+        };
+        let message = if raw_message.is_empty() {
+            "Browser extension reported an unspecified error.".to_owned()
+        } else {
+            redact_text(&raw_message).chars().take(2_000).collect()
+        };
+        let raw_phase = meta
+            .and_then(|m| m.get("phase"))
+            .and_then(Value::as_str)
+            .or_else(|| err_val.get("phase").and_then(Value::as_str));
+        let phase = ExtensionErrorPhase::from_wire(raw_phase, &message);
+        let code = meta
+            .and_then(|m| {
+                m.get("code")
+                    .or_else(|| m.get("targetCode"))
+                    .or_else(|| m.get("name"))
+            })
+            .and_then(Value::as_str)
+            .or_else(|| {
+                err_val
+                    .get("code")
+                    .or_else(|| err_val.get("targetCode"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect());
+        let stack = meta
+            .and_then(|m| m.get("stack"))
+            .and_then(Value::as_str)
+            .or_else(|| err_val.get("stack").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| redact_text(s).chars().take(2_000).collect());
+        let page = meta
+            .and_then(|m| m.get("page"))
+            .or_else(|| err_val.get("page"))
+            .filter(|v| v.is_object())
+            .map(|v| redact_json(v, 2_000));
+        Self {
+            message,
+            phase,
+            code,
+            stack,
+            page,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum CommandError {
     Refused(String),
     Lost(String),
     Cancelled { entered: bool },
-    Extension,
+    Extension(ExtensionCommandError),
     RejectedResult(String),
 }
 
@@ -265,6 +409,25 @@ impl BrowserBridge {
             ));
         }
         Ok(())
+    }
+
+    pub fn device_ext_version(&self, device: &Device) -> Option<String> {
+        let state = self.state.lock().expect("browser bridge state");
+        state
+            .clients
+            .get(device)
+            .and_then(|c| c.metadata["extVersion"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub fn device_has_capability(&self, device: &Device, capability: &str) -> bool {
+        let state = self.state.lock().expect("browser bridge state");
+        state
+            .clients
+            .get(device)
+            .is_some_and(|c| c.capabilities.iter().any(|cap| cap == capability))
     }
 
     pub fn select_device(
@@ -444,7 +607,9 @@ impl BrowserBridge {
                     "The browser result arrived after the command deadline.".into(),
                 ))
             } else if !receipt["error"].is_null() {
-                Err(CommandError::Extension)
+                Err(CommandError::Extension(
+                    ExtensionCommandError::from_receipt(receipt),
+                ))
             } else {
                 Ok(receipt["result"].clone())
             };
@@ -895,7 +1060,7 @@ mod tests {
             other => panic!("expected Refused timeout, got {other:?}"),
         }
 
-        // Extension error receipt resolves to CommandError::Extension.
+        // Extension error receipt resolves to CommandError::Extension with preserved details.
         let err_poll = poll(&bridge, 7, body("device-a", "work", json!([])));
         let err_ticket = bridge
             .enqueue(
@@ -916,10 +1081,27 @@ mod tests {
             body(
                 "device-a",
                 "work",
-                json!([{"id": err_id, "result": null, "error": "tab crashed"}]),
+                json!([{
+                    "id": err_id,
+                    "result": null,
+                    "error": "EvalError: Refused to evaluate a string as JavaScript because 'unsafe-eval'",
+                    "errorMeta": {"phase": "compile", "code": "EvalError"}
+                }]),
             ),
         );
-        assert!(matches!(err_ticket.wait(), Err(CommandError::Extension)));
+        match err_ticket.wait() {
+            Err(CommandError::Extension(ext_err)) => {
+                assert_eq!(ext_err.phase, ExtensionErrorPhase::Compile);
+                assert!(!ext_err.phase.side_effects_possible());
+                assert_eq!(ext_err.code.as_deref(), Some("EvalError"));
+                assert!(
+                    ext_err.message.contains("unsafe-eval"),
+                    "{}",
+                    ext_err.message
+                );
+            }
+            other => panic!("expected CommandError::Extension, got {other:?}"),
+        }
 
         // Closing the bridge withdraws pending claimed and unclaimed tickets with exact `entered` flags.
         // `settle_poll` is already waiting on `device-a`, so it deterministically claims `entered_ticket`.

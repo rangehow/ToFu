@@ -1126,3 +1126,517 @@ pub fn serve_process_recovery(
         other => Err(format!("unknown process.phase {other:?}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    static PR_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+    const PR_SECRET: &[u8] = b"process-recovery-unit-secret-0123456789";
+
+    struct RecoveryDb {
+        root: PathBuf,
+        lease: Option<std::os::unix::net::UnixStream>,
+        worker: Option<JoinHandle<()>>,
+        port: u16,
+        owner_id: u64,
+    }
+
+    impl RecoveryDb {
+        fn start(label: &str, owner_id: u64) -> Self {
+            use tofu_db::daemon::{serve_supervised, DaemonConfig};
+            use tofu_db::engine::Engine;
+
+            let seq = PR_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "tofu-proc-rec-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let db_dir = root.join("db");
+            fs::create_dir_all(root.join("data")).unwrap();
+            drop(Engine::initialize(&db_dir).unwrap());
+            let config =
+                DaemonConfig::new(&db_dir, owner_id, Some(1), &mut PR_SECRET.to_vec()).unwrap();
+            let (lease, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (ready, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let worker = thread::spawn(move || {
+                serve_supervised(config, reader, &mut writer).unwrap();
+            });
+            let mut line = String::new();
+            BufReader::new(ready).read_line(&mut line).unwrap();
+            let readiness: Value = serde_json::from_str(&line).unwrap();
+            Self {
+                root,
+                lease: Some(lease),
+                worker: Some(worker),
+                port: readiness["port"].as_u64().unwrap() as u16,
+                owner_id,
+            }
+        }
+
+        fn write_storage_config(&self) -> PathBuf {
+            let cfg_path = self.root.join("storage.json");
+            let token_hex: String = PR_SECRET.iter().map(|b| format!("{b:02x}")).collect();
+            fs::write(
+                &cfg_path,
+                json!({
+                    "host": "127.0.0.1",
+                    "port": self.port,
+                    "owner_user_id": self.owner_id,
+                    "tenant_id": 1,
+                    "token_hex": token_hex,
+                    "authority_id": "test-recovery-db",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            cfg_path
+        }
+
+        fn client(&self) -> Arc<StorageV2Client> {
+            let client = Arc::new(
+                StorageV2Client::new(ClientConfig::new(
+                    "127.0.0.1",
+                    self.port,
+                    PR_SECRET,
+                    self.owner_id,
+                    Some(1),
+                ))
+                .unwrap(),
+            );
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            client
+        }
+    }
+
+    impl Drop for RecoveryDb {
+        fn drop(&mut self) {
+            self.lease.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn dead_child_pid() -> u32 {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .expect("spawn exited child");
+        let pid = child.id();
+        let status = child.wait().expect("reap exited child");
+        assert!(status.success());
+        pid
+    }
+
+    #[test]
+    fn config_hex_chunking_scripted_ports_and_protocol_validation_fail_closed() {
+        assert_eq!(
+            decode_hex_token("deadbeef").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(
+            decode_hex_token("").unwrap_err(),
+            "token_hex must be non-empty even-length hex"
+        );
+        assert_eq!(
+            decode_hex_token("abc").unwrap_err(),
+            "token_hex must be non-empty even-length hex"
+        );
+        assert_eq!(
+            decode_hex_token("zz").unwrap_err(),
+            "invalid hex digit in token_hex"
+        );
+
+        assert_eq!(chunks(""), Vec::<String>::new());
+        assert_eq!(chunks("x"), vec!["x".to_owned()]);
+        assert_eq!(
+            chunks("你好世界"),
+            vec!["你好".to_owned(), "世界".to_owned()]
+        );
+        assert_eq!(
+            canonical(&json!({"b": 1, "a": {"d": 2, "c": 3}})),
+            b"{\"a\":{\"c\":3,\"d\":2},\"b\":1}".to_vec()
+        );
+
+        // `load_storage_config` enforces loopback host, positive port/owner, and token.
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-pr-cfg-{}-{}",
+            std::process::id(),
+            PR_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("cfg.json");
+
+        for (body, expected) in [
+            ("{bad".to_owned(), "invalid storage config JSON"),
+            (json!({"host": "10.0.0.1", "port": 1, "owner_user_id": 7, "token": "abc"}).to_string(), "must be loopback"),
+            (json!({"host": "127.0.0.1", "port": 0, "owner_user_id": 7, "token": "abc"}).to_string(), "requires positive port"),
+            (json!({"host": "127.0.0.1", "port": 9999, "owner_user_id": 0, "token": "abc"}).to_string(), "requires positive owner_user_id"),
+            (json!({"host": "127.0.0.1", "port": 9999, "owner_user_id": 7}).to_string(), "requires token or token_hex"),
+            (json!({"host": "127.0.0.1", "port": 9999, "owner_user_id": 7, "token": "too-short"}).to_string(), "32..256 bytes"),
+        ] {
+            fs::write(&cfg, body).unwrap();
+            let err = load_storage_config(&cfg).err().expect("invalid config must fail");
+            assert!(err.contains(expected), "expected {expected:?} in {err:?}");
+        }
+
+        // Valid loopback config with 32+-byte secret parses cleanly.
+        fs::write(
+            &cfg,
+            json!({
+                "host": "127.0.0.1",
+                "port": 9999,
+                "ownerId": 7,
+                "token": "process-recovery-unit-secret-0123456789"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let auth = load_storage_config(&cfg).unwrap();
+        assert_eq!(auth.owner_user_id, 7);
+        assert_eq!(auth.authority_id, "tofudb:127.0.0.1:9999");
+
+        // `ScriptedTools` classifies read-only vs mutating and every outcome kind.
+        let tools = ScriptedTools::from_input(&json!({
+            "tools": [{"name": "read_doc", "readOnly": true}, {"name": "write_doc", "readOnly": false}],
+            "toolOutcomes": {
+                "c1": {"kind": "ok", "output": "done"},
+                "c2": {"kind": "error", "output": "boom"},
+                "c3": {"kind": "refused_before_entry", "output": "denied"},
+                "c4": {"kind": "lost_after_entry", "output": "busy"}
+            }
+        }));
+        assert_eq!(tools.effect_class("read_doc"), EffectClass::ReadOnly);
+        assert_eq!(tools.effect_class("write_doc"), EffectClass::Mutating);
+        let tok = CancelToken::new();
+        assert_eq!(
+            tools.run(
+                &ToolCall {
+                    id: "c1".into(),
+                    name: "read_doc".into(),
+                    arguments: "{}".into()
+                },
+                &tok
+            ),
+            ToolRun::Finished {
+                output: "done".into(),
+                is_error: false
+            }
+        );
+        assert!(matches!(
+            tools.run(&ToolCall { id: "c2".into(), name: "write_doc".into(), arguments: "{}".into() }, &tok),
+            ToolRun::Raised { class: RaisedClass::Other, ref detail, .. } if detail == "boom"
+        ));
+        assert!(matches!(
+            tools.run(&ToolCall { id: "c3".into(), name: "write_doc".into(), arguments: "{}".into() }, &tok),
+            ToolRun::Raised { class: RaisedClass::AdmissionRefusal, ref detail, .. } if detail == "denied"
+        ));
+        assert!(matches!(
+            tools.run(&ToolCall { id: "c4".into(), name: "write_doc".into(), arguments: "{}".into() }, &tok),
+            ToolRun::Raised { class: RaisedClass::Storage { transient: true, .. }, ref detail, .. } if detail == "busy"
+        ));
+
+        // `ProcessScriptedProvider` handles 429 skip, 500 error, drop, unknown kind, and exhaustion.
+        let provider = ProcessScriptedProvider {
+            steps: vec![
+                json!({"kind": "http_error", "status": 429}),
+                json!({"kind": "text", "text": "hello world"}),
+                json!({"kind": "http_error", "status": 500}),
+                json!({"kind": "drop", "partial": "half"}),
+                json!({"kind": "mystery"}),
+            ],
+            cursor: Mutex::new(0),
+            log: Mutex::new(Vec::new()),
+            crash_after_index: None,
+            barrier: None,
+        };
+        let req = ProviderRequest::new("m".into(), vec![Message::text(Role::User, "hi")], 1, true);
+        let mut streamed = Vec::new();
+        let o1 = provider.stream(&req, &mut |item| streamed.push(item), &tok);
+        assert!(matches!(o1, ProviderOutcome::Completed { ref text, .. } if text == "hello world"));
+        assert_eq!(streamed.len(), 2);
+        assert!(matches!(
+            provider.stream(&req, &mut |_| {}, &tok),
+            ProviderOutcome::HttpError { status: 500, .. }
+        ));
+        assert!(matches!(
+            provider.stream(&req, &mut |_| {}, &tok),
+            ProviderOutcome::Dropped { ref partial_text, .. } if partial_text == "half"
+        ));
+        assert!(matches!(
+            provider.stream(&req, &mut |_| {}, &tok),
+            ProviderOutcome::Internal { ref detail } if detail.contains("unknown step kind")
+        ));
+        assert!(matches!(
+            provider.stream(&req, &mut |_| {}, &tok),
+            ProviderOutcome::Internal { ref detail } if detail.contains("ScenarioDriftError")
+        ));
+
+        // `serve_process_recovery` protocol guards.
+        let mut out = Vec::new();
+        assert_eq!(
+            serve_process_recovery(&cfg, &dir, Cursor::new(""), &mut out).unwrap_err(),
+            "missing process recovery request on stdin"
+        );
+        out.clear();
+        serve_process_recovery(
+            &cfg,
+            &dir,
+            Cursor::new(json!({"id": "r1", "boundary": "other"}).to_string() + "\n"),
+            &mut out,
+        )
+        .unwrap();
+        let unsup: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(unsup["id"], "r1");
+        assert!(unsup["unsupported"]
+            .as_str()
+            .unwrap()
+            .contains("engine_session"));
+
+        out.clear();
+        let bad_phase = serve_process_recovery(
+            &cfg,
+            &dir,
+            Cursor::new(
+                json!({"id": "r2", "boundary": "engine_session", "process": {"phase": "bogus"}})
+                    .to_string()
+                    + "\n",
+            ),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(bad_phase.contains("unknown process.phase"), "{bad_phase}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_refuses_alive_writer_recovers_dead_writer_and_rejects_stale_plan_replay() {
+        let db = RecoveryDb::start("resume", 7);
+        let cfg_path = db.write_storage_config();
+        let data_root = db.root.join("data");
+        let client = db.client();
+        let now = now_unix_ms();
+
+        // Seed a real conversation, Turn, bound Attempt, and completed checkpoint archive in TofuDB.
+        let conv_id = "conv-proc-rec-1";
+        let pair = client
+            .command(
+                "turn.create_pair",
+                json!({
+                    "conversation_id": conv_id,
+                    "user_id": 7,
+                    "command_id": "pair-pr-1",
+                    "input_projection": {"content": "compute answer"},
+                    "config": {"model": "test-model"},
+                    "now": now,
+                    "conversation_defaults": {
+                        "allowCreate": true,
+                        "title": "process recovery unit",
+                        "createdAt": now,
+                        "settings": {},
+                    },
+                })
+                .as_object(),
+                Some("pair-pr-1"),
+                None,
+            )
+            .unwrap();
+        let turn_id = pair["attempt"]["turnId"].as_str().unwrap().to_owned();
+        let source_attempt_id = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let source_task_id = format!("proc-rec-task-{source_attempt_id}");
+        client
+            .command(
+                "turn.attempt.bind",
+                json!({"attempt_id": source_attempt_id, "task_id": source_task_id, "user_id": 7})
+                    .as_object(),
+                Some("bind-pr-1"),
+                None,
+            )
+            .unwrap();
+        let head = read_turn_record(&client, 7, conv_id, &turn_id).unwrap();
+        let base_rev = head["projectionRevision"].as_u64().unwrap();
+
+        let archive_id = format!("ckpt-{source_attempt_id}");
+        let projection = Arc::new(LiveProjection::new(
+            base_rev,
+            1,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ));
+        let store = StorageV2DurableStore::new(
+            Arc::clone(&client),
+            StorageIdentity {
+                owner_user_id: 7,
+                conversation_id: conv_id.into(),
+                task_id: source_task_id.clone(),
+                turn_id: turn_id.clone(),
+                attempt_id: source_attempt_id.clone(),
+            },
+            CheckpointArchive {
+                archive_id: archive_id.clone(),
+                created_at_ms: now,
+            },
+            projection,
+            Arc::new(NoopRequeue),
+        )
+        .unwrap();
+
+        let user_msg = std::sync::Arc::new(Message::text(Role::User, "compute answer"));
+        let checkpoint = build_checkpoint(
+            &CheckpointInput {
+                turn_id: &turn_id,
+                attempt_id: &source_attempt_id,
+                messages: &[user_msg],
+                includes_current_run: true,
+                unverified_inbox_delivery: false,
+                repeatable_cut_call_ids: &[],
+                content: "",
+                thinking: "",
+            },
+            None,
+        )
+        .unwrap();
+        store.save_checkpoint(&checkpoint).unwrap();
+
+        let request_line = json!({
+            "id": "case-pr-1",
+            "boundary": "engine_session",
+            "process": {"phase": "resume"},
+            "input": {
+                "model": "test-model",
+                "user": "compute answer",
+                "requests": [
+                    {"kind": "text", "text": "recovered final answer"}
+                ]
+            }
+        })
+        .to_string()
+            + "\n";
+
+        // 1. Alive writer PID MUST be refused fail-closed before retiring source attempt!
+        fs::write(
+            data_root.join("handoff.json"),
+            json!({
+                "conversationId": conv_id,
+                "turnId": turn_id,
+                "sourceAttemptId": source_attempt_id,
+                "sourceTaskId": source_task_id,
+                "sourcePid": std::process::id(),
+                "archiveId": archive_id,
+                "consumedSteps": 0,
+                "requestsBeforeCrash": [],
+                "cutAnnouncedCalls": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut alive_out = Vec::new();
+        let alive_err = serve_process_recovery(
+            &cfg_path,
+            &data_root,
+            Cursor::new(request_line.as_bytes()),
+            &mut alive_out,
+        )
+        .unwrap_err();
+        assert!(
+            alive_err.contains("retire_dead_source_attempt failed"),
+            "alive writer must be refused: {alive_err}"
+        );
+        let alive_frame: Value = serde_json::from_slice(&alive_out).unwrap();
+        assert_eq!(alive_frame["id"], "case-pr-1");
+        assert!(alive_frame["error"]
+            .as_str()
+            .unwrap()
+            .contains("retire_dead_source_attempt"));
+
+        // 2. Exited (dead) writer PID succeeds, retires source attempt, adopts checkpoint,
+        //    executes successor attempt to terminal completion, and projects canonical parts!
+        let dead_pid = dead_child_pid();
+        fs::write(
+            data_root.join("handoff.json"),
+            json!({
+                "conversationId": conv_id,
+                "turnId": turn_id,
+                "sourceAttemptId": source_attempt_id,
+                "sourceTaskId": source_task_id,
+                "sourcePid": dead_pid,
+                "archiveId": archive_id,
+                "consumedSteps": 0,
+                "requestsBeforeCrash": [],
+                "cutAnnouncedCalls": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut ok_out = Vec::new();
+        serve_process_recovery(
+            &cfg_path,
+            &data_root,
+            Cursor::new(request_line.as_bytes()),
+            &mut ok_out,
+        )
+        .expect("dead writer recovery must succeed");
+        let answer: Value = serde_json::from_slice(&ok_out).unwrap();
+        assert_eq!(answer["id"], "case-pr-1");
+        assert_eq!(answer["recovery"]["storageAuthority"], "test-recovery-db");
+        assert_eq!(answer["recovery"]["checkpoint"]["archiveId"], archive_id);
+        assert_eq!(answer["recovery"]["checkpoint"]["turnId"], turn_id);
+        assert_eq!(
+            answer["recovery"]["checkpoint"]["attemptId"],
+            source_attempt_id
+        );
+
+        let parts = answer["parts"].as_array().unwrap();
+        let outcome_b64 = parts.iter().find(|p| p["name"] == "outcome").unwrap()["b64"]
+            .as_str()
+            .unwrap();
+        let outcome_bytes = base64::engine::general_purpose::STANDARD
+            .decode(outcome_b64)
+            .unwrap();
+        let outcome_json: Value = serde_json::from_slice(&outcome_bytes).unwrap();
+        assert_eq!(outcome_json["status"], "done");
+        assert_eq!(outcome_json["content"], "recovered final answer");
+        assert_eq!(outcome_json["finishReason"], "stop");
+
+        // 3. Stale plan replay with missing archiveId fails closed after successor superseded turn.
+        fs::write(
+            data_root.join("handoff.json"),
+            json!({
+                "conversationId": conv_id,
+                "turnId": turn_id,
+                "sourceAttemptId": source_attempt_id,
+                "sourceTaskId": source_task_id,
+                "sourcePid": dead_pid,
+                "archiveId": "ckpt-nonexistent",
+                "consumedSteps": 0,
+                "requestsBeforeCrash": [],
+                "cutAnnouncedCalls": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut replay_out = Vec::new();
+        let replay_err = serve_process_recovery(
+            &cfg_path,
+            &data_root,
+            Cursor::new(request_line.as_bytes()),
+            &mut replay_out,
+        )
+        .unwrap_err();
+        assert!(
+            replay_err.contains("retire_dead_source_attempt failed")
+                || replay_err.contains("open_accepted_successor failed")
+                || replay_err.contains("verify_and_adopt_checkpoint failed"),
+            "stale replay must fail closed: {replay_err}"
+        );
+    }
+}

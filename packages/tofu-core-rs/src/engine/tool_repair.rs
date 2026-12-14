@@ -691,8 +691,10 @@ mod tests {
             truncated,
             Some(&schema),
             false,
-        );
-        assert!(salvaged.is_ok());
+        )
+        .expect("normal finish allows balanced salvage");
+        assert_eq!(salvaged.args["path"], "src/app.rs");
+        assert!(salvaged.repaired);
 
         // `finish_reason == "length"` MUST refuse incomplete JSON instead of
         // synthesizing closing quotes/braces and executing a corrupted write.

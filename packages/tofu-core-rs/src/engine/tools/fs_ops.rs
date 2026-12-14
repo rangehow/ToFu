@@ -2119,3 +2119,819 @@ mod read_dedup_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod behavioral_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Barrier;
+
+    static FS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempWorkspace {
+        root: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            let seq = FS_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("tofu-fs-ops-{label}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn path(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn file_edit_mutex_is_reentrant_deadlock_free_parallel_on_disjoint_paths_and_evicts_idle() {
+        let mutex = Arc::new(FileEditMutex::new());
+        let a = PathBuf::from("/virtual/a.rs");
+        let b = PathBuf::from("/virtual/b.rs");
+
+        // 1. Reentrant on the same thread without deadlocking.
+        {
+            let _g1 = mutex.lock_paths(&[b.clone(), a.clone()]);
+            assert_eq!(mutex.active_entry_count(), 2);
+            {
+                let _g2 = mutex.lock_paths(std::slice::from_ref(&a));
+                assert_eq!(mutex.active_entry_count(), 2);
+            }
+            assert_eq!(mutex.active_entry_count(), 2);
+        }
+        assert_eq!(
+            mutex.active_entry_count(),
+            0,
+            "idle mutex table must retain zero entries"
+        );
+
+        // 2. Disjoint paths execute concurrently (Barrier proves overlap).
+        let barrier = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mutex);
+        let b1 = Arc::clone(&barrier);
+        let p1 = a.clone();
+        let t1 = thread::spawn(move || {
+            let _g = m1.lock_paths(&[p1]);
+            b1.wait();
+        });
+        let m2 = Arc::clone(&mutex);
+        let b2 = Arc::clone(&barrier);
+        let p2 = b.clone();
+        let t2 = thread::spawn(move || {
+            let _g = m2.lock_paths(&[p2]);
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(mutex.active_entry_count(), 0);
+
+        // 3. Reversed multi-path orders ([a, b] vs [b, a]) sort identically and never deadlock.
+        let start = Arc::new(Barrier::new(2));
+        let m1 = Arc::clone(&mutex);
+        let s1 = Arc::clone(&start);
+        let (a1, b1) = (a.clone(), b.clone());
+        let h1 = thread::spawn(move || {
+            s1.wait();
+            for _ in 0..16 {
+                let _g = m1.lock_paths(&[a1.clone(), b1.clone()]);
+            }
+        });
+        let m2 = Arc::clone(&mutex);
+        let s2 = Arc::clone(&start);
+        let (a2, b2) = (a.clone(), b.clone());
+        let h2 = thread::spawn(move || {
+            s2.wait();
+            for _ in 0..16 {
+                let _g = m2.lock_paths(&[b2.clone(), a2.clone()]);
+            }
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+        assert_eq!(mutex.active_entry_count(), 0);
+    }
+
+    #[test]
+    fn resolve_confined_path_enforces_workspace_confinement_against_traversal_nul_and_symlinks() {
+        let ws = TempWorkspace::new("confine");
+        let outside = TempWorkspace::new("outside");
+        fs::write(outside.path().join("secret.txt"), "top-secret").unwrap();
+        fs::create_dir_all(ws.path().join("sub/nested")).unwrap();
+        fs::write(ws.path().join("sub/ok.txt"), "safe").unwrap();
+
+        let canon_ws = fs::canonicalize(ws.path()).unwrap();
+
+        assert_eq!(
+            resolve_confined_path(ws.path(), "").unwrap_err(),
+            "path must not be empty"
+        );
+        assert_eq!(
+            resolve_confined_path(ws.path(), "sub/a\0b.txt").unwrap_err(),
+            "path must not contain NUL bytes"
+        );
+        let trav = resolve_confined_path(ws.path(), "../secret.txt").unwrap_err();
+        assert!(trav.contains("escapes workspace root"), "{trav}");
+        let deep_trav = resolve_confined_path(ws.path(), "sub/../../secret.txt").unwrap_err();
+        assert!(deep_trav.contains("escapes workspace root"), "{deep_trav}");
+        let abs_out = resolve_confined_path(
+            ws.path(),
+            &outside.path().join("secret.txt").to_string_lossy(),
+        )
+        .unwrap_err();
+        assert!(abs_out.contains("escapes workspace root"), "{abs_out}");
+
+        // Internal `..` stays inside workspace and normalizes cleanly.
+        let norm = resolve_confined_path(ws.path(), "sub/nested/../ok.txt").unwrap();
+        assert_eq!(norm, canon_ws.join("sub/ok.txt"));
+        assert_eq!(workspace_relative_display(ws.path(), &norm), "sub/ok.txt");
+
+        // Absolute path inside workspace is accepted.
+        let abs_in =
+            resolve_confined_path(ws.path(), &canon_ws.join("sub/ok.txt").to_string_lossy())
+                .unwrap();
+        assert_eq!(abs_in, canon_ws.join("sub/ok.txt"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Live symlink pointing outside workspace is refused.
+            let escape_link = ws.path().join("escape_link");
+            symlink(outside.path().join("secret.txt"), &escape_link).unwrap();
+            let err = resolve_confined_path(ws.path(), "escape_link").unwrap_err();
+            assert!(err.contains("escapes workspace via symlink"), "{err}");
+
+            // Directory symlink pointing outside workspace is refused for nested path.
+            let escape_dir = ws.path().join("escape_dir");
+            symlink(outside.path(), &escape_dir).unwrap();
+            let err = resolve_confined_path(ws.path(), "escape_dir/new_file.txt").unwrap_err();
+            assert!(err.contains("escapes workspace via symlink"), "{err}");
+
+            // Dangling symlink pointing outside workspace is refused.
+            let dangling_out = ws.path().join("dangling_out");
+            symlink(outside.path().join("does_not_exist.txt"), &dangling_out).unwrap();
+            let err = resolve_confined_path(ws.path(), "dangling_out").unwrap_err();
+            assert!(
+                err.contains("escapes workspace via dangling symlink"),
+                "{err}"
+            );
+
+            // Symlink pointing inside workspace is accepted and stays confined.
+            let internal_link = ws.path().join("internal_link");
+            symlink(ws.path().join("sub/ok.txt"), &internal_link).unwrap();
+            let resolved_in = resolve_confined_path(ws.path(), "internal_link").unwrap();
+            assert_eq!(resolved_in, canon_ws.join("sub/ok.txt"));
+
+            // Dangling symlink pointing inside workspace is accepted.
+            let dangling_in = ws.path().join("dangling_in");
+            symlink(ws.path().join("sub/future.txt"), &dangling_in).unwrap();
+            let resolved_dangling_in = resolve_confined_path(ws.path(), "dangling_in").unwrap();
+            assert!(resolved_dangling_in.starts_with(&canon_ws));
+        }
+    }
+
+    #[test]
+    fn atomic_write_and_tool_write_preserve_permissions_guard_overwrite_and_append() {
+        let ws = TempWorkspace::new("write");
+        let mutex = FileEditMutex::new();
+        let target = ws.path().join("nested/script.sh");
+
+        atomic_write_file(&target, b"#!/bin/sh\necho v1\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\necho v1\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o750)).unwrap();
+            atomic_write_file(&target, b"#!/bin/sh\necho v2\n").unwrap();
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o750, "atomic replacement must preserve mode bits");
+        }
+
+        // No stray `.tmp` files remain in parent dir.
+        let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        // `overwrite: false` refuses existing file and leaves bytes untouched.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_write_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": "nested/script.sh", "content": "clobber", "overwrite": false}),
+            |_| panic!("local write must not call registered_mutate"),
+        )
+        else {
+            panic!("expected overwrite refusal");
+        };
+        assert!(output.contains("overwrite is false"), "{output}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\necho v2\n");
+
+        // `append: true` appends cleanly.
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_write_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": "nested/script.sh", "content": "echo v3\n", "append": true}),
+            |_| panic!("local append must not call registered_mutate"),
+        )
+        else {
+            panic!("expected successful append");
+        };
+        assert!(output.contains("wrote 8 bytes"), "{output}");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "#!/bin/sh\necho v2\necho v3\n"
+        );
+
+        // Missing path and escaping path fail cleanly.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_write_file(ws.path(), &mutex, &json!({"content": "x"}), |_| {
+            panic!("should not dispatch")
+        })
+        else {
+            panic!("expected missing path error");
+        };
+        assert_eq!(output, "Error: write_file requires path");
+
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_write_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": "../escape.txt", "content": "x"}),
+            |_| panic!("should not dispatch"),
+        )
+        else {
+            panic!("expected escape error");
+        };
+        assert!(output.contains("escapes workspace root"), "{output}");
+
+        // Invalid JSON triggers post-edit check note while still writing atomically.
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_write_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": "broken.json", "content": "{\"a\": }"}),
+            |_| panic!("should not dispatch"),
+        )
+        else {
+            panic!("expected write of broken json to report check note");
+        };
+        assert!(output.contains("wrote 7 bytes to broken.json"), "{output}");
+        assert!(
+            output.to_ascii_lowercase().contains("json") || output.contains("syntax"),
+            "expected post-edit JSON diagnostic note, got: {output}"
+        );
+
+        // `tofu://workspace/...` routes to registered_mutate callback.
+        let uri = format!("{WORKSPACE_URI_PREFIX}ws-1/src/lib.rs");
+        let mut seen_req = None;
+        let run = tool_write_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": uri, "content": "fn main() {}", "append": false, "overwrite": false}),
+            |req| {
+                seen_req = Some(req);
+                ToolRun::Finished {
+                    output: "delegated".into(),
+                    is_error: false,
+                }
+            },
+        );
+        assert_eq!(
+            run,
+            ToolRun::Finished {
+                output: "delegated".into(),
+                is_error: false
+            }
+        );
+        let req = seen_req.expect("registered_mutate must be invoked");
+        assert_eq!(req.uri, format!("{WORKSPACE_URI_PREFIX}ws-1/src/lib.rs"));
+        assert!(matches!(
+            req.operation,
+            FileMutation::Write {
+                ref content,
+                append: false,
+                overwrite: false
+            } if content == "fn main() {}"
+        ));
+    }
+
+    #[test]
+    fn read_file_handles_line_slicing_truncation_binary_dirs_batches_and_registered_prefix() {
+        let ws = TempWorkspace::new("read");
+        fs::create_dir_all(ws.path().join("subdir")).unwrap();
+        let lines: Vec<String> = (1..=20).map(|i| format!("line-{i:02}: payload")).collect();
+        fs::write(ws.path().join("doc.txt"), lines.join("\n")).unwrap();
+        fs::write(ws.path().join("bin.dat"), b"PNG\x00\x01\x02\x03binary").unwrap();
+
+        // Full read.
+        let (out, err) = tool_read_file(ws.path(), &json!({"path": "doc.txt"}));
+        assert!(!err, "{out}");
+        assert!(out.contains("line-01: payload") && out.contains("line-20: payload"));
+
+        // Line slicing (`start_line`..`end_line`).
+        let (sliced, err) = tool_read_file(
+            ws.path(),
+            &json!({"path": "doc.txt", "start_line": 3, "end_line": 5}),
+        );
+        assert!(!err, "{sliced}");
+        assert!(sliced.contains("   3\tline-03: payload\n"));
+        assert!(sliced.contains("   5\tline-05: payload\n"));
+        assert!(!sliced.contains("line-02") && !sliced.contains("line-06"));
+
+        // `offset` + `limit` and byte-limit truncation.
+        let (limited, err) = tool_read_file(
+            ws.path(),
+            &json!({"path": "doc.txt", "offset": 10, "limit": 5, "max_bytes": 40}),
+        );
+        assert!(!err, "{limited}");
+        assert!(limited.contains("  10\tline-10: payload"));
+        assert!(
+            limited.contains("[truncated at byte limit 40]"),
+            "{limited}"
+        );
+
+        // Out-of-range slice reports 0 lines cleanly.
+        let (empty_range, err) = tool_read_file(
+            ws.path(),
+            &json!({"path": "doc.txt", "start_line": 99, "end_line": 110}),
+        );
+        assert!(!err, "{empty_range}");
+        assert!(
+            empty_range.contains("0 lines in requested range; 20 total lines"),
+            "{empty_range}"
+        );
+
+        // Oversized (>800 lines) full read produces bounded preview marker.
+        let big: String = (1..=850).map(|i| format!("row-{i}\n")).collect();
+        fs::write(ws.path().join("big.txt"), &big).unwrap();
+        let (big_out, err) = tool_read_file(ws.path(), &json!({"path": "big.txt"}));
+        assert!(!err, "{big_out}");
+        assert!(big_out.contains("row-800"));
+        assert!(!big_out.contains("row-801"));
+        assert!(
+            big_out.contains("[truncated: showing bounded preview"),
+            "{big_out}"
+        );
+
+        // Binary refusal, directory refusal, missing path, empty batch refusals.
+        let (bin_err, is_err) = tool_read_file(ws.path(), &json!({"path": "bin.dat"}));
+        assert!(
+            is_err && bin_err.contains("binary file detected"),
+            "{bin_err}"
+        );
+        let (dir_err, is_err) = tool_read_file(ws.path(), &json!({"path": "subdir"}));
+        assert!(
+            is_err && dir_err.contains("path is a directory"),
+            "{dir_err}"
+        );
+        let (missing_arg, is_err) = tool_read_file(ws.path(), &json!({}));
+        assert!(is_err && missing_arg == "Error: read_file requires path");
+        let (empty_reads, is_err) = tool_read_file(ws.path(), &json!({"reads": []}));
+        assert!(is_err && empty_reads == "Error: read_files reads array must not be empty");
+        let (empty_paths, is_err) = tool_read_file(ws.path(), &json!({"paths": []}));
+        assert!(is_err && empty_paths == "Error: read_files paths array must not be empty");
+
+        // Mixed batch `reads` returns valid section plus error entry with `is_error = true`.
+        let (batch, is_err) = tool_read_file(
+            ws.path(),
+            &json!({
+                "reads": [
+                    {"path": "doc.txt", "start_line": 1, "end_line": 1},
+                    {"path": "missing.txt"},
+                    {}
+                ]
+            }),
+        );
+        assert!(is_err);
+        assert!(batch.contains("=== doc.txt ===\n   1\tline-01: payload"));
+        assert!(batch.contains("Error reading missing.txt"));
+        assert!(batch.contains("Error: reads entry requires a string path"));
+
+        // `ReadRangeKey::format_label` covers every shape.
+        assert_eq!(ReadRangeKey::from_args(&json!({})).format_label(), "full");
+        assert_eq!(
+            ReadRangeKey::from_args(&json!({"start_line": 2, "end_line": 4})).format_label(),
+            "L2-L4"
+        );
+        assert_eq!(
+            ReadRangeKey::from_args(&json!({"start_line": 2, "limit": 5})).format_label(),
+            "L2+5"
+        );
+        assert_eq!(
+            ReadRangeKey::from_args(&json!({"start_line": 2})).format_label(),
+            "L2-"
+        );
+        assert_eq!(
+            ReadRangeKey::from_args(&json!({"end_line": 4})).format_label(),
+            "L1-L4"
+        );
+        assert_eq!(
+            ReadRangeKey::from_args(&json!({"limit": 5})).format_label(),
+            "L1+5"
+        );
+
+        // `tool_read_file_with_prefix` exercises registered-prefix truncation.
+        let (prefixed, is_err) = tool_read_file_with_prefix(
+            &json!({"path": "remote.txt", "max_bytes": 5}),
+            |rel, _cap| {
+                assert_eq!(rel, "remote.txt");
+                Ok(FilePrefix {
+                    bytes: b"hello".to_vec(),
+                    total_bytes: 20,
+                })
+            },
+        );
+        assert!(!is_err);
+        assert!(prefixed.contains("hello") && prefixed.contains("[truncated:"));
+
+        // `collect_read_paths` collects local paths and skips `tofu://` URIs.
+        let collected = collect_read_paths(
+            ws.path(),
+            &json!({"paths": ["doc.txt", format!("{WORKSPACE_URI_PREFIX}ws/a.txt"), "../escape"]}),
+        );
+        assert_eq!(collected.len(), 1);
+        assert!(collected[0].ends_with("doc.txt"));
+    }
+
+    #[test]
+    fn edit_file_and_multi_edit_enforce_exact_ambiguity_binary_validation_and_atomic_rollback() {
+        let ws = TempWorkspace::new("edit");
+        let mutex = FileEditMutex::new();
+        fs::write(ws.path().join("a.txt"), "alpha\nbeta\nalpha\n").unwrap();
+        fs::write(ws.path().join("b.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(ws.path().join("bin.dat"), b"abc\x00def").unwrap();
+        fs::write(ws.path().join("bad_utf8.txt"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        // 1. Ambiguous target without `replace_all` refuses and preserves file.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": "a.txt", "old_str": "alpha", "new_str": "ALPHA"}),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected ambiguity refusal");
+        };
+        assert!(
+            output.contains("Error editing a.txt"),
+            "unexpected ambiguity error: {output}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+            "alpha\nbeta\nalpha\n"
+        );
+
+        // 2. `replace_all: true` replaces both occurrences and reports count.
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({"path": "a.txt", "old_str": "alpha", "new_str": "ALPHA", "replace_all": true}),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected replace_all success");
+        };
+        assert!(
+            output.contains("applied 2 replacement(s) to a.txt"),
+            "{output}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+            "ALPHA\nbeta\nALPHA\n"
+        );
+
+        // 3. Multi-edit where edit 2 fails validation leaves edit 1 completely untouched.
+        let ToolRun::Finished {
+            output,
+            is_error: true,
+        } = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "edits": [
+                    {"path": "a.txt", "old_str": "beta", "new_str": "BETA"},
+                    {"path": "b.txt", "old_str": "NON_EXISTENT", "new_str": "X"}
+                ]
+            }),
+            |_| panic!("local edit"),
+        )
+        else {
+            panic!("expected multi_edit validation refusal");
+        };
+        assert!(output.contains("Error editing b.txt"), "{output}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+            "ALPHA\nbeta\nALPHA\n",
+            "failed later edit must not leave earlier file mutated"
+        );
+
+        // 4. Multi-edit real atomic rollback when publishing the second file fails I/O.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = ws.path().join("z_readonly");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let locked_file = locked_dir.join("target.txt");
+            fs::write(&locked_file, "before_z\n").unwrap();
+            // `a.txt` sorts before `z_readonly/target.txt`, so `a.txt` publishes first,
+            // then `z_readonly/target.txt` fails temp-file creation and must roll back `a.txt`.
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let run = tool_edit_file(
+                ws.path(),
+                &mutex,
+                &json!({
+                    "atomic": true,
+                    "edits": [
+                        {"path": "a.txt", "old_str": "beta", "new_str": "SHOULD_ROLL_BACK"},
+                        {"path": "z_readonly/target.txt", "old_str": "before_z", "new_str": "after_z"}
+                    ]
+                }),
+                |_| panic!("local edit"),
+            );
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let ToolRun::Finished {
+                output,
+                is_error: true,
+            } = run
+            else {
+                panic!("expected atomic rollback error");
+            };
+            assert!(
+                output.contains("rolled back 1 previously written file(s)"),
+                "{output}"
+            );
+            assert_eq!(
+                fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+                "ALPHA\nbeta\nALPHA\n",
+                "a.txt must be rolled back to exact preimage"
+            );
+        }
+
+        // 5. Argument, binary, non-UTF8, and mixed-workspace URI refusals.
+        for (args, expected) in [
+            (json!({"edits": []}), "edits array must not be empty"),
+            (
+                json!({"path": "a.txt", "old_str": "", "new_str": "x"}),
+                "target must not be empty",
+            ),
+            (
+                json!({"path": "bin.dat", "old_str": "abc", "new_str": "xyz"}),
+                "refusing to edit binary file",
+            ),
+            (
+                json!({"path": "bad_utf8.txt", "old_str": "x", "new_str": "y"}),
+                "not valid UTF-8",
+            ),
+            (
+                json!({"path": "../outside.txt", "old_str": "x", "new_str": "y"}),
+                "escapes workspace root",
+            ),
+        ] {
+            let ToolRun::Finished {
+                output,
+                is_error: true,
+            } = tool_edit_file(ws.path(), &mutex, &args, |_| panic!("local edit"))
+            else {
+                panic!("expected error for {args}");
+            };
+            assert!(
+                output.contains(expected),
+                "expected {expected:?} in {output:?}"
+            );
+        }
+
+        let mixed = tool_edit_file(
+            ws.path(),
+            &mutex,
+            &json!({
+                "edits": [
+                    {"path": format!("{WORKSPACE_URI_PREFIX}ws/a.rs"), "old_str": "a", "new_str": "b"},
+                    {"path": "a.txt", "old_str": "beta", "new_str": "BETA"}
+                ]
+            }),
+            |_| panic!("mixed workspace edit must refuse before entry"),
+        );
+        assert_eq!(
+            mixed,
+            ToolRun::RefusedBeforeEntry {
+                reason: "Use one logical workspace file per edit call.".into()
+            }
+        );
+
+        let edit_paths = collect_edit_paths(
+            ws.path(),
+            &json!({
+                "edits": [
+                    {"path": "a.txt", "old_str": "beta", "new_str": "BETA"},
+                    {"path": "a.txt", "old_str": "ALPHA", "new_str": "alpha"},
+                    {"path": "b.txt", "old_str": "one", "new_str": "ONE"}
+                ]
+            }),
+        );
+        assert_eq!(edit_paths.len(), 2);
+    }
+
+    #[test]
+    fn delete_file_and_move_file_enforce_confinement_directory_and_overwrite_bounds() {
+        let ws = TempWorkspace::new("del-mv");
+        let mutex = FileEditMutex::new();
+        fs::create_dir_all(ws.path().join("dir_keep")).unwrap();
+        fs::write(ws.path().join("one.txt"), "first").unwrap();
+        fs::write(ws.path().join("two.txt"), "second").unwrap();
+
+        // delete_file refuses missing path, directory, missing file, and escape.
+        let (msg, err) = tool_delete_file(ws.path(), &mutex, &json!({}));
+        assert!(err && msg == "Error: delete_file requires path");
+        let (msg, err) = tool_delete_file(ws.path(), &mutex, &json!({"path": "dir_keep"}));
+        assert!(err && msg.contains("refusing to delete directory"), "{msg}");
+        let (msg, err) = tool_delete_file(ws.path(), &mutex, &json!({"path": "../escape.txt"}));
+        assert!(err && msg.contains("escapes workspace root"), "{msg}");
+        let (msg, err) = tool_delete_file(ws.path(), &mutex, &json!({"path": "missing.txt"}));
+        assert!(err && msg.contains("Error deleting missing.txt"), "{msg}");
+
+        // delete_file removes regular file cleanly.
+        let (msg, err) = tool_delete_file(ws.path(), &mutex, &json!({"path": "one.txt"}));
+        assert!(!err && msg == "deleted one.txt", "{msg}");
+        assert!(!ws.path().join("one.txt").exists());
+
+        // move_file guards missing args, missing source, escape, and overwrite=false.
+        let (msg, err) = tool_move_file(ws.path(), &mutex, &json!({"destination": "x.txt"}));
+        assert!(err && msg == "Error: move_file requires source");
+        let (msg, err) = tool_move_file(ws.path(), &mutex, &json!({"source": "two.txt"}));
+        assert!(err && msg == "Error: move_file requires destination");
+        let (msg, err) = tool_move_file(
+            ws.path(),
+            &mutex,
+            &json!({"source": "missing.txt", "destination": "dst.txt"}),
+        );
+        assert!(err && msg.contains("source does not exist"), "{msg}");
+        let (msg, err) = tool_move_file(
+            ws.path(),
+            &mutex,
+            &json!({"source": "two.txt", "destination": "../out.txt"}),
+        );
+        assert!(err && msg.contains("escapes workspace root"), "{msg}");
+
+        fs::write(ws.path().join("existing.txt"), "keep-me").unwrap();
+        let (msg, err) = tool_move_file(
+            ws.path(),
+            &mutex,
+            &json!({"source": "two.txt", "destination": "existing.txt", "overwrite": false}),
+        );
+        assert!(
+            err && msg.contains("destination already exists and overwrite is false"),
+            "{msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("two.txt")).unwrap(),
+            "second"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("existing.txt")).unwrap(),
+            "keep-me"
+        );
+
+        // move_file creates nested parent dirs and succeeds; overwrite=true replaces destination.
+        let (msg, err) = tool_move_file(
+            ws.path(),
+            &mutex,
+            &json!({"source": "two.txt", "destination": "deep/sub/moved.txt"}),
+        );
+        assert!(
+            !err && msg == "moved two.txt -> deep/sub/moved.txt",
+            "{msg}"
+        );
+        assert!(!ws.path().join("two.txt").exists());
+        assert_eq!(
+            fs::read_to_string(ws.path().join("deep/sub/moved.txt")).unwrap(),
+            "second"
+        );
+
+        let (msg, err) = tool_move_file(
+            ws.path(),
+            &mutex,
+            &json!({"source": "deep/sub/moved.txt", "destination": "existing.txt", "overwrite": true}),
+        );
+        assert!(
+            !err && msg == "moved deep/sub/moved.txt -> existing.txt",
+            "{msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("existing.txt")).unwrap(),
+            "second"
+        );
+    }
+
+    #[test]
+    fn apply_patch_supports_create_modify_crlf_anchor_disambiguation_delete_and_refusals() {
+        let ws = TempWorkspace::new("patch");
+        let mutex = FileEditMutex::new();
+        fs::write(
+            ws.path().join("dup.txt"),
+            "header\r\nitem\r\nsep1\r\nsep2\r\nsep3\r\nitem\r\nfooter\r\n",
+        )
+        .unwrap();
+        fs::write(ws.path().join("obsolete.txt"), "bye\n").unwrap();
+
+        // Multi-file patch: create `added.txt`, disambiguate second `item` in CRLF `dup.txt` via line anchor, delete `obsolete.txt`.
+        let patch = "\
+--- /dev/null
++++ b/added.txt
+@@ -0,0 +1,2 @@
++created-1
++created-2
+--- a/dup.txt
++++ b/dup.txt
+@@ -6,1 +6,1 @@
+-item
++item-two
+--- a/obsolete.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-bye
+";
+        let (msg, err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": patch}));
+        assert!(!err, "{msg}");
+        assert!(msg.contains("applied patch to 3 file(s)"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("added.txt")).unwrap(),
+            "created-1\ncreated-2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dup.txt")).unwrap(),
+            "header\r\nitem\r\nsep1\r\nsep2\r\nsep3\r\nitem-two\r\nfooter\r\n",
+            "CRLF line endings and anchored second occurrence must be preserved"
+        );
+        assert!(!ws.path().join("obsolete.txt").exists());
+
+        // Equidistant ambiguous hunk refuses without mutating earlier files in the same patch.
+        fs::write(ws.path().join("tie.txt"), "x\na\nb\nc\nx\n").unwrap();
+        let tied_patch = "\
+--- a/added.txt
++++ b/added.txt
+@@ -1,1 +1,1 @@
+-created-1
++SHOULD_NOT_APPLY
+--- a/tie.txt
++++ b/tie.txt
+@@ -3,1 +3,1 @@
+-x
++y
+";
+        let (msg, err) = tool_apply_patch(ws.path(), &mutex, &json!({"patch": tied_patch}));
+        assert!(err && msg.contains("ambiguous"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(ws.path().join("added.txt")).unwrap(),
+            "created-1\ncreated-2\n"
+        );
+
+        // Missing/empty/malformed/escape/binary patch refusals.
+        for (args, needle) in [
+            (json!({}), "requires patch"),
+            (json!({"patch": "   "}), "must not be empty"),
+            (
+                json!({"patch": "--- a/x.txt\nnot a plus header\n"}),
+                "expected +++ header",
+            ),
+            (json!({"patch": "no headers here"}), "found no file headers"),
+            (
+                json!({"patch": "--- /dev/null\n+++ b/../escape.txt\n@@ -0,0 +1,1 @@\n+x\n"}),
+                "escapes workspace root",
+            ),
+        ] {
+            let (out, is_err) = tool_apply_patch(ws.path(), &mutex, &args);
+            assert!(
+                is_err && out.contains(needle),
+                "expected {needle:?} in {out:?}"
+            );
+        }
+    }
+}

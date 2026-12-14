@@ -1728,6 +1728,10 @@ mod tests {
                 {"agent_id": "a1", "role": "researcher", "objective": "scan", "depends_on": ["missing"]}
             ]
         });
-        assert!(parse_subagent_roster(&bad_dep).is_err());
+        let bad_dep_err = parse_subagent_roster(&bad_dep).unwrap_err();
+        assert!(
+            bad_dep_err.contains("missing") || bad_dep_err.contains("depends_on"),
+            "expected missing dependency error, got: {bad_dep_err}"
+        );
     }
 }

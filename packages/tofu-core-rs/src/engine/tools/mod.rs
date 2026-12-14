@@ -2480,6 +2480,12 @@ impl ProductionToolPort {
                 "knowledge_list" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_knowledge_list(ctx, args, cancel)
                 }),
+                "orchestration_status" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_orchestration_status(ctx, args, cancel)
+                }),
+                "orchestration_run" => self.run_storage_tool(call, |ctx| {
+                    storage_tools::tool_orchestration_run(ctx, args, cancel)
+                }),
                 "update_search_settings" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_update_search_settings(
                         ctx,

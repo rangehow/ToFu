@@ -383,6 +383,12 @@
           <div id="timerPanelContent"><div class="timer-panel-empty" data-i18n="timer.empty">No timers. The AI can create one with timer_create during a task.</div></div>
         </div>
       </span>
+      <!-- One-click Public Tunnel & Mobile QR Connect launcher with live tunnel status dot. -->
+      <button type="button" class="topbar-tool-btn remote-access-topbar-btn" id="remoteAccessTopbarBtn" data-tofu-action="openRemoteAccess()" data-active="false" data-i18n-title="devicesPage.remote.title" data-i18n-aria-label="devicesPage.remote.title" title="公网穿透与手机扫码连接" aria-label="公网穿透与手机扫码连接">
+        <span class="remote-access-topbar-dot" aria-hidden="true"></span>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+        <span class="topbar-tool-label" data-remote-topbar-label data-i18n="devicesPage.hub.mobileConnectBtn">手机连接</span>
+      </button>
       <!-- Real-time network latency signal indicator (driven by push.js RTT probe).
            Kept in the topbar so the current connection quality is visible at a
            glance; it is not folded into a status menu. -->

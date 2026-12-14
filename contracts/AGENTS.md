@@ -83,6 +83,7 @@ Authority by surface:
 | `contracts/project_coordination_v1.schema.json` (+ `contracts/project_messages_v1.json`) | `frontend/src/api/project-coordination.generated.ts` |
 | `contracts/router_v1.schema.json` | `frontend/src/api/router.generated.ts` |
 | `contracts/project_dispatch_storage_v2.json` | `packages/tofu-db/src/generated_project_dispatch_storage.rs` |
+| `contracts/delivery_manifest_v1.schema.json` | `packages/tofu-contracts/src/generated_delivery_manifest.rs`, `frontend/src/api/delivery-manifest.generated.ts` |
 | `contracts/channels_v1.schema.json` | `frontend/src/api/channels.generated.ts` |
 | `contracts/artifact_review_v1.schema.json` | `frontend/src/api/artifact-review.generated.ts` |
 | `contracts/working_facts_v1.schema.json` | `frontend/src/api/working-facts.generated.ts` |

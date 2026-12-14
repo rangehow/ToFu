@@ -146,6 +146,14 @@ export function collectDefaultCommands(
       },
     },
     {
+      id: 'act-remote-access',
+      group: 'actions',
+      title: isZh ? '公网穿透与手机扫码连接' : 'Public Tunnel & Mobile QR Connect',
+      subtitle: isZh ? '开启加密 HTTPS 公网地址，生成手机免密登录二维码' : 'Start an encrypted HTTPS tunnel and generate a one-scan mobile login QR',
+      keywords: 'remote access tunnel cloudflare tailscale frp mobile phone qr scan public 公网 穿透 隧道 手机 扫码 二维码 连接',
+      run: () => invokeRuntimeAction('openRemoteAccess'),
+    },
+    {
       id: 'act-devices',
       group: 'actions',
       title: isZh ? '打开资源中心 (节点 / 算力 / Colab / 云盘)' : 'Open Resource Hub (Nodes, Compute, Colab, Drives)',

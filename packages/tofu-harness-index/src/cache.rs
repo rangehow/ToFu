@@ -39,8 +39,8 @@ use std::sync::{Arc, RwLock};
 use serde_json::Value;
 
 use crate::bm25::{
-    decode_posting, decode_u64_le, unique_query_terms, Bm25Index, CorpusStats, DocMetaHeader,
-    SearchFilter, SearchHit, BM25_B, BM25_K1,
+    decode_doc_meta_header, decode_posting, decode_u64_le, unique_query_terms, Bm25Index,
+    CorpusStats, SearchFilter, SearchHit, BM25_B, BM25_K1,
 };
 use crate::hybrid::{apply_temporal_boost, HybridHit, HybridIndex, HybridQuery};
 use crate::kv::KvRead;
@@ -260,7 +260,11 @@ impl HybridReadCache {
             hits.push(SearchHit {
                 doc_id: doc.doc_id.clone(),
                 score: hit.score,
-                matched_terms: hit.matched_terms,
+                matched_terms: materialize_cached_terms(
+                    &query_terms,
+                    hit.term_mask,
+                    hit.extra_terms,
+                ),
                 metadata: doc.metadata.clone(),
                 namespace: doc.namespace.clone(),
                 created_at_ms: doc.created_at_ms,
@@ -362,17 +366,15 @@ impl HybridReadCache {
         // enrichment + predicate filtering execute completely in memory with zero KV reads.
         let bm25_snap = snapshot.get_or_load_bm25(index.bm25(), kv)?;
 
-        // 1. BM25 retrieval leg.
-        let bm25_ranked = match text_query {
-            Some(text) => {
-                let query_terms = unique_query_terms(text);
-                if query_terms.is_empty() {
-                    Vec::new()
-                } else {
-                    bm25_snap.search_ranked_terms(&query_terms, &filter, candidate_limit)
-                }
-            }
+        // 1. BM25 retrieval leg (keeps compact term bitmasks until after RRF truncation).
+        let query_terms = match text_query {
+            Some(text) => unique_query_terms(text),
             None => Vec::new(),
+        };
+        let bm25_ranked = if query_terms.is_empty() {
+            Vec::new()
+        } else {
+            bm25_snap.search_ranked_terms(&query_terms, &filter, candidate_limit)
         };
 
         // 2. Vector retrieval leg.
@@ -425,7 +427,8 @@ impl HybridReadCache {
             vector_score: Option<f32>,
             vector_distance: Option<f32>,
             vector_rank: Option<usize>,
-            matched_terms: Vec<String>,
+            term_mask: u64,
+            extra_terms: Vec<usize>,
         }
 
         let mut merged: HashMap<MergeKey, Accumulator> =
@@ -442,7 +445,8 @@ impl HybridReadCache {
                     vector_score: None,
                     vector_distance: None,
                     vector_rank: None,
-                    matched_terms: bhit.matched_terms,
+                    term_mask: bhit.term_mask,
+                    extra_terms: bhit.extra_terms,
                 },
             );
         }
@@ -476,7 +480,8 @@ impl HybridReadCache {
                                 vector_score: Some(vhit.score),
                                 vector_distance: Some(vhit.distance),
                                 vector_rank: Some(rank),
-                                matched_terms: Vec::new(),
+                                term_mask: 0,
+                                extra_terms: Vec::new(),
                             },
                         );
                     }
@@ -547,7 +552,11 @@ impl HybridReadCache {
                 vector_score: acc.vector_score,
                 vector_distance: acc.vector_distance,
                 vector_rank: acc.vector_rank,
-                matched_terms: acc.matched_terms,
+                matched_terms: materialize_cached_terms(
+                    &query_terms,
+                    acc.term_mask,
+                    acc.extra_terms,
+                ),
                 namespace,
                 metadata,
                 created_at_ms,
@@ -725,7 +734,31 @@ struct TermEntry {
 struct Bm25RankedDoc {
     doc_idx: u32,
     score: f64,
-    matched_terms: Vec<String>,
+    term_mask: u64,
+    extra_terms: Vec<usize>,
+}
+
+fn materialize_cached_terms(
+    query_terms: &[String],
+    mut term_mask: u64,
+    extra_terms: Vec<usize>,
+) -> Vec<String> {
+    if !extra_terms.is_empty() {
+        return extra_terms
+            .into_iter()
+            .map(|idx| query_terms[idx].clone())
+            .collect();
+    }
+    if term_mask == 0 {
+        return Vec::new();
+    }
+    let mut matched = Vec::with_capacity(term_mask.count_ones() as usize);
+    while term_mask != 0 {
+        let idx = term_mask.trailing_zeros() as usize;
+        matched.push(query_terms[idx].clone());
+        term_mask &= term_mask - 1;
+    }
+    matched
 }
 
 #[derive(Debug)]
@@ -764,9 +797,7 @@ impl LoadedBm25 {
             let doc_id_bytes = &key[doc_prefix.len()..];
             let doc_id_key = std::str::from_utf8(doc_id_bytes)
                 .map_err(|e| IndexError::Codec(format!("non-UTF8 doc_id in doc key: {e}")))?;
-            let meta: DocMetaHeader = serde_json::from_slice(val).map_err(|e| {
-                IndexError::Codec(format!("failed to decode DocMeta for '{doc_id_key}': {e}"))
-            })?;
+            let meta = decode_doc_meta_header(doc_id_key, val)?;
             docs.push(LoadedDoc {
                 doc_id: meta.doc_id,
                 token_len: meta.token_len,
@@ -987,13 +1018,17 @@ impl LoadedBm25 {
             }
             scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-            let term_str = &query_terms[term_idx];
             return scored
                 .into_iter()
                 .map(|(score, doc_idx)| Bm25RankedDoc {
                     doc_idx,
                     score,
-                    matched_terms: vec![term_str.clone()],
+                    term_mask: if term_idx < 64 { 1u64 << term_idx } else { 0 },
+                    extra_terms: if term_idx < 64 {
+                        Vec::new()
+                    } else {
+                        vec![term_idx]
+                    },
                 })
                 .collect();
         }
@@ -1102,19 +1137,11 @@ impl LoadedBm25 {
 
             return accums
                 .into_iter()
-                .map(|acc| {
-                    let mut mask = acc.term_mask;
-                    let mut matched_terms = Vec::with_capacity(mask.count_ones() as usize);
-                    while mask != 0 {
-                        let idx = mask.trailing_zeros() as usize;
-                        matched_terms.push(query_terms[idx].clone());
-                        mask &= mask - 1;
-                    }
-                    Bm25RankedDoc {
-                        doc_idx: acc.doc_idx,
-                        score: acc.score,
-                        matched_terms,
-                    }
+                .map(|acc| Bm25RankedDoc {
+                    doc_idx: acc.doc_idx,
+                    score: acc.score,
+                    term_mask: acc.term_mask,
+                    extra_terms: Vec::new(),
                 })
                 .collect();
         }
@@ -1186,11 +1213,8 @@ impl LoadedBm25 {
             .map(|acc| Bm25RankedDoc {
                 doc_idx: acc.doc_idx,
                 score: acc.score,
-                matched_terms: acc
-                    .term_indices
-                    .into_iter()
-                    .map(|idx| query_terms[idx].clone())
-                    .collect(),
+                term_mask: 0,
+                extra_terms: acc.term_indices,
             })
             .collect()
     }

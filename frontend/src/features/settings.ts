@@ -40,6 +40,7 @@ import './settings/site-packs';
 import './settings/search-gateway';
 import './settings/browser-access';
 import './settings/devices-defaults';
+import './settings/network-remote-access';
 import './settings/speech';
 import './settings/catpaw-settings';
 import './settings/kimi-code-login';

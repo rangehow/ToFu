@@ -26,12 +26,32 @@ const chunkBody = `/* entry chunk */\nconst pad = "${'x'.repeat(4096)}";\nexport
 const manifestBody = `${JSON.stringify({
   'frontend/src/main.ts': { file: 'assets/main-new.js', isEntry: true, css: ['assets/main-new.css'] },
 }, null, 2)}\n`;
+// Matches Vite Round-2 dynamic startup split (frontend/src/main.ts -> ~794-byte
+// bootstrap entry chunk dynamically importing the application chunk).
+const splitEntryBody = `import{_ as i}from"./preload-helper.js";Promise.all([i(()=>import("./application.js").then(t=>t.a))]).then(([,t])=>t.startApplication());\n`;
+const splitAppBody = `/* application chunk */\nexport const a = { startApplication() { return "${'a'.repeat(4096)}"; } };\n`;
+const splitPreloadBody = `export const _ = (fn) => fn();\n`;
+const splitManifestBody = `${JSON.stringify({
+  'frontend/src/main.ts': {
+    file: 'assets/main-new.js',
+    isEntry: true,
+    imports: ['_preload-helper.js'],
+    dynamicImports: ['_application.js'],
+    css: ['assets/main-new.css'],
+  },
+  '_preload-helper.js': { file: 'assets/preload-helper.js' },
+  '_application.js': { file: 'assets/application.js', isDynamicEntry: true },
+}, null, 2)}\n`;
 
 const stub = String.raw`
 const http = require('node:http');
 const mode = process.argv[1];
 const chunk = ${JSON.stringify(chunkBody)};
 const manifest = ${JSON.stringify(manifestBody)};
+const splitEntry = ${JSON.stringify(splitEntryBody)};
+const splitApp = ${JSON.stringify(splitAppBody)};
+const splitPreload = ${JSON.stringify(splitPreloadBody)};
+const splitManifest = ${JSON.stringify(splitManifestBody)};
 const routes = {
   '/api/health': '{"ok":true}',
   '/api/ready': '{"ok":true,"ready":true,"checks":{"shell":{"ok":true}}}',
@@ -49,11 +69,20 @@ function frontend(url) {
   }
   if (url === '/static/vite/manifest.json') {
     if (mode === 'no-manifest') return { status: 404, body: '{"code":"not_found"}' };
+    if (mode === 'split-entry' || mode === 'split-entry-missing-dynamic') return { body: splitManifest };
     return { body: manifest };
   }
   if (url === '/static/vite/assets/main-new.css') return { body: 'body{margin:0}\n' };
+  if (url === '/static/vite/assets/preload-helper.js') {
+    return { body: splitPreload };
+  }
+  if (url === '/static/vite/assets/application.js') {
+    if (mode === 'split-entry-missing-dynamic') return { status: 404, body: '{"code":"not_found"}' };
+    return { body: splitApp };
+  }
   if (url === '/static/vite/assets/main-new.js' || url === '/static/vite/assets/main-OLD.js') {
     if (mode === 'thin-entry') return { body: 'const x = 1;\n' };
+    if (mode === 'split-entry' || mode === 'split-entry-missing-dynamic') return { body: splitEntry };
     if (mode === 'html-entry') return { body: '<!doctype html><h1>' + 'nope'.repeat(400) + '</h1>' };
     if (mode === 'chunk-404') return { status: 404, body: '{"code":"not_found"}' };
     return { body: chunk };
@@ -189,6 +218,19 @@ test('rejects an entry chunk too small to be a chunk', async () => {
   const result = await runCase('thin-entry');
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stdout, /bytes \(the manifest entry chunk/);
+});
+
+test('passes a code-split entry bootstrap chunk whose manifest imports serve real JS', async () => {
+  const result = await runCase('split-entry');
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /smoke gate passed/);
+  assert.match(result.stdout, /frontend-bundle/);
+});
+
+test('rejects a code-split entry chunk whose manifest dynamicImport is 404', async () => {
+  const result = await runCase('split-entry-missing-dynamic');
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /application\.js -> HTTP 404/);
 });
 
 test('rejects an entry chunk that is really an HTML page', async () => {

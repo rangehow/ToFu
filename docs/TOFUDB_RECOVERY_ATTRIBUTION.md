@@ -391,6 +391,64 @@ a clean close restages carried payloads from WAL copies with no catalog
 reads. Production-shape timing (the 19–29 s catalog pass) is not re-claimed
 here; the bound is structural (open count independent of catalog size).
 
+### Witnessed multi-block segment reopen, zero-copy WAL scan, and sorted history lookup (2026-12-13)
+
+**Problem:** `prepare_witnessed_carried_recovery` marks `CarriedRecoveryLookup`
+with `complete = false, witnessed = true` (because the packed catalog scan was
+skipped). In `BlockStore::restore_carried_with_lookup`, the branch
+`} else if !lookup.complete {` fell through to `restore_carried` even when
+`lookup.witnessed` was true. Single-block segment fixtures hid the bug because
+`first_block_id == last_block_id` skipped every segment by range check; on
+multi-block segments spanning the cryptographic ID space, every carried WAL
+block probed ~99% of catalogued segments ($O(C \times S)$ index reads, CRC32C,
+BLAKE3, and bloom builds — 3,964 index reads and 57.1 MiB read on a 20-segment
+× 300-block + 200-carried-block fixture with zero open-segment cache). Three
+adjacent recovery costs also scaled with WAL size: `Phase::RecoveryIds` decoded
+and cloned `inline_payload` into a temporary `Vec<u8>` just to collect block
+IDs; `Phase::PayloadReplay` copied every carried payload out of the WAL buffer
+into owned `Vec<u8>` allocations; and witnessed opens still passed
+identifier-only references (skipped during replay) into
+`prepare_history_recovery_until`, where `RoutingRoot::prepare_lookup` binary
+searched each page from index 0 per ID.
+
+**Decision:**
+1. Guard the conservative packed-catalog fallback in
+   `BlockStore::restore_carried_with_lookup` (`block.rs`) with
+   `!lookup.complete && !lookup.witnessed`, so witnessed carried WAL blocks go
+   directly to `restore_loose_with_id` with zero segment opens, and pass the
+   already-computed `BlockId` in the non-witnessed fallback to avoid a second
+   BLAKE3 hash and history probe.
+2. Add zero-copy `TransactionEnvelope::visit_recovery_ids` and
+   `TransactionEnvelope::decode_with_carried_ranges` (`transaction.rs`), used
+   by `Phase::RecoveryIds` and `Phase::PayloadReplay` (`engine.rs`) so recovery
+   validates framing and borrows carried `&[u8]` slices directly from WAL
+   records without temporary payload heap clones.
+3. On witnessed reopen, pass only roots and carried block IDs to
+   `prepare_history_recovery_for_ids_until` (handling witnessed identifier-only
+   refs via `stage_pending_loose_sync` without unbatched cold routing page
+   reads), store `RecoveryLookup` in a sorted `Vec` instead of `BTreeMap`, and
+   advance a galloping lower-bound cursor across sorted IDs in
+   `RoutingRoot::prepare_lookup` (`history_payload.rs`).
+
+**Alternatives considered:** (a) Marking witnessed lookups `complete = true` —
+rejected because `complete` asserts the catalog was scanned and absent IDs are
+proven missing, whereas `witnessed` proves presence only for committed
+references and preserves restaging for carried WAL copies. (b) Enlarging the
+open-segment cache — rejected under Design Principle 5 (masks $O(C \times S)$
+only until catalog size exceeds cache).
+
+**Verification & `--release` measurement:**
+`engine::recovery_witness_tests::witnessed_reopen_with_multi_block_segments_and_carried_wal_blocks_opens_zero_segments`
+asserts `index_reads == 0` and `vfs_opens <= 12` on a 20-segment × 300-block +
+200-carried-block fixture. On the same fixture (`bench_p3_witnessed_reopen_multi_block_segments`,
+`--release`):
+- Zero open-segment cache (`TOFU_DB_PAYLOAD_SEGMENT_CACHE_BYTES=0`): reopen
+  **76.11 ms → 0.99 ms (77.1× faster)**, `index_reads` **3,964 → 0**,
+  `index_bytes` **57,081,600 B → 0 B**, `vfs_opens` **27 → 7**.
+- Default open-segment cache: reopen **1.88 ms → 0.69 ms (2.73× faster)**,
+  `index_reads` **20 → 0**, `index_bytes` **288,000 B → 0 B**, `vfs_opens`
+  **27 → 7**.
+
 ## Fixed-image comparison boundary
 
 A recovery fixture is copied only after SIGKILL has been joined. Its exact file

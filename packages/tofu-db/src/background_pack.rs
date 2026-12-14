@@ -865,25 +865,17 @@ fn pack_once(shared: &Arc<Shared>) -> PackOutcome {
     }) else {
         return PackOutcome::Idle;
     };
-    let built =
-        catch_unwind(AssertUnwindSafe(|| {
-            let segment = shared.blocks.payload_segment_store()?.create(
-                segment_id,
-                ids.clone(),
-                |block_id| shared.blocks.get(block_id),
-            )?;
-            let reference = PayloadSegmentReference::new(
-                segment.metadata(),
-                segment.first_block_id(),
-                segment.last_block_id(),
-            )?;
-            shared.blocks.verify_payload_segment(&reference)?;
-            // The packed filter must know these IDs before any publication can
-            // retire their staged copies; otherwise a post-retirement read would
-            // skip the segment scan and report NotFound.
-            shared.blocks.note_packed(&ids)?;
-            Ok::<PayloadSegmentReference, io::Error>(reference)
-        }));
+    let built = catch_unwind(AssertUnwindSafe(|| {
+        let (reference, segment) = shared.blocks.payload_segment_store()?.create_verified(
+            segment_id,
+            ids,
+            |block_id| shared.blocks.get_shared(block_id),
+        )?;
+        shared
+            .blocks
+            .install_verified_payload_segment(&reference, segment)?;
+        Ok::<PayloadSegmentReference, io::Error>(reference)
+    }));
     match built {
         Ok(Ok(reference)) => {
             let payload_bytes = reference.payload_bytes;

@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use uuid::Uuid;
@@ -332,11 +332,18 @@ struct VerifiedSegmentMembership {
     filter: SegmentMembershipFilter,
 }
 
+struct CachedSegment {
+    segment: Arc<PayloadSegment>,
+    bytes: usize,
+    generation: u64,
+    referenced: AtomicBool,
+}
+
 struct OpenSegmentCache {
-    entries: HashMap<Uuid, (Arc<PayloadSegment>, u64)>,
-    lru: VecDeque<(Uuid, u64)>,
+    entries: HashMap<Uuid, CachedSegment>,
+    clock: VecDeque<(Uuid, u64)>,
+    next_generation: u64,
     resident_bytes: usize,
-    tick: u64,
     budget_bytes: usize,
     // Negative witnesses outlive full-index eviction and cover the whole
     // installed catalog: every packed segment spans the content-ID space, so
@@ -352,9 +359,9 @@ impl OpenSegmentCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            lru: VecDeque::new(),
+            clock: VecDeque::new(),
+            next_generation: 0,
             resident_bytes: 0,
-            tick: 0,
             budget_bytes: open_segment_cache_bytes(),
             memberships: HashMap::new(),
             membership_order: VecDeque::new(),
@@ -433,36 +440,20 @@ impl OpenSegmentCache {
             + segment.membership_filter.allocated_bytes()
     }
 
-    fn note_recency(&mut self, segment_id: Uuid, tick: u64) {
-        // Compact before pushing, so VecDeque never allocates beyond the
-        // declared record bound. Current ticks preserve exact LRU order.
-        if self.lru.len() >= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS {
-            self.lru.retain(|(id, previous_tick)| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|(_, current_tick)| current_tick == previous_tick)
-            });
-        }
-        self.lru.push_back((segment_id, tick));
-    }
-
     /// A resident verified index without refreshing its recency: one
     /// whole-store pass must not reorder the read path's working set.
     fn peek(&self, segment_id: Uuid) -> Option<Arc<PayloadSegment>> {
         self.entries
             .get(&segment_id)
-            .map(|(segment, _)| Arc::clone(segment))
+            .map(|entry| Arc::clone(&entry.segment))
     }
 
-    fn get(&mut self, segment_id: Uuid) -> Option<Arc<PayloadSegment>> {
-        let (segment, _) = self.entries.get(&segment_id)?;
-        let segment = Arc::clone(segment);
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.entries
-            .insert(segment_id, (Arc::clone(&segment), tick));
-        self.note_recency(segment_id, tick);
-        Some(segment)
+    fn get(&self, segment_id: Uuid) -> Option<Arc<PayloadSegment>> {
+        let entry = self.entries.get(&segment_id)?;
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(Arc::clone(&entry.segment))
     }
 
     fn insert(&mut self, segment: Arc<PayloadSegment>) {
@@ -472,16 +463,37 @@ impl OpenSegmentCache {
         if bytes > self.budget_bytes {
             return;
         }
-        if let Some((existing, _)) = self.entries.remove(&segment_id) {
-            self.resident_bytes -= Self::entry_bytes(&existing);
+        if let Some(existing) = self.entries.get_mut(&segment_id) {
+            self.resident_bytes -= existing.bytes;
+            existing.segment = segment;
+            existing.bytes = bytes;
+            existing.referenced.store(true, Ordering::Relaxed);
+            self.resident_bytes += bytes;
+        } else {
+            while !self.entries.is_empty()
+                && (self.resident_bytes.saturating_add(bytes) > self.budget_bytes
+                    || self.entries.len() >= OPEN_SEGMENT_CACHE_MAX_SEGMENTS)
+            {
+                if !self.evict_one() {
+                    break;
+                }
+            }
+            let generation = self.next_generation;
+            self.next_generation = self.next_generation.wrapping_add(1);
+            self.resident_bytes += bytes;
+            #[cfg(test)]
+            read_path_counters::note_index_admission();
+            self.entries.insert(
+                segment_id,
+                CachedSegment {
+                    segment,
+                    bytes,
+                    generation,
+                    referenced: AtomicBool::new(false),
+                },
+            );
+            self.clock.push_back((segment_id, generation));
         }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.resident_bytes += bytes;
-        #[cfg(test)]
-        read_path_counters::note_index_admission();
-        self.entries.insert(segment_id, (segment, tick));
-        self.note_recency(segment_id, tick);
         self.evict_to_budget();
     }
 
@@ -490,27 +502,46 @@ impl OpenSegmentCache {
             self.membership_bytes -= old.filter.allocated_bytes();
             self.membership_order.retain(|id| *id != segment_id);
         }
-        if let Some((segment, _)) = self.entries.remove(&segment_id) {
-            self.resident_bytes -= Self::entry_bytes(&segment);
+        if let Some(removed) = self.entries.remove(&segment_id) {
+            self.resident_bytes -= removed.bytes;
+            if self.entries.is_empty() {
+                self.clock.clear();
+            } else if self.clock.len() > self.entries.len().saturating_mul(2) {
+                let entries = &self.entries;
+                self.clock.retain(|(id, generation)| {
+                    entries
+                        .get(id)
+                        .is_some_and(|entry| entry.generation == *generation)
+                });
+            }
         }
     }
 
-    fn evict_to_budget(&mut self) {
-        while self.resident_bytes > self.budget_bytes
-            || self.entries.len() > OPEN_SEGMENT_CACHE_MAX_SEGMENTS
-        {
-            let Some((candidate, candidate_tick)) = self.lru.pop_front() else {
-                break;
+    fn evict_one(&mut self) -> bool {
+        while let Some((candidate, generation)) = self.clock.pop_front() {
+            let Some(entry) = self
+                .entries
+                .get(&candidate)
+                .filter(|entry| entry.generation == generation)
+            else {
+                continue;
             };
-            match self.entries.get(&candidate) {
-                Some((_, tick)) if *tick == candidate_tick => {
-                    if let Some((segment, _)) = self.entries.remove(&candidate) {
-                        self.resident_bytes -= Self::entry_bytes(&segment);
-                    }
-                }
-                _ => continue,
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.clock.push_back((candidate, generation));
+            } else if let Some(removed) = self.entries.remove(&candidate) {
+                self.resident_bytes -= removed.bytes;
+                return true;
             }
         }
+        false
+    }
+
+    fn evict_to_budget(&mut self) {
+        while (self.resident_bytes > self.budget_bytes
+            || self.entries.len() > OPEN_SEGMENT_CACHE_MAX_SEGMENTS)
+            && self.evict_one()
+        {}
     }
 }
 
@@ -1085,14 +1116,16 @@ impl PayloadSegmentStore {
         drop(released);
     }
 
-    pub fn create<F>(
+    pub fn create<B, F>(
         &self,
         segment_id: Uuid,
         mut block_ids: Vec<BlockId>,
         mut read_payload: F,
     ) -> io::Result<PayloadSegment>
     where
-        F: FnMut(BlockId) -> io::Result<Vec<u8>>,
+        B: std::ops::Deref,
+        B::Target: AsRef<[u8]>,
+        F: FnMut(BlockId) -> io::Result<B>,
     {
         if block_ids.is_empty() || block_ids.len() > MAX_SEGMENT_BLOCKS {
             return Err(io::Error::new(
@@ -1139,15 +1172,18 @@ impl PayloadSegmentStore {
             let mut write_offset = HEADER_BYTES as u64;
             for block_id in block_ids {
                 let payload = read_payload(block_id)?;
-                if payload.len() > MAX_BLOCK_BYTES || BlockId::for_payload(&payload) != block_id {
+                let raw_slice: &[u8] = (*payload).as_ref();
+                if raw_slice.len() > MAX_BLOCK_BYTES || BlockId::for_payload(raw_slice) != block_id
+                {
                     return Err(invalid_data("payload segment source block is invalid"));
                 }
-                let (stored_bytes, compressed) = match maybe_compress_segment_entry(&payload) {
+                let compressed_buf = maybe_compress_segment_entry(raw_slice);
+                let (stored_bytes, compressed): (&[u8], bool) = match &compressed_buf {
                     Some(compressed) => {
                         any_compressed = true;
-                        (compressed, true)
+                        (compressed.as_slice(), true)
                     }
-                    None => (payload, false),
+                    None => (raw_slice, false),
                 };
                 let stored_len = stored_bytes.len() as u64;
                 payload_bytes = payload_bytes.checked_add(stored_len).ok_or_else(|| {
@@ -1167,13 +1203,13 @@ impl PayloadSegmentStore {
                         write_buffer.clear();
                     }
                     if stored_bytes.len() > SEGMENT_WRITE_BUFFER_BYTES {
-                        file.write_all_at(write_offset, &stored_bytes)?;
+                        file.write_all_at(write_offset, stored_bytes)?;
                         write_offset += stored_len;
                     } else {
-                        write_buffer.extend_from_slice(&stored_bytes);
+                        write_buffer.extend_from_slice(stored_bytes);
                     }
                 } else {
-                    write_buffer.extend_from_slice(&stored_bytes);
+                    write_buffer.extend_from_slice(stored_bytes);
                 }
                 let encoded_len =
                     (stored_bytes.len() as u32) | if compressed { COMPRESSED_LEN_FLAG } else { 0 };
@@ -1181,7 +1217,7 @@ impl PayloadSegmentStore {
                     block_id,
                     payload_offset,
                     payload_len: encoded_len,
-                    payload_crc32c: crc32c::crc32c(&stored_bytes),
+                    payload_crc32c: crc32c::crc32c(stored_bytes),
                 });
             }
 
@@ -1211,6 +1247,32 @@ impl PayloadSegmentStore {
         }
         write_result?;
         self.open_segment(segment_id)
+    }
+
+    /// Creates a segment and returns both its manifest reference and the
+    /// post-fsync read-back verified segment handle so callers can install it
+    /// directly without re-opening and re-verifying the index a second time.
+    pub(crate) fn create_verified<B, F>(
+        &self,
+        segment_id: Uuid,
+        block_ids: Vec<BlockId>,
+        read_payload: F,
+    ) -> io::Result<(
+        crate::payload_manifest::PayloadSegmentReference,
+        Arc<PayloadSegment>,
+    )>
+    where
+        B: std::ops::Deref,
+        B::Target: AsRef<[u8]>,
+        F: FnMut(BlockId) -> io::Result<B>,
+    {
+        let segment = self.create(segment_id, block_ids, read_payload)?;
+        let reference = crate::payload_manifest::PayloadSegmentReference::new(
+            segment.metadata(),
+            segment.first_block_id(),
+            segment.last_block_id(),
+        )?;
+        Ok((reference, Arc::new(segment)))
     }
 
     /// Verifying open for GC admission, compaction, packing and integrity
@@ -1431,7 +1493,7 @@ impl PayloadSegmentStore {
     pub fn open_segment_cached(&self, segment_id: Uuid) -> io::Result<Arc<PayloadSegment>> {
         if let Some(segment) = self
             .open_cache
-            .write()
+            .read()
             .map_err(|_| io::Error::other("open segment cache lock was poisoned"))?
             .get(segment_id)
         {
@@ -3112,11 +3174,11 @@ mod tests {
         let cache = store.open_cache.read().unwrap();
         assert_eq!(cache.entries.len(), 1);
         assert!(
-            cache.lru.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS,
+            cache.clock.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS,
             "{} recency records retained for one cached segment",
-            cache.lru.len()
+            cache.clock.len()
         );
-        assert!(cache.lru.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
+        assert!(cache.clock.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
     }
 
     #[test]
@@ -3602,8 +3664,8 @@ mod tests {
         assert!(cache.get(hot).is_some());
         assert!(cache.get(Uuid::from_u128(3)).is_some());
         assert_eq!(cache.entries.len(), OPEN_SEGMENT_CACHE_MAX_SEGMENTS);
-        assert!(cache.lru.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
-        assert!(cache.lru.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
+        assert!(cache.clock.len() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
+        assert!(cache.clock.capacity() <= MAX_PAYLOAD_SEGMENT_CACHE_RECENCY_RECORDS);
         cache.remove(hot);
         assert!(cache.get(hot).is_none());
     }

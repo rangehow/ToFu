@@ -602,6 +602,7 @@
     _liveGit = null;
     _liveTodos = [];
     _scheduleCtxPatch();
+    runtimeScope.syncConversationDock?.();
   }
 
   /* Ingest a project status payload's git fields into the live branch
@@ -801,6 +802,7 @@
         }
       }
     } catch (_e) { /* best-effort reconcile; settled rails already correct */ }
+    runtimeScope.syncConversationDock?.();
   }
 
   function _scheduleCtxPatch() {
@@ -820,6 +822,7 @@
   runtimeScope.applyProjectGitState = applyProjectGitState;
   runtimeScope.updateTurnCtxTodos = updateTurnCtxTodos;
   runtimeScope.activateTurnCtxConversation = activateTurnCtxConversation;
+  runtimeScope.readLiveTurnCtxTodos = () => _liveTodos.slice();
 
   /* Browser lifecycle: clicks (delegated), one boot pass, and the resize /
    * mutation observers (re)bound by every pass for layout changes. Scrolling

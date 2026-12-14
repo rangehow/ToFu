@@ -102,8 +102,19 @@ fn revision_preflight_accepts_native_checkout_and_refuses_dirty_bytes() {
         serde_json::json!({"head": head.trim(), "ancestor": head.trim(), "tree": tree.trim()})
     );
 
-    assert!(lv_check_revision_prep_rust(top, "nonexistent-base", Some(head.trim()), &env).is_err());
-    assert!(lv_check_revision_prep_rust(top, "HEAD", Some("another-revision"), &env).is_err());
+    let missing_base =
+        lv_check_revision_prep_rust(top, "nonexistent-base", Some(head.trim()), &env)
+            .expect_err("nonexistent base ref must fail");
+    assert_eq!(
+        missing_base,
+        ProjectError::Value("invalid comparison base: nonexistent-base".into())
+    );
+    let wrong_head = lv_check_revision_prep_rust(top, "HEAD", Some("another-revision"), &env)
+        .expect_err("mismatched expected head must fail");
+    assert_eq!(
+        wrong_head,
+        ProjectError::Value("the candidate revision differs from the CI scope receipt".into())
+    );
     fs::write(root.join("Cargo.toml"), b"[workspace]\nmembers = []\n").unwrap();
     let dirty = lv_check_revision_prep_rust(top, "HEAD", Some(head.trim()), &env).unwrap_err();
     assert!(dirty.to_string().contains("clean committed checkout"));
@@ -153,7 +164,18 @@ fn preview_and_apply_preserve_files_and_record_only_the_declared_baseline() {
     let outside = fixture.0.join("other-manifest.json");
     fs::rename(&manifest, &outside).unwrap();
     std::os::unix::fs::symlink(&outside, &manifest).unwrap();
-    assert!(managed_references(&root).is_err());
+    let symlink_err = match managed_references(&root) {
+        Ok(_) => panic!("symlinked managed manifest must be refused"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            symlink_err,
+            ProjectError::Runtime(ref msg)
+                if msg.contains("managed reference policy") && msg.contains("symbolic links")
+        ),
+        "unexpected error for symlinked manifest: {symlink_err:?}"
+    );
 }
 
 #[test]

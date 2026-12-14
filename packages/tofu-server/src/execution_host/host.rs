@@ -10,13 +10,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_core_rs::engine::ports::EventSink;
 use tofu_core_rs::engine::steer::{SteerCommand, MAX_COMMAND_ID_CHARS, MAX_STEER_TEXT_CHARS};
+use tofu_front_host::routes::execution::{
+    MAX_HUMAN_GATE_REQUEST_ID_LENGTH, MAX_HUMAN_GATE_RESPONSE_LENGTH,
+};
 
-use crate::execution_host::engine::{ControlEventSink, NullEventSink, SessionLauncher, TeeSink};
+use crate::execution_host::engine::{
+    ActiveTurnRegistry, ControlEventSink, NullEventSink, PendingHumanGateRegistry, SessionLauncher,
+    TaskEnvelopeEventSink, TeeSink,
+};
 use crate::execution_host::error::{HostError, OWNER};
 use crate::execution_host::ops::{
     AbortReceipt, AbortRequest, BackgroundCommandRequest, EventRequest, ExecutionHostPort,
@@ -32,6 +38,9 @@ struct ActiveTask {
     owner_user_id: u64,
     conversation_id: String,
     attempt_id: String,
+    kind: String,
+    meta_extra: Map<String, Value>,
+    created_at_ms: u64,
     registered_at: SystemTime,
     control: Arc<TaskControl>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -41,6 +50,10 @@ struct SettledTask {
     owner_user_id: u64,
     conversation_id: String,
     attempt_id: String,
+    kind: String,
+    meta_extra: Map<String, Value>,
+    created_at_ms: u64,
+    finished_at_ms: u64,
     status: TaskStatus,
     report: SessionReport,
     last_activity_at_ms: u64,
@@ -158,6 +171,8 @@ type SettlementObserver = dyn Fn(&StartRequest, &SessionReport) + Send + Sync;
 struct HostInner {
     launcher: Arc<dyn SessionLauncher>,
     settlement: OnceLock<Arc<SettlementObserver>>,
+    commands: OnceLock<Arc<ActiveTurnRegistry>>,
+    human_gates: OnceLock<Arc<PendingHumanGateRegistry>>,
     sink: Arc<dyn EventSink>,
     admission: Mutex<()>,
     active: Mutex<TaskTable<ActiveTask>>,
@@ -253,6 +268,8 @@ impl NativeExecutionHost {
             inner: Arc::new(HostInner {
                 launcher,
                 settlement: OnceLock::new(),
+                commands: OnceLock::new(),
+                human_gates: OnceLock::new(),
                 sink,
                 admission: Mutex::new(()),
                 active: Mutex::new(TaskTable::new()),
@@ -261,6 +278,36 @@ impl NativeExecutionHost {
                 compact_settled_reports: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Attach the live command registry used to resolve `background_command`,
+    /// `tool_result`, and `stdin-response` operations.
+    pub fn with_command_registry(self, commands: Arc<ActiveTurnRegistry>) -> Self {
+        let _ = self.inner.commands.set(commands);
+        self
+    }
+
+    /// Attach the pending human-gate registry used to resolve `human-response`
+    /// events.
+    pub fn with_human_gates(self, human_gates: Arc<PendingHumanGateRegistry>) -> Self {
+        let _ = self.inner.human_gates.set(human_gates);
+        self
+    }
+
+    /// Look up `(owner_user_id, conversation_id)` for a tracked live or settled
+    /// task id. Used by the shared `PushHubEventSink` when an engine event
+    /// carries `taskId` without repeating the owner id.
+    pub fn task_scope(&self, task_id: &str) -> Option<(u64, String)> {
+        {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = active.get(task_id) {
+                return Some((entry.owner_user_id, entry.conversation_id.clone()));
+            }
+        }
+        let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        settled
+            .get(task_id)
+            .map(|entry| (entry.owner_user_id, entry.conversation_id.clone()))
     }
 
     /// Strip heavy `content` and `tools` payloads from retained in-memory
@@ -339,17 +386,20 @@ impl NativeExecutionHost {
                 let Some(entry) = active.get(task_id) else {
                     continue;
                 };
+                let mut meta = Map::new();
+                meta.insert("conversation_id".to_owned(), json!(entry.conversation_id));
+                meta.insert("attempt_id".to_owned(), json!(entry.attempt_id));
+                for (k, v) in &entry.meta_extra {
+                    meta.insert(k.clone(), v.clone());
+                }
                 rows.push(json!({
                     "id": task_id,
                     "task_id": task_id,
-                    "kind": "native-turn",
+                    "kind": entry.kind,
                     "status": entry.control.status().as_str(),
-                    "created_at": 0,
+                    "created_at": entry.created_at_ms,
                     "finished_at": Value::Null,
-                    "meta": {
-                        "conversation_id": entry.conversation_id,
-                        "attempt_id": entry.attempt_id,
-                    },
+                    "meta": Value::Object(meta),
                 }));
             }
         }
@@ -359,19 +409,22 @@ impl NativeExecutionHost {
                 let Some(entry) = settled.get(task_id) else {
                     continue;
                 };
+                let mut meta = Map::new();
+                meta.insert("conversation_id".to_owned(), json!(entry.conversation_id));
+                meta.insert("attempt_id".to_owned(), json!(entry.attempt_id));
+                meta.insert("terminal".to_owned(), json!(entry.report.terminal));
+                meta.insert("requests".to_owned(), json!(entry.report.requests));
+                for (k, v) in &entry.meta_extra {
+                    meta.insert(k.clone(), v.clone());
+                }
                 rows.push(json!({
                     "id": task_id,
                     "task_id": task_id,
-                    "kind": "native-turn",
+                    "kind": entry.kind,
                     "status": entry.status.as_str(),
-                    "created_at": 0,
-                    "finished_at": Value::Null,
-                    "meta": {
-                        "conversation_id": entry.conversation_id,
-                        "attempt_id": entry.attempt_id,
-                        "terminal": entry.report.terminal,
-                        "requests": entry.report.requests,
-                    },
+                    "created_at": entry.created_at_ms,
+                    "finished_at": entry.finished_at_ms,
+                    "meta": Value::Object(meta),
                 }));
             }
         }
@@ -597,8 +650,16 @@ impl ExecutionHostPort for NativeExecutionHost {
         let cancel = control.cancel_token();
         let sink = Arc::new(TeeSink::new(vec![
             Arc::new(ControlEventSink::new(Arc::clone(&control))),
-            Arc::clone(&self.inner.sink),
+            Arc::new(TaskEnvelopeEventSink::new(
+                Arc::clone(&self.inner.sink),
+                key.clone(),
+                request.identity.conversation_id.clone(),
+                attempt_id.clone(),
+            )),
         ]));
+        let task_kind = task_kind_from_context(&request.context);
+        let meta_extra = task_meta_from_context(&request.context);
+        let created_at_ms = now_unix_ms();
         {
             let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
             active.insert(
@@ -607,6 +668,9 @@ impl ExecutionHostPort for NativeExecutionHost {
                     owner_user_id,
                     conversation_id: request.identity.conversation_id.clone(),
                     attempt_id: attempt_id.clone(),
+                    kind: task_kind.clone(),
+                    meta_extra: meta_extra.clone(),
+                    created_at_ms,
                     registered_at: SystemTime::now(),
                     control: Arc::clone(&control),
                     join: None,
@@ -622,6 +686,9 @@ impl ExecutionHostPort for NativeExecutionHost {
         let thread_attempt = attempt_id.clone();
         let thread_owner = owner_user_id;
         let thread_conversation = request.identity.conversation_id.clone();
+        let thread_kind = task_kind;
+        let thread_meta = meta_extra;
+        let thread_created_at_ms = created_at_ms;
         let spawned = std::thread::Builder::new()
             .name(format!("tofu-exec-{}", short_name(&key)))
             .spawn(move || {
@@ -672,6 +739,10 @@ impl ExecutionHostPort for NativeExecutionHost {
                             owner_user_id: thread_owner,
                             conversation_id: thread_conversation,
                             attempt_id: thread_attempt,
+                            kind: thread_kind,
+                            meta_extra: thread_meta,
+                            created_at_ms: thread_created_at_ms,
+                            finished_at_ms: now_unix_ms(),
                             status,
                             report: stored_report,
                             last_activity_at_ms: thread_control.last_activity_at_ms(),
@@ -804,22 +875,227 @@ impl ExecutionHostPort for NativeExecutionHost {
     }
 
     fn background_command(&self, request: BackgroundCommandRequest) -> Result<Value, HostError> {
+        if request.owner_user_id == 0 {
+            return Err(HostError::UnauthorizedOwner);
+        }
         self.task_visible(request.owner_user_id, &request.task_id)?;
-        Err(HostError::UnsupportedOperation {
-            operation: "background-command",
-            reason: "background `run_command` handoff is not implemented by the native host yet"
-                .to_owned(),
-        })
+        let commands =
+            self.inner
+                .commands
+                .get()
+                .ok_or_else(|| HostError::UnsupportedOperation {
+                    operation: "background-command",
+                    reason: "no command registry is attached to this execution host".to_owned(),
+                })?;
+        let round = request
+            .payload
+            .get("roundNum")
+            .or_else(|| request.payload.get("round_num"))
+            .or_else(|| request.payload.get("round"))
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|round| *round > 0)
+            .ok_or_else(|| HostError::InvalidRequest {
+                field: "roundNum",
+                detail: "a positive integer roundNum is required".to_owned(),
+            })?;
+        let tool_call_id = request
+            .payload
+            .get("toolCallId")
+            .or_else(|| request.payload.get("tool_call_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                let id = request.command_id.trim();
+                (!id.is_empty()).then_some(id)
+            })
+            .filter(|id| id.chars().count() <= 256)
+            .ok_or_else(|| HostError::InvalidRequest {
+                field: "toolCallId",
+                detail: "a non-empty toolCallId (<= 256 characters) is required".to_owned(),
+            })?;
+        if let Some(result) = commands.background_command(
+            request.owner_user_id,
+            &request.task_id,
+            round,
+            tool_call_id,
+        ) {
+            return Ok(result);
+        }
+        let snapshot = self.status(request.owner_user_id, &request.task_id)?;
+        let reason = if snapshot.status == "running" {
+            "no_active_command"
+        } else {
+            "task_not_running"
+        };
+        Ok(json!({
+            "backgrounded": false,
+            "reason": reason,
+        }))
     }
 
     fn submit_event(&self, request: EventRequest) -> Result<Value, HostError> {
+        if request.owner_user_id == 0 {
+            return Err(HostError::UnauthorizedOwner);
+        }
         self.task_visible(request.owner_user_id, &request.task_id)?;
-        Err(HostError::UnsupportedOperation {
-            operation: "event",
-            reason: "task-scoped external events (tool_result/human-response) still belong to \
-                     the retained client-tool protocol and are not wired to the native loop"
-                .to_owned(),
-        })
+        let event_obj = request
+            .event
+            .as_object()
+            .ok_or_else(|| HostError::InvalidRequest {
+                field: "event",
+                detail: "event payload must be a JSON object".to_owned(),
+            })?;
+        let event_type = event_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match event_type {
+            "tool_result" | "client_tool_result" => {
+                let commands =
+                    self.inner
+                        .commands
+                        .get()
+                        .ok_or_else(|| HostError::UnsupportedOperation {
+                            operation: "event",
+                            reason: "no command registry is attached to this execution host"
+                                .to_owned(),
+                        })?;
+                let mut callback = event_obj.clone();
+                callback.remove("type");
+                let params = ActiveTurnRegistry::client_tool_callback_params(
+                    &request.task_id,
+                    &Value::Object(callback),
+                )
+                .ok_or_else(|| HostError::InvalidRequest {
+                    field: "event",
+                    detail: "tool_result requires call_id, content, and optional boolean is_error"
+                        .to_owned(),
+                })?;
+                let call_id = params["call_id"].as_str().unwrap_or_default().to_owned();
+                if !commands.resolve_client_tool(request.owner_user_id, &request.task_id, &params) {
+                    return Err(HostError::TaskNotFound {
+                        task_id: request.task_id,
+                    });
+                }
+                Ok(json!({
+                    "taskId": request.task_id,
+                    "callId": call_id,
+                    "resolved": true,
+                }))
+            }
+            "human-response" | "human_response" | "guidance_answer" => {
+                let human_gates = self.inner.human_gates.get().ok_or_else(|| {
+                    HostError::UnsupportedOperation {
+                        operation: "event",
+                        reason: "no human-gate registry is attached to this execution host"
+                            .to_owned(),
+                    }
+                })?;
+                let guidance_id = event_obj
+                    .get("guidanceId")
+                    .or_else(|| event_obj.get("guidance_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| {
+                        !id.is_empty() && id.chars().count() <= MAX_HUMAN_GATE_REQUEST_ID_LENGTH
+                    })
+                    .ok_or_else(|| HostError::InvalidRequest {
+                        field: "guidanceId",
+                        detail: "non-empty guidanceId within length bounds is required".to_owned(),
+                    })?;
+                let response = event_obj
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .filter(|resp| {
+                        !resp.trim().is_empty()
+                            && resp.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
+                    })
+                    .ok_or_else(|| HostError::InvalidRequest {
+                        field: "response",
+                        detail: "non-empty response within length bounds is required".to_owned(),
+                    })?;
+                match human_gates.answer_owned(request.owner_user_id, guidance_id, response) {
+                    Ok(Some(_)) => Ok(json!({
+                        "taskId": request.task_id,
+                        "guidanceId": guidance_id,
+                        "resolved": true,
+                    })),
+                    Ok(None) => Err(HostError::TaskNotFound {
+                        task_id: guidance_id.to_owned(),
+                    }),
+                    Err(error) if error.code == "database_not_found" => {
+                        Err(HostError::TaskNotFound {
+                            task_id: guidance_id.to_owned(),
+                        })
+                    }
+                    Err(error) => Err(HostError::LaunchFailed {
+                        detail: error.message,
+                    }),
+                }
+            }
+            "stdin-response" | "stdin_response" => {
+                let commands =
+                    self.inner
+                        .commands
+                        .get()
+                        .ok_or_else(|| HostError::UnsupportedOperation {
+                            operation: "event",
+                            reason: "no command registry is attached to this execution host"
+                                .to_owned(),
+                        })?;
+                let stdin_id = event_obj
+                    .get("stdinId")
+                    .or_else(|| event_obj.get("stdin_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| {
+                        !id.is_empty() && id.chars().count() <= MAX_HUMAN_GATE_REQUEST_ID_LENGTH
+                    })
+                    .ok_or_else(|| HostError::InvalidRequest {
+                        field: "stdinId",
+                        detail: "non-empty stdinId within length bounds is required".to_owned(),
+                    })?;
+                let eof = match event_obj.get("eof") {
+                    None | Some(Value::Null) => false,
+                    Some(value) => value.as_bool().ok_or_else(|| HostError::InvalidRequest {
+                        field: "eof",
+                        detail: "eof must be a boolean".to_owned(),
+                    })?,
+                };
+                let input = match event_obj.get("input") {
+                    None | Some(Value::Null) => "",
+                    Some(value) => value.as_str().ok_or_else(|| HostError::InvalidRequest {
+                        field: "input",
+                        detail: "input must be a string".to_owned(),
+                    })?,
+                };
+                if input.chars().count() > MAX_HUMAN_GATE_RESPONSE_LENGTH {
+                    return Err(HostError::InvalidRequest {
+                        field: "input",
+                        detail: "input exceeds maximum allowed length".to_owned(),
+                    });
+                }
+                let line = (!eof).then_some(input);
+                if !commands.respond_to_command_stdin(request.owner_user_id, stdin_id, line) {
+                    return Err(HostError::TaskNotFound {
+                        task_id: stdin_id.to_owned(),
+                    });
+                }
+                Ok(json!({
+                    "taskId": request.task_id,
+                    "stdinId": stdin_id,
+                    "resolved": true,
+                }))
+            }
+            _ => Err(HostError::InvalidRequest {
+                field: "event.type",
+                detail: "expected one of `tool_result`, `human-response`, `stdin-response`"
+                    .to_owned(),
+            }),
+        }
     }
 
     fn status(&self, owner_user_id: u64, task_id: &str) -> Result<TaskSnapshot, HostError> {
@@ -926,6 +1202,34 @@ pub fn wait_for_terminal(
 
 fn short_name(task_id: &str) -> String {
     task_id.chars().take(40).collect()
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn task_kind_from_context(context: &Value) -> String {
+    context
+        .get("taskKind")
+        .or_else(|| context.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or("native-turn")
+        .to_owned()
+}
+
+fn task_meta_from_context(context: &Value) -> Map<String, Value> {
+    let mut meta = Map::new();
+    for key in ["topic", "direction", "action", "lang", "creative_mode"] {
+        if let Some(value) = context.get(key).filter(|value| !value.is_null()) {
+            meta.insert(key.to_owned(), value.clone());
+        }
+    }
+    meta
 }
 
 fn failed_report(request: &StartRequest, error: &HostError) -> SessionReport {

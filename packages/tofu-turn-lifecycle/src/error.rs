@@ -121,3 +121,78 @@ impl std::fmt::Display for RpcError {
 }
 
 impl std::error::Error for RpcError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constructors_serialization_and_display_cover_every_error_kind() {
+        let cases = [
+            (RpcError::value("v"), "value_error", None),
+            (RpcError::type_err("t"), "type_error", None),
+            (RpcError::permission("p"), "permission_error", None),
+            (
+                RpcError::task_board_changed("c"),
+                "task_board_changed",
+                None,
+            ),
+            (RpcError::attachment_secret("s"), "attachment_secret", None),
+            (
+                RpcError::attachment_refused("r"),
+                "attachment_refused",
+                None,
+            ),
+            (
+                RpcError::project_message("m"),
+                "project_message_error",
+                None,
+            ),
+            (RpcError::folder_conflict("f"), "folder_conflict", None),
+            (RpcError::storage_integrity("i"), "storage_integrity", None),
+            (RpcError::storage_protocol("sp"), "storage_protocol", None),
+            (
+                RpcError::lifecycle_not_found("nf"),
+                "lifecycle_not_found",
+                None,
+            ),
+            (RpcError::runtime("rt"), "runtime_error", None),
+            (
+                RpcError::bad_request("bad", Some("limit".to_owned())),
+                "bad_request",
+                Some("limit"),
+            ),
+            (
+                RpcError::storage_conflict("database_conflict", "conflict"),
+                "storage_conflict",
+                Some("database_conflict"),
+            ),
+            (
+                RpcError::lifecycle_conflict("turn_busy", "busy"),
+                "lifecycle_conflict",
+                Some("turn_busy"),
+            ),
+        ];
+        for (err, expected_kind, expected_field) in cases {
+            assert_eq!(err.kind, expected_kind);
+            assert_eq!(err.field.as_deref(), expected_field);
+            assert_eq!(err.to_string(), format!("{expected_kind}: {}", err.message));
+            let cli = err.to_cli_json();
+            assert_eq!(cli["ok"], false);
+            assert_eq!(cli["error_kind"], expected_kind);
+            assert_eq!(cli["error"], err.message);
+            assert_eq!(
+                cli["field"],
+                expected_field.map(Value::from).unwrap_or(Value::Null)
+            );
+            let resp = err.to_response_json(Some(&json!(42)));
+            assert_eq!(resp["id"], 42);
+            assert_eq!(resp["error_kind"], expected_kind);
+            if let Some(f) = expected_field {
+                assert_eq!(resp["field"], f);
+            } else {
+                assert!(resp.get("field").is_none());
+            }
+        }
+    }
+}

@@ -193,9 +193,12 @@ impl KnownCredentialRedactor {
     }
 
     /// Non-overlapping `(start, end, variant index)` matches in text order.
-    fn matches(&self, characters: &Characters<'_>) -> Vec<(usize, usize, usize)> {
+    fn matches_with<'a>(
+        &self,
+        length: usize,
+        slice: impl Fn(usize, usize) -> &'a str,
+    ) -> Vec<(usize, usize, usize)> {
         let block = self.block;
-        let length = characters.len();
         if block == 0 || length < 2 * block - 1 {
             return Vec::new();
         }
@@ -205,7 +208,7 @@ impl KnownCredentialRedactor {
             let start_of_block = position * block;
             let gram = self
                 .hasher
-                .hash_one(characters.slice(start_of_block, start_of_block + block));
+                .hash_one(slice(start_of_block, start_of_block + block));
             if let Some(entries) = self.grams.get(&gram) {
                 for (index, offset) in entries {
                     let (variant_length, digest, _) = &self.variants[*index];
@@ -215,7 +218,7 @@ impl KnownCredentialRedactor {
                     if start + variant_length > length {
                         continue;
                     }
-                    let candidate = characters.slice(start, start + variant_length);
+                    let candidate = slice(start, start + variant_length);
                     if blake3::keyed_hash(&self.key, candidate.as_bytes()).as_bytes() == digest {
                         found.insert((start, *variant_length, *index));
                     }
@@ -223,9 +226,12 @@ impl KnownCredentialRedactor {
             }
             position += 1;
         }
+        if found.is_empty() {
+            return Vec::new();
+        }
         let mut found: Vec<(usize, usize, usize)> = found.into_iter().collect();
         found.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-        let mut accepted: Vec<(usize, usize, usize)> = Vec::new();
+        let mut accepted: Vec<(usize, usize, usize)> = Vec::with_capacity(found.len());
         for (start, variant_length, index) in found {
             let end = start + variant_length;
             if accepted
@@ -239,8 +245,50 @@ impl KnownCredentialRedactor {
         accepted
     }
 
+    fn matches(&self, characters: &Characters<'_>) -> Vec<(usize, usize, usize)> {
+        self.matches_with(characters.len(), |start, end| characters.slice(start, end))
+    }
+
+    fn has_match_with<'a>(&self, length: usize, slice: impl Fn(usize, usize) -> &'a str) -> bool {
+        let block = self.block;
+        if block == 0 || length < 2 * block - 1 {
+            return false;
+        }
+        let mut position = 0;
+        while position * block + block <= length {
+            let start_of_block = position * block;
+            let gram = self
+                .hasher
+                .hash_one(slice(start_of_block, start_of_block + block));
+            if let Some(entries) = self.grams.get(&gram) {
+                for (index, offset) in entries {
+                    let (variant_length, digest, _) = &self.variants[*index];
+                    let Some(start) = start_of_block.checked_sub(*offset) else {
+                        continue;
+                    };
+                    if start + variant_length > length {
+                        continue;
+                    }
+                    let candidate = slice(start, start + variant_length);
+                    if blake3::keyed_hash(&self.key, candidate.as_bytes()).as_bytes() == digest {
+                        return true;
+                    }
+                }
+            }
+            position += 1;
+        }
+        false
+    }
+
     pub fn contains(&self, text: &str) -> bool {
-        !self.matches(&Characters::new(text)).is_empty()
+        if self.block == 0 || text.len() < 2 * self.block - 1 {
+            return false;
+        }
+        if text.is_ascii() {
+            return self.has_match_with(text.len(), |start, end| &text[start..end]);
+        }
+        let characters = Characters::new(text);
+        self.has_match_with(characters.len(), |start, end| characters.slice(start, end))
     }
 
     pub fn redact(&self, text: &str) -> String {
@@ -252,6 +300,21 @@ impl KnownCredentialRedactor {
     pub fn redact_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if self.block == 0 || text.len() < 2 * self.block - 1 {
             return Cow::Borrowed(text);
+        }
+        if text.is_ascii() {
+            let matches = self.matches_with(text.len(), |start, end| &text[start..end]);
+            if matches.is_empty() {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut cursor = 0;
+            for (start, end, index) in matches {
+                out.push_str(&text[cursor..start]);
+                out.push_str(&self.variants[index].2);
+                cursor = end;
+            }
+            out.push_str(&text[cursor..]);
+            return Cow::Owned(out);
         }
         let characters = Characters::new(text);
         let matches = self.matches(&characters);
@@ -299,42 +362,66 @@ impl KnownCredentialRedactor {
     }
 
     /// Borrowing form of [`Self::redact_value`]: subtrees without any match
-    /// are returned by reference instead of deep-cloned. An owned result is
-    /// produced only along paths that actually contain a redacted string.
+    /// are returned by reference instead of deep-cloned. Containers are
+    /// allocated lazily only upon the first `Cow::Owned` mutation so clean
+    /// payloads perform zero container allocations.
     pub fn redact_value_cow<'a>(&self, value: &'a Value) -> Cow<'a, Value> {
+        if self.block == 0 {
+            return Cow::Borrowed(value);
+        }
         match value {
             Value::String(text) => match self.redact_cow(text) {
                 Cow::Borrowed(_) => Cow::Borrowed(value),
                 Cow::Owned(redacted) => Cow::Owned(Value::String(redacted)),
             },
             Value::Array(items) => {
-                let parts: Vec<Cow<'a, Value>> = items
-                    .iter()
-                    .map(|item| self.redact_value_cow(item))
-                    .collect();
-                if parts.iter().all(|part| matches!(part, Cow::Borrowed(_))) {
-                    Cow::Borrowed(value)
-                } else {
-                    Cow::Owned(Value::Array(
-                        parts.into_iter().map(|part| part.into_owned()).collect(),
-                    ))
+                let mut owned: Option<Vec<Value>> = None;
+                for (idx, item) in items.iter().enumerate() {
+                    match self.redact_value_cow(item) {
+                        Cow::Borrowed(_) => {
+                            if let Some(vec) = &mut owned {
+                                vec.push(item.clone());
+                            }
+                        }
+                        Cow::Owned(redacted) => {
+                            let vec = owned.get_or_insert_with(|| {
+                                let mut vec = Vec::with_capacity(items.len());
+                                vec.extend(items[..idx].iter().cloned());
+                                vec
+                            });
+                            vec.push(redacted);
+                        }
+                    }
+                }
+                match owned {
+                    None => Cow::Borrowed(value),
+                    Some(vec) => Cow::Owned(Value::Array(vec)),
                 }
             }
             Value::Object(object) => {
-                let parts: Vec<Cow<'a, Value>> = object
-                    .values()
-                    .map(|item| self.redact_value_cow(item))
-                    .collect();
-                if parts.iter().all(|part| matches!(part, Cow::Borrowed(_))) {
-                    Cow::Borrowed(value)
-                } else {
-                    Cow::Owned(Value::Object(
-                        object
-                            .keys()
-                            .cloned()
-                            .zip(parts.into_iter().map(|part| part.into_owned()))
-                            .collect(),
-                    ))
+                let mut owned: Option<Map<String, Value>> = None;
+                for (idx, (key, item)) in object.iter().enumerate() {
+                    match self.redact_value_cow(item) {
+                        Cow::Borrowed(_) => {
+                            if let Some(map) = &mut owned {
+                                map.insert(key.clone(), item.clone());
+                            }
+                        }
+                        Cow::Owned(redacted) => {
+                            let map = owned.get_or_insert_with(|| {
+                                let mut map = Map::with_capacity(object.len());
+                                for (prev_k, prev_v) in object.iter().take(idx) {
+                                    map.insert(prev_k.clone(), prev_v.clone());
+                                }
+                                map
+                            });
+                            map.insert(key.clone(), redacted);
+                        }
+                    }
+                }
+                match owned {
+                    None => Cow::Borrowed(value),
+                    Some(map) => Cow::Owned(Value::Object(map)),
                 }
             }
             _ => Cow::Borrowed(value),
@@ -346,25 +433,38 @@ impl KnownCredentialRedactor {
     }
 
     /// Borrowing form of [`Self::redact_payload`] for the write hot path:
-    /// a payload containing no known credential is returned by reference.
+    /// a payload containing no known credential is returned by reference with
+    /// zero container allocations.
     pub fn redact_payload_cow<'a>(
         &self,
         payload: &'a Map<String, Value>,
     ) -> Cow<'a, Map<String, Value>> {
-        let parts: Vec<Cow<'a, Value>> = payload
-            .values()
-            .map(|value| self.redact_value_cow(value))
-            .collect();
-        if parts.iter().all(|part| matches!(part, Cow::Borrowed(_))) {
-            Cow::Borrowed(payload)
-        } else {
-            Cow::Owned(
-                payload
-                    .keys()
-                    .cloned()
-                    .zip(parts.into_iter().map(|part| part.into_owned()))
-                    .collect(),
-            )
+        if self.block == 0 {
+            return Cow::Borrowed(payload);
+        }
+        let mut owned: Option<Map<String, Value>> = None;
+        for (idx, (key, val)) in payload.iter().enumerate() {
+            match self.redact_value_cow(val) {
+                Cow::Borrowed(_) => {
+                    if let Some(map) = &mut owned {
+                        map.insert(key.clone(), val.clone());
+                    }
+                }
+                Cow::Owned(redacted) => {
+                    let map = owned.get_or_insert_with(|| {
+                        let mut map = Map::with_capacity(payload.len());
+                        for (prev_k, prev_v) in payload.iter().take(idx) {
+                            map.insert(prev_k.clone(), prev_v.clone());
+                        }
+                        map
+                    });
+                    map.insert(key.clone(), redacted);
+                }
+            }
+        }
+        match owned {
+            None => Cow::Borrowed(payload),
+            Some(map) => Cow::Owned(map),
         }
     }
 }
@@ -600,16 +700,12 @@ impl CredentialFiles {
             .join(format!("model_routing_secrets.{owner_user_id}.stamp"))
     }
 
-    fn identity(&self, owner_user_id: Option<u64>) -> Vec<Option<(u64, u64, i128)>> {
-        let mut paths = vec![
-            self.vault_store.clone(),
-            self.vault_key.clone(),
-            self.server_config.clone(),
-        ];
-        if let Some(owner) = owner_user_id {
-            paths.push(self.model_routing_stamp(owner));
-        }
-        paths.iter().map(|path| stat_identity(path)).collect()
+    fn base_identity(&self) -> [FileStamp; 3] {
+        [
+            stat_identity(&self.vault_store),
+            stat_identity(&self.vault_key),
+            stat_identity(&self.server_config),
+        ]
     }
 
     fn load(&self) -> std::io::Result<Vec<(String, Option<String>)>> {
@@ -650,11 +746,20 @@ fn stat_identity(path: &Path) -> Option<(u64, u64, i128)> {
     Some((0, metadata.len(), modified.as_nanos() as i128))
 }
 
-type SourceIdentity = Vec<Option<(u64, u64, i128)>>;
+type FileStamp = Option<(u64, u64, i128)>;
+type SourceIdentity = [FileStamp; 4];
 
 thread_local! {
     /// A source read that itself writes through storage must not rebuild.
     static BUILDING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct CachedRedactor {
+    /// Resolved stamp path for explicit owners, cached once per owner so the
+    /// write hot path performs zero `PathBuf` clones or `format!` allocations.
+    stamp_path: Option<PathBuf>,
+    identity: Option<SourceIdentity>,
+    redactor: Option<Arc<KnownCredentialRedactor>>,
 }
 
 /// The redactor for the current vault, server_config and owner secrets.
@@ -664,8 +769,6 @@ pub struct CredentialRedactor {
     /// Per explicit owner (`None`: no owner): fingerprints only, never plaintext.
     cached: Mutex<HashMap<Option<u64>, CachedRedactor>>,
 }
-
-type CachedRedactor = (SourceIdentity, Arc<KnownCredentialRedactor>);
 
 impl CredentialRedactor {
     /// The owner source is required: a redactor that could not know an
@@ -680,36 +783,55 @@ impl CredentialRedactor {
 
     /// The current index; `owner_user_id` adds that owner's model-routing keys.
     pub fn current(&self, owner_user_id: Option<u64>) -> Arc<KnownCredentialRedactor> {
-        let identity = self.files.identity(owner_user_id);
         if BUILDING.get() {
             let cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
             return cached
                 .get(&owner_user_id)
-                .map(|(_, redactor)| redactor.clone())
+                .and_then(|entry| entry.redactor.clone())
                 .unwrap_or_default();
         }
-        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((seen, redactor)) = cached.get(&owner_user_id) {
-            if *seen == identity {
-                return redactor.clone();
+        let base = self.files.base_identity();
+        let (identity, previous) = {
+            let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = cached
+                .entry(owner_user_id)
+                .or_insert_with(|| CachedRedactor {
+                    stamp_path: owner_user_id.map(|owner| self.files.model_routing_stamp(owner)),
+                    identity: None,
+                    redactor: None,
+                });
+            let owner_stamp = entry.stamp_path.as_deref().and_then(stat_identity);
+            let identity: SourceIdentity = [base[0], base[1], base[2], owner_stamp];
+            if entry.identity == Some(identity) {
+                if let Some(redactor) = &entry.redactor {
+                    return Arc::clone(redactor);
+                }
             }
-        }
-        let previous = cached
-            .get(&owner_user_id)
-            .map(|(_, redactor)| redactor.clone());
+            (identity, entry.redactor.clone())
+        };
         BUILDING.set(true);
         let rebuilt = self.rebuild(owner_user_id);
         BUILDING.set(false);
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = cached
+            .entry(owner_user_id)
+            .or_insert_with(|| CachedRedactor {
+                stamp_path: owner_user_id.map(|owner| self.files.model_routing_stamp(owner)),
+                identity: None,
+                redactor: None,
+            });
         match rebuilt {
             Rebuilt::Complete(redactor) => {
-                cached.insert(owner_user_id, (identity, redactor.clone()));
+                entry.identity = Some(identity);
+                entry.redactor = Some(Arc::clone(&redactor));
                 redactor
             }
             // Keep the previous set rather than drop to none; the next
             // change of either file retries.
             Rebuilt::FilesFailed => {
                 let redactor = previous.unwrap_or_default();
-                cached.insert(owner_user_id, (identity, redactor.clone()));
+                entry.identity = Some(identity);
+                entry.redactor = Some(Arc::clone(&redactor));
                 redactor
             }
             // Not recorded under this identity: the next call retries, so a
@@ -884,5 +1006,70 @@ mod tests {
         assert_eq!(env_var_name("github_token"), "GITHUB_TOKEN");
         assert_eq!(env_var_name("npm-token.v2"), "NPM_TOKEN_V2");
         assert_eq!(env_var_name("_x__y_"), "X_Y");
+    }
+
+    #[test]
+    fn clean_ascii_and_utf8_payloads_return_borrowed_and_redaction_matches_exactly() {
+        let known = redactor(&[
+            ("ASCII_KEY", "sk-ascii-secret-123456"),
+            ("UTF8_KEY", "密钥密钥密钥密钥"),
+        ]);
+
+        // Clean ASCII and UTF-8 strings return Cow::Borrowed with zero copy.
+        assert!(matches!(
+            known.redact_cow("ordinary clean ascii payload without secrets"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            known.redact_cow("普通中文载荷没有密钥内容"),
+            Cow::Borrowed(_)
+        ));
+        assert!(!known.contains("ordinary clean ascii payload without secrets"));
+        assert!(!known.contains("普通中文载荷没有密钥内容"));
+
+        // Clean nested JSON payload returns Cow::Borrowed at every level.
+        let clean_value = json!({
+            "msg": "ordinary clean ascii payload",
+            "arr": [1, true, null, "another clean string", {"nested": "中文正常内容"}],
+        });
+        assert!(matches!(
+            known.redact_value_cow(&clean_value),
+            Cow::Borrowed(_)
+        ));
+        let clean_map = clean_value.as_object().unwrap();
+        assert!(matches!(
+            known.redact_payload_cow(clean_map),
+            Cow::Borrowed(_)
+        ));
+
+        // Matching secrets inside ASCII, UTF-8, and nested JSON are redacted identically.
+        assert!(known.contains("prefix sk-ascii-secret-123456 suffix"));
+        assert!(known.contains("前密钥密钥密钥密钥后"));
+        assert_eq!(
+            known.redact_cow("prefix sk-ascii-secret-123456 suffix"),
+            Cow::Owned::<str>("prefix [redacted credential: ASCII_KEY] suffix".to_owned())
+        );
+        assert_eq!(
+            known.redact_cow("前密钥密钥密钥密钥后"),
+            Cow::Owned::<str>("前[redacted credential: UTF8_KEY]后".to_owned())
+        );
+
+        let dirty_value = json!({
+            "clean_first": "keep me",
+            "arr": ["still clean", "hit sk-ascii-secret-123456 here", "tail clean"],
+            "utf8": "前密钥密钥密钥密钥后",
+            "untouched": {"k": "v"},
+        });
+        let redacted = known.redact_payload_cow(dirty_value.as_object().unwrap());
+        assert!(matches!(redacted, Cow::Owned(_)));
+        assert_eq!(
+            Value::Object(redacted.into_owned()),
+            json!({
+                "clean_first": "keep me",
+                "arr": ["still clean", "hit [redacted credential: ASCII_KEY] here", "tail clean"],
+                "utf8": "前[redacted credential: UTF8_KEY]后",
+                "untouched": {"k": "v"},
+            })
+        );
     }
 }

@@ -711,7 +711,9 @@ mod tests {
         let error = record_worker_activity_heartbeat(&mut nodes, "n1", 1_000)
             .expect_err("only a running worker holds a lease");
         assert!(error.contains("not in Running state"), "{error}");
-        assert!(record_worker_activity_heartbeat(&mut nodes, "missing", 1_000).is_err());
+        let missing_err = record_worker_activity_heartbeat(&mut nodes, "missing", 1_000)
+            .expect_err("unknown node must be rejected");
+        assert!(missing_err.contains("missing"), "{missing_err}");
     }
 
     /// The unbounded false negative: a turn wedged inside a live executor (a

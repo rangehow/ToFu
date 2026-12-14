@@ -1016,6 +1016,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       const count = button.querySelector("[data-conv-files-count]");
       if (count) count.textContent = String(items.length);
     }
+    runtimeScope.syncConversationDock?.();
     if (!_filesPanelOpen() || _renderedFiles === items) return;
     if (!items.length) { closePanel(); return; }
     _renderedFiles = items;
@@ -1143,6 +1144,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       if (_artifactHints.has(conv)) void hydrateConversation(conv, _artifactHints.get(conv));
     },
     refreshConversationFiles: _paintConversationFiles,
+    getConversationFiles: _activeFiles,
     // Exposed for tests / debug
     _meta: _metaCache,
     _content: _contentCache,

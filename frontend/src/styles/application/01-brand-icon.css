@@ -1,0 +1,11 @@
+/* Shared model/provider brand badge paint (docs/DESIGN_SYSTEM.md).
+ *
+ * brandIconHtml() emits <span class="stg-brand-icon" style="color: <brand>">
+ * and each registry entry declares fill on its own <svg> root, so a badge is
+ * self-painted. These rules still belong in the CRITICAL sheet because they
+ * own the badge box: the same badge renders in the composer picker, the model
+ * catalog, the turn context rail and Settings, while the matching copy inside
+ * the demand-loaded 06-settings-modal-shell.css does not load until Settings
+ * opens (2026-12-14: every mono mark in the picker rendered black). */
+.stg-brand-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.stg-brand-icon svg { width: 100%; height: 100%; fill: currentColor; }

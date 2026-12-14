@@ -194,6 +194,7 @@ impl Engine {
     ) -> io::Result<HistoryCompactionMetrics> {
         self.async_publication_in_flight = false;
         self.close_publication_gc_window();
+        self.notify_publication_lane_free();
         prepared.completed = true;
         if let Err(error) = self.require_usable_authority() {
             self.restart_required

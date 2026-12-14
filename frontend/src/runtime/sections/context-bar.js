@@ -474,6 +474,7 @@
   function _doUpdate() {
     const s = _ensureBar();
     if (s) s.update(_meterSnapshot());
+    runtimeScope.syncConversationDock?.();
   }
 
   /* Existing event entry point retained; compactions update quietly. */

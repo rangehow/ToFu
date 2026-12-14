@@ -256,6 +256,20 @@ would resurface through the layered view or search); recursively clearing child
 frames (they are independently addressable evidence, not part of the parent's
 compiled view).
 
+#### Complete L1 lineage tombstoning, `max_bytes` slice guard & backfill recovery (2026-12-13)
+
+**Problem:** Three gaps weakened L1 superseding and epoch hygiene:
+1. `packages/tofu-db/src/turn/l1_skeleton.rs` omitted `"max_bytes"` / `"maxBytes"` from `SLICE_KEYS`, allowing bounded byte-preview reads to tombstone full-file reads; `derive_lineage_key` also returned `LineageKey::None` for VCS/status polling tools (`git_status`, `git_diff`, `todo_list`, `topology_board`, `get_project_workers`, `get_conversation_status`, `get_agent_result`, `poll`) and did not align `edit_file` / `write_file` onto `file:{path}`, leaving pre-edit reads un-tombstoned.
+2. During empty-ledger bootstrap backfill from canonical history in `packages/tofu-core-rs/src/engine/session.rs`, `ledger_span` only checked current-attempt tool records, emitting empty `tool_name` (and omitting `tool_arguments_json`) for historical `Role::Tool` spans.
+3. Fresh-unchanged `read_file` deduplication requires exact invalidation whenever compaction removes prior file bodies from the active prompt context.
+
+**Decision:**
+- `SLICE_KEYS` now includes `"max_bytes"` and `"maxBytes"`; `derive_lineage_key` assigns deterministic canonical keys for `git_status`, full `git_diff`, `todo_list`, `topology_board`, `get_project_workers`, `get_conversation_status`, `get_agent_result`, and `poll`, and maps single-path `edit_file` / `write_file` onto `LineageKey::FileFullRead(path)` so subsequent edits immediately tombstone stale pre-edit reads.
+- `session.rs::ledger_span` falls back to scanning prior `Role::Assistant` `tool_calls` in `self.history` when `tool_call_meta` lacks the historical `tool_call_id`, populating both `tool_name` and `tool_arguments_json` for lineage derivation during backfill.
+- `session.rs` invokes `ToolPort::on_context_compacted()` on every compaction event (pre-round budget enforcement, overflow healing, and synchronous ledger fallback), advancing `ProductionToolPort`'s `compaction_epoch` so subsequent `read_file` calls deliver fresh content rather than referencing compacted calls.
+
+**Alternatives rejected:** Matching historical tool calls by heuristic text scanning or time-based dedup TTLs (non-deterministic and violates AGENTS.md Principle 5).
+
 
 ### Manual admission ownership
 

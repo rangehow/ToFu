@@ -219,7 +219,12 @@ mod tests {
             parse_workspace_mode(" ISOLATED ", "env").unwrap(),
             "isolated"
         );
-        assert!(parse_workspace_mode("bogus", "env").is_err());
+        let mode_err = parse_workspace_mode("bogus", "env")
+            .expect_err("unknown workspace mode must be rejected");
+        assert_eq!(
+            mode_err,
+            ProjectError::WorkspacePolicy("Invalid env; expected direct or isolated".into())
+        );
         assert_eq!(
             looks_like_namespaced_root("backend:src/a.py"),
             Some(("backend".into(), "src/a.py".into()))

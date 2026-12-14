@@ -9,17 +9,18 @@
 //! - "Atomic writers own the temp descriptor and close it in every path;
 //!   ENOENT during a racing replace on FUSE is not absence".
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::engine::types::ToolRun;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 pub use tofu_resource_fabric::workspace_mutation::looks_binary;
 use tofu_resource_fabric::{
     workspace::WORKSPACE_URI_PREFIX,
@@ -456,6 +457,138 @@ fn read_bounded_bytes(path: &Path, limit: usize) -> io::Result<(Vec<u8>, bool)> 
     Ok((buf, truncated))
 }
 
+// ── Exact fresh-unchanged read_file deduplication ────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReadRangeKey {
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub max_lines: Option<usize>,
+    pub max_bytes: usize,
+}
+
+impl ReadRangeKey {
+    pub fn from_args(args: &Value) -> Self {
+        let max_bytes = usize_arg(args, &["max_bytes", "maxBytes"])
+            .unwrap_or(DEFAULT_READ_MAX_BYTES)
+            .clamp(1, HARD_READ_MAX_BYTES);
+        let start_line = usize_arg(args, &["start_line", "StartLine", "offset"]);
+        let end_line = usize_arg(args, &["end_line", "EndLine"]);
+        let max_lines = usize_arg(args, &["limit", "max_lines", "maxLines"]);
+        Self {
+            start_line,
+            end_line,
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    pub fn is_full_file(&self) -> bool {
+        self.start_line.is_none() && self.end_line.is_none() && self.max_lines.is_none()
+    }
+
+    pub fn format_label(&self) -> String {
+        match (self.start_line, self.end_line, self.max_lines) {
+            (None, None, None) => "full".to_owned(),
+            (Some(s), Some(e), _) => format!("L{s}-L{e}"),
+            (Some(s), None, Some(l)) => format!("L{s}+{l}"),
+            (Some(s), None, None) => format!("L{s}-"),
+            (None, Some(e), _) => format!("L1-L{e}"),
+            (None, None, Some(l)) => format!("L1+{l}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SeenReadEntry {
+    pub content_sha256: [u8; 32],
+    pub mtime_ns: Option<i128>,
+    pub size: u64,
+    pub call_id: String,
+    pub compaction_epoch: u64,
+    /// True iff this entry delivered the entire untruncated file content in the
+    /// active context epoch, so any unchanged ranged read is strictly enclosed.
+    pub enclosing_full_file: bool,
+}
+
+/// Per-Turn exact tracker of seen workspace paths (for `enforce_read_before_edit`)
+/// and active-epoch file reads (for zero-hyperparameter fresh-unchanged dedup).
+#[derive(Default)]
+pub struct ReadFileTracker {
+    seen_paths: HashSet<PathBuf>,
+    seen_reads: HashMap<(PathBuf, ReadRangeKey), SeenReadEntry>,
+}
+
+impl ReadFileTracker {
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.seen_paths.contains(path)
+    }
+
+    pub fn mark_seen_and_invalidate(&mut self, path: PathBuf) {
+        self.invalidate_path(&path);
+        self.seen_paths.insert(path);
+    }
+
+    pub fn invalidate_path(&mut self, path: &Path) {
+        self.seen_reads.retain(|(p, _), _| p != path);
+    }
+
+    pub fn lookup_fresh(
+        &self,
+        path: &Path,
+        range: &ReadRangeKey,
+        mtime_ns: Option<i128>,
+        size: u64,
+        content_sha256: &[u8; 32],
+        compaction_epoch: u64,
+    ) -> Option<&SeenReadEntry> {
+        let mtime = mtime_ns?;
+        let matches = |entry: &SeenReadEntry| {
+            entry.compaction_epoch == compaction_epoch
+                && entry.size == size
+                && entry.mtime_ns == Some(mtime)
+                && entry.content_sha256 == *content_sha256
+        };
+        if let Some(entry) = self.seen_reads.get(&(path.to_path_buf(), range.clone())) {
+            if matches(entry) {
+                return Some(entry);
+            }
+        }
+        self.seen_reads
+            .iter()
+            .find(|((p, _), entry)| p == path && entry.enclosing_full_file && matches(entry))
+            .map(|(_, entry)| entry)
+    }
+
+    pub fn record_read(&mut self, path: PathBuf, range: ReadRangeKey, entry: SeenReadEntry) {
+        self.seen_paths.insert(path.clone());
+        self.seen_reads.insert((path, range), entry);
+    }
+}
+
+fn metadata_mtime_ns(metadata: &fs::Metadata) -> Option<i128> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+}
+
+fn short_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(12);
+    for b in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub(super) struct ReadDedupContext<'a> {
+    pub tracker: &'a Mutex<ReadFileTracker>,
+    pub call_id: &'a str,
+    pub compaction_epoch: u64,
+}
+
 // ── Tool handlers: read_file, write_file, edit_file ──────────────────────────
 
 fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
@@ -464,17 +597,24 @@ fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
         .and_then(|v| usize::try_from(v).ok())
 }
 
+struct ReadPayload {
+    bytes: Vec<u8>,
+    truncated: bool,
+    total_bytes: u64,
+    local_meta: Option<(PathBuf, Option<i128>)>,
+}
+
 fn read_single_file(
     rel: &str,
     args: &Value,
-    read: &impl Fn(&str, usize) -> Result<(Vec<u8>, bool, u64), String>,
+    read: &impl Fn(&str, usize) -> Result<ReadPayload, String>,
+    dedup: Option<&ReadDedupContext<'_>>,
 ) -> Result<String, String> {
-    let max_bytes = usize_arg(args, &["max_bytes", "maxBytes"])
-        .unwrap_or(DEFAULT_READ_MAX_BYTES)
-        .clamp(1, HARD_READ_MAX_BYTES);
-    let start_line = usize_arg(args, &["start_line", "StartLine", "offset"]);
-    let end_line = usize_arg(args, &["end_line", "EndLine"]);
-    let max_lines = usize_arg(args, &["limit", "max_lines", "maxLines"]);
+    let range_key = ReadRangeKey::from_args(args);
+    let max_bytes = range_key.max_bytes;
+    let start_line = range_key.start_line;
+    let end_line = range_key.end_line;
+    let max_lines = range_key.max_lines;
 
     // If a line range beyond the default byte window is explicitly requested,
     // allow reading up to HARD_READ_MAX_BYTES before slicing the requested lines.
@@ -483,68 +623,144 @@ fn read_single_file(
     } else {
         max_bytes
     };
-    let (bytes, byte_truncated, total_bytes) = read(rel, read_cap)?;
+    let payload = read(rel, read_cap)?;
+    let bytes = payload.bytes;
+    let byte_truncated = payload.truncated;
+    let total_bytes = payload.total_bytes;
     if looks_binary(&bytes) {
         return Err(format!(
             "Error reading {rel}: binary file detected ({total_bytes} bytes)"
         ));
     }
+
+    let content_sha256: Option<[u8; 32]> = if dedup.is_some() && payload.local_meta.is_some() {
+        Some(Sha256::digest(&bytes).into())
+    } else {
+        None
+    };
+
+    let matched_dedup_receipt = if let (Some(ctx), Some((resolved, mtime_ns)), Some(sha)) =
+        (dedup, payload.local_meta.as_ref(), content_sha256.as_ref())
+    {
+        ctx.tracker.lock().ok().and_then(|tracker| {
+            tracker
+                .lookup_fresh(
+                    resolved,
+                    &range_key,
+                    *mtime_ns,
+                    total_bytes,
+                    sha,
+                    ctx.compaction_epoch,
+                )
+                .map(|entry| {
+                    format!(
+                        "[unchanged: {rel} {}, sha256={}, already in context at call {}]",
+                        range_key.format_label(),
+                        short_sha256_hex(&entry.content_sha256),
+                        entry.call_id
+                    )
+                })
+        })
+    } else {
+        None
+    };
+
+    // Fast path for full-file hits when receipt is strictly shorter than the raw file bytes.
+    if let Some(ref receipt) = matched_dedup_receipt {
+        if range_key.is_full_file() && !byte_truncated && receipt.len() < bytes.len() {
+            return Ok(receipt.clone());
+        }
+    }
+
     let text = String::from_utf8_lossy(&bytes);
     let all_lines: Vec<&str> = text.lines().collect();
 
-    if start_line.is_none() && end_line.is_none() && max_lines.is_none() {
+    let (result_text, enclosing_full_file) = if range_key.is_full_file() {
         if all_lines.len() <= DEFAULT_READ_MAX_LINES && !byte_truncated {
-            return Ok(text.into_owned());
-        }
-        let mut out: String = all_lines
-            .iter()
-            .take(DEFAULT_READ_MAX_LINES)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n");
-        if out.len() > max_bytes {
-            let mut cut = max_bytes;
-            while cut > 0 && !out.is_char_boundary(cut) {
-                cut -= 1;
+            (text.into_owned(), true)
+        } else {
+            let mut out: String = all_lines
+                .iter()
+                .take(DEFAULT_READ_MAX_LINES)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if out.len() > max_bytes {
+                let mut cut = max_bytes;
+                while cut > 0 && !out.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.truncate(cut);
             }
-            out.truncate(cut);
+            out.push_str(&format!(
+                "\n[truncated: showing bounded preview of {rel} ({total_bytes} bytes total)]"
+            ));
+            (out, false)
         }
-        out.push_str(&format!(
-            "\n[truncated: showing bounded preview of {rel} ({total_bytes} bytes total)]"
-        ));
-        return Ok(out);
+    } else {
+        let start_idx = start_line.unwrap_or(1).saturating_sub(1);
+        let end_idx = match (end_line, max_lines) {
+            (Some(end), _) => end.min(all_lines.len()),
+            (None, Some(lim)) => start_idx.saturating_add(lim).min(all_lines.len()),
+            (None, None) => start_idx
+                .saturating_add(DEFAULT_READ_MAX_LINES)
+                .min(all_lines.len()),
+        };
+        if start_idx >= all_lines.len() || start_idx >= end_idx {
+            (
+                format!(
+                    "File: {rel} (0 lines in requested range; {} total lines)",
+                    all_lines.len()
+                ),
+                false,
+            )
+        } else {
+            let mut out = String::new();
+            let mut produced_bytes = 0usize;
+            let mut line_truncated = false;
+            for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
+                let formatted = format!("{:>4}\t{line}\n", start_idx + offset + 1);
+                if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
+                    line_truncated = true;
+                    break;
+                }
+                out.push_str(&formatted);
+                produced_bytes += formatted.len();
+            }
+            if line_truncated || byte_truncated {
+                out.push_str(&format!("[truncated at byte limit {max_bytes}]\n"));
+            }
+            (out, false)
+        }
+    };
+
+    // Never emit a dedup receipt that is larger than (or equal to) the text it replaces.
+    if let Some(receipt) = matched_dedup_receipt {
+        if receipt.len() < result_text.len() {
+            return Ok(receipt);
+        }
     }
 
-    let start_idx = start_line.unwrap_or(1).saturating_sub(1);
-    let end_idx = match (end_line, max_lines) {
-        (Some(end), _) => end.min(all_lines.len()),
-        (None, Some(lim)) => start_idx.saturating_add(lim).min(all_lines.len()),
-        (None, None) => start_idx
-            .saturating_add(DEFAULT_READ_MAX_LINES)
-            .min(all_lines.len()),
-    };
-    if start_idx >= all_lines.len() || start_idx >= end_idx {
-        return Ok(format!(
-            "File: {rel} (0 lines in requested range; {} total lines)",
-            all_lines.len()
-        ));
-    }
-    let mut out = String::new();
-    let mut produced_bytes = 0usize;
-    let mut line_truncated = false;
-    for (offset, line) in all_lines[start_idx..end_idx].iter().enumerate() {
-        let formatted = format!("{:>4}\t{line}\n", start_idx + offset + 1);
-        if produced_bytes + formatted.len() > max_bytes && !out.is_empty() {
-            line_truncated = true;
-            break;
+    if let (Some(ctx), Some((resolved, mtime_ns)), Some(sha)) =
+        (dedup, payload.local_meta, content_sha256)
+    {
+        if let Ok(mut tracker) = ctx.tracker.lock() {
+            tracker.record_read(
+                resolved,
+                range_key,
+                SeenReadEntry {
+                    content_sha256: sha,
+                    mtime_ns,
+                    size: total_bytes,
+                    call_id: ctx.call_id.to_owned(),
+                    compaction_epoch: ctx.compaction_epoch,
+                    enclosing_full_file,
+                },
+            );
         }
-        out.push_str(&formatted);
-        produced_bytes += formatted.len();
     }
-    if line_truncated || byte_truncated {
-        out.push_str(&format!("[truncated at byte limit {max_bytes}]\n"));
-    }
-    Ok(out)
+
+    Ok(result_text)
 }
 
 /// Execute `read_file` / `read_files`. Returns `(output, is_error)`.
@@ -559,45 +775,72 @@ pub(super) fn tool_read_file_with(
     args: &Value,
     registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> (String, bool) {
-    read_files_with(args, |rel, read_cap| {
-        if rel.starts_with(WORKSPACE_URI_PREFIX) {
-            return read_prefix(rel, read_cap, &registered_read);
-        }
-        let resolved = resolve_confined_path(workspace, rel)?;
-        let metadata =
-            fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
-        if metadata.is_dir() {
-            return Err(format!("Error reading {rel}: path is a directory"));
-        }
-        let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
-            .map_err(|err| format!("Error reading {rel}: {err}"))?;
-        Ok((bytes, truncated, metadata.len()))
-    })
+    tool_read_file_with_dedup(workspace, args, None, registered_read)
+}
+
+pub(super) fn tool_read_file_with_dedup(
+    workspace: &Path,
+    args: &Value,
+    dedup: Option<&ReadDedupContext<'_>>,
+    registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> (String, bool) {
+    read_files_with(
+        args,
+        |rel, read_cap| {
+            if rel.starts_with(WORKSPACE_URI_PREFIX) {
+                return read_prefix(rel, read_cap, &registered_read);
+            }
+            let resolved = resolve_confined_path(workspace, rel)?;
+            let metadata =
+                fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
+            if metadata.is_dir() {
+                return Err(format!("Error reading {rel}: path is a directory"));
+            }
+            let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
+                .map_err(|err| format!("Error reading {rel}: {err}"))?;
+            let mtime_ns = metadata_mtime_ns(&metadata);
+            Ok(ReadPayload {
+                bytes,
+                truncated,
+                total_bytes: metadata.len(),
+                local_meta: Some((resolved, mtime_ns)),
+            })
+        },
+        dedup,
+    )
 }
 
 pub(super) fn tool_read_file_with_prefix(
     args: &Value,
     reader: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> (String, bool) {
-    read_files_with(args, |relative, limit| {
-        read_prefix(relative, limit, &reader)
-    })
+    read_files_with(
+        args,
+        |relative, limit| read_prefix(relative, limit, &reader),
+        None,
+    )
 }
 
 fn read_prefix(
     relative: &str,
     limit: usize,
     reader: &impl Fn(&str, usize) -> Result<FilePrefix, String>,
-) -> Result<(Vec<u8>, bool, u64), String> {
+) -> Result<ReadPayload, String> {
     let prefix =
         reader(relative, limit).map_err(|error| format!("Error reading {relative}: {error}"))?;
     let truncated = prefix.total_bytes > prefix.bytes.len() as u64;
-    Ok((prefix.bytes, truncated, prefix.total_bytes))
+    Ok(ReadPayload {
+        bytes: prefix.bytes,
+        truncated,
+        total_bytes: prefix.total_bytes,
+        local_meta: None,
+    })
 }
 
 fn read_files_with(
     args: &Value,
-    read: impl Fn(&str, usize) -> Result<(Vec<u8>, bool, u64), String>,
+    read: impl Fn(&str, usize) -> Result<ReadPayload, String>,
+    dedup: Option<&ReadDedupContext<'_>>,
 ) -> (String, bool) {
     let reads = args.get("reads").and_then(Value::as_array);
     let paths = args.get("paths").and_then(Value::as_array);
@@ -626,7 +869,7 @@ fn read_files_with(
                 });
                 continue;
             };
-            match read_single_file(rel, options, &read) {
+            match read_single_file(rel, options, &read, dedup) {
                 Ok(text) => sections.push(format!("=== {rel} ===\n{text}")),
                 Err(err) => {
                     any_error = true;
@@ -643,7 +886,7 @@ fn read_files_with(
     else {
         return ("Error: read_file requires path".into(), true);
     };
-    match read_single_file(rel, args, &read) {
+    match read_single_file(rel, args, &read, dedup) {
         Ok(text) => (text, false),
         Err(err) => (err, true),
     }
@@ -1717,4 +1960,162 @@ pub(super) fn tool_apply_patch_with_paths(
         receipt.push_str(&post_notes.join("\n"));
     }
     (receipt, false, modified_paths)
+}
+
+#[cfg(test)]
+mod read_dedup_tests {
+    use super::*;
+    use crate::engine::cancel::CancelToken;
+    use crate::engine::ports::ToolPort;
+    use crate::engine::tools::ProductionToolPort;
+    use crate::engine::types::{ToolCall, ToolRun};
+    use serde_json::json;
+
+    #[test]
+    fn fresh_unchanged_read_dedup_returns_receipt_and_invalidates_on_edit_and_compaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-read-dedup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = concat!(
+            "// sample.rs header documentation line for deterministic deduplication verification\n",
+            "pub fn line2_compute(input: usize) -> usize { input.saturating_mul(2).saturating_add(1) }\n",
+            "pub fn line3_combine(a: usize, b: usize) -> usize { a.saturating_add(b).saturating_mul(3) }\n",
+            "pub fn line4_finish(val: usize) -> String { format!(\"computed-result-value={val}\") }\n",
+        );
+        std::fs::write(dir.join("sample.rs"), body).unwrap();
+
+        let port = ProductionToolPort::new(dir.clone(), 1, "task-dedup", None, None);
+        let cancel = CancelToken::new();
+
+        // 1. Initial full read returns full file body.
+        let r1 = port.run(
+            &ToolCall {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "sample.rs"}).to_string(),
+            },
+            &cancel,
+        );
+        let ToolRun::Finished {
+            output: o1,
+            is_error: false,
+        } = r1
+        else {
+            panic!("expected successful first read");
+        };
+        assert_eq!(o1, body);
+
+        // 2. Exact unchanged repeat returns concise dedup receipt citing call-1.
+        let r2 = port.run(
+            &ToolCall {
+                id: "call-2".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "sample.rs"}).to_string(),
+            },
+            &cancel,
+        );
+        let ToolRun::Finished {
+            output: o2,
+            is_error: false,
+        } = r2
+        else {
+            panic!("expected dedup receipt");
+        };
+        assert!(
+            o2.starts_with("[unchanged: sample.rs full, sha256=")
+                && o2.contains("already in context at call call-1]"),
+            "unexpected dedup receipt: {o2}"
+        );
+
+        // 3. Ranged read enclosed by live full read also deduplicates cleanly.
+        let r3 = port.run(
+            &ToolCall {
+                id: "call-3".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "sample.rs", "start_line": 2, "end_line": 3}).to_string(),
+            },
+            &cancel,
+        );
+        let ToolRun::Finished {
+            output: o3,
+            is_error: false,
+        } = r3
+        else {
+            panic!("expected enclosed range dedup receipt");
+        };
+        assert!(
+            o3.starts_with("[unchanged: sample.rs L2-L3, sha256=")
+                && o3.contains("already in context at call call-1]"),
+            "unexpected ranged dedup receipt: {o3}"
+        );
+
+        // 4. Context compaction advances epoch -> next read returns full content again.
+        port.on_context_compacted();
+        let r4 = port.run(
+            &ToolCall {
+                id: "call-4".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "sample.rs"}).to_string(),
+            },
+            &cancel,
+        );
+        let ToolRun::Finished {
+            output: o4,
+            is_error: false,
+        } = r4
+        else {
+            panic!("expected full read after compaction");
+        };
+        assert_eq!(o4, body);
+
+        // 5. Editing the file invalidates cached read -> next read returns updated content.
+        let edit_run = port.run(
+            &ToolCall {
+                id: "call-edit".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "sample.rs",
+                    "old_text": "line2_compute",
+                    "new_text": "line2_edited"
+                })
+                .to_string(),
+            },
+            &cancel,
+        );
+        assert!(matches!(
+            edit_run,
+            ToolRun::Finished {
+                is_error: false,
+                ..
+            }
+        ));
+
+        let r5 = port.run(
+            &ToolCall {
+                id: "call-5".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "sample.rs"}).to_string(),
+            },
+            &cancel,
+        );
+        let ToolRun::Finished {
+            output: o5,
+            is_error: false,
+        } = r5
+        else {
+            panic!("expected post-edit full read");
+        };
+        assert!(
+            o5.contains("line2_edited"),
+            "expected updated content: {o5}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

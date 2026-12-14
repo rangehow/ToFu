@@ -164,3 +164,152 @@ impl RuntimeSessionStore for MemorySessionStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{build_handoff_record, project_context, HandoffSummary, PreparedContext};
+    use crate::contracts::{ContextAuthority, RuntimeCapabilities};
+
+    fn sample_session() -> RuntimeSession {
+        RuntimeSession {
+            runtime_instance_id: "rt-1".to_string(),
+            external_session_id: "ext-1".to_string(),
+            conversation_id: "conv-1".to_string(),
+            environment_id: "local".to_string(),
+            workspace_id: "/ws/default".to_string(),
+            generation: 2,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn from_session_validates_session_and_required_identifiers() {
+        let mut bad_session = sample_session();
+        bad_session.external_session_id = "  ".to_string();
+        assert_eq!(
+            RuntimeSessionBinding::from_session("conv-1", "owner-1", &bad_session, ""),
+            Err(RuntimeError::invalid("external_session_id is required"))
+        );
+
+        let mut zero_gen = sample_session();
+        zero_gen.generation = 0;
+        assert_eq!(
+            RuntimeSessionBinding::from_session("conv-1", "owner-1", &zero_gen, ""),
+            Err(RuntimeError::invalid("generation must be positive"))
+        );
+
+        let valid = sample_session();
+        assert_eq!(
+            RuntimeSessionBinding::from_session("  ", "owner-1", &valid, ""),
+            Err(RuntimeError::invalid(
+                "conversation_id and owner_id are required"
+            ))
+        );
+        assert_eq!(
+            RuntimeSessionBinding::from_session("conv-1", "\t", &valid, ""),
+            Err(RuntimeError::invalid(
+                "conversation_id and owner_id are required"
+            ))
+        );
+
+        // Empty workspace_id falls back to session.workspace_id; explicit workspace_id overrides it.
+        let inherited =
+            RuntimeSessionBinding::from_session("conv-1", "owner-1", &valid, "").unwrap();
+        assert_eq!(inherited.workspace_id, "/ws/default");
+        assert_eq!(inherited.generation, 2);
+        assert_eq!(inherited.environment_id, "local");
+        assert!(inherited.last_committed_turn_id.is_empty());
+        assert!(inherited.delivered_context_digest.is_empty());
+        assert!(inherited.handoff_record_id.is_empty());
+        assert_eq!(inherited.updated_at, 0.0);
+
+        let overridden =
+            RuntimeSessionBinding::from_session("conv-1", "owner-1", &valid, "/ws/override")
+                .unwrap();
+        assert_eq!(overridden.workspace_id, "/ws/override");
+    }
+
+    #[test]
+    fn committed_updates_turn_digest_and_handoff_record_id_selectively() {
+        let session = sample_session();
+        let binding =
+            RuntimeSessionBinding::from_session("conv-1", "owner-1", &session, "").unwrap();
+        let caps = RuntimeCapabilities {
+            context_authority: ContextAuthority::External,
+            supports_model_round: false,
+            supports_system_prompt: true,
+            supports_context_injection: true,
+            supports_native_resume: true,
+            supports_native_fork: false,
+            supports_native_compaction: false,
+            supports_steering: false,
+            supports_mcp: false,
+            supports_approvals: false,
+            supports_usage: false,
+            supports_background_execution: false,
+            protocol_version: "v1".to_string(),
+            evidence: Vec::new(),
+        };
+        let proj = project_context(
+            &PreparedContext::default(),
+            &caps,
+            Some(&HandoffSummary {
+                objective: "ship".to_string(),
+                ..HandoffSummary::default()
+            }),
+            "",
+            None,
+        );
+        let handoff = build_handoff_record("conv-1", &session, &proj, 100.0);
+
+        let first = binding.committed("turn-1", "digest-1", Some(&handoff), 12.5);
+        assert_eq!(first.last_committed_turn_id, "turn-1");
+        assert_eq!(first.delivered_context_digest, "digest-1");
+        assert_eq!(first.handoff_record_id, handoff.handoff_id);
+        assert_eq!(first.updated_at, 12.5);
+
+        // Empty turn_id and None handoff preserve the previously committed turn & handoff_id.
+        let second = first.committed("", "digest-2", None, 25.0);
+        assert_eq!(second.last_committed_turn_id, "turn-1");
+        assert_eq!(second.delivered_context_digest, "digest-2");
+        assert_eq!(second.handoff_record_id, handoff.handoff_id);
+        assert_eq!(second.updated_at, 25.0);
+
+        // New non-empty turn_id advances last_committed_turn_id.
+        let third = second.committed("turn-2", "digest-3", None, 30.0);
+        assert_eq!(third.last_committed_turn_id, "turn-2");
+        assert_eq!(third.delivered_context_digest, "digest-3");
+        assert_eq!(third.handoff_record_id, handoff.handoff_id);
+    }
+
+    #[test]
+    fn memory_session_store_put_overwrite_delete_and_isolates_scopes() {
+        let store = MemorySessionStore::default();
+        let session = sample_session();
+        let b1 = RuntimeSessionBinding::from_session("conv-1", "owner-a", &session, "").unwrap();
+        let b2 = RuntimeSessionBinding::from_session("conv-1", "owner-b", &session, "").unwrap();
+        let b3 = RuntimeSessionBinding::from_session("conv-2", "owner-a", &session, "").unwrap();
+
+        store.put(b1.clone());
+        store.put(b2.clone());
+        store.put(b3.clone());
+
+        assert_eq!(store.get("owner-a", "conv-1", "rt-1"), Some(b1.clone()));
+        assert_eq!(store.get("owner-b", "conv-1", "rt-1"), Some(b2.clone()));
+        assert_eq!(store.get("owner-a", "conv-2", "rt-1"), Some(b3.clone()));
+        assert_eq!(store.get("owner-a", "conv-1", "rt-2"), None);
+
+        // Overwrite updates only the matching composite key.
+        let updated = b1.committed("turn-9", "dig-9", None, 99.0);
+        store.put(updated.clone());
+        assert_eq!(store.get("owner-a", "conv-1", "rt-1"), Some(updated));
+        assert_eq!(store.get("owner-b", "conv-1", "rt-1"), Some(b2.clone()));
+
+        // Deleting one scope leaves sibling owners and conversations untouched.
+        store.delete("owner-a", "conv-1", "rt-1");
+        assert_eq!(store.get("owner-a", "conv-1", "rt-1"), None);
+        assert_eq!(store.get("owner-b", "conv-1", "rt-1"), Some(b2));
+        assert_eq!(store.get("owner-a", "conv-2", "rt-1"), Some(b3));
+    }
+}

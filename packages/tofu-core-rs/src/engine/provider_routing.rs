@@ -558,11 +558,30 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let Some(document) = row.get("document").and_then(Value::as_object) else {
             return Ok(None);
         };
-        let weighted_price = |offering: &serde_json::Map<String, Value>| -> Option<u64> {
-            let pricing = offering.get("actual_pricing").and_then(Value::as_object)?;
-            let input = pricing.get("input").and_then(Value::as_f64)?.max(0.0);
-            let output = pricing.get("output").and_then(Value::as_f64)?.max(0.0);
-            Some(((0.85 * input + 0.15 * output) * 1_000_000.0) as u64)
+        let weighted_price = |offering: &serde_json::Map<String, Value>,
+                              model_id_hint: Option<&str>|
+         -> Option<u64> {
+            if let Some(pricing) = offering.get("actual_pricing").and_then(Value::as_object) {
+                if let (Some(input), Some(output)) = (
+                    pricing.get("input").and_then(Value::as_f64),
+                    pricing.get("output").and_then(Value::as_f64),
+                ) {
+                    if input.is_finite() && output.is_finite() && input >= 0.0 && output >= 0.0 {
+                        return Some(((0.85 * input + 0.15 * output) * 1_000_000.0) as u64);
+                    }
+                }
+            }
+            let model_id = model_id_hint.or_else(|| {
+                offering
+                    .get("model")
+                    .and_then(|m| m.get("model_id"))
+                    .and_then(Value::as_str)
+            })?;
+            let pricing = super::cost::lookup_model_pricing(model_id, None)?;
+            Some(
+                ((0.85 * pricing.input_per_million + 0.15 * pricing.output_per_million)
+                    * 1_000_000.0) as u64,
+            )
         };
         let offerings = collect_objects(document.get("offerings"));
         let main_weighted_floor: Option<u64> = main_model_id.and_then(|target_model| {
@@ -578,8 +597,15 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                                 mid == target_model || target_model.ends_with(&format!("/{mid}"))
                             })
                 })
-                .filter_map(|off| weighted_price(off))
+                .filter_map(|off| weighted_price(off, Some(target_model)))
                 .min()
+                .or_else(|| {
+                    let pricing = super::cost::lookup_model_pricing(target_model, None)?;
+                    Some(
+                        ((0.85 * pricing.input_per_million + 0.15 * pricing.output_per_million)
+                            * 1_000_000.0) as u64,
+                    )
+                })
         });
         let models = collect_objects(document.get("models"));
         let model_has_cheap = |creator_id: &str, model_id: &str| -> bool {
@@ -592,7 +618,37 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                         .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("cheap")))
             })
         };
-        let mut candidates: Vec<(u64, u64, String, String)> = Vec::new();
+        let fresh_aa_score_x100 =
+            |offering: &serde_json::Map<String, Value>, creator_id: &str, model_id: &str| -> u64 {
+                let extract = |obj: &serde_json::Map<String, Value>| -> Option<f64> {
+                    obj.get("aa_score")
+                        .or_else(|| obj.get("aa_intelligence"))
+                        .or_else(|| {
+                            obj.get("capability_profile")
+                                .and_then(Value::as_object)
+                                .and_then(|p| {
+                                    p.get("aa_score")
+                                        .or_else(|| p.get("intelligence"))
+                                        .or_else(|| p.get("quality_rank"))
+                                })
+                        })
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                };
+                let score = extract(offering).or_else(|| {
+                    models
+                        .iter()
+                        .find(|model| {
+                            model.get("creator_id").and_then(Value::as_str) == Some(creator_id)
+                                && model.get("model_id").and_then(Value::as_str) == Some(model_id)
+                        })
+                        .and_then(|model| extract(model))
+                });
+                score.map_or(0, |v| (v * 100.0).round() as u64)
+            };
+        // Sort tuple: (unpriced_rank: 0=priced / 1=unpriced, weighted_price, reverse_aa_score, priority, offering_id, model_id)
+        let mut candidates: Vec<(u8, u64, std::cmp::Reverse<u64>, u64, String, String)> =
+            Vec::new();
         for offering in offerings {
             if offering.get("enabled").and_then(Value::as_bool) == Some(false)
                 || offering.get("stale").and_then(Value::as_bool) == Some(true)
@@ -619,28 +675,35 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             if !offering_cheap && !model_has_cheap(creator_id, model_id) {
                 continue;
             }
-            let price_score = weighted_price(offering).unwrap_or(u64::MAX);
+            let known_price = weighted_price(offering, Some(model_id));
+            let (unpriced_rank, price_score) = match known_price {
+                Some(price) => (0u8, price),
+                None => (1u8, u64::MAX),
+            };
             // Enforce strict savings when the main model's weighted price is known.
             if let Some(main_price) = main_weighted_floor {
-                if main_price > 0 && price_score >= main_price {
+                if main_price > 0 && (unpriced_rank == 1 || price_score >= main_price) {
                     continue;
                 }
             }
+            let aa_score = fresh_aa_score_x100(offering, creator_id, model_id);
             let priority = offering
                 .get("priority")
                 .and_then(Value::as_u64)
                 .unwrap_or(u64::MAX);
             candidates.push((
+                unpriced_rank,
                 price_score,
+                std::cmp::Reverse(aa_score),
                 priority,
                 offering_id.to_owned(),
                 model_id.to_owned(),
             ));
         }
-        candidates.sort_by_key(|(price, priority, offering_id, _)| {
-            (*price, *priority, offering_id.clone())
+        candidates.sort_by_key(|(unpriced, price, aa, priority, offering_id, _)| {
+            (*unpriced, *price, *aa, *priority, offering_id.clone())
         });
-        for (_, _, offering_id, model_id) in candidates {
+        for (_, _, _, _, offering_id, model_id) in candidates {
             let lookup = RouteLookup {
                 tenant_id: tenant_id.to_owned(),
                 offering_id: Some(offering_id),

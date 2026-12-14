@@ -1,6 +1,6 @@
 //! Process-lifecycle state owned by this composition.
 //!
-//! The retained application runs under `tofu-manager` (the Python supervisor),
+//! The application runs under the `tofu-manager` supervisor,
 //! which owns restart commit points, rollback and resident-process replacement.
 //! A single-process Rust-only server cannot claim those manager duties yet, so
 //! this module owns only the state it can truthfully observe and transition:

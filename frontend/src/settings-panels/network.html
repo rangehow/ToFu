@@ -1,4 +1,22 @@
         <div class="settings-tab-panel" id="settingsTab_network">
+          <div class="stg-remote-access-card" id="settingsNetworkRemoteAccessCard" data-active="false">
+            <div class="stg-remote-access-copy">
+              <div class="stg-remote-access-title-row">
+                <span class="stg-remote-access-dot" id="settingsNetworkRemoteDot" aria-hidden="true"></span>
+                <span class="settings-section-title" style="margin:0" data-i18n="devicesPage.remote.title">公网穿透与手机扫码连接</span>
+              </div>
+              <p class="settings-desc stg-remote-access-desc" id="settingsNetworkRemoteStatus" data-i18n="devicesPage.remote.introLead">即使服务器位于校园网、实验室或家用路由器内网，也无需申请公网 IP：通过加密出站隧道自动生成 HTTPS 公网地址，手机扫码即可直接登录。</p>
+              <div class="stg-remote-access-url" id="settingsNetworkRemoteUrlRow" hidden>
+                <code id="settingsNetworkRemoteUrl"></code>
+                <button type="button" class="auth-src-btn ghost sm" id="settingsNetworkRemoteCopyBtn" data-i18n="devicesPage.wizard.copy">复制</button>
+              </div>
+            </div>
+            <div class="stg-remote-access-actions">
+              <button type="button" class="auth-src-btn sm" id="settingsNetworkRemoteOpenBtn" data-tofu-action="openRemoteAccess()" data-i18n="devicesPage.hub.mobileConnectBtn">手机连接</button>
+            </div>
+          </div>
+
+          <div class="settings-divider"></div>
           <div class="settings-section-title" data-i18n="settings.proxyPoolTitle">代理池</div>
           <p class="settings-desc" data-i18n-html="settings.proxyPoolBody">粘贴完整代理链接，按顺序尝试，失败自动切换。</p>
           <div id="proxyEnvBanner" class="settings-hint-banner" style="display:none;margin-top:0;margin-bottom:12px">

@@ -132,7 +132,7 @@ async fn load_legacy_migration_sources(
         }
         _ => {
             let sc_path = routes.config_dir().join("server_config.json");
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 std::fs::read_to_string(&sc_path)
                     .ok()
                     .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -193,7 +193,7 @@ async fn load_legacy_migration_sources(
                                     .to_owned();
                                 if !ct.is_empty() {
                                     let config_dir = routes.config_dir();
-                                    let opened = tokio::task::spawn_blocking(move || {
+                                    let opened = crate::spawn_blocking(move || {
                                         open_bound_secret(
                                             &config_dir,
                                             &ct,
@@ -547,7 +547,7 @@ pub(super) async fn handle_migration_commit(
 
     if !staged_refs.is_empty() {
         let stamp_dir = routes.config_dir();
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             mark_model_routing_secrets_changed(&stamp_dir, owner);
         })
         .await;

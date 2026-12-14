@@ -48,7 +48,7 @@ pub(super) async fn reindex(
         );
     };
     let data_dir = routes.data_dir().to_path_buf();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let prepared = crate::spawn_blocking(move || {
         let filename = document
             .get("name")
             .and_then(Value::as_str)

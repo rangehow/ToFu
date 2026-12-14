@@ -19,7 +19,7 @@ use tofu_oauth::token_store::{
 pub(super) async fn eligible(config: &Path, owner: i64, tenant: &str) -> Option<Value> {
     let config = config.to_owned();
     let tenant = tenant.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let (record, proof) =
             read_owned_codex_record(&config, owner, &tenant, personal_owner(owner))?;
         refresh_token(&record)?;
@@ -40,7 +40,7 @@ pub(super) async fn refresh(
     let tenant = route.tenant.clone();
     let owner = route.owner;
     let personal = personal_owner(owner);
-    let (refresh_lock, record, proof) = tokio::task::spawn_blocking(move || {
+    let (refresh_lock, record, proof) = crate::spawn_blocking(move || {
         let lock = lock_file(&config_path.join("oauth/codex.json.refresh.lock"))?;
         let (record, proof) = read_owned_codex_record(&config_path, owner, &tenant, personal)?;
         Some((lock, record, proof))
@@ -98,7 +98,7 @@ pub(super) async fn refresh(
     };
     let config = config.to_owned();
     let tenant = route.tenant.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let _refresh_lock = refresh_lock;
         let directory = config.join("oauth");
         let _file_lock = lock_file(&directory.join("codex.json.lock"))?;
@@ -122,7 +122,7 @@ pub(super) async fn invalidate_bearer(
     let config = config.to_owned();
     let tenant = tenant.to_owned();
     let issued_digest = issued_digest.to_owned();
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         read_owned_codex_record(&config, owner, &tenant, personal_owner(owner))?;
         let directory = config.join("oauth");
         // Refresh, login, and logout obtain the refresh lock before the record lock.

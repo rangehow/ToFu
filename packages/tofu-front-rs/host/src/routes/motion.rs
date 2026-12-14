@@ -647,10 +647,9 @@ pub(crate) async fn handle(
         MotionRoute::Status => {
             let data_dir = routes.data_dir();
             let project_root = routes.project_root();
-            let mut env =
-                tokio::task::spawn_blocking(move || probe_motion_env(&data_dir, &project_root))
-                    .await
-                    .unwrap_or_else(|_| json!({ "ok": false, "issues": [] }));
+            let mut env = crate::spawn_blocking(move || probe_motion_env(&data_dir, &project_root))
+                .await
+                .unwrap_or_else(|_| json!({ "ok": false, "issues": [] }));
             // Check owner TTS availability via model_routing.get (fast-path: 0 offerings -> false).
             let mut mr_payload = Map::new();
             mr_payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
@@ -1453,7 +1452,7 @@ pub(crate) async fn handle(
             let tenant = motion_tenant.to_owned();
             let style = Value::Object(style.clone());
             let origin_request = request_id.to_owned();
-            let answer = tokio::task::spawn_blocking(move || {
+            let answer = crate::spawn_blocking(move || {
                 runtime.start(owner_id, &tenant, &task_id, &style, &origin_request)
             })
             .await

@@ -109,7 +109,7 @@ impl OfficeReports {
         feed.running = true;
         drop(feed);
         let routes = routes.clone();
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             loop {
                 let (owner, entry, triggered_convs) = {
                     let mut feed = routes

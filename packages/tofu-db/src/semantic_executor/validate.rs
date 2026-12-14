@@ -158,7 +158,7 @@ impl serde::Serialize for SortedCanonicalValue<'_> {
             Value::Object(map) => {
                 let mut entries: Vec<(&String, &Value)> = map.iter().collect();
                 if entries.len() > 1 {
-                    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                    entries.sort_unstable_by_key(|(a, _)| *a);
                 }
                 let mut state = serializer.serialize_map(Some(entries.len()))?;
                 for (k, v) in entries {
@@ -193,7 +193,7 @@ pub(super) fn canonical_request(
     bytes.extend_from_slice(b",\"payload\":{");
     let mut entries: Vec<(&String, &Value)> = payload.iter().collect();
     if entries.len() > 1 {
-        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        entries.sort_unstable_by_key(|(a, _)| *a);
     }
     let mut owner_range = None;
     for (index, (key, value)) in entries.iter().enumerate() {

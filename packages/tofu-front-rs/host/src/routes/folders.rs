@@ -454,7 +454,7 @@ async fn handle_create_folder(
     let created_at = now_millis();
     let folders_path = routes.config_dir().join("folders.json");
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::spawn_blocking(move || {
         update_json_file_atomic::<_, Value, &'static str>(
             &folders_path,
             Value::Array(Vec::new()),
@@ -547,7 +547,7 @@ async fn handle_update_folder(
     let folders_path = routes.config_dir().join("folders.json");
     let target_id = folder_id.to_owned();
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::spawn_blocking(move || {
         update_json_file_atomic::<_, Option<Value>, UpdateErr>(
             &folders_path,
             Value::Array(Vec::new()),
@@ -691,7 +691,7 @@ async fn handle_delete_folder(
     let folders_path = routes.config_dir().join("folders.json");
     let target_id = folder_id.to_owned();
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::spawn_blocking(move || {
         update_json_file_atomic::<_, bool, &'static str>(
             &folders_path,
             Value::Array(Vec::new()),
@@ -752,7 +752,7 @@ async fn handle_reorder_folders(
     };
 
     let folders_path = routes.config_dir().join("folders.json");
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::spawn_blocking(move || {
         update_json_file_atomic::<_, (), &'static str>(
             &folders_path,
             Value::Array(Vec::new()),

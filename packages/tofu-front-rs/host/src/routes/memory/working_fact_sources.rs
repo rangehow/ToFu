@@ -89,7 +89,7 @@ async fn read_criteria(
     let tenant = tenant.map(str::to_owned);
     let conversation = conversation.to_owned();
     let id = id.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         let target = if target == Target::TurnCriterion {
             review::Target::Turn {
                 conversation: &conversation,

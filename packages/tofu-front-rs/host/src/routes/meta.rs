@@ -311,7 +311,7 @@ async fn handle_put_auth_mode(
         "since": since,
         "set_by": set_by,
     });
-    let write_res = tokio::task::spawn_blocking(move || {
+    let write_res = crate::spawn_blocking(move || {
         update_json_file_atomic(&auth_path, json!({}), false, |_| -> Result<_, ()> {
             Ok((Some(doc), ()))
         })

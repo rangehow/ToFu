@@ -126,7 +126,7 @@ impl<'a> SealSelection<'a> {
                 tools,
             });
         }
-        let files = tokio::task::spawn_blocking(move || {
+        let files = crate::spawn_blocking(move || {
             let mut physical = BTreeMap::new();
             let mut observed = BTreeMap::new();
             for (key, file) in files {

@@ -198,7 +198,7 @@ impl PushFrontDoor {
         let upgrade = hyper::upgrade::on(&mut request);
         let hub = Arc::clone(&self.hub);
         let timing = self.timing;
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             match upgrade.await {
                 Ok(upgraded) => {
                     let socket = WebSocketStream::from_raw_socket(

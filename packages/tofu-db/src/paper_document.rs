@@ -237,7 +237,7 @@ pub(crate) fn python_json(value: &Value, maximum: usize) -> io::Result<Vec<u8>> 
                 Value::Object(map) => {
                     let mut entries: Vec<(&String, &Value)> = map.iter().collect();
                     if entries.len() > 1 {
-                        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                        entries.sort_unstable_by_key(|(a, _)| *a);
                     }
                     let mut state = serializer.serialize_map(Some(entries.len()))?;
                     for (k, v) in entries {

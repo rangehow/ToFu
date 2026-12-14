@@ -110,7 +110,7 @@ pub(super) async fn guard_configuration_change(
             let data = routes.data_dir();
             let id = workspace.id.clone();
             let alias = binding.alias.clone();
-            let lease = tokio::task::spawn_blocking(move || {
+            let lease = crate::spawn_blocking(move || {
                 workspace_lease::acquire(
                     &data,
                     owner as u64,
@@ -221,7 +221,7 @@ impl Binding<'_> {
             self.workspace.clone(),
             self.alias.to_owned(),
         );
-        tokio::task::spawn_blocking(move || workspace_lease::acquire_remote_write(&data, owner as u64, &workspace, &alias))
+        crate::spawn_blocking(move || workspace_lease::acquire_remote_write(&data, owner as u64, &workspace, &alias))
             .await
             .map_err(io::Error::other)?
             .map_err(|error| {
@@ -635,7 +635,7 @@ fn ssh_identity(access: &SshAccess) -> String {
 }
 
 async fn ssh_connection(access: SshAccess) -> io::Result<SshWorkspaceConnection> {
-    tokio::task::spawn_blocking(move || SshWorkspaceConnection::prepare(&access))
+    crate::spawn_blocking(move || SshWorkspaceConnection::prepare(&access))
         .await
         .map_err(io::Error::other)?
 }

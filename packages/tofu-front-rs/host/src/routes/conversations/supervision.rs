@@ -857,7 +857,7 @@ async fn collect_bg_commands(routes: &NativeRoutes, owner_id: i64) -> HashMap<St
         return by_conv;
     };
     let Ok(Ok(activity)) =
-        tokio::task::spawn_blocking(move || execution.background_activity(owner_id)).await
+        crate::spawn_blocking(move || execution.background_activity(owner_id)).await
     else {
         return by_conv;
     };
@@ -1831,10 +1831,8 @@ pub(super) async fn handle_intervene_conversation(
                 if let Some(task_id) = job_task_id(job) {
                     if let Some(execution) = routes.task_execution().cloned() {
                         let tid = task_id.to_owned();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            execution.abort_task(owner_id, &tid)
-                        })
-                        .await;
+                        let _ = crate::spawn_blocking(move || execution.abort_task(owner_id, &tid))
+                            .await;
                     }
                     let mut cancel_p = Map::new();
                     cancel_p.insert("user_id".into(), json!(owner_id));
@@ -1857,7 +1855,7 @@ pub(super) async fn handle_intervene_conversation(
             if let Some(execution) = routes.task_execution().cloned() {
                 let cid = conv_id.to_owned();
                 let now_sys = std::time::SystemTime::now();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     execution.abort_conversation_before(owner_id, &cid, now_sys)
                 })
                 .await;
@@ -2116,7 +2114,7 @@ pub(super) async fn handle_intervene_conversation(
                         let gid = q.guidance_id.clone();
                         let reply = answer_text.clone();
                         matches!(
-                            tokio::task::spawn_blocking(move || {
+                            crate::spawn_blocking(move || {
                                 execution.answer_human_guidance(owner_id, &gid, &reply)
                             })
                             .await,
@@ -2601,7 +2599,7 @@ pub(super) async fn handle_watch_events_sse(
 
     let (tx, rx) = mpsc::channel::<Bytes>(32);
     let store = routes.store_arc();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let guard = WatchStreamGuard::register();
         let mut seen_sigs: HashMap<String, String> = HashMap::new();
         let empty_states = BTreeSet::new();

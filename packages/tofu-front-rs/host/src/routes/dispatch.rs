@@ -170,7 +170,7 @@ async fn handle_key_override(
     let today_clone = today.clone();
     let pk_clone = pair_key.clone();
 
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &stats_path,
             json!({

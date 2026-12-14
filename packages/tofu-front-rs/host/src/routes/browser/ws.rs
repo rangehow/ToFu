@@ -191,7 +191,7 @@ pub async fn handle_upgrade(
     }
 
     let upgrade = hyper::upgrade::on(&mut request);
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let Ok(upgraded) = upgrade.await else {
             return;
         };
@@ -289,7 +289,7 @@ async fn serve_browser_ws<S>(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
 
-    let writer = tokio::spawn(async move {
+    let writer = crate::spawn_task(async move {
         while let Some(msg) = out_rx.recv().await {
             if ws_tx.send(msg).await.is_err() {
                 break;
@@ -303,7 +303,7 @@ async fn serve_browser_ws<S>(
     let (template_tx, mut template_rx) = tokio::sync::watch::channel::<Option<Value>>(None);
     let pump_bridge = Arc::clone(&bridge);
     let pump_out = out_tx.clone();
-    let pump = tokio::spawn(async move {
+    let pump = crate::spawn_task(async move {
         // Wait for the first valid frame template from the extension.
         while template_rx.borrow().is_none() {
             if template_rx.changed().await.is_err() {
@@ -318,7 +318,7 @@ async fn serve_browser_ws<S>(
                 obj.insert("results".into(), Value::Array(Vec::new()));
             }
             let b = Arc::clone(&pump_bridge);
-            let res = tokio::task::spawn_blocking(move || b.poll(owner, &poll_body)).await;
+            let res = crate::spawn_blocking(move || b.poll(owner, &poll_body)).await;
             match res {
                 Ok(Ok(value)) => {
                     let has_commands = value["commands"]
@@ -370,8 +370,8 @@ async fn serve_browser_ws<S>(
                 // Immediately deliver any settled command receipts + claim pending commands.
                 let b = Arc::clone(&bridge);
                 let out = out_tx.clone();
-                tokio::spawn(async move {
-                    let res = tokio::task::spawn_blocking(move || b.poll(owner, &frame)).await;
+                crate::spawn_task(async move {
+                    let res = crate::spawn_blocking(move || b.poll(owner, &frame)).await;
                     if let Ok(Ok(value)) = res {
                         let _ = out.send(Message::Text(value.to_string().into())).await;
                     } else if let Ok(Err(err)) = res {

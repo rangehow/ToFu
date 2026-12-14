@@ -1926,7 +1926,7 @@ async fn commit_live_steer(
         let command_owned = command_id.to_owned();
         let text_owned = text.to_owned();
         let author_owned = author_val;
-        let _ = tokio::task::spawn_blocking(move || {
+        let _ = crate::spawn_blocking(move || {
             port.notify_steer(
                 owner,
                 &task_id_owned,
@@ -1988,7 +1988,7 @@ async fn enqueue_turn_input(
         Ok(item) => {
             routes.notify_conv_changed(owner, conversation_id, None, false);
             if let Some(port) = routes.dispatch_effects() {
-                let _ = tokio::task::spawn_blocking(move || port.wake_resident(owner)).await;
+                let _ = crate::spawn_blocking(move || port.wake_resident(owner)).await;
             }
             v4_json_response(
                 method,

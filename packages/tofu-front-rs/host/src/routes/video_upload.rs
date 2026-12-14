@@ -478,7 +478,7 @@ async fn finalize_streamed_video(
         let final_path = src_root.join(&stored_name);
         let tmp_src = streamed.tmp_path.clone();
         let scratch = streamed.scratch_dir.clone();
-        let move_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let move_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&src_root)?;
             if std::fs::rename(&tmp_src, &final_path).is_err() {
                 std::fs::copy(&tmp_src, &final_path)?;
@@ -597,7 +597,7 @@ async fn finalize_streamed_video(
     let status_clone = status.clone();
     let fname_clone = streamed.filename.clone();
     let total_bytes = streamed.total_bytes;
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         let _ =
             update_json_file_atomic::<_, (), String>(&reg_path, json!({}), false, |mut root| {
                 let obj = match root.as_object_mut() {

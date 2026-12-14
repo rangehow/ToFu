@@ -298,7 +298,7 @@ pub(super) async fn start(
         images,
     };
     let task = task_id.clone();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let outcome = generate(&routes_for_task, &task, generation, &mut stop).await;
         let event = finish_paper_task(&task, outcome);
         drop(signal);
@@ -407,7 +407,7 @@ async fn generate(
     if let (Some(audio), Some(request)) = (audio, speech) {
         let owner = key["user_id"].as_i64().expect("authenticated owner");
         let job = task_id.to_owned();
-        let file = tokio::task::spawn_blocking(move || {
+        let file = crate::spawn_blocking(move || {
             audio::install(&request.uploads, owner, &hash, &job, audio.wav)
         })
         .await

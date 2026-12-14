@@ -187,7 +187,7 @@ async fn evaluate_model_timer(
         poll_count,
         billing: CompactionBilling { wallet, margin },
     };
-    tokio::task::spawn_blocking(move || executor.check_paid_timer(request))
+    crate::spawn_blocking(move || executor.check_paid_timer(request))
         .await
         .map_err(|_| unavailable())?
         .map(Some)

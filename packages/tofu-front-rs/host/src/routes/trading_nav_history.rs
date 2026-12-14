@@ -106,7 +106,7 @@ async fn read_query(query: Option<&str>) -> Option<(String, String, String)> {
                 None => DEFAULT_HISTORY_DAYS,
             };
             let distance = days.checked_mul(SECONDS_PER_DAY)?;
-            let (start, end) = tokio::task::spawn_blocking(move || {
+            let (start, end) = crate::spawn_blocking(move || {
                 let seconds = now_millis().div_euclid(1000);
                 let local = seconds.checked_add(local_utc_offset_seconds(seconds))?;
                 let start = local.checked_sub(distance)?;

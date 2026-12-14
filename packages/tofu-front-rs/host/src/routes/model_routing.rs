@@ -352,7 +352,7 @@ async fn unavailable_local_cli_connections(
                 } else {
                     let owner = principal.and_then(|ctx| ctx.owner_user_id).unwrap_or(0);
                     let cfg = routes.config_dir();
-                    let ok = tokio::task::spawn_blocking(move || {
+                    let ok = crate::spawn_blocking(move || {
                         super::oauth_flow::host_codex_is_usable_sync(&cfg, owner)
                     })
                     .await

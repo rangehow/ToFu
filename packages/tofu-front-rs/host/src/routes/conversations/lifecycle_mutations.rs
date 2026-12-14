@@ -210,7 +210,7 @@ async fn abort_active_conversation_jobs(routes: &NativeRoutes, owner_id: i64, co
                 .await;
             if let Some(port) = routes.task_execution().cloned() {
                 let task_id_owned = task_id.to_owned();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::spawn_blocking(move || {
                     let _ = port.abort_task(owner_id, &task_id_owned);
                 })
                 .await;

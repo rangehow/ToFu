@@ -780,7 +780,7 @@ pub(in crate::routes) async fn handle_task_stream(
     let store = routes.store_arc();
     let has_wake_broker = routes.wake_broker.is_some();
     let task_id_owned = task_id.to_owned();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         struct TaskNotifierGuard {
             task_id: String,
             owner: i64,

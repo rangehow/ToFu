@@ -147,7 +147,7 @@ pub(super) async fn start_initial(
 ) -> Option<Response<BoxBody>> {
     let runtime = Arc::clone(routes.motion_subtitle_tasks.as_ref()?);
     let request_id = request.request_id.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.start_initial(request))
+    let result = crate::spawn_blocking(move || runtime.start_initial(request))
         .await
         .unwrap_or_else(|_| {
             Err(TaskExecutionFailure::new(
@@ -168,7 +168,7 @@ pub(super) async fn start_film(
 ) -> Option<Response<BoxBody>> {
     let runtime = Arc::clone(routes.motion_subtitle_tasks.as_ref()?);
     let request_id = request.request_id.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.start_film(request))
+    let result = crate::spawn_blocking(move || runtime.start_film(request))
         .await
         .unwrap_or_else(|_| {
             Err(TaskExecutionFailure::new(
@@ -201,7 +201,7 @@ pub(super) async fn start_scene(
             )),
         ));
     };
-    let result = tokio::task::spawn_blocking(move || runtime.start_scene(request))
+    let result = crate::spawn_blocking(move || runtime.start_scene(request))
         .await
         .unwrap_or_else(|_| {
             Err(TaskExecutionFailure::new(

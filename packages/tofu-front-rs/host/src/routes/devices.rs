@@ -1527,7 +1527,7 @@ async fn handle_client_diag(
     let requesting_owner = owner.to_string();
     let diag_path = routes.logs_dir().join("desktop_client_diag.log");
 
-    let entries = match tokio::task::spawn_blocking(move || {
+    let entries = match crate::spawn_blocking(move || {
         read_client_diag_entries(&diag_path, &requesting_owner, include_all)
     })
     .await
@@ -2478,7 +2478,7 @@ async fn handle_desktop_build(
         return v4_unauthorized(method, path, request_id);
     }
     let dist_dir = desktop_dist_dir(routes);
-    let data = tokio::task::spawn_blocking(move || {
+    let data = crate::spawn_blocking(move || {
         let manifest = load_desktop_dist_manifest(&dist_dir);
         let linux = manifest
             .get("build")
@@ -2584,7 +2584,7 @@ async fn handle_desktop_build_start(
     });
     let state_clone = build_state.clone();
     let manifest_path = dist_dir.join("manifest.json");
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = crate::spawn_blocking(move || {
         let _ =
             crate::routes::update_json_file_atomic(&manifest_path, json!({}), false, |current| {
                 let mut obj = current.as_object().cloned().unwrap_or_default();
@@ -2643,7 +2643,7 @@ async fn handle_desktop_download(
     }
     let dist_dir = desktop_dist_dir(routes);
     let fname = filename.to_owned();
-    let resolved = tokio::task::spawn_blocking(move || {
+    let resolved = crate::spawn_blocking(move || {
         let manifest = load_desktop_dist_manifest(&dist_dir);
         let has_entry = manifest
             .get("artifacts")
@@ -2768,8 +2768,7 @@ async fn handle_client_diag_submit(
     line.push('\n');
     let diag_path = routes.logs_dir().join("desktop_client_diag.log");
     let write_res =
-        tokio::task::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes()))
-            .await;
+        crate::spawn_blocking(move || append_client_diag_line(&diag_path, line.as_bytes())).await;
 
     match write_res {
         Ok(Ok(())) => v4_json_response(
@@ -3087,7 +3086,7 @@ async fn handle_desktop_status(
     let dist_dir = desktop_dist_dir(routes);
     let download_base = server_url.clone();
     let download_version = server_version.clone();
-    let downloads = tokio::task::spawn_blocking(move || {
+    let downloads = crate::spawn_blocking(move || {
         distribution::downloads(
             &dist_dir,
             visitor_os,

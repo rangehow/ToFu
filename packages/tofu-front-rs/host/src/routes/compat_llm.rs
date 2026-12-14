@@ -251,7 +251,7 @@ pub(crate) async fn handle(
             );
             if stream {
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
-                tokio::spawn(sse::relay(
+                crate::spawn_task(sse::relay(
                     sse::Dialect::OpenAi,
                     sse::Dialect::from_provider(&target.protocol),
                     format!(
@@ -583,7 +583,7 @@ pub(crate) async fn handle(
             let msg_id = format!("msg_{}", random_hex(12).unwrap_or_else(|_| "0".to_owned()));
             if stream {
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
-                tokio::spawn(sse::relay(
+                crate::spawn_task(sse::relay(
                     sse::Dialect::Anthropic,
                     sse::Dialect::from_provider(&target.protocol),
                     msg_id,

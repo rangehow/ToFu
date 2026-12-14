@@ -275,6 +275,311 @@ impl ProductionToolPort {
     }
 }
 
+/// Validate form-mode MCP elicitation JSON content against `requestedSchema`
+/// before returning `"accept"` to the MCP server.
+pub fn validate_mcp_elicitation_content(schema: &Value, content: &Value) -> Result<(), String> {
+    let Some(obj) = content.as_object() else {
+        return Err("elicitation response content must be a JSON object".into());
+    };
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(required) = schema_obj.get("required").and_then(Value::as_array) {
+        for req in required.iter().filter_map(Value::as_str) {
+            if !obj.get(req).is_some_and(|v| !v.is_null()) {
+                return Err(format!("missing required field {req:?}"));
+            }
+        }
+    }
+    let properties = schema_obj.get("properties").and_then(Value::as_object);
+    let forbid_additional = schema_obj.get("additionalProperties") == Some(&Value::Bool(false));
+    for (key, val) in obj {
+        let Some(prop) = properties.and_then(|props| props.get(key)) else {
+            if forbid_additional {
+                return Err(format!("unexpected field {key:?}"));
+            }
+            continue;
+        };
+        match prop.get("type").and_then(Value::as_str) {
+            Some("string") => {
+                let Some(s) = val.as_str() else {
+                    return Err(format!("field {key:?} must be a string"));
+                };
+                if let Some(allowed) = prop.get("enum").and_then(Value::as_array) {
+                    if !allowed.iter().any(|entry| entry.as_str() == Some(s)) {
+                        return Err(format!("field {key:?} value {s:?} is not in allowed enum"));
+                    }
+                }
+                if let Some(one_of) = prop.get("oneOf").and_then(Value::as_array) {
+                    if !one_of
+                        .iter()
+                        .any(|entry| entry.get("const").and_then(Value::as_str) == Some(s))
+                    {
+                        return Err(format!(
+                            "field {key:?} value {s:?} is not in allowed options"
+                        ));
+                    }
+                }
+            }
+            Some("integer") => {
+                let Some(n) = val.as_i64() else {
+                    return Err(format!("field {key:?} must be an integer"));
+                };
+                if let Some(min) = prop.get("minimum").and_then(Value::as_f64) {
+                    if (n as f64) < min {
+                        return Err(format!("field {key:?} must be >= {min}"));
+                    }
+                }
+                if let Some(max) = prop.get("maximum").and_then(Value::as_f64) {
+                    if (n as f64) > max {
+                        return Err(format!("field {key:?} must be <= {max}"));
+                    }
+                }
+            }
+            Some("number") => {
+                let Some(n) = val.as_f64() else {
+                    return Err(format!("field {key:?} must be a number"));
+                };
+                if let Some(min) = prop.get("minimum").and_then(Value::as_f64) {
+                    if n < min {
+                        return Err(format!("field {key:?} must be >= {min}"));
+                    }
+                }
+                if let Some(max) = prop.get("maximum").and_then(Value::as_f64) {
+                    if n > max {
+                        return Err(format!("field {key:?} must be <= {max}"));
+                    }
+                }
+            }
+            Some("boolean") if !val.is_boolean() => {
+                return Err(format!("field {key:?} must be a boolean"));
+            }
+            Some("array") if !val.is_array() => {
+                return Err(format!("field {key:?} must be an array"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Convert a human guidance answer string into a schema-validated MCP
+/// `ElicitResult` JSON payload (`accept` / `decline` / `cancel`).
+pub fn parse_mcp_elicitation_answer(
+    mode: &str,
+    requested_schema: Option<&Value>,
+    raw_answer: &str,
+) -> Value {
+    let trimmed = raw_answer.trim();
+    if trimmed.is_empty() {
+        return json!({"action": "decline"});
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(obj) = parsed.as_object() {
+            if let Some(action) = obj.get("action").and_then(Value::as_str) {
+                return match action.to_ascii_lowercase().as_str() {
+                    "accept" => {
+                        if mode == "form" {
+                            let content = obj.get("content").cloned().unwrap_or(Value::Null);
+                            if let Some(schema) = requested_schema {
+                                if let Err(err) = validate_mcp_elicitation_content(schema, &content)
+                                {
+                                    return json!({"action": "decline", "validationError": err});
+                                }
+                            }
+                            json!({"action": "accept", "content": content})
+                        } else {
+                            json!({"action": "accept"})
+                        }
+                    }
+                    "cancel" => json!({"action": "cancel"}),
+                    _ => json!({"action": "decline"}),
+                };
+            }
+            if mode == "form" {
+                if let Some(schema) = requested_schema {
+                    if let Err(err) = validate_mcp_elicitation_content(schema, &parsed) {
+                        return json!({"action": "decline", "validationError": err});
+                    }
+                }
+                return json!({"action": "accept", "content": parsed});
+            }
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "decline" | "deny" | "reject" | "no" => return json!({"action": "decline"}),
+        "cancel" | "abort" => return json!({"action": "cancel"}),
+        "accept" | "approve" | "yes" | "ok" | "done" if mode == "url" => {
+            return json!({"action": "accept"});
+        }
+        _ => {}
+    }
+    if mode == "form" {
+        if let Some(props) = requested_schema
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+        {
+            if props.len() == 1 {
+                let (key, prop) = props.iter().next().expect("len == 1");
+                let coerced = match prop.get("type").and_then(Value::as_str) {
+                    Some("integer") => trimmed.parse::<i64>().ok().map(Value::from),
+                    Some("number") => trimmed
+                        .parse::<f64>()
+                        .ok()
+                        .and_then(|n| serde_json::Number::from_f64(n).map(Value::Number)),
+                    Some("boolean") => match trimmed.to_ascii_lowercase().as_str() {
+                        "true" | "yes" | "1" => Some(Value::Bool(true)),
+                        "false" | "no" | "0" => Some(Value::Bool(false)),
+                        _ => None,
+                    },
+                    _ => Some(Value::String(trimmed.to_owned())),
+                };
+                if let Some(val) = coerced {
+                    let mut map = Map::new();
+                    map.insert(key.clone(), val);
+                    let content = Value::Object(map);
+                    if let Some(schema) = requested_schema {
+                        if let Err(err) = validate_mcp_elicitation_content(schema, &content) {
+                            return json!({"action": "decline", "validationError": err});
+                        }
+                    }
+                    return json!({"action": "accept", "content": content});
+                }
+            }
+        }
+    }
+    json!({"action": "decline"})
+}
+
+/// Relay an MCP `elicitation/create` request to the Turn's active
+/// [`PendingHumanGateRegistry`], returning a schema-validated `accept` /
+/// `decline` / `cancel` reply (or `cancel` if the Turn cancels while waiting).
+impl ProductionToolPort {
+    #[allow(clippy::too_many_arguments)]
+    pub fn relay_mcp_elicitation_via_gate(
+        gates: &Arc<PendingHumanGateRegistry>,
+        owner_user_id: u64,
+        storage_client: Option<&Arc<tofu_storage_client::StorageV2Client>>,
+        conversation_id: Option<&str>,
+        turn_id: Option<&str>,
+        data_root: Option<&std::path::Path>,
+        params: &Value,
+        cancel: &CancelToken,
+    ) -> Value {
+        relay_mcp_elicitation_via_gate(
+            gates,
+            owner_user_id,
+            storage_client,
+            conversation_id,
+            turn_id,
+            data_root,
+            params,
+            cancel,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn relay_mcp_elicitation_via_gate(
+    gates: &Arc<PendingHumanGateRegistry>,
+    owner_user_id: u64,
+    storage_client: Option<&Arc<tofu_storage_client::StorageV2Client>>,
+    conversation_id: Option<&str>,
+    turn_id: Option<&str>,
+    data_root: Option<&std::path::Path>,
+    params: &Value,
+    cancel: &CancelToken,
+) -> Value {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ELICIT_ID: AtomicU64 = AtomicU64::new(1);
+
+    if cancel.is_cancelled() {
+        return json!({"action": "cancel"});
+    }
+    let server = params
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or("mcp");
+    let mode = params.get("mode").and_then(Value::as_str).unwrap_or("form");
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("MCP server requested input");
+    let requested_schema = params.get("requestedSchema");
+    let url = params.get("url").and_then(Value::as_str);
+
+    let seq = NEXT_ELICIT_ID.fetch_add(1, Ordering::Relaxed);
+    let guidance_id = params
+        .get("guidanceId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("mcp-elicit:{server}:{seq}"));
+    let waiter = match (storage_client, conversation_id, turn_id) {
+        (Some(client), Some(conv), Some(turn)) if !conv.is_empty() && !turn.is_empty() => {
+            let commit_client = Arc::clone(client);
+            let commit_conv = conv.to_owned();
+            let commit_turn = turn.to_owned();
+            let commit_gid = guidance_id.clone();
+            let Some(waiter) = gates.open_scoped_gate(
+                owner_user_id,
+                guidance_id.clone(),
+                cancel,
+                None,
+                Box::new(move |response, command| {
+                    commit_human_guidance_answer(
+                        &commit_client,
+                        owner_user_id,
+                        &commit_conv,
+                        &commit_turn,
+                        &commit_gid,
+                        response,
+                        command,
+                    )
+                }),
+            ) else {
+                return json!({"action": "decline"});
+            };
+            let mut prompt_text = format!("[MCP:{server}] {message}");
+            if let Some(u) = url {
+                prompt_text.push_str(&format!("\nURL: {u}"));
+            }
+            let _ = super::conversation_supervision::dispatch_conversation_watch_transition(
+                client,
+                owner_user_id,
+                conv,
+                tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser,
+                Some(turn),
+                Some(&guidance_id),
+                json!({
+                    "guidance_id": guidance_id,
+                    "source": "mcp_elicitation",
+                    "server": server,
+                    "mode": mode,
+                    "question": prompt_text,
+                    "requested_schema": requested_schema,
+                    "url": url,
+                }),
+                data_root,
+            );
+            waiter
+        }
+        _ => match gates.open_gate(owner_user_id, guidance_id, cancel) {
+            Some(waiter) => waiter,
+            None => return json!({"action": "decline"}),
+        },
+    };
+
+    loop {
+        if cancel.is_cancelled() {
+            return json!({"action": "cancel"});
+        }
+        if let Some(response) = waiter.wait_timeout(Duration::from_millis(50)) {
+            return parse_mcp_elicitation_answer(mode, requested_schema, &response);
+        }
+    }
+}
+
 #[cfg(test)]
 mod role_tests {
     use super::*;
@@ -293,5 +598,46 @@ mod role_tests {
         assert!(ProductionToolPort::permits_conversation_input(
             json!({"sessionRole":"l0"}).as_object()
         ));
+    }
+
+    #[test]
+    fn parse_mcp_elicitation_answer_validates_schema_and_handles_all_actions() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "env": {"type": "string", "enum": ["dev", "prod"]},
+                "count": {"type": "integer", "minimum": 1, "maximum": 10}
+            },
+            "required": ["env"]
+        });
+        assert_eq!(
+            parse_mcp_elicitation_answer("form", Some(&schema), r#"{"env":"prod","count":3}"#),
+            json!({"action": "accept", "content": {"env": "prod", "count": 3}})
+        );
+        assert_eq!(
+            parse_mcp_elicitation_answer("form", Some(&schema), "decline"),
+            json!({"action": "decline"})
+        );
+        assert_eq!(
+            parse_mcp_elicitation_answer("form", Some(&schema), "cancel"),
+            json!({"action": "cancel"})
+        );
+        let invalid = parse_mcp_elicitation_answer("form", Some(&schema), r#"{"env":"bad"}"#);
+        assert_eq!(invalid["action"], "decline");
+        assert!(invalid["validationError"].is_string());
+
+        let single_prop = json!({
+            "type": "object",
+            "properties": {"reason": {"type": "string"}},
+            "required": ["reason"]
+        });
+        assert_eq!(
+            parse_mcp_elicitation_answer("form", Some(&single_prop), "deploy hotfix"),
+            json!({"action": "accept", "content": {"reason": "deploy hotfix"}})
+        );
+        assert_eq!(
+            parse_mcp_elicitation_answer("url", None, "done"),
+            json!({"action": "accept"})
+        );
     }
 }

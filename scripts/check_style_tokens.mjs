@@ -36,30 +36,8 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-/** Legacy allowlist — every pre-design-system sheet. Only shrinks. */
-const LEGACY_ALLOWLIST = new Set([
-  'application/01-shell-navigation.css',
-  // Byte-moved splits of allowlisted legacy sheets (2026-09, 100 KiB
-  // composition budget): same pre-design-system bytes, new filename — this
-  // is a rename-following entry, not new allowlist surface.
-  'application/01-message-surfaces.css',
-  'application/04-paper-reader-themes.css',
-  'application/05-paper-report-media.css',
-  'application/06-file-changes-settings-shell.css',
-  'application/11-tofu-theme-foundation.css',
-  'application/12-tofu-theme-project-controls.css',
-  'application/13-tofu-theme-composer-tools.css',
-  'application/15-queue-mobile-my-day.css',
-  'application/16-my-day-context-indicators.css',
-  // Renamed when the context rail moved to the gated 23-reading-context-rail.css;
-  // the remaining compaction/background-activity rules are unchanged legacy.
-  'application/17-compaction-background-activity.css',
-  'settings/01-core-panels.css',
-  'settings/02-mcp-apps.css',
-  'settings/04-search-network-advanced.css',
-  'settings/06-model-routing-v2.css',
-  'settings/07-access-matrix.css',
-]);
+/** Legacy allowlist — retired (0 entries; 100% of authored CSS is strictly gated). */
+const LEGACY_ALLOWLIST = new Set();
 
 /** Custom properties written dynamically at runtime via element.style.setProperty().
  * Each entry names an exact JS/TS writer; keep closed so typos fail the gate. */

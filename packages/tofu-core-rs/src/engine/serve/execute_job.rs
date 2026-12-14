@@ -2542,6 +2542,45 @@ fn execute_conversation_attempt(
     if deadline_notice {
         attempt_config.insert("tools".into(), json!([]));
     }
+    let _mcp_elicitation_guard = ctx.mcp_client.as_ref().and_then(|mcp_client| {
+        if !mcp_client.is_unspawned_without_enabled_servers(ctx.owner_user_id) {
+            let mut roots = vec![tools.workspace.clone()];
+            for extra in &tools.extra_workspace_roots {
+                if !roots.contains(extra) {
+                    roots.push(extra.clone());
+                }
+            }
+            let _ = mcp_client.set_workspace_roots(ctx.owner_user_id, &roots);
+        }
+        (conversation_input_allowed && !conversation_id.is_empty()).then(|| {
+            let gates = Arc::clone(&ctx.human_gates);
+            let owner = ctx.owner_user_id;
+            let conv_id = conversation_id.to_owned();
+            let turn = turn_id.to_owned();
+            let storage = Arc::clone(&ctx.client);
+            let data_root = ctx.data_root.clone();
+            let elicit_cancel = cancel.clone();
+            mcp_client.bind_elicitation_handler(Arc::new(move |params| {
+                ProductionToolPort::relay_mcp_elicitation_via_gate(
+                    &gates,
+                    owner,
+                    Some(&storage),
+                    Some(&conv_id),
+                    Some(&turn),
+                    Some(data_root.as_path()),
+                    &params,
+                    &elicit_cancel,
+                )
+            }))
+        })
+    });
+    let mcp_live_tools = ctx.mcp_client.as_ref().map(|mcp_client| {
+        super::super::tools::mcp::McpLiveCatalogToolPort::new(
+            &tools,
+            Arc::clone(mcp_client),
+            ctx.owner_user_id,
+        )
+    });
     let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
         _ if planner => &no_tools,
@@ -2550,7 +2589,10 @@ fn execute_conversation_attempt(
         (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => {
             &no_tools
         }
-        (None, None) => &tools,
+        (None, None) => match &mcp_live_tools {
+            Some(live) => live,
+            None => &tools,
+        },
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
         worker

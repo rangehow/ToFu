@@ -28,6 +28,16 @@ const MAX_VISIBLE = 4;
 const DEFAULT_DURATION = 4000;
 
 let region: HTMLDivElement | null = null;
+const activeTimers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+
+function clearToastTimer(el: Element | null | undefined): void {
+  if (!el) return;
+  const timer = activeTimers.get(el as HTMLElement);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    activeTimers.delete(el as HTMLElement);
+  }
+}
 
 function toastRegion(): HTMLDivElement {
   if (!region || !region.isConnected) {
@@ -65,7 +75,7 @@ export function toast(message: string, options: ToastOptions = {}): ToastHandle 
   el.appendChild(body);
 
   const dismiss = (): void => {
-    window.clearTimeout(timer);
+    clearToastTimer(el);
     el.remove();
   };
 
@@ -88,22 +98,26 @@ export function toast(message: string, options: ToastOptions = {}): ToastHandle 
   });
   el.appendChild(closeButton);
 
-  const timer = window.setTimeout(
-    dismiss,
-    options.duration ?? DEFAULT_DURATION,
-  );
-  if ((options.duration ?? DEFAULT_DURATION) === 0) window.clearTimeout(timer);
+  const duration = options.duration ?? DEFAULT_DURATION;
+  if (duration > 0) {
+    const timer = setTimeout(dismiss, duration);
+    activeTimers.set(el, timer);
+  }
 
-  // Bounded stream: drop the oldest when the region is full.
+  // Bounded stream: drop the oldest when the region is full, cancelling its timer.
   while (container.children.length >= MAX_VISIBLE) {
-    container.firstElementChild?.remove();
+    const oldest = container.firstElementChild;
+    clearToastTimer(oldest);
+    oldest?.remove();
   }
   container.appendChild(el);
   return { el, dismiss };
 }
 
-/** Test/teardown hook: remove every toast and detach the region. */
+/** Test/teardown hook: cancel every pending dismiss timer, remove every toast and detach the region. */
 export function dismissAllToasts(): void {
+  for (const timer of activeTimers.values()) clearTimeout(timer);
+  activeTimers.clear();
   region?.remove();
   region = null;
 }

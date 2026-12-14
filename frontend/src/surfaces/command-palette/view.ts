@@ -17,20 +17,33 @@ export interface CommandPaletteViewProps {
   readonly query: string;
   readonly items: readonly CommandEntry[];
   readonly activeIndex: number;
+  readonly activeGroup?: 'all' | CommandGroup;
+  readonly availableGroups?: readonly ('all' | CommandGroup)[];
+  readonly totalCount?: number;
   readonly lang: string;
+  readonly onSelectGroup?: (group: 'all' | CommandGroup) => void;
   readonly onQueryInput: (value: string) => void;
   readonly onKeyDown: (event: KeyboardEvent) => void;
   readonly onSelectIndex: (index: number) => void;
   readonly onHoverIndex: (index: number) => void;
 }
 
-const GROUP_LABELS: Record<CommandGroup, { zh: string; en: string }> = {
-  actions: { zh: '快捷操作', en: 'Quick Actions' },
-  modes: { zh: 'Agent 模式', en: 'Agent Modes' },
+const GROUP_LABELS: Record<'all' | CommandGroup, { zh: string; en: string }> = {
+  all: { zh: '全部', en: 'All' },
+  actions: { zh: '快捷操作', en: 'Actions' },
+  modes: { zh: 'Agent 模式', en: 'Modes' },
   conversations: { zh: '最近对话', en: 'Conversations' },
   projects: { zh: '项目工作区', en: 'Projects' },
   settings: { zh: '设置直达', en: 'Settings' },
 };
+
+function renderHighlightedTitle(title: string, rawQuery: string): TemplateResult | string {
+  const q = rawQuery.trim();
+  if (!q) return title;
+  const idx = title.toLowerCase().indexOf(q.toLowerCase());
+  if (idx === -1) return title;
+  return html`${title.slice(0, idx)}<mark class="cp-match">${title.slice(idx, idx + q.length)}</mark>${title.slice(idx + q.length)}`;
+}
 
 export function renderCommandPaletteView(props: CommandPaletteViewProps): TemplateResult {
   const isZh = props.lang === 'zh';
@@ -39,6 +52,8 @@ export function renderCommandPaletteView(props: CommandPaletteViewProps): Templa
     : 'Type a command, conversation, project, mode, or setting…';
   const emptyText = isZh ? '未找到匹配项' : 'No matching commands';
   const countLabel = isZh ? `${props.items.length} 项` : `${props.items.length} results`;
+  const activeGroup = props.activeGroup ?? 'all';
+  const availableGroups = props.availableGroups ?? ['all'];
 
   let lastGroup: CommandGroup | null = null;
   const rows: TemplateResult[] = [];
@@ -61,7 +76,7 @@ export function renderCommandPaletteView(props: CommandPaletteViewProps): Templa
         @click=${() => props.onSelectIndex(index)}
       >
         <span class="cp-item-main">
-          <span class="cp-item-title">${item.title}</span>
+          <span class="cp-item-title">${renderHighlightedTitle(item.title, props.query)}</span>
           ${item.subtitle ? html`<span class="cp-item-sub">${item.subtitle}</span>` : nothing}
         </span>
         ${item.shortcut ? html`<kbd class="cp-item-kbd">${item.shortcut}</kbd>` : nothing}
@@ -92,14 +107,37 @@ export function renderCommandPaletteView(props: CommandPaletteViewProps): Templa
         />
         <kbd class="cp-esc-hint">Esc</kbd>
       </div>
+      ${availableGroups.length > 1
+        ? html`
+            <div class="cp-tabs" role="tablist" aria-label=${isZh ? '命令分类筛选' : 'Command categories'}>
+              ${availableGroups.map((group) => {
+                const label = GROUP_LABELS[group];
+                const isCurrent = activeGroup === group;
+                return html`
+                  <button
+                    type="button"
+                    class="cp-tab"
+                    role="tab"
+                    data-cp-group=${group}
+                    aria-selected=${isCurrent ? 'true' : 'false'}
+                    @click=${() => props.onSelectGroup?.(group)}
+                  >
+                    ${isZh ? label.zh : label.en}
+                  </button>
+                `;
+              })}
+            </div>
+          `
+        : nothing}
       <div class="cp-list" id="commandPaletteList" role="listbox" data-part="list">
         ${rows.length > 0 ? rows : html`<div class="cp-empty">${emptyText}</div>`}
       </div>
       <div class="cp-footer" data-part="footer">
         <span class="cp-footer-hints">
           <span><kbd>↑</kbd><kbd>↓</kbd> ${isZh ? '选择' : 'Navigate'}</span>
+          <span><kbd>Tab</kbd> ${isZh ? '分类' : 'Category'}</span>
           <span><kbd>↵</kbd> ${isZh ? '执行' : 'Run'}</span>
-          <span><kbd>⌘⇧F</kbd> ${isZh ? '全文搜索' : 'Search transcripts'}</span>
+          <span><kbd>⌘⇧D</kbd> ${isZh ? '变更审查' : 'Diffs'}</span>
         </span>
         <span>${countLabel}</span>
       </div>

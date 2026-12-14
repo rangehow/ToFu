@@ -6,7 +6,7 @@ import { projectCoordinationGraph,
   type CoordinationGraphEdge, type CoordinationGraphNode, type CoordinationGraphOptions, type CoordinationGraphStatus } from './project-coordination-graph';
 import { t } from '../i18n';
 import { createDisclosureSummary } from '../ui';
-import { createCoordinationCanvas, type CoordinationCanvasState } from './project-coordination-canvas';
+import { createCoordinationCanvas, type CoordinationCanvasElement, type CoordinationCanvasState } from './project-coordination-canvas';
 import type { CoordinationWork } from './project-coordination';
 
 export interface CoordinationRenderHooks {
@@ -23,6 +23,9 @@ export interface CoordinationRenderHooks {
   manage?(): void;
   tasksOnly?: boolean;
   filter?: 'all' | 'active' | 'attention' | 'completed';
+  /** Optional mounted canvas reused across live pushes to preserve `[data-node-id]` DOM nodes. */
+  reuseCanvas?: CoordinationCanvasElement | null;
+  onCanvasMount?(canvas: CoordinationCanvasElement): void;
 }
 
 export const coordinationText = (content: string, tag = 'p'): HTMLElement => {
@@ -93,9 +96,13 @@ export function createCoordinationBoard(
     state.graphOpen = topology.open;
     if (!topology.open || mounted) return;
     mounted = true;
-    topology.append(createCoordinationCanvas(graph, navigate, {
-      state, digest: hooks.summarizeTask || coordinationTaskDigest,
-    }));
+    const canvas = hooks.reuseCanvas
+      ? (hooks.reuseCanvas.update(graph), hooks.reuseCanvas)
+      : createCoordinationCanvas(graph, navigate, {
+        state, digest: hooks.summarizeTask || coordinationTaskDigest,
+      });
+    hooks.onCanvasMount?.(canvas);
+    topology.append(canvas);
   };
   topology.addEventListener('toggle', mount);
   if (state.graphOpen) { topology.open = true; mount(); }

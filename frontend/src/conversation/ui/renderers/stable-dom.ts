@@ -422,7 +422,7 @@ function patchStreamingPre(tail: Element, nextTail: Element): boolean {
       if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
         (tailCode.firstChild as Text).insertData(prevText.length - 1, inserted);
       } else {
-        tailCode.textContent = nextText;
+        setStableText(tailCode, nextText);
       }
     }
   } else {

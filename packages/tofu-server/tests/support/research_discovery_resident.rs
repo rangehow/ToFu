@@ -12,7 +12,6 @@ fn sqlite_resident_dispatches_only_the_missing_review() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_resident_dispatches_only_the_missing_review() {
     verify_budgeted_publication(false, Scenario::ResidentReview);
 }
@@ -28,13 +27,11 @@ fn sqlite_resident_dispatches_the_first_review_from_a_frozen_plan() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_resident_dispatches_the_first_review_from_a_frozen_plan() {
     verify_budgeted_publication(false, Scenario::ResidentFirstReview);
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_resident_holds_a_model_response_with_missing_usage() {
     verify_budgeted_publication(false, Scenario::ResidentUnknownUsage);
 }

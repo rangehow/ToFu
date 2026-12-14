@@ -35,7 +35,6 @@ fn sqlite_public_report_reaches_its_bound_global_router() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_public_report_reaches_its_bound_global_router() {
     verify(false, Probe::Passive);
 }
@@ -46,7 +45,6 @@ fn sqlite_resident_persists_a_confirmed_peer_steer() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_resident_persists_a_confirmed_peer_steer() {
     verify(false, Probe::CommittedSteer);
 }
@@ -57,7 +55,6 @@ fn sqlite_report_steers_the_bound_running_router() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_report_steers_the_bound_running_router() {
     verify(false, Probe::PublishedReport);
 }
@@ -68,7 +65,6 @@ fn sqlite_long_report_reaches_the_router_without_clipping() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_long_report_reaches_the_router_without_clipping() {
     verify(false, Probe::PublishedLongReport);
 }
@@ -298,8 +294,8 @@ fn verify(sqlite: bool, probe: Probe) {
     provider.set_nonblocking(true).unwrap();
     let mut catalog = super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1);
     if confirm_live {
-        catalog["document"]["models"][0]["context_window"] = json!(32768);
-        catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+        catalog["document"]["models"][0]["context_window"] = json!(128000);
+        catalog["document"]["offerings"][0]["context_window"] = json!(128000);
         catalog["document"]["offerings"][0]["actual_pricing"] = json!({
             "input":0,"output":0,"cache_read":0,"cache_write":0,"currency":"USD","unit":"per_million_tokens",
         });

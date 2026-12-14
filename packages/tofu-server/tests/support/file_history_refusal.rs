@@ -11,7 +11,6 @@ fn sqlite_native_file_history_refuses_unavailable_writes() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_native_file_history_refuses_unavailable_writes() {
     verify(false);
 }

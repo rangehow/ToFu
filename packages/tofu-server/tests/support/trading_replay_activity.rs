@@ -16,7 +16,6 @@ fn sqlite_lists_compact_active_trading_jobs() {
 }
 
 #[test]
-#[ignore = "requires a source-matched standalone TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_lists_compact_active_trading_jobs() {
     execute(true);
 }

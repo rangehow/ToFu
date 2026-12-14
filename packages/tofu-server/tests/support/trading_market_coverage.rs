@@ -19,7 +19,6 @@ fn sqlite_api_counts_retained_simulation_sources() {
 }
 
 #[test]
-#[ignore = "requires a source-matched standalone TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_api_counts_retained_simulation_sources() {
     execute(true);
 }

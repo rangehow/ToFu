@@ -23,7 +23,6 @@ fn sqlite_channel_downloads_a_registered_workspace_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_channel_downloads_a_registered_workspace_original() {
     let root = scratch("tofudb-registered-outbox-original");
     let daemon = start_native_authority(&root, false);
@@ -54,10 +53,9 @@ fn sqlite_channel_downloads_a_coordination_bound_workspace_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_channel_downloads_a_coordination_bound_workspace_original() {
     let root = scratch("tofudb-bound-outbox-original");
-    let connection_for = |daemon: &RunningServer, owner| {
+    let connection_for = |daemon: &NativeAuthority, owner| {
         json!({"host":"127.0.0.1","port":daemon.address.port(),"token":TOKEN,
             "ownerId":owner,"tenantId":1})
     };
@@ -94,7 +92,6 @@ fn sqlite_channel_downloads_a_dispatched_worker_workspace_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_channel_downloads_a_dispatched_worker_workspace_original() {
     let root = scratch("tofudb-worker-outbox-original");
     let daemon = start_native_authority(&root, false);
@@ -122,7 +119,6 @@ fn sqlite_channel_downloads_a_global_router_worker_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_channel_downloads_a_global_router_worker_original() {
     let root = scratch("tofudb-global-worker-outbox-original");
     let daemon = start_native_authority(&root, false);
@@ -150,7 +146,6 @@ fn sqlite_channel_downloads_an_owned_conversation_workspace_original() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_channel_downloads_an_owned_conversation_workspace_original() {
     let root = scratch("tofudb-conversation-outbox-original");
     let daemon = start_native_authority(&root, false);

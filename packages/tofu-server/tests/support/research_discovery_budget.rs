@@ -19,7 +19,6 @@ fn budgeted_discovery_resumes_at_the_pending_publication_stage() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_budgeted_discovery_resumes_at_the_pending_publication_stage() {
     verify_budgeted_publication(false, Scenario::Publish);
 }
@@ -35,7 +34,6 @@ fn sqlite_review_dispatch_preserves_one_shot_send_and_provider_charges() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_review_dispatch_preserves_one_shot_send_and_provider_charges() {
     verify_budgeted_publication(false, Scenario::ReviewDispatch);
 }
@@ -46,7 +44,6 @@ fn sqlite_settled_review_publishes_without_another_model_call() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_settled_review_publishes_without_another_model_call() {
     verify_budgeted_publication(false, Scenario::ReviewPublish);
 }

@@ -24,7 +24,6 @@ fn sqlite_api_reports_terminal_trading_performance() {
 }
 
 #[test]
-#[ignore = "requires a source-matched standalone TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_api_reports_terminal_trading_performance() {
     execute(true);
 }

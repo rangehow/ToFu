@@ -33,14 +33,12 @@ fn in_sqlite(check: fn(PathBuf, Value, &mut dyn FnMut(&str, Value, &str))) {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_catpaw_status_reads_saved_connection_with_unrelated_bundle() {
     in_tofudb(check_catpaw);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_provider_probe_reports_an_interrupted_owned_snapshot() {
     in_tofudb(check_probe);
 }

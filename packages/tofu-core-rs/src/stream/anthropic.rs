@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Map, Value};
 
 use super::errors::{unsupported, Flow};
-use super::framer::{frame, Frame};
+use super::framer::{FrameRef, IncrementalFramer};
 use super::py::{self, truthy, IntError};
 use super::usage::convert_anthropic_usage;
 use super::Translated;
@@ -27,6 +27,7 @@ pub(crate) struct AnthropicTranslator {
     input_json: HashMap<i64, String>,
     input_json_order: Vec<i64>,
     usage_raw: Map<String, Value>,
+    pub response_id: Option<String>,
     pub model_refusal: Option<Value>,
 }
 
@@ -59,6 +60,134 @@ fn map_stop_reason(stop: &str) -> &str {
     }
 }
 
+/// Verified native Anthropic billing evidence captured in a single streaming pass.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct VerifiedAnthropicBilling {
+    model: String,
+    stop_reason: String,
+    usage: Value,
+}
+
+impl VerifiedAnthropicBilling {
+    pub(crate) fn match_usage(&self, expected_model: &str, finish_reason: &str) -> Option<Value> {
+        (self.model == expected_model && map_stop_reason(&self.stop_reason) == finish_reason)
+            .then(|| self.usage.clone())
+    }
+}
+
+/// Incremental Anthropic Messages billing verifier matching [`verified_stream_usage`]
+/// semantics without buffering raw SSE bytes.
+#[derive(Default)]
+pub(crate) struct AnthropicBillingTracker {
+    model: Option<String>,
+    usage: Option<Map<String, Value>>,
+    terminal_reason: Option<String>,
+    terminal_output: bool,
+    stopped: bool,
+    invalid: bool,
+}
+
+impl AnthropicBillingTracker {
+    pub(crate) fn invalidate(&mut self) {
+        self.invalid = true;
+    }
+
+    pub(crate) fn observe_frame_str(&mut self, data: &str) {
+        if self.invalid || self.stopped {
+            self.invalid = true;
+            return;
+        }
+        let Ok(Value::Object(event)) = serde_json::from_str::<Value>(data) else {
+            self.invalid = true;
+            return;
+        };
+        self.observe_event(&event);
+    }
+
+    pub(crate) fn observe_event(&mut self, event: &Map<String, Value>) {
+        if self.invalid || self.stopped {
+            self.invalid = true;
+            return;
+        }
+        if self.observe_event_inner(event).is_none() {
+            self.invalid = true;
+        }
+    }
+
+    fn observe_event_inner(&mut self, event: &Map<String, Value>) -> Option<()> {
+        match event.get("type")?.as_str()? {
+            "message_start" if self.usage.is_none() => {
+                let message = event.get("message")?;
+                if message.get("role")?.as_str()? != "assistant"
+                    || message.get("id")?.as_str()?.is_empty()
+                {
+                    return None;
+                }
+                let model = message.get("model")?.as_str()?;
+                let reported = message.get("usage")?.as_object()?;
+                reported.get("input_tokens")?.as_u64()?;
+                let mut retained = Map::new();
+                update_billing_usage(&mut retained, reported)?;
+                self.model = Some(model.to_owned());
+                self.usage = Some(retained);
+                Some(())
+            }
+            "message_delta" => {
+                let retained = self.usage.as_mut()?;
+                if let Some(reason) = event
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("stop_reason"))
+                    .filter(|v| !v.is_null())
+                {
+                    let reason = reason.as_str()?;
+                    match reason {
+                        "end_turn" | "stop_sequence" | "max_tokens" | "tool_use" => (),
+                        _ => return None,
+                    }
+                    if self
+                        .terminal_reason
+                        .as_ref()
+                        .is_some_and(|seen| seen != reason)
+                    {
+                        return None;
+                    }
+                    self.terminal_reason = Some(reason.to_owned());
+                }
+                if let Some(reported) = event.get("usage") {
+                    let reported = reported.as_object()?;
+                    update_billing_usage(retained, reported)?;
+                    self.terminal_output |=
+                        self.terminal_reason.is_some() && reported.contains_key("output_tokens");
+                }
+                Some(())
+            }
+            "message_stop" if self.terminal_output => {
+                self.stopped = true;
+                Some(())
+            }
+            "content_block_start" | "content_block_delta" | "content_block_stop"
+                if self.usage.is_some() && self.terminal_reason.is_none() =>
+            {
+                Some(())
+            }
+            "ping" => Some(()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn finalize(self) -> Option<VerifiedAnthropicBilling> {
+        if self.invalid || !self.stopped {
+            return None;
+        }
+        Some(VerifiedAnthropicBilling {
+            model: self.model?,
+            stop_reason: self.terminal_reason?,
+            usage: Value::Object(self.usage?),
+        })
+    }
+}
+
 /// Authenticated usage for one completed Messages exchange. The stream
 /// projection accepts some truncated and compatibility responses that cannot
 /// authorize a debit. Keep these counters in Anthropic's native partitions.
@@ -67,67 +196,24 @@ pub(crate) fn verified_stream_usage(
     expected_model: &str,
     finish_reason: &str,
 ) -> Option<Value> {
-    let (frames, truncated) = frame(body).ok()?;
+    let mut framer = IncrementalFramer::new();
+    let mut tracker = AnthropicBillingTracker::default();
+    framer
+        .feed_bytes_each(body, |frame| {
+            match frame {
+                FrameRef::Event(data) => tracker.observe_frame_str(data),
+                FrameRef::Issue => tracker.invalidate(),
+            }
+            Ok(())
+        })
+        .ok()?;
+    let truncated = framer.finish_truncated().ok()?;
     if truncated {
         return None;
     }
-    let mut usage = None;
-    let mut terminal_reason = None;
-    let mut terminal_output = false;
-    let mut stopped = false;
-    for frame in frames {
-        let Frame::Event(data) = frame else {
-            return None;
-        };
-        if stopped {
-            return None;
-        }
-        let event: Value = serde_json::from_str(&data).ok()?;
-        match event.get("type")?.as_str()? {
-            "message_start" if usage.is_none() => {
-                let message = event.get("message")?;
-                if message.get("role")?.as_str()? != "assistant"
-                    || message.get("model")?.as_str()? != expected_model
-                    || message.get("id")?.as_str()?.is_empty()
-                {
-                    return None;
-                }
-                let reported = message.get("usage")?.as_object()?;
-                reported.get("input_tokens")?.as_u64()?;
-                let mut retained = Map::new();
-                update_billing_usage(&mut retained, reported)?;
-                usage = Some(retained);
-            }
-            "message_delta" => {
-                let retained = usage.as_mut()?;
-                if let Some(reason) = event.pointer("/delta/stop_reason").filter(|v| !v.is_null()) {
-                    let reason = reason.as_str()?;
-                    match reason {
-                        "end_turn" | "stop_sequence" | "max_tokens" | "tool_use" => (),
-                        _ => return None,
-                    }
-                    if map_stop_reason(reason) != finish_reason
-                        || terminal_reason.as_ref().is_some_and(|seen| seen != reason)
-                    {
-                        return None;
-                    }
-                    terminal_reason = Some(reason.to_owned());
-                }
-                if let Some(reported) = event.get("usage") {
-                    let reported = reported.as_object()?;
-                    update_billing_usage(retained, reported)?;
-                    terminal_output |=
-                        terminal_reason.is_some() && reported.contains_key("output_tokens");
-                }
-            }
-            "message_stop" if terminal_output => stopped = true,
-            "content_block_start" | "content_block_delta" | "content_block_stop"
-                if usage.is_some() && terminal_reason.is_none() => {}
-            "ping" => (),
-            _ => return None,
-        }
-    }
-    stopped.then_some(Value::Object(usage?))
+    tracker
+        .finalize()?
+        .match_usage(expected_model, finish_reason)
 }
 
 fn update_billing_usage(
@@ -222,6 +308,15 @@ impl AnthropicTranslator {
                 let Some(message) = event.get("message").and_then(Value::as_object) else {
                     return Ok(protocol_error("message_start.message must be an object"));
                 };
+                if self.response_id.is_none() {
+                    if let Some(id) = message
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        self.response_id = Some(id.to_owned());
+                    }
+                }
                 let usage = match message.get("usage") {
                     None | Some(Value::Null) => Map::new(),
                     Some(Value::Object(usage)) => usage.clone(),
@@ -256,7 +351,8 @@ impl AnthropicTranslator {
                 if self.block_stopped.contains(&index) {
                     return Ok(Vec::new());
                 }
-                if block_type == "tool_use" || block_type == "server_tool_use" {
+                let is_tool_use = block_type == "tool_use";
+                if is_tool_use || block_type == "server_tool_use" {
                     let raw = self.input_json(index);
                     if !raw.is_empty() {
                         match parse_tool_input(raw)? {
@@ -277,6 +373,9 @@ impl AnthropicTranslator {
                     }
                 }
                 self.block_stopped.insert(index);
+                if is_tool_use {
+                    return Ok(vec![Translated::BlockClosed(index as usize)]);
+                }
                 Ok(Vec::new())
             }
             "message_delta" => self.message_delta(event),
@@ -566,17 +665,36 @@ impl AnthropicTranslator {
         }
         let is_tool_use = block_type == "tool_use";
         match dtype {
-            "text_delta" => Ok(delta_chunk(json!({ "content": value }))),
-            "thinking_delta" => Ok(delta_chunk(json!({ "reasoning_content": value }))),
-            "signature_delta" => Ok(delta_chunk(json!({ "thinking_signature": value }))),
+            "text_delta" => {
+                if value.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::TextDelta(value.to_owned())])
+                }
+            }
+            "thinking_delta" => {
+                if value.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::ThinkingDelta(value.to_owned())])
+                }
+            }
+            "signature_delta" => {
+                if value.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![Translated::SignatureDelta(value.to_owned())])
+                }
+            }
             "input_json_delta" => {
                 self.append_input_json(index, value);
                 if !is_tool_use {
                     return Ok(Vec::new());
                 }
-                Ok(delta_chunk(json!({"tool_calls": [{
-                    "index": index, "function": {"arguments": value},
-                }]})))
+                Ok(vec![Translated::ToolArgDelta {
+                    index: index as usize,
+                    arguments: value.to_owned(),
+                }])
             }
             _ => Ok(Vec::new()),
         }

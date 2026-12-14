@@ -12,6 +12,7 @@ pub mod automation_agent;
 pub mod automation_flow;
 pub mod continuation_policy;
 pub mod conversation_dispatch;
+pub mod conversation_supervision;
 pub mod conversation_task_read;
 pub mod coordinator_board;
 pub mod coordinator_deadline;

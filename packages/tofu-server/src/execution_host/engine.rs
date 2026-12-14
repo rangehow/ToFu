@@ -85,6 +85,10 @@ pub trait EnginePortsFactory: Send + Sync {
         _messages: &mut Vec<tofu_core_rs::engine::types::Message>,
     ) {
     }
+
+    /// Optional hook invoked after a Turn settles so conversation watch
+    /// subscribers wake immediately in standalone `NativeExecutionHost` mode.
+    fn on_turn_settled(&self, _task: &StartRequest, _outcome: &SessionOutcome) {}
 }
 
 /// Opaque prepared launch payload built unlocked before admission locks are
@@ -246,6 +250,7 @@ impl CoreSessionLauncher {
             &runtime,
             &cancel,
         );
+        self.factory.on_turn_settled(task, &outcome);
         Ok(report_from_outcome(task, &outcome, control.event_count()))
     }
 }

@@ -394,6 +394,40 @@ is `contracts/hope_queue_policy_v1.schema.json`.
     bypasses R5 and breaks when free catalogs rotate); failing the Worker Turn on free-tier
     429/outage and forcing the Lead to re-plan (rejected: wastes tokens and risks losing partial
     worktree progress).
+- **First-class multi-conversation supervision: 5 standard primitives, contracted v4 HTTP API, `tofu conv` CLI, zero-polling event-driven watch, and Agent Skill** (2026-12-14):
+  - *Problem*: Ordinary authenticated conversations (`SessionRole::Unspecified`) and external coding
+    agents (`agy`, `codex`, `claude code`) had no zero-friction, token-efficient way to supervise
+    multiple concurrent ToFu conversations (patrol status in one call, inspect blocking points,
+    directly answer pending `ask_human`/`request_user_decision` gates, steer/resume stalled runs,
+    and wake automatically on state transitions without N+1 polling or extra human approval popups).
+  - *Decision*: Defined one canonical contract in
+    `contracts/conversation_supervision_v1.schema.json` and
+    `packages/tofu-contracts/src/conversation_supervision.rs` (shared by `tofu-core-rs`,
+    `tofu-front-host`, `tofu-server`, and `tofu-cli`) exposing 5 minimal primitives —
+    `conversations_snapshot` (single-call batch snapshot with `run_state`, verbatim pending
+    questions + options, active jobs/bg commands, and deterministic `state_sig`),
+    `conversation_tail`, `conversation_create`, `conversation_intervene` (`follow_up`, `steer`,
+    `answer`, `resume`, `stop`/`abort` with native `idempotency_key`), and `conversation_watch`
+    (event-driven wakeup wired directly to `ask_human` / `request_user_decision` / Turn settlement
+    and `ConversationWakeBroker` + `PushHub` with zero busy polling). Exposed only these 5 lean
+    primitives to `SessionRole::Unspecified` (keeping wire schemas clean of heavy coordinator
+    bloat) and leads while strictly denying `TaskWorkerL2` before entry. Kept the existing
+    default-deny authn/authz boundary and `owner_id`/`tenant_id` isolation without stacking extra
+    within-owner human confirmation popups; all creations and interventions persist owner-scoped
+    audit records (`conversation.supervision.audit.v1`) and enforce acyclic supervision
+    (`conversation.supervision.edges.v1`: `self_control_forbidden` and
+    `supervision_cycle_forbidden`). Mounted contracted v4 HTTP/SSE routes under
+    `/api/v4/conversations/{snapshot,watches,watch-events}` and
+    `/api/v4/conversations/{conv_id}/{tail,intervene}` plus `POST /api/v4/conversations`, added
+    `tofu conv <snapshot|list|tail|create|send|steer|answer|resume|stop|watch>` in
+    `packages/tofu-cli/src/conv.rs`, and published `.agents/skills/conv-supervision/SKILL.md`.
+  - *Alternatives considered*: Exposing all 40+ Coordinator/DAG/Channel tools to ordinary
+    conversations (rejected: bloats every turn's wire tool schema and violates single minimal
+    surface); adding a second human-delegation popup gate within the same authenticated owner
+    (rejected per owner zero-authorization-friction decision; audited acyclic enforcement within
+    the authenticated owner boundary provides traceability and loop safety without UX friction);
+    polling conversation status on a timer loop (rejected: wastes storage/CPU and violates
+    Standing Principle 5's no-tuning-hyperparameters rule).
 
 ## Verification
 

@@ -1,44 +1,97 @@
 {
   "contract": "tofu.coverage-baseline/v1",
-  "recordedAt": "2026-12-09",
+  "recordedAt": "2026-12-14",
   "packages": {
     "tofu-front-host": {
-      "linesPercent": 55.89,
-      "functionsPercent": 55.45,
-      "minimumLinesPercent": 54,
-      "minimumFunctionsPercent": 55
+      "scope": "--tests",
+      "linesPercent": 60.12,
+      "functionsPercent": 58.67,
+      "minimumLinesPercent": 58,
+      "minimumFunctionsPercent": 57
     },
     "tofu-contracts": {
-      "linesPercent": 30.84,
-      "functionsPercent": 26.53,
-      "minimumLinesPercent": 30,
-      "minimumFunctionsPercent": 26
+      "scope": "--tests",
+      "linesPercent": 81.01,
+      "functionsPercent": 74.39,
+      "minimumLinesPercent": 79,
+      "minimumFunctionsPercent": 72
+    },
+    "tofu-compaction": {
+      "scope": "--tests",
+      "linesPercent": 86.07,
+      "functionsPercent": 83.35,
+      "minimumLinesPercent": 84,
+      "minimumFunctionsPercent": 81
+    },
+    "tofu-business-domains": {
+      "scope": "--tests",
+      "linesPercent": 81.28,
+      "functionsPercent": 77.06,
+      "minimumLinesPercent": 79,
+      "minimumFunctionsPercent": 75
+    },
+    "tofu-turn-lifecycle": {
+      "scope": "--tests",
+      "linesPercent": 89.42,
+      "functionsPercent": 86.19,
+      "minimumLinesPercent": 87,
+      "minimumFunctionsPercent": 84
+    },
+    "tofu-channels-router": {
+      "scope": "--tests",
+      "linesPercent": 80.08,
+      "functionsPercent": 70.17,
+      "minimumLinesPercent": 78,
+      "minimumFunctionsPercent": 68
+    },
+    "tofu-runtime-ops": {
+      "scope": "--tests",
+      "linesPercent": 88.70,
+      "functionsPercent": 76.04,
+      "minimumLinesPercent": 86,
+      "minimumFunctionsPercent": 74
+    },
+    "tofu-core-utils": {
+      "scope": "--tests",
+      "linesPercent": 80.41,
+      "functionsPercent": 72.86,
+      "minimumLinesPercent": 78,
+      "minimumFunctionsPercent": 71
+    },
+    "tofu-orchestration": {
+      "scope": "--tests",
+      "linesPercent": 78.67,
+      "functionsPercent": 78.28,
+      "minimumLinesPercent": 76,
+      "minimumFunctionsPercent": 76
     },
     "tofu-xtask": {
-      "linesPercent": 78.97,
-      "functionsPercent": 62.85,
-      "minimumLinesPercent": 78,
-      "minimumFunctionsPercent": 62
+      "scope": "--tests",
+      "linesPercent": 82.63,
+      "functionsPercent": 69.61,
+      "minimumLinesPercent": 80,
+      "minimumFunctionsPercent": 67
     },
     "tofu-runtime": {
-      "linesPercent": 51.29,
-      "functionsPercent": 54.47,
-      "minimumLinesPercent": 50,
-      "minimumFunctionsPercent": 54
+      "scope": "--tests",
+      "linesPercent": 88.17,
+      "functionsPercent": 80.25,
+      "minimumLinesPercent": 86,
+      "minimumFunctionsPercent": 78
     },
     "tofu-core-rs": {
       "scope": "--lib",
-      "linesPercent": 37.59,
-      "functionsPercent": 35.64,
-      "minimumLinesPercent": 37,
-      "minimumFunctionsPercent": 35
+      "linesPercent": 51.16,
+      "functionsPercent": 45.04,
+      "minimumLinesPercent": 49,
+      "minimumFunctionsPercent": 43
     },
     "tofu-server": {
       "scope": "--lib",
-      "linesPercent": 43.25,
-      "functionsPercent": 34.61,
-      "minimumLinesPercent": 42,
-      "minimumFunctionsPercent": 34
+      "linesPercent": 62.47,
+      "functionsPercent": 50.14,
+      "minimumLinesPercent": 60,
+      "minimumFunctionsPercent": 48
     }
   }
 }

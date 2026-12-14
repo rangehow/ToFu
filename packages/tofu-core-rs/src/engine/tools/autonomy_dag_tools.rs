@@ -1522,7 +1522,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
         for run in [
             tool_emit_scoped_directive(&cc_wrong, &json!({})),
@@ -1563,7 +1562,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
         let ToolRun::RefusedBeforeEntry { reason } = tool_emit_scoped_directive(
             &cc_l1,
@@ -1589,7 +1587,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
         let ToolRun::RefusedBeforeEntry { reason } = tool_admit_dag(&cc_l2, &json!({"specs": []}))
         else {
@@ -1607,7 +1604,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
         let ToolRun::Finished {
             output,
@@ -1687,7 +1683,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
 
         let ToolRun::Finished {
@@ -1728,7 +1723,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
 
         let ToolRun::Finished {
@@ -1807,7 +1801,6 @@ mod tests {
             human_gates: None,
             bound_project_path: Some(&proj),
             channel_outbox_wake: None,
-            human_gates: None,
         };
         let ToolRun::Finished {
             output: rev_out,

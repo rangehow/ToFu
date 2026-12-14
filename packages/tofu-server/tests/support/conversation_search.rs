@@ -76,7 +76,6 @@ fn public_conversation_search_from_sqlite() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn public_conversation_search_from_tofu_db() {
     let root = scratch("conversation-search-tofudb");
     let authority = start_native_authority(&root, true);

@@ -27,7 +27,6 @@ fn sqlite_billing_reads_keep_account_and_admin_scope() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_billing_reads_keep_account_and_admin_scope() {
     let root = scratch("tofudb-native-billing-reads");
     let daemon = start_native_authority_for_owner(&root, OWNER, false);

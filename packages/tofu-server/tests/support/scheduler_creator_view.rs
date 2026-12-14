@@ -19,7 +19,6 @@ fn sqlite_scheduler_projects_live_creator_attribution() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_scheduler_projects_live_creator_attribution() {
     let root = scratch("tofudb-scheduler-creator-view");
     let authority = start_native_authority(&root, false);

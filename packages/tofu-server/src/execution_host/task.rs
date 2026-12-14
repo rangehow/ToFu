@@ -310,3 +310,201 @@ impl TaskControl {
         self.published_events.load(Ordering::Relaxed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Barrier;
+
+    fn sample_identity() -> TaskIdentity {
+        TaskIdentity {
+            owner_user_id: 7,
+            task_id: "task-1".into(),
+            conversation_id: "conv-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "attempt-1".into(),
+        }
+    }
+
+    fn report(
+        terminal: &'static str,
+        committed: bool,
+        finish_reason: Option<&str>,
+        error_kind: Option<&str>,
+    ) -> SessionReport {
+        SessionReport {
+            task_id: "task-1".into(),
+            attempt_id: "attempt-1".into(),
+            terminal,
+            terminal_committed: committed,
+            finish_reason: finish_reason.map(str::to_owned),
+            content: "result".into(),
+            error_kind: error_kind.map(str::to_owned),
+            error_detail: None,
+            requests: 1,
+            tools: Vec::new(),
+            published_events: 2,
+        }
+    }
+
+    #[test]
+    fn task_status_names_and_terminal_flags_cover_every_variant() {
+        let cases = [
+            (TaskStatus::Running, "running", false),
+            (TaskStatus::Cancelling, "cancelling", false),
+            (TaskStatus::Completed, "completed", true),
+            (TaskStatus::Failed, "failed", true),
+            (TaskStatus::Aborted, "aborted", true),
+            (TaskStatus::Interrupted, "interrupted", true),
+        ];
+        for (status, expected_name, expected_terminal) in cases {
+            assert_eq!(status.as_str(), expected_name);
+            assert_eq!(status.is_terminal(), expected_terminal);
+        }
+    }
+
+    #[test]
+    fn session_report_status_enforces_durability_and_terminal_precedence() {
+        // Uncommitted reports are always Interrupted regardless of verdict.
+        assert_eq!(
+            report("done", false, Some("stop"), None).status(),
+            TaskStatus::Interrupted
+        );
+        assert_eq!(
+            report("aborted", false, Some("aborted"), None).status(),
+            TaskStatus::Interrupted
+        );
+        assert_eq!(
+            report("error", false, None, Some("provider_error")).status(),
+            TaskStatus::Interrupted
+        );
+
+        // Committed aborted/error/done outcomes map cleanly.
+        assert_eq!(
+            report("aborted", true, Some("stop"), None).status(),
+            TaskStatus::Aborted
+        );
+        assert_eq!(
+            report("done", true, Some("aborted"), None).status(),
+            TaskStatus::Aborted
+        );
+        assert_eq!(
+            report("error", true, None, None).status(),
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            report("done", true, Some("stop"), Some("tool_failed")).status(),
+            TaskStatus::Failed
+        );
+        assert_eq!(
+            report("done", true, Some("stop"), None).status(),
+            TaskStatus::Completed
+        );
+    }
+
+    #[test]
+    fn cancel_and_finish_enforce_monotonic_idempotent_transitions() {
+        let control = TaskControl::new(sample_identity());
+        assert_eq!(control.identity().task_id, "task-1");
+        assert_eq!(control.status(), TaskStatus::Running);
+        assert_eq!(control.abort_reason(), None);
+        assert_eq!(control.report(), None);
+        assert!(control.last_activity_at_ms() > 0);
+        assert_eq!(control.event_count(), 0);
+
+        // First cancel transitions Running -> Cancelling and records reason.
+        assert!(control.cancel("user_abort"));
+        assert_eq!(control.status(), TaskStatus::Cancelling);
+        assert_eq!(control.abort_reason().as_deref(), Some("user_abort"));
+        assert!(control.cancel_token().is_cancelled());
+
+        // Second cancel is a no-op and preserves the original abort reason.
+        assert!(!control.cancel("second_reason"));
+        assert_eq!(control.abort_reason().as_deref(), Some("user_abort"));
+
+        // First terminal settlement wins; subsequent finish calls are ignored.
+        let first = report("aborted", true, Some("aborted"), None);
+        control.finish(first.clone());
+        assert_eq!(control.status(), TaskStatus::Aborted);
+        assert_eq!(control.report(), Some(first.clone()));
+
+        let competing = report("done", true, Some("stop"), None);
+        control.finish(competing);
+        assert_eq!(control.status(), TaskStatus::Aborted);
+        assert_eq!(control.report(), Some(first));
+
+        // Cancel after terminal settlement is refused without mutating state.
+        assert!(!control.cancel("late_abort"));
+        assert_eq!(control.status(), TaskStatus::Aborted);
+    }
+
+    #[test]
+    fn wait_for_terminal_returns_none_at_zero_timeout_and_wakes_on_finish() {
+        let control = TaskControl::new(sample_identity());
+        assert_eq!(control.wait_for_terminal(Duration::ZERO), None);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let finisher_control = Arc::clone(&control);
+        let finisher_barrier = Arc::clone(&barrier);
+        let expected = report("done", true, Some("stop"), None);
+        let expected_clone = expected.clone();
+        let handle = std::thread::spawn(move || {
+            finisher_barrier.wait();
+            finisher_control.finish(expected_clone);
+        });
+        barrier.wait();
+        let observed = control.wait_for_terminal(Duration::from_secs(5));
+        handle.join().expect("finisher thread joined");
+        assert_eq!(observed, Some(expected));
+    }
+
+    #[test]
+    fn steer_queue_deduplicates_takes_confirms_and_requeues_deterministically() {
+        let control = TaskControl::new(sample_identity());
+
+        // Missing blockId is refused.
+        assert!(!control.enqueue_steer(json!({"text": "no block id"})));
+        assert_eq!(control.queued_steers(), 0);
+
+        let b1 = json!({"blockId": "blk-1", "deliveryState": "pending", "text": "one"});
+        let b2 = json!({"blockId": "blk-2", "deliveryState": "pending", "text": "two"});
+        let b3 = json!({"blockId": "blk-3", "deliveryState": "delivered", "text": "three"});
+        assert!(control.enqueue_steer(b1.clone()));
+        assert!(!control.enqueue_steer(b1.clone()));
+        assert!(control.enqueue_steer(b2.clone()));
+        assert!(control.enqueue_steer(b3));
+        assert_eq!(control.queued_steers(), 3);
+        assert_eq!(
+            control.live_block_ids(),
+            vec!["blk-1".to_owned(), "blk-2".to_owned(), "blk-3".to_owned()]
+        );
+
+        // live_records moves pending -> taken and filters to deliveryState == "pending".
+        let taken = control.live_records();
+        assert_eq!(taken, vec![b1.clone(), b2.clone()]);
+        assert_eq!(control.queued_steers(), 0);
+        // Already taken blockId cannot be re-enqueued.
+        assert!(!control.enqueue_steer(b1.clone()));
+
+        // confirm_steers moves blk-1 into delivered and removes it from live_block_ids.
+        control.confirm_steers(&["blk-1".to_owned()]);
+        assert_eq!(
+            control.live_block_ids(),
+            vec!["blk-2".to_owned(), "blk-3".to_owned()]
+        );
+        // Delivered blockId cannot be re-enqueued.
+        assert!(!control.enqueue_steer(b1));
+
+        // requeue_steers removes blk-2 from taken while preserving blk-3.
+        control.requeue_steers(&["blk-2".to_owned()]);
+        assert_eq!(control.live_block_ids(), vec!["blk-3".to_owned()]);
+        assert!(control.live_records().is_empty());
+
+        // record_event increments event_count and refreshes activity timestamp.
+        let before_ts = control.last_activity_at_ms();
+        control.record_event(&json!({"type": "delta", "content": "hi"}));
+        assert_eq!(control.event_count(), 1);
+        assert!(control.last_activity_at_ms() >= before_ts);
+    }
+}

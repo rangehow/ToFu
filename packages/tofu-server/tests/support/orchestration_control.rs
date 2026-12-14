@@ -14,7 +14,6 @@ fn sqlite_orchestration_control_follows_first_edge() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_control_follows_first_edge() {
     verify(false);
 }
@@ -232,7 +231,6 @@ fn sqlite_orchestration_human_gate_follows_first_edge() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_human_gate_follows_first_edge() {
     verify_human_gate(false);
 }
@@ -501,7 +499,6 @@ fn sqlite_orchestration_inline_control_branches_within_subflow() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_inline_control_branches_within_subflow() {
     verify_inline_branch(false);
 }
@@ -684,7 +681,6 @@ fn sqlite_orchestration_parallel_control_retains_branch_context() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_parallel_control_retains_branch_context() {
     verify_parallel_control(false, ForkLayout::Single);
 }
@@ -695,7 +691,6 @@ fn sqlite_orchestration_sequential_parallel_regions_keep_order_and_context() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_sequential_parallel_regions_keep_order_and_context() {
     verify_parallel_control(false, ForkLayout::Sequential);
 }
@@ -706,7 +701,6 @@ fn sqlite_orchestration_enclosed_parallel_keeps_inner_context_and_order() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_enclosed_parallel_keeps_inner_context_and_order() {
     verify_parallel_control(false, ForkLayout::Nested);
 }
@@ -717,7 +711,6 @@ fn sqlite_orchestration_sibling_inner_forks_replay_in_authored_arm_order() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_sibling_inner_forks_replay_in_authored_arm_order() {
     verify_parallel_control(false, ForkLayout::Siblings);
 }
@@ -728,7 +721,6 @@ fn sqlite_orchestration_sequential_inner_forks_replay_within_one_arm() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_sequential_inner_forks_replay_within_one_arm() {
     verify_parallel_control(false, ForkLayout::InnerSequence);
 }
@@ -764,7 +756,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
     let connection = |sql: Option<&manual_compaction_sql::Sidecar>,
-                      native: Option<&RunningServer>| {
+                      native: Option<&NativeAuthority>| {
         if let Some(sql) = sql {
             json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":1})
@@ -1221,7 +1213,6 @@ fn sqlite_orchestration_passive_loop_keeps_incomplete_outcome() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_passive_loop_keeps_incomplete_outcome() {
     verify_passive_loop(false, false, ForkPlacement::Absent);
 }
@@ -1232,7 +1223,6 @@ fn sqlite_orchestration_passive_loop_selects_first_inner_branch() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_passive_loop_selects_first_inner_branch() {
     verify_passive_loop(false, true, ForkPlacement::Absent);
 }
@@ -1244,7 +1234,6 @@ fn sqlite_orchestration_passive_loop_then_parallel_joins_after_exhaustion() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_passive_loop_then_parallel_joins_after_exhaustion() {
     verify_passive_loop(false, false, ForkPlacement::Exit);
     verify_passive_loop(false, true, ForkPlacement::Exit);
@@ -1257,7 +1246,6 @@ fn sqlite_orchestration_passive_fork_before_loop_preserves_merged_input() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_passive_fork_before_loop_preserves_merged_input() {
     verify_passive_loop(false, false, ForkPlacement::Entry);
     verify_passive_loop(false, true, ForkPlacement::Entry);
@@ -1269,7 +1257,6 @@ fn sqlite_orchestration_passive_fork_joins_each_loop_iteration() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_passive_fork_joins_each_loop_iteration() {
     verify_passive_loop(false, false, ForkPlacement::Body);
 }
@@ -1295,7 +1282,7 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
     let connection = |sql: Option<&manual_compaction_sql::Sidecar>,
-                      native: Option<&RunningServer>| {
+                      native: Option<&NativeAuthority>| {
         if let Some(sql) = sql {
             json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
                 "backend":"sqlite","protocol":"storage.v1","ownerId":1})

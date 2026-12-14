@@ -42,6 +42,7 @@ const CLOSED = 2;
 /** The EventSource surface one conversation's stream consumer uses. */
 export interface ConversationEventSource extends EventTarget {
   readonly readyState: number;
+  readonly suspended?: boolean;
   readonly lastCloseStatus?: number;
   readonly lastCloseCode?: string;
   onopen: ((event: Event) => void) | null;
@@ -85,6 +86,7 @@ interface Connection {
 
 class MultiplexedConversationSource extends EventTarget implements ConversationEventSource {
   readyState = CONNECTING;
+  suspended: boolean;
   lastCloseStatus: number | undefined = undefined;
   lastCloseCode: string | undefined = undefined;
   onopen: ((event: Event) => void) | null = null;
@@ -97,9 +99,11 @@ class MultiplexedConversationSource extends EventTarget implements ConversationE
 
   constructor(
     readonly request: ConversationStreamRequest,
+    initiallySuspended: boolean,
     private readonly release: (source: MultiplexedConversationSource) => void,
   ) {
     super();
+    this.suspended = initiallySuspended;
     this.after = request.after;
     this.cursorSource = request.cursorSource;
     this.addEventListener('open', event => this.onopen?.(event));
@@ -197,7 +201,15 @@ export function createConversationEventMultiplexer(
       if (retryTimer) clearTimeout(retryTimer);
       retryTimer = null;
       closeConnection();
+      for (const member of [...members]) {
+        member.suspended = true;
+        member.dispatchEvent(new Event('suspend'));
+      }
       return;
+    }
+    for (const member of [...members]) {
+      member.suspended = false;
+      member.dispatchEvent(new Event('resume'));
     }
     if (members.size) scheduleConnect();
   };
@@ -352,7 +364,7 @@ export function createConversationEventMultiplexer(
         existing.readyState = CLOSED;
         members.delete(existing);
       }
-      const member = new MultiplexedConversationSource(request, release);
+      const member = new MultiplexedConversationSource(request, suspended, release);
       members.add(member);
       scheduleConnect();
       for (const existing of superseded) existing.dispatchEvent(new Event('error'));

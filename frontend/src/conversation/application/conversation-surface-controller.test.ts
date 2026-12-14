@@ -151,7 +151,7 @@ it('retains the newest canonical graph and retries a failed scheduled commit wit
   try {
     store.dispatch({ type: 'snapshot', snapshot: { conversationRevision: 1, turns: [answer(1, 'running')] } });
     frames.shift()!();
-    expect(container.textContent).toContain('Waiting for an execution status update');
+    expect(container.textContent).toContain('Working on your request');
     fail = true;
     store.dispatch({ type: 'snapshot', snapshot: { conversationRevision: 2, turns: [answer(2, 'completed')] } });
     expect(() => frames.shift()!()).not.toThrow();
@@ -160,7 +160,7 @@ it('retains the newest canonical graph and retries a failed scheduled commit wit
     expect(frames).toHaveLength(1);
     frames.shift()!();
     expect(container.textContent).toContain('Complete final answer');
-    expect(container.textContent).not.toContain('Waiting for an execution status update');
+    expect(container.textContent).not.toContain('Working on your request');
     expect(controller.ownsConversation('conv')).toBe(true);
     expect(commits).toEqual(['running', 'completed']);
     expect(warning).toHaveBeenCalledTimes(1);

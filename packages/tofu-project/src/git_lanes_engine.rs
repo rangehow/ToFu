@@ -532,6 +532,26 @@ fn is_lane_path(path: &Path, lane_parents: &[String]) -> bool {
     lane_parents.iter().any(|p| p == parent_str.as_ref())
 }
 
+/// Unified per-repository in-process mutex shared across every worktree admin
+/// caller (`git_lanes_engine`, `coordination_runtime`, `swarm_native`,
+/// `dispatch_effects`) so `.git/worktrees` and ref updates serialize cleanly
+/// across concurrent Swarm and Coordinator fan-outs while working-tree
+/// checkouts and dependency bridging run unlocked in parallel.
+pub fn repo_admin_lock(project_path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let canonical =
+        std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
+    let mut map = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    Arc::clone(
+        map.entry(canonical)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 /// Unified worktree dependency bridging (`node_modules`, `.venv`, `.pnpm-store`)
 /// shared across all worktree creation paths (`git_lanes_engine`,
 /// `coordination_runtime`, and `dispatch_effects`).

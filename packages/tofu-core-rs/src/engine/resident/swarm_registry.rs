@@ -25,6 +25,16 @@ pub struct SwarmSessionState {
     pub agents: Vec<SwarmAgentState>,
 }
 
+/// Live execution metadata for one subagent inside an active swarm session.
+#[derive(Clone, Default)]
+pub struct SwarmAgentProgress {
+    pub project_path: Option<String>,
+    pub workspace: Option<String>,
+    pub branch: Option<String>,
+    pub rounds_used: u32,
+    pub last_tool: Option<String>,
+}
+
 /// Owner-scoped registry of live swarm sessions for `swarm_status`,
 /// `swarm_abort`, `swarm_agent_stop`, and `background_activity`.
 #[derive(Default)]
@@ -37,6 +47,8 @@ pub(super) struct LiveSwarmSessions {
     sessions: HashMap<(u64, String), SwarmSessionState>,
     // The local worker registrations that can emit settlement wakeups.
     native_members: HashMap<(u64, String), std::collections::BTreeSet<String>>,
+    // Per-member live execution telemetry keyed by `(owner_user_id, swarm_id, agent_id)`.
+    member_progress: HashMap<(u64, String, String), SwarmAgentProgress>,
 }
 
 impl SwarmSessionRegistry {
@@ -51,7 +63,172 @@ impl SwarmSessionRegistry {
             .unwrap_or_else(|error| error.into_inner());
         let key = (session.owner_user_id, session.swarm_id.clone());
         active.native_members.remove(&key);
+        active
+            .member_progress
+            .retain(|(owner, swarm, _), _| !(*owner == key.0 && swarm == &key.1));
         active.sessions.insert(key, session);
+    }
+
+    /// Register a resident-hosted Swarm session whose members are owned by this
+    /// process and emit `background_poll_events.swarm_changed` wakeups on
+    /// transition/settlement.
+    pub fn register_admitted_session(&self, session: SwarmSessionState) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (session.owner_user_id, session.swarm_id.clone());
+        let members: std::collections::BTreeSet<String> = session
+            .agents
+            .iter()
+            .map(|agent| agent.agent_id.clone())
+            .collect();
+        active
+            .member_progress
+            .retain(|(owner, swarm, _), _| !(*owner == key.0 && swarm == &key.1));
+        active.native_members.insert(key.clone(), members);
+        active.sessions.insert(key, session);
+    }
+
+    /// Update live status and execution telemetry for a member of an active run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_member_progress(
+        &self,
+        owner_user_id: u64,
+        swarm_id: &str,
+        run: &str,
+        agent_id: &str,
+        status: Option<&str>,
+        project_path: Option<&str>,
+        workspace: Option<&str>,
+        branch: Option<&str>,
+        rounds_used: Option<u32>,
+        last_tool: Option<&str>,
+    ) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let key = (owner_user_id, swarm_id.to_owned());
+        let Some(session) = active
+            .sessions
+            .get_mut(&key)
+            .filter(|s| s.swarm_run_id == run)
+        else {
+            return;
+        };
+        if let Some(next_status) = status {
+            if let Some(agent) = session.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+                if !matches!(
+                    agent.status.as_str(),
+                    "stopped" | "cancelled" | "completed" | "failed"
+                ) {
+                    agent.status = next_status.to_owned();
+                }
+            }
+        }
+        let prog = active
+            .member_progress
+            .entry((owner_user_id, swarm_id.to_owned(), agent_id.to_owned()))
+            .or_default();
+        if let Some(p) = project_path {
+            prog.project_path = Some(p.to_owned());
+        }
+        if let Some(w) = workspace {
+            prog.workspace = Some(w.to_owned());
+        }
+        if let Some(b) = branch {
+            prog.branch = Some(b.to_owned());
+        }
+        if let Some(r) = rounds_used {
+            prog.rounds_used = r;
+        }
+        if let Some(t) = last_tool {
+            prog.last_tool = Some(t.to_owned());
+        }
+    }
+
+    /// Return all active `(swarm_id, swarm_run_id)` pairs owned by `owner_user_id`
+    /// that match `alias` (e.g. a conversation ID) or `swarm_id`.
+    pub fn active_sessions_for_alias(
+        &self,
+        owner_user_id: u64,
+        alias: &str,
+    ) -> Vec<(String, String)> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut out: Vec<(String, String)> = active
+            .sessions
+            .values()
+            .filter(|s| {
+                s.owner_user_id == owner_user_id
+                    && s.active
+                    && !s.terminated
+                    && (s.swarm_id == alias
+                        || s.swarm_run_id == alias
+                        || s.task_aliases.iter().any(|a| a == alias))
+            })
+            .map(|s| (s.swarm_id.clone(), s.swarm_run_id.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Check whether a specific `swarm_id` currently has an active (non-terminated)
+    /// session hosted in this process.
+    pub fn is_swarm_active(&self, owner_user_id: u64, swarm_id: &str) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active
+            .sessions
+            .get(&(owner_user_id, swarm_id.to_owned()))
+            .is_some_and(|s| s.active && !s.terminated)
+    }
+
+    /// Cancel an agent across any pending/queued/running state (used by
+    /// `manage_agents(action="stop")` when stopping queued/dependent agents too).
+    pub fn stop_member_any_state(
+        &self,
+        owner_user_id: u64,
+        swarm_key_or_run: &str,
+        agent_id: &str,
+    ) -> Option<Value> {
+        let action: Result<CancelToken, String> = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let session = active.sessions.values_mut().find(|session| {
+                session.owner_user_id == owner_user_id
+                    && session.active
+                    && !session.terminated
+                    && (session.swarm_run_id == swarm_key_or_run
+                        || session.swarm_id == swarm_key_or_run
+                        || session.task_aliases.iter().any(|a| a == swarm_key_or_run))
+                    && session.agents.iter().any(|a| a.agent_id == agent_id)
+            })?;
+            let agent = session.agents.iter_mut().find(|a| a.agent_id == agent_id)?;
+            if matches!(agent.status.as_str(), "pending" | "queued" | "running")
+                && !agent.cancel.is_cancelled()
+            {
+                agent.status = "stopped".to_owned();
+                Ok(agent.cancel.clone())
+            } else {
+                Err(agent.status.clone())
+            }
+        };
+        match action {
+            Ok(cancel) => {
+                cancel.cancel("swarm_agent_stop");
+                Some(json!({"stopped": true, "status": "stopped"}))
+            }
+            Err(status) => Some(json!({
+                "stopped": false,
+                "reason": "not_running",
+                "status": status,
+            })),
+        }
     }
 
     pub(crate) fn register_native_member(&self, mut session: SwarmSessionState, agent_id: &str) {
@@ -152,6 +329,9 @@ impl SwarmSessionRegistry {
             .unwrap_or_else(|error| error.into_inner());
         let key = (owner_user_id, swarm_id.to_owned());
         active.native_members.remove(&key);
+        active
+            .member_progress
+            .retain(|(owner, swarm, _), _| !(*owner == key.0 && swarm == &key.1));
         active.sessions.remove(&key).is_some()
     }
 
@@ -167,6 +347,9 @@ impl SwarmSessionRegistry {
             .is_some_and(|session| session.swarm_run_id == run)
         {
             active.native_members.remove(&key);
+            active
+                .member_progress
+                .retain(|(owner, swarm, _), _| !(*owner == key.0 && swarm == &key.1));
             active.sessions.remove(&key);
             return true;
         }
@@ -191,17 +374,42 @@ impl SwarmSessionRegistry {
         candidates.next().is_none().then_some(session)
     }
 
-    fn project_status(session: &SwarmSessionState) -> Value {
+    fn project_status(
+        session: &SwarmSessionState,
+        progress: &HashMap<(u64, String, String), SwarmAgentProgress>,
+    ) -> Value {
         let agents: Vec<Value> = session
             .agents
             .iter()
             .map(|a| {
-                json!({
+                let mut item = json!({
                     "agent_id": a.agent_id,
                     "role": a.role,
                     "status": a.status,
                     "aborted": a.cancel.is_cancelled(),
-                })
+                });
+                if let Some(prog) = progress.get(&(
+                    session.owner_user_id,
+                    session.swarm_id.clone(),
+                    a.agent_id.clone(),
+                )) {
+                    if let Some(ref p) = prog.project_path {
+                        item["project_path"] = json!(p);
+                    }
+                    if let Some(ref w) = prog.workspace {
+                        item["workspace"] = json!(w);
+                    }
+                    if let Some(ref b) = prog.branch {
+                        item["branch"] = json!(b);
+                    }
+                    if prog.rounds_used > 0 {
+                        item["rounds_used"] = json!(prog.rounds_used);
+                    }
+                    if let Some(ref t) = prog.last_tool {
+                        item["last_tool"] = json!(t);
+                    }
+                }
+                item
             })
             .collect();
         json!({
@@ -241,8 +449,13 @@ impl SwarmSessionRegistry {
 
     pub fn status_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let session = Self::find_owned_mut(&mut active.sessions, owner_user_id, key)?;
-        Some(Self::project_status(session))
+        let LiveSwarmSessions {
+            sessions,
+            member_progress,
+            ..
+        } = &mut *active;
+        let session = Self::find_owned_mut(sessions, owner_user_id, key)?;
+        Some(Self::project_status(session, member_progress))
     }
 
     pub fn abort_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
@@ -253,7 +466,7 @@ impl SwarmSessionRegistry {
             session.terminated = true;
             let mut list = vec![session.cancel.clone()];
             for agent in &mut session.agents {
-                if agent.status == "running" || agent.status == "queued" {
+                if matches!(agent.status.as_str(), "running" | "queued" | "pending") {
                     agent.status = "stopped".to_owned();
                 }
                 list.push(agent.cancel.clone());
@@ -312,7 +525,7 @@ impl SwarmSessionRegistry {
             .values()
             .filter(|s| s.owner_user_id == owner_user_id && s.active && !s.terminated)
             .map(|session| {
-                let mut activity = Self::project_status(session);
+                let mut activity = Self::project_status(session, &active.member_progress);
                 activity["swarm_key"] = json!(session.swarm_id);
                 activity["swarm_id"] = json!(session.swarm_run_id);
                 activity

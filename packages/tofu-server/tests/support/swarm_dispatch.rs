@@ -764,28 +764,33 @@ fn run_roster_with_poll(
                     .find_map(|(prompt, id)| text.trim_end().ends_with(prompt).then_some(id))
                 });
             if let Some(child) = child {
-                // Wave 3A equips read-only Swarm sub-agents with scoped read-only
-                // workspace tools (never mutating, shell, or recursive swarm tools).
-                if let Some(tools) = request["tools"].as_array() {
-                    const ALLOWED_READ_ONLY: &[&str] = &[
-                        "read_file",
-                        "list_files",
-                        "glob",
-                        "grep_search",
-                        "repo_map",
-                        "code_symbols",
-                        "git_status",
-                        "git_diff",
-                        "git_log",
-                    ];
-                    for tool in tools {
-                        let name = tool["function"]["name"].as_str().unwrap_or("");
-                        assert!(
-                            ALLOWED_READ_ONLY.contains(&name),
-                            "unexpected child sub-agent tool {name:?}: {tools:?}"
-                        );
-                    }
-                }
+                const READ_ONLY_CHILD_TOOLS: &[&str] = &[
+                    "read_file",
+                    "list_files",
+                    "glob",
+                    "grep_search",
+                    "repo_map",
+                    "code_symbols",
+                    "git_status",
+                    "git_diff",
+                    "git_log",
+                    "store_artifact",
+                    "read_artifact",
+                    "list_artifacts",
+                    "search_memories",
+                    "project_memory",
+                ];
+                let child_tools = request["tools"].as_array();
+                assert!(
+                    request["tools"].is_null()
+                        || child_tools.is_some_and(|tools| tools.iter().all(|tool| {
+                            tool["function"]["name"]
+                                .as_str()
+                                .is_some_and(|name| READ_ONLY_CHILD_TOOLS.contains(&name))
+                        })),
+                    "read-only Swarm child received non-readonly tools: {}",
+                    request["tools"]
+                );
                 publish.send(("child", json!(child.id))).unwrap();
                 let resume = requests
                     .remove(child.id)

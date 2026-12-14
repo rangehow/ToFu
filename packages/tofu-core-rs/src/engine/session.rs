@@ -752,16 +752,37 @@ impl Loop<'_> {
                 return Some(error);
             }
         }
-        let ledger_empty = binding
+        // Fast path for Turn 1 (no prior assistant/tool messages in history):
+        // every non-system message is already part of the initial user turn, so
+        // checking whether the ledger is empty via an extra `compile_view` RPC
+        // is unnecessary — append the pending user messages directly.
+        let only_initial_user_messages = self
+            .history
+            .iter()
+            .all(|message| matches!(message.role, Role::System | Role::User));
+        if !binding.cold_resume && binding.append_initial && only_initial_user_messages {
+            let pending: Vec<std::sync::Arc<Message>> = self
+                .history
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .cloned()
+                .collect();
+            if let Err(error) = self.append_ledger_messages(&pending, 0) {
+                return Some(error);
+            }
+            return None;
+        }
+        let system_prompt = self.system_prompt();
+        let precompiled = binding
             .port
-            .compile_round_context(&frame, "")
-            .map(|messages| {
-                messages.iter().all(|message| {
-                    message.get("kind").and_then(Value::as_str) == Some("system")
-                        || message.get("is_meta").and_then(Value::as_bool) == Some(true)
-                })
+            .compile_round_context(&frame, &system_prompt)
+            .ok();
+        let ledger_empty = precompiled.as_ref().is_some_and(|messages| {
+            messages.iter().all(|message| {
+                message.get("kind").and_then(Value::as_str) == Some("system")
+                    || message.get("is_meta").and_then(Value::as_bool) == Some(true)
             })
-            .unwrap_or(false);
+        });
         if ledger_empty {
             // Backfill all pre-existing non-system messages grouped by user
             // turn boundaries so a conversation migrating onto the ledger
@@ -810,6 +831,12 @@ impl Loop<'_> {
             if let Err(error) = self.append_ledger_messages(&pending, 0) {
                 return Some(error);
             }
+        } else if let Some(compiled) = precompiled {
+            // Nothing was appended (e.g. cold resume onto a populated ledger):
+            // reuse the compiled view directly in round 1 without issuing a
+            // second `compile_round_context` RPC.
+            self.request_messages = (!compiled.is_empty())
+                .then(|| messages_from_compiled_view(&compiled, &self.history));
         }
         None
     }
@@ -819,6 +846,9 @@ impl Loop<'_> {
             self.request_messages = None;
             return Ok(());
         };
+        if self.request_messages.is_some() {
+            return Ok(());
+        }
         let frame = self.ledger_frame().expect("a bound ledger has a frame");
         let system_prompt = self.system_prompt();
         let compiled = binding.port.compile_round_context(&frame, &system_prompt)?;

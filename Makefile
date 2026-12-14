@@ -201,31 +201,31 @@ test-coverage: ## Run the recorded line/function coverage floors for contract an
 		exit 1; \
 	}
 	$(CARGO) llvm-cov --locked --offline -p tofu-front-host --tests --summary-only \
-		--fail-under-lines 54 --fail-under-functions 55
+		--fail-under-lines 58 --fail-under-functions 57
 	$(CARGO) llvm-cov --locked --offline -p tofu-contracts --tests --summary-only \
-		--fail-under-lines 31 --fail-under-functions 26
+		--fail-under-lines 79 --fail-under-functions 72
 	$(CARGO) llvm-cov --locked --offline -p tofu-compaction --tests --summary-only \
-		--fail-under-lines 80 --fail-under-functions 79
+		--fail-under-lines 84 --fail-under-functions 81
 	$(CARGO) llvm-cov --locked --offline -p tofu-business-domains --tests --summary-only \
-		--fail-under-lines 25 --fail-under-functions 26
+		--fail-under-lines 79 --fail-under-functions 75
 	$(CARGO) llvm-cov --locked --offline -p tofu-turn-lifecycle --tests --summary-only \
-		--fail-under-lines 20 --fail-under-functions 18
+		--fail-under-lines 87 --fail-under-functions 84
 	$(CARGO) llvm-cov --locked --offline -p tofu-channels-router --tests --summary-only \
-		--fail-under-lines 21 --fail-under-functions 17
+		--fail-under-lines 78 --fail-under-functions 68
 	$(CARGO) llvm-cov --locked --offline -p tofu-runtime-ops --tests --summary-only \
-		--fail-under-lines 21 --fail-under-functions 21
+		--fail-under-lines 86 --fail-under-functions 74
 	$(CARGO) llvm-cov --locked --offline -p tofu-core-utils --tests --summary-only \
-		--fail-under-lines 28 --fail-under-functions 23
+		--fail-under-lines 78 --fail-under-functions 71
 	$(CARGO) llvm-cov --locked --offline -p tofu-orchestration --tests --summary-only \
-		--fail-under-lines 45 --fail-under-functions 45
+		--fail-under-lines 76 --fail-under-functions 76
 	$(CARGO) llvm-cov --locked --offline -p tofu-xtask --tests --summary-only \
-		--fail-under-lines 78 --fail-under-functions 62
+		--fail-under-lines 80 --fail-under-functions 67
 	$(CARGO) llvm-cov --locked --offline -p tofu-runtime --tests --summary-only \
-		--fail-under-lines 50 --fail-under-functions 54
+		--fail-under-lines 86 --fail-under-functions 78
 	$(CARGO) llvm-cov --locked --offline -p tofu-core-rs --lib --summary-only \
-		--fail-under-lines 37 --fail-under-functions 35
+		--fail-under-lines 49 --fail-under-functions 43
 	$(CARGO) llvm-cov --locked --offline -p tofu-server --lib --summary-only \
-		--fail-under-lines 42 --fail-under-functions 34
+		--fail-under-lines 60 --fail-under-functions 48
 
 test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
 	@$(CARGO) run --quiet --locked --offline -p tofu-xtask -- native-proof engine-wire

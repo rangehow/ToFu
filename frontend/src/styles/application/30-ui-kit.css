@@ -379,8 +379,8 @@ dialog.ui-drawer{display:flex;flex-direction:column}
 dialog.ui-drawer:not([open]){display:none}
 
 /* ── Choice controls: checkbox / radio / switch (native inputs) ──────────
-   16px box = --space-4; check/dot glyphs are component-internal geometry
-   (like the select chevron), stated once here. */
+   16px box = --space-4; tactile recessed track + floating thumb for switches,
+   with native spring motion and subtle press elongation. */
 .ui-choice{
   display:inline-flex;align-items:center;gap:var(--space-2);
   font-family:var(--font-ui);font-size:var(--font-size-md);
@@ -391,16 +391,18 @@ dialog.ui-drawer:not([open]){display:none}
   appearance:none;-webkit-appearance:none;
   width:var(--space-4);height:var(--space-4);flex-shrink:0;margin:0;
   border:1px solid var(--border);border-radius:var(--radius-xs);
-  background:var(--bg-primary);cursor:pointer;
+  background:var(--surface-control);cursor:pointer;
   display:inline-flex;align-items:center;justify-content:center;
+  box-shadow:var(--switch-track-inset);
   transition:background var(--motion-fast) var(--ease-standard),
     border-color var(--motion-fast) var(--ease-standard),
-    box-shadow var(--motion-fast) var(--ease-standard);
+    box-shadow var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
 }
-.ui-choice>input:hover:not(:disabled):not(:checked){border-color:var(--text-tertiary)}
+.ui-choice>input:hover:not(:disabled):not(:checked){border-color:var(--accent);background:var(--surface-control-hover)}
 .ui-choice>input:focus-visible{outline:none;box-shadow:var(--focus-ring)}
-.ui-choice>input:checked{background:var(--accent);border-color:var(--accent)}
-.ui-choice>input:disabled{background:var(--bg-tertiary);cursor:not-allowed}
+.ui-choice>input:checked{background:var(--accent);border-color:var(--accent);box-shadow:none}
+.ui-choice>input:disabled{background:var(--bg-tertiary);cursor:not-allowed;opacity:0.5}
 .ui-choice>input:checked:disabled{opacity:0.5}
 /* Checkmark: one masked SVG through --text-on-accent, same technique as
    the select chevron. */
@@ -415,23 +417,44 @@ dialog.ui-drawer:not([open]){display:none}
   content:"";width:var(--space-2);height:var(--space-2);border-radius:50%;
   background:var(--text-on-accent);
 }
-/* Switch: 32×18 track, 14px knob — component-internal geometry. */
+/* Switch: sleek 36×20 recessed capsule + 14px luminous floating knob. */
 .ui-choice>input.ui-switch{
-  width:var(--space-8);height:18px;border-radius:999px;
-  background:var(--bg-active);border-color:var(--bg-active);
+  width:36px;height:20px;border-radius:var(--radius-pill);
+  background:var(--switch-track-off);border-color:var(--switch-track-border);
+  box-shadow:var(--switch-track-inset);
   position:relative;
   transition:background var(--motion-base) var(--ease-standard),
+    border-color var(--motion-base) var(--ease-standard),
     box-shadow var(--motion-fast) var(--ease-standard);
 }
-.ui-choice>input.ui-switch::after{
-  content:"";position:absolute;top:var(--control-edge-inset);left:var(--control-edge-inset);
-  width:14px;height:14px;border-radius:50%;
-  background:var(--text-on-accent);
-  box-shadow:var(--knob-shadow);
-  transition:transform var(--motion-base) var(--ease-standard);
+.ui-choice>input.ui-switch:hover:not(:disabled):not(:checked){
+  background:var(--switch-track-off-hover);
+  border-color:var(--switch-track-border);
 }
-.ui-choice>input.ui-switch:checked{background:var(--accent);border-color:var(--accent)}
-.ui-choice>input.ui-switch:checked::after{transform:translateX(14px)}
+.ui-choice>input.ui-switch::after{
+  content:"";position:absolute;top:calc(var(--space-1) / 2);left:calc(var(--space-1) / 2);
+  width:14px;height:14px;border-radius:var(--radius-pill);
+  background:var(--switch-thumb);
+  box-shadow:var(--switch-thumb-shadow);
+  transition:transform var(--motion-base) var(--ease-spring),
+    width var(--motion-fast) var(--ease-standard),
+    background var(--motion-base) var(--ease-standard);
+}
+.ui-choice>input.ui-switch:active:not(:disabled)::after{width:17px}
+.ui-choice>input.ui-switch:checked{
+  background:var(--switch-track-on);border-color:var(--switch-track-on);
+  box-shadow:none;
+}
+.ui-choice>input.ui-switch:checked:hover:not(:disabled){
+  background:var(--switch-track-on-hover);border-color:var(--switch-track-on-hover);
+}
+.ui-choice>input.ui-switch:checked::after{
+  transform:translateX(16px);
+  background:var(--switch-thumb-on);
+}
+.ui-choice>input.ui-switch:checked:active:not(:disabled)::after{
+  transform:translateX(13px);width:17px;
+}
 
 /* ── Tabs ──────────────────────────────────────────────────────────────── */
 .ui-tabs{min-width:0}

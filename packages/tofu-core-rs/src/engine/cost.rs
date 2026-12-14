@@ -246,6 +246,7 @@ pub struct TurnUsageTotals {
     pub thinking_tokens: u64,
     pub estimated_cost_usd: f64,
     pub llm_elapsed_ms: u64,
+    pub first_ttft_ms: Option<u64>,
     pub api_rounds: Vec<Value>,
     pub last_round_usage: Option<Value>,
     pub last_model: Option<String>,
@@ -300,6 +301,15 @@ impl TurnUsageTotals {
 
         if let Some(elapsed) = usage_map.get("stream_elapsed_ms").and_then(Value::as_u64) {
             self.llm_elapsed_ms = self.llm_elapsed_ms.saturating_add(elapsed);
+        }
+        if self.first_ttft_ms.is_none() {
+            if let Some(ttft) = usage_map
+                .get("ttft_ms")
+                .or_else(|| usage_map.get("ttftMs"))
+                .and_then(Value::as_u64)
+            {
+                self.first_ttft_ms = Some(ttft);
+            }
         }
 
         // Preserve Anthropic's native residual `input_tokens` untouched while

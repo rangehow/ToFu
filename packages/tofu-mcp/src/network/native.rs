@@ -69,6 +69,23 @@ impl RouteProbe for HttpRouteProbe {
     }
 }
 
+fn effective_probe_connect_timeout(
+    proxy: Option<&str>,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Duration {
+    // For proxied HTTPS origins, reqwest's `connect_timeout` wraps local TCP,
+    // upstream HTTP CONNECT / SOCKS5 negotiation, remote DNS/TCP, and the full
+    // end-to-end TLS handshake. Bounding that multi-hop setup by the direct-TCP
+    // `connect_timeout` aborts healthy overseas proxy routes whose full HEAD
+    // completes within the shared `connect_timeout + read_timeout` probe budget.
+    if proxy.is_some() {
+        connect_timeout.saturating_add(read_timeout)
+    } else {
+        connect_timeout
+    }
+}
+
 async fn probe_once(
     url: &str,
     proxy: Option<&str>,
@@ -76,11 +93,16 @@ async fn probe_once(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Option<u16> {
+    let total_timeout = connect_timeout.saturating_add(read_timeout);
     let client = client_builder(proxy)
         .ok()?
-        .connect_timeout(connect_timeout)
+        .connect_timeout(effective_probe_connect_timeout(
+            proxy,
+            connect_timeout,
+            read_timeout,
+        ))
         .read_timeout(read_timeout)
-        .timeout(connect_timeout + read_timeout)
+        .timeout(total_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
@@ -321,5 +343,75 @@ mod tests {
             .to_ascii_lowercase()
             .contains("proxy-authorization: basic "));
         assert!(!headers.to_ascii_lowercase().contains("\r\nauthorization:"));
+    }
+
+    #[test]
+    fn proxied_probe_connect_budget_uses_total_probe_timeout() {
+        assert_eq!(
+            effective_probe_connect_timeout(None, Duration::from_secs(2), Duration::from_secs(3)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            effective_probe_connect_timeout(
+                Some("http://127.0.0.1:17890"),
+                Duration::from_secs(2),
+                Duration::from_secs(3),
+            ),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxied_https_connect_probe_survives_past_direct_connect_timeout() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let delay = Duration::from_millis(220);
+        let fixture = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut request_line = String::new();
+            assert_ne!(socket.read_line(&mut request_line).unwrap(), 0);
+            loop {
+                let mut line = String::new();
+                if socket.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // Delay longer than `connect_timeout` (100ms) while staying well inside
+            // `connect_timeout + read_timeout` (100ms + 800ms = 900ms).
+            std::thread::sleep(delay);
+            let _ = write!(
+                socket.get_mut(),
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            request_line
+        });
+
+        let started = Instant::now();
+        let _ = probe_once(
+            "https://destination.test/",
+            Some(&format!("http://{address}")),
+            ProbeMethod::Head,
+            Duration::from_millis(100),
+            Duration::from_millis(800),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let request_line = fixture.join().unwrap();
+        assert!(
+            request_line.starts_with("CONNECT destination.test:443 HTTP/1.1"),
+            "expected CONNECT request, got: {request_line:?}"
+        );
+        assert!(
+            elapsed >= delay,
+            "proxied CONNECT probe aborted early at {elapsed:?} before {delay:?}"
+        );
     }
 }

@@ -120,4 +120,10 @@ describe('shared live phase presentation', () => {
     expect(liveAttemptPresentation({ phase: 'executor_queued' }, 'running').phase).toBe('executor_queued');
     expect(liveAttemptPresentation({}, 'running').phase).toBe('waiting');
   });
+  it('uses model-specific waiting copy when waiting_model carries a model name', () => {
+    const withModel = liveAttemptPresentation({ phase: 'waiting_model', model: 'gemini-3.8-flash' }, 'running');
+    expect(presentLivePhaseLabel(withModel, text)).toBe('localized:stream.phase.waitingForModel{"model":"gemini-3.8-flash"}');
+    const bare = liveAttemptPresentation({ phase: 'waiting_model' }, 'running');
+    expect(presentLivePhaseLabel(bare, text)).toBe('localized:stream.phase.waitingModel');
+  });
 });

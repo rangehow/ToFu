@@ -112,3 +112,35 @@ no native Rust scheduler caller.
 timeout tuning knobs (violates hardware-never-limits-work and zero-hyperparameter
 policies); leaving `Verifying` solely manual without wake or timeout (guaranteed
 deadlock on writable/checked nodes).
+
+### Agent-facing DAG tool unification and split-process lease pulsing (2026-12-14)
+
+**Problem:** The agent-facing DAG tools (`admit_dag`, `verify_dag_node`,
+`topology_board`, `pd_dag_*` in `packages/tofu-core-rs/src/engine/tools/autonomy_dag_tools.rs`)
+diverged from `project_dispatch_service.rs`: they enforced an arbitrary 4-slot cap
+(clamped `1..=32`, violating Principle 3), read only a single unpaginated 64-row
+page (`load_collection`), wrote top-level `dagRevision` instead of canonical
+`head_state["dagPump"]`, never transitioned `Admitting -> Running`, and dropped
+`effects` instead of persisting `dispatch_effects` + `pendingDispatchEffects`.
+Separately, split-process DAG workers running inside `tofu-engine serve`
+(`execute_job.rs`) had no `DagPulseSink`, leaving `task_nodes` leases unrenewed
+across long tool runs.
+
+**Decision:**
+- Removed the hardcoded 4-slot cap in `autonomy_dag_tools.rs` (defaulting to
+  unlimited `usize::MAX` / `maxParallelSlots: 0`), paginated `load_collection`
+  with exact prefix stripping, auto-filled missing per-node `model` via
+  `resolve_worker_model`, bound every `spawn_commands` entry (`Admitting -> Running`
+  via `mark_worker_running` with canonical `dag-{owner}-{attempt}` ids), persisted
+  non-empty `TransitionEffects` to `dispatch_effects` + `pendingDispatchEffects`,
+  and stamped canonical `head_state["dagPump"]` (`needsSweep: true`).
+- Added `EngineDagLeasePulse` in `packages/tofu-core-rs/src/engine/serve/execute_job.rs`
+  (coalesced non-blocking channel -> `record_worker_step_heartbeat` + bounded CAS
+  `project.dispatch.commit`) attached to split-process `TaskWorkerL2` DAG workers.
+- Unified `packages/tofu-server/src/dispatch_effects.rs` onto the shared
+  `tofu_project::git_lanes_engine::repo_admin_lock` used by Swarm and delegated
+  worker worktrees.
+
+**Alternatives rejected:** Keeping a parallel DAG execution path inside
+`tofu-core-rs` separate from `project_dispatch_service` (rejected: duplicates
+authority and risks split-brain between `dagPump` and worker spawning).

@@ -129,10 +129,10 @@ export function presentLivePhaseLabel(value: TransientTurnPresentation, text: Li
       'Execution records could not be saved. Status updates are paused while the server retries.');
   }
   const phaseFallback = phase === 'executor_preparing'
-    ? "Task accepted; binding it to this server's task scheduler…"
+    ? 'Message received, getting ready…'
     : phase === 'executor_queued'
-      ? "Waiting in this server's AI task queue; syncing queue position and available slots (not model/API quota)…"
-      : phase === 'worker_starting' ? 'Server execution slot acquired; starting the task…' : '';
+      ? 'Queued for processing…'
+      : phase === 'worker_starting' ? 'Preparing context…' : '';
   const localizedDetail = value.detailKey
     ? text(value.detailKey, value.detail || value.label || phaseFallback, value.detailArgs) : '';
   let label = localizedDetail || value.detail || value.label;
@@ -141,9 +141,13 @@ export function presentLivePhaseLabel(value: TransientTurnPresentation, text: Li
   else if (phase === 'llm_thinking' && !label) label = text('stream.phase.generatingResponse', 'Generating response…');
   else if (phase === 'tool_exec' && value.tools?.length && !localizedDetail) label = value.detail || value.tools.join(', ');
   else if (phase === 'retrying' && !localizedDetail && !value.detail) label = text('stream.phase.retrying', 'Retrying…');
-  else if (phase === 'waiting' && !localizedDetail && !value.detail) label = text('stream.phase.waitingWorkerStatus', 'Waiting for an execution status update…');
+  else if (phase === 'waiting' && !localizedDetail && !value.detail) label = text('stream.phase.waitingWorkerStatus', 'Working on your request…');
   else if (phase === 'responding' && !value.detail) label = text('stream.phase.generatingResponse', 'Generating response…');
-  if (!label && phase === 'waiting_model') label = text('stream.phase.waitingModel', 'Sent to the model, waiting for it to start replying…');
+  if (!label && phase === 'waiting_model') {
+    label = value.model
+      ? text('stream.phase.waitingForModel', 'Waiting for {model} to start replying…', { model: value.model })
+      : text('stream.phase.waitingModel', 'Waiting for the model to start replying…');
+  }
   const route = value.modelRoute;
   if (route?.selectedModel && route.resolvedModel && route.selectedModel !== route.resolvedModel
       && value.detailKey !== 'stream.phase.modelRouted') {

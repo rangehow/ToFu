@@ -37,7 +37,10 @@ use super::oauth::{
 use super::ports::{ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, StoreError};
 use super::ports::{ProviderPort, ToolPort};
 use super::provider_adapters::ProviderVendor;
-use super::provider_routing::{RouteLookup, SecretKeySource, StorageProviderResolver};
+use super::provider_routing::{
+    CachedModelRoutingStore, ModelRoutingStore, RouteLookup, SecretKeySource,
+    StorageProviderResolver,
+};
 use super::provider_wire::{
     build_engine_route_service, HttpStreamingTransport, ProviderCircuitBreaker,
     ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
@@ -98,7 +101,7 @@ use adapters::{
 pub use adapters::{LiveProjection, StorageArtifactOffloader, StorageQueueSteerRequeue};
 use bootstrap_turn::{
     attended_recovery_usage, build_lookup_from_config, build_provider_from_config,
-    build_provider_with_context_window, finish_worker_job, is_attended_checkpoint_recovery,
+    build_provider_with_routing_store, finish_worker_job, is_attended_checkpoint_recovery,
     load_adopted_checkpoint, load_initial_messages, pending_interruption_error,
     recover_crashed_running_attempt, settle_pending_interruption, str_field, ServeContext,
 };
@@ -1418,25 +1421,44 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // Seed initial commit-watch cursor so no enqueue racing our first horizon probe is missed.
     if !shutdown.load(Ordering::SeqCst) {
         let token = watch_wake.begin_watch();
-        if let Ok(reply) =
-            authority
-                .client
-                .worker_watch(Value::Null, now_unix_ms() + ACTION_WAIT_MS, Some(&token))
-        {
-            if let Some(cursor) = reply.get("cursor") {
-                watch_cursor = cursor.clone();
+        if !token.is_cancelled() {
+            if let Ok(reply) = authority.client.worker_watch(
+                Value::Null,
+                now_unix_ms() + ACTION_WAIT_MS,
+                Some(&token),
+            ) {
+                if let Some(cursor) = reply.get("cursor") {
+                    watch_cursor = cursor.clone();
+                }
             }
         }
         watch_wake.end_watch();
     }
 
-    // Demand-driven claim loop: read-only `claim_horizon`, exclusive `claim_next`
-    // only when `claimableInMs == 0`, thread-per-claimed-job (`std::thread::spawn`
-    // with zero concurrency caps), and event-driven `worker_watch` sleep when idle.
-    // Idle-queue / dispatchable sweeps are deferred via `sweep_pending` until
-    // `claim_horizon` reports no immediately claimable job so the wake-to-claim
-    // critical path never stalls behind storage sweep scans.
-    let mut sweep_pending = false;
+    // Offload idle-queue / dispatchable sweeps to a dedicated wakeable thread
+    // so the wake-to-claim critical path never head-of-line blocks behind
+    // storage sweep scans.
+    let sweeper = {
+        let sweep_ctx = Arc::clone(&ctx);
+        let sweep_shutdown = Arc::clone(&shutdown);
+        let sweep_wake = Arc::clone(&watch_wake);
+        BackgroundSweeper::spawn(move || {
+            if sweep_shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            let dispatched = execute_job::sweep_idle_queues_and_dispatchables(&sweep_ctx);
+            if dispatched > 0 && !sweep_shutdown.load(Ordering::SeqCst) {
+                sweep_wake.wake();
+            }
+        })
+    };
+
+    // Demand-driven claim loop: read-only `claim_horizon` when probing cold/idle
+    // state, direct `claim_next` when woken by a `queue` generation bump or an
+    // explicit `"wake"` RPC (saving one full storage roundtrip on the submit ->
+    // claim critical path), thread-per-claimed-job (`std::thread::spawn` with
+    // zero concurrency caps), and event-driven `worker_watch` sleep when idle.
+    let mut try_claim_directly = false;
     while !shutdown.load(Ordering::SeqCst) {
         watch_wake.reset_sleep_flag();
         // Opportunistically reap finished worker threads.
@@ -1450,106 +1472,135 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         }
         worker_threads = still_running;
 
-        match claim_horizon(&authority.client, kinds) {
-            Ok(Some(0)) => {
-                if shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-                let cmd_id = format!("claim:{claim_incarnation}:{claim_seq}");
-                claim_seq += 1;
-                match claim_next_worker_job(
-                    &authority.client,
-                    &worker_id,
-                    kinds,
-                    now_unix_ms(),
-                    WORKER_LEASE_MS,
-                    &cmd_id,
-                ) {
-                    Ok(job) if !job.is_null() => {
-                        let job_ctx = Arc::clone(&ctx);
-                        let panic_identity = extract_panic_job_identity(&job);
-                        let handle = thread::spawn(move || {
-                            let panicked =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    execute_claimed_job(&job_ctx, job);
-                                }));
-                            if let Err(payload) = panicked {
-                                let detail = payload
-                                    .downcast_ref::<&str>()
-                                    .map(|s| (*s).to_owned())
-                                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                                    .unwrap_or_else(|| "worker thread panicked".to_owned());
-                                eprintln!(
-                                    "tofu-engine serve: worker thread panicked during job execution: {detail}"
-                                );
-                                let job_snapshot = panic_identity.into_job_value();
-                                execute_job::settle_panicked_job(&job_ctx, &job_snapshot, &detail);
-                            }
-                        });
-                        worker_threads.push(handle);
-                        // Immediately check for additional queued work before waiting.
+        let speculative_claim = std::mem::take(&mut try_claim_directly);
+        let ready_to_claim = if speculative_claim {
+            true
+        } else {
+            match claim_horizon(&authority.client, kinds) {
+                Ok(Some(0)) => true,
+                Ok(delay_opt) => {
+                    let wait_ms = delay_opt
+                        .map(|d| d.clamp(1, HORIZON_REANCHOR_MS))
+                        .unwrap_or(HORIZON_REANCHOR_MS);
+                    let deadline = now_unix_ms().saturating_add(wait_ms);
+                    let token = watch_wake.begin_watch();
+                    if token.is_cancelled() {
+                        watch_wake.end_watch();
+                        if shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        sweeper.trigger();
+                        try_claim_directly = true;
                         continue;
                     }
-                    Ok(_) => {
-                        interruptible_sleep(&wake_state, Duration::from_millis(FAILURE_BACKOFF_MS));
-                    }
-                    Err(err) => {
-                        if shutdown.load(Ordering::SeqCst) {
-                            break;
+                    let watch_res =
+                        authority
+                            .client
+                            .worker_watch(watch_cursor.clone(), deadline, Some(&token));
+                    watch_wake.end_watch();
+                    match watch_res {
+                        Ok(reply) => {
+                            let queue_changed = reply
+                                .get("cursor")
+                                .map(|next| watch_cursor_queue_changed(&watch_cursor, next))
+                                .unwrap_or(true);
+                            if let Some(cursor) = reply.get("cursor") {
+                                watch_cursor = cursor.clone();
+                            }
+                            propagate_cancel_hints(
+                                &authority.client,
+                                &registry,
+                                &worker_id,
+                                &reply,
+                            );
+                            sweeper.trigger();
+                            try_claim_directly = queue_changed;
                         }
-                        eprintln!(
-                            "tofu-engine serve: worker_job.claim_next failed: {}: {}",
-                            err.code, err.message
-                        );
-                        interruptible_sleep(&wake_state, Duration::from_millis(FAILURE_BACKOFF_MS));
+                        Err(err) => {
+                            if shutdown.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            // A `wake` RPC intentionally cancelled this watch; jump
+                            // straight into `claim_next_worker_job` on the next pass
+                            // while sweeping idle queues off the claim thread.
+                            if token.is_cancelled() {
+                                sweeper.trigger();
+                                try_claim_directly = true;
+                                continue;
+                            }
+                            if err.code == "database_timeout" {
+                                sweeper.trigger();
+                            } else {
+                                watch_cursor = Value::Null;
+                                interruptible_sleep(
+                                    &wake_state,
+                                    Duration::from_millis(FAILURE_BACKOFF_MS),
+                                );
+                            }
+                        }
                     }
+                    false
+                }
+                Err(err) => {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    eprintln!(
+                        "tofu-engine serve: worker_job.claim_horizon failed: {}: {}",
+                        err.code, err.message
+                    );
+                    interruptible_sleep(&wake_state, Duration::from_millis(FAILURE_BACKOFF_MS));
+                    false
                 }
             }
-            Ok(delay_opt) => {
-                if sweep_pending {
-                    sweep_pending = false;
-                    let _ = execute_job::sweep_idle_queues_and_dispatchables(&ctx);
-                    continue;
-                }
-                let wait_ms = delay_opt
-                    .map(|d| d.clamp(1, HORIZON_REANCHOR_MS))
-                    .unwrap_or(HORIZON_REANCHOR_MS);
-                let deadline = now_unix_ms().saturating_add(wait_ms);
-                let token = watch_wake.begin_watch();
-                let watch_res =
-                    authority
-                        .client
-                        .worker_watch(watch_cursor.clone(), deadline, Some(&token));
-                watch_wake.end_watch();
-                match watch_res {
-                    Ok(reply) => {
-                        if let Some(cursor) = reply.get("cursor") {
-                            watch_cursor = cursor.clone();
-                        }
-                        propagate_cancel_hints(&authority.client, &registry, &worker_id, &reply);
-                        sweep_pending = true;
+        };
+
+        if !ready_to_claim {
+            continue;
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let cmd_id = format!("claim:{claim_incarnation}:{claim_seq}");
+        claim_seq += 1;
+        match claim_next_worker_job(
+            &authority.client,
+            &worker_id,
+            kinds,
+            now_unix_ms(),
+            WORKER_LEASE_MS,
+            &cmd_id,
+        ) {
+            Ok(job) if !job.is_null() => {
+                let job_ctx = Arc::clone(&ctx);
+                let panic_identity = extract_panic_job_identity(&job);
+                let handle = thread::spawn(move || {
+                    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        execute_claimed_job(&job_ctx, job);
+                    }));
+                    if let Err(payload) = panicked {
+                        let detail = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "worker thread panicked".to_owned());
+                        eprintln!(
+                            "tofu-engine serve: worker thread panicked during job execution: {detail}"
+                        );
+                        let job_snapshot = panic_identity.into_job_value();
+                        execute_job::settle_panicked_job(&job_ctx, &job_snapshot, &detail);
                     }
-                    Err(err) => {
-                        if shutdown.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        // A `wake` RPC intentionally cancelled this watch; re-probe
-                        // `claim_horizon` immediately and defer idle-queue sweep until
-                        // no ready job is waiting.
-                        if token.is_cancelled() {
-                            sweep_pending = true;
-                            continue;
-                        }
-                        if err.code == "database_timeout" {
-                            sweep_pending = true;
-                        } else {
-                            watch_cursor = Value::Null;
-                            interruptible_sleep(
-                                &wake_state,
-                                Duration::from_millis(FAILURE_BACKOFF_MS),
-                            );
-                        }
-                    }
+                });
+                worker_threads.push(handle);
+                // Immediately check for additional queued work before waiting.
+                continue;
+            }
+            Ok(_) => {
+                // Speculative direct claim can legitimately observe no due job
+                // (e.g. a future delayed job or a race with another worker);
+                // fall straight back to `claim_horizon` without backoff sleep.
+                if !speculative_claim {
+                    interruptible_sleep(&wake_state, Duration::from_millis(FAILURE_BACKOFF_MS));
                 }
             }
             Err(err) => {
@@ -1557,7 +1608,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                     break;
                 }
                 eprintln!(
-                    "tofu-engine serve: worker_job.claim_horizon failed: {}: {}",
+                    "tofu-engine serve: worker_job.claim_next failed: {}: {}",
                     err.code, err.message
                 );
                 interruptible_sleep(&wake_state, Duration::from_millis(FAILURE_BACKOFF_MS));
@@ -1627,6 +1678,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // reason instead of a constant, and after the bounded drain instead of before
     // it.
     handler.swarms.cancel_all(drain.reason.as_str());
+    sweeper.stop_and_join();
     for handle in worker_threads {
         let _ = handle.join();
     }
@@ -1681,6 +1733,83 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     authority.client.close();
     Ok(())
+}
+
+struct SweepSignal {
+    pending: bool,
+    closed: bool,
+}
+
+/// Coalescing off-thread sweeper for `sweep_idle_queues_and_dispatchables` so
+/// periodic/event-triggered storage sweeps never head-of-line block the engine
+/// claim loop.
+struct BackgroundSweeper {
+    state: Arc<(Mutex<SweepSignal>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BackgroundSweeper {
+    fn spawn<F>(mut run_sweep: F) -> Self
+    where
+        F: FnMut() + Send + 'static,
+    {
+        let state = Arc::new((
+            Mutex::new(SweepSignal {
+                pending: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let thread_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("tofu-engine-sweeper".to_owned())
+            .spawn(move || loop {
+                let (lock, cvar) = &*thread_state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !guard.pending && !guard.closed {
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                if guard.closed {
+                    break;
+                }
+                guard.pending = false;
+                drop(guard);
+                run_sweep();
+            })
+            .expect("spawn tofu-engine sweeper thread");
+        Self {
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    fn trigger(&self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed && !guard.pending {
+            guard.pending = true;
+            cvar.notify_one();
+        }
+    }
+
+    fn stop_and_join(mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn watch_cursor_queue_changed(prev: &Value, next: &Value) -> bool {
+    if prev.is_null() {
+        return true;
+    }
+    prev.get("epoch") != next.get("epoch") || prev.get("queue") != next.get("queue")
 }
 
 /// Public tool specifications for `report_to_user` and `update_task_progress`,
@@ -2502,5 +2631,95 @@ mod restart_guard_tests {
         assert!(evaluate_and_record_boot_history(&dir, dead_pid(), base + 25_000).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_cursor_queue_changed_detects_queue_and_epoch_transitions() {
+        let prev = json!({"epoch": "e1", "queue": 10, "cancel": 2});
+        assert!(watch_cursor_queue_changed(&Value::Null, &prev));
+        assert!(!watch_cursor_queue_changed(
+            &prev,
+            &json!({"epoch": "e1", "queue": 10, "cancel": 3})
+        ));
+        assert!(watch_cursor_queue_changed(
+            &prev,
+            &json!({"epoch": "e1", "queue": 11, "cancel": 2})
+        ));
+        assert!(watch_cursor_queue_changed(
+            &prev,
+            &json!({"epoch": "e2", "queue": 0, "cancel": 0})
+        ));
+    }
+
+    #[test]
+    fn background_sweeper_runs_off_thread_coalesces_triggers_and_joins_cleanly() {
+        let started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let started_ref = Arc::clone(&started);
+        let release_ref = Arc::clone(&release);
+        let runs_ref = Arc::clone(&runs);
+        let sweeper = BackgroundSweeper::spawn(move || {
+            let count = runs_ref.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == 1 {
+                {
+                    let (lock, cvar) = &*started_ref;
+                    *lock.lock().unwrap() = true;
+                    cvar.notify_all();
+                }
+                let (lock, cvar) = &*release_ref;
+                let mut guard = lock.lock().unwrap();
+                while !*guard {
+                    guard = cvar.wait(guard).unwrap();
+                }
+            }
+        });
+
+        // Trigger returns immediately without blocking on the slow sweep.
+        sweeper.trigger();
+        {
+            let (lock, cvar) = &*started;
+            let mut guard = lock.lock().unwrap();
+            while !*guard {
+                guard = cvar.wait(guard).unwrap();
+            }
+        }
+        // Multiple triggers while busy coalesce into a single follow-up pass.
+        sweeper.trigger();
+        sweeper.trigger();
+        sweeper.trigger();
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while runs.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        sweeper.stop_and_join();
+    }
+
+    #[test]
+    fn watch_wake_preserves_wake_signal_arriving_before_begin_watch() {
+        let wake_state = Arc::new((Mutex::new(false), Condvar::new()));
+        let watch_wake = WatchWake::new(wake_state);
+        watch_wake.wake();
+        let token = watch_wake.begin_watch();
+        assert!(
+            token.is_cancelled(),
+            "wake arriving before begin_watch must immediately cancel the next watch"
+        );
+        watch_wake.end_watch();
+        let next = watch_wake.begin_watch();
+        assert!(
+            !next.is_cancelled(),
+            "consumed wake must not poison subsequent watches"
+        );
+        watch_wake.wake();
+        assert!(next.is_cancelled());
+        watch_wake.end_watch();
     }
 }

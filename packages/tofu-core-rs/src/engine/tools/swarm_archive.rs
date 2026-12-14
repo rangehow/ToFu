@@ -130,15 +130,83 @@ pub(super) fn read(
         "contract_error",
         "recovery_reason",
         "rounds_used",
+        "model",
+        "runtime",
+        "usage",
+        "project_path",
+        "workspace",
+        "branch",
+        "base_commit",
+        "head_commit",
+        "diff_stat",
+        "changed_files",
+        "dirty_files",
+        "landed",
+        "landed_sha",
+        "land_error",
     ] {
-        if let Some(item) = result.get(field) {
+        if let Some(item) = result.get(field).filter(|v| !v.is_null()) {
             output[field] = item.clone();
         }
     }
     Ok(Some(output))
 }
 
-pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelToken) -> ToolRun {
+/// Read the raw versioned archive record `(version, value)` for an owned agent
+/// run so `manage_agents(action="land"|"cleanup")` can inspect and update
+/// landing metadata through the same durable record authority.
+pub(super) fn read_raw_record(
+    ctx: &StorageToolContext<'_>,
+    run: &str,
+    agent: &str,
+    cancel: &CancelToken,
+) -> Result<Option<(u64, Value)>, StorageError> {
+    if ctx.conversation_id.is_empty() || ctx.owner_user_id != ctx.client.owner_id() {
+        return Ok(None);
+    }
+    let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
+        return Ok(None);
+    };
+    let cancellation = Arc::new(tofu_storage_client::Cancellation::new());
+    let on_cancel = cancellation.clone();
+    let _wake = cancel.on_cancel(move || on_cancel.cancel());
+    let archive = ctx.client.query(
+        "record.get",
+        json!({
+            "namespace": swarm_archive::NAMESPACE,
+            "key": swarm_archive::key(owner, run, agent),
+            "user_id": owner,
+        })
+        .as_object(),
+        None,
+        Some(&cancellation),
+    )?;
+    if archive.is_null() {
+        return Ok(None);
+    }
+    let version = archive.get("version").and_then(Value::as_u64).unwrap_or(0);
+    let value = archive["value"].clone();
+    let Some(obj) = value.as_object() else {
+        return Ok(None);
+    };
+    if !swarm_archive::matches_identity(obj, owner, run, agent) {
+        return Err(StorageError::new(
+            "database_integrity",
+            "Invalid Swarm run result record",
+        ));
+    }
+    if obj.get("conversationId").and_then(Value::as_str) != Some(ctx.conversation_id) {
+        return Ok(None);
+    }
+    Ok(Some((version, value)))
+}
+
+pub(super) fn run_with_live(
+    ctx: &StorageToolContext<'_>,
+    live_swarms: Option<&crate::engine::resident::SwarmSessionRegistry>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
@@ -169,6 +237,7 @@ pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelTok
         return refused();
     }
 
+    let mut live_lookup: Option<Vec<super::swarm_current::CurrentSwarm>> = None;
     let mut results = Vec::with_capacity(agents.len());
     for agent in agents {
         let result = read(ctx, run, agent, cancel);
@@ -176,7 +245,21 @@ pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelTok
             return ToolRun::Cancelled { entered: true };
         }
         match result {
-            Ok(result) => results.push(result.unwrap_or_else(|| result_missing(run, agent))),
+            Ok(Some(archived)) => results.push(archived),
+            Ok(None) => {
+                // Fall back to live/current swarm session rows for agents that
+                // are still running or settled without an archive row.
+                if live_lookup.is_none() {
+                    live_lookup = Some(
+                        super::swarm_current::read_matching_swarms(ctx, Some(run), live_swarms)
+                            .unwrap_or_default(),
+                    );
+                }
+                let live_hit = live_lookup
+                    .as_ref()
+                    .and_then(|swarms| swarms.iter().find_map(|s| s.member(agent)));
+                results.push(live_hit.unwrap_or_else(|| result_missing(run, agent)));
+            }
             Err(error) => return storage_err_run(NAME, error),
         }
     }
@@ -189,4 +272,9 @@ pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelTok
         is_error: value["status"] == "error",
         output: value.to_string(),
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelToken) -> ToolRun {
+    run_with_live(ctx, None, args, cancel)
 }

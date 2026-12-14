@@ -9,6 +9,7 @@
 | Concern | Owner |
 |---|---|
 | Server poll/result bridge | `packages/tofu-browser/src/bridge.rs`, `packages/tofu-front-rs/host/src/routes/browser.rs` |
+| Extensionless Headless Chromium CDP backend | `packages/tofu-browser/src/cdp_pipe.rs`, `packages/tofu-browser/src/cdp_backend.rs`, `packages/tofu-browser/src/cdp_commands.rs` |
 | Worker transport, receipts and command lifecycle | `browser_extension/worker/`, composed by `background.js` |
 | Authenticated browser-to-server file transfer | `packages/tofu-browser/`, bridge transfer routes, extension `fetch_file_to_server` |
 | Protocol and capability contract | `packages/tofu-browser/src/protocol.rs`, `contracts/browser_command_timeouts_v1.json`, extension manifest/background |
@@ -28,6 +29,66 @@
 | Settings/status UI | browser settings (`frontend/src/features/settings/browser-access.ts`) and the browser extension dialog (`frontend/src/runtime/sections/browser-extension.js`) |
 | First-use install recommendation | welcome CTA (`index.html`, `frontend/src/runtime/sections/main/main_conv_lifecycle.js`), hidden from the shared devices projection by `frontend/src/features/devices-pill.ts` |
 | Extension installation/release | `browser_extension/`, extension release scripts |
+
+### Extensionless Headless Chromium CDP backend (2026-12-14)
+
+Problem: agents could not use interactive browser automation (`browser_navigate`,
+`browser_snapshot`, `browser_click`, `browser_type`, `browser_screenshot`,
+`browser_execute_js`, `ExtensionBrowserReader` fallback for JS-heavy pages) on
+servers or workstations without installing and pairing the Chrome Extension.
+
+Decision:
+- **Zero-port pipe transport (`packages/tofu-browser/src/cdp_pipe.rs`)**: reuses
+  `tofu_browser::pdf_print::managed_chromium` discovery and speaks full-duplex
+  NUL-delimited CDP over Chromium's `--remote-debugging-pipe` (FD 3/4) with
+  `#![forbid(unsafe_code)]`, zero TCP sockets, and zero extra crate dependencies.
+  All RPC replies, navigation loads, cancellation signals (`CancelSignal`), and
+  in-page `wait_for_element` (`MutationObserver`) are strictly event-driven with
+  zero sleep-polling loops or tuning hyperparameters.
+- **Selection precedence (`packages/tofu-browser/src/bridge.rs`)**:
+  1. A connected paired Chrome Extension for `owner` **always** takes strict
+     priority on device-neutral selection (`select_device(owner, None)`). Multiple
+     connected extensions still refuse as ambiguous; an explicit non-headless
+     pinned device ID never silently falls back to headless.
+  2. When no Chrome Extension is connected for `owner` and Chromium is available
+     on the host (or when `client_id` / `device` explicitly targets `"headless"`),
+     `BrowserBridge` routes commands to the synthetic `Device::headless(owner)`
+     (`id: "headless"`, `profile: "headless"`). `BridgePort::status(owner)` keeps
+     `clients` exclusively for paired extensions (preserving welcome CTA and
+     auth-source login contracts) while advertising `headlessAvailable` and
+     `headlessDevice` so `BrowserTools::advertise` exposes browser tools without
+     an extension.
+- **Identical policy & contract enforcement**: headless CDP commands pass through
+  the exact same `BrowserBridge::authorize` boundary (`search.skip_domains`
+  operator ban, `browser_access.json` `read_denied_domains`, and domain+device+profile
+  `write_grants` for `("domain", "headless", "headless")`), protected-URL guards,
+  `documentIdentity` / `expectedDocumentId` verification, `network_evidence`
+  redaction, `CancelToken` cancellation, and `browser_command_timeouts_v1`
+  deadlines. `ExtensionBrowserReader` automatically falls back to headless CDP
+  for JS-heavy pages with zero extension installed.
+- **Strict owner isolation & lazy zero-zombie teardown**: each `owner: u64`
+  lazily spawns its own Chromium process on first tab creation (never eagerly at
+  startup, status, or idle `cookie_presence`) with an isolated `0o700` disposable
+  `--user-data-dir`, isolated cookie jar, and isolated tab/console/network state.
+  On Linux, Chromium launches as PID 1 inside a private PID namespace
+  (`unshare --user --map-auto --map-current-user --pid --fork --kill-child`,
+  wrapped with `aa-exec -p chrome` when AppArmor restricts unprivileged userns)
+  while retaining normal networking. Closing an owner's last tab immediately
+  performs `Browser.close` + process reap so zero idle Chromium processes remain,
+  and `BrowserBridge::close()` / `Drop` shuts down all active sessions and
+  deletes all temporary profile directories.
+
+Alternatives rejected: opening a loopback DevTools WebSocket port (exposes a
+local TCP attack surface and requires port allocation), sharing one Chromium
+process across owners via `Target.createBrowserContext` (weaker OS/crash
+isolation than per-owner processes and PID namespaces), or duplicating access
+policy checks inside a separate browser tool path.
+
+Verify with `cargo test --locked --offline -p tofu-browser` and
+`cargo test --locked --offline -p tofu-core-rs --lib browser` (both include live
+loopback Headless Chromium E2E tests verifying form interaction, screenshots,
+cookies, console/network capture, owner isolation, policy refusal, cancellation,
+and zero leaked Chromium child processes).
 
 ### First-use install placement (owner decision 2026-11-24)
 

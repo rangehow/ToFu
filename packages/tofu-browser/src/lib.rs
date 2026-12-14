@@ -11,6 +11,7 @@ pub mod content;
 pub mod content_contract;
 pub mod dispatch;
 pub mod error;
+pub mod generated_command_timeouts;
 pub mod network_evidence;
 pub mod page;
 pub mod pdf_print;

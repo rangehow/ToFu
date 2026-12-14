@@ -14,6 +14,7 @@ pub const ALL_CAPABILITIES: &[&str] = &[
     "deep_collect",
     "devtools_console",
     "downloads",
+    "drag",
     "execute",
     "file_export",
     "fill",
@@ -31,6 +32,8 @@ pub const ALL_CAPABILITIES: &[&str] = &[
     "scroll",
     "select",
     "snapshot",
+    "snapshot_identity",
+    "som_overlay",
     "tabs",
     "upload",
     "wait",
@@ -312,5 +315,45 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad_snap.error_type, "BrowserProtocolRejected");
         assert_eq!(bad_snap.message, "Browser protocol 2 is required");
+    }
+
+    #[test]
+    fn extension_advertised_capabilities_are_all_known_to_protocol() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap();
+        let bg = std::fs::read_to_string(root.join("browser_extension/background.js")).unwrap();
+        let start = bg
+            .find("const BROWSER_CAPABILITIES = [")
+            .expect("BROWSER_CAPABILITIES declaration in background.js");
+        let after = &bg[start..];
+        let end = after
+            .find("];")
+            .expect("closing ]; for BROWSER_CAPABILITIES");
+        let block = &after[..end];
+        let mut caps = Vec::new();
+        let mut rest = block;
+        while let Some(open) = rest.find('\'') {
+            let tail = &rest[open + 1..];
+            let Some(close) = tail.find('\'') else {
+                break;
+            };
+            caps.push(&tail[..close]);
+            rest = &tail[close + 1..];
+        }
+        assert!(
+            !caps.is_empty(),
+            "parsed zero capabilities from background.js"
+        );
+        let unknown: Vec<&str> = caps
+            .iter()
+            .copied()
+            .filter(|cap| !is_known_capability(cap))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "background.js advertises capabilities unknown to protocol.rs: {unknown:?}"
+        );
     }
 }

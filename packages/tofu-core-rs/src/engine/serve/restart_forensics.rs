@@ -564,13 +564,17 @@ mod forensics_tests {
         let started = 6_100u64;
         let mut victim = Command::new("/bin/sh")
             .arg("-c")
-            .arg("sleep 30")
-            .stdout(Stdio::null())
+            .arg("printf 'ready\\n'; exec /bin/sleep 30")
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn SIGKILL victim");
-        // Give the shell a moment to install itself as the sleep parent.
-        thread::sleep(Duration::from_millis(200));
+        // Deterministic readiness sentinel before sending SIGKILL.
+        let mut ready_line = String::new();
+        let mut stdout =
+            std::io::BufReader::new(victim.stdout.take().expect("piped victim stdout"));
+        std::io::BufRead::read_line(&mut stdout, &mut ready_line).expect("read victim ready");
+        assert_eq!(ready_line.trim(), "ready");
         let pid = victim.id();
         write_control_file_atomic(
             &dir.join(RESTART_HISTORY_FILE),
@@ -656,13 +660,17 @@ mod forensics_tests {
         let term_started = 2_000u64;
         let mut victim = Command::new("/bin/sh")
             .arg("-c")
-            .arg("sleep 30")
-            .stdout(Stdio::null())
+            .arg("printf 'ready\\n'; exec /bin/sleep 30")
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn SIGTERM victim");
-        // Give the shell a moment to install itself as the sleep parent.
-        thread::sleep(Duration::from_millis(200));
+        // Deterministic readiness sentinel before sending SIGTERM.
+        let mut ready_line = String::new();
+        let mut stdout =
+            std::io::BufReader::new(victim.stdout.take().expect("piped victim stdout"));
+        std::io::BufRead::read_line(&mut stdout, &mut ready_line).expect("read victim ready");
+        assert_eq!(ready_line.trim(), "ready");
         // SAFETY: `kill` with SIGTERM on a child we spawned.
         let killed = unsafe { libc::kill(victim.id() as libc::pid_t, libc::SIGTERM) };
         assert_eq!(killed, 0, "kill(SIGTERM) must reach the child");

@@ -1121,7 +1121,8 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
             )
             .unwrap();
         });
-        let provider = make_resilient_provider(
+        let (backoff_entered_tx, backoff_entered_rx) = std::sync::mpsc::channel();
+        let mut provider = make_resilient_provider(
             "gpt-4.1",
             vec![WireEndpointTarget {
                 wire_model_id: "gpt-4.1".into(),
@@ -1141,19 +1142,32 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
                 initial_backoff: Duration::from_secs(15),
                 max_backoff: Duration::from_secs(30),
             },
-            None, // real interruptible sleep!
+            None,
+        );
+        provider.sleep_fn = Some(
+            Arc::new(move |dur: Duration, cancel: &CancelToken| -> bool {
+                let _ = backoff_entered_tx.send(dur);
+                tofu_core_rs::engine::provider_wire::interruptible_sleep(dur, cancel)
+            }) as SleepFn,
         );
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();
         let trigger = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
+            let observed_backoff = backoff_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("provider must enter retry backoff after 503");
+            assert_eq!(observed_backoff, Duration::from_secs(15));
             cancel_bg.cancel("user_abort");
         });
         let started = Instant::now();
         let outcome = provider.stream(&simple_request("gpt-4.1"), &mut |_| {}, &cancel);
         trigger.join().unwrap();
         srv.join().unwrap();
-        assert!(matches!(outcome, ProviderOutcome::Cancelled { .. }));
+        assert!(matches!(
+            outcome,
+            ProviderOutcome::Cancelled { ref partial_text } if partial_text.is_empty()
+        ));
+        assert_eq!(cancel.reason().as_deref(), Some("user_abort"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "backoff sleep must wake immediately on cancel"
@@ -1263,6 +1277,7 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
     // 1. Plain HTTP server serving redirect + gzip HTML + slow stall endpoint.
     let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let http_addr = http_listener.local_addr().unwrap();
+    let (slow_entered_tx, slow_entered_rx) = std::sync::mpsc::channel();
     let http_srv = thread::spawn(move || {
         // /redirect -> /article, /focused, batch /article, /slow
         for _ in 0..5 {
@@ -1293,6 +1308,7 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n";
                 let _ = sock.write_all(head.as_bytes());
                 let _ = sock.flush();
+                let _ = slow_entered_tx.send(());
                 // Hold connection open until client shuts down on cancel.
                 let mut sink = [0u8; 64];
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
@@ -1406,7 +1422,9 @@ fn web_fetch_supports_http_https_tls_gzip_redirects_batch_and_cancellation() {
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
     let trigger = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
+        slow_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("/slow server must send headers before cancel");
         cancel_bg.cancel("user_abort");
     });
     let started = Instant::now();

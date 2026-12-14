@@ -714,8 +714,17 @@ mod tests {
             "responses": {"feature_profile": "openai"},
             "source": "configured"
         });
-        assert!(check_profile(Some(&codex_profile)).is_ok());
-        assert!(check_profile(Some(&json!({"unknown_section": {}}))).is_err());
-        assert!(check_profile(Some(&json!({"features": {"tools": 123}}))).is_err());
+        assert_eq!(check_profile(Some(&codex_profile)), Ok(()));
+        let unknown_err = check_profile(Some(&json!({"unknown_section": {}}))).unwrap_err();
+        assert!(
+            unknown_err.to_string().contains("unknown_section")
+                || unknown_err.to_string().contains("inference_profile"),
+            "unexpected unknown_section error: {unknown_err}"
+        );
+        let type_err = check_profile(Some(&json!({"features": {"tools": 123}}))).unwrap_err();
+        assert_eq!(
+            type_err,
+            crate::canonical::Error::Unsupported("non-string profile feature value".to_owned())
+        );
     }
 }

@@ -617,7 +617,15 @@ mod tests {
             EXPECTED_EPISODE_SCHEMA
         );
         assert_eq!(episode["additionalProperties"], serde_json::json!(false));
+        let ep_props = episode["properties"].as_object().unwrap();
+        let ep_required: BTreeSet<&str> = episode["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
         for field in [
+            "schema_version",
             "covered_seq_start",
             "covered_seq_end",
             "objective_narrative",
@@ -628,14 +636,81 @@ mod tests {
             "anchor_terms",
         ] {
             assert!(
-                episode["required"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| item == field),
+                ep_required.contains(field),
                 "episode schema must require {field}"
             );
+            assert!(
+                ep_props.contains_key(field),
+                "episode schema must declare property {field}"
+            );
         }
+
+        // Validate concrete behavior against the episode schema contract.
+        let valid_ep_payload = serde_json::json!({
+            "schema_version": EXPECTED_EPISODE_SCHEMA,
+            "covered_seq_start": 10,
+            "covered_seq_end": 25,
+            "objective_narrative": "Migrated seal codec validator [seq=12].",
+            "pinned_decisions": ["Keep schema_version strict [seq=14]"],
+            "rejected_alternatives": [],
+            "touched_files_and_symbols": ["src/engine/seal_codec.rs"],
+            "unresolved_threads": [],
+            "anchor_terms": ["seal_codec", "SEAL_CODEC", "x"]
+        });
+        let validated_ep = validate_episode_seal(&valid_ep_payload.to_string(), (10, 25)).unwrap();
+        let emitted_ep = validated_ep.to_json_value();
+        let emitted_ep_keys: BTreeSet<&str> = emitted_ep
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let schema_ep_keys: BTreeSet<&str> = ep_props.keys().map(String::as_str).collect();
+        assert_eq!(
+            emitted_ep_keys, schema_ep_keys,
+            "emitted episode JSON must match schema properties exactly (additionalProperties=false)"
+        );
+        assert_eq!(
+            validated_ep.anchor_terms,
+            vec!["seal_codec".to_owned()],
+            "case-insensitive dedup and >=2 char filter must hold"
+        );
+        assert_eq!(
+            validate_episode_seal(
+                &serde_json::json!({
+                    "schema_version": "tofu.episode-seal/v99",
+                    "covered_seq_start": 10,
+                    "covered_seq_end": 25,
+                    "objective_narrative": "wrong version"
+                })
+                .to_string(),
+                (10, 25)
+            ),
+            Err(SealValidationError::WrongSchemaVersion(
+                "tofu.episode-seal/v99".to_owned()
+            ))
+        );
+        assert_eq!(
+            validate_episode_seal(&valid_ep_payload.to_string(), (10, 26)),
+            Err(SealValidationError::RangeMismatch {
+                expected: (10, 26),
+                got: (10, 25)
+            })
+        );
+        assert_eq!(
+            validate_episode_seal(
+                &serde_json::json!({
+                    "schema_version": EXPECTED_EPISODE_SCHEMA,
+                    "covered_seq_start": 10,
+                    "covered_seq_end": 25,
+                    "objective_narrative": "   "
+                })
+                .to_string(),
+                (10, 25)
+            ),
+            Err(SealValidationError::EmptyNarrative)
+        );
+
         let era: Value = serde_json::from_str(include_str!(
             "../../../../contracts/era_rollup_payload_v1.schema.json"
         ))
@@ -644,9 +719,45 @@ mod tests {
             era["properties"]["schema_version"]["const"],
             EXPECTED_ERA_SCHEMA
         );
+        assert_eq!(era["additionalProperties"], serde_json::json!(false));
         assert_eq!(
             era["properties"]["macro_summary"]["maxLength"],
             serde_json::json!(3600)
+        );
+        let era_props = era["properties"].as_object().unwrap();
+        let long_summary = "a".repeat(4000);
+        let valid_era_payload = serde_json::json!({
+            "schema_version": EXPECTED_ERA_SCHEMA,
+            "covered_episode_start": 1,
+            "covered_episode_end": 16,
+            "macro_summary": long_summary,
+            "global_milestones": ["Completed wave 1 [ep=1]"],
+            "anchor_terms": ["rollup"]
+        });
+        let validated_era = validate_era_rollup(&valid_era_payload.to_string(), (1, 16)).unwrap();
+        assert_eq!(
+            validated_era.macro_summary.len(),
+            3600,
+            "validator must enforce schema maxLength=3600 on macro_summary"
+        );
+        let emitted_era = validated_era.to_json_value();
+        let emitted_era_keys: BTreeSet<&str> = emitted_era
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let schema_era_keys: BTreeSet<&str> = era_props.keys().map(String::as_str).collect();
+        assert_eq!(
+            emitted_era_keys, schema_era_keys,
+            "emitted era JSON must match schema properties exactly (additionalProperties=false)"
+        );
+        assert_eq!(
+            validate_era_rollup(&valid_era_payload.to_string(), (1, 15)),
+            Err(SealValidationError::RangeMismatch {
+                expected: (1, 15),
+                got: (1, 16)
+            })
         );
     }
 }

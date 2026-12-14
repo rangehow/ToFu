@@ -79,7 +79,7 @@ pub fn origin_relative_js_requires_explicit_tab(fn_name: &str, fn_args: &Value) 
     if map.get("tabId").is_some_and(|v| !v.is_null()) {
         return false;
     }
-    let code = val_to_str(map.get("code"));
+    let code = val_to_str(map.get("code").or_else(|| map.get("expression")));
     for m in FETCH_SLASH_RE.find_iter(&code) {
         // Negative lookahead `(?!/)`: next byte after matched `/` must NOT be `/`
         if code.as_bytes().get(m.end()) != Some(&b'/') {

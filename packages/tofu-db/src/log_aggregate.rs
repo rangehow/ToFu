@@ -523,8 +523,136 @@ mod tests {
 
     #[test]
     fn query_sort_variants_cover_the_legacy_orders() {
-        assert_eq!(QuerySort::Count, QuerySort::Count);
-        assert_ne!(QuerySort::Count, QuerySort::LastSeen);
-        assert_ne!(QuerySort::Level, QuerySort::Count);
+        use super::{flush, query, AuthorityDatabase, FlushRow};
+        use serde_json::Value;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let rows = vec![
+            // sequence 0: ERROR, count=10, last_seen=300
+            FlushRow {
+                fingerprint: "fp-err-early".to_owned(),
+                level: "ERROR".to_owned(),
+                logger: "storage".to_owned(),
+                template: "Disk FULL on volume".to_owned(),
+                sample: "Disk FULL on /data".to_owned(),
+                count: 10,
+                first_seen: 100,
+                last_seen: 300,
+            },
+            // sequence 1: ERROR, tied count=10, tied last_seen=300 (must sort after seq 0)
+            FlushRow {
+                fingerprint: "fp-err-tie".to_owned(),
+                level: "ERROR".to_owned(),
+                logger: "storage".to_owned(),
+                template: "Disk full on wal".to_owned(),
+                sample: "Disk full on wal-1".to_owned(),
+                count: 10,
+                first_seen: 110,
+                last_seen: 300,
+            },
+            // sequence 2: WARNING, tied count=10, newer last_seen=500 (must beat seq 0/1 in Count & LastSeen)
+            FlushRow {
+                fingerprint: "fp-warn-new".to_owned(),
+                level: "WARNING".to_owned(),
+                logger: "net".to_owned(),
+                template: "Slow peer response".to_owned(),
+                sample: "Slow peer response 12s".to_owned(),
+                count: 10,
+                first_seen: 200,
+                last_seen: 500,
+            },
+            // sequence 3: CRITICAL, highest count=25, oldest last_seen=150
+            FlushRow {
+                fingerprint: "fp-crit-top".to_owned(),
+                level: "CRITICAL".to_owned(),
+                logger: "kernel".to_owned(),
+                template: "Corruption detected".to_owned(),
+                sample: "Corruption detected #1".to_owned(),
+                count: 25,
+                first_seen: 50,
+                last_seen: 150,
+            },
+            // sequence 4: ERROR, lower count=3, newest last_seen=700
+            FlushRow {
+                fingerprint: "fp-err-latest".to_owned(),
+                level: "ERROR".to_owned(),
+                logger: "auth".to_owned(),
+                template: "Token expired".to_owned(),
+                sample: "Token expired for user".to_owned(),
+                count: 3,
+                first_seen: 650,
+                last_seen: 700,
+            },
+        ];
+
+        let mut tx = database.begin(7, 11).unwrap();
+        let flushed: Value =
+            serde_json::from_slice(&flush(&database, &mut tx, &rows, None, 1_000).unwrap())
+                .unwrap();
+        database.commit(tx).unwrap();
+        assert_eq!(flushed["flushed"], 5);
+        assert_eq!(flushed["swept"], 0);
+
+        let run_query = |level: &str, q: &str, sort: QuerySort, limit: usize| -> Value {
+            let mut tx = database.begin(7, 11).unwrap();
+            let raw = query(&database, &mut tx, level, q, sort, limit).unwrap();
+            serde_json::from_slice(&raw).unwrap()
+        };
+        let fingerprints = |response: &Value| -> Vec<String> {
+            response["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["fingerprint"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Count: count DESC, last_seen DESC, sequence ASC.
+        let by_count = run_query("", "", QuerySort::Count, 10);
+        assert_eq!(by_count["total_rows"], 5);
+        assert_eq!(by_count["total_events"], 58);
+        assert_eq!(
+            fingerprints(&by_count),
+            vec![
+                "fp-crit-top",
+                "fp-warn-new",
+                "fp-err-early",
+                "fp-err-tie",
+                "fp-err-latest",
+            ]
+        );
+
+        // LastSeen: last_seen DESC, sequence ASC.
+        let by_last_seen = run_query("", "", QuerySort::LastSeen, 10);
+        assert_eq!(
+            fingerprints(&by_last_seen),
+            vec![
+                "fp-err-latest",
+                "fp-warn-new",
+                "fp-err-early",
+                "fp-err-tie",
+                "fp-crit-top",
+            ]
+        );
+
+        // Level: level ASC ("CRITICAL" < "ERROR" < "WARNING"), count DESC, sequence ASC.
+        let by_level = run_query("", "", QuerySort::Level, 10);
+        assert_eq!(
+            fingerprints(&by_level),
+            vec![
+                "fp-crit-top",
+                "fp-err-early",
+                "fp-err-tie",
+                "fp-err-latest",
+                "fp-warn-new",
+            ]
+        );
+
+        // Filtering by level and case-folded template, plus limit preserving totals.
+        let filtered = run_query("ERROR", "disk full", QuerySort::Count, 1);
+        assert_eq!(filtered["total_rows"], 2);
+        assert_eq!(filtered["total_events"], 20);
+        assert_eq!(fingerprints(&filtered), vec!["fp-err-early"]);
     }
 }

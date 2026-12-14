@@ -1220,7 +1220,12 @@ mod tests {
             let _registration = registration;
             panic!("injected worker exit");
         }));
-        assert!(result.is_err());
+        let panic_payload = result.expect_err("expected injected panic");
+        let message = panic_payload
+            .downcast_ref::<&str>()
+            .copied()
+            .expect("expected static str panic payload");
+        assert_eq!(message, "injected worker exit");
         assert!(!store.background_packer_running());
     }
 
@@ -1271,7 +1276,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(BlockStore::initialize(directory.path()).unwrap());
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        assert_eq!(first_round(&packer), FirstPackRound::Idle);
         let metrics = packer.metrics();
         assert_eq!(metrics.packed_segments, 0);
         assert_eq!(metrics.failed_rounds, 0);

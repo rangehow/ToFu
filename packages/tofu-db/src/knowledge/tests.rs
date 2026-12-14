@@ -98,18 +98,28 @@ fn enrichment_owner_inventory_pages_beyond_old_admission_limit() {
         serde_json::from_slice::<Vec<u64>>(&bytes).unwrap(),
         Vec::<u64>::new()
     );
-    assert!(KnowledgeRequest::EnrichmentOwners {
+    let too_many_owners = KnowledgeRequest::EnrichmentOwners {
         limit: 513,
-        after_user_id: 0
+        after_user_id: 0,
     }
     .validate()
-    .is_err());
-    assert!(KnowledgeRequest::EnrichmentOwners {
+    .unwrap_err();
+    assert_eq!(too_many_owners.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        too_many_owners.to_string(),
+        "invalid knowledge enrichment owner limit"
+    );
+    let max_cursor = KnowledgeRequest::EnrichmentOwners {
         limit: 1,
-        after_user_id: u64::MAX
+        after_user_id: u64::MAX,
     }
     .validate()
-    .is_err());
+    .unwrap_err();
+    assert_eq!(max_cursor.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        max_cursor.to_string(),
+        "invalid knowledge enrichment owner limit"
+    );
 }
 
 #[test]
@@ -131,48 +141,54 @@ fn validate_document_accepts_the_legacy_shape_and_derives_terms() {
 
 #[test]
 fn validate_document_rejects_the_legacy_protocol_errors() {
+    let assert_invalid = |bad: &Value, expected_message: &str| {
+        let error = validate_document(bad).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(error.to_string(), expected_message);
+    };
+
     let mut bad = valid_document();
     bad["sha256"] = json!("ABCDEF");
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge sha256 is not a lowercase hex digest");
 
     let mut bad = valid_document();
     bad["stored_name"] = json!("../escape");
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge stored_name is unsafe");
 
     let mut bad = valid_document();
     bad["chunks"][0]["ordinal"] = json!(7);
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge chunk ordinals must be contiguous");
 
     let mut bad = valid_document();
     bad["chunk_count"] = json!(9);
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge chunk_count does not match chunks");
 
     let mut bad = valid_document();
     bad["scope"] = json!("everywhere");
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge document scope is invalid");
 
     let mut bad = valid_document();
     bad["assets"][0]["enrichment_status"] = json!("exploded");
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge enrichment status is invalid");
 
     let mut bad = valid_document();
     bad["chunks"][0]["assets"] = json!([{"id": "ghost", "relation": "evidence"}]);
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge chunk references an unknown asset");
 
     let mut bad = valid_document();
     bad["chunks"][0]["assets"] = json!([
         {"id": "asset-1", "relation": "evidence"},
         {"id": "asset-1", "relation": "evidence"},
     ]);
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge asset reference is duplicated");
 
     let mut bad = valid_document();
     bad["warnings_json"] = json!("{}");
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge JSON field is not an array");
 
     let mut bad = valid_document();
     bad["media_metadata_json"] = json!("[]");
-    assert!(validate_document(&bad).is_err());
+    assert_invalid(&bad, "knowledge JSON field is not an object");
 }
 
 #[test]
@@ -244,17 +260,24 @@ fn search_request_validation_bounds_tokens_and_limits() {
         document_id: String::new(),
         limit: 80,
     };
-    assert!(request.validate().is_ok());
+    assert_eq!(request.validate().unwrap(), 21);
     let request = KnowledgeRequest::SearchCandidates {
         tokens: vec!["a".repeat(200)],
         document_id: String::new(),
         limit: 80,
     };
-    assert!(request.validate().is_err());
+    let oversized_token = request.validate().unwrap_err();
+    assert_eq!(oversized_token.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        oversized_token.to_string(),
+        "invalid knowledge search token"
+    );
     let request = KnowledgeRequest::SearchCandidates {
         tokens: vec!["alpha".to_owned()],
         document_id: String::new(),
         limit: 0,
     };
-    assert!(request.validate().is_err());
+    let zero_limit = request.validate().unwrap_err();
+    assert_eq!(zero_limit.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(zero_limit.to_string(), "invalid knowledge search request");
 }

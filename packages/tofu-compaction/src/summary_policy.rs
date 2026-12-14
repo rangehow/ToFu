@@ -35,7 +35,6 @@ fn fmt_f64_2(v: f64) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_preflight(
     tokens_before: i64,
     foldable_tokens: i64,
@@ -67,7 +66,6 @@ pub fn evaluate_preflight(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_preflight_full(
     tokens_before: i64,
     foldable_tokens: i64,
@@ -217,7 +215,6 @@ pub fn evaluate_preflight_full(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_candidate(
     tokens_before: i64,
     candidate_tokens: i64,
@@ -243,7 +240,6 @@ pub fn evaluate_candidate(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn evaluate_candidate_with_log(
     tokens_before: i64,
     candidate_tokens: i64,
@@ -578,7 +574,6 @@ pub fn defer_retry_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn force_trigger_plan(
     explicit_trigger: Option<&str>,
     explicit_reason: Option<&str>,
@@ -808,7 +803,6 @@ pub fn summary_dispatch_output_budget(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn summary_budget_settle(
     failure_reason: Option<&Value>,
     cancelled: bool,

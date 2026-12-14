@@ -10,7 +10,7 @@ managed folders, file write/undo journals and the native landing publisher.
 Entry points:
 
 - `src/command_structure.rs`, `command_targets.rs`, `dangerous_cmd.rs`,
-  `delete_guard.rs`, `git_guard.rs`, `git_scope.rs` — command admission.
+  `delete_guard/`, `git_guard.rs`, `git_scope.rs` — command admission.
 - `src/git_landing_engine/`, `landing_core.rs`, `landing_ops_core.rs` — landing
   preview/publication/recovery.
 - `src/delivery_manifest.rs`, `src/delivery_harness.rs` — declarative

@@ -101,8 +101,8 @@ fn verify_attempt(sqlite: bool, operation: &str) {
 
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut catalog = super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1);
-    catalog["document"]["models"][0]["context_window"] = json!(32768);
-    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["models"][0]["context_window"] = json!(128000);
+    catalog["document"]["offerings"][0]["context_window"] = json!(128000);
     catalog["document"]["offerings"][0]["actual_pricing"] = json!({
         "input":0,"output":0,"cache_read":0,"cache_write":0,
         "currency":"USD","unit":"per_million_tokens",

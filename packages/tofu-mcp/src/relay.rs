@@ -56,11 +56,7 @@ fn random_token() -> String {
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-            == 0
+    tofu_bytes_util::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
 fn encode(value: &Value) -> Vec<u8> {

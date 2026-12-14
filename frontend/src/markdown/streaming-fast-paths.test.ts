@@ -53,7 +53,7 @@ describe('streaming Markdown O(delta) fast paths', () => {
     const textNode = code.firstChild as Text;
     code.scrollLeft = 120;
     expect(code.className).toBe('language-ts');
-    expect(code.textContent).toBe('const x = 1;');
+    expect(code.textContent).toBe('const x = 1;\n');
 
     parseSpy.mockClear();
     sanitizeSpy.mockClear();

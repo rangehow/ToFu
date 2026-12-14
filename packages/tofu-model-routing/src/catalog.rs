@@ -401,7 +401,6 @@ pub fn merge_missing_catalog_entities(
 }
 
 /// Port of `catalog_merge.defer_incomplete_discovered_models(incoming, existing_models=...)`.
-#[allow(clippy::too_many_arguments)]
 pub fn defer_incomplete_discovered_models(
     incoming: &mut Value,
     existing_models: &[Value],

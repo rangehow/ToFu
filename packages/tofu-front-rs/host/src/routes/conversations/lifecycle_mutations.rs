@@ -4,7 +4,6 @@ use super::*;
 
 // ── Conversation metadata, settings, delete, restore, clone mutations ─
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_rename_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -39,7 +38,6 @@ pub(super) async fn handle_rename_conversation(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::routes) async fn persist_title(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -79,7 +77,6 @@ pub(in crate::routes) async fn persist_title(
     v4_json_response(method, StatusCode::OK, &json!({"title": title}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_patch_settings(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -363,7 +360,6 @@ fn conversation_lifecycle_payload(
     payload
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_delete_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -424,7 +420,6 @@ pub(super) async fn handle_delete_conversation(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_restore_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -478,7 +473,6 @@ pub(super) async fn handle_restore_conversation(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_clone_conversation(
     routes: &NativeRoutes,
     conv_id: &str,

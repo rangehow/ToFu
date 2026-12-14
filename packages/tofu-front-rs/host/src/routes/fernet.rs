@@ -612,9 +612,8 @@ fn vault_meta(name: &str, row: &Map<String, Value>) -> Value {
     })
 }
 
-#[allow(dead_code)]
 pub(crate) enum VaultError {
-    BadInput(String, &'static str),
+    BadInput(String),
     Internal(String),
 }
 
@@ -624,19 +623,17 @@ pub(crate) fn vault_set_entry(
     value: &str,
     note: Option<&str>,
 ) -> Result<Value, VaultError> {
-    let norm = vault_normalize_name(name).map_err(|e| VaultError::BadInput(e, "name"))?;
+    let norm = vault_normalize_name(name).map_err(VaultError::BadInput)?;
     let trimmed_val = value.trim();
     if trimmed_val.is_empty() {
         return Err(VaultError::BadInput(
             "value is required (empty credentials are not stored)".to_owned(),
-            "value",
         ));
     }
     if trimmed_val.len() > MAX_VAULT_VALUE_BYTES {
-        return Err(VaultError::BadInput(
-            format!("value exceeds {MAX_VAULT_VALUE_BYTES} bytes"),
-            "value",
-        ));
+        return Err(VaultError::BadInput(format!(
+            "value exceeds {MAX_VAULT_VALUE_BYTES} bytes"
+        )));
     }
     let key = load_or_create_key_file(&config_dir.join(".credentials_vault.key"))
         .map_err(VaultError::Internal)?;
@@ -699,19 +696,17 @@ pub(crate) fn vault_create_entry_unique(
     value: &str,
     note: Option<&str>,
 ) -> Result<Value, VaultError> {
-    let norm = vault_normalize_name(name).map_err(|e| VaultError::BadInput(e, "name"))?;
+    let norm = vault_normalize_name(name).map_err(VaultError::BadInput)?;
     let trimmed_val = value.trim();
     if trimmed_val.is_empty() {
         return Err(VaultError::BadInput(
             "value is required (empty credentials are not stored)".to_owned(),
-            "value",
         ));
     }
     if trimmed_val.len() > MAX_VAULT_VALUE_BYTES {
-        return Err(VaultError::BadInput(
-            format!("value exceeds {MAX_VAULT_VALUE_BYTES} bytes"),
-            "value",
-        ));
+        return Err(VaultError::BadInput(format!(
+            "value exceeds {MAX_VAULT_VALUE_BYTES} bytes"
+        )));
     }
     let key = load_or_create_key_file(&config_dir.join(".credentials_vault.key"))
         .map_err(VaultError::Internal)?;
@@ -762,7 +757,7 @@ pub(crate) fn vault_create_entry_unique(
 }
 
 pub(crate) fn vault_get_entry(config_dir: &Path, name: &str) -> Result<Option<String>, VaultError> {
-    let norm = vault_normalize_name(name).map_err(|e| VaultError::BadInput(e, "name"))?;
+    let norm = vault_normalize_name(name).map_err(VaultError::BadInput)?;
     use tofu_storage_client::{CredentialFiles, VaultReadError};
 
     match CredentialFiles::in_config_dir(config_dir).read_vault_entry(&norm) {

@@ -1,0 +1,705 @@
+use crate::approval::{self, ApprovalAction, ApprovalDecision};
+use crate::doctor::{self};
+use crate::http_client::{self, percent_encode};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use tofu_manager::datapaths;
+use tofu_manager::envpolicy::{self, Env};
+use tofu_manager::json::{python_pretty, ObjectExt};
+use tofu_manager::lockstatus;
+use tofu_manager::resource_policy;
+use tofu_manager::timing;
+
+use super::config::*;
+use super::ensure::*;
+use super::status::*;
+
+pub(super) fn cmd_start(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
+    let mut wait_secs: f64 = 0.0;
+    let mut wait_explicit = false;
+    let mut ensure_mgr = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--wait" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --wait requires a number of seconds");
+                    return 2;
+                };
+                match parse_seconds(val, "--wait") {
+                    Ok(secs) => {
+                        wait_secs = secs;
+                        wait_explicit = true;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            s if s.starts_with("--wait=") => {
+                match parse_seconds(&s["--wait=".len()..], "--wait") {
+                    Ok(secs) => {
+                        wait_secs = secs;
+                        wait_explicit = true;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            "--no-wait" => {
+                wait_secs = 0.0;
+                wait_explicit = true;
+                i += 1;
+            }
+            "--ensure" => {
+                ensure_mgr = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!("Usage: tofu ctl start [--wait SECONDS | --no-wait] [--ensure] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]");
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}` for `tofu ctl start`");
+                return 2;
+            }
+        }
+    }
+
+    let project = config.canonical_project();
+    let project_text = project.to_string_lossy().into_owned();
+    let server_env = collect_forwarded_server_env(&project);
+    if let Some(option_err) =
+        doctor::validate_forwarded_server_options(&project, passthrough, &server_env)
+    {
+        if config.json {
+            println!(
+                "{}",
+                python_pretty(&json!({"ok": false, "error": option_err}))
+            );
+        } else {
+            eprintln!("Cannot start Tofu: {option_err}");
+        }
+        return 2;
+    }
+
+    if ensure_mgr {
+        if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
+            return emit_ensure_error(config, err);
+        }
+    }
+
+    let body = json!({
+        "projectPath": project_text,
+        "source": config.source,
+        "serverArgs": passthrough,
+        "serverEnv": server_env,
+    });
+
+    let timeout = config
+        .timeout_override
+        .unwrap_or(DEFAULT_LIFECYCLE_TIMEOUT_SECS);
+    let resp = match http_client::post_json(
+        &config.supervisor_host,
+        config.supervisor_port,
+        "/start",
+        &body,
+        timeout,
+    ) {
+        Ok(resp) => resp,
+        Err(err) => return emit_manager_unavailable(config, "start", &err),
+    };
+
+    let ok = resp.json.get("ok") == Some(&Value::Bool(true));
+    if !ok {
+        if config.json {
+            println!("{}", python_pretty(&resp.json));
+        } else {
+            let msg = resp
+                .json
+                .get("message")
+                .or_else(|| resp.json.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("start failed");
+            eprintln!("Tofu failed to start: {msg}");
+        }
+        return 1;
+    }
+
+    let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
+        || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
+    let already_running = resp.json.get("alreadyRunning") == Some(&Value::Bool(true));
+
+    let final_status =
+        if maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json) {
+            resp.json
+        } else {
+            poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json)
+        };
+
+    if final_status.get("observed").and_then(Value::as_str) == Some("maintenance")
+        || final_status.get("waitingForMaintenance") == Some(&Value::Bool(true))
+    {
+        if config.json {
+            println!("{}", python_pretty(&final_status));
+        } else {
+            println!("Tofu start is queued behind offline storage maintenance.");
+            print_status_human(&final_status, true);
+        }
+        return 0;
+    }
+
+    let ready = !wait_explicit || wait_secs <= 0.0 || status_is_ready(&final_status);
+    if status_is_ready(&final_status) && already_running {
+        if let Some(req_port) = doctor::requested_server_port(passthrough, &server_env) {
+            let actual_port = final_status
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok());
+            if actual_port.is_some() && actual_port != Some(req_port) {
+                if config.json {
+                    let mut out = final_status.as_object().cloned().unwrap_or_else(Map::new);
+                    out.insert("ok".into(), json!(false));
+                    out.insert("requestedPort".into(), json!(req_port));
+                    out.insert(
+                        "error".into(),
+                        json!(format!(
+                            "already running on port {:?}; requested port {req_port} requires restart",
+                            actual_port
+                        )),
+                    );
+                    println!("{}", python_pretty(&Value::Object(out)));
+                } else {
+                    eprintln!(
+                        "Tofu is already ready at {}, but requested port {req_port} was not applied because start is idempotent.",
+                        service_url(&final_status).unwrap_or_else(|| format!("port {:?}", actual_port))
+                    );
+                    eprintln!("Apply the configuration with a human-approved restart: tofu ctl restart -- --port {req_port}");
+                }
+                return 1;
+            }
+        }
+    }
+
+    if config.json {
+        println!("{}", python_pretty(&final_status));
+    } else if ready {
+        let label = if already_running {
+            "already running"
+        } else {
+            "started"
+        };
+        println!(
+            "Tofu {label} (PID {:?}, port {:?}).",
+            final_status.get("pid").and_then(Value::as_i64),
+            final_status.get("port").and_then(Value::as_u64)
+        );
+        if let Some(url) = service_url(&final_status) {
+            println!("Open  : {url}");
+        }
+    } else {
+        eprintln!("Tofu was launched but did not become ready within {wait_secs:.0}s.");
+        print_status_human(&final_status, true);
+    }
+    if ready {
+        0
+    } else {
+        1
+    }
+}
+
+pub(super) fn check_live_and_approve(
+    config: &CtlConfig,
+    project: &Path,
+    action: ApprovalAction,
+    yes_flag: bool,
+    require_approval_probe: bool,
+) -> Result<Option<String>, i32> {
+    let dotenv = resource_policy::read_project_dotenv(project);
+    let empty = Env::new();
+    let worker_data_dir = datapaths::worker_data_directory(project, &dotenv, &empty);
+    let lock = lockstatus::read_lock_status(project, &worker_data_dir);
+    let mut live = lock.truthy("running");
+
+    if !live && require_approval_probe {
+        let query = format!(
+            "/status?projectPath={}&probe=0",
+            percent_encode(&project.to_string_lossy())
+        );
+        if let Ok(resp) = http_client::get_json(
+            &config.supervisor_host,
+            config.supervisor_port,
+            &query,
+            DEFAULT_STATUS_TIMEOUT_SECS,
+        ) {
+            if resp.status == 200 && resp.json.get("running") == Some(&Value::Bool(true)) {
+                live = true;
+            }
+        }
+    }
+
+    if !live {
+        return Ok(None);
+    }
+
+    let ambient = envpolicy::process_environment();
+    match approval::approve_lifecycle_if_needed(
+        &worker_data_dir,
+        project,
+        action,
+        yes_flag,
+        &config.source,
+        &ambient,
+    ) {
+        ApprovalDecision::Approved { approval_id, .. } => Ok(approval_id),
+        ApprovalDecision::Declined => {
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "action": action.as_str(),
+                        "approvalRequired": true,
+                        "error": format!("{} declined at interactive prompt", action.capitalized()),
+                    }))
+                );
+            } else {
+                eprintln!("{} cancelled.", action.capitalized());
+            }
+            Err(3)
+        }
+        ApprovalDecision::PendingRequired { request_id, reason } => {
+            let short: String = request_id.chars().take(8).collect();
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "action": action.as_str(),
+                        "approvalRequired": true,
+                        "requestId": request_id,
+                        "error": format!("{} requires human approval ({reason}).", action.capitalized()),
+                    }))
+                );
+            } else {
+                eprintln!(
+                    "{} requires human approval ({reason}).",
+                    action.capitalized()
+                );
+                eprintln!(
+                    "Approve and execute the pending {} action in the Tofu UI (request {short}). \
+                     The UI runs the action; use \"tofu ctl status\" to check completion. \
+                     Human operators may instead run this command in their own interactive terminal.",
+                    action.as_str()
+                );
+            }
+            Err(3)
+        }
+        ApprovalDecision::StoreError(err) => {
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({
+                        "ok": false,
+                        "action": action.as_str(),
+                        "error": format!("{} approval check failed: {err}", action.capitalized()),
+                    }))
+                );
+            } else {
+                eprintln!("{} approval check failed: {err}", action.capitalized());
+            }
+            Err(3)
+        }
+    }
+}
+
+pub(super) fn cmd_stop(config: &CtlConfig, args: &[String]) -> i32 {
+    let mut yes_flag = false;
+    let mut require_approval = false;
+    let mut ensure_mgr = false;
+    for arg in args {
+        match arg.as_str() {
+            "-y" | "--yes" | "--force" => yes_flag = true,
+            "--require-approval" => require_approval = true,
+            "--ensure" => ensure_mgr = true,
+            "-h" | "--help" => {
+                println!("Usage: tofu ctl stop [-y|--yes|--force] [--require-approval] [--ensure] [--project PATH] [--supervisor-port N] [--json]");
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}` for `tofu ctl stop`");
+                return 2;
+            }
+        }
+    }
+
+    let project = config.canonical_project();
+    if let Err(code) = check_live_and_approve(
+        config,
+        &project,
+        ApprovalAction::Shutdown,
+        yes_flag,
+        require_approval,
+    ) {
+        return code;
+    }
+
+    if ensure_mgr {
+        if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
+            return emit_ensure_error(config, err);
+        }
+    }
+
+    let body = json!({
+        "projectPath": project.to_string_lossy(),
+        "source": config.source,
+    });
+    let timeout = config
+        .timeout_override
+        .unwrap_or(DEFAULT_LIFECYCLE_TIMEOUT_SECS);
+    let resp = match http_client::post_json(
+        &config.supervisor_host,
+        config.supervisor_port,
+        "/stop",
+        &body,
+        timeout,
+    ) {
+        Ok(resp) => resp,
+        Err(err) => return emit_manager_unavailable(config, "stop", &err),
+    };
+
+    let ok = resp.json.get("ok") == Some(&Value::Bool(true));
+    if config.json {
+        println!("{}", python_pretty(&resp.json));
+    } else {
+        let msg = resp
+            .json
+            .get("message")
+            .or_else(|| resp.json.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or(if ok { "stopped" } else { "stop failed" });
+        if ok {
+            println!("{msg}");
+        } else {
+            eprintln!("{msg}");
+        }
+    }
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+pub(super) fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i32 {
+    let mut deferred = false;
+    let mut yes_flag = false;
+    let mut require_approval = false;
+    let mut ensure_mgr = false;
+    let mut wait_secs: f64 = 0.0;
+    let mut wait_explicit = false;
+    let mut uncertified_reason: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--deferred" => {
+                deferred = true;
+                i += 1;
+            }
+            "-y" | "--yes" | "--force" => {
+                yes_flag = true;
+                i += 1;
+            }
+            "--require-approval" => {
+                require_approval = true;
+                i += 1;
+            }
+            "--ensure" => {
+                ensure_mgr = true;
+                i += 1;
+            }
+            "--deploy-uncertified-engine" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --deploy-uncertified-engine requires a reason");
+                    return 2;
+                };
+                uncertified_reason = Some(val.clone());
+                i += 2;
+            }
+            s if s.starts_with("--deploy-uncertified-engine=") => {
+                uncertified_reason = Some(s["--deploy-uncertified-engine=".len()..].to_owned());
+                i += 1;
+            }
+            "--wait" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("error: --wait requires a number of seconds");
+                    return 2;
+                };
+                match parse_seconds(val, "--wait") {
+                    Ok(secs) => {
+                        wait_secs = secs;
+                        wait_explicit = true;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            s if s.starts_with("--wait=") => {
+                match parse_seconds(&s["--wait=".len()..], "--wait") {
+                    Ok(secs) => {
+                        wait_secs = secs;
+                        wait_explicit = true;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            "--no-wait" => {
+                wait_secs = 0.0;
+                wait_explicit = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: tofu ctl restart [--deferred] [-y|--yes|--force] [--wait SECONDS | --no-wait] [--require-approval] [--ensure] [--deploy-uncertified-engine REASON] [--project PATH] [--supervisor-port N] [--json] [-- SERVER_ARGS...]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown option `{other}` for `tofu ctl restart`");
+                return 2;
+            }
+        }
+    }
+
+    let project = config.canonical_project();
+    let project_text = project.to_string_lossy().into_owned();
+    let server_env = collect_forwarded_server_env(&project);
+    if !deferred {
+        if let Some(option_err) =
+            doctor::validate_forwarded_server_options(&project, passthrough, &server_env)
+        {
+            if config.json {
+                println!(
+                    "{}",
+                    python_pretty(&json!({"ok": false, "error": option_err}))
+                );
+            } else {
+                eprintln!("Cannot restart Tofu: {option_err}");
+            }
+            return 2;
+        }
+    }
+
+    if uncertified_reason.is_some() && !approval::stdin_is_tty() {
+        eprintln!(
+            "Cannot restart Tofu: --deploy-uncertified-engine is an operator decision and is \
+             accepted only from an interactive terminal; nothing was changed."
+        );
+        return 2;
+    }
+
+    let approval_id = if !deferred {
+        match check_live_and_approve(
+            config,
+            &project,
+            ApprovalAction::Restart,
+            yes_flag,
+            require_approval,
+        ) {
+            Ok(id) => id,
+            Err(code) => return code,
+        }
+    } else {
+        None
+    };
+
+    if ensure_mgr {
+        if let Err(err) = ensure_manager_ready(config, DEFAULT_ENSURE_TIMEOUT_SECS, true) {
+            return emit_ensure_error(config, err);
+        }
+    }
+
+    let timeout = config.timeout_override.unwrap_or({
+        if deferred {
+            DEFAULT_LIFECYCLE_TIMEOUT_SECS
+        } else {
+            DEFAULT_LIFECYCLE_TIMEOUT_SECS
+                + 2.0 * tofu_manager::preparation::ARTIFACT_PREPARATION_SECONDS
+        }
+    });
+
+    let (endpoint, body) = if deferred {
+        (
+            "/restart-deferred",
+            json!({
+                "projectPath": project_text,
+                "source": config.source,
+                "requestedAt": timing::now(),
+            }),
+        )
+    } else {
+        let server_args_val = if passthrough.is_empty() {
+            Value::Null
+        } else {
+            json!(passthrough)
+        };
+        let mut map = Map::new();
+        map.insert("projectPath".into(), json!(project_text));
+        map.insert("source".into(), json!(config.source));
+        map.insert("serverArgs".into(), server_args_val);
+        map.insert("serverEnv".into(), json!(server_env));
+        if let Some(reason) = &uncertified_reason {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let operator = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned());
+            // The manager accepts the audited 32-hex decision id, not the raw
+            // operator sentence. Derive it from this invocation's identity.
+            let mut first = DefaultHasher::new();
+            std::process::id().hash(&mut first);
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .hash(&mut first);
+            reason.hash(&mut first);
+            let mut second = DefaultHasher::new();
+            operator.hash(&mut second);
+            reason.hash(&mut second);
+            let decision_id = format!("{:016x}{:016x}", first.finish(), second.finish());
+            map.insert(
+                "engineOverride".into(),
+                json!({
+                    "decisionId": decision_id,
+                    "reason": reason,
+                    "door": "tofu ctl restart",
+                    "operator": operator,
+                }),
+            );
+        }
+        ("/restart", Value::Object(map))
+    };
+
+    let resp = match http_client::post_json(
+        &config.supervisor_host,
+        config.supervisor_port,
+        endpoint,
+        &body,
+        timeout,
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            if approval_id.is_some() {
+                approval::append_restart_outcome_log(
+                    &project,
+                    &config.source,
+                    false,
+                    "manager",
+                    &err.to_string(),
+                );
+            }
+            return emit_manager_unavailable(config, "restart", &err);
+        }
+    };
+
+    let ok = resp.json.get("ok") == Some(&Value::Bool(true));
+    if !ok {
+        let msg = resp
+            .json
+            .get("message")
+            .or_else(|| resp.json.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("restart failed");
+        if approval_id.is_some() {
+            approval::append_restart_outcome_log(&project, &config.source, false, "manager", msg);
+        }
+        if config.json {
+            println!("{}", python_pretty(&resp.json));
+        } else {
+            eprintln!("Restart failed: {msg}");
+        }
+        return 1;
+    }
+
+    let maintenance = resp.json.get("waitingForMaintenance") == Some(&Value::Bool(true))
+        || resp.json.get("observed").and_then(Value::as_str) == Some("maintenance");
+    if deferred || maintenance || !wait_explicit || wait_secs <= 0.0 || status_is_ready(&resp.json)
+    {
+        if approval_id.is_some() {
+            approval::append_restart_outcome_log(&project, &config.source, true, "ready", "");
+        }
+        if config.json {
+            println!("{}", python_pretty(&resp.json));
+        } else if deferred {
+            println!("Deferred worker restart accepted.");
+        } else if maintenance {
+            println!("Tofu restart is queued behind offline storage maintenance.");
+        } else {
+            println!(
+                "Tofu restarted (PID {:?}, port {:?}).",
+                resp.json.get("pid").and_then(Value::as_i64),
+                resp.json.get("port").and_then(Value::as_u64)
+            );
+            if let Some(url) = service_url(&resp.json) {
+                println!("Open: {url}");
+            }
+        }
+        return 0;
+    }
+
+    let final_status = poll_until_ready(config, &project_text, wait_secs).unwrap_or(resp.json);
+    let ready = status_is_ready(&final_status)
+        || final_status.get("observed").and_then(Value::as_str) == Some("maintenance");
+    if approval_id.is_some() {
+        approval::append_restart_outcome_log(
+            &project,
+            &config.source,
+            ready,
+            if ready {
+                "ready"
+            } else {
+                "new generation readiness"
+            },
+            if ready {
+                ""
+            } else {
+                "new worker did not become ready before wait timeout"
+            },
+        );
+    }
+    if config.json {
+        println!("{}", python_pretty(&final_status));
+    } else if ready {
+        println!(
+            "Tofu restarted (PID {:?}, port {:?}).",
+            final_status.get("pid").and_then(Value::as_i64),
+            final_status.get("port").and_then(Value::as_u64)
+        );
+    } else {
+        eprintln!(
+            "Restart launched, but the new worker did not become ready within {wait_secs:.0}s."
+        );
+        print_status_human(&final_status, true);
+    }
+    if ready {
+        0
+    } else {
+        1
+    }
+}

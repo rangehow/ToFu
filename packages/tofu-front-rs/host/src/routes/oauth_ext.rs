@@ -385,7 +385,6 @@ pub(super) async fn owned_host_codex_status(
         .flatten()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

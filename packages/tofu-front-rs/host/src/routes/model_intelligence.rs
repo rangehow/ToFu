@@ -631,7 +631,6 @@ fn read_aa_cached_block(routes: &NativeRoutes, key_source: &str, key_hint: &str)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

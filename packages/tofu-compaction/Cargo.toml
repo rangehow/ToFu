@@ -14,6 +14,9 @@ crate-type = ["rlib"]
 
 [dev-dependencies]
 base64.workspace = true
+# Unit/behavioral tests in `tofu-compaction` exercise `py_json_dumps_compact`
+# with insertion-order preservation; Cargo resolver v2 keeps dev-dependency
+# features isolated from downstream normal dependents like `tofu-db`.
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 
 [dependencies]
@@ -21,7 +24,10 @@ tofu-bytes-util = { path = "../tofu-bytes-util" }
 base64.workspace = true
 regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
+# Do not enable `serde_json/preserve_order` here: `tofu-db` depends on
+# `tofu-compaction` and relies on canonical sorted-key `BTreeMap` serialization
+# for deterministic content digests and checkpoint wire envelopes.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 
 [lints]

@@ -90,7 +90,6 @@ pub fn ensure_gitignored(root: &str, entries: &[String], header: &str) -> Option
     Some(missing)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_context_prompt(
     path: &str,
     primary_name: &str,

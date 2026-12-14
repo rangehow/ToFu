@@ -1607,7 +1607,6 @@ pub(super) async fn revoke(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch(
     routes: &NativeRoutes,
     method: &Method,

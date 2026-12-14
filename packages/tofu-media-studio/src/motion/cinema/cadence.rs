@@ -305,7 +305,6 @@ pub fn analyze_frames_cadence(frames: &[RgbF32]) -> CadenceReport {
 
 /// Inspect a clip (video file or frame directory) for BOTH cadence judder AND
 /// anchor-line drift, writing an 8-tile annotated contact sheet with cyan anchor line.
-#[allow(clippy::too_many_arguments)]
 pub fn check_clip_full(
     ffmpeg: &Path,
     clip_path: &Path,

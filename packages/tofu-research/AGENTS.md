@@ -7,7 +7,9 @@ engine: observation audit, evidence reduction, discovery, evaluation,
 revision, venue/conformance, provenance, appendix, pipeline stages and the
 research RPC surface.
 
-Entry points: `src/research/`, `src/longform/`, `src/rpc.rs`.
+Entry points: `src/research/` (`src/research/AGENTS.md`), `src/lib.rs`,
+`src/error.rs`, `src/json_util.rs`, `src/zip_util.rs`, and
+`src/bin/research_quality_compare.rs`.
 
 ## Boundaries
 

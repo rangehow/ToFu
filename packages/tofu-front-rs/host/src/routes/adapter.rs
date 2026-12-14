@@ -117,7 +117,6 @@ fn adapter_runtime_unavailable(method: &Method, path: &str, request_id: &str) ->
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn live_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -475,7 +474,6 @@ async fn retire_adapter_catalog(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -495,7 +493,6 @@ pub(crate) async fn handle(
     }
 
     // Remaining routes all require admin scope.
-    #[allow(clippy::result_large_err)]
     let require_admin = |principal: Option<&AuthContext>| -> Result<i64, Response<BoxBody>> {
         let Some(ctx) = principal else {
             return Err(v4_unauthorized(method, path, request_id));

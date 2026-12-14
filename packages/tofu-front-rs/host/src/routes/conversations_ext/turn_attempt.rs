@@ -19,7 +19,6 @@ use crate::routes::projects::{coordinator_turn_scope, project_error_response};
 use crate::routes::{raw_json_response, sha256_hex, v4_json_response, v4_problem_with_code};
 use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn submit(
     routes: &NativeRoutes,
     method: &Method,

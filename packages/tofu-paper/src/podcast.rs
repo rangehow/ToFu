@@ -1374,7 +1374,6 @@ pub fn podcast_phase_event(phase: &str, started_at: f64) -> PaperResult<Value> {
 
 /// Assemble terminal payloads, persist metadata, and filename/URL for podcast
 /// worker completion, script-only fallback, abort persistence, and TTS errors.
-#[allow(clippy::too_many_arguments)]
 pub fn build_podcast_terminal_payloads(
     kind: &str,
     paper_hash: &str,

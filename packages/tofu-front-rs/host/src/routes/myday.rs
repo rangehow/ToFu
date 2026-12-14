@@ -94,7 +94,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -635,7 +634,6 @@ async fn handle_list_goals(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_create_goal(
     routes: &NativeRoutes,
     method: &Method,
@@ -700,7 +698,6 @@ async fn handle_create_goal(
     v4_json_response(method, StatusCode::OK, &json!({"goal": view}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_goal(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -791,7 +788,6 @@ async fn handle_update_goal(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_add_item(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -864,7 +860,6 @@ async fn handle_add_item(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_item(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -1161,7 +1156,6 @@ async fn update_worker_status(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_remove_item(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -1220,7 +1214,6 @@ async fn handle_remove_item(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_decide_suggestions(
     routes: &NativeRoutes,
     goal_id: &str,
@@ -1291,7 +1284,6 @@ async fn handle_decide_suggestions(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_link(
     routes: &NativeRoutes,
     goal_id: &str,

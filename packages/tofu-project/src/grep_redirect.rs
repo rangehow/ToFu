@@ -104,7 +104,6 @@ fn rg_splice_replacement(rg_argv: &[String], timeout_prefix: Option<&[String]>) 
     parts.join(" ")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_grep_redirect(
     command: &str,
     cwd: &str,

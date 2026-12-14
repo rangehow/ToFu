@@ -96,6 +96,8 @@ done
 "#,
     ).unwrap();
     std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let isolated_home = root.join("home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
     let system_path = std::env::var_os("PATH").unwrap_or_default();
     let executable_path = std::env::join_paths(std::iter::once(tools).chain(
         std::env::split_paths(&system_path).filter(|dir| {
@@ -107,7 +109,9 @@ done
     .unwrap();
     let server = start_server_at_connection(root, connection, |_, command| {
         command
-            .env("PATH", executable_path)
+            .env("HOME", &isolated_home)
+            .env("XDG_CONFIG_HOME", isolated_home.join(".config"))
+            .env("PATH", &executable_path)
             .env("DISPLAY", "tofu-test-display")
             .env("TOFU_TEST_UNRELATED_SECRET", "synthetic-credential");
     });

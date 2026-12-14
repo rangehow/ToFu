@@ -12,15 +12,17 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   `replacement_failed` and the failure budget, never to a latch.
 - Native Rust lifecycle policies: resource composition (`src/resource_policy.rs`,
   derived from `contracts/resource_policy_v1.json`), local placement
-  (`src/local_placement.rs`), bytecode cache leasing/sweeps (`src/bytecode_cache.rs`),
-  worker runtime replica selection/rejection/builds (`src/runtime.rs`), storage
-  contract identity, source-bound engine preparation and known-good
-  retention/rollback deployment (`src/toml_lite.rs`, `src/native_engine.rs`,
-  `src/certification.rs`), log retention (`src/log_retention.rs`), lead audit
-  (`src/lead_audit.rs`), process-owner exit records (`src/process_owner.rs`),
-  and execution-plan drift checks (`src/execution_plan.rs`) all run natively
-  in Rust. Only external frontend preparation (`tofu ctl prepare-frontend`) and
-  resident host children (`src/resident.rs`) remain subprocess boundaries.
+  (`src/local_placement.rs`), supervisor HTTP server (`src/http/`: 7 decomposed
+  modules — `mod`, `config`, `wire`, `reload`, `quiescence_policy`,
+  `quiescence_probe`, `tests`), lifecycle state machine (`src/manager/`: 12
+  modules), storage contract identity, source-bound engine preparation and
+  known-good retention/rollback deployment (`src/toml_lite.rs`,
+  `src/native_engine.rs`, `src/certification.rs`, `src/runtime_binaries.rs`),
+  log retention (`src/log_retention.rs`), lead audit (`src/lead_audit.rs`),
+  process-owner exit records (`src/process_owner.rs`), and execution-plan drift
+  checks (`src/execution_plan.rs`) all run natively in Rust. Only external
+  frontend preparation (`tofu ctl prepare-frontend`) and resident host children
+  (`src/resident.rs`) remain subprocess boundaries.
 - `runtime_binaries.rs` prepares one committed runtime generation for every
   long-lived native process (`tofu-server`, `tofu-engine`, `tofu-sql-authority`)
   and hands its exact paths/digests to the resident plans. A published release
@@ -32,7 +34,7 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   records for draining. `TOFU_CORE_RS_BIN` overrides native execution discovery.
   Clean shutdown joins the process and waits for inherited lease references
   within the caller's drain deadline before retiring the record.
-- Reload image selection (`http::select_reload_candidate`) is the one place
+- Reload image selection (`src/http/reload.rs`, `http::select_reload_candidate`) is the one place
   that decides which `tofu-manager` image this process may `execve`. A
   `target/debug` candidate is never selectable unless the SERVING process is
   itself a dev host (`SelfImage` says debug build or debug path class) AND the
@@ -75,8 +77,8 @@ process boundaries are in `docs/ARCHITECTURE.md`.
 - Threads: never size anything from the host; requests get a thread each.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.
-- Worker leases (`runtime.rs`, `bytecode_cache.rs`) and checkout ownership
-  (`ownership.rs`, watching the native manager manifest) follow the exact
+- Worker leases (`src/manager/readiness_and_leases.rs`) and checkout ownership
+  (`src/ownership.rs`, watching the native manager manifest) follow the exact
   lease and ownership contracts; kernel faults (`EDQUOT`, `TCP_NODELAY`) are
   verified with `parity_shim.c` (`LD_PRELOAD`).
 - Verify with `cargo fmt -p tofu-manager -- --check`,

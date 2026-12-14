@@ -328,10 +328,10 @@
       "public": true,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_pair",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -348,10 +348,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": false,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_poll",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5671,10 +5671,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_build",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5691,10 +5691,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_build",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5711,10 +5711,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_client_diag_list",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5731,10 +5731,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_client_diag_submit",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5753,10 +5753,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_device_waits",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5775,10 +5775,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_device_wait_cancel",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5795,10 +5795,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_devices",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5816,10 +5816,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_download",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5836,10 +5836,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_nodes",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5856,10 +5856,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_node_remove",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5876,10 +5876,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_node_rename",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5896,10 +5896,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_node_confirm",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5916,10 +5916,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_node_reject",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5936,10 +5936,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_pair_code_mint",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5956,10 +5956,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_status",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5976,10 +5976,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": false,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_stream",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -5996,10 +5996,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_token_mint",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -6016,10 +6016,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "desktop_token_revoke",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs",
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         "packages/tofu-front-rs/host/src/routes/desktop_workspace.rs"
       ]
     },
@@ -6036,10 +6036,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "device_ceiling",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs"
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs"
       ]
     },
     {
@@ -6055,10 +6055,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "device_defaults",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs"
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs"
       ]
     },
     {
@@ -6074,10 +6074,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "update_device_defaults",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs"
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs"
       ]
     },
     {
@@ -6150,10 +6150,10 @@
       "public": false,
       "requiredScopes": null,
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/devices.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
       "handler": "device_permissions",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/devices.rs"
+        "packages/tofu-front-rs/host/src/routes/devices/mod.rs"
       ]
     },
     {
@@ -14435,10 +14435,10 @@
         "capabilities"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14456,10 +14456,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14750,10 +14750,10 @@
         "capabilities"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14771,10 +14771,10 @@
         "capabilities"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14792,10 +14792,10 @@
         "capabilities"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14813,10 +14813,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14834,10 +14834,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14855,10 +14855,10 @@
         "capabilities"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14876,10 +14876,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14897,10 +14897,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14918,10 +14918,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14939,10 +14939,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14960,10 +14960,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -14981,10 +14981,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -15170,10 +15170,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
       "handler": "handle",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/resources_hub.rs"
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
       ]
     },
     {
@@ -15233,10 +15233,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15255,10 +15255,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_ensure",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15277,10 +15277,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_instructions",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15299,10 +15299,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_instruction_cancel",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15321,10 +15321,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_instruction_pause",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15343,10 +15343,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_instruction_resume",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15365,10 +15365,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_office_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15387,10 +15387,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_office_payroll_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_payroll.rs"
       ]
     },
@@ -15409,10 +15409,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_owner_delegation_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15431,10 +15431,10 @@
         "admin"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_owner_delegation",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15453,10 +15453,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_owner_delegation_history",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15475,10 +15475,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_portfolio_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15497,10 +15497,10 @@
         "agents:scheduler"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_portfolio_review",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15519,10 +15519,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_projects_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15541,10 +15541,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_question_confirm_default",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15563,10 +15563,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_session_model",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15585,10 +15585,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_watchdog_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15607,10 +15607,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_watchdog_ensure",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15629,10 +15629,10 @@
         "agents:scheduler"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_watchdog_review",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15651,10 +15651,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_worker_model_read",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },
@@ -15673,10 +15673,10 @@
         "conversations"
       ],
       "documented": true,
-      "owner": "packages/tofu-front-rs/host/src/routes/router.rs",
+      "owner": "packages/tofu-front-rs/host/src/routes/router/mod.rs",
       "handler": "router_worker_model",
       "nativeOwner": [
-        "packages/tofu-front-rs/host/src/routes/router.rs",
+        "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         "packages/tofu-front-rs/host/src/routes/router/office_reports.rs"
       ]
     },

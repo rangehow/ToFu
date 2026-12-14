@@ -10,7 +10,7 @@ The repository is **Rust-only** (Python backend, tests, oracles, reverse-proxy, 
 - **Bounded discovery**: Start unfamiliar work with one bounded batch over owning modules, contracts, tests, and diffs using `rg`/`rg --files` and targeted line ranges. On this host's FUSE mount, prefer `git ls-files` and `git grep` over deep `find`/`grep -r`.
 - **Environment & scratch**: Symlink `node_modules` from the shared checkout in a worktree (never `npm install` in a worktree or under `data/`). Put scratch under `$TMPDIR` (`mktemp -d`), never a fixed `/tmp/<name>` or beside the checkout. Rerun host-load deadline failures serially before attributing them to a change. Untracked repo-root trees `promo/` and `codex/` are intentionally gitignored local inputs (`packages/tofu-agent-runtime/` only spawns `codex` / scans `.codex/skills` by name); never track or delete them.
 - **Local Rust builds** (owner decision 2026-11-27): Run `cargo build`/`test`/`check`/`clippy`/`fmt` locally in the unified root workspace (follow `docs/RUST_BUILDS.md`; never delete another user's targets or treat local tests as deployment provenance).
-- **Single authority & generated code**: Use `docs/README.md` and `docs/PACKAGE_MAP.md` as 1-hop maps; `docs/catalog.json` is the inventory. Change contracts first (`contracts/`), then run `make contracts` (`make contracts-check` verifies all 148 generated files). Generated Rust lives beside its consumer as `generated_*.rs` (or legacy `*_generated.rs`). Edit browser code in `frontend/src/` (retained runtime in `frontend/src/runtime/sections/`, never generated `app-runtime.js`) and styles in `frontend/src/styles/{application,settings}/` (never `static/`).
+- **Single authority & generated code**: Use `docs/README.md` and `docs/PACKAGE_MAP.md` as 1-hop maps; `docs/catalog.json` is the inventory. Change contracts first (`contracts/`), then run `make contracts` (`make contracts-check` verifies all 157 generated files). Generated Rust lives beside its consumer as `generated_*.rs` (or legacy `*_generated.rs`). Edit browser code in `frontend/src/` (retained runtime in `frontend/src/runtime/sections/`, never generated `app-runtime.js`) and styles in `frontend/src/styles/{application,settings}/` (never `static/`).
 - **Execution & verification ladder**: Batch independent read-only inspections; background long commands with `run_command(background=true)` (`poll`/`kill` when delegated; never busy-poll; update user within 60s). Add/update the smallest executable spec first, then climb the ladder:
   - Focused crate test: `cargo test --locked --offline -p <crate> [<test>]`
   - Fast core workspace: `make test` | Composed suites: `make test-api`, `make test-engine`, `make test-storage`, `make test-frontend`
@@ -23,11 +23,11 @@ The repository is **Rust-only** (Python backend, tests, oracles, reverse-proxy, 
 
 ## High-value entry points (1-hop map)
 
-- **Server & HTTP/SSE/WS front**: `packages/tofu-server/` (including `src/execution_host/`), `packages/tofu-front-rs/host/` (O(1) prefix dispatcher, native `reqwest` client, `src/push/` PushHub, `src/licensing/`, `src/desktop_domain/`)
+- **Server & HTTP/SSE/WS front**: `packages/tofu-server/` (including `src/execution_host/` and `src/native_execution/`), `packages/tofu-front-rs/host/` (O(1) prefix dispatcher, `src/routes/`, native `reqwest` client, `src/push/` PushHub, `src/licensing/`, `src/desktop_domain/`)
 - **Execution & agent loop**: `packages/tofu-server/src/execution_host/`, `packages/tofu-core-rs/` (in-process domain tools + `src/tools_catalog/`), `packages/tofu-tasks/`, `packages/tofu-runtime/` (checkpoint journal, lease control, terminal fences)
 - **Durable state & search**: `packages/tofu-db/` (personal default TofuDB with native gram-posting search projection), `packages/tofu-sql-authority/` (SQLite/PostgreSQL), `packages/tofu-storage-client/`, `packages/tofu-harness-index/` (standalone zero-unsafe BM25+HNSW library crate)
 - **Lifecycle & CLI**: `packages/tofu-manager/`, `packages/tofu-cli/` (`tofu`), `packages/tofu-xtask/`
-- **Contracts, browser & docs**: `contracts/`, `packages/tofu-contracts/`, `frontend/src/`, `docs/README.md`, `docs/PACKAGE_MAP.md`, `docs/ARCHITECTURE.md`
+- **Contracts, browser & docs**: `contracts/`, `packages/tofu-contracts/`, `packages/tofu-api-contracts/` (HTTP/OpenAPI route registry), `frontend/src/`, `docs/README.md`, `docs/PACKAGE_MAP.md`, `docs/ARCHITECTURE.md`
 
 ## Registering models
 

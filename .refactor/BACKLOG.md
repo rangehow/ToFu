@@ -122,17 +122,17 @@
   - **Action**: Split each monolith into cohesive semantic submodules plus sibling `tests.rs`, checking latest `main` beforehand to avoid peer conflicts.
   - **Verify**: `make test-engine && make test-server && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-17: Decompose oversized TypeScript modules in `frontend/src/` (>1,000 LOC)**
+- [x] **[DONE] `70da19571` P1-17: Decompose oversized TypeScript modules in `frontend/src/` (>1,000 LOC -> 27 modules <=584 LOC)**
   - **Target**: `frontend/src/features/settings/database.ts` (1,416), `frontend/src/features/paper/report-runtime.ts` (1,365), `frontend/src/conversation/presentation/tool-result-presentation.ts` (1,343), `frontend/src/features/world/scene.ts` (1,326), `frontend/src/conversation/ui/surface-engine.ts` (1,197), `frontend/src/features/skills/panel.ts` (1,160), `frontend/src/core/conversation-sync.ts` (1,016)
   - **Action**: Split each oversized `.ts` file into focused <=500–600 LOC sibling modules while keeping existing entry-point re-exports intact and running `npm run generate:frontend-map` if needed.
   - **Verify**: `make test-frontend`
 
-- [ ] **[TODO] P1-18: Add deterministic characterization & contract-boundary tests for low-density core modules**
+- [x] **[DONE] `b3607a759` P1-18: Add deterministic characterization & contract-boundary tests for low-density core modules (+24 sub-10ms tests across 4 crates; 328/328 passed, 0 warnings)**
   - **Target**: `packages/tofu-bytes-util`, `packages/tofu-turn-lifecycle`, `packages/tofu-orchestration`, `packages/tofu-scheduler`, `packages/tofu-search/rust`
   - **Action**: Add fast (<1s) unit characterization tests covering edge cases, boundary validation, serialization round-trips, and error paths so future AI edits receive instant deterministic feedback.
   - **Verify**: `cargo test --locked --offline -p tofu-bytes-util -p tofu-turn-lifecycle -p tofu-orchestration -p tofu-scheduler -p tofu-search-native`
 
-- [ ] **[TODO] P1-19: Build & verify complete AI-Readiness Indexing (`AGENTS.md` navigation layer)**
+- [ ] **[IN_PROGRESS] P1-19: Build & verify complete AI-Readiness Indexing (`AGENTS.md` navigation layer)**
   - **Target**: Root `AGENTS.md`, missing crate guides (`packages/tofu-harness-index/AGENTS.md`, `packages/tofu-memory/AGENTS.md`, `packages/tofu-node/AGENTS.md`, `packages/tofu-resource-fabric/AGENTS.md`), 10 massive Rust subtree guides (`packages/tofu-front-rs/host/src/routes/AGENTS.md`, `packages/tofu-core-rs/src/engine/AGENTS.md`, `packages/tofu-sql-authority/src/ops/AGENTS.md`, `packages/tofu-db/src/turn/AGENTS.md`, `packages/tofu-db/src/semantic_executor/AGENTS.md`, `packages/tofu-media-studio/src/motion/AGENTS.md`, `packages/tofu-media-studio/src/slides/AGENTS.md`, `packages/tofu-research/src/research/AGENTS.md`, `packages/tofu-contracts/src/route_registry/AGENTS.md`, `packages/tofu-node/src/commands/AGENTS.md`), updated `docs/PACKAGE_MAP.md` (`make package-map`)
   - **Action**: Write concise, high-SNR `AGENTS.md` guides (scope/boundaries, 1-hop entry map, core data flow, invariants, verified build/test commands); update existing crate `AGENTS.md` files for all decomposed modules; execute every documented command and run `make package-map-check && make docs-paths-check`.
   - **Verify**: `make package-map-check && make docs-paths-check && make fmt`

@@ -295,7 +295,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_pair",
     },
     Operation {
@@ -311,7 +311,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: true,
         documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_poll",
     },
     Operation {
@@ -4359,7 +4359,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_build",
     },
     Operation {
@@ -4375,7 +4375,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_build",
     },
     Operation {
@@ -4391,7 +4391,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_client_diag_list",
     },
     Operation {
@@ -4407,7 +4407,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_client_diag_submit",
     },
     Operation {
@@ -4423,7 +4423,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_device_waits",
     },
     Operation {
@@ -4439,7 +4439,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_device_wait_cancel",
     },
     Operation {
@@ -4455,7 +4455,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_devices",
     },
     Operation {
@@ -4471,7 +4471,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_download",
     },
     Operation {
@@ -4487,7 +4487,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_nodes",
     },
     Operation {
@@ -4503,7 +4503,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_node_remove",
     },
     Operation {
@@ -4519,7 +4519,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_node_rename",
     },
     Operation {
@@ -4535,7 +4535,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_node_confirm",
     },
     Operation {
@@ -4551,7 +4551,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_node_reject",
     },
     Operation {
@@ -4567,7 +4567,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_pair_code_mint",
     },
     Operation {
@@ -4583,7 +4583,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_status",
     },
     Operation {
@@ -4599,7 +4599,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: false,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_stream",
     },
     Operation {
@@ -4615,7 +4615,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_token_mint",
     },
     Operation {
@@ -4631,7 +4631,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "desktop_token_revoke",
     },
     Operation {
@@ -4647,7 +4647,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "device_ceiling",
     },
     Operation {
@@ -4663,7 +4663,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "device_defaults",
     },
     Operation {
@@ -4679,7 +4679,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "update_device_defaults",
     },
     Operation {
@@ -4743,7 +4743,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: None,
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/devices.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/devices/mod.rs",
         handler: "device_permissions",
     },
     Operation {
@@ -11239,7 +11239,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["capabilities"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11255,7 +11255,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11479,7 +11479,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["capabilities"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11495,7 +11495,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["capabilities"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11511,7 +11511,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["capabilities"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11527,7 +11527,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11543,7 +11543,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11559,7 +11559,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["capabilities"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11575,7 +11575,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11591,7 +11591,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11607,7 +11607,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11623,7 +11623,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11639,7 +11639,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11655,7 +11655,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11799,7 +11799,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/resources_hub.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
         handler: "handle",
     },
     Operation {
@@ -11847,7 +11847,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_read",
     },
     Operation {
@@ -11863,7 +11863,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_ensure",
     },
     Operation {
@@ -11879,7 +11879,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_instructions",
     },
     Operation {
@@ -11895,7 +11895,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_instruction_cancel",
     },
     Operation {
@@ -11911,7 +11911,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_instruction_pause",
     },
     Operation {
@@ -11927,7 +11927,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_instruction_resume",
     },
     Operation {
@@ -11943,7 +11943,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_office_read",
     },
     Operation {
@@ -11959,7 +11959,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_office_payroll_read",
     },
     Operation {
@@ -11975,7 +11975,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_owner_delegation_read",
     },
     Operation {
@@ -11991,7 +11991,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_owner_delegation",
     },
     Operation {
@@ -12007,7 +12007,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_owner_delegation_history",
     },
     Operation {
@@ -12023,7 +12023,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_portfolio_read",
     },
     Operation {
@@ -12039,7 +12039,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:scheduler"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_portfolio_review",
     },
     Operation {
@@ -12055,7 +12055,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_projects_read",
     },
     Operation {
@@ -12071,7 +12071,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_question_confirm_default",
     },
     Operation {
@@ -12087,7 +12087,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_session_model",
     },
     Operation {
@@ -12103,7 +12103,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_watchdog_read",
     },
     Operation {
@@ -12119,7 +12119,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_watchdog_ensure",
     },
     Operation {
@@ -12135,7 +12135,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["agents:scheduler"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_watchdog_review",
     },
     Operation {
@@ -12151,7 +12151,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_worker_model_read",
     },
     Operation {
@@ -12167,7 +12167,7 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["conversations"]),
         bridge: false,
         documented: true,
-        owner: "packages/tofu-front-rs/host/src/routes/router.rs",
+        owner: "packages/tofu-front-rs/host/src/routes/router/mod.rs",
         handler: "router_worker_model",
     },
     Operation {

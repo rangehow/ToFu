@@ -59,7 +59,7 @@ See `contracts/AGENTS.md` for the full contract -> consumer table.
   - `src/storage_and_replay.rs`: model context, task event delivery, worker control, request inspector, and checkpoint control contracts -> `packages/tofu-db/src/generated_*.rs`, `packages/tofu-db/contracts/native_checkpoint_control_v1.schema.json`
   - `src/policy_and_abi.rs`: tool result surfaces and native checkpoint-storage ABI -> `frontend/src/conversation/presentation/tool-result-surfaces.generated.ts`, `packages/tofu-runtime/src/generated_checkpoint_storage_abi.rs`
 - **Shared infrastructure**: `src/names.rs` (identifier spelling), `src/json.rs` (contract JSON accessors), `src/yaml_json.rs` (duplicate-key-rejecting YAML loader and deterministic JSON formatters), `src/output.rs` (`rustfmt` invocation and atomic publication).
-- **Repo gates**: `src/retired_tests.rs`, `src/package_map.rs`, `src/docs_paths.rs`, `src/native_proof.rs`.
+- **Repo gates & live shipping**: `src/retired_tests.rs`, `src/package_map.rs`, `src/docs_paths.rs`, `src/architecture.rs`, `src/native_proof.rs`, and decomposed `src/ship/` (9 modules: `mod`, `planner`, `inspect`, `deploy`, `publish`, `probe`, `verify_live`, `tests_planner`, `tests_delivery`).
 
 ## Invariants
 

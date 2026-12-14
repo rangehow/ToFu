@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     GetTradingProviderMarketHistoryParams as HistoryQuery, TradingAssetMarket, TradingAssetSearch,
     TradingAssetSearchUnavailableSourcesItem, TradingProviderMarketHistoryPriceBasis,
     TradingReplayProviderAsset as Asset, TradingReplayProviderAssetMarket,

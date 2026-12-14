@@ -37,7 +37,7 @@
   },
   "$defs": {
     "Tiers": {
-      "description": "Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-contracts/tests/api_contract.rs pins the equality).",
+      "description": "Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).",
       "type": "object",
       "required": ["read", "write", "exec", "gui", "egress", "codex_login"],
       "properties": {

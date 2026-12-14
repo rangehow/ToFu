@@ -8,7 +8,7 @@
 use crate::auth::AuthContext;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
-use tofu_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
+use tofu_api_contracts::generated_api_v1::{Operation, Transport, OPERATIONS};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthDecision {

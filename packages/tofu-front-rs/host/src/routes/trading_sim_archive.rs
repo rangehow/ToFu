@@ -10,7 +10,7 @@ use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use tofu_contracts::generated_api_v1::{
+use tofu_api_contracts::generated_api_v1::{
     TradingSimIdentity, TradingSimJournal, TradingSimJournalEntry, TradingSimSessions,
     TradingSimStats, TradingSimSummary,
 };

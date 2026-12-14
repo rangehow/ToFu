@@ -103,14 +103,19 @@ fn validate(graph: &BTreeMap<String, Vec<String>>) -> Vec<String> {
                 "{name} has a normal dependency on tofu-db; use tofu-storage-client/tofu-contracts"
             ));
         }
-        if matches!(name.as_str(), "tofu-contracts" | "tofu-xtask") {
+        if matches!(
+            name.as_str(),
+            "tofu-api-contracts" | "tofu-contracts" | "tofu-xtask"
+        ) {
             for dependency in dependencies {
                 // `tofu-xtask` generates contract artifacts from the route
-                // registry types that live in `tofu-contracts`; that single
-                // downward edge into the leaf is the generator's input, not
-                // a layering violation. Any other first-party edge from
-                // either leaf crate still fails.
-                if name == "tofu-xtask" && dependency == "tofu-contracts" {
+                // registry and contract types that live in `tofu-api-contracts`
+                // and `tofu-contracts`; those downward edges into the leaf
+                // crates are the generator's input, not a layering violation.
+                // Any other first-party edge from a leaf crate still fails.
+                if name == "tofu-xtask"
+                    && matches!(dependency.as_str(), "tofu-api-contracts" | "tofu-contracts")
+                {
                     continue;
                 }
                 errors.push(format!(

@@ -122,18 +122,17 @@ class SelfCheckRunTest {
         val runner = FakeCommandRunner()
         val (_, checks) = ExecChecks.underProot(runtime, runner)
         assertTrue("checks: ${checks.map { it.id to Triple(it.pass, it.exitStatus, it.stdout) }}", checks.all { it.pass == true })
-        assertEquals(4, checks.size)
-        val python = runner.calls.first { it.argv.contains("-V") }
-        assertTrue(python.argv.contains(ExecChecks.PAYLOAD_PYTHON))
-        assertEquals(runtime.layout.prootTmp.path, python.environment["PROOT_TMP_DIR"])
-        assertTrue(python.environment["PROOT_LOADER"]!!.endsWith("libproot-loader.so"))
+        assertEquals(3, checks.size)
+        val git = runner.calls.first { it.argv.contains("--version") }
+        assertTrue(git.argv.contains(ExecChecks.ROOTFS_GIT))
+        assertEquals(runtime.layout.prootTmp.path, git.environment["PROOT_TMP_DIR"])
+        assertTrue(git.environment["PROOT_LOADER"]!!.endsWith("libproot-loader.so"))
     }
 
     @Test
-    fun payload_missing_skips_only_python() {
+    fun guest_checks_succeed_without_optional_payload() {
         val runtime = FakeRuntime(selfCheckTempDir(), payload = false)
         val (_, checks) = ExecChecks.underProot(runtime, FakeCommandRunner())
-        assertEquals(SkipReason.PAYLOAD_NOT_INSTALLED, checks.first { it.id == ExecChecks.PROOT_PYTHON }.skipReason)
         assertEquals("checks: ${checks.map { it.id to Triple(it.pass, it.exitStatus, it.stdout) }}", 3, checks.count { it.pass == true })
     }
 

@@ -1,7 +1,7 @@
 # Hand-authored OpenAPI 3.1 paths, parameters, request/response documents and
 # descriptions. Components live in
-# packages/tofu-contracts/src/openapi_components.rs; route registration lives
-# in packages/tofu-contracts/src/route_registry.rs. `make contracts` renders
+# packages/tofu-api-contracts/src/openapi_components.rs; route registration lives
+# in packages/tofu-api-contracts/src/route_registry.rs. `make contracts` renders
 # the full contracts/api_v1.yaml from these three sources.
 openapi: 3.1.0
 x-tofu-contract: tofu.api-contract/v1
@@ -34110,7 +34110,7 @@ paths:
                               maxLength: 256
                             home:
                               description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                                (packages/tofu-contracts/tests/api_contract.rs pins the equality).
+                                (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
                               type: object
                               required:
                               - read
@@ -34136,7 +34136,7 @@ paths:
                             device:
                               oneOf:
                               - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                                  (packages/tofu-contracts/tests/api_contract.rs pins the equality).
+                                  (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
                                 type: object
                                 required:
                                 - read
@@ -34164,7 +34164,7 @@ paths:
                                 the node.
                             effective:
                               description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                                (packages/tofu-contracts/tests/api_contract.rs pins the equality).
+                                (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
                               type: object
                               required:
                               - read
@@ -34255,7 +34255,7 @@ paths:
                         minLength: 1
                         maxLength: 256
                       home:
-                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-contracts/tests/api_contract.rs
+                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-api-contracts/tests/api_contract.rs
                           pins the equality).
                         type: object
                         required:
@@ -34282,7 +34282,7 @@ paths:
                       device:
                         oneOf:
                         - description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers
-                            (packages/tofu-contracts/tests/api_contract.rs pins the equality).
+                            (packages/tofu-api-contracts/tests/api_contract.rs pins the equality).
                           type: object
                           required:
                           - read
@@ -34307,7 +34307,7 @@ paths:
                           additionalProperties: false
                         - type: 'null'
                       effective:
-                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-contracts/tests/api_contract.rs
+                        description: Identical to contracts/desktop_node_v1.schema.json $defs/Tiers (packages/tofu-api-contracts/tests/api_contract.rs
                           pins the equality).
                         type: object
                         required:

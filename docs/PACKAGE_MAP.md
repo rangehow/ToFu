@@ -14,6 +14,7 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | Crate | Path | Role | Binaries | Workspace | Owner guide | Verify |
 |---|---|---|---|---|---|---|
 | `tofu-agent-runtime` | [`packages/tofu-agent-runtime`](../packages/tofu-agent-runtime) | External agent runtime contracts and vendor CLI adapters | — | root | [AGENTS.md](../packages/tofu-agent-runtime/AGENTS.md) | `cargo test --locked --offline -p tofu-agent-runtime` |
+| `tofu-api-contracts` | [`packages/tofu-api-contracts`](../packages/tofu-api-contracts) | HTTP/OpenAPI v1 route registry, component schemas, and generated API serde types isolated from core tofu-contracts | — | root | [AGENTS.md](../packages/tofu-api-contracts/AGENTS.md) | `cargo test --locked --offline -p tofu-api-contracts` |
 | `tofu-browser` | [`packages/tofu-browser`](../packages/tofu-browser) | First-party browser domain engine: access policy, protocol and capabilities, URL/credential redaction, content/network-evidence/data-island/media projection, file-transfer state machine, form-fill and site observation. | — | root | [AGENTS.md](../packages/tofu-browser/AGENTS.md) | `cargo test --locked --offline -p tofu-browser` |
 | `tofu-business-domains` | [`packages/tofu-business-domains`](../packages/tofu-business-domains) | First-party business domains: PDF parsing, billing, goal runs, embedded agent APIs, automations, conversation references and MyDay. | — | root | [AGENTS.md](../packages/tofu-business-domains/AGENTS.md) | `cargo test --locked --offline -p tofu-business-domains` |
 | `tofu-bytes-util` | [`packages/tofu-bytes-util`](../packages/tofu-bytes-util) | Shared byte-level helpers: SHA-256 hex digests and ZIP signature/little-endian readers for first-party crates. | — | root | [AGENTS.md](../packages/tofu-bytes-util/AGENTS.md) | `cargo test --locked --offline -p tofu-bytes-util` |
@@ -53,9 +54,9 @@ See [CRATE_STRUCTURE.md](CRATE_STRUCTURE.md) for the crate census and the mixed-
 | `tofu-turn-lifecycle` | [`packages/tofu-turn-lifecycle`](../packages/tofu-turn-lifecycle) | First-party Turn lifecycle, projection, batch state machine and conversation domain engine. | — | root | [AGENTS.md](../packages/tofu-turn-lifecycle/AGENTS.md) | `cargo test --locked --offline -p tofu-turn-lifecycle` |
 | `tofu-xtask` | [`packages/tofu-xtask`](../packages/tofu-xtask) | Rust/TypeScript contract and package-map generators for Tofu machine-readable contracts and repository navigation. | `tofu-xtask` | root | [AGENTS.md](../packages/tofu-xtask/AGENTS.md) | `cargo test --locked --offline -p tofu-xtask` |
 
-39 crates. `Role` is the manifest description; `Owner guide` prefers
+40 crates. `Role` is the manifest description; `Owner guide` prefers
 `AGENTS.md` over `README.md`.
-39 crates name an owner guide; 0 do not yet.
+40 crates name an owner guide; 0 do not yet.
 
 ## Key modules
 
@@ -64,12 +65,13 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | Crate | Modules |
 |---|---|
 | `tofu-agent-runtime` | `acp`, `approval`, `claude`, `codex`, `context`, `contracts`, `pool`, `process`, … |
+| `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
 | `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
 | `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
-| `tofu-compaction` | `anchor`, `common`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, `manual`, … |
+| `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `continuation_policy`, `conversation_dispatch`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `pyjson`, `reasoning`, `round`, … |

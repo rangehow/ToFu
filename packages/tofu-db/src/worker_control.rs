@@ -660,10 +660,12 @@ mod tests {
             .waiters
             .is_empty());
         control.close();
-        assert!(control
+        let closed = control
             .conversations
             .watch(WatchRequest { cursor: None }, Duration::ZERO)
-            .is_err());
+            .unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::BrokenPipe, "{closed}");
+        assert!(crate::semantic_executor::map_storage_error(closed).retryable());
     }
     #[test]
     fn gap_survives_without_notification_history() {
@@ -728,6 +730,8 @@ mod tests {
             )
         });
         control.close();
-        assert!(thread.join().unwrap().is_err());
+        let closed = thread.join().unwrap().unwrap_err();
+        assert_eq!(closed.kind(), io::ErrorKind::BrokenPipe, "{closed}");
+        assert!(crate::semantic_executor::map_storage_error(closed).retryable());
     }
 }

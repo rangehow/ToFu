@@ -1810,7 +1810,7 @@ pub fn execute(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::{self, Write};
 
     use base64::Engine as _;
 
@@ -1846,7 +1846,9 @@ mod tests {
             .unwrap();
         compressed.truncate(compressed.len() - 4);
         let mangled = base64::engine::general_purpose::STANDARD.encode(compressed);
-        assert!(decode_part(&mangled).is_err());
+        let error = decode_part(&mangled).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "raw archive body is malformed");
     }
 
     #[test]
@@ -1856,20 +1858,31 @@ mod tests {
             .unwrap();
         compressed.extend_from_slice(b"garbage");
         let mangled = base64::engine::general_purpose::STANDARD.encode(compressed);
-        assert!(decode_part(&mangled).is_err());
+        let error = decode_part(&mangled).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "raw archive body is malformed");
     }
 
     #[test]
     fn decode_part_rejects_malformed_base64_and_bodies() {
-        assert!(decode_part("!!!not-base64!!!").is_err());
+        let bad_b64 = decode_part("!!!not-base64!!!").unwrap_err();
+        assert_eq!(bad_b64.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            bad_b64.to_string(),
+            "raw archive body encoding is malformed"
+        );
         let not_zlib = base64::engine::general_purpose::STANDARD.encode(b"plain bytes");
-        assert!(decode_part(&not_zlib).is_err());
+        let bad_zlib = decode_part(&not_zlib).unwrap_err();
+        assert_eq!(bad_zlib.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(bad_zlib.to_string(), "raw archive body is malformed");
     }
 
     #[test]
     fn decode_part_enforces_the_decoded_budget() {
         let raw = vec![0u8; MAX_RAW_ARCHIVE_DECODED_PART_BYTES + 1];
-        assert!(decode_part(&encoded(&raw)).is_err());
+        let error = decode_part(&encoded(&raw)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "raw archive body is malformed");
     }
 
     fn put_request() -> Request {
@@ -1899,25 +1912,30 @@ mod tests {
 
     #[test]
     fn put_validation_rejects_bad_digests_states_and_budgets() {
-        assert!(put_request().validate().is_ok());
+        assert!(put_request().validate().unwrap() > 0);
+        let assert_invalid = |request: Request, expected: &str| {
+            let error = request.validate().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(error.to_string(), expected);
+        };
         let mut bad_digest = put_request();
         let Request::Put { request_sha256, .. } = &mut bad_digest else {
             unreachable!()
         };
         *request_sha256 = "xyz".to_owned();
-        assert!(bad_digest.validate().is_err());
+        assert_invalid(bad_digest, "invalid raw archive digest");
         let mut bad_integrity = put_request();
         let Request::Put { integrity, .. } = &mut bad_integrity else {
             unreachable!()
         };
         *integrity = "halfway".to_owned();
-        assert!(bad_integrity.validate().is_err());
+        assert_invalid(bad_integrity, "invalid raw archive state");
         let mut zero_budget = put_request();
         let Request::Put { budget_bytes, .. } = &mut zero_budget else {
             unreachable!()
         };
         *budget_bytes = 0;
-        assert!(zero_budget.validate().is_err());
+        assert_invalid(zero_budget, "invalid raw archive numeric bound");
         let mut bad_reason = put_request();
         let Request::Put {
             truncation_reason, ..
@@ -1926,7 +1944,7 @@ mod tests {
             unreachable!()
         };
         *truncation_reason = "mystery".to_owned();
-        assert!(bad_reason.validate().is_err());
+        assert_invalid(bad_reason, "invalid raw archive state");
     }
 
     #[test]
@@ -1948,25 +1966,30 @@ mod tests {
             offset: 0,
             limit: 16,
         };
-        assert!(base.validate().is_ok());
+        assert_eq!(base.validate().unwrap(), "task".len() + "archive".len());
+        let assert_invalid = |request: Request| {
+            let error = request.validate().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert_eq!(error.to_string(), "invalid raw archive read bound");
+        };
         let mut bad_part = base.clone();
         let Request::Read { part, .. } = &mut bad_part else {
             unreachable!()
         };
         *part = "metadata".to_owned();
-        assert!(bad_part.validate().is_err());
+        assert_invalid(bad_part);
         let mut zero_limit = base.clone();
         let Request::Read { limit, .. } = &mut zero_limit else {
             unreachable!()
         };
         *limit = 0;
-        assert!(zero_limit.validate().is_err());
+        assert_invalid(zero_limit);
         let mut oversized_limit = base;
         let Request::Read { limit, .. } = &mut oversized_limit else {
             unreachable!()
         };
         *limit = MAX_RAW_ARCHIVE_READ_CHUNK_BYTES + 1;
-        assert!(oversized_limit.validate().is_err());
+        assert_invalid(oversized_limit);
     }
 
     #[test]

@@ -22,7 +22,6 @@ fn sqlite_project_shared_files_are_observed_and_paginated() {
 }
 
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_project_shared_files_are_observed_and_paginated() {
     let root = scratch("tofudb-project-shared-files");
     let authority = start_native_authority(&root, false);

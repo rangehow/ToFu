@@ -94,14 +94,12 @@ fn verify_sqlite(fixture: &str, password_hash: &str) {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_password_session_authenticates_and_revokes() {
     verify_native("tofudb-password-session", PASSWORD_HASH);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_legacy_bcrypt_session_authenticates_and_revokes() {
     verify_native("tofudb-legacy-bcrypt-session", LEGACY_BCRYPT_HASH);
 }

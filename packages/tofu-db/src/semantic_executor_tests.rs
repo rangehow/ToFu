@@ -8991,7 +8991,7 @@
             protocol_version: PROTOCOL_VERSION, schema_id: STORAGE_SCHEMA_VERSION,
         }, AuthenticatedScope { owner_id: 11, tenant_id: Some(7) }, 1_000).unwrap();
         let mut ir = compile_turn(admitted, 1_000).unwrap();
-        assert!(ir.validate().is_ok());
+        ir.validate().unwrap();
         for update in [
             json!({"content": "changed"}),
             json!({"contextSnapshot": {"snapshot": {"model": "x".repeat(17 * 1024)}}}),
@@ -9003,7 +9003,9 @@
                 }
                 _ => panic!("expected attempt-create transaction"),
             }
-            assert!(ir.validate().is_err());
+            let error = ir.validate().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{update}");
+            assert_eq!(error.to_string(), "invalid Turn attempt create", "{update}");
         }
     }
 
@@ -10712,10 +10714,15 @@
                       "content": "working", "_segmented": {"upto": 0, "lens": [2, 1, 1]}},
             "expected_version": 0,
         }), Some("seg-tail-checkpoint")), 2001).unwrap();
-        let got = execute(&mut database, &request("record.get", 11, json!({
+        let error = execute(&mut database, &request("record.get", 11, json!({
             "namespace": "task_results", "key": "seg-tail-task", "user_id": 11,
-        }), None), 2002);
-        assert!(got.is_err(), "missing tail segment must fail closed: {got:?}");
+        }), None), 2002)
+            .expect_err("missing tail segment must fail closed");
+        assert_eq!(error.code(), "database_integrity");
+        assert!(
+            matches!(error, SemanticExecutionError::Integrity(ref msg) if msg.contains("incomplete")),
+            "expected integrity failure for incomplete task result segments, got {error:?}"
+        );
     }
 
     /// A resumed Worker keeps its workspace task id. Only its Turn's current

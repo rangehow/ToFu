@@ -27,7 +27,6 @@ fn sqlite_subscription_directory_survives_unrelated_legacy_files() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_subscription_directory_survives_unrelated_legacy_files() {
     let root = scratch("tofudb-legacy-subscription-directory");
     let authority = start_native_authority(&root, false);

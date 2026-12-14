@@ -47,6 +47,12 @@ function baseEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+function liveProcStartTicks(pid) {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  return Number(fields[19] || 0) || 0;
+}
+
 // One published slot, a published manager, a manager that started an engine,
 // and the three gate stubs. The receipt itself is written by the real script's
 // `begin`/`stage`/`manager`/`fail` verbs, so its shape is the shipped one.
@@ -88,10 +94,15 @@ function fixture() {
 
   fs.mkdirSync(path.join(project, 'data'), { recursive: true });
   const executionService = path.join(project, 'data', 'execution-service.json');
+  const liveEnginePid = process.pid;
+  const liveEngineStart = liveProcStartTicks(liveEnginePid);
   fs.writeFileSync(executionService, `${JSON.stringify({
     format: 'tofu.execution-service/v1',
     state: 'ready',
-    pid: 4242,
+    pid: liveEnginePid,
+    processStartTime: liveEngineStart,
+    executableSha256: engineSha,
+    executableMeasuredBy: 'proc-self-exe',
     plan: { format: 'tofu.execution-plan/v1', binary: 'tofu-engine', binarySha256: engineSha },
   }, null, 2)}\n`);
 
@@ -307,7 +318,7 @@ test('a reverified receipt reads as verified from the shell reader', () => {
     assert.match(verdict.summary, /VERIFIED/);
     assert.match(verdict.summary, /reverified .* by re-running every gate/);
     assert.match(verdict.summary, /the original receipt had ended 'failed'/);
-    assert.match(verdict.summary, new RegExp(`manager ${fx.managerSha.slice(0, 12)} executing`));
+    assert.match(verdict.summary, new RegExp(`manager ${fx.managerSha.slice(0, 12)} recorded executing`));
   } finally {
     cleanup(fx);
   }
@@ -388,16 +399,35 @@ test('reverify refuses a stale executing engine', () => {
   const fx = fixture();
   try {
     const bytesBefore = receiptBytes(fx);
+    const staleSha = sha256('the previously published engine');
     fs.writeFileSync(fx.executionService, `${JSON.stringify({
       format: 'tofu.execution-service/v1',
       state: 'ready',
-      plan: { binarySha256: sha256('the previously published engine') },
+      pid: process.pid,
+      processStartTime: liveProcStartTicks(process.pid),
+      executableSha256: staleSha,
+      executableMeasuredBy: 'proc-self-exe',
+      plan: { binarySha256: staleSha },
     }, null, 2)}\n`);
     const result = reverify(fx);
     assert.equal(result.status, 6, result.stdout + result.stderr);
     assert.match(result.stderr, /reverify refused at gate 'engine-identity'/);
     assert.equal(receiptBytes(fx), bytesBefore);
     assert.equal(receipt(fx).state, 'failed');
+
+    // Also fail closed when executableSha256 is omitted (plan.binarySha256 alone is not proof).
+    fs.writeFileSync(fx.executionService, `${JSON.stringify({
+      format: 'tofu.execution-service/v1',
+      state: 'ready',
+      pid: process.pid,
+      processStartTime: liveProcStartTicks(process.pid),
+      plan: { binarySha256: fx.engineSha },
+    }, null, 2)}\n`);
+    const missingSelfReport = reverify(fx);
+    assert.equal(missingSelfReport.status, 6, missingSelfReport.stdout + missingSelfReport.stderr);
+    assert.match(missingSelfReport.stderr, /reverify refused at gate 'engine-identity'/);
+    assert.match(missingSelfReport.stderr, /has no executableSha256/);
+    assert.equal(receiptBytes(fx), bytesBefore);
   } finally {
     cleanup(fx);
   }

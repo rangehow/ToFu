@@ -635,7 +635,6 @@ fn sqlite_ordinary_live_human_guidance() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_ordinary_live_human_guidance() {
     verify_guidance_http(false, GuidanceFixture::TofuDbOrdinary);
 }
@@ -646,7 +645,6 @@ fn sqlite_ordinary_late_human_guidance() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_ordinary_late_human_guidance() {
     verify_guidance_http(true, GuidanceFixture::TofuDbOrdinary);
 }
@@ -657,7 +655,6 @@ fn sqlite_expired_lease_takeover_preserves_human_guidance() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_expired_lease_takeover_preserves_human_guidance() {
     verify_guidance_http(true, GuidanceFixture::AutomaticTakeover { sqlite: false });
 }
@@ -673,7 +670,6 @@ fn sqlite_coordinator_live_human_guidance() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_live_human_guidance() {
     verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: false });
 }
@@ -689,7 +685,6 @@ fn sqlite_coordinator_late_human_guidance() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_late_human_guidance() {
     verify_guidance_http(true, GuidanceFixture::Coordinator { sqlite: false });
 }
@@ -709,7 +704,6 @@ fn sqlite_coordinator_rebound_human_guidance() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_rebound_human_guidance() {
     verify_guidance_http(true, GuidanceFixture::ReboundCoordinator { sqlite: false });
 }
@@ -817,8 +811,8 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     }
     if registered_model {
         let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
-        catalog["document"]["models"][0]["context_window"] = json!(32768);
-        catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+        catalog["document"]["models"][0]["context_window"] = json!(128000);
+        catalog["document"]["offerings"][0]["context_window"] = json!(128000);
         catalog["document"]["offerings"][0]["actual_pricing"] = json!({
             "input":0,"output":0,"cache_read":0,"cache_write":0,
             "currency":"USD","unit":"per_million_tokens",

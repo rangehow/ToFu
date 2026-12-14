@@ -125,6 +125,8 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "list_conversations"
         | "get_conversation"
         | "get_conversation_status"
+        | "conversations_snapshot"
+        | "conversation_tail"
         | "get_project_messages"
         | "get_router_projects"
         | "router_instruction_list"
@@ -257,6 +259,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "finish_project_request" | "request_user_decision" | "list_project_leads"
         | "repair_project" | "restart_server" | "list_conversations" | "get_conversation"
         | "get_conversation_status" | "create_conversation" | "control_conversation"
+        | "conversations_snapshot" | "conversation_tail" | "conversation_create"
+        | "conversation_intervene" | "conversation_watch"
         | "send_project_message" | "get_project_messages" | "consider_project_message"
         | "get_router_projects" | "router_project" | "route_to_project" | "router_portfolio"
         | "router_instruction_create" | "router_instruction_list" | "router_instruction_cancel"
@@ -417,7 +421,11 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Research,
             op: "research_search",
         }),
-        "research_run" | "research_plan" | "produce_report" => Some(ToolRoute::DomainCli {
+        "produce_report" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Research,
+            op: "produce_report",
+        }),
+        "research_run" | "research_plan" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_run",
         }),
@@ -481,14 +489,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Orchestration,
             op: "orchestration_plan",
         }),
-        "orchestration_run" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Orchestration,
-            op: "orchestration_run",
-        }),
-        "orchestration_status" => Some(ToolRoute::DomainCli {
-            domain: DomainKind::Orchestration,
-            op: "orchestration_status",
-        }),
+        "orchestration_run" | "orchestration_status" => Some(ToolRoute::Storage),
 
         // ── Retired `tofu-pyhost` Python document & plugin tools ──────────────
         "pdf_extract" | "pdf_read" | "pdf_to_markdown" | "pdf_metadata" | "pptx_read"
@@ -945,6 +946,35 @@ mod tests {
         assert_eq!(route_for_tool("search_knowledge"), Some(ToolRoute::Storage));
         assert_eq!(route_for_tool("knowledge_get"), Some(ToolRoute::Storage));
         assert_eq!(route_for_tool("knowledge_list"), Some(ToolRoute::Storage));
+        assert_eq!(
+            route_for_tool("knowledge_upsert"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::KnowledgeStudio,
+                op: "knowledge_upsert"
+            })
+        );
+        assert_eq!(
+            route_for_tool("knowledge_write"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::KnowledgeStudio,
+                op: "knowledge_upsert"
+            })
+        );
+        assert_eq!(
+            route_for_tool("orchestration_status"),
+            Some(ToolRoute::Storage)
+        );
+        assert_eq!(
+            route_for_tool("orchestration_run"),
+            Some(ToolRoute::Storage)
+        );
+        assert_eq!(
+            route_for_tool("produce_report"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::Research,
+                op: "produce_report"
+            })
+        );
         assert_eq!(route_for_tool("admit_dag"), Some(ToolRoute::Storage));
         assert_eq!(route_for_tool("verify_dag_node"), Some(ToolRoute::Storage));
         assert_eq!(route_for_tool("topology_board"), Some(ToolRoute::Storage));

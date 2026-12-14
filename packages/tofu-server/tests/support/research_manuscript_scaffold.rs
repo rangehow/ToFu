@@ -20,7 +20,6 @@ fn sqlite_research_scaffold_preserves_sources_and_exports_the_acknowledged_zip()
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_research_scaffold_preserves_sources_and_exports_the_acknowledged_zip() {
     let root = scratch("tofudb-research-manuscript-scaffold");
     let authority = start_native_authority(&root, false);

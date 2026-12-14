@@ -18,6 +18,7 @@ pub(super) struct ReadOptions {
     timer_live_capacity: usize,
     resident_projections: Arc<crate::turn::projection_residency::ResidentProjections>,
     system_task_holds: Arc<crate::scheduler::SystemTaskHolds>,
+    projection_checkpoint_bytes: Arc<std::sync::atomic::AtomicU64>,
     blob_encoder: Option<Arc<crate::blob::ChunkEncoder>>,
 }
 impl ReadOptions {
@@ -40,6 +41,7 @@ impl ReadOptions {
             timer_live_capacity: database.timer_live_capacity,
             resident_projections: Arc::clone(&database.resident_projections),
             system_task_holds: Arc::clone(&database.system_task_holds),
+            projection_checkpoint_bytes: Arc::clone(&database.projection_checkpoint_bytes),
         }
     }
     fn build(&self, entities: EntityDatabase) -> AuthorityDatabase {
@@ -63,6 +65,7 @@ impl ReadOptions {
             // command paths alone take or publish them.
             resident_projections: Arc::clone(&self.resident_projections),
             system_task_holds: Arc::clone(&self.system_task_holds),
+            projection_checkpoint_bytes: Arc::clone(&self.projection_checkpoint_bytes),
             published_query_options: None,
             published_query_results: None,
         }

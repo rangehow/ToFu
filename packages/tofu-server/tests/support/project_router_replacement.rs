@@ -25,7 +25,6 @@ fn sqlite_replaces_the_available_project_router() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_replaces_the_available_project_router() {
     let root = scratch("tofudb-router-replacement");
     let authority = start_native_authority(&root, false);

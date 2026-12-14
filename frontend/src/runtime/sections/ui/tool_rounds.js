@@ -154,6 +154,69 @@ function _rejectedCallArgsHtml(round, tr) {
        <pre class="ptool-reject-args">${escapeHtml(text)}</pre>${more}
      </details>`;
 }
+/* Pre-entry refusals arrive as the tool's own output: the static guards
+ * (`git_guard`, `delete_guard`) emit a JSON envelope — {kind, classification,
+ * message, diagnostics} — while a schema rejection is plain prose. Printed
+ * verbatim, an envelope's JSON-encoded "\n" collapses the whole refusal into
+ * one unreadable warning line, and no control ever offered it for copying.
+ * Project it instead: name the rule that refused, print the message the guard
+ * wrote with its real line breaks, and keep the untouched envelope one click
+ * away — reporting a refusal must never depend on a screenshot. */
+function _refusalEnvelope(rawReason) {
+  const text = String(rawReason || "").trim();
+  if (!text.startsWith("{")) return null;
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch (_) { return null; }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const str = (key) => (typeof parsed[key] === "string" ? parsed[key].trim() : "");
+  if (!str("message") && !str("error")) return null;
+  return {
+    kind: str("kind"),
+    classification: str("classification"),
+    message: str("message") || str("error"),
+    nextAction: str("nextAction"),
+  };
+}
+
+/* Returns the row body plus the row tooltip. An envelope's tooltip is its
+ * first line: the whole JSON already has a Copy control, and a multi-KB title
+ * attribute is both unreadable and rebuilt on every hover. */
+function _refusalBodyHtml(rawReason, kindCode, tr) {
+  const text = String(rawReason || "").trim();
+  if (!text) return { html: "", tip: "" };
+  const envelope = _refusalEnvelope(text);
+  let chipsHtml = "";
+  let messageHtml = "";
+  let tip = text;
+  if (envelope) {
+    chipsHtml = [envelope.kind, envelope.classification]
+      .filter(Boolean)
+      .map((value) => `<code class="ptool-refusal-chip">${escapeHtml(value)}</code>`)
+      .join("");
+    messageHtml = escapeHtml(envelope.message).replace(/\n/g, "<br>");
+    if (envelope.nextAction && !envelope.message.includes(envelope.nextAction)) {
+      messageHtml += `<span class="ptool-refusal-next">${escapeHtml(envelope.nextAction)}</span>`;
+    }
+    tip = envelope.message.split("\n")[0];
+  } else {
+    /* The clipped tail ("…cursor(str…") is exactly the part that explains what
+     * to fix — render the reason whole, line breaks included. */
+    const fullReason = kindCode && kindCode !== "hallucinated" && !text.includes(kindCode)
+      ? `${text}\n${kindCode}`
+      : text;
+    messageHtml = escapeHtml(fullReason).replace(/\n/g, "<br>");
+  }
+  const label = escapeHtml(tr("msgAction.copy", "Copy"));
+  const copyTip = escapeHtml(tr("activity.copyDiagnostics", "Copy diagnostics"));
+  return {
+    tip,
+    html: `<span class="ptool-refusal">${chipsHtml}`
+      + `<button type="button" class="ptool-refusal-copy" title="${copyTip}" aria-label="${copyTip}">${label}</button>`
+      + `<span class="ptool-refusal-text">${messageHtml}</span>`
+      + `<template class="ptool-refusal-source">${escapeHtml(text)}</template></span>`,
+  };
+}
+
 /* Typed cause separates a missing tool from a valid pre-execution block. */
 function _renderRejectedToolLine(round, svg) {
   const meta = (round.results || [])[0] || {};
@@ -173,15 +236,10 @@ function _renderRejectedToolLine(round, svg) {
     : _t("tool.blockedTip", "A safety or authority check blocked this valid tool before execution.");
   const rawReason = [rej.reason, round.toolContent, meta.content, meta.reason]
     .find((value) => typeof value === "string" && value.trim()) || "";
-  /* The clipped tail ("…cursor(str…") is exactly the part that explains what
-   * to fix — render the reason whole, line breaks included. */
-  let fullReason = rawReason.trim();
   const kindCode = String(rej.kind || "").trim();
-  if (kindCode && kindCode !== "hallucinated" && !fullReason.includes(kindCode)) {
-    fullReason = fullReason ? `${fullReason}\n${kindCode}` : kindCode;
-  }
-  const reasonHtml = escapeHtml(fullReason).replace(/\n/g, "<br>");
-  const tip = escapeHtml(rawReason || fallbackTip);
+  const refusal = _refusalBodyHtml(rawReason, kindCode, _t);
+  const reasonHtml = refusal.html;
+  const tip = escapeHtml(refusal.tip || fallbackTip);
   let suggHtml = "";
   if (isHallucinated && sugg.length) {
     const chips = sugg.map((s) => `<code class="ptool-reject-sugg">${escapeHtml(s)}</code>`).join(" ");
@@ -1511,6 +1569,36 @@ document.addEventListener("click", function (e) {
     _safeClipboardWrite(id).then(done).catch(() => {});
   } else if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(id).then(done).catch(() => {});
+  }
+});
+
+// Refusal "Copy" → the exact pre-entry envelope (not the projection above).
+//   Delegated at the document level so it survives re-renders; the row's own
+//   handlers must not read the click as a fold.
+document.addEventListener("click", function (e) {
+  if (!(e.target instanceof Element)) return;
+  const btn = e.target.closest(".ptool-refusal-copy");
+  if (!btn) return;
+  e.stopPropagation();
+  e.preventDefault();
+  const host = btn.closest(".ptool-refusal");
+  const source = host && host.querySelector("template.ptool-refusal-source");
+  const text = source ? source.content.textContent : "";
+  if (!text) return;
+  const _t = (typeof t === "function") ? t : (k, d) => d;
+  const orig = btn.textContent;
+  const done = () => {
+    btn.classList.add("copied");
+    btn.textContent = _t("activity.diagnosticsCopied", "Copied");
+    setTimeout(() => {
+      btn.classList.remove("copied");
+      btn.textContent = orig;
+    }, 1200);
+  };
+  if (typeof _safeClipboardWrite === "function") {
+    _safeClipboardWrite(text).then(done).catch(() => {});
+  } else if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => {});
   }
 });
 

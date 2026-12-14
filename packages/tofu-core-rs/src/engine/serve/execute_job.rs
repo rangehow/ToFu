@@ -3361,6 +3361,45 @@ fn execute_conversation_attempt(
                     .or_else(|| error_obj["message"].as_str()),
                 cancel_reason.as_deref(),
             );
+            if !conversation_id.is_empty() {
+                let watch_event = match terminal_status {
+                    "succeeded"
+                        if session_outcome
+                            .content
+                            .contains("[END_TURN: awaiting_human]") =>
+                    {
+                        Some(tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser)
+                    }
+                    "succeeded" => {
+                        Some(tofu_contracts::conversation_supervision::WatchEvent::Completed)
+                    }
+                    "failed" => Some(tofu_contracts::conversation_supervision::WatchEvent::Failed),
+                    _ => None,
+                };
+                if let Some(ev) = watch_event {
+                    let detail_key =
+                        if ev == tofu_contracts::conversation_supervision::WatchEvent::Failed {
+                            error_obj["code"].as_str().or(Some("turn_failed"))
+                        } else {
+                            Some(attempt_id)
+                        };
+                    let _ = super::super::tools::conversation_supervision::dispatch_conversation_watch_transition(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        ev,
+                        Some(turn_id),
+                        detail_key,
+                        json!({
+                            "attempt_id": attempt_id,
+                            "terminal_status": terminal_status,
+                            "summary": tofu_contracts::conversation_supervision::excerpt_text(&session_outcome.content, 300),
+                            "error": if terminal_status == "failed" { error_obj.clone() } else { Value::Null },
+                        }),
+                        Some(&ctx.data_root),
+                    );
+                }
+            }
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");
@@ -3394,6 +3433,22 @@ fn execute_conversation_attempt(
                 Some(&detail),
                 None,
             );
+            if !conversation_id.is_empty() {
+                let _ = super::super::tools::conversation_supervision::dispatch_conversation_watch_transition(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    tofu_contracts::conversation_supervision::WatchEvent::Failed,
+                    Some(turn_id),
+                    Some(&code),
+                    json!({
+                        "attempt_id": attempt_id,
+                        "terminal_status": "failed",
+                        "error": {"code": code, "detail": detail},
+                    }),
+                    Some(&ctx.data_root),
+                );
+            }
         }
     }
     if !conversation_id.is_empty() {

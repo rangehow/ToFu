@@ -9,6 +9,7 @@
 //! the raw archive itself.
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::canonical::{normalize_text_blocks, Error, Result, Unsupported};
 use crate::pyjson::{compact, compact_string, py_blank, py_lstrip, truthy};
@@ -1171,36 +1172,58 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
         }
     }
 
-    if !system_parts.is_empty() {
-        out.insert(
-            "systemInstruction".to_owned(),
-            json!({"parts": system_parts}),
-        );
-    }
-    out.insert("contents".to_owned(), Value::Array(contents));
+    let cached_content_name = body
+        .get("_gemini_cached_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let cached_prefix_contents = body
+        .get("_gemini_cached_prefix_contents")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let apply_cached = cached_content_name
+        .as_ref()
+        .is_some_and(|_| cached_prefix_contents < contents.len());
 
-    if let Some(Value::Array(tools)) = body.get("tools").filter(|t| truthy(Some(t))) {
-        let mut decls = Vec::new();
-        for tool in tools {
-            let Some(function) = tool.get("function").filter(|f| truthy(Some(f))) else {
-                continue;
-            };
-            let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                continue;
-            }
-            let mut decl = Map::new();
-            decl.insert("name".to_owned(), json!(name));
-            if let Some(desc) = function.get("description").and_then(Value::as_str) {
-                decl.insert("description".to_owned(), json!(desc));
-            }
-            if let Some(params) = function.get("parameters") {
-                decl.insert("parameters".to_owned(), sanitize_gemini_schema(params));
-            }
-            decls.push(Value::Object(decl));
+    if let Some(cache_name) = cached_content_name.filter(|_| apply_cached) {
+        if cached_prefix_contents > 0 {
+            contents.drain(..cached_prefix_contents);
         }
-        if !decls.is_empty() {
-            out.insert("tools".to_owned(), json!([{"functionDeclarations": decls}]));
+        out.insert("cachedContent".to_owned(), json!(cache_name));
+        out.insert("contents".to_owned(), Value::Array(contents));
+    } else {
+        if !system_parts.is_empty() {
+            out.insert(
+                "systemInstruction".to_owned(),
+                json!({"parts": system_parts}),
+            );
+        }
+        out.insert("contents".to_owned(), Value::Array(contents));
+
+        if let Some(Value::Array(tools)) = body.get("tools").filter(|t| truthy(Some(t))) {
+            let mut decls = Vec::new();
+            for tool in tools {
+                let Some(function) = tool.get("function").filter(|f| truthy(Some(f))) else {
+                    continue;
+                };
+                let name = function.get("name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let mut decl = Map::new();
+                decl.insert("name".to_owned(), json!(name));
+                if let Some(desc) = function.get("description").and_then(Value::as_str) {
+                    decl.insert("description".to_owned(), json!(desc));
+                }
+                if let Some(params) = function.get("parameters") {
+                    decl.insert("parameters".to_owned(), sanitize_gemini_schema(params));
+                }
+                decls.push(Value::Object(decl));
+            }
+            if !decls.is_empty() {
+                out.insert("tools".to_owned(), json!([{"functionDeclarations": decls}]));
+            }
         }
     }
 
@@ -1275,6 +1298,119 @@ fn gemini_stream_url(base: &str, model: &str) -> String {
             format!("{trimmed}/v1beta/models/{model_path}:streamGenerateContent?alt=sse")
         }
     }
+}
+
+/// Official Gemini REST `cachedContents` creation endpoint corresponding to `base`.
+pub fn gemini_cached_contents_url(base: &str) -> String {
+    let no_query = base.split('?').next().unwrap_or(base).trim_end_matches('/');
+    let root = match no_query.find("/models/") {
+        Some(idx) => &no_query[..idx],
+        None => no_query,
+    };
+    if root.ends_with("/v1beta") || root.ends_with("/v1") || root.ends_with("/v1alpha") {
+        format!("{root}/cachedContents")
+    } else {
+        format!("{root}/v1beta/cachedContents")
+    }
+}
+
+/// Cacheable prefix extracted from a finalized Gemini `generateContent` body
+/// for explicit `POST .../v1beta/cachedContents` creation & reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiCacheablePrefix {
+    /// Exact SHA-256 hex digest over `(model, systemInstruction, tools, archived_prefix)`.
+    pub cache_key: String,
+    /// Exact compact JSON payload for `POST .../v1beta/cachedContents`.
+    pub create_body: Vec<u8>,
+    /// Number of leading `contents` entries included in the cached prefix.
+    pub prefix_contents_count: usize,
+    /// Byte length of the cacheable prefix material (`systemInstruction`, `tools`,
+    /// and leading archived `contents`) before wrapping with model metadata.
+    pub prefix_bytes: usize,
+}
+
+/// Extract a deterministic cacheable prefix from a finalized Gemini
+/// `generateContent` JSON payload. Guarantees at least one live tail entry
+/// remains in `contents` so the subsequent `generateContent` call is always valid.
+pub fn gemini_extract_cacheable_prefix_from_payload(
+    model: &str,
+    payload: &[u8],
+    requested_prefix_contents: usize,
+) -> Option<GeminiCacheablePrefix> {
+    let root: Value = serde_json::from_slice(payload).ok()?;
+    let obj = root.as_object()?;
+    if obj.contains_key("cachedContent") {
+        return None;
+    }
+    let contents = obj.get("contents").and_then(Value::as_array)?;
+    if contents.is_empty() {
+        return None;
+    }
+    let prefix_contents_count = requested_prefix_contents.min(contents.len().saturating_sub(1));
+    let system = obj.get("systemInstruction").cloned();
+    let tools = obj.get("tools").cloned();
+    if system.is_none() && tools.is_none() && prefix_contents_count == 0 {
+        return None;
+    }
+    let model_resource = if model.starts_with("models/") {
+        model.to_owned()
+    } else {
+        format!("models/{model}")
+    };
+    let mut create_obj = Map::new();
+    create_obj.insert("model".to_owned(), Value::String(model_resource));
+    let mut prefix_bytes = 0usize;
+    if let Some(sys) = system {
+        prefix_bytes += compact(&sys).len();
+        create_obj.insert("systemInstruction".to_owned(), sys);
+    }
+    if let Some(tools_val) = tools {
+        prefix_bytes += compact(&tools_val).len();
+        create_obj.insert("tools".to_owned(), tools_val);
+    }
+    if prefix_contents_count > 0 {
+        let prefix_slice = Value::Array(contents[..prefix_contents_count].to_vec());
+        prefix_bytes += compact(&prefix_slice).len();
+        create_obj.insert("contents".to_owned(), prefix_slice);
+    }
+    let create_body = compact(&Value::Object(create_obj));
+    let digest = Sha256::digest(&create_body);
+    let cache_key = hex::encode(digest);
+    Some(GeminiCacheablePrefix {
+        cache_key,
+        create_body,
+        prefix_contents_count,
+        prefix_bytes,
+    })
+}
+
+/// Rewrite a finalized Gemini `generateContent` JSON payload to reference an
+/// active `cachedContent` resource, omitting `systemInstruction`, `tools`, and
+/// the first `prefix_contents_count` entries of `contents`.
+pub fn gemini_apply_cached_content_to_payload(
+    payload: &[u8],
+    cache_name: &str,
+    prefix_contents_count: usize,
+) -> Option<Vec<u8>> {
+    if cache_name.trim().is_empty() {
+        return None;
+    }
+    let mut root: Value = serde_json::from_slice(payload).ok()?;
+    let obj = root.as_object_mut()?;
+    let contents = obj.get_mut("contents")?.as_array_mut()?;
+    if prefix_contents_count >= contents.len() {
+        return None;
+    }
+    if prefix_contents_count > 0 {
+        contents.drain(..prefix_contents_count);
+    }
+    obj.remove("systemInstruction");
+    obj.remove("tools");
+    obj.insert(
+        "cachedContent".to_owned(),
+        Value::String(cache_name.to_owned()),
+    );
+    Some(compact(&root))
 }
 
 // ── prepare + seal ─────────────────────────────────────────────────────────

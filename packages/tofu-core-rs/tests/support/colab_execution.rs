@@ -103,11 +103,20 @@ done
     let sent = std::array::from_fn::<_, 3, _>(|_| AtomicBool::new(false));
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
-        assert!(request["tools"]
+        let tool_names: Vec<&str> = request["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|spec| spec["function"]["name"] == "resource_execute"));
+            .filter_map(|spec| spec["function"]["name"].as_str())
+            .collect();
+        assert!(
+            tool_names.contains(&"search_tools") && tool_names.contains(&"execute"),
+            "deferred resource_execute requires search_tools + execute on wire: {tool_names:?}"
+        );
+        assert!(
+            !tool_names.contains(&"resource_execute"),
+            "resource_execute should remain deferred off Round-0 wire: {tool_names:?}"
+        );
         assert!(!request.to_string().contains("fixture-bearer"));
         assert!(!request.to_string().contains("fixture-file-bytes"));
         let stage = provider_stage.load(Ordering::SeqCst);

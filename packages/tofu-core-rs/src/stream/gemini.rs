@@ -29,6 +29,7 @@ pub(crate) struct GeminiTranslator {
     next_tool_index: usize,
     saw_tool_call: bool,
     closed_tool_slots: HashSet<usize>,
+    pub response_id: Option<String>,
     pub model_refusal: Option<Value>,
 }
 
@@ -97,6 +98,15 @@ impl GeminiTranslator {
     }
 
     pub(crate) fn translate(&mut self, event: &Map<String, Value>) -> Flow<Vec<Translated>> {
+        if self.response_id.is_none() {
+            if let Some(id) = event
+                .get("responseId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                self.response_id = Some(id.to_owned());
+            }
+        }
         if let Some(error) = event.get("error").filter(|e| !e.is_null()) {
             let err_obj = match error {
                 Value::Object(obj) => {
@@ -220,80 +230,92 @@ impl GeminiTranslator {
                 }
             }
 
-            let mut delta = Map::new();
-            if !thought_buf.is_empty() {
-                delta.insert("reasoning_content".into(), json!(thought_buf));
-            }
-            if !signature_buf.is_empty() {
-                delta.insert("thinking_signature".into(), json!(signature_buf));
-            }
-            if !text_buf.is_empty() {
-                delta.insert("content".into(), json!(text_buf));
-            }
-            if !tool_deltas.is_empty() {
-                delta.insert("tool_calls".into(), Value::Array(tool_deltas));
-            }
-
             let finish_reason = cand
                 .get("finishReason")
                 .and_then(Value::as_str)
                 .filter(|r| !r.is_empty() && *r != "FINISH_REASON_UNSPECIFIED");
 
-            if let Some(raw_finish) = finish_reason {
-                if raw_finish == "MALFORMED_FUNCTION_CALL" {
-                    return Ok(vec![Translated::Chunk(json!({
-                        "error": {
-                            "message": "Gemini returned MALFORMED_FUNCTION_CALL",
-                            "type": "server_error",
-                            "http_code": "500",
-                        }
-                    }))]);
+            if finish_reason.is_none() && usage_obj.is_none() && tool_deltas.is_empty() {
+                if !thought_buf.is_empty() {
+                    out.push(Translated::ThinkingDelta(thought_buf));
                 }
-                let mapped_finish = if is_refusal_finish_reason(raw_finish) {
-                    self.model_refusal = Some(json!({
-                        "category": py::prefix(raw_finish, 64),
-                        "explanation": cand
-                            .get("finishMessage")
-                            .and_then(Value::as_str)
-                            .map(|s| py::prefix(s.trim(), 500).to_owned())
-                            .unwrap_or_else(|| format!("Gemini finishReason={raw_finish}")),
-                    }));
-                    "content_filter"
-                } else {
-                    match raw_finish {
-                        "STOP" => {
-                            if self.saw_tool_call {
-                                "tool_calls"
-                            } else {
-                                "stop"
+                if !signature_buf.is_empty() {
+                    out.push(Translated::SignatureDelta(signature_buf));
+                }
+                if !text_buf.is_empty() {
+                    out.push(Translated::TextDelta(text_buf));
+                }
+            } else {
+                let mut delta = Map::new();
+                if !thought_buf.is_empty() {
+                    delta.insert("reasoning_content".into(), json!(thought_buf));
+                }
+                if !signature_buf.is_empty() {
+                    delta.insert("thinking_signature".into(), json!(signature_buf));
+                }
+                if !text_buf.is_empty() {
+                    delta.insert("content".into(), json!(text_buf));
+                }
+                if !tool_deltas.is_empty() {
+                    delta.insert("tool_calls".into(), Value::Array(tool_deltas));
+                }
+
+                if let Some(raw_finish) = finish_reason {
+                    if raw_finish == "MALFORMED_FUNCTION_CALL" {
+                        return Ok(vec![Translated::Chunk(json!({
+                            "error": {
+                                "message": "Gemini returned MALFORMED_FUNCTION_CALL",
+                                "type": "server_error",
+                                "http_code": "500",
                             }
-                        }
-                        "MAX_TOKENS" => "length",
-                        other => {
-                            if self.saw_tool_call {
-                                "tool_calls"
-                            } else {
-                                other
-                            }
-                        }
+                        }))]);
                     }
-                };
-                let mut choice = Map::new();
-                choice.insert("delta".into(), Value::Object(delta));
-                choice.insert("finish_reason".into(), json!(mapped_finish));
-                let mut chunk = Map::new();
-                chunk.insert("choices".into(), json!([Value::Object(choice)]));
-                if let Some(u) = usage_obj {
-                    chunk.insert("usage".into(), Value::Object(u));
+                    let mapped_finish = if is_refusal_finish_reason(raw_finish) {
+                        self.model_refusal = Some(json!({
+                            "category": py::prefix(raw_finish, 64),
+                            "explanation": cand
+                                .get("finishMessage")
+                                .and_then(Value::as_str)
+                                .map(|s| py::prefix(s.trim(), 500).to_owned())
+                                .unwrap_or_else(|| format!("Gemini finishReason={raw_finish}")),
+                        }));
+                        "content_filter"
+                    } else {
+                        match raw_finish {
+                            "STOP" => {
+                                if self.saw_tool_call {
+                                    "tool_calls"
+                                } else {
+                                    "stop"
+                                }
+                            }
+                            "MAX_TOKENS" => "length",
+                            other => {
+                                if self.saw_tool_call {
+                                    "tool_calls"
+                                } else {
+                                    other
+                                }
+                            }
+                        }
+                    };
+                    let mut choice = Map::new();
+                    choice.insert("delta".into(), Value::Object(delta));
+                    choice.insert("finish_reason".into(), json!(mapped_finish));
+                    let mut chunk = Map::new();
+                    chunk.insert("choices".into(), json!([Value::Object(choice)]));
+                    if let Some(u) = usage_obj {
+                        chunk.insert("usage".into(), Value::Object(u));
+                    }
+                    out.push(Translated::Chunk(Value::Object(chunk)));
+                } else if !delta.is_empty() || usage_obj.is_some() {
+                    let mut chunk = Map::new();
+                    chunk.insert("choices".into(), json!([{"delta": Value::Object(delta)}]));
+                    if let Some(u) = usage_obj {
+                        chunk.insert("usage".into(), Value::Object(u));
+                    }
+                    out.push(Translated::Chunk(Value::Object(chunk)));
                 }
-                out.push(Translated::Chunk(Value::Object(chunk)));
-            } else if !delta.is_empty() || usage_obj.is_some() {
-                let mut chunk = Map::new();
-                chunk.insert("choices".into(), json!([{"delta": Value::Object(delta)}]));
-                if let Some(u) = usage_obj {
-                    chunk.insert("usage".into(), Value::Object(u));
-                }
-                out.push(Translated::Chunk(Value::Object(chunk)));
             }
         } else if let Some(u) = usage_obj {
             if truthy(Some(&Value::Object(u.clone()))) {

@@ -66,7 +66,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 |---|---|
 | `tofu-agent-runtime` | `acp`, `approval`, `claude`, `codex`, `context`, `contracts`, `pool`, `process`, … |
 | `tofu-api-contracts` | `generated_api_v1`, `openapi_components`, `route_registry`, `wire` |
-| `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `network_evidence`, `page`, … |
+| `tofu-browser` | `access`, `bridge`, `content`, `content_contract`, `dispatch`, `error`, `generated_command_timeouts`, `network_evidence`, … |
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |

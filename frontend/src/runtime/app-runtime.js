@@ -6686,8 +6686,14 @@ function _renderToolRepairedBadge(round) {
 
 function _toolRejectionDescriptor(round) {
   const meta = (round && Array.isArray(round.results) ? round.results : [])[0] || {};
-  return (round && (round.rejection || round._rejected))
+  const raw = (round && (round.rejection || round._rejected))
     || meta.rejection || meta.rejected || meta._rejected || {};
+  if (!raw || typeof raw !== "object") return {};
+  const kind = String(raw.kind || "");
+  if (kind === "refused_before_entry" || kind === "tool_rejected") {
+    return Object.assign({}, raw, { kind: "" });
+  }
+  return raw;
 }
 
 /* A rejected call never ran, so its ARGUMENTS are the only record of what the

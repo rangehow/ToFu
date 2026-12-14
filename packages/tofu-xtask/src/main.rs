@@ -147,6 +147,11 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         root,
         policy_and_abi::CHECKPOINT_STORAGE_ABI_CONTRACT,
     )?)?;
+    let (browser_timeouts_rs, browser_timeouts_js) =
+        policy_and_abi::render_browser_command_timeouts(&read(
+            root,
+            policy_and_abi::BROWSER_COMMAND_TIMEOUTS_CONTRACT,
+        )?)?;
 
     let mut outputs = vec![
         // API v1
@@ -310,6 +315,14 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             policy_and_abi::CHECKPOINT_STORAGE_ABI_RS_OUTPUT,
             checkpoint_storage_abi,
         ),
+        Output::borrowed(
+            policy_and_abi::BROWSER_COMMAND_TIMEOUTS_RS_OUTPUT,
+            browser_timeouts_rs,
+        ),
+        Output::borrowed(
+            policy_and_abi::BROWSER_COMMAND_TIMEOUTS_JS_OUTPUT,
+            browser_timeouts_js,
+        ),
     ];
     let rustfmt_paths = [
         api_v1::RUST_OUTPUT,
@@ -319,6 +332,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
         project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
         storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
+        policy_and_abi::BROWSER_COMMAND_TIMEOUTS_RS_OUTPUT,
     ];
     let (fmt_res, ir_res, wire_res) = std::thread::scope(|scope| {
         let fmt_handle =

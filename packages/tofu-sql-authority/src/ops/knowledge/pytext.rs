@@ -132,6 +132,10 @@ const CASEFOLD_SPECIAL: &[(char, &str)] = &[
 ];
 
 fn casefold_char(character: char, out: &mut String) {
+    if character.is_ascii() {
+        out.push(character.to_ascii_lowercase());
+        return;
+    }
     let code = character as u32;
     // Case folding maps Cherokee to its uppercase letters, unlike lower().
     if (0x13A0..=0x13F5).contains(&code) {
@@ -155,6 +159,9 @@ fn casefold_char(character: char, out: &mut String) {
 
 /// Python `str.casefold()` (full case folding, per character).
 pub fn casefold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         casefold_char(character, &mut out);
@@ -164,7 +171,10 @@ pub fn casefold(text: &str) -> String {
 
 /// Python `str.isspace()` for one character.
 pub fn is_space(character: char) -> bool {
-    character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
+    if character.is_ascii() {
+        return matches!(character, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1f');
+    }
+    character.is_whitespace()
 }
 
 /// Python `str.split()` with no separator.

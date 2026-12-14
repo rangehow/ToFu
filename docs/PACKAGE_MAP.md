@@ -68,7 +68,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
-| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `ctl`, `desktop_launcher`, … |
+| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `conv`, `ctl`, … |
 | `tofu-compaction` | `anchor`, `common`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, `manual`, … |
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `continuation_policy`, `conversation_dispatch`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |

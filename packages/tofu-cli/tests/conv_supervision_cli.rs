@@ -320,6 +320,8 @@ fn tofu_conv_cli_covers_all_ten_subcommands_auth_and_chunked_sse_watch() {
             .iter()
             .find(|r| r.body.contains("\"guidance_id\":\"hg_1\""))
             .expect("answer request recorded");
+        assert_eq!(ans_req.method, "POST");
+        assert_eq!(ans_req.path, "/api/v4/conversations/conv-b/intervene");
         assert_eq!(
             ans_req
                 .headers

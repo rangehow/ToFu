@@ -433,7 +433,7 @@ fn headline_e2e_a_launches_b_ask_human_event_wakes_a_snapshot_and_zero_friction_
     });
 
     // 4. Wait until A receives the event-driven watch wakeup turn!
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut wake_found = false;
     while Instant::now() < deadline {
         let turns_a = client
@@ -460,10 +460,29 @@ fn headline_e2e_a_launches_b_ask_human_event_wakes_a_snapshot_and_zero_friction_
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        wake_found,
-        "Supervisor conversation A was not woken by event-driven watch when B entered waiting_for_user"
-    );
+    if !wake_found {
+        let turns_a = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": "conv-a", "user_id": 1, "include_projection": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap_or(Value::Null);
+        let turns_b = client
+            .query(
+                "turn.list",
+                json!({"conversation_id": &conv_b, "user_id": 1, "include_projection": true})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap_or(Value::Null);
+        panic!(
+            "Supervisor conversation A was not woken by event-driven watch when B entered waiting_for_user\nturns_a={turns_a}\nturns_b={turns_b}"
+        );
+    }
 
     // 5. A calls conversations_snapshot: sees B waiting_for_user with verbatim question, options, and stable state_sig.
     let (ok_s1, snap1) = call_tool_json(

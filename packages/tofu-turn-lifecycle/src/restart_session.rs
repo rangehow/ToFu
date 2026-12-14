@@ -170,7 +170,6 @@ pub fn merge_restart_candidates(named: &[Value]) -> Vec<Value> {
     order.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn restart_result_row(
     owner: &Value,
     conversation_id: &str,
@@ -527,7 +526,6 @@ pub fn validate_window_cursor(arguments: &Value) -> Result<(String, Option<i64>)
     Ok((lane, before))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn session_control_command_id(
     owner: i64,
     coord_id: &str,

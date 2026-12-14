@@ -208,7 +208,6 @@ pub fn role_step_start(node: &Value) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn role_step_complete(
     node_id: &Value,
     role: &str,
@@ -414,7 +413,6 @@ pub fn execution_start_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn execution_finish_plan(
     terminal_wire: &Value,
     agents_run: i64,
@@ -956,7 +954,6 @@ impl TextRoleChain {
 }
 
 /// Build the bounded role trace with a stable timestamp for cursor replay.
-#[allow(clippy::too_many_arguments)]
 pub fn text_role_trace(
     node: &Value,
     brief: &str,
@@ -1911,7 +1908,6 @@ pub fn human_gate_build_request(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn human_gate_resolve(
     node_id: &Value,
     label: &str,

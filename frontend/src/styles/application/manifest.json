@@ -51,8 +51,7 @@
     },
     {
       "path": "02-composer-geometry.css",
-      "responsibility": "composer geometry",
-      "legacyTokenSha256": "58c9ef61debd41d24537ef4fed64c15dd1ca702ac27b6c30433852bea8ca34de"
+      "responsibility": "composer geometry"
     },
     {
       "path": "02-composer-field.css",
@@ -238,13 +237,11 @@
     },
     {
       "path": "10-light-activity.css",
-      "responsibility": "Light search, toolbar and project activity",
-      "legacyTokenSha256": "e5e2f76e67212f9802c416f1936dd178a7b4decd204fa8c86183b2710b5fa734"
+      "responsibility": "Light search, toolbar and project activity"
     },
     {
       "path": "10-light-tool-receipts.css",
-      "responsibility": "Light approvals and command receipts",
-      "legacyTokenSha256": "c9724eaabfe789d631a04e9a7158b16e1949e7b518c111030052419e289c646e"
+      "responsibility": "Light approvals and command receipts"
     },
     {
       "path": "10-light-chrome.css",
@@ -277,8 +274,7 @@
     },
     {
       "path": "14-agent-role-evidence.css",
-      "responsibility": "Planner, critic and autopilot evidence in shared conversation turns",
-      "legacyTokenSha256": "8274997f69970653cdc712bc56ca2bbc79b4efd1f665fa51e3de76b4511bbf10"
+      "responsibility": "Planner, critic and autopilot evidence in shared conversation turns"
     },
     {
       "path": "14-toasts.css",
@@ -379,7 +375,6 @@
     {
       "path": "09-slide-editor.css",
       "responsibility": "Lazy slide editor overlay",
-      "legacyTokenSha256": "84b3740a570641aa56bb7b89f32bbc5a058dd7583303d4ff558210116d6d01eb",
       "featureEntry": "frontend/src/features/slides.ts"
     },
     {
@@ -760,7 +755,6 @@
     {
       "path": "02-image-toolbar.css",
       "responsibility": "image toolbar",
-      "legacyTokenSha256": "de83a52c80d4f9f28ede8fb7792b3199bec17f79f359f3d23874a1229a77d972",
       "featureEntry": "frontend/src/features/image.ts"
     },
     {
@@ -771,13 +765,11 @@
     {
       "path": "02-image-results.css",
       "responsibility": "image results",
-      "legacyTokenSha256": "23d87e9f975e213b3c6c50a649fa95c9aae401b4e09a41fad1ed7a624c576051",
       "featureEntry": "frontend/src/features/image.ts"
     },
     {
       "path": "02-image-batch.css",
       "responsibility": "image batch",
-      "legacyTokenSha256": "9b21748ce9b8194bb24af81a58d9f812cc36f9629b5f93bd72c139ea2130331c",
       "featureEntry": "frontend/src/features/image.ts"
     },
     {

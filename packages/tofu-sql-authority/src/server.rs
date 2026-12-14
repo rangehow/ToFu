@@ -244,9 +244,7 @@ fn process_metrics() -> Value {
     json!({"rss_bytes": rss, "open_fds_or_handles": handles, "threads": threads})
 }
 
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len() && left.iter().zip(right).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-}
+use tofu_bytes_util::constant_time_eq as constant_time_equal;
 
 fn failure_response(request_id: &str, mut error: StorageError) -> Value {
     if error.operation_id.is_empty() {

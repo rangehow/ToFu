@@ -11,7 +11,6 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
-    process::Command,
     sync::Arc,
     time::Duration,
 };
@@ -20,6 +19,7 @@ use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
+use tofu_knowledge_studio::zip_util::ZipReader;
 use tofu_oauth::opencode::find_cli;
 use tokio::{io::AsyncWriteExt, time::Instant};
 
@@ -348,33 +348,27 @@ fn copy_executable_tar(payload: &Path, staged: &mut NamedTempFile) -> InstallRes
 }
 
 fn copy_executable_zip(payload: &Path, staged: &mut NamedTempFile) -> InstallResult<()> {
-    // macOS ships `unzip`; keep extraction in-process on Linux tarballs and
-    // use the system tool only for the vendor's zip assets.
-    let listing = Command::new("unzip")
-        .args(["-Z1", payload.to_str().ok_or("install_failed")?])
-        .output()
-        .map_err(|_| "install_failed")?;
-    if !listing.status.success() {
+    // Extract in-process with the pure-Rust ZIP reader so tofu-server never
+    // spawns an external `unzip` subprocess (enforced by server_binary).
+    let file = File::open(payload).map_err(|_| "archive_invalid")?;
+    let mut archive = ZipReader::open(file, None, None).map_err(|_| "archive_invalid")?;
+    let mut matching_indices = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_dir() && is_binary_member(entry.name.as_bytes()))
+        .map(|(idx, _)| idx);
+    let idx = matching_indices.next().ok_or("archive_invalid")?;
+    if matching_indices.next().is_some() {
         return Err("archive_invalid");
     }
-    let text = String::from_utf8_lossy(&listing.stdout);
-    let mut members = text
-        .lines()
-        .filter(|name| is_binary_member(name.as_bytes()));
-    let member = members.next().ok_or("archive_invalid")?;
-    if members.next().is_some() {
+    let extracted = archive
+        .read_entry_bytes(idx, None)
+        .map_err(|_| "archive_invalid")?;
+    if extracted.is_empty() {
         return Err("archive_invalid");
     }
-    let extracted = Command::new("unzip")
-        .args(["-p", payload.to_str().ok_or("install_failed")?, member])
-        .output()
-        .map_err(|_| "install_failed")?;
-    if !extracted.status.success() || extracted.stdout.is_empty() {
-        return Err("archive_invalid");
-    }
-    staged
-        .write_all(&extracted.stdout)
-        .map_err(|_| "install_failed")
+    staged.write_all(&extracted).map_err(|_| "install_failed")
 }
 
 #[cfg(test)]
@@ -456,6 +450,88 @@ mod tests {
             Preparation::Ready(staging) => {
                 publish(&payload, &staging, true).unwrap();
                 assert_eq!(fs::read(&staging.target).unwrap(), b"fake-opencode-binary");
+            }
+            Preparation::Existing(_) => panic!("expected ready staging"),
+        }
+    }
+
+    #[test]
+    fn zip_publish_extracts_single_binary_in_process() {
+        let root = tempfile::tempdir().unwrap();
+        let payload = root.path().join("payload.zip");
+        // Build a minimal stored-entry ZIP archive containing `opencode`.
+        let data = b"fake-opencode-zip-binary";
+        let name = b"opencode";
+        let crc = {
+            let mut c = 0xffff_ffffu32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        (c >> 1) ^ 0xedb8_8320
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        };
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // stored
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+        // EOCD
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(&payload, &zip).unwrap();
+
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        match prepare_at(root.path(), &bin, || None).unwrap() {
+            Preparation::Ready(staging) => {
+                publish(&payload, &staging, false).unwrap();
+                assert_eq!(
+                    fs::read(&staging.target).unwrap(),
+                    b"fake-opencode-zip-binary"
+                );
             }
             Preparation::Existing(_) => panic!("expected ready staging"),
         }

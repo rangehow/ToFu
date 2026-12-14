@@ -214,11 +214,21 @@ impl WorkingView {
         turn_id: &str,
         content: &str,
     ) -> Option<Value> {
+        // Synthesized system prompts (e.g., interactive web presentation guide)
+        // and transient `is_meta` annotations (e.g., `<tool_catalog_delta>`)
+        // are regenerated fresh on each turn and are not part of the persisted
+        // plain-text continuation history.
+        let plain_messages: Vec<&Message> = messages
+            .iter()
+            .map(std::sync::Arc::as_ref)
+            .filter(|message| message.role != Role::System && !message.is_meta)
+            .collect();
         if !(compacted || self.inherited)
             || model != self.model
             || content.is_empty()
-            || !messages.iter().all(|message| plain_message(message))
-            || messages
+            || plain_messages.is_empty()
+            || !plain_messages.iter().all(|message| plain_message(message))
+            || plain_messages
                 .last()
                 .is_none_or(|message| message.role != Role::Assistant || message.content != content)
         {
@@ -228,7 +238,7 @@ impl WorkingView {
             "content": content,
             "projection": {
                 "publisher": PUBLISHER, "model": model, "historyProof": self.proof,
-                "messages": messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
+                "messages": plain_messages.iter().map(|m| message_json(m)).collect::<Vec<_>>(),
                 "turns": [[turn_id, "0".repeat(64)]],
             },
         });

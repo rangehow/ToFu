@@ -572,7 +572,6 @@ pub fn validate_codex_account_proof(
 }
 
 /// Build Codex outbound request headers (strips case-insensitive Authorization / ChatGPT-Account-Id).
-#[allow(clippy::too_many_arguments)]
 pub fn build_codex_headers(
     existing_headers: &Map<String, Value>,
     model: &str,

@@ -2038,7 +2038,6 @@ pub fn lv_missing_evidence(
     reasons.join("; ")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn lv_record_batch_summary(
     chosen: &[String],
     recorded_tests: &[String],

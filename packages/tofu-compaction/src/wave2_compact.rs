@@ -61,7 +61,6 @@ fn format_py_round0(v: f64) -> String {
 // ---------------------------------------------------------------------------
 
 /// Initialize Layer-2 compaction context, deferring if an execution batch is open.
-#[allow(clippy::too_many_arguments)]
 pub fn compact_init_context(
     messages: &[Value],
     conv_id: &str,

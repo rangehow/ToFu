@@ -48,7 +48,7 @@ authority.
 
 | Concern | Authority |
 |---|---|
-| Node identity, pairing, confirmation, credentials | `packages/tofu-front-rs/host/src/routes/devices.rs`, `contracts/desktop_node_registry_v1.schema.json` |
+| Node identity, pairing, confirmation, credentials | `packages/tofu-front-rs/host/src/routes/devices/`, `contracts/desktop_node_registry_v1.schema.json` |
 | Node communication, command journal, at-most-once side effects, protocol negotiation | `packages/tofu-front-rs/host/src/desktop_domain/`, `packages/tofu-node/`, `contracts/desktop_bridge_v3.schema.json`, `contracts/desktop_node_v1.schema.json` |
 | Native Rust node auto-discovery (7-dimension manifest & delta) | `packages/tofu-node/src/inventory/{mod,hardware,runtime,network,resources}.rs` |
 | Model registration, credentials, candidate routing, connection `location` | `packages/tofu-model-routing/`, `contracts/model_routing_v2.schema.json` |
@@ -2026,7 +2026,7 @@ retirement, silent timeouts) without halting delegated work.
 - **Per-project & global Resource Charter**: persisted in `resource_charter.v1`
   via `GET/PUT /api/v4/resources/charter` (and cooldown reset via
   `POST /api/v4/resources/supply/reset-health`) in
-  `packages/tofu-front-rs/host/src/routes/resources_hub.rs`. Project charters
+  `packages/tofu-front-rs/host/src/routes/resources_hub/`. Project charters
   inherit the owner's global charter unless explicitly overridden.
 - **Role-wide awareness without breaking KV prompt cache**: added read-only
   `resource_brief` (`packages/tofu-core-rs/src/engine/tools/resource_brief.rs`)
@@ -2070,7 +2070,7 @@ zero-setup workflows, and custom resources lacked real authenticated quota
 probes, concurrent health sweeps, or zero-config local discovery.
 
 **Decision.**
-- **Pure-Rust native cloud-drive protocol engine (`packages/tofu-resource-fabric/src/cloud_drive.rs`)**:
+- **Pure-Rust native cloud-drive protocol engine (`packages/tofu-resource-fabric/src/cloud_drive/mod.rs`)**:
   implements 9 native remote drivers under `#![forbid(unsafe_code)]` with zero
   extra crate dependencies (`BaiduPan` Open API + `BDUSS` web mode, `QuarkPan`,
   `AliyunDrive`, `Pan123` with `clientID:clientSecret` token exchange, `Alist`
@@ -2080,7 +2080,7 @@ probes, concurrent health sweeps, or zero-config local discovery.
   `stat`, `read`, `write`, and `mkdir` over an abstract `CloudHttpTransport`
   reused identically by both HTTP routes (`ResourceNetwork`) and resident
   `tofu-mcp` (`NetworkClient`), obeying `docs/NETWORK.md` proxy/TLS authority.
-- **6-pillar Resource Hub & live subsystem aggregation (`packages/tofu-resource-fabric/src/hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub_cloud.rs`)**:
+- **6-pillar Resource Hub & live subsystem aggregation (`packages/tofu-resource-fabric/src/hub.rs`, `packages/tofu-front-rs/host/src/routes/resources_hub/`, `packages/tofu-front-rs/host/src/routes/resources_hub_cloud.rs`)**:
   expanded `HubCategory` to `nodes`, `compute`, `storage`, `knowledge`,
   `network`, and `subscriptions`; added 29 curated domestic + global templates
   with inline setup guides and console links; aggregated Tofu Knowledge Base

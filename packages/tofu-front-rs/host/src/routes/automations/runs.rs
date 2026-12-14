@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_definition_runs(
     routes: &NativeRoutes,
     definition_id: &str,
@@ -173,7 +172,6 @@ pub(super) async fn handle_run(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_run_cancel(
     routes: &NativeRoutes,
     entity_id: &str,
@@ -433,7 +431,6 @@ pub(super) fn validate_builtin_action_args(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_run_start(
     routes: &NativeRoutes,
     entity_id: &str,
@@ -791,7 +788,6 @@ pub(super) async fn handle_run_start(
     AutoErr::conflict("Automation occurrence conflict").into_response(method, path, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_run_approve(
     routes: &NativeRoutes,
     entity_id: &str,

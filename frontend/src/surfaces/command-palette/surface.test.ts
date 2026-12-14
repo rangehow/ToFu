@@ -74,4 +74,28 @@ describe('command-palette surface', () => {
     input2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     expect(calls[1]).toEqual(['selectThinkingDepth', 'high']);
   });
+
+  it('cycles category tabs via Tab and exposes Files Changed Review Drawer action', () => {
+    const calls: Array<[string, ...unknown[]]> = [];
+    openCommandPalette({
+      lang: () => 'en',
+      invokeAction: (name, ...args) => calls.push([name, ...args]),
+    });
+
+    const input = document.getElementById('commandPaletteInput') as HTMLInputElement;
+    const tabs = document.querySelectorAll<HTMLButtonElement>('.cp-tab');
+    expect(tabs.length).toBeGreaterThanOrEqual(3);
+    expect(tabs[0]?.getAttribute('aria-selected')).toBe('true');
+
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    expect(tabs[1]?.getAttribute('aria-selected')).toBe('true');
+
+    // Switch back to All and search for Files Changed Review Drawer
+    tabs[0]?.click();
+    input.value = 'Review Drawer';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(document.querySelector('.cp-match')?.textContent).toBe('Review Drawer');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(calls).toEqual([['openDiffReviewDrawer']]);
+  });
 });

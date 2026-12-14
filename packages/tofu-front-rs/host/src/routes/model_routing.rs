@@ -720,7 +720,6 @@ async fn handle_get_provider(
 
 // ── Bounded conversation diagnostic read ──────────────────────────────
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_conversation_diagnostic(
     routes: &NativeRoutes,
     method: &Method,

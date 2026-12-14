@@ -1,7 +1,7 @@
 /** Demand-only coordinator workspace. Normal conversations remain the canvas;
  * this dialog owns read demand and view state, never execution or transcript state.
  */
-import type { CoordinationCanvasState } from './project-coordination-canvas';
+import type { CoordinationCanvasElement, CoordinationCanvasState } from './project-coordination-canvas';
 import { createButton, createDialog, createAlert, createDisclosureSummary, createTabs } from '../ui';
 import '../styles/application/33-project-coordination.css';
 import { coordinationText as text, coordinationTaskDigest, createCoordinationBoard, projectCoordinationWorkGroups } from './project-coordination-board';
@@ -303,6 +303,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
         budgetView?.update(budget); restore(); return;
       }
       if (nextOverview !== overviewSignature) {
+        const existingCanvas = overviewContent.querySelector<CoordinationCanvasElement>('.coordination-canvas');
         overviewSignature = nextOverview; overviewContent.replaceChildren();
         const filters = document.createElement('div'); filters.className = 'coordination-work-filters'; filters.setAttribute('role', 'group');
         filters.setAttribute('aria-label', t('projectCoordination.filterLabel'));
@@ -321,7 +322,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
         if (!board) overviewContent.append(createAlert({ variant: 'warning', title: t('projectCoordination.boardUnavailable'),
           body: t('projectCoordination.boardUnavailableBody') }).el);
         overviewContent.append(createCoordinationBoard(groups, navigate, options,
-          { viewState: graphState, tasksOnly: true, filter, inspect, heading: false }));
+          { viewState: graphState, tasksOnly: true, filter, inspect, heading: false, reuseCanvas: existingCanvas }));
         if (filter === 'completed' && assignmentPage?.olderCursor) overviewContent.append(createButton({ label: t('projectCoordination.completedMore'), size: 'sm', onClick: () => {
           if (loading) return; historyCursor = assignmentPage!.olderCursor!; graphState.workPage = 0; void load();
         } }));

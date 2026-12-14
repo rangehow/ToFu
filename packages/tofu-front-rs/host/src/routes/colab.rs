@@ -190,7 +190,6 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
         || (method == Method::DELETE && path == COLLECTION)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -354,7 +353,6 @@ fn direct_request_id() -> Result<String, &'static str> {
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve(
     routes: &NativeRoutes,
     method: &Method,

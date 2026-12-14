@@ -351,7 +351,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         || (*method == Method::DELETE && path == COLLECTION)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -375,7 +374,6 @@ pub(crate) async fn handle(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve(
     routes: &NativeRoutes,
     method: &Method,

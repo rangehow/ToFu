@@ -517,7 +517,6 @@ pub fn insert_annotations(output: &str, annotations: &[String]) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn finalize_network_output(
     mode: &str,
     route_id: &str,

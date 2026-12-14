@@ -34,6 +34,75 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     truncate_chars_str(s, max_chars).to_owned()
 }
 
+/// Constant-time byte-slice comparison (timing-safe for tokens, HMACs, CSRF
+/// state, and digests; avoids early exit on both content and length mismatch).
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    let max_len = left.len().max(right.len());
+    for i in 0..max_len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Format an `f64` matching CPython's `repr(float)` / `json.dumps` rules:
+/// shortest round-trip decimal digits, fixed notation for decimal exponents in
+/// `[-4, 16)`, and scientific `d[.ddd]e±XX` (two-digit zero-padded exponent)
+/// outside that range. Non-finite values yield `"nan"`, `"inf"`, or `"-inf"`.
+pub fn python_float_repr(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_positive() {
+            "inf"
+        } else {
+            "-inf"
+        }
+        .to_owned();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0"
+        } else {
+            "0.0"
+        }
+        .to_owned();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let sci = format!("{:e}", value.abs());
+    let (mantissa, exp_str) = sci
+        .split_once('e')
+        .expect("{:e} always carries an exponent");
+    let exponent: i32 = exp_str.parse().expect("{:e} exponent is an integer");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if (-4..16).contains(&exponent) {
+        let point = exponent + 1;
+        let body = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat((-point) as usize))
+        } else if (point as usize) >= digits.len() {
+            format!("{digits}{}.0", "0".repeat((point as usize) - digits.len()))
+        } else {
+            format!(
+                "{}.{}",
+                &digits[..point as usize],
+                &digits[point as usize..]
+            )
+        };
+        format!("{sign}{body}")
+    } else {
+        let mantissa_out = if digits.len() > 1 {
+            format!("{}.{}", &digits[..1], &digits[1..])
+        } else {
+            digits
+        };
+        let exp_sign = if exponent < 0 { '-' } else { '+' };
+        format!("{sign}{mantissa_out}e{exp_sign}{:02}", exponent.abs())
+    }
+}
+
 /// ZIP record signatures and little-endian field readers shared by the
 /// deterministic writer and the streaming reader.
 pub mod zip {
@@ -191,5 +260,44 @@ mod tests {
         assert_eq!(truncate_chars_str(decomposed, 1), "e");
         assert_eq!(truncate_chars_str(decomposed, 2), "e\u{0301}");
         assert_eq!(truncate_chars(decomposed, 3), decomposed);
+    }
+
+    #[test]
+    fn constant_time_eq_distinguishes_length_and_single_bit_differences() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abc"));
+
+        let base = b"0123456789abcdef";
+        for pos in 0..base.len() {
+            for bit in 0..8 {
+                let mut mutated = *base;
+                mutated[pos] ^= 1 << bit;
+                assert!(
+                    !constant_time_eq(base, &mutated),
+                    "bit flip at byte {pos} bit {bit} must not compare equal"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn python_float_repr_matches_cpython_boundary_cases() {
+        assert_eq!(python_float_repr(0.0), "0.0");
+        assert_eq!(python_float_repr(-0.0), "-0.0");
+        assert_eq!(python_float_repr(1.0), "1.0");
+        assert_eq!(python_float_repr(-42.0), "-42.0");
+        assert_eq!(python_float_repr(0.1), "0.1");
+        assert_eq!(python_float_repr(0.0001), "0.0001");
+        assert_eq!(python_float_repr(1e-5), "1e-05");
+        assert_eq!(python_float_repr(-1.25e-5), "-1.25e-05");
+        assert_eq!(python_float_repr(1e15), "1000000000000000.0");
+        assert_eq!(python_float_repr(1e16), "1e+16");
+        assert_eq!(python_float_repr(-1.5e20), "-1.5e+20");
+        assert_eq!(python_float_repr(f64::NAN), "nan");
+        assert_eq!(python_float_repr(f64::INFINITY), "inf");
+        assert_eq!(python_float_repr(f64::NEG_INFINITY), "-inf");
     }
 }

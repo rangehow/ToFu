@@ -10,16 +10,7 @@ pub(in crate::engine) fn now_unix_ms() -> u64 {
 }
 
 /// Constant-time byte-slice comparison for bearer token verification.
-pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = left.len() ^ right.len();
-    let max_len = left.len().max(right.len());
-    for i in 0..max_len {
-        let a = left.get(i).copied().unwrap_or(0);
-        let b = right.get(i).copied().unwrap_or(0);
-        diff |= usize::from(a ^ b);
-    }
-    std::hint::black_box(diff) == 0
-}
+pub use tofu_bytes_util::constant_time_eq;
 
 pub(super) fn generate_bearer_token() -> io::Result<String> {
     let mut bytes = [0u8; 32];

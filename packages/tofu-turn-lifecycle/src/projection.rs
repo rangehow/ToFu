@@ -871,7 +871,6 @@ pub fn value_to_py_str(v: &Value) -> String {
 
 /// Pure base fold for `_task_projection` (everything except Python-only callbacks
 /// `compact_tool_rounds_for_frame_budget` / `public_todo_state` / `cost` / `timeline` / `trace` / `stable_segments`).
-#[allow(clippy::too_many_arguments)]
 pub fn task_projection_base_pure(
     task: &Value,
     previous: &Value,
@@ -1268,7 +1267,6 @@ pub fn format_later_turn_closure(rows: &[Value]) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn settlement_fallback_error(
     cause: &str,
     finish: &str,
@@ -1310,7 +1308,6 @@ pub fn settlement_fallback_error(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_settlement_payload(
     status: &str,
     outcome: &str,

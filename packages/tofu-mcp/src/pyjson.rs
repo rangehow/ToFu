@@ -76,44 +76,7 @@ fn write_escaped(out: &mut String, text: &str, ascii: bool) {
 }
 
 /// `repr(float)`: shortest round-trip digits, scientific below 1e-4 or from 1e16.
-pub fn float_repr(value: f64) -> String {
-    if value == 0.0 {
-        return if value.is_sign_negative() {
-            "-0.0".into()
-        } else {
-            "0.0".into()
-        };
-    }
-    let sci = format!("{value:e}");
-    let (mantissa, exponent) = sci.split_once('e').expect("{:e} always has an exponent");
-    let exponent: i32 = exponent.parse().expect("integer exponent");
-    let negative = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
-    let sign = if negative { "-" } else { "" };
-    if (-4..16).contains(&exponent) {
-        let point = exponent + 1;
-        let body = if point <= 0 {
-            format!("0.{}{}", "0".repeat((-point) as usize), digits)
-        } else if point as usize >= digits.len() {
-            format!("{}{}.0", digits, "0".repeat(point as usize - digits.len()))
-        } else {
-            format!(
-                "{}.{}",
-                &digits[..point as usize],
-                &digits[point as usize..]
-            )
-        };
-        format!("{sign}{body}")
-    } else {
-        let tail = if digits.len() > 1 {
-            format!(".{}", &digits[1..])
-        } else {
-            String::new()
-        };
-        let esign = if exponent < 0 { '-' } else { '+' };
-        format!("{sign}{}{tail}e{esign}{:02}", &digits[..1], exponent.abs())
-    }
-}
+pub use tofu_bytes_util::python_float_repr as float_repr;
 
 fn write_number(out: &mut String, number: &serde_json::Number) {
     if let Some(float) = number.as_f64().filter(|_| number.is_f64()) {

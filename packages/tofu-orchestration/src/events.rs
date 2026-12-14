@@ -541,7 +541,6 @@ pub fn py_round_2(value: f64) -> f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_trace_entry(
     seq: i64,
     node: &Value,

@@ -955,7 +955,6 @@ pub fn filter_hub_items(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn preset(
     id: &str,
     category: HubCategory,

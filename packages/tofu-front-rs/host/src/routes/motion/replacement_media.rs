@@ -36,7 +36,6 @@ pub async fn resolve_replacement_media(
 /// Aspect-aware replacement media resolver: derives Pexels orientation (`landscape`,
 /// `portrait`, `square`) from the film's frame dimensions and prefers owner-scoped
 /// `video_gen` (`media_providers::generate_video_owned`) over legacy `TOFU_T2V_*` env vars.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_replacement_media_for_aspect(
     routes: Option<&NativeRoutes>,
     owner: i64,

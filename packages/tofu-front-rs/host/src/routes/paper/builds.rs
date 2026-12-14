@@ -25,7 +25,6 @@ fn paper_build_cache_entry_exists(
             .exists()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_build_viewers(
     routes: &NativeRoutes,
     document_id: &str,
@@ -245,7 +244,6 @@ pub(super) fn parse_single_byte_range(header_val: &str, total_size: usize) -> Pa
     ParsedByteRange::Satisfiable(start, end_exclusive)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_build_artifact(
     routes: &NativeRoutes,
     document_id: &str,
@@ -683,7 +681,6 @@ async fn release_retained_build_lease(
     let _ = routes.command("paper.artifact.lease", rel, Some(cid)).await;
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn read_retained_artifact_bytes(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -862,7 +859,6 @@ async fn open_retained_build_lease(
     LeaseOpenOutcome::Opened(receipt, lease_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_build_location(
     routes: &NativeRoutes,
     document_id: &str,
@@ -1024,7 +1020,6 @@ pub(super) async fn handle_build_location(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_build_location_inverse(
     routes: &NativeRoutes,
     document_id: &str,

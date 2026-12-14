@@ -302,7 +302,6 @@ pub(super) async fn handle_list_memories(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_get_memory(
     routes: &NativeRoutes,
     method: &Method,
@@ -785,7 +784,6 @@ pub(super) fn persist_new_memory_file(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_create_memory(
     routes: &NativeRoutes,
     method: &Method,
@@ -923,7 +921,6 @@ pub(super) async fn handle_create_memory(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_update_memory(
     routes: &NativeRoutes,
     method: &Method,
@@ -1194,7 +1191,6 @@ pub(super) async fn handle_delete_memory(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_toggle_memory(
     routes: &NativeRoutes,
     method: &Method,
@@ -1373,7 +1369,6 @@ pub(super) async fn handle_toggle_memory(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_merge_memories(
     routes: &NativeRoutes,
     method: &Method,
@@ -1702,7 +1697,6 @@ pub(super) async fn handle_merge_memories(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_clear_memories(
     routes: &NativeRoutes,
     method: &Method,

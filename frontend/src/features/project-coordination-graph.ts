@@ -27,6 +27,9 @@ export interface CoordinationGraphNode {
   revoked?: boolean;
   delivered?: boolean;
   dependencyUnknown?: boolean;
+  /** Optional real telemetry duration/start timestamp when recorded on the row. */
+  elapsedMs?: number;
+  startedAt?: number;
 
   reference?: CoordinationReference;
 }
@@ -129,9 +132,30 @@ export function projectCoordinationGraph(
       visible.push(item);
       const references = dependencyReferences(item);
       const delivered = item.canonicalDelivery === true && item.delivery?.status === 'delivered';
+      const execResult = item.execution?.result;
+      const rawElapsedMs = typeof execResult?.elapsedMs === 'number'
+        ? execResult.elapsedMs
+        : typeof execResult?.elapsed_ms === 'number'
+          ? execResult.elapsed_ms
+          : typeof execResult?.durationMs === 'number'
+            ? execResult.durationMs
+            : typeof execResult?.duration_ms === 'number'
+              ? execResult.duration_ms
+              : typeof execResult?.elapsed === 'number'
+                ? execResult.elapsed * 1000
+                : undefined;
+      const rawStartedAt = typeof execResult?.startedAt === 'number'
+        ? execResult.startedAt
+        : typeof execResult?.started_at === 'number'
+          ? execResult.started_at
+          : undefined;
       nodes.set(assignmentKey(item.assignmentId), {
         id: assignmentKey(item.assignmentId), kind: 'task', title: cleanTitle(item.request.brief || item.assignmentId, 240),
         conversationId: item.request.recipientId || undefined, status: assignmentStatus(item), revoked: item.revoked,
+        ...(typeof rawElapsedMs === 'number' && Number.isFinite(rawElapsedMs) && rawElapsedMs >= 0
+          ? { elapsedMs: rawElapsedMs } : {}),
+        ...(typeof rawStartedAt === 'number' && Number.isFinite(rawStartedAt) && rawStartedAt > 0
+          ? { startedAt: rawStartedAt } : {}),
 
         reference: { conversationId: item.request.recipientId, assignmentId: item.assignmentId,
           grantRevision: item.grantRevision, resultRevision: item.execution?.resultRevision },

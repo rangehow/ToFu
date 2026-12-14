@@ -827,7 +827,7 @@
       }
     },
     "ownerDelegationProvenance": {
-      "description": "Who made an owner decision (packages/tofu-front-rs/host/src/routes/router.rs). human-ui comes only from the owner's same-origin browser request; authenticated-request is any other authenticated owner request (revocation only).",
+      "description": "Who made an owner decision (packages/tofu-front-rs/host/src/routes/router/mod.rs). human-ui comes only from the owner's same-origin browser request; authenticated-request is any other authenticated owner request (revocation only).",
       "type": "object",
       "additionalProperties": false,
       "required": ["kind"],
@@ -868,7 +868,7 @@
         "coverage": {"enum": ["full", "enumerated"],
                      "description": "full: every scope the delegation can cover, including one added later; the standing delegation is full. enumerated: a legacy stored grant that listed exactly those scopes; it no longer narrows the standing delegation."},
         "scopes": {"type": "array", "items": {"enum": ["restart", "conversation_control", "owner_settings", "project_lifecycle", "project_repair", "scheduler", "lead_authority"]},
-                   "description": "The scopes this grant covers now (packages/tofu-front-rs/host/src/routes/router.rs): restart, conversation_control (Continue, checkpoint resume and Stop of an exact Attempt), owner_settings (reversible owner settings, R11), project_lifecycle (creating and configuring projects, R12), project_repair (one repair conversation in a project whose Project Router cannot run), scheduler (pause or resume an owner, service or system scheduled task) and lead_authority (a lead's Turn without an owner message of its own dispatches and controls Workers, owner decision 2026-11-18)."},
+                   "description": "The scopes this grant covers now (packages/tofu-front-rs/host/src/routes/router/mod.rs): restart, conversation_control (Continue, checkpoint resume and Stop of an exact Attempt), owner_settings (reversible owner settings, R11), project_lifecycle (creating and configuring projects, R12), project_repair (one repair conversation in a project whose Project Router cannot run), scheduler (pause or resume an owner, service or system scheduled task) and lead_authority (a lead's Turn without an owner message of its own dispatches and controls Workers, owner decision 2026-11-18)."},
         "grantee": {"anyOf": [{"$ref": "#/$defs/ownerDelegationRouter"}, {"type": "null"}]},
         "grantedAt": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
         "grantedBy": {"anyOf": [{"$ref": "#/$defs/ownerDelegationProvenance"}, {"type": "null"}]},

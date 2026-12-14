@@ -22,7 +22,7 @@ the same thing; the tool field keeps the name `device`.
 | Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server/` |
 | Node ID and attachments per host (shared home directories) | `packages/tofu-node/`, `packages/tofu-node/::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `packages/tofu-front-rs/host/src/routes/` |
-| Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices.rs`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
+| Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices/`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
 | Home node registry: pending/active, confirmation, credential binding, conflicts, revocation | `packages/tofu-runtime-ops/`, poll gate `packages/tofu-front-rs/host/src/routes/::_node_admission` |
 | Node runtime (bridge loop, command execution) | `packages/tofu-node/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
 | Node links: one loop per joined server + local server | `packages/tofu-node/` |
@@ -36,7 +36,7 @@ the same thing; the tool field keeps the name `device`.
 | Subscription egress routing | `packages/tofu-runtime-ops/src/desktop/`, `packages/tofu-node/src/commands/` |
 | Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/src/desktop/adapter.rs`, `packages/tofu-node/src/commands/codex_login.rs`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
 | Desktop app launcher, join dialog, tray | `packages/tofu-cli/src/desktop_launcher.rs`, `packages/tofu-node/src/tray/` |
-| Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices.rs`, `devices/distribution.rs` |
+| Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices/`, `devices/distribution.rs` |
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
 
 ## Trust and identity

@@ -58,7 +58,6 @@ pub fn validate_conversation_id(conversation_id: &Value) -> Result<String, RpcEr
 }
 
 /// Validate and normalize `diagnostic::diagnostic_payload`.
-#[allow(clippy::too_many_arguments)]
 pub fn diagnostic_payload(
     conversation_id: &Value,
     user_id: &Value,
@@ -295,7 +294,6 @@ pub fn validate_turn_usage_projection(result: &Value) -> Result<(), RpcError> {
 }
 
 /// Validate `repository::ConversationRepository.list` payload.
-#[allow(clippy::too_many_arguments)]
 pub fn build_list_payload(
     user_id: &Value,
     ids: &Value,
@@ -554,7 +552,6 @@ pub fn project_conv_encode_cursor(scope: &str, updated_at: i64, id: &str) -> Str
 }
 
 /// Project one page of metadata rows for `coordinator_conversations::conversation_page`.
-#[allow(clippy::too_many_arguments)]
 pub fn project_conv_build_page(
     owner: i64,
     project: &str,

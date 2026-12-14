@@ -34,7 +34,6 @@ pub(super) fn handle_list_paper_folders(
     v4_conditional_read_response(method, headers, &json!({"items": items}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_create_paper_folder(
     routes: &NativeRoutes,
     method: &Method,
@@ -99,7 +98,6 @@ pub(super) fn handle_create_paper_folder(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_update_paper_folder(
     routes: &NativeRoutes,
     folder_id: &str,
@@ -246,7 +244,6 @@ pub(super) fn handle_delete_paper_folder(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_reorder_paper_folders(
     routes: &NativeRoutes,
     method: &Method,
@@ -475,7 +472,6 @@ fn project_library_row(row: &Map<String, Value>, summary: bool) -> Map<String, V
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_library_list(
     routes: &NativeRoutes,
     summaries: bool,
@@ -520,7 +516,6 @@ pub(super) async fn handle_library_list(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_library_get(
     routes: &NativeRoutes,
     raw_paper_id: &str,
@@ -571,7 +566,6 @@ pub(super) fn value_as_py_text(value: Option<&Value>) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paper_library_receipt(action: &str, owner_id: i64) -> Result<String, String> {
     let suffix = random_hex(16)?;
     Ok(format!("paper-library-{action}:{owner_id}:{suffix}"))

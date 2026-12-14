@@ -382,9 +382,10 @@ pub(super) fn record_exit_evidence(
 /// Record that this run was **asked** to shut down: called on the
 /// signal-watcher thread the moment SIGTERM/SIGINT arrives.
 ///
-/// This is an intent, not an outcome. The process is still alive and may drain
-/// for seconds (`TOFU_RESTART_DRAIN_MAX_WAIT_S`, 5 s by default), so the record
-/// keeps the placeholder flags (`inFlight`, `placeholder`) and adds
+/// This is an intent, not an outcome. The process is still alive and still
+/// draining — for as long as the live set needs to reach its quiescent state, with
+/// no budget (`engine::restart_drain`) — so the record keeps the placeholder flags
+/// (`inFlight`, `placeholder`) and adds
 /// `shuttingDown: true` + `intent: <signal token>` — and deliberately writes NO
 /// `verdict` and NO `finishedAtMs`, because stamping `crash` here made every
 /// planned restart read as a crash for the whole drain window (health readers,

@@ -1653,20 +1653,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     // supervisor's record still carries the restart it performed a moment ago.
     let restart = crate::engine::restart_drain::restart_identity_for_stop(stop, || stop_identity());
     let drain = crate::engine::restart_drain::drain_for_stop_with(&registry, stop, restart);
-    // The drain ended on an observable state, so what is left is a decision, not a
-    // time-out: attempts that are still registered have reported that their
-    // committed work sits at a resumable boundary, and this process is about to
-    // exit. Settling them here is how the threads are reaped — never silently: the
-    // record names every attempt by attempt id, marks them force-settled, and says
-    // their work is preserved because the successor resumes them from the
-    // checkpoint they reported.
-    let drain = if drain.still_running > 0 {
-        crate::engine::restart_drain::force_settle_for_stop(&registry, drain)
-    } else {
-        drain
-    };
+    // The drain itself ended on the observable state: every attempt is either
+    // settled (it unwound) or named in `resumableAtBoundary` for the successor. What
+    // is left live is what it named as settled by this stop, so nothing here needs a
+    // second decision — no timeout decided anything, and no attempt is unnamed.
     eprintln!(
-        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} resumableAtBoundary={:?} forceSettled={} forceSettledAttempts={:?} checkpointPreserved={} stillRunning={} waitedMs={}",
+        "tofu-engine serve: {} drain settlement={} verdict={} reason={} quiesced={} runningAtStart={} settledQuietly={} resumableAtBoundary={:?} forceSettled={} forceSettledAttempts={:?} stillRunning={} waitedMs={}",
         drain.stop.noun(),
         drain.settlement(),
         drain.verdict(),
@@ -1677,13 +1669,12 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         drain.resumable,
         drain.force_settled,
         drain.force_settled_attempts,
-        drain.checkpoint_preserved,
         drain.still_running,
         drain.waited_ms
     );
     // Swarms belong to the same stop the drain served: they are cancelled with its
-    // reason instead of a constant, and after the bounded drain instead of before
-    // it.
+    // reason instead of a constant, and after the drain (which ends on the quiescent
+    // state, not on a bound) instead of before it.
     handler.swarms.cancel_all(drain.reason.as_str());
     sweeper.stop_and_join();
     for handle in worker_threads {
@@ -2356,11 +2347,11 @@ mod restart_guard_tests {
     /// Have the run that just booted at `started_at_ms` be asked to stop without
     /// finishing the drain.
     ///
-    /// `record_shutdown_intent` stamps the request at the real clock, so the
-    /// request is then backdated past every drain budget the environment can
-    /// configure (`TOFU_RESTART_DRAIN_MAX_WAIT_S` is clamped to 30 s). No sleep
-    /// and no env seam: the successor must settle this run as
-    /// `clean` / `shutdown_intent_drain_timeout`.
+    /// The distinguishing evidence is absence, not elapsed time: the run declares
+    /// the intent and leaves no drain record, so the successor must settle it as
+    /// `clean` / `shutdown_intent_drain_timeout` whatever wall clock passed. The
+    /// request stamp is still backdated so this helper cannot accidentally encode a
+    /// duration dependency.
     fn abandon_drain(dir: &Path, pid: u32, started_at_ms: u64) {
         restart_forensics::record_shutdown_intent(dir, pid, started_at_ms, "sigterm");
         let path = dir.join(RESTART_HISTORY_FILE);

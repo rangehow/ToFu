@@ -117,12 +117,12 @@
   - **Action**: Split each monolithic route module into cohesive domain submodules (dispatch, per-resource handlers, payload validation/mappers, tests) while keeping O(1) prefix dispatcher contracts unchanged.
   - **Verify**: `make test-api-core && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-16: Decompose `tofu-core-rs` & `tofu-server` tool/execution monoliths: `tools/web.rs` (4,775 LOC), `tools/router_channel_watchdog.rs` (4,774 LOC), and `native_execution.rs` (4,548 LOC) (L3–L5)**
+- [x] **[DONE] `27de2513c` P1-16: Decompose `tofu-core-rs` & `tofu-server` tool/execution monoliths: `tools/web.rs` (4,774 -> 8 modules <=778 LOC), `tools/router_channel_watchdog.rs` (4,773 -> 10 modules <=707 LOC), and `native_execution.rs` (5,669 -> 14 modules <=778 LOC) (L3–L5)**
   - **Target**: `packages/tofu-core-rs/src/engine/tools/{web,router_channel_watchdog}/`, `packages/tofu-server/src/native_execution/`
   - **Action**: Split each monolith into cohesive semantic submodules plus sibling `tests.rs`, checking latest `main` beforehand to avoid peer conflicts.
   - **Verify**: `make test-engine && make test-server && make architecture-check`
 
-- [ ] **[TODO] P1-17: Decompose oversized TypeScript modules in `frontend/src/` (>1,000 LOC)**
+- [ ] **[IN_PROGRESS] P1-17: Decompose oversized TypeScript modules in `frontend/src/` (>1,000 LOC)**
   - **Target**: `frontend/src/features/settings/database.ts` (1,416), `frontend/src/features/paper/report-runtime.ts` (1,365), `frontend/src/conversation/presentation/tool-result-presentation.ts` (1,343), `frontend/src/features/world/scene.ts` (1,326), `frontend/src/conversation/ui/surface-engine.ts` (1,197), `frontend/src/features/skills/panel.ts` (1,160), `frontend/src/core/conversation-sync.ts` (1,016)
   - **Action**: Split each oversized `.ts` file into focused <=500–600 LOC sibling modules while keeping existing entry-point re-exports intact and running `npm run generate:frontend-map` if needed.
   - **Verify**: `make test-frontend`

@@ -986,6 +986,9 @@ impl LandingQueue {
         let _driver = self.driver_lock()?;
         std::thread::scope(|scope| {
             scope.spawn(|| {
+                // Drain pending work before exiting on stop signal.
+                // The loop checks stopping each iteration; when it becomes true,
+                // we finish the current iteration's work before exiting.
                 while !stopping.load(Ordering::Acquire) {
                     let before = self.queue_file_stamp();
                     let progressed = match self.dispatch_repairs(dispatch) {
@@ -995,12 +998,23 @@ impl LandingQueue {
                             false
                         }
                     };
+                    // After dispatch_repairs, if stop was signalled, break to
+                    // allow the current work item to complete before exit.
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     if !progressed && self.queue_file_stamp() == before {
                         std::thread::sleep(IDLE_RECONCILE);
                     }
                 }
+                // One final attempt to drain any remaining work after the loop
+                // exits (stop was signalled or timeout).
+                let _ = self.dispatch_repairs(dispatch);
             });
-            while !stopping.load(Ordering::Acquire) {
+            // Drain pending landings before exiting: re-reconcile until no
+            // progress or stop is signalled.
+            loop {
+                // Run one reconcile cycle.
                 let before = self.queue_file_stamp();
                 let progressed = match self.reconcile() {
                     Ok(progressed) => progressed,
@@ -1009,11 +1023,22 @@ impl LandingQueue {
                         false
                     }
                 };
-                // Immediately re-reconcile whenever a landing succeeded, hit
-                // replan, or new queue entries arrived during the pass; sleep
-                // only when truly idle.
+                // After reconcile, if stop was signalled, finish current work
+                // and exit. Otherwise, sleep idle if no progress and continue.
+                if stopped(stopping) {
+                    // Finished the current reconcile cycle; exit the loop.
+                    break;
+                }
                 if !progressed && self.queue_file_stamp() == before {
                     std::thread::sleep(IDLE_RECONCILE);
+                    // After sleeping, check stopping again at the top of the loop.
+                    continue;
+                }
+                // Progress was made; if stop was signalled during the reconcile,
+                // the next iteration will catch it. Otherwise, loop again for
+                // immediate re-reconcile on landing/replan.
+                if stopping.load(Ordering::Acquire) {
+                    break;
                 }
             }
         });

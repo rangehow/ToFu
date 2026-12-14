@@ -3472,7 +3472,9 @@ async fn project_execution_health(
     owner: i64,
     conversation: &str,
 ) -> Option<Value> {
-    use tofu_api_contracts::generated_api_v1::{ConversationSyncV3TurnStatus, TypedErrorEnvelopeKind};
+    use tofu_api_contracts::generated_api_v1::{
+        ConversationSyncV3TurnStatus, TypedErrorEnvelopeKind,
+    };
 
     let identity = Map::from_iter([
         ("user_id".to_owned(), json!(owner)),

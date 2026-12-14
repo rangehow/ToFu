@@ -631,9 +631,12 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
     // Region & tags appended AFTER core inputs so indices 0..5 stay stable
     const regionInput = el('input', 'rh-form__input');
     regionInput.type = 'text';
-    regionInput.maxLength = 128;
+    regionInput.maxLength = 64;
     regionInput.placeholder = t('devicesPage.hub.regionPlaceholder');
-    regionInput.value = editing?.location ?? (bp.region_group === 'cn' ? 'cn' : '');
+    const editingRegion = editing?.location && editing.location !== editing.mount_path
+      ? editing.location
+      : '';
+    regionInput.value = editing ? editingRegion : (bp.region_group === 'cn' ? 'cn' : '');
     makeField(t('devicesPage.hub.fieldRegion'), regionInput);
 
     const tagsInput = el('input', 'rh-form__input');
@@ -729,12 +732,24 @@ export function openResourceConnectModal(ports: ResourceModalPorts): () => void 
       };
       try {
         if (editing && customId) {
-          await ports.onUpdate(customId, {
-            ...base,
+          const patchPayload: CustomResourcePatchPayload = {
+            category: categorySelect.value as HubCategory,
+            subtype: bp.subtype,
+            name: nameInput.value.trim(),
+            provider: providerInput.value.trim(),
+            ...(endpointInput.isConnected ? { endpoint: endpointInput.value.trim() } : {}),
+            ...(mountInput.isConnected ? { mount_path: mountInput.value.trim() } : {}),
+            region: regionInput.value.trim(),
+            access_mode: modeVal || ('' as unknown as HubAccessMode),
+            linked_subscription: subInput.value.trim(),
+            tags: parsedTags,
+            notes: notesInput.value.trim(),
+            ...(secretInput.isConnected && secretInput.value ? { secret: secretInput.value } : {}),
             enabled: enabledCheck ? enabledCheck.checked : undefined,
             clear_secret: clearSecretCheck?.checked ? true : undefined,
             expected_version: editing.version,
-          }, probeCheck.checked);
+          };
+          await ports.onUpdate(customId, patchPayload, probeCheck.checked);
           toast(t('devicesPage.hub.savedToast', { name: base.name }), { variant: 'success' });
         } else {
           await ports.onCreate(base, probeCheck.checked);

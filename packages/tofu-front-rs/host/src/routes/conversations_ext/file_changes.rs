@@ -4,7 +4,6 @@ use crate::routes::conversations::prepare_public_point_turn;
 use crate::routes::project_workspace::file_history_mutation_unsupported;
 use tofu_conversation_sync::command_policy::plan_file_changes_command;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn mutate_or_replay(
     routes: &NativeRoutes,
     method: &Method,

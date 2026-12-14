@@ -64,7 +64,6 @@ impl Wave5MockStore {
         Arc::new(Self::default())
     }
 
-    #[allow(dead_code)]
     fn seed_record(&self, ns: &str, key: &str, value: Value, version: i64) {
         self.records
             .lock()

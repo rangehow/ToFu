@@ -189,7 +189,6 @@ pub fn svc_project_result(
     Value::Object(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn svc_build_view(
     assignment: &Value,
     execution: &Value,
@@ -530,7 +529,6 @@ pub fn adm_validate_restored_config(
     json!({"ok": true, "needOwnedWorkspace": need_owned_workspace})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn adm_validate_task_binding(
     task_fields: &Value,
     principal_payload: &Value,
@@ -810,7 +808,6 @@ pub fn adm_record_model_occurrence(
     json!({"ok": true, "assignment": row})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn adm_record_tool_occurrence(
     row: &Value,
     selected: &Value,
@@ -1203,7 +1200,6 @@ pub fn adm_bind_account_plan(
 //  Repository (`repository`)
 // ═══════════════════════════════════════════════════════════════════
 
-#[allow(clippy::too_many_arguments)]
 pub fn repo_continuation_gap(
     previous: &Value,
     predecessor: &Value,
@@ -1466,7 +1462,6 @@ pub fn repo_admission_dict(owner: i64, project: &str, assignment: &Value) -> Val
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn repo_check_record_semantics(
     value: &Value,
     project: &str,
@@ -2027,7 +2022,6 @@ pub fn repo_check_wake_predecessor(
     Ok(prior.get("id").and_then(Value::as_str).map(str::to_owned))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn repo_validate_publication_checks(
     row: &Value,
     binding_revision: i64,

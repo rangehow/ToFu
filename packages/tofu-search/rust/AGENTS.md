@@ -5,6 +5,11 @@ Package owner guide: [`../AGENTS.md`](../AGENTS.md).
 This directory is the `tofu-search-native` crate (`tofu-search-cli` and
 `tofu-search-mcp`); the package guide covers scope, boundaries and verification.
 
+Key decomposed entry points: `src/http_fetch/` (9 modules: `mod`, `config`,
+`engine_adapters`, `engine_parsers`, `orchestrator`, `page_fetch`, `verticals`,
+`citations_verify`, `tests`), `src/html/`, `src/bm25.rs`, `src/lexical.rs`,
+`src/passages.rs`, `src/evidence.rs`.
+
 ## Performance decisions (passages, lexical/BM25, evidence, HTML)
 
 - **Problem**:

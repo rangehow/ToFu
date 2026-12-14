@@ -479,7 +479,6 @@ async fn download_streaming_resumable(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_signed_release(
     project_root: &Path,
     current_version: &str,

@@ -67,7 +67,7 @@ export class RoundOutline {
   private readonly programBatches = new Map<string, ProgramBatchControls>();
   private readonly programMembers = new Map<string, ProgramBatchControls>();
   private readonly beforeBlocks = new Map<string, HTMLElement[]>();
-  private readonly completedBlocks = new WeakMap<HTMLElement, {
+  private completedBlocks = new WeakMap<HTMLElement, {
     block: ConversationBlockViewModel;
     state: ActionActivityState;
     batched: boolean;
@@ -91,6 +91,7 @@ export class RoundOutline {
     this.actions.clear(); this.processEdges.clear(); this.rounds.clear();
     this.programBatches.clear(); this.programMembers.clear();
     this.beforeBlocks.clear();
+    this.completedBlocks = new WeakMap();
     this.lastUpdateTurn = undefined;
     this.lastUpdateBlocks = undefined;
   }

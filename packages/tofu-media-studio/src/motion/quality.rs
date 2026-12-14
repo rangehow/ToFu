@@ -208,7 +208,6 @@ pub fn asset_floor_findings(scene: &Value, html: &str, scene_dir: &str, mode: &s
     findings
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn scene_telemetry(
     scene: &Value,
     html: &str,

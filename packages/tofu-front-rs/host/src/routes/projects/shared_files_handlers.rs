@@ -158,7 +158,6 @@ fn parse_resp_command_body(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_responsibilities_control(
     routes: &NativeRoutes,
     target: &'static str,
@@ -522,7 +521,6 @@ pub(super) async fn verify_plain_human_source(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_shared_files_read(
     routes: &NativeRoutes,
     method: &Method,
@@ -770,7 +768,6 @@ pub(super) async fn handle_coordination_shared_files_read(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_shared_files_refresh(
     routes: &NativeRoutes,
     method: &Method,
@@ -1057,7 +1054,6 @@ pub(super) async fn handle_coordination_shared_files_refresh(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_coordination_shared_files_register(
     routes: &NativeRoutes,
     method: &Method,

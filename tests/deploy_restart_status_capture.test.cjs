@@ -174,20 +174,21 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 SHA="$(sha256sum "$SERVER_BIN" | awk '{print $1}')"
+REV="$(git -C "$PROJECT" rev-parse HEAD 2>/dev/null || printf 'stub-revision')"
 SLOT="$PROJECT/data/releases/$SHA"
 mkdir -p "$SLOT"
 cp "$SERVER_BIN" "$SLOT/tofu-server"
-printf '{"sha256":"%s","sourceRevision":"%s"}\\n' "$SHA" "stub-revision" > "$SLOT/manifest.json"
+printf '{"sha256":"%s","sourceRevision":"%s"}\\n' "$SHA" "$REV" > "$SLOT/manifest.json"
 ln -sfn "$SLOT" "$PROJECT/data/releases/current"
 if [ -n "$MANAGER_BIN" ]; then
     mkdir -p "$PROJECT/data/releases/manager-current"
     cp "$MANAGER_BIN" "$PROJECT/data/releases/manager-current/tofu-manager"
     "$PROJECT/scripts/deploy_receipt.sh" begin --release-dir "$SLOT" \\
-        --revision "stub-revision" --server-sha "$SHA" \\
+        --revision "$REV" --server-sha "$SHA" \\
         --manager-sha "$(sha256sum "$MANAGER_BIN" | awk '{print $1}')" >/dev/null
 else
     "$PROJECT/scripts/deploy_receipt.sh" begin --release-dir "$SLOT" \\
-        --revision "stub-revision" --server-sha "$SHA" >/dev/null
+        --revision "$REV" --server-sha "$SHA" >/dev/null
 fi
 `;
 
@@ -214,8 +215,15 @@ echo "smoke gate passed (stub, scratch under \${TMPDIR:-/tmp})"
 `;
 
 // Scripts copied from the repository as-is, so the code under test is the
-// shipped code: the deploy flow, the receipt writer, and the restart gate.
-const SHIPPED_SCRIPTS = ['deploy_local.sh', 'deploy_receipt.sh', 'supervisor_restart.sh', 'frontend_bundle_digest.mjs'];
+// shipped code: the deploy flow, the receipt writer, the build attestor, and the restart gate.
+const SHIPPED_SCRIPTS = [
+  'deploy_local.sh',
+  'deploy_receipt.sh',
+  'supervisor_restart.sh',
+  'frontend_bundle_digest.mjs',
+  'build_release_binaries.sh',
+  'release_build_verify.cjs',
+];
 
 // Scripts replaced by stubs, each standing in for the piece this file is not
 // about (publish, activation proof, smoke gate).
@@ -249,6 +257,20 @@ function makeFixture() {
   }
   writeExecutable(path.join(bin, 'curl'), STUB_CURL);
   writeExecutable(path.join(bin, 'cargo'), STUB_CARGO);
+  // An in-deploy compile now binds its bytes to the checkout's git HEAD via
+  // `build_release_binaries.sh --no-build`; initialize a minimal clean repo.
+  fs.writeFileSync(path.join(project, 'labeled.txt'), 'restart status capture fixture\n');
+  const cleanGitEnv = { ...process.env };
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_SUPER_PREFIX']) {
+    delete cleanGitEnv[key];
+  }
+  const git = (args) => {
+    const res = spawnSync('git', ['-C', project, ...args], { env: cleanGitEnv, encoding: 'utf8' });
+    assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+  };
+  git(['init', '-q']);
+  git(['add', '-A']);
+  git(['-c', 'user.email=test@example.invalid', '-c', 'user.name=TofuTest', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'fixture base']);
   installFrontendBundle(project);
   return { root, project, scripts, bin, state, tmp, curlLog: path.join(root, 'curl.log') };
 }

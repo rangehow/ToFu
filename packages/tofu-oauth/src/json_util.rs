@@ -9,16 +9,7 @@ use serde_json::{Number, Value};
 pub use tofu_bytes_util::sha256_hex;
 
 /// Constant-time byte-slice comparison (timing-safe for CSRF state & digests).
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+pub use tofu_bytes_util::constant_time_eq;
 
 /// Python-like `str.isprintable()` check matching Python behavior across ASCII & Unicode.
 pub fn py_is_printable(s: &str) -> bool {

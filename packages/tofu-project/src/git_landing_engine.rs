@@ -1596,7 +1596,6 @@ fn cl_merge_file_bytes_rust(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cl_plan_steps_rust(
     top: &str,
     head: &str,
@@ -2078,7 +2077,6 @@ pub fn cl_smudge_batch_rust(
     Ok(Value::Object(out))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cl_finish_generated_finalize_rust(
     top: &str,
     plan_tree: &str,
@@ -2185,7 +2183,6 @@ pub fn cl_finish_generated_finalize_rust(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cl_revalidate_rust(
     top: &str,
     branch_ref: &str,

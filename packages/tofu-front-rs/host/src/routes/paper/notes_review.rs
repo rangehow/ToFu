@@ -37,7 +37,6 @@ pub(super) async fn handle_notes_list(
     v4_conditional_read_response(method, headers, &json!({"notes": rows}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_note_create(
     routes: &NativeRoutes,
     method: &Method,
@@ -126,7 +125,6 @@ pub(super) async fn handle_note_create(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_note_update(
     routes: &NativeRoutes,
     note_id: &str,

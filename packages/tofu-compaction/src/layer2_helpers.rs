@@ -460,7 +460,6 @@ pub fn is_compaction_receipt(receipt: &Value) -> bool {
         || robj.get("implementation").and_then(Value::as_str) != Some("suspended_working_context")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn witness_mismatch(
     witness: &Value,
     receipt: &Value,
@@ -823,7 +822,6 @@ pub fn bucket_aa(profiles: &[Value]) -> Option<Value> {
 }
 
 /// Pure-Rust validation & arithmetic for `_summary_routing._project_cost`.
-#[allow(clippy::too_many_arguments)]
 pub fn project_cost_compute(
     provider_id: &str,
     raw: &Value,
@@ -1044,7 +1042,6 @@ pub fn project_cost_compute(
 }
 
 /// Project route cost directly from verified `_verified_rates` output (folds `_project_route_cost` rate-card assembly).
-#[allow(clippy::too_many_arguments)]
 pub fn project_cost_from_verified_rates(
     provider_id: &str,
     rates: &Value,

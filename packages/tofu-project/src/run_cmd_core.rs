@@ -874,7 +874,6 @@ fn format_with_commas(n: usize) -> String {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn format_run_output(
     command: &str,
     stdout_in: &str,

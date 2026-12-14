@@ -292,7 +292,6 @@ impl Poll<'_> {
         Err(PollError::Retry(None))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn admit(
         &self,
         account_key: &str,
@@ -363,7 +362,6 @@ impl Poll<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn read_thread(
         &self,
         key: &str,
@@ -513,7 +511,6 @@ impl Poll<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn comments(
         &self,
         state: &mut Value,

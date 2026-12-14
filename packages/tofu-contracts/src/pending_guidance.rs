@@ -109,7 +109,9 @@ impl PendingGuidanceWitness {
                         && !announced
                         && event["roundNum"] == 1
                         && event["toolName"] == "ask_human"
-                        && event["query"] == self.arguments =>
+                        && (event["toolArgs"] == self.arguments
+                            || (event.get("toolArgs").is_none()
+                                && event["query"] == self.arguments)) =>
                 {
                     announced = true
                 }
@@ -293,6 +295,23 @@ mod tests {
             .paid_round(&events)
             .expect("complete sequence yields paid usage");
         assert_eq!(paid["model"], "gpt-5");
+
+        // Formatted tool_start (human-readable query + raw JSON in toolArgs) is also accepted,
+        // while mismatched toolArgs is rejected even if query matches.
+        let mut formatted_events = events.clone();
+        formatted_events[3] = json!({
+            "type": "tool_start",
+            "roundNum": 1,
+            "toolName": "ask_human",
+            "query": w.question,
+            "toolArgs": w.arguments,
+        });
+        assert_eq!(
+            w.paid_round(&formatted_events).map(|e| &e["model"]),
+            Some(&json!("gpt-5"))
+        );
+        formatted_events[3]["toolArgs"] = json!("{\"question\":\"Tampered?\"}");
+        assert_eq!(w.paid_round(&formatted_events), None);
 
         // Incomplete (without human_guidance_request) or unexpected retry_reset returns None.
         assert_eq!(w.paid_round(&events[..events.len() - 1]), None);

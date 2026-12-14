@@ -205,7 +205,6 @@ fn quote_element(quote: &Value, rendered_text: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_events(
     events: &[Value],
     threads: &Value,

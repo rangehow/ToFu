@@ -1,0 +1,269 @@
+use super::*;
+
+#[test]
+fn desktop_names_are_detected_without_capturing_the_cli() {
+    assert!(invoked_as_desktop("/opt/Tofu/Tofu"));
+    assert!(invoked_as_desktop("tofu-desktop"));
+    assert!(!invoked_as_desktop("/usr/local/bin/tofu"));
+    assert!(!invoked_as_desktop("tofu.exe"));
+}
+
+#[test]
+fn executable_suffix_is_discovered_explicitly() {
+    let directory = std::env::temp_dir().join(format!(
+        "tofu-desktop-suffix-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if directory.exists() {
+        fs::remove_dir_all(&directory).expect("clean prior dir");
+    }
+    fs::create_dir_all(&directory).expect("create dir");
+    let base = directory.join("tool");
+    fs::write(directory.join("tool.exe"), b"fixture").expect("write exe fixture");
+    assert_eq!(
+        existing_binary_with_suffix(base.clone(), ".exe"),
+        Some(directory.join("tool.exe"))
+    );
+    assert_eq!(existing_binary_with_suffix(base, ""), None);
+    fs::remove_dir_all(&directory).expect("remove dir");
+}
+
+#[test]
+fn parse_args_validates_flags_values_and_reports_exact_diagnostics() {
+    let s = |items: &[&str]| -> Vec<String> { items.iter().map(|v| (*v).to_owned()).collect() };
+
+    assert_eq!(
+        parse_args(&s(&["--port", "0"])).unwrap_err(),
+        "--port must be between 1 and 65535"
+    );
+    assert_eq!(
+        parse_args(&s(&["--port", "70000"])).unwrap_err(),
+        "invalid --port `70000`"
+    );
+    assert_eq!(
+        parse_args(&s(&["--port", "abc"])).unwrap_err(),
+        "invalid --port `abc`"
+    );
+    for flag in ["--port", "--project", "--manager", "--node"] {
+        assert_eq!(
+            parse_args(&s(&[flag])).unwrap_err(),
+            format!("{flag} requires a value")
+        );
+    }
+    assert_eq!(
+        parse_args(&s(&["--bogus"])).unwrap_err(),
+        "unknown argument `--bogus`"
+    );
+    assert!(parse_args(&s(&["--help"])).unwrap().is_none());
+    assert!(parse_args(&s(&["-h"])).unwrap().is_none());
+
+    let parsed = parse_args(&s(&[
+        "--project",
+        "/tmp/app-root",
+        "--port",
+        "18420",
+        "--no-browser",
+        "--no-tray",
+        "--manager",
+        "/opt/tofu-manager",
+        "--node",
+        "/opt/tofu-node",
+    ]))
+    .expect("valid flags parse")
+    .expect("non-help returns options");
+    assert_eq!(parsed.project, PathBuf::from("/tmp/app-root"));
+    assert_eq!(parsed.port, Some(18420));
+    assert!(!parsed.open_browser);
+    assert!(!parsed.tray);
+    assert_eq!(parsed.manager, Some(PathBuf::from("/opt/tofu-manager")));
+    assert_eq!(parsed.node, Some(PathBuf::from("/opt/tofu-node")));
+}
+
+#[test]
+fn app_root_and_binary_discovery_follow_precedence_and_fail_closed() {
+    let root = std::env::temp_dir().join(format!(
+        "tofu-desktop-root-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("clean prior root");
+    }
+    fs::create_dir_all(root.join("nested/sub")).expect("create nested");
+    assert!(!looks_like_app_root(&root));
+    assert_eq!(find_checkout_upward(&root.join("nested/sub")), None);
+
+    // Source checkout requires both Cargo.toml and packages/tofu-server/Cargo.toml.
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write root Cargo.toml");
+    assert!(!looks_like_app_root(&root));
+    fs::create_dir_all(root.join("packages/tofu-server")).expect("create server crate dir");
+    fs::write(
+        root.join("packages/tofu-server/Cargo.toml"),
+        "[package]\nname = \"tofu-server\"\n",
+    )
+    .expect("write server Cargo.toml");
+    assert!(looks_like_app_root(&root));
+    assert_eq!(
+        find_checkout_upward(&root.join("nested/sub")),
+        Some(fs::canonicalize(&root).expect("canonical root"))
+    );
+
+    // Packaged release marker recognition.
+    let packaged = root.join("packaged");
+    fs::create_dir_all(packaged.join("static/vite")).expect("create vite dir");
+    fs::write(packaged.join("VERSION"), "1.0.0\n").expect("write VERSION");
+    assert!(!looks_like_app_root(&packaged));
+    fs::write(packaged.join("static/vite/manifest.json"), "{}").expect("write manifest");
+    assert!(looks_like_app_root(&packaged));
+
+    // Explicit missing binary fails closed instead of falling back to project paths.
+    let debug_bin = root.join("target/debug/tofu-manager");
+    fs::create_dir_all(debug_bin.parent().unwrap()).expect("create debug dir");
+    fs::write(&debug_bin, b"debug").expect("write debug bin");
+    assert_eq!(
+        sibling_binary("tofu-manager", Some(root.join("does-not-exist"))),
+        None
+    );
+
+    // Discovery prefers current/bin > bin > target/release > target/debug.
+    let release_bin = root.join("target/release/tofu-manager");
+    fs::create_dir_all(release_bin.parent().unwrap()).expect("create release dir");
+    fs::write(&release_bin, b"release").expect("write release bin");
+    let current_bin = root.join("current/bin/tofu-manager");
+    fs::create_dir_all(current_bin.parent().unwrap()).expect("create current/bin dir");
+    fs::write(&current_bin, b"current").expect("write current bin");
+    assert_eq!(
+        discover_from_project(&root, "tofu-manager", Some(release_bin.clone())),
+        Some(release_bin.clone())
+    );
+
+    fs::remove_dir_all(&root).expect("remove root");
+}
+
+#[test]
+fn free_loopback_port_skips_occupied_port_and_returns_bindable_port() {
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind occupied port");
+    let busy_port = occupied.local_addr().expect("busy addr").port();
+    let chosen = free_loopback_port(busy_port);
+    assert_ne!(chosen, busy_port, "must skip already-occupied port");
+    let verify = TcpListener::bind(("127.0.0.1", chosen)).expect("chosen port is bindable");
+    assert_eq!(verify.local_addr().expect("verify addr").port(), chosen);
+    drop(verify);
+    drop(occupied);
+}
+
+#[test]
+fn manager_and_application_probes_resolve_url_and_surface_errors() {
+    use std::io::{Read, Write};
+
+    let project = std::env::temp_dir().join(format!(
+        "tofu-desktop-http-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    if project.exists() {
+        fs::remove_dir_all(&project).expect("clean prior dir");
+    }
+    fs::create_dir_all(&project).expect("create project dir");
+    let project_str = project.to_string_lossy().into_owned();
+
+    // Loopback fake manager serving /health, /start, and /status.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake manager");
+    let port = listener.local_addr().expect("fake manager addr").port();
+    let project_for_srv = project_str.clone();
+    let handle = std::thread::spawn(move || {
+        for response_body in [
+            (200u16, json!({"ok": true, "projects": [project_for_srv]})),
+            (200u16, json!({"ok": true})),
+            (409u16, json!({"ok": false, "message": "worker port busy"})),
+            (
+                200u16,
+                json!({
+                    "running": true,
+                    "observed": "running",
+                    "ready": true,
+                    "applicationUrl": "http://127.0.0.1:19444"
+                }),
+            ),
+            (
+                200u16,
+                json!({
+                    "running": true,
+                    "observed": "running",
+                    "ready": true,
+                    "applicationUrl": ""
+                }),
+            ),
+        ] {
+            use std::io::{BufRead, BufReader};
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            assert!(reader.read_line(&mut req_line).expect("read request line") > 0);
+            let mut content_length: usize = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read header line");
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().expect("valid content-length");
+                    }
+                }
+            }
+            if content_length > 0 {
+                let mut body_buf = vec![0u8; content_length];
+                reader.read_exact(&mut body_buf).expect("read request body");
+            }
+            let body = response_body.1.to_string();
+            let reply = format!(
+                "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                response_body.0,
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).expect("write reply");
+            stream.flush().expect("flush reply");
+        }
+    });
+
+    let mut live_child = Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn live child");
+    wait_for_manager(&mut live_child, "127.0.0.1", port, &project)
+        .expect("manager health check succeeds");
+    start_worker("127.0.0.1", port, &project).expect("start_worker succeeds");
+    let err = start_worker("127.0.0.1", port, &project).unwrap_err();
+    assert_eq!(err, "worker port busy");
+
+    // Explicit applicationUrl wins over app_port fallback.
+    let explicit_url = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project)
+        .expect("explicit applicationUrl resolves");
+    assert_eq!(explicit_url, "http://127.0.0.1:19444");
+
+    // Empty applicationUrl falls back to http://{host}:{app_port}.
+    let fallback_url = wait_for_application(&mut live_child, "127.0.0.1", port, 18000, &project)
+        .expect("fallback applicationUrl resolves");
+    assert_eq!(fallback_url, "http://127.0.0.1:18000");
+
+    terminate(&mut live_child);
+    handle.join().expect("server thread exits cleanly");
+
+    // An already-exited manager child causes immediate failure instead of waiting.
+    let mut dead_child = Command::new("true").spawn().expect("spawn exiting child");
+    let _status = dead_child.wait().expect("reap exiting child");
+    assert_eq!(
+        wait_for_manager(&mut dead_child, "127.0.0.1", port, &project).unwrap_err(),
+        "lifecycle manager exited during startup"
+    );
+    assert_eq!(
+        wait_for_application(&mut dead_child, "127.0.0.1", port, 18000, &project).unwrap_err(),
+        "lifecycle manager exited while starting the worker"
+    );
+
+    fs::remove_dir_all(&project).expect("remove project dir");
+}

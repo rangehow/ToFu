@@ -391,7 +391,6 @@ pub(super) async fn start_login(
     v4_json_response(method, StatusCode::OK, &view, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn poll_until_settled(
     network: Arc<dyn WeChatNetwork>,
     store: RouteStore,
@@ -679,7 +678,6 @@ async fn set_session_error(store: &RouteStore, account_key: &str, qrcode: &str, 
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn confirm_login(
     store: &RouteStore,
     config_dir: &Path,

@@ -91,6 +91,7 @@
   --conversation-process-shell-inset:var(--space-0);
   --conversation-reading-inset:var(--space-0);
   --conversation-inspector-width:440px;
+  --conv-dock-w:336px;
   /* Tool rows: ONE role vocabulary for every tool family's call row.
      23-reading-tool-summary.css draws each row from these roles and
      23-reading-tool-panel.css only adds the card, so a retune here reaches
@@ -748,6 +749,17 @@
   --legacy-rgba-99-102-241-a1:rgba(99,102,241,.1);
   --legacy-rgba-99-102-241-a12:rgba(99,102,241,.12);
 }
+/* Shared model/provider brand badge paint (docs/DESIGN_SYSTEM.md).
+ *
+ * brandIconHtml() emits <span class="stg-brand-icon" style="color: <brand>">
+ * and each registry entry declares fill on its own <svg> root, so a badge is
+ * self-painted. These rules still belong in the CRITICAL sheet because they
+ * own the badge box: the same badge renders in the composer picker, the model
+ * catalog, the turn context rail and Settings, while the matching copy inside
+ * the demand-loaded 06-settings-modal-shell.css does not load until Settings
+ * opens (2026-12-14: every mono mark in the picker rendered black). */
+.stg-brand-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.stg-brand-icon svg { width: 100%; height: 100%; fill: currentColor; }
 /* Composable response surfaces. Controls stay owned by the shared UI kit. */
 .rich-layout,.rich-layout-content{display:flex;flex-direction:column;gap:var(--space-4);min-width:0}
 .rich-layout[data-mode="grid"]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));align-items:start}
@@ -21022,6 +21034,94 @@ details[open]>.ui-disclosure::before,.ui-disclosure[aria-expanded="true"]::befor
   color: var(--accent);
   font-weight: var(--weight-semibold);
 }
+.conv-dock-toggle-btn[aria-expanded="true"] {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  border-color: var(--accent-border);
+  font-weight: var(--weight-semibold);
+}
+.conv-dock-toggle-btn[data-live="true"]::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.conv-dock-toggle-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.conv-dock-toggle-badge[hidden] { display: none; }
+
+/* ── 1a. Conversation Context & Execution Dock shell placement ───────────── */
+.conv-dock {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: var(--conv-dock-w);
+  max-width: 100%;
+  z-index: 30;
+}
+.conv-dock[hidden],
+.conv-dock-backdrop[hidden] {
+  display: none;
+}
+.conv-dock-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  background: var(--backdrop);
+}
+@media (min-width: 1100px) {
+  .conv-dock-backdrop { display: none; }
+  body.conv-dock-open:not(.ri-open):not([data-workspace="world"]) .chat-wrapper {
+    padding-right: var(--conv-dock-w);
+    transition: padding-right var(--motion-base) var(--ease-standard);
+  }
+  body.conv-dock-resizing .chat-wrapper {
+    transition: none;
+  }
+  body.conv-dock-open:not(.ri-open):not([data-workspace="world"]) .scroll-to-bottom-btn {
+    left: calc((100% - var(--conv-dock-w)) / 2);
+  }
+}
+@media (max-width: 1099px) {
+  body.conv-dock-open .conv-dock {
+    width: min(var(--conv-dock-w), 92vw);
+    box-shadow: var(--shadow-popover);
+  }
+}
+body[data-workspace="world"] .conv-dock {
+  width: min(var(--conv-dock-w), 92%);
+  box-shadow: var(--shadow-popover);
+}
+body.ri-open .conv-dock,
+body.ri-open .conv-dock-backdrop {
+  display: none;
+}
+/* When the unified Conversation Dock is open, suppress the legacy inline per-turn
+ * rail track so the transcript breathes cleanly without a duplicate right column. */
+body.conv-dock-open .chat-inner,
+body.conv-dock-open .input-inner {
+  --rail-w: 0px !important;
+  --rail-gap: 0px !important;
+}
+body.conv-dock-open .turn-ctx {
+  display: none !important;
+}
 
 /* ── 2. Cohesive Borderless-First Sidebar ──────────────────────────────── */
 .sidebar-header {
@@ -21693,7 +21793,8 @@ pre code.hljs {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .conv-item::before {
+  .conv-item::before,
+  body.conv-dock-open .chat-wrapper {
     transition: none;
   }
   .conv-streaming-dot,

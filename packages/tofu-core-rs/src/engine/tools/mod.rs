@@ -201,7 +201,8 @@ pub struct ProductionToolPort {
     pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
-    read_files_seen: Mutex<std::collections::HashSet<PathBuf>>,
+    read_files_seen: Mutex<fs_ops::ReadFileTracker>,
+    compaction_epoch: AtomicU64,
     seen_agents_md: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
@@ -283,7 +284,8 @@ impl ProductionToolPort {
             disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ptc_enabled: true,
             enforce_read_before_edit: false,
-            read_files_seen: Mutex::new(std::collections::HashSet::new()),
+            read_files_seen: Mutex::new(fs_ops::ReadFileTracker::default()),
+            compaction_epoch: AtomicU64::new(0),
             seen_agents_md: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
             read_only_roots: Vec::new(),
@@ -980,6 +982,10 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn on_context_compacted(&self) {
+        self.compaction_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     fn attended_tool_limit(&self) -> Option<u64> {
         self.attended_tool_limit
     }
@@ -1493,7 +1499,7 @@ impl ProductionToolPort {
         let mut resolved_paths = Vec::with_capacity(touched.len());
         for (rel, resolved) in touched {
             if let Ok(mut seen) = self.read_files_seen.lock() {
-                seen.insert(resolved.clone());
+                seen.mark_seen_and_invalidate(resolved.clone());
             }
             if let Some(diag) = lsp::post_edit_lsp_diagnostics(&self.workspace, resolved) {
                 output.push('\n');
@@ -1998,17 +2004,19 @@ impl ProductionToolPort {
                         };
                     }
                     let root = self.read_root_for_path(args.get("path").and_then(Value::as_str));
-                    let (mut output, is_error) =
-                        fs_ops::tool_read_file_with(root, args, |uri, max_bytes| {
-                            self.read_workspace_file(uri, max_bytes, cancel)
-                        });
+                    let dedup = fs_ops::ReadDedupContext {
+                        tracker: &self.read_files_seen,
+                        call_id: &call.id,
+                        compaction_epoch: self.compaction_epoch.load(Ordering::Acquire),
+                    };
+                    let (mut output, is_error) = fs_ops::tool_read_file_with_dedup(
+                        root,
+                        args,
+                        Some(&dedup),
+                        |uri, max_bytes| self.read_workspace_file(uri, max_bytes, cancel),
+                    );
                     if !is_error {
                         let paths = fs_ops::collect_read_paths(root, args);
-                        if let Ok(mut seen) = self.read_files_seen.lock() {
-                            for p in &paths {
-                                seen.insert(p.clone());
-                            }
-                        }
                         if let Some(nested_guides) = self.discover_nested_agents_md(&paths) {
                             output.push('\n');
                             output.push_str(&nested_guides);
@@ -2060,7 +2068,7 @@ impl ProductionToolPort {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         for (rel, resolved) in &edit_paths {
-                            if !seen.contains(resolved) {
+                            if !seen.contains_path(resolved) {
                                 return ToolRun::Finished {
                                     output: format!(
                                         "Error editing {rel}: read {rel} with read_file/read_files before editing it so your target matches current file contents."
@@ -2086,6 +2094,19 @@ impl ProductionToolPort {
                     }
                     let (output, is_error) =
                         fs_ops::tool_delete_file(&self.workspace, &self.file_mutex, args);
+                    if !is_error {
+                        if let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("Path"))
+                            .and_then(Value::as_str)
+                        {
+                            if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                                if let Ok(mut seen) = self.read_files_seen.lock() {
+                                    seen.invalidate_path(&resolved);
+                                }
+                            }
+                        }
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "move_file" => {
@@ -2097,6 +2118,17 @@ impl ProductionToolPort {
                     }
                     let (output, is_error) =
                         fs_ops::tool_move_file(&self.workspace, &self.file_mutex, args);
+                    if !is_error {
+                        if let Ok(mut seen) = self.read_files_seen.lock() {
+                            for key in ["source", "destination"] {
+                                if let Some(rel) = args.get(key).and_then(Value::as_str) {
+                                    if let Ok(resolved) = fs_ops::resolve_confined_path(&self.workspace, rel) {
+                                        seen.invalidate_path(&resolved);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     ToolRun::Finished { output, is_error }
                 }
                 "apply_patch" => {
@@ -2500,7 +2532,7 @@ impl ProductionToolPort {
                     match &self.native_swarm {
                         Some(launch) => launch.spawn(call, args, cancel),
                         None => ToolRun::RefusedBeforeEntry {
-                            reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
+                            reason: "Native Swarm requires an admitted model route for this Turn".into(),
                         },
                     }
                 }),

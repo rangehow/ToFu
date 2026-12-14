@@ -55,11 +55,9 @@ import { createComposerOptionsSheet } from '../composer-options-sheet';
 // Temporary lexical bridge; remove when the sidebar presentation migrates to TypeScript.
 import { createBackgroundActivityController } from '../background-activity-controller';
 
-import { createAgentSidebarDock, backgroundAgentContextHost } from '../agent-sidebar-dock';
+// agent-sidebar-dock + agent-sidebar-dock-projection are lazy-loaded via runtimeScope._loadAgentDockBundle;
+// coordinatorWorkerStatus is imported directly into the lazy presence bundle (manifest.json).
 
-import { agentDockProjection } from '../agent-sidebar-dock-projection';
-
-import { swarmMessagesProjection } from '../conversation/presentation/swarm-messages-projection';
 import { createBackgroundActivityEvidenceObserver } from '../conversation/presentation/background-command-completion';
 import { createSidebarSearchController } from '../sidebar-search-controller';
 import { createBackendAvailabilityMonitor } from '../backend-availability-monitor';

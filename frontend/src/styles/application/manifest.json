@@ -7,6 +7,10 @@
       "path": "00-design-tokens.css"
     },
     {
+      "path": "01-brand-icon.css",
+      "responsibility": "Shared model/provider brand badge box, critical because the badge renders before any feature sheet"
+    },
+    {
       "path": "03-rich-surfaces.css",
       "responsibility": "Composable native response surfaces"
     },

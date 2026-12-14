@@ -38,6 +38,7 @@ export interface CinemaDirectorPorts {
   fillPrompt(text: string): void;
   showToast?(message: string, type?: string): void;
   onVisibilityChange?(): void;
+  onSnapshotChange?(): void;
 }
 
 interface WorkspaceStage {
@@ -398,6 +399,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     if (!convId || !api) {
       lastSnapshot = null;
       renderToolbarSnapshot(document, null);
+      ports.onSnapshotChange?.();
       return;
     }
     try {
@@ -406,10 +408,12 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       const snap = unwrapData<WorkspaceSnapshot>(resp);
       lastSnapshot = snap;
       renderToolbarSnapshot(document, snap);
+      ports.onSnapshotChange?.();
     } catch {
       if (seq !== refreshSeq) return;
       // Non-fatal: keep bar hidden if workspace cannot be inspected.
       renderToolbarSnapshot(document, null);
+      ports.onSnapshotChange?.();
     }
   }
 
@@ -573,42 +577,10 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       }
       if (action === "open-slide-studio") {
         ev.preventDefault();
-        const api = ports.getApi();
         const deckPath = target.dataset.deckPath || "";
         const convId = target.dataset.convId || ports.getConvId() || "";
         const page = Number(target.dataset.slidePage || "1");
-        if (api && deckPath && convId) {
-          void import("./slide-studio")
-            .then(({ openSlideStudio }) =>
-              openSlideStudio({
-                doc,
-                convId,
-                deckPath,
-                initialPage: Number.isFinite(page) && page >= 1 ? page : 1,
-                api,
-                sendPrompt: ports.sendPrompt,
-                showToast: ports.showToast,
-                onDeckMutated: () => { void refresh(convId); },
-                onOpenVideo: (videoPath, vttPath, caption) => {
-                  openLightbox(
-                    doc,
-                    api.cinemaFileUrl(convId, videoPath),
-                    caption || videoPath,
-                    {
-                      kind: "video",
-                      vttUrl: vttPath ? api.cinemaFileUrl(convId, vttPath) : "",
-                      videoPath,
-                      convId,
-                    },
-                  );
-                },
-              }),
-            )
-            .catch((err) => {
-              const msg = err instanceof Error ? err.message : String(err);
-              ports.showToast?.(msg, "error");
-            });
-        }
+        launchSlideStudio(doc, deckPath, convId, page);
         return;
       }
       if (action === "drawer-filter") {
@@ -723,10 +695,67 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
     });
   }
 
+  function launchSlideStudio(doc: Document, deckPath: string, convId: string, page = 1): void {
+    const api = ports.getApi();
+    if (!api || !deckPath || !convId) return;
+    void import("./slide-studio")
+      .then(({ openSlideStudio }) =>
+        openSlideStudio({
+          doc,
+          convId,
+          deckPath,
+          initialPage: Number.isFinite(page) && page >= 1 ? page : 1,
+          api,
+          sendPrompt: ports.sendPrompt,
+          showToast: ports.showToast,
+          onDeckMutated: () => { void refresh(convId); },
+          onOpenVideo: (videoPath, vttPath, caption) => {
+            openLightbox(
+              doc,
+              api.cinemaFileUrl(convId, videoPath),
+              caption || videoPath,
+              {
+                kind: "video",
+                vttUrl: vttPath ? api.cinemaFileUrl(convId, vttPath) : "",
+                videoPath,
+                convId,
+              },
+            );
+          },
+        }),
+      )
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        ports.showToast?.(msg, "error");
+      });
+  }
+
   return Object.freeze({
     install,
     refresh,
     scheduleRefresh,
+    getSnapshot: () => lastSnapshot,
+    openSlideStudio(deckPath: string, convId?: string, page = 1) {
+      if (typeof document === "undefined") return;
+      launchSlideStudio(document, deckPath, convId || ports.getConvId() || "", page);
+    },
+    openVideoTheater(
+      src: string,
+      caption: string,
+      opts?: { vttUrl?: string; videoPath?: string; convId?: string },
+    ) {
+      if (typeof document === "undefined" || !src) return;
+      openLightbox(document, src, caption, {
+        kind: "video",
+        vttUrl: opts?.vttUrl,
+        videoPath: opts?.videoPath,
+        convId: opts?.convId || ports.getConvId() || "",
+      });
+    },
+    previewImage(src: string, caption: string) {
+      if (typeof document === "undefined" || !src) return;
+      openLightbox(document, src, caption, { kind: "image" });
+    },
     closeDrawer() {
       drawerOpen = false;
       if (typeof document !== "undefined") {

@@ -30,8 +30,8 @@ use crate::config::ServerConfig;
 use crate::engine::{EngineCapability, EnginePort, UnavailableEngine};
 use crate::execution::{ExecutionCapability, ExecutionGate, ExecutionPort};
 use crate::execution_host::{
-    CoreSessionLauncher, EnginePortsFactory, NativeEngineConfig, NativeEnginePortsFactory,
-    NativeExecutionHost, NullEventSink, SessionLauncher,
+    deliver_swarm_complete, CoreSessionLauncher, EnginePortsFactory, EventSink, NativeEngineConfig,
+    NativeEnginePortsFactory, NativeExecutionHost, PushHubEventSink, SessionLauncher,
 };
 use crate::lifecycle::{Lifecycle, LifecycleState};
 use crate::manager::{ExternalSupervisor, ManagerPort, ManagerStatus};
@@ -77,6 +77,7 @@ fn native_execution(
     storage_client: Option<Arc<StorageV2Client>>,
     browser: Option<Arc<tofu_browser::bridge::BrowserBridge>>,
     resident_control: Option<PathBuf>,
+    push_hub: Arc<PushHub>,
 ) -> (Arc<NativeExecution>, Arc<NativeEnginePortsFactory>) {
     let data_root = config
         .static_root
@@ -105,7 +106,8 @@ fn native_execution(
         .flatten();
     let mut factory = NativeEnginePortsFactory::new(engine_config)
         .with_public_page_data_dir(config.data_dir.clone())
-        .with_model_routing_config_dir(config.data_dir.join("config"));
+        .with_model_routing_config_dir(config.data_dir.join("config"))
+        .with_push_hub(Arc::clone(&push_hub));
     if let Some(client) = storage_client.clone() {
         factory = factory.with_paid_headless_admitter(Arc::new(move |route, round_id| {
             let admitted = crate::direct_chat_billing::admit_headless(
@@ -137,13 +139,24 @@ fn native_execution(
         .expect("native factory owns live commands");
     let human_gates = Arc::clone(factory.human_gates());
     let launcher: Arc<dyn SessionLauncher> = Arc::new(CoreSessionLauncher::new(factory.clone()));
+    let push_sink = Arc::new(PushHubEventSink::new(Arc::clone(&push_hub)));
     let host = Arc::new(
-        NativeExecutionHost::with_event_sink(launcher, Arc::new(NullEventSink))
-            .with_compact_settled_reports(storage_client.is_some()),
+        NativeExecutionHost::with_event_sink(
+            launcher,
+            Arc::clone(&push_sink) as Arc<dyn EventSink>,
+        )
+        .with_command_registry(Arc::clone(&commands))
+        .with_human_gates(Arc::clone(&human_gates))
+        .with_compact_settled_reports(storage_client.is_some()),
     );
+    let weak_host = Arc::downgrade(&host);
+    push_sink.bind_scope_lookup(Arc::new(move |task_id| {
+        weak_host.upgrade()?.task_scope(task_id)
+    }));
     let execution = NativeExecution::new(host)
         .with_command_registry(commands)
         .with_human_gates(human_gates)
+        .with_push_hub(push_hub)
         .with_compaction_storage(storage_client, config.data_dir.join("config"));
     let execution = Arc::new(match resident_control {
         Some(path) => execution.with_resident_control(path),
@@ -220,11 +233,13 @@ pub fn compose_with_resident(
     let resource_egress_resident_state = resident_control.clone();
     let dispatch_resident_control = resident_control.clone();
     let live_attempts_resident_control = resident_control.clone();
+    let push_hub = Arc::new(PushHub::new());
     let (execution, model_factory) = native_execution(
         &config,
         storage.client.clone(),
         local_browser,
         resident_control,
+        Arc::clone(&push_hub),
     );
     let execution_port: Arc<dyn ExecutionPort> = execution.clone();
     let task_execution: Arc<dyn TaskExecutionPort> = execution.clone();
@@ -246,7 +261,6 @@ pub fn compose_with_resident(
         .and_then(|value| value.trim().parse::<u16>().ok())
         .filter(|port| *port > 0);
     let manager: Arc<dyn ManagerPort> = Arc::new(ExternalSupervisor::new(supervisor_port));
-    let push_hub = Arc::new(PushHub::new());
 
     let conversation_sse = storage
         .client
@@ -466,9 +480,33 @@ pub fn compose_with_resident(
         let routes = Arc::downgrade(&routes);
         let settle_storage = storage.client.clone();
         let settle_data_dir = config.data_dir.clone();
+        let settle_push = Arc::clone(&push_hub);
         execution
             .host()
             .observe_settlements(Arc::new(move |task, report| {
+                if let Some(swarm_id) = task
+                    .context
+                    .get("swarmId")
+                    .or_else(|| task.context.get("swarm_id"))
+                    .or_else(|| task.context.get("swarmRunId"))
+                    .or_else(|| task.context.get("swarm_run_id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    let status = match report.terminal {
+                        "done" if report.finish_reason.as_deref() == Some("aborted") => "aborted",
+                        "done" => "completed",
+                        "aborted" => "aborted",
+                        _ => "failed",
+                    };
+                    deliver_swarm_complete(
+                        &settle_push,
+                        task.identity.owner_user_id,
+                        &task.identity.conversation_id,
+                        Some(swarm_id),
+                        Some(status),
+                    );
+                }
                 if let Some(client) = settle_storage.as_ref() {
                     // 1. Delegated worker settlement parity with `tofu-engine serve`.
                     if let Some(worker_scope) = task.context.get(

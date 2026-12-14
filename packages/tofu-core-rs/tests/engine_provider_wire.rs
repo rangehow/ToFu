@@ -1380,6 +1380,8 @@ fn https_tls_streaming_through_explicit_http_connect_proxy() {
     };
 
     let outcome = adapter.stream(&request(), &mut |_| {}, &CancelToken::new());
+    // Release the transport's keep-alive pool so the CONNECT tunnel closes cleanly before joining the mock proxy.
+    drop(adapter);
     origin.join().unwrap();
     proxy.join().unwrap();
     assert!(matches!(

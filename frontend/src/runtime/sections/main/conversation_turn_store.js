@@ -1735,6 +1735,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
     if (typeof reconcileTurnInlineEditors === 'function') {
       reconcileTurnInlineEditors();
     }
+    runtimeScope.syncConversationDock?.();
   },
 });
 

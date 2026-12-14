@@ -1058,9 +1058,9 @@ bundle measurements (2026-12-14, same host, apples-to-apples):
 
 | Metric / Benchmark | Baseline | Wave P1 | Delta / Speedup |
 |---|---:|---:|---:|
-| `frontend/src/main.ts` startup JS (gzip) | 627.9 KiB | 488.4 KiB | -139.5 KiB (-22.2%) |
-| `application-*.js` startup JS (raw) | 1,851.1 kB | 1,430.9 kB | -420.2 kB (-22.7%) |
-| `static/styles.css` critical CSS (gzip) | 224.2 KiB | 210.4 KiB | -13.8 KiB (-6.2%) |
+| `frontend/src/main.ts` startup JS (gzip) | 627.9 KiB | 482.1 KiB | -145.8 KiB (-23.2%) |
+| `application-*.js` startup JS (raw) | 1,851.1 kB | 1,413.0 kB | -438.1 kB (-23.7%) |
+| `static/styles.css` critical CSS (gzip) | 224.2 KiB | 211.1 KiB | -13.1 KiB (-5.8%) |
 | SSE decode + `AttemptEvent` validate (5,000 events) | 70.58 ms | 11.63 ms | 6.1× faster (-83.5%) |
 | SSE decode single-pass production path (5,000 events) | 70.58 ms | 3.67 ms | 19.2× faster (-94.8%) |
 | `reconcileRichCardHtml` (100 updates × 40 cards, total incl. 707 ms HTML parse) | 1,221.42 ms | 983–1,044 ms | -14.5% to -19.5% (-35% to -46% JS overhead) |

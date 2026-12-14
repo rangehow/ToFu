@@ -72,5 +72,9 @@
     refreshConversationFiles: function () {
       _hideFilesButton();
     },
+    getConversationFiles: function () {
+      return _loaded && typeof _loaded.getConversationFiles === "function"
+        ? _loaded.getConversationFiles() : [];
+    },
   };
 })();

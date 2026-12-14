@@ -136,6 +136,23 @@ absent, not stale.
 ## Background agent dock
 
 **Problem:** composer popovers obscured agent execution evidence.
+
+## Conversation Context & Execution Dock (`conversation-dock`)
+
+**Problem:** The right-hand conversation sidebar disappeared in production due to four compounding faults:
+1. `packages/tofu-front-rs/host/src/routes/conversations_ext/turn_submit.rs` allowlisted `ctx`/`_ctx` in validation but never extracted or wrote `contextSnapshot` into `input_projection`, leaving persisted user turns without snapshots so every `.turn-ctx` rail hid itself (`data-turn-context-rail="absent"` or `"pending"`) and `backgroundAgentContextHost()` returned `null`.
+2. `@container chatpane (min-width: 1056px)` silently hid the per-turn rail on 1440 px desktop viewports whenever the 376 px `.sidebar.has-rail` project rail was visible (`1440 - 376 - 15 = 1049 px < 1056 px`).
+3. Context telemetry, todos, background agents/commands, Studio deliverables, published artifacts, workspace roots, citations, and the Request Inspector were fragmented across five separate UI surfaces with no topbar right-dock toggle or keyboard shortcut.
+
+**Decision:**
+- Fix `turn_submit.rs` to normalize and persist `ctx` / `_ctx` / `contextSnapshot` into `input_projection["contextSnapshot"]` on every turn submission.
+- Introduce a single lazy-loaded declarative `lit-html` surface (`frontend/src/surfaces/conversation-dock/{types,projection,view,index,surface.css}`) mounted on `#convDock` with an always-present topbar toggle (`#convDockToggleBtn`, shortcut `⌘\`) and drag/keyboard width resizing (`280–480 px`, persisted in `localStorage`).
+- Reuse every existing projection authority rather than creating parallel polling loops or duplicate state: `normalizeTokenUsage` + authoritative `turn.projection.{usage,cost}` (USD & CNY + cache hit/savings), `contextUsageSummary()` + manual compaction/history, `normalizeTurnContextChecklist`, `agentDockProjection` + `background-activity.js` commands, `_cinemaDirectorController` studio snapshot (Slide Studio / Video Theater / downloads), `Artifacts` conversation files, `turn.projection.fileChanges`, `projectState` roots/branches, extracted citations/`convRefs`, and one-click Request Inspector launch.
+- Load the dock dynamically via `import('./surfaces/conversation-dock')` in `application.ts` so `main.ts` stays well under `BUILD_MAIN_MAX_KIB` (628 KiB) and `static/styles.css` receives only the minimal shell placement/toggle rules in `39-shell-polish.css`. On wide screens (`>= 1100 px`) the dock docks beside `.chat-wrapper` and suppresses the legacy inline `.turn-ctx` track to prevent double columns; on narrower screens and World docked chat it opens as an overlay drawer without squeezing the reading column; when `body.ri-open` is active it yields cleanly to the Trace Inspector.
+
+**Alternatives considered:** Patching only the `1056 px` container breakpoint kept telemetry, deliverables, artifacts, and Inspector fragmented and offered no discoverable toggle; importing the dock statically in `main.ts` would have pulled `lit-html` into the startup entry and breached the 628 KiB gzip budget; adding independent `/api` polls inside the dock would have duplicated traffic and violated Principle 4.
+
+### Background agent dock (retained inline fallback)
 **Decision:** `agent-sidebar-dock.ts` renders conversation-level background activity inside
 the current main round input's existing information column, below model/tools/workspace.
 Round inputs are the user-role Turns the round directory counts (human, critic and
@@ -673,13 +690,14 @@ stylesheets remained in eager `static/styles.css` (`224.2 KiB` gzip). Decision:
   `frontend/src/styles/application/09-cinema-studio.css` and move 15 lazy-owned
   stylesheets to `deferredSections` in
   `frontend/src/styles/application/manifest.json` imported by their lazy owners.
-- Measured results: `frontend/src/main.ts` drops **`627.9 → 488.4 KiB`** gzip
-  (`-139.5 KiB` / `-22.2%`; `application-*.js` `1,851.1 → 1,430.9 kB` raw),
-  `static/styles.css` drops **`224.2 → 210.4 KiB`** gzip (`-13.8 KiB` / `-92.9 KiB`
-  raw), and `BUILD_MAIN_MAX_KIB` ratchets from `628` to **`508 KiB`** (~19.6 KiB
-  headroom). Alternatives rejected: removing features or preloading lazy chunks
-  unconditionally on idle; keeping a raw JSON schema interpreter alongside
-  compiled validators (would retain startup bytes and duplicate contract logic).
+- Measured results (post-merge with `feat/conversation-dock` & `01-brand-icon.css`):
+  `frontend/src/main.ts` drops **`627.9 → 482.1 KiB`** gzip (`-145.8 KiB` /
+  `-23.2%`; `application-*.js` `1,851.1 → 1,413.0 kB` raw), `static/styles.css`
+  drops **`224.2 → 211.1 KiB`** gzip (`-13.1 KiB`), and `BUILD_MAIN_MAX_KIB`
+  ratchets from `628` to **`508 KiB`** (~25.9 KiB headroom). Alternatives
+  rejected: removing features or preloading lazy chunks unconditionally on idle;
+  keeping a raw JSON schema interpreter alongside compiled validators (would
+  retain startup bytes and duplicate contract logic).
 
 Self-hosted font delivery uses lossless WOFF2 generated from the retained TTF
 sources: the nine converted files total 259,548 bytes instead of 771,600 bytes.

@@ -1,9 +1,9 @@
 /* ═══════════════════════════════════════════
-   ★ Theme System
+   ★ Theme System — Miniature UI Preview Cards
    ═══════════════════════════════════════════ */
 
 /* ── Theme Picker UI ── */
-.theme-picker{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--space-2)}
+.theme-picker{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-2)}
 /* Degraded-section contract (settings/section_requires.js): a block whose JS
    dependency is missing hides its CONTROLS and shows a notice instead — never
    an empty box masquerading as a usable control. */
@@ -12,24 +12,105 @@
 .settings-section-needs-js.degraded>.theme-picker,
 .settings-section-needs-js.degraded>.settings-toggle-desc{display:none}
 .settings-section-needs-js.degraded>.settings-section-js-missing{display:block}
-.theme-option{display:flex;flex-direction:column;align-items:center;gap:var(--space-1);padding:var(--space-2) var(--space-1);border:2px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;transition:border-color .2s,background-color .2s,transform .2s,box-shadow .2s;background:var(--bg-tertiary)}
-.theme-option:hover{border-color:var(--border-light);background:var(--bg-hover);transform:translateY(-1px)}
-.theme-option.active{border-color:var(--accent);background:var(--accent-subtle);box-shadow:0 0 0 1px var(--accent)}
-.theme-preview{width:100%;height:32px;border-radius:6px;border:1px solid var(--border)}
-.dark-preview{background:var(--theme-swatch-dark)}
-.light-preview{background:var(--theme-swatch-light)}
-.tofu-preview{background:var(--theme-swatch-tofu)}
-.theme-option span{font-size:var(--font-size-sm);font-weight:600;color:var(--text-secondary)}
+.theme-option{
+  position:relative;
+  display:flex;flex-direction:column;align-items:stretch;gap:var(--space-2);
+  padding:var(--space-2);
+  border:1px solid var(--border);border-radius:var(--radius);
+  cursor:pointer;
+  background:var(--surface-control);
+  transition:border-color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+.theme-option:hover{
+  border-color:var(--border-light);
+  background:var(--surface-control-hover);
+  transform:translateY(-1px);
+  box-shadow:var(--shadow-card);
+}
+.theme-option.active{
+  border-color:var(--accent);
+  background:color-mix(in srgb,var(--accent) 8%,var(--surface-control));
+  box-shadow:0 0 0 1px var(--accent);
+}
+/* Miniature workspace preview: sidebar strip + elevated card + accent pill */
+.theme-preview{
+  position:relative;
+  width:100%;height:44px;
+  border-radius:var(--radius-xs);
+  border:1px solid var(--border);
+  overflow:hidden;
+}
+.theme-preview::before{
+  content:"";position:absolute;inset:0 auto 0 0;width:28%;
+  border-right:1px solid color-mix(in srgb,currentColor 12%,transparent);
+}
+.theme-preview::after{
+  content:"";position:absolute;right:var(--space-2);bottom:var(--space-2);
+  width:16px;height:6px;border-radius:var(--radius-pill);
+}
+.dark-preview{
+  background:var(--theme-swatch-dark);
+  color:var(--text-primary);
+}
+.dark-preview::before{background:var(--studio-walnut)}
+.dark-preview::after{background:var(--studio-brass)}
+.light-preview{
+  background:var(--theme-swatch-light);
+  color:var(--text-primary);
+}
+.light-preview::before{background:var(--qr-plate-background)}
+.light-preview::after{background:var(--accent)}
+.tofu-preview{
+  background:var(--theme-swatch-tofu);
+  color:var(--text-primary);
+}
+.tofu-preview::before{background:var(--studio-parchment)}
+.tofu-preview::after{background:var(--studio-ink)}
+.theme-option span{font-size:var(--font-size-xs);font-weight:var(--weight-semibold);color:var(--text-secondary)}
 .theme-option.active span{color:var(--accent)}
 
-.theme-option-label{display:inline-flex;align-items:center;gap:var(--space-1)}
+.theme-option-label{
+  display:inline-flex;align-items:center;justify-content:center;
+  gap:var(--space-1);
+}
 .theme-option-label svg{flex-shrink:0}
-/* ── Theme picker: tofu overrides inside settings panel ── */
+
+/* ── Theme picker inside Settings panel ── */
 .settings-panel .theme-picker{gap:var(--space-2)}
-.settings-panel .theme-option{border:1px solid var(--s-line);border-radius:10px;background:var(--s-white);box-shadow:var(--s-shadow-xs);transition:transform .12s,box-shadow .12s,border-color .12s,background .12s}
-.settings-panel .theme-option:hover{border-color:var(--s-line-strong);background:var(--s-cream);transform:translateY(-1px);box-shadow:var(--s-shadow-sm)}
-.settings-panel .theme-option:active{transform:translateY(1px);box-shadow:none}
-.settings-panel .theme-option.active{border-color:color-mix(in srgb,var(--s-gold) 50%,transparent);background:color-mix(in srgb,var(--s-gold) 14%,transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--s-gold) 25%,transparent);transform:none}
-.settings-panel .theme-preview{border-radius:6px;border:1px solid var(--s-line-strong)}
-.settings-panel .theme-option span{color:var(--s-ink-soft);font-weight:700;font-size:var(--font-size-xs);text-transform:uppercase;letter-spacing:.03em}
-.settings-panel .theme-option.active span{color:var(--s-ink);font-weight:900}
+.settings-panel .theme-option{
+  padding:var(--space-2);
+  border:1px solid var(--s-line-strong);
+  border-radius:var(--s-radius);
+  background:var(--s-white);
+  box-shadow:var(--s-shadow-xs);
+}
+.settings-panel .theme-option:hover{
+  border-color:color-mix(in srgb,var(--accent) 45%,var(--s-line-strong));
+  background:var(--s-card-hover);
+  box-shadow:var(--s-shadow-sm);
+}
+.settings-panel .theme-option:active{transform:none;box-shadow:none}
+.settings-panel .theme-option.active{
+  border-color:var(--accent);
+  background:color-mix(in srgb,var(--accent) 8%,var(--s-white));
+  box-shadow:0 0 0 1px var(--accent),var(--s-shadow-xs);
+  transform:none;
+}
+.settings-panel .theme-preview{
+  border-radius:var(--s-radius-sm);
+  border:1px solid var(--s-line);
+}
+.settings-panel .theme-option span{
+  color:var(--s-ink-soft);
+  font-weight:var(--weight-semibold);
+  font-size:var(--font-size-xs);
+  text-transform:none;
+  letter-spacing:0;
+}
+.settings-panel .theme-option.active span{
+  color:var(--s-ink);
+  font-weight:var(--weight-bold);
+}

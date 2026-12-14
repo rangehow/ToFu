@@ -22,6 +22,7 @@ function deferred<T>() {
 class Source extends EventTarget {
   closed = false;
   readyState = 0;
+  suspended = false;
   lastCloseStatus?: number;
   lastCloseCode?: string;
   onopen: (() => void) | null = null;
@@ -29,6 +30,10 @@ class Source extends EventTarget {
   onmessage: ((event: MessageEvent) => void) | null = null;
   constructor(readonly request: ConversationStreamRequest) { super(); }
   close() { this.closed = true; this.readyState = 2; }
+  setSuspended(next: boolean) {
+    this.suspended = next;
+    this.dispatchEvent(new Event(next ? 'suspend' : 'resume'));
+  }
   emit(type: string, fields: object, cursor = '') {
     this.dispatchEvent(new MessageEvent(type, { lastEventId: cursor, data: JSON.stringify({
       contract: 'tofu.conversation-sync.event/v1', conversationId: 'conv', type, ...fields,
@@ -1035,5 +1040,27 @@ describe('terminal 404/410 not-found halt', () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(api.snapshot).toHaveBeenCalledTimes(3);
     expect(sources).toHaveLength(3);
+  });
+
+  it('pauses the heartbeat silence timer while the underlying multiplexed source is hidden/suspended', async () => {
+    const { coordinator, api, sources } = fixture();
+    await coordinator.resume();
+    sources[0].emit('sync.heartbeat', { cursor: 'cursor-1', serverBootId: 'boot', degraded: false });
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({ state: 'live', retryCount: 0 });
+
+    // Tab becomes hidden: multiplexer closes native EventSource and dispatches 'suspend'.
+    sources[0].setSuspended(true);
+    await vi.advanceTimersByTimeAsync(Number(CONVERSATION_SYNC_STREAM_POLICY.reconnectGraceMs) * 4);
+    expect(conversationConnectionHealth.get('conv')?.state).toBe('live');
+    expect(conversationConnectionHealth.get('conv')?.retryCount).toBe(0);
+    expect(sources[0].closed).toBe(false);
+    expect(api.snapshot).toHaveBeenCalledTimes(1);
+
+    // Tab becomes visible again: silence timer re-arms fresh; if a frame arrives before grace expires, stays healthy.
+    sources[0].setSuspended(false);
+    await vi.advanceTimersByTimeAsync(Number(CONVERSATION_SYNC_STREAM_POLICY.reconnectGraceMs) - 500);
+    sources[0].emit('sync.heartbeat', { cursor: 'cursor-1', serverBootId: 'boot', degraded: false });
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({ state: 'live', retryCount: 0 });
+    expect(sources).toHaveLength(1);
   });
 });

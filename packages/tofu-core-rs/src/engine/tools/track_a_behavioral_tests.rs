@@ -3844,3 +3844,610 @@ fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
     assert!(!cl_err, "claude_code delegation failed: {cl_out}");
     assert_eq!(cl_out["runtime"], json!("claude_code"));
 }
+
+#[test]
+fn parallel_delegation_waves_dependencies_and_admit_dag_unification() {
+    let db = IsolatedTofuDb::start("parallel-dag", 17);
+    let client = db.client();
+    let owner = 17u64;
+    let root = temp_dir("parallel-dag-root");
+    let proj_a = root.join("project-a");
+    let proj_b = root.join("project-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    for repo in [&proj_a, &proj_b] {
+        assert!(Command::new("git")
+            .args(["init", "--initial-branch=main"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "user.name", "Tofu Test"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "user.email", "tofu@test.local"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "commit.gpgsign", "false"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(repo.join("README.md"), "base\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let proj_a_str = normalize_project_path(&proj_a.to_string_lossy());
+    let proj_b_str = normalize_project_path(&proj_b.to_string_lossy());
+
+    let coord_port = ProductionToolPort::new(proj_a.clone(), owner, "t-coord-par", None, None)
+        .with_storage(Arc::clone(&client), "conv-coord-par")
+        .with_data_root(root.clone())
+        .with_session_role(SessionRole::ProjectCoordinatorL1);
+
+    // 1. Causal wave resource keys allow parallel delegations, cross-project routes/landings,
+    //    while serializing duplicate idempotency_key or same-project landings.
+    let del1 = ToolCall {
+        id: "c1".into(),
+        name: "delegate_project_work".into(),
+        arguments: json!({"objective": "a", "idempotency_key": "k-1"}).to_string(),
+    };
+    let del2 = ToolCall {
+        id: "c2".into(),
+        name: "delegate_project_work".into(),
+        arguments: json!({"objective": "b", "idempotency_key": "k-2"}).to_string(),
+    };
+    let del1_dup = ToolCall {
+        id: "c3".into(),
+        name: "delegate_project_work".into(),
+        arguments: json!({"objective": "a", "idempotency_key": "k-1"}).to_string(),
+    };
+    let p1 = coord_port.mutating_target_paths(&del1).expect("del1 key");
+    let p2 = coord_port.mutating_target_paths(&del2).expect("del2 key");
+    let p1_dup = coord_port
+        .mutating_target_paths(&del1_dup)
+        .expect("del1_dup key");
+    assert_ne!(p1, p2, "distinct delegations must have disjoint wave keys");
+    assert_eq!(p1, p1_dup, "duplicate idempotency_key must serialize");
+
+    let rev_land_a1 = ToolCall {
+        id: "r1".into(),
+        name: "review_project_work".into(),
+        arguments: json!({"assignment_id": "asgn-1", "land": true, "project_path": proj_a_str})
+            .to_string(),
+    };
+    let rev_land_a2 = ToolCall {
+        id: "r2".into(),
+        name: "review_project_work".into(),
+        arguments: json!({"assignment_id": "asgn-2", "land": true, "project_path": proj_a_str})
+            .to_string(),
+    };
+    let rev_land_b = ToolCall {
+        id: "r3".into(),
+        name: "review_project_work".into(),
+        arguments: json!({"assignment_id": "asgn-3", "land": true, "project_path": proj_b_str})
+            .to_string(),
+    };
+    let la1 = coord_port.mutating_target_paths(&rev_land_a1).unwrap();
+    let la2 = coord_port.mutating_target_paths(&rev_land_a2).unwrap();
+    let lb = coord_port.mutating_target_paths(&rev_land_b).unwrap();
+    assert!(
+        la1.iter().any(|k| la2.contains(k)),
+        "same-project landings must share project lock key"
+    );
+    assert!(
+        !la1.iter().any(|k| lb.contains(k)),
+        "cross-project landings must be disjoint"
+    );
+
+    // 2. Delegation `dependencies`: park downstream worker B until A completes,
+    //    then automatically branch B off A's unlanded commit and cascade block to C on cancel.
+    let (e, a_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Implement core lib",
+            "title": "Step A",
+            "project_path": proj_a_str,
+            "idempotency_key": "dep-a",
+        }),
+    );
+    assert!(!e, "delegate A failed: {a_out}");
+    let a_id = a_out["assignment_id"].as_str().unwrap().to_owned();
+    let a_conv = a_out["worker_conversation_id"].as_str().unwrap().to_owned();
+    let a_ws = a_out["workspace"].as_str().unwrap().to_owned();
+
+    let (e, b_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Build on core lib",
+            "title": "Step B",
+            "project_path": proj_a_str,
+            "dependencies": [a_id],
+            "board_task_keys": ["board-b"],
+            "idempotency_key": "dep-b",
+        }),
+    );
+    assert!(!e, "delegate B failed: {b_out}");
+    assert_eq!(b_out["status"], json!("waiting_dependencies"));
+    assert_eq!(b_out["waiting_on"], json!([a_id]));
+    let b_id = b_out["assignment_id"].as_str().unwrap().to_owned();
+
+    let (e, c_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Finalize after Step B",
+            "title": "Step C",
+            "project_path": proj_a_str,
+            "dependencies": [b_id],
+            "idempotency_key": "dep-c",
+        }),
+    );
+    assert!(!e, "delegate C failed: {c_out}");
+    assert_eq!(c_out["status"], json!("waiting_dependencies"));
+    let c_id = c_out["assignment_id"].as_str().unwrap().to_owned();
+
+    // Commit a file in Worker A's isolated worktree and settle A as completed.
+    fs::write(Path::new(&a_ws).join("core_a.txt"), "from-worker-a\n").unwrap();
+    assert!(Command::new("git")
+        .args(["-C", &a_ws, "add", "core_a.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["-C", &a_ws, "commit", "-m", "add core_a"])
+        .status()
+        .unwrap()
+        .success());
+    settle_delegated_worker_attempt(
+        &client,
+        owner,
+        &a_conv,
+        a_out["attempt_id"].as_str(),
+        &json!({
+            "owner": owner,
+            "assignmentId": a_id,
+            "parentConversationId": "conv-coord-par",
+            "projectPath": proj_a_str,
+            "workspace": a_ws,
+            "branch": a_out["branch"],
+            "baseCommit": a_out["base_commit"],
+            "title": "Step A",
+        }),
+        "completed",
+        "Added core_a.txt",
+        None,
+        &root,
+        None,
+    );
+
+    // Worker B must have auto-launched with A's commit already present in B's worktree!
+    let (_, b_live, _) = find_assignment(&client, owner, &b_id).unwrap().unwrap();
+    assert_eq!(
+        b_live["status"],
+        json!("running"),
+        "B should auto-launch: {b_live}"
+    );
+    let b_ws = b_live["workspace"].as_str().unwrap();
+    assert!(
+        Path::new(b_ws).join("core_a.txt").is_file(),
+        "B's worktree must chain directly off A's unlanded commit"
+    );
+
+    // Cancelling B must cascade `"blocked"` to parked dependent C!
+    let (e, cancel_b) = call_tool(
+        &coord_port,
+        "cancel_project_work",
+        json!({"assignment_id": b_id, "cause": "coordinator_cancel", "reason": "test cascade"}),
+    );
+    assert!(!e, "cancel B failed: {cancel_b}");
+    let (_, c_after, _) = find_assignment(&client, owner, &c_id).unwrap().unwrap();
+    assert_eq!(
+        c_after["status"],
+        json!("blocked"),
+        "C should be blocked: {c_after}"
+    );
+    assert_eq!(c_after["blocked_by"], json!(b_id));
+
+    // 3. `admit_dag` admits >4 parallel nodes with unlimited slots (`maxParallelSlots == 0`),
+    //    auto-fills models, binds `Admitting -> Running`, writes canonical `dagPump`,
+    //    and persists `dispatch_effects` + `pendingDispatchEffects`!
+    let specs: Vec<Value> = (1..=6)
+        .map(|i| {
+            json!({
+                "nodeId": format!("mod-{i}"),
+                "title": format!("Module {i}"),
+                "promptSpec": format!("Implement module {i}"),
+                "dependsOn": [],
+                "readScopes": [format!("src/m{i}")],
+                "writeScopes": [format!("src/m{i}")],
+                "acceptanceChecks": [],
+            })
+        })
+        .collect();
+    let (e, dag_out) = call_tool(
+        &coord_port,
+        "admit_dag",
+        json!({
+            "project_path": proj_b_str,
+            "specs": specs,
+        }),
+    );
+    assert!(!e, "admit_dag failed: {dag_out}");
+    assert_eq!(dag_out["dag_revision"], json!(1));
+    assert_eq!(dag_out["max_parallel_slots"], json!(0));
+    let effect_id = dag_out["pending_effect_id"]
+        .as_str()
+        .expect("pending_effect_id must be persisted");
+    assert!(effect_id.starts_with("effects:"));
+    assert_eq!(
+        dag_out["effects"]["spawnCommands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6,
+        "all 6 parallel nodes must spawn with zero 4-slot cap"
+    );
+    for i in 1..=6 {
+        let nid = format!("mod-{i}");
+        let node = &dag_out["nodes"][&nid];
+        assert_eq!(
+            node["state"]["status"],
+            json!("running"),
+            "node {nid} must be bound Admitting -> Running: {node}"
+        );
+        assert!(
+            node["state"]["worker_conv_id"]
+                .as_str()
+                .is_some_and(|c| c.starts_with(&format!("dag-{owner}-"))),
+            "node {nid} missing canonical dag worker conv id: {node}"
+        );
+        assert!(
+            node["model"].as_str().is_some_and(|m| !m.is_empty()),
+            "node {nid} should auto-fill model: {node}"
+        );
+    }
+
+    let head = project_dispatch_get(&client, owner, &proj_b_str, "head", "root").unwrap();
+    let head_state = &head["value"]["state"];
+    assert_eq!(head_state["dagPump"]["dagRevision"], json!(1));
+    assert_eq!(head_state["dagPump"]["maxParallelSlots"], json!(0));
+    assert_eq!(head_state["dagPump"]["needsSweep"], json!(true));
+    assert_eq!(
+        head_state["dagPump"]["nodeIds"].as_array().unwrap().len(),
+        6
+    );
+    assert_eq!(head_state["pendingDispatchEffects"], json!([effect_id]));
+
+    let eff_doc =
+        project_dispatch_get(&client, owner, &proj_b_str, "dispatch_effects", effect_id).unwrap();
+    assert_eq!(
+        eff_doc["value"]["spawnCommands"].as_array().unwrap().len(),
+        6
+    );
+
+    let (e, board) = call_tool(
+        &coord_port,
+        "topology_board",
+        json!({"project_path": proj_b_str}),
+    );
+    assert!(!e, "topology_board failed: {board}");
+    assert_eq!(board["dag_revision"], json!(1));
+}
+
+#[test]
+fn swarm_registry_manage_agents_stop_land_and_cleanup_lifecycle() {
+    use crate::engine::resident::{SwarmAgentState, SwarmSessionRegistry, SwarmSessionState};
+
+    let db = IsolatedTofuDb::start("swarm-manage", 23);
+    let client = db.client();
+    let owner = 23u64;
+    let root = temp_dir("swarm-manage-root");
+    let repo = root.join("target-repo");
+    fs::create_dir_all(&repo).unwrap();
+    for args in [
+        vec!["init", "--initial-branch=main"],
+        vec!["config", "user.name", "Swarm Test"],
+        vec!["config", "user.email", "swarm@test.local"],
+        vec!["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(repo.join("README.md"), "initial\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let swarms = Arc::new(SwarmSessionRegistry::new());
+    let run_id = "run-11223344556677889900aabb";
+    let swarm_key = format!("swarm:{owner}:conv-swarm-mgmt");
+    let cancel_a = CancelToken::new();
+    let cancel_b = CancelToken::new();
+
+    swarms.register_admitted_session(SwarmSessionState {
+        owner_user_id: owner,
+        swarm_id: swarm_key.clone(),
+        swarm_run_id: run_id.into(),
+        active: true,
+        task_aliases: vec!["conv-swarm-mgmt".into(), run_id.into()],
+        terminated: false,
+        awaiting_continue: false,
+        cancel: CancelToken::new(),
+        agents: vec![
+            SwarmAgentState {
+                agent_id: "coder-1".into(),
+                role: "coder".into(),
+                status: "running".into(),
+                cancel: cancel_a.clone(),
+            },
+            SwarmAgentState {
+                agent_id: "coder-2".into(),
+                role: "coder".into(),
+                status: "pending".into(),
+                cancel: cancel_b.clone(),
+            },
+        ],
+    });
+    assert!(swarms.observes_native_members(owner, &swarm_key, run_id, &["coder-1", "coder-2"]));
+    assert_eq!(
+        swarms.active_sessions_for_alias(owner, "conv-swarm-mgmt"),
+        vec![(swarm_key.clone(), run_id.to_owned())]
+    );
+
+    // Seed durable swarm session header & agents so `manage_agents` can stop `coder-2` live.
+    client
+        .command(
+            "swarm.session.save",
+            json!({
+                "swarm_key": swarm_key,
+                "conv_id": "conv-swarm-mgmt",
+                "task_id": run_id,
+                "status": "running",
+                "specs": [{"agent_id": "coder-1"}, {"agent_id": "coder-2"}],
+                "config": {"user_id": owner},
+                "now_ms": 1_700_000_000_000u64,
+            })
+            .as_object(),
+            Some("seed-swarm-sess"),
+            None,
+        )
+        .unwrap();
+
+    // Prepare a real managed Swarm worktree & commit for `coder-1` and archive it.
+    let wt_root = root
+        .join("worktrees")
+        .join("swarm")
+        .join(format!("u{owner}"));
+    fs::create_dir_all(&wt_root).unwrap();
+    let branch_1 = "swarm/11223344/coder-1";
+    let wt_1 = wt_root.join("wt-coder-1");
+    assert!(Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            wt_1.to_str().unwrap(),
+            "-b",
+            branch_1,
+            "HEAD",
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(wt_1.join("swarm_out.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+    assert!(Command::new("git")
+        .args(["-C", wt_1.to_str().unwrap(), "add", "swarm_out.rs"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            wt_1.to_str().unwrap(),
+            "commit",
+            "-m",
+            "swarm coder-1"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let tip_1 = String::from_utf8(
+        Command::new("git")
+            .args(["-C", wt_1.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // Leave unrelated dirty change in canonical repo to prove `manage_agents(action="land")` preserves it!
+    fs::write(repo.join("README.md"), "initial\ndirty local edit\n").unwrap();
+
+    let archive_key = tofu_storage_client::swarm_archive::key(owner as i64, run_id, "coder-1");
+    let archive_record = json!({
+        "format": tofu_storage_client::swarm_archive::FORMAT,
+        "ownerId": owner as i64,
+        "tenantId": TENANT_ID,
+        "conversationId": "conv-swarm-mgmt",
+        "swarmRunId": run_id,
+        "agentId": "coder-1",
+        "role": "coder",
+        "objective": "Add swarm_out.rs",
+        "status": "completed",
+        "result": {
+            "final_answer": "Added swarm_out.rs",
+            "project_path": repo.to_string_lossy(),
+            "workspace": wt_1.to_string_lossy(),
+            "branch": branch_1,
+            "head_commit": tip_1,
+            "landed": false,
+        },
+        "updatedAtMs": 1_700_000_000_100u64,
+    });
+    client
+        .command(
+            "record.put",
+            json!({
+                "namespace": tofu_storage_client::swarm_archive::NAMESPACE,
+                "key": archive_key,
+                "value": archive_record,
+            })
+            .as_object(),
+            Some("seed-swarm-archive-1"),
+            None,
+        )
+        .unwrap();
+
+    let mut port = ProductionToolPort::new(repo.clone(), owner, "t-swarm-mgmt", None, None)
+        .with_storage(Arc::clone(&client), "conv-swarm-mgmt")
+        .with_data_root(root.clone())
+        .with_session_role(SessionRole::ProjectCoordinatorL1);
+    #[cfg(target_os = "linux")]
+    {
+        port.swarm_sessions = Some(Arc::clone(&swarms));
+    }
+
+    // 1. Live `stop` of pending `coder-2` cancels its token without aborting `coder-1`.
+    let (e, stop_out) = call_tool(
+        &port,
+        "manage_agents",
+        json!({"action": "stop", "agent_id": "coder-2", "swarm_run_id": run_id}),
+    );
+    assert!(!e, "manage_agents stop failed: {stop_out}");
+    assert!(cancel_b.is_cancelled(), "coder-2 cancel token must fire");
+    assert!(!cancel_a.is_cancelled(), "coder-1 must remain uncancelled");
+
+    // 2. Explicit `land` merges `coder-1` safely, preserves dirty README.md, reclaims worktree,
+    //    and updates the durable `swarm.run_results.v1` archive record!
+    let (e, land_out) = call_tool(
+        &port,
+        "manage_agents",
+        json!({"action": "land", "agent_id": "coder-1", "swarm_run_id": run_id}),
+    );
+    assert!(!e, "manage_agents land failed: {land_out}");
+    assert_eq!(land_out["ok"], json!(true));
+    assert_eq!(land_out["results"][0]["landed"], json!(true));
+    assert!(repo.join("swarm_out.rs").is_file());
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "initial\ndirty local edit\n"
+    );
+    assert!(!wt_1.exists(), "landed worktree must be reclaimed");
+
+    // Verify `get_agent_result` reflects updated `landed: true` from archive!
+    let (e, res_out) = call_tool(
+        &port,
+        "get_agent_result",
+        json!({"swarm_run_id": run_id, "agent_id": "coder-1"}),
+    );
+    assert!(!e, "get_agent_result failed: {res_out}");
+    assert_eq!(res_out["landed"], json!(true));
+    assert!(res_out["landed_sha"].as_str().is_some());
+
+    // 3. Explicit `cleanup` refuses dirty worktrees unless `force=true`, then reclaims cleanly!
+    let branch_dirty = "swarm/11223344/coder-dirty";
+    let wt_dirty = wt_root.join("wt-coder-dirty");
+    assert!(Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            wt_dirty.to_str().unwrap(),
+            "-b",
+            branch_dirty,
+            "HEAD",
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(wt_dirty.join("uncommitted.txt"), "wip\n").unwrap();
+    let dirty_key = tofu_storage_client::swarm_archive::key(owner as i64, run_id, "coder-dirty");
+    client
+        .command(
+            "record.put",
+            json!({
+                "namespace": tofu_storage_client::swarm_archive::NAMESPACE,
+                "key": dirty_key,
+                "value": {
+                    "format": tofu_storage_client::swarm_archive::FORMAT,
+                    "ownerId": owner as i64,
+                    "tenantId": TENANT_ID,
+                    "conversationId": "conv-swarm-mgmt",
+                    "swarmRunId": run_id,
+                    "agentId": "coder-dirty",
+                    "role": "coder",
+                    "objective": "wip",
+                    "status": "failed",
+                    "result": {
+                        "error_message": "stopped",
+                        "project_path": repo.to_string_lossy(),
+                        "workspace": wt_dirty.to_string_lossy(),
+                        "branch": branch_dirty,
+                    },
+                    "updatedAtMs": 1_700_000_000_200u64,
+                },
+            })
+            .as_object(),
+            Some("seed-swarm-archive-dirty"),
+            None,
+        )
+        .unwrap();
+
+    let (e_refused, clean_refused) = call_tool(
+        &port,
+        "manage_agents",
+        json!({"action": "cleanup", "agent_id": "coder-dirty", "swarm_run_id": run_id}),
+    );
+    assert!(
+        e_refused && clean_refused["ok"] == json!(false),
+        "cleanup without force must refuse dirty worktree: {clean_refused}"
+    );
+    assert!(
+        wt_dirty.exists(),
+        "dirty worktree must remain until force=true"
+    );
+
+    let (e_forced, clean_forced) = call_tool(
+        &port,
+        "manage_agents",
+        json!({"action": "cleanup", "agent_id": "coder-dirty", "swarm_run_id": run_id, "force": true}),
+    );
+    assert!(!e_forced, "cleanup with force=true failed: {clean_forced}");
+    assert_eq!(clean_forced["results"][0]["cleaned"], json!(true));
+    assert!(!wt_dirty.exists(), "forced cleanup must remove worktree");
+}

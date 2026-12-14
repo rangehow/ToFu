@@ -122,11 +122,14 @@ pub const INTERACTIVE_WEB_PRESENTATION_GUIDE: &str = "\
 const DELEGATED_WORKER_ROLE_GUIDANCE: &str = "\
 You are a delegated Project Worker (`TaskWorkerL2`) executing a scoped assignment for your Coordinator. \
 You have full workspace filesystem, search, patch, git, and shell (`run_command`) tools inside your \
-assigned workspace/worktree. Execute the objective thoroughly, run the required verification commands \
-to prove your changes pass, commit clean worktree checkpoints when working in a git worktree \
-(`integration_checkpoint` or git commit as instructed), and return a concise, evidence-backed summary \
-listing files changed, verification commands run, and exact outcomes. Never ask the human directly; \
-resolve engineering choices within scope and report genuine blockers cleanly to your Coordinator.";
+assigned workspace/worktree. For multi-module exploration, parallel edits/tests across independent \
+subtasks, or cross-repo analysis, you may also fan out an in-turn Agent Swarm (`spawn_agents` -> \
+`poll` -> `get_agent_result` -> `manage_agents(action=\"land\"|\"cleanup\")`). Execute the objective \
+thoroughly, run the required verification commands to prove your changes pass, commit clean worktree \
+checkpoints when working in a git worktree (`integration_checkpoint` or git commit as instructed), \
+and return a concise, evidence-backed summary listing files changed, verification commands run, and \
+exact outcomes. Never ask the human directly; resolve engineering choices within scope and report \
+genuine blockers cleanly to your Coordinator.";
 
 fn fn_spec(name: &str, description: &str, parameters: Value) -> Value {
     json!({

@@ -374,22 +374,64 @@ export function createConversationTurnRuntime(
       onTurnDelta(delta) {
         // Upserts, tombstones and queue changes have the same revision fence
         // as patches. A vacuous patch-only check acknowledged rejected rows.
-        if (Number(delta.conversationRevision || 0)
-            < store.getState().conversationRevision) return false;
+        // However, a single atomic server command (e.g. `turn.create_pair` with
+        // `dispatch_worker: true`) writes a `turn.upsert` at revision N and a
+        // status event at revision N+1, returning N+1 in the HTTP ACK before
+        // SSE delivers N. When EVERY effect of an older-revision delta is
+        // already reflected in local state at >= revision/lifecycle rank,
+        // consume its replay cursor cleanly instead of tearing down SSE and
+        // refetching a full `/sync` snapshot.
+        const incomingTurns = records(delta.turns);
+        const incomingPatches = records(delta.turnPatches);
+        const incomingAttempts = records(delta.attempts);
+        const incomingDeleted = Array.isArray(delta.deletedTurnIds) ? delta.deletedTurnIds : [];
+        const incomingQueueUpserts = records(delta.queueItemUpserts);
+        const incomingRemovedQueue = Array.isArray(delta.removedQueueIds) ? delta.removedQueueIds : [];
+        const attemptRank = (status: unknown): number => {
+          if (status === 'completed' || status === 'interrupted'
+              || status === 'truncated' || status === 'failed') return 2;
+          if (status === 'running') return 1;
+          return 0;
+        };
+        const effectsReflected = (state: TurnState): boolean => {
+          const turnsOk = incomingTurns.every((incoming) => {
+            const local = state.turnsById[stringValue(incoming.turnId)];
+            return Boolean(local && Number(local.projectionRevision)
+              >= Number(incoming.projectionRevision));
+          });
+          const deletedOk = incomingDeleted.every(
+            (id) => typeof id === 'string' && !state.turnsById[id],
+          );
+          const patchesOk = incomingPatches.every((change) => {
+            const turnId = stringValue(change.turnId);
+            const target = Number(change.targetProjectionRevision || 0);
+            return Boolean(turnId && target > 0
+              && Number(state.turnsById[turnId]?.projectionRevision || 0) >= target);
+          });
+          const attemptsOk = incomingAttempts.every((incoming) => {
+            const attemptId = stringValue(incoming.attemptId);
+            if (!attemptId) return false;
+            const local = state.attemptsById[attemptId];
+            return Boolean(local && attemptRank(local.status) >= attemptRank(incoming.status));
+          });
+          const queueUpsertsOk = incomingQueueUpserts.every((incoming) => {
+            const queueId = stringValue(incoming.queueId);
+            return Boolean(queueId && state.queueItems.some((item) => item.queueId === queueId));
+          });
+          const queueRemovedOk = incomingRemovedQueue.every(
+            (id) => typeof id === 'string' && !state.queueItems.some((item) => item.queueId === id),
+          );
+          return turnsOk && deletedOk && patchesOk && attemptsOk && queueUpsertsOk && queueRemovedOk;
+        };
+        const currentState = store.getState();
+        if (Number(delta.conversationRevision || 0) < currentState.conversationRevision) {
+          const hasVerifiableEffect = incomingTurns.length + incomingPatches.length
+            + incomingAttempts.length + incomingDeleted.length
+            + incomingQueueUpserts.length + incomingRemovedQueue.length > 0;
+          return hasVerifiableEffect && effectsReflected(currentState);
+        }
         store.dispatch({ type: 'snapshot', snapshot: delta });
-        const state = store.getState();
-        const rowsApplied = records(delta.turns).every((incoming) => {
-          const local = state.turnsById[stringValue(incoming.turnId)];
-          return Boolean(local && Number(local.projectionRevision)
-            >= Number(incoming.projectionRevision));
-        }) && (Array.isArray(delta.deletedTurnIds) ? delta.deletedTurnIds : [])
-          .every((id) => typeof id === 'string' && !state.turnsById[id]);
-        return rowsApplied && records(delta.turnPatches).every((change) => {
-          const turnId = stringValue(change.turnId);
-          const target = Number(change.targetProjectionRevision || 0);
-          return Boolean(turnId && target > 0
-            && Number(state.turnsById[turnId]?.projectionRevision || 0) >= target);
-        });
+        return effectsReflected(store.getState());
       },
       onProtocolError: options.onProtocolError,
       onHealth(conversationId, health, demand) {

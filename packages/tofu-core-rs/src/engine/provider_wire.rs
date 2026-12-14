@@ -5701,11 +5701,23 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         Ok(stream) => {
                             let header_retry_after = stream.retry_after_secs;
                             let mut emitted_any = false;
+                            let mut first_token_ms: Option<u64> = None;
                             let mut report = stream_decode(
                                 &prepared,
                                 stream,
                                 &attempt_trace,
                                 &mut |item| {
+                                    if first_token_ms.is_none()
+                                        && matches!(
+                                            item,
+                                            StreamItem::Text(_)
+                                                | StreamItem::Thinking(_)
+                                                | StreamItem::ToolCall(_)
+                                        )
+                                    {
+                                        first_token_ms =
+                                            Some(stream_started.elapsed().as_millis() as u64);
+                                    }
                                     emitted_any = true;
                                     on_item(item);
                                 },
@@ -5745,6 +5757,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             target,
                                             &attempt_trace,
                                             stream_elapsed_ms,
+                                            first_token_ms,
                                         );
                                         return (
                                             ProviderOutcome::Completed {
@@ -5882,6 +5895,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             target,
                                             &attempt_trace,
                                             stream_elapsed_ms,
+                                            first_token_ms,
                                         );
                                     }
                                     return (report.outcome, total_attempts);
@@ -5921,6 +5935,7 @@ fn stamp_dispatch_usage_metadata(
     target: &WireEndpointTarget,
     trace_id: &str,
     stream_elapsed_ms: u64,
+    first_token_ms: Option<u64>,
 ) {
     if !usage.is_object() {
         *usage = Value::Object(serde_json::Map::new());
@@ -5930,6 +5945,10 @@ fn stamp_dispatch_usage_metadata(
     };
     map.entry("stream_elapsed_ms".to_owned())
         .or_insert_with(|| json!(stream_elapsed_ms));
+    if let Some(ttft_ms) = first_token_ms {
+        map.entry("ttft_ms".to_owned())
+            .or_insert_with(|| json!(ttft_ms));
+    }
     if !trace_id.is_empty() {
         map.entry("trace_id".to_owned())
             .or_insert_with(|| json!(trace_id));

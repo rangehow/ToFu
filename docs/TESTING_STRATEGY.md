@@ -26,8 +26,8 @@ still govern the Rust and browser suites.
 - `make test-native` runs the focused standalone suites.
 - `make test-contract-wiring` runs the authz matcher, registration,
   strict-storage and real-authority core-read audits together.
-- `make test-coverage` runs the recorded `tofu-front-host` line/function/region
-  coverage floor from `docs/coverage_baseline.json`.
+- `make test-coverage` runs the recorded line/function coverage floors from
+  `docs/coverage_baseline.json` across the contract and execution owners.
 - `make test-api`, `test-api-core`, `test-server`, `test-execution-host`,
   `test-engine`, `test-storage`, `test-project`, `test-contracts`,
   `test-mcp`, `test-harness-index` and the other `test-*` targets select one
@@ -199,14 +199,17 @@ handler test. A new storage operation must be added to the contract first.
 ## Coverage
 
 `make test-coverage` runs `cargo llvm-cov --tests` for the contract generators
-and execution owners and enforces the floors in
-`docs/coverage_baseline.json`: `tofu-front-host` 54% lines / 55% functions,
-`tofu-contracts` 30% / 26%, `tofu-xtask` 78% / 62%, `tofu-runtime` 50% / 54%,
-plus `--lib` floors for the resident engine (`tofu-core-rs` 37% / 35%) and the
-server composition/execution host (`tofu-server` 42% / 34%). The baseline is a
-ratchet: raise it when a change improves coverage; never lower it to pass a
-change. The command fails with an install hint when `cargo-llvm-cov` is absent
-rather than silently skipping the gate.
+and execution owners and enforces the floors in `docs/coverage_baseline.json`:
+`tofu-front-host` 58% lines / 57% functions, `tofu-contracts` 79% / 72%,
+`tofu-compaction` 84% / 81%, `tofu-business-domains` 79% / 75%,
+`tofu-turn-lifecycle` 87% / 84%, `tofu-channels-router` 78% / 68%,
+`tofu-runtime-ops` 86% / 74%, `tofu-core-utils` 78% / 71%,
+`tofu-orchestration` 76% / 76%, `tofu-xtask` 80% / 67%, `tofu-runtime`
+86% / 78%, plus `--lib` floors for the resident engine (`tofu-core-rs`
+49% / 43%) and the server composition/execution host (`tofu-server` 60% / 48%).
+The baseline is a ratchet: raise it when a change improves coverage; never lower
+it to pass a change. The command fails with an install hint when
+`cargo-llvm-cov` is absent rather than silently skipping the gate.
 
 ## Frontend policy
 

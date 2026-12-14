@@ -55,19 +55,6 @@ impl ServeContext {
         model: &str,
         trace_id: &str,
     ) -> Option<Arc<dyn CompactionSummarizer>> {
-        let tenant = self
-            .client
-            .tenant_id()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        let config_dir = if self.data_root.join("config").is_dir() {
-            self.data_root.join("config")
-        } else {
-            self.data_root.clone()
-        };
-        let resolver =
-            StorageProviderResolver::for_storage_client(Arc::clone(&self.client), config_dir)
-                .with_oauth_manager(Arc::clone(&self.oauth_manager));
         let explicit_model = attempt_config
             .get("compactionModel")
             .or_else(|| attempt_config.get("compaction_model"))
@@ -75,111 +62,223 @@ impl ServeContext {
             .or_else(|| attempt_config.get("summary_model"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let resolved_cheap = if let Some(explicit) = explicit_model {
-            let lookup = RouteLookup {
-                tenant_id: tenant.clone(),
-                ..RouteLookup::for_model(self.owner_user_id, explicit)
-            };
-            resolver
-                .resolve_all(&lookup)
-                .ok()
-                .filter(|routes| !routes.is_empty())
-                .map(|routes| (explicit.to_owned(), routes))
-        } else {
-            resolver
-                .resolve_cheap_compaction_routes_vs_main(self.owner_user_id, &tenant, Some(model))
-                .ok()
-                .flatten()
-        };
-        let (summary_model, targets) = if let Some((cheap_model, routes)) = resolved_cheap {
-            let targets = routes
-                .into_iter()
-                .map(|route| {
-                    let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
-                    WireEndpointTarget::from_resolved(route, cap)
-                })
-                .collect::<Vec<_>>();
-            (cheap_model, targets)
-        } else {
-            let fallback_targets: Vec<WireEndpointTarget> = provider
-                .routes
-                .get(model)?
-                .iter()
-                .map(|target| {
-                    let mut cloned = target.clone();
-                    cloned.max_tokens = cloned.max_tokens.min(2048);
-                    cloned
-                })
-                .collect();
-            if fallback_targets.is_empty() {
-                return None;
-            }
-            (model.to_owned(), fallback_targets)
-        };
-        let summary_provider = Arc::new(ResilientStreamingProvider {
-            routes: HashMap::from([(summary_model.clone(), targets)]),
-            transport: Arc::clone(&self.transport),
-            retry: RetryBackoffConfig {
-                max_retries_per_endpoint: 0,
-                max_total_attempts: 1,
-                ..RetryBackoffConfig::default()
-            },
-            temperature: None,
-            tools: None,
-            // Background L2/L3 JSON sealing never enables reasoning/thinking and
-            // uses an isolated compaction lineage so it never thrashes the main
-            // conversation's KV prompt-cache affinity.
-            reasoning: None,
-            lineage: if provider.lineage.is_empty() {
-                String::new()
-            } else {
-                format!("{}:compaction", provider.lineage)
-            },
-            working_dir: provider.working_dir.clone(),
-            trace_id: format!("{trace_id}-ledger-compaction"),
-            sleep_fn: None,
-            circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
-            wire_extras: None,
-        });
-        let owner = self.owner_user_id;
-        let usage_client = Arc::clone(&self.client);
-        let usage_conv = provider.lineage.clone();
-        let usage_task = trace_id.to_owned();
-        let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
-            .with_usage_hook(Arc::new(move |used_model, usage| {
-                let counts = super::super::cost::extract_usage_counts(usage);
-                let cost_usd = super::super::cost::estimate_raw_usage_cost_usd(used_model, usage);
-                let ts_ms = now_unix_ms();
-                // Persist background compaction spend durably with full cache-token
-                // and USD cost accounting via the unified pricing authority.
-                let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
-                let put_payload = json!({
-                    "namespace": "compaction_usage_v1",
-                    "key": record_key,
-                    "value": {
-                        "ownerUserId": owner,
-                        "conversationId": usage_conv,
-                        "taskId": usage_task,
-                        "model": used_model,
-                        "promptTokens": counts.input_tokens,
-                        "completionTokens": counts.output_tokens,
-                        "cacheReadTokens": counts.cache_read_tokens,
-                        "cacheWriteTokens": counts.cache_write_tokens,
-                        "thinkingTokens": counts.thinking_tokens,
-                        "costUsd": cost_usd,
-                        "recordedAtMs": ts_ms,
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let fallback_targets: Vec<WireEndpointTarget> = provider
+            .routes
+            .get(model)
+            .map(|targets| {
+                targets
+                    .iter()
+                    .map(|target| {
+                        let mut cloned = target.clone();
+                        cloned.max_tokens = cloned.max_tokens.min(2048);
+                        cloned
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if explicit_model.is_none() && fallback_targets.is_empty() {
+            return None;
+        }
+        // Defer cheap-model route resolution and credential decryption until a
+        // background compaction ticket actually executes: short turns never
+        // compact and should not pay a `model_routing.get` + secret-open roundtrip
+        // on the Turn startup critical path.
+        Some(Arc::new(LazyCompactionSummarizer::new(
+            Arc::clone(&self.client),
+            self.owner_user_id,
+            self.data_root.clone(),
+            Arc::clone(&self.oauth_manager),
+            Arc::clone(&self.transport),
+            Arc::clone(&self.circuit_breaker),
+            explicit_model,
+            model.to_owned(),
+            fallback_targets,
+            provider.lineage.clone(),
+            provider.working_dir.clone(),
+            trace_id.to_owned(),
+        )))
+    }
+}
+
+struct LazyCompactionSummarizer {
+    client: Arc<StorageV2Client>,
+    owner_user_id: u64,
+    data_root: PathBuf,
+    oauth_manager: Arc<OAuthTokenManager>,
+    transport: Arc<HttpStreamingTransport>,
+    circuit_breaker: Arc<ProviderCircuitBreaker>,
+    explicit_model: Option<String>,
+    model: String,
+    fallback_targets: Vec<WireEndpointTarget>,
+    lineage: String,
+    working_dir: String,
+    trace_id: String,
+    inner: std::sync::OnceLock<Option<Arc<dyn CompactionSummarizer>>>,
+}
+
+impl LazyCompactionSummarizer {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        client: Arc<StorageV2Client>,
+        owner_user_id: u64,
+        data_root: PathBuf,
+        oauth_manager: Arc<OAuthTokenManager>,
+        transport: Arc<HttpStreamingTransport>,
+        circuit_breaker: Arc<ProviderCircuitBreaker>,
+        explicit_model: Option<String>,
+        model: String,
+        fallback_targets: Vec<WireEndpointTarget>,
+        lineage: String,
+        working_dir: String,
+        trace_id: String,
+    ) -> Self {
+        Self {
+            client,
+            owner_user_id,
+            data_root,
+            oauth_manager,
+            transport,
+            circuit_breaker,
+            explicit_model,
+            model,
+            fallback_targets,
+            lineage,
+            working_dir,
+            trace_id,
+            inner: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn resolve(&self) -> Option<&Arc<dyn CompactionSummarizer>> {
+        self.inner
+            .get_or_init(|| {
+                let tenant = self
+                    .client
+                    .tenant_id()
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                let config_dir = if self.data_root.join("config").is_dir() {
+                    self.data_root.join("config")
+                } else {
+                    self.data_root.clone()
+                };
+                let resolver = StorageProviderResolver::for_storage_client(
+                    Arc::clone(&self.client),
+                    config_dir,
+                )
+                .with_oauth_manager(Arc::clone(&self.oauth_manager));
+                let resolved_cheap = if let Some(explicit) = self.explicit_model.as_deref() {
+                    let lookup = RouteLookup {
+                        tenant_id: tenant.clone(),
+                        ..RouteLookup::for_model(self.owner_user_id, explicit)
+                    };
+                    resolver
+                        .resolve_all(&lookup)
+                        .ok()
+                        .filter(|routes| !routes.is_empty())
+                        .map(|routes| (explicit.to_owned(), routes))
+                } else {
+                    resolver
+                        .resolve_cheap_compaction_routes_vs_main(
+                            self.owner_user_id,
+                            &tenant,
+                            Some(&self.model),
+                        )
+                        .ok()
+                        .flatten()
+                };
+                let (summary_model, targets) = if let Some((cheap_model, routes)) = resolved_cheap {
+                    let targets = routes
+                        .into_iter()
+                        .map(|route| {
+                            let cap = route.max_output_tokens.unwrap_or(2048).min(2048);
+                            WireEndpointTarget::from_resolved(route, cap)
+                        })
+                        .collect::<Vec<_>>();
+                    (cheap_model, targets)
+                } else if !self.fallback_targets.is_empty() {
+                    (self.model.clone(), self.fallback_targets.clone())
+                } else {
+                    return None;
+                };
+                let summary_provider = Arc::new(ResilientStreamingProvider {
+                    routes: HashMap::from([(summary_model.clone(), targets)]),
+                    transport: Arc::clone(&self.transport),
+                    retry: RetryBackoffConfig {
+                        max_retries_per_endpoint: 0,
+                        max_total_attempts: 1,
+                        ..RetryBackoffConfig::default()
                     },
+                    temperature: None,
+                    tools: None,
+                    // Background L2/L3 JSON sealing never enables reasoning/thinking and
+                    // uses an isolated compaction lineage so it never thrashes the main
+                    // conversation's KV prompt-cache affinity.
+                    reasoning: None,
+                    lineage: if self.lineage.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}:compaction", self.lineage)
+                    },
+                    working_dir: self.working_dir.clone(),
+                    trace_id: format!("{}-ledger-compaction", self.trace_id),
+                    sleep_fn: None,
+                    circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
+                    wire_extras: None,
                 });
-                let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}");
-                let _ = usage_client.command(
-                    "record.put",
-                    put_payload.as_object(),
-                    Some(&cmd_id),
-                    None,
-                );
-            }));
-        Some(Arc::new(summarizer))
+                let owner = self.owner_user_id;
+                let usage_client = Arc::clone(&self.client);
+                let usage_conv = self.lineage.clone();
+                let usage_task = self.trace_id.clone();
+                let summarizer = ProviderCompactionSummarizer::new(summary_provider, summary_model)
+                    .with_usage_hook(Arc::new(move |used_model, usage| {
+                        let counts = super::super::cost::extract_usage_counts(usage);
+                        let cost_usd =
+                            super::super::cost::estimate_raw_usage_cost_usd(used_model, usage);
+                        let ts_ms = now_unix_ms();
+                        // Persist background compaction spend durably with full cache-token
+                        // and USD cost accounting via the unified pricing authority.
+                        let record_key = format!("u{owner}:{usage_conv}:{ts_ms}");
+                        let put_payload = json!({
+                            "namespace": "compaction_usage_v1",
+                            "key": record_key,
+                            "value": {
+                                "ownerUserId": owner,
+                                "conversationId": usage_conv,
+                                "taskId": usage_task,
+                                "model": used_model,
+                                "promptTokens": counts.input_tokens,
+                                "completionTokens": counts.output_tokens,
+                                "cacheReadTokens": counts.cache_read_tokens,
+                                "cacheWriteTokens": counts.cache_write_tokens,
+                                "thinkingTokens": counts.thinking_tokens,
+                                "costUsd": cost_usd,
+                                "recordedAtMs": ts_ms,
+                            },
+                        });
+                        let cmd_id = format!("compaction-usage:{usage_task}:{ts_ms}");
+                        let _ = usage_client.command(
+                            "record.put",
+                            put_payload.as_object(),
+                            Some(&cmd_id),
+                            None,
+                        );
+                    }));
+                Some(Arc::new(summarizer) as Arc<dyn CompactionSummarizer>)
+            })
+            .as_ref()
+    }
+}
+
+impl CompactionSummarizer for LazyCompactionSummarizer {
+    fn summarize_episode(&self, prompt: &str, covered: (u64, u64)) -> Option<Value> {
+        self.resolve()?.summarize_episode(prompt, covered)
+    }
+
+    fn summarize_era(&self, prompt: &str, covered: (u64, u64)) -> Option<Value> {
+        self.resolve()?.summarize_era(prompt, covered)
     }
 }
 
@@ -857,6 +956,7 @@ pub(super) fn build_provider_from_config(
 pub(super) struct ResidentRouteContext {
     pub(super) window: Option<u64>,
     pub(super) scheduled_quote: Option<scheduled_compaction::Quote>,
+    pub(super) model_routing_authority: Option<Value>,
 }
 
 pub(super) fn build_provider_with_context_window(
@@ -866,6 +966,26 @@ pub(super) fn build_provider_with_context_window(
     fallback_model: Option<&str>,
     conversation_id: &str,
     attempt_id: &str,
+) -> Result<(ResidentStreamingProvider, ResidentRouteContext), String> {
+    build_provider_with_routing_store(
+        ctx,
+        attempt_config,
+        model,
+        fallback_model,
+        conversation_id,
+        attempt_id,
+        None,
+    )
+}
+
+pub(super) fn build_provider_with_routing_store(
+    ctx: &ServeContext,
+    attempt_config: &Map<String, Value>,
+    model: &str,
+    fallback_model: Option<&str>,
+    conversation_id: &str,
+    attempt_id: &str,
+    routing_store: Option<Arc<CachedModelRoutingStore<Arc<StorageV2Client>>>>,
 ) -> Result<(ResidentStreamingProvider, ResidentRouteContext), String> {
     let explicit_base_url = attempt_config
         .get("providerBaseUrl")
@@ -953,13 +1073,19 @@ pub(super) fn build_provider_with_context_window(
         } else {
             ctx.data_root.clone()
         };
-        let resolver =
-            StorageProviderResolver::for_storage_client(Arc::clone(&ctx.client), config_dir)
-                .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
+        let cached_store = routing_store
+            .unwrap_or_else(|| Arc::new(CachedModelRoutingStore::new(Arc::clone(&ctx.client))));
+        let resolver = StorageProviderResolver::new(
+            Arc::clone(&cached_store),
+            SecretKeySource::ConfigDir(config_dir),
+        )
+        .with_oauth_manager(Arc::clone(&ctx.oauth_manager));
         let primary_lookup = build_lookup_from_config(ctx.owner_user_id, attempt_config, model);
         let resolved_list = resolver
             .resolve_all(&primary_lookup)
             .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
+        context.model_routing_authority =
+            cached_store.cached_authority(ctx.owner_user_id, &primary_lookup.tenant_id);
         context.window = known_window(&resolved_list);
         let config_max = attempt_config
             .get("maxTokens")

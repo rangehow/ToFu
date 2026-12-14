@@ -20,7 +20,7 @@ class Source extends EventTarget {
   }
 }
 
-function turn(revision: number, status: 'running' | 'completed', id = 'answer'): TurnRecord {
+function turn(revision: number, status: 'pending' | 'running' | 'completed', id = 'answer'): TurnRecord {
   return { turnId: id, presentationId: id, conversationId: 'conv', actor: 'assistant',
     laneId: 'main', ordinal: id === 'answer' ? 1 : 2, kind: 'reply', runId: '',
     status, currentAttemptId: id === 'answer' ? 'attempt' : null,
@@ -626,5 +626,40 @@ describe('required conversation projection ingestion', () => {
     expect(f.api.snapshot).toHaveBeenCalledTimes(2);
     expect(store.getState().turnsById.answer?.status).toBe('completed');
     expect(f.sources[1].request.after).toBe('cursor-3');
+  });
+
+  it('acknowledges an older turn.upsert whose rows are already reflected by the HTTP command ACK without snapshot recovery', async () => {
+    const f = fixture();
+    const store = await f.runtime.hydrateConversation(f.conversation);
+    const userTurn = turn(1, 'completed', 'user-2');
+    const assistantAtAck = turn(2, 'pending', 'assistant-2');
+    const assistantAtUpsert = turn(1, 'pending', 'assistant-2');
+    // HTTP ACK from `turn.create_pair` delivers conversationRevision 10 and assistant rev 2.
+    store.dispatch({
+      type: 'command_response',
+      response: {
+        conversationRevision: 10,
+        turns: [userTurn, assistantAtAck],
+      },
+    });
+    expect(f.api.snapshot).toHaveBeenCalledTimes(1);
+    expect(f.sources).toHaveLength(1);
+
+    // SSE immediately replays the first event from the same atomic commit (rev 9, assistant rev 1).
+    f.sources[0].emit('turn.upsert', {
+      syncSeq: 2,
+      occurredAt: 1,
+      payload: {
+        conversationRevision: 9,
+        turns: [userTurn, assistantAtUpsert],
+      },
+    }, 'cursor-9');
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Must NOT tear down SSE or refetch a full /sync snapshot!
+    expect(f.api.snapshot).toHaveBeenCalledTimes(1);
+    expect(f.sources).toHaveLength(1);
+    expect(store.getState().conversationRevision).toBe(10);
+    expect(store.getState().turnsById['assistant-2']?.projectionRevision).toBe(2);
   });
 });

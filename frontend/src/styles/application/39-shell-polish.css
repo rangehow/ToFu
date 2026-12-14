@@ -296,12 +296,18 @@ body.conv-dock-open .turn-ctx {
   border-color: color-mix(in srgb, var(--accent) 52%, var(--border));
   box-shadow: var(--focus-ring), var(--shadow-card);
 }
+.preset-toggle-wrapper {
+  max-width: 100%;
+}
 .input-actions .attach-btn,
 .input-actions .preset-toggle,
 .input-actions .submenu-trigger,
 .input-actions .search-mode-toggle {
   min-height: var(--control-h-sm);
   border-radius: var(--radius-xs);
+}
+.input-actions .preset-toggle {
+  max-width: 100%;
 }
 .input-actions :is(#presetToggle, #searchModeToggle):focus-visible {
   outline: var(--control-edge-inset) solid var(--accent);

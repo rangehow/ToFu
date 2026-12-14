@@ -1,0 +1,660 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use super::inspect::{
+    build_frontend_bundle, git_head, measure_frontend_bundle, sha256_bytes, sha256_file,
+    target_dir, LIVE_DIGEST_TIMEOUT,
+};
+use super::planner::ShipPlan;
+use super::probe::{http_get_json, http_request, tail_lines};
+
+// ── Production Smart Ship (`tofu-xtask ship`) ───────────────────────────────
+
+pub(super) fn ship_usage() -> &'static str {
+    "Usage: tofu-xtask ship [--plan] [--full] [--frontend-only] [--skip-frontend] [--probe SPEC]... [--verify-cmd CMD]... [--no-rollback] [--port N] [--supervisor-port N] [--json]\n\
+     \n\
+     Computes the exact minimal build set from the Cargo dependency graph vs the live server,\n\
+     reuses untouched verified binaries, performs zero-downtime frontend refreshes when no Rust\n\
+     runtime crate changed, restarts safely with persistent scratch, runs smoke + custom probes\n\
+     post-restart (auto-rolling back on failure), and emits a structured verdict."
+}
+
+pub(super) fn create_ship_scratch(root: &Path) -> Result<PathBuf, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = root
+        .join("data/scratch/ship")
+        .join(format!("{ts}-{}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| format!("create ship scratch {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+pub(super) fn build_provenance_json(
+    head_at_start: &str,
+    head_at_finish: &str,
+    cargo_args: &[String],
+    server_bin: &Path,
+    engine_bin: &Path,
+    sql_bin: &Path,
+    manager_bin: Option<&Path>,
+    frontend_info: &Value,
+) -> Result<Value, String> {
+    let mut artifacts = Vec::new();
+    let mut add_file = |role: &str, path: &Path| -> Result<(), String> {
+        let sha = sha256_file(path)?;
+        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        artifacts.push(json!({
+            "role": role,
+            "path": path.to_string_lossy(),
+            "kind": "file",
+            "sha256": sha,
+            "size": size,
+        }));
+        Ok(())
+    };
+    add_file("server", server_bin)?;
+    add_file("engine", engine_bin)?;
+    add_file("sql-authority", sql_bin)?;
+    if let Some(mgr) = manager_bin {
+        add_file("manager", mgr)?;
+    }
+
+    let manifest_sha = frontend_info
+        .get("manifestSha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let tree_sha = frontend_info
+        .get("treeSha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let files = frontend_info
+        .get("files")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let entries = frontend_info
+        .get("entries")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let bytes = frontend_info
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let entry_chunk = frontend_info
+        .get("entryChunk")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    artifacts.push(json!({
+        "role": "frontend",
+        "path": "static/vite",
+        "kind": "tree",
+        "source": "checkout",
+        "sha256": tree_sha,
+        "size": bytes,
+        "manifestSha256": manifest_sha,
+        "files": files,
+        "entries": entries,
+        "entryChunk": entry_chunk,
+    }));
+
+    let command_str = if cargo_args.is_empty() {
+        "tofu-xtask ship (reused verified binaries)".to_owned()
+    } else {
+        let mut command = vec!["cargo".to_owned()];
+        command.extend_from_slice(cargo_args);
+        command.join(" ")
+    };
+
+    Ok(json!({
+        "provider": "tofu-xtask-ship",
+        "command": command_str,
+        "locked": true,
+        "offline": true,
+        "profile": "release",
+        "sourceRevision": head_at_start,
+        "headAtStart": head_at_start,
+        "headAtFinish": head_at_finish,
+        "sourceMovedDuringBuild": head_at_start != head_at_finish,
+        "reused": false,
+        "artifacts": artifacts,
+        "frontend": {
+            "source": "checkout",
+            "path": "static/vite",
+            "manifestPath": "static/vite/manifest.json",
+            "manifestSha256": manifest_sha,
+            "treeSha256": tree_sha,
+            "files": files,
+            "entries": entries,
+            "entryChunk": entry_chunk,
+        },
+    }))
+}
+
+pub(super) fn poll_live_digest(
+    server_url: &str,
+    expected_sha: &str,
+    must_differ_from_boot_id: Option<&str>,
+) -> Result<(u32, String), String> {
+    let deadline = Instant::now() + LIVE_DIGEST_TIMEOUT;
+    let mut last_seen = String::new();
+    while Instant::now() < deadline {
+        if let Ok((200, health)) = http_get_json(server_url, "/api/health") {
+            let digest = health
+                .pointer("/codeFingerprint/digest")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            last_seen = digest.to_owned();
+            if digest == expected_sha {
+                let pid = health.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let boot_id = health
+                    .get("bootId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let boot_ok = match must_differ_from_boot_id {
+                    Some(prev) if !prev.is_empty() => !boot_id.is_empty() && boot_id != prev,
+                    _ => true,
+                };
+                if boot_ok {
+                    return Ok((pid, boot_id));
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Err(format!(
+        "server at {server_url} did not report digest {} within {}s (last seen: {})",
+        &expected_sha[..expected_sha.len().min(12)],
+        LIVE_DIGEST_TIMEOUT.as_secs(),
+        if last_seen.is_empty() {
+            "none"
+        } else {
+            &last_seen[..last_seen.len().min(12)]
+        }
+    ))
+}
+
+pub(super) fn measure_live_manifest_sha(server_url: &str) -> Result<String, String> {
+    for attempt in 0..6 {
+        if let Ok(resp) = http_request(server_url, "GET", "/static/vite/manifest.json") {
+            if resp.status == 200 && !resp.body.is_empty() {
+                return Ok(sha256_bytes(&resp.body));
+            }
+        }
+        if attempt < 5 {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+    Err(format!(
+        "could not read non-empty 200 /static/vite/manifest.json from {server_url}"
+    ))
+}
+
+pub(super) fn run_script_checked(
+    root: &Path,
+    script: &Path,
+    args: &[String],
+    envs: &[(&str, &str)],
+    scratch: &Path,
+) -> Result<String, String> {
+    let mut cmd = Command::new(script);
+    cmd.args(args).current_dir(root).env("TMPDIR", scratch);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn {}: {e}", script.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() {
+        return Err(format!(
+            "{} exited {:?}:\n{}",
+            script
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("script"),
+            out.status.code(),
+            tail_lines(&format!("{stdout}\n{stderr}"), 20)
+        ));
+    }
+    Ok(stdout)
+}
+
+pub(super) fn prune_old_releases(root: &Path) {
+    let releases = root.join("data/releases");
+    let Ok(current) = fs::canonicalize(releases.join("current")) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&releases) else {
+        return;
+    };
+    let mut slots: Vec<(PathBuf, SystemTime)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    return Some((path, mtime));
+                }
+            }
+            None
+        })
+        .collect();
+    slots.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let mut keep = BTreeSet::new();
+    keep.insert(current);
+    for (path, _) in slots.iter().take(3) {
+        if let Ok(real) = fs::canonicalize(path) {
+            keep.insert(real);
+        }
+    }
+    for (path, _) in slots {
+        if let Ok(real) = fs::canonicalize(&path) {
+            if !keep.contains(&real) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
+
+pub(super) struct ActivatedRelease {
+    pub(super) release_dir: PathBuf,
+    pub(super) release_dir_s: String,
+    pub(super) prev_slot: Option<PathBuf>,
+    pub(super) expected_server_sha: String,
+    pub(super) expected_manifest_sha: String,
+    pub(super) live_pid: u32,
+    pub(super) live_boot_id: String,
+    pub(super) rust_build_ms: u64,
+    pub(super) fe_build_ms: u64,
+}
+
+pub(super) fn build_and_activate_release(
+    root: &Path,
+    plan: &ShipPlan,
+    head_at_start: &str,
+    server_url: &str,
+    supervisor_url: &str,
+    scratch: &Path,
+    receipt_script: &Path,
+    release_script: &Path,
+    restart_script: &Path,
+    manager_script: &Path,
+    json_output: bool,
+) -> Result<ActivatedRelease, String> {
+    let mut rust_build_ms = 0u64;
+    let mut fe_build_ms = 0u64;
+
+    // ── Incremental or Full Rust (+ optional Frontend) Ship ─────────────────
+    let cargo_args = plan.build.cargo_build_args();
+    if plan.build.frontend && plan.build.any_rust() {
+        if !json_output {
+            eprintln!(
+                "[ship] building [{}] concurrently...",
+                plan.build.built_roles().join(", ")
+            );
+        }
+        let root_fe = root.to_path_buf();
+        let scratch_fe = scratch.to_path_buf();
+        let fe_handle =
+            thread::spawn(move || build_frontend_bundle(&root_fe, &scratch_fe, json_output));
+        let rs_start = Instant::now();
+        let rs_out = Command::new("cargo")
+            .args(&cargo_args)
+            .current_dir(root)
+            .env("TMPDIR", &scratch)
+            .output()
+            .map_err(|e| format!("spawn cargo build: {e}"))?;
+        rust_build_ms = rs_start.elapsed().as_millis() as u64;
+        let fe_res = fe_handle
+            .join()
+            .map_err(|_| "frontend build thread panicked".to_owned())?;
+        if !rs_out.status.success() {
+            return Err(format!(
+                "cargo build failed:\n{}",
+                tail_lines(&String::from_utf8_lossy(&rs_out.stderr), 30)
+            ));
+        }
+        fe_build_ms = fe_res?;
+    } else {
+        if plan.build.frontend {
+            fe_build_ms = build_frontend_bundle(root, &scratch, json_output)?;
+        }
+        if plan.build.any_rust() {
+            if !json_output {
+                eprintln!("[ship] cargo {}", cargo_args.join(" "));
+            }
+            let rs_start = Instant::now();
+            let rs_out = Command::new("cargo")
+                .args(&cargo_args)
+                .current_dir(root)
+                .env("TMPDIR", &scratch)
+                .output()
+                .map_err(|e| format!("spawn cargo build: {e}"))?;
+            rust_build_ms = rs_start.elapsed().as_millis() as u64;
+            if !rs_out.status.success() {
+                return Err(format!(
+                    "cargo build failed:\n{}",
+                    tail_lines(&String::from_utf8_lossy(&rs_out.stderr), 30)
+                ));
+            }
+        }
+    }
+
+    let head_at_finish = git_head(root)?;
+    if head_at_finish != head_at_start {
+        return Err(format!(
+            "HEAD moved during build ({} -> {}); re-run `make ship` so published bytes match one clean tree",
+            &head_at_start[..12],
+            &head_at_finish[..12]
+        ));
+    }
+
+    let frontend_info = measure_frontend_bundle(root)?;
+    let expected_manifest_sha = frontend_info
+        .get("manifestSha256")
+        .and_then(Value::as_str)
+        .ok_or("missing frontend manifestSha256")?
+        .to_owned();
+
+    let release_dir = target_dir(root).join("release");
+    let prev_slot = fs::canonicalize(root.join("data/releases/current")).ok();
+    let pick_bin = |built: bool, target_name: &str, slot_name: &str| -> Result<PathBuf, String> {
+        if built {
+            let p = release_dir.join(target_name);
+            if p.is_file() {
+                return Ok(p);
+            }
+            return Err(format!("expected built binary missing: {}", p.display()));
+        }
+        let slot_p = root.join("data/releases/current").join(slot_name);
+        if slot_p.is_file() {
+            return Ok(fs::canonicalize(&slot_p).unwrap_or(slot_p));
+        }
+        let fallback = release_dir.join(target_name);
+        if fallback.is_file() {
+            return Ok(fallback);
+        }
+        Err(format!("no binary available for {target_name}"))
+    };
+
+    let server_bin = pick_bin(plan.build.server, "tofu-server", "tofu-server")?;
+    let engine_bin = pick_bin(plan.build.engine, "tofu-engine", "tofu-engine")?;
+    let sql_bin = pick_bin(
+        plan.build.sql_authority,
+        "tofu-sql-authority",
+        "tofu-sql-authority",
+    )?;
+    let manager_bin = if plan.build.manager {
+        let p = release_dir.join("tofu-manager");
+        if !p.is_file() {
+            return Err(format!("expected built manager missing: {}", p.display()));
+        }
+        Some(p)
+    } else if plan.activate_manager {
+        let p = root.join("data/releases/manager-current/tofu-manager");
+        if p.is_file() {
+            Some(fs::canonicalize(&p).unwrap_or(p))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let expected_server_sha = sha256_file(&server_bin)?;
+    let provenance_json = build_provenance_json(
+        &head_at_start,
+        &head_at_finish,
+        &cargo_args,
+        &server_bin,
+        &engine_bin,
+        &sql_bin,
+        manager_bin.as_deref(),
+        &frontend_info,
+    )?;
+
+    // Publish release slot atomically via existing release_server.sh --no-restart.
+    let mut pub_args = vec![
+        server_bin.to_string_lossy().into_owned(),
+        "--engine".to_owned(),
+        engine_bin.to_string_lossy().into_owned(),
+        "--sql-authority".to_owned(),
+        sql_bin.to_string_lossy().into_owned(),
+        "--source-revision".to_owned(),
+        head_at_start.to_owned(),
+        "--no-restart".to_owned(),
+    ];
+    if let Some(ref mgr) = manager_bin {
+        pub_args.push("--manager".to_owned());
+        pub_args.push(mgr.to_string_lossy().into_owned());
+    }
+    if !json_output {
+        eprintln!(
+            "[ship] publishing release slot {}...",
+            &expected_server_sha[..12]
+        );
+    }
+    run_script_checked(root, &release_script, &pub_args, &[], &scratch)?;
+
+    let release_dir = fs::canonicalize(root.join("data/releases/current"))
+        .map_err(|e| format!("resolve published release slot: {e}"))?;
+    let release_dir_s = release_dir.to_string_lossy().into_owned();
+    let prov_str = provenance_json.to_string();
+    run_script_checked(
+        root,
+        &receipt_script,
+        &[
+            "provenance".to_owned(),
+            "--release-dir".to_owned(),
+            release_dir_s.clone(),
+        ],
+        &[("DEPLOY_RECEIPT_BUILD", &prov_str)],
+        &scratch,
+    )?;
+
+    // Activate manager if published/changed.
+    if manager_bin.is_some() {
+        if !json_output {
+            eprintln!("[ship] activating published tofu-manager...");
+        }
+        let act_out = Command::new(&manager_script)
+            .args([
+                "activate",
+                "--project",
+                &root.to_string_lossy(),
+                "--supervisor",
+                &supervisor_url,
+                "--published",
+                &root
+                    .join("data/releases/manager-current/tofu-manager")
+                    .to_string_lossy(),
+                "--json",
+            ])
+            .current_dir(root)
+            .env("TMPDIR", &scratch)
+            .output()
+            .map_err(|e| format!("spawn manager_activation.sh: {e}"))?;
+        let act_json: Value = serde_json::from_slice(&act_out.stdout).unwrap_or_else(|_| json!({}));
+        let pub_sha = act_json
+            .get("publishedSha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let run_sha = act_json
+            .get("runningSha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let run_pid = act_json
+            .get("runningPid")
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let run_exe = act_json
+            .get("runningExe")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let evidence = act_json
+            .get("evidence")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let trusted_evidence = matches!(evidence, "health-self-report" | "proc-exe");
+        let active = act_json.get("active").and_then(Value::as_bool) == Some(true)
+            && trusted_evidence
+            && !pub_sha.is_empty()
+            && run_sha == pub_sha;
+        let activation_state = if active {
+            "active"
+        } else if act_json.get("reason").and_then(Value::as_str) == Some("stale")
+            || act_json.get("activation").and_then(Value::as_str) == Some("stale")
+        {
+            "stale"
+        } else {
+            "unmeasured"
+        };
+        let _ = Command::new(&receipt_script)
+            .args([
+                "manager",
+                "--release-dir",
+                &release_dir_s,
+                "--published-sha",
+                pub_sha,
+                "--running-sha",
+                run_sha,
+                "--running-pid",
+                &run_pid,
+                "--running-exe",
+                run_exe,
+                "--evidence",
+                evidence,
+                "--activation",
+                activation_state,
+            ])
+            .current_dir(root)
+            .env("TMPDIR", &scratch)
+            .output();
+        if !active {
+            return Err(format!(
+                "published manager {} did not activate (state: {activation_state}, evidence: {evidence}, running: {})",
+                &pub_sha[..pub_sha.len().min(12)],
+                &run_sha[..run_sha.len().min(12)]
+            ));
+        }
+    }
+
+    // Record restarting + trigger supervisor restart (unless already serving exact digest).
+    let _ = run_script_checked(
+        root,
+        &receipt_script,
+        &[
+            "stage".to_owned(),
+            "--release-dir".to_owned(),
+            release_dir_s.clone(),
+            "--state".to_owned(),
+            "restarting".to_owned(),
+            "--detail".to_owned(),
+            format!("tofu-xtask ship restarting tofu-server onto {expected_server_sha}"),
+        ],
+        &[],
+        &scratch,
+    );
+
+    let pre_restart_health = http_get_json(&server_url, "/api/health").ok();
+    let pre_restart_boot_id = pre_restart_health
+        .as_ref()
+        .and_then(|(_, h)| h.get("bootId").and_then(Value::as_str))
+        .map(str::to_owned);
+    let already_serving = !plan.build.engine
+        && !plan.build.sql_authority
+        && pre_restart_health
+            .as_ref()
+            .and_then(|(_, h)| {
+                h.pointer("/codeFingerprint/digest")
+                    .and_then(Value::as_str)
+                    .map(|d| d == expected_server_sha)
+            })
+            .unwrap_or(false);
+
+    let mut restart_http_status = String::new();
+    if !already_serving {
+        if !json_output {
+            eprintln!(
+                "[ship] restarting tofu-server onto {}...",
+                &expected_server_sha[..12]
+            );
+        }
+        let status_file = scratch.join("restart-status");
+        run_script_checked(
+            root,
+            &restart_script,
+            &[
+                "--supervisor".to_owned(),
+                supervisor_url.to_owned(),
+                "--server".to_owned(),
+                server_url.to_owned(),
+                "--expected-sha".to_owned(),
+                expected_server_sha.clone(),
+                "--project".to_owned(),
+                root.to_string_lossy().into_owned(),
+                "--status-file".to_owned(),
+                status_file.to_string_lossy().into_owned(),
+            ],
+            &[],
+            &scratch,
+        )?;
+        restart_http_status = fs::read_to_string(&status_file)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+    }
+
+    // Wait for live digest proof (and a fresh bootId whenever a restart was requested).
+    let (live_pid, live_boot_id) = poll_live_digest(
+        &server_url,
+        &expected_server_sha,
+        if already_serving {
+            None
+        } else {
+            pre_restart_boot_id.as_deref()
+        },
+    )?;
+    let mut restarted_args = vec![
+        "restarted".to_owned(),
+        "--release-dir".to_owned(),
+        release_dir_s.clone(),
+        "--live-digest".to_owned(),
+        expected_server_sha.clone(),
+    ];
+    if already_serving {
+        restarted_args.push("--already-serving".to_owned());
+    } else if !restart_http_status.is_empty() {
+        restarted_args.push("--http-status".to_owned());
+        restarted_args.push(restart_http_status.clone());
+    }
+    let _ = run_script_checked(root, &receipt_script, &restarted_args, &[], &scratch);
+
+    Ok(ActivatedRelease {
+        release_dir,
+        release_dir_s,
+        prev_slot,
+        expected_server_sha,
+        expected_manifest_sha,
+        live_pid,
+        live_boot_id,
+        rust_build_ms,
+        fe_build_ms,
+    })
+}

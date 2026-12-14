@@ -82,12 +82,12 @@
   - **Action**: Split into cohesive semantic submodules (URL/SSRF safety policy, HTTP client/request/redirect handling, body decoding/charset, extraction/caching, tests).
   - **Verify**: `cargo test --locked --offline -p tofu-search-native && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-09: Decompose `packages/tofu-memory/src/project_memory/mod.rs` (3,036 LOC) & `contracts.rs` inline tests (L1)**
+- [x] **[DONE] `215d73d55` P1-09: Decompose `packages/tofu-memory/src/project_memory/mod.rs` (3,035 LOC -> 7 modules <=683 LOC) & `contracts.rs` inline tests (956 -> 646 LOC) (L1)**
   - **Target**: `packages/tofu-memory/src/project_memory/`, `packages/tofu-memory/src/contracts/`
   - **Action**: Split `project_memory/mod.rs` into domain submodules (types/records, store/persistence, query/search, state/rules, sync/compaction, tests) and extract inline tests from `contracts.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-memory && make architecture-check`
 
-- [ ] **[TODO] P1-10: Decompose `packages/tofu-xtask/src/tofudb_ir.rs` (4,361 LOC) & `ship.rs` (3,139 LOC) (L1)**
+- [ ] **[IN_PROGRESS] P1-10: Decompose `packages/tofu-xtask/src/tofudb_ir.rs` (4,361 LOC) & `ship.rs` (3,139 LOC) (L1)**
   - **Target**: `packages/tofu-xtask/src/tofudb_ir/`, `packages/tofu-xtask/src/ship/`
   - **Action**: Split `tofudb_ir.rs` (schema model, Rust IR codegen, validation, tests) and `ship.rs` (planner, verify-live harness, ship execution/rollback, probes, tests) into clean semantic submodules.
   - **Verify**: `cargo test --locked --offline -p tofu-xtask && make contracts-check && make architecture-check`

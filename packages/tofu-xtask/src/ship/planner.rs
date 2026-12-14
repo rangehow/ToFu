@@ -1,0 +1,367 @@
+use std::collections::BTreeSet;
+
+use crate::test_behavior::WorkspaceGraph;
+
+pub(super) const RUNTIME_CRATES: [(&str, &str, &str); 4] = [
+    ("server", "tofu-server", "tofu-server"),
+    ("engine", "tofu-core-rs", "tofu-engine"),
+    ("sql_authority", "tofu-sql-authority", "tofu-sql-authority"),
+    ("manager", "tofu-manager", "tofu-manager"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShipMode {
+    NoOp,
+    ReverifyOnly,
+    FrontendOnly,
+    Incremental,
+    Full,
+}
+
+impl ShipMode {
+    pub(super) fn as_str(&self) -> &'static str {
+        match self {
+            Self::NoOp => "no-op",
+            Self::ReverifyOnly => "reverify-only",
+            Self::FrontendOnly => "frontend-only",
+            Self::Incremental => "incremental",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuildSelection {
+    pub frontend: bool,
+    pub server: bool,
+    pub engine: bool,
+    pub sql_authority: bool,
+    pub manager: bool,
+}
+
+impl BuildSelection {
+    pub(super) fn any_rust(&self) -> bool {
+        self.server || self.engine || self.sql_authority || self.manager
+    }
+
+    pub(super) fn all_rust(&self) -> bool {
+        self.server && self.engine && self.sql_authority && self.manager
+    }
+
+    pub(super) fn cargo_build_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "build".to_owned(),
+            "--locked".to_owned(),
+            "--offline".to_owned(),
+            "--release".to_owned(),
+        ];
+        let flags = [
+            (self.server, "tofu-server", "tofu-server"),
+            (self.engine, "tofu-core-rs", "tofu-engine"),
+            (
+                self.sql_authority,
+                "tofu-sql-authority",
+                "tofu-sql-authority",
+            ),
+            (self.manager, "tofu-manager", "tofu-manager"),
+        ];
+        for (selected, pkg, bin) in flags {
+            if selected {
+                args.push("-p".to_owned());
+                args.push(pkg.to_owned());
+                args.push("--bin".to_owned());
+                args.push(bin.to_owned());
+            }
+        }
+        args
+    }
+
+    pub(super) fn built_roles(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.frontend {
+            out.push("frontend");
+        }
+        if self.server {
+            out.push("server");
+        }
+        if self.engine {
+            out.push("engine");
+        }
+        if self.sql_authority {
+            out.push("sql_authority");
+        }
+        if self.manager {
+            out.push("manager");
+        }
+        out
+    }
+
+    pub(super) fn reused_roles(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if !self.frontend {
+            out.push("frontend");
+        }
+        if !self.server {
+            out.push("server");
+        }
+        if !self.engine {
+            out.push("engine");
+        }
+        if !self.sql_authority {
+            out.push("sql_authority");
+        }
+        if !self.manager {
+            out.push("manager");
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveSnapshot {
+    pub server_up: bool,
+    pub manager_up: bool,
+    pub running_revision: Option<String>,
+    pub running_binary_sha: Option<String>,
+    pub release_slot_sha: Option<String>,
+    pub release_slot_verified: bool,
+    pub frontend_bundle_present: bool,
+    pub live_frontend_ok: bool,
+    pub live_frontend_degraded: bool,
+    pub manager_running_sha: Option<String>,
+    pub manager_published_sha: Option<String>,
+    pub has_slot_server: bool,
+    pub has_slot_engine: bool,
+    pub has_slot_sql_authority: bool,
+    pub has_slot_manager: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShipPlan {
+    pub mode: ShipMode,
+    pub build: BuildSelection,
+    pub changed_files: Vec<String>,
+    pub reasons: Vec<String>,
+    pub activate_manager: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProbeSpec {
+    pub raw: String,
+    pub method: String,
+    pub path: String,
+    pub expected_statuses: Vec<u16>,
+    pub json_expect: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ProbeOutcome {
+    pub(super) spec: String,
+    pub(super) ok: bool,
+    pub(super) status: u16,
+    pub(super) elapsed_ms: u64,
+    pub(super) detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VerifyCmdOutcome {
+    pub(super) cmd: String,
+    pub(super) ok: bool,
+    pub(super) exit_code: i32,
+    pub(super) elapsed_ms: u64,
+    pub(super) output_tail: String,
+}
+
+// ── Exact Cargo-Graph Change-Impact Ship Planner ────────────────────────────
+
+pub(super) fn is_frontend_path(rel: &str) -> bool {
+    rel.starts_with("frontend/")
+        || rel == "index.html"
+        || rel == "package.json"
+        || rel == "package-lock.json"
+        || rel == "tsconfig.json"
+        || rel.starts_with("vite.config.")
+        || rel.starts_with("contracts/")
+}
+
+pub(super) fn is_doc_or_integration_test_only(rel: &str) -> bool {
+    if rel.ends_with(".md") || rel.starts_with("docs/") {
+        return true;
+    }
+    // `packages/<crate>/tests/<file>.rs` does not compile into any release [[bin]].
+    if (rel.starts_with("packages/") || rel.starts_with("plugins/")) && rel.contains("/tests/") {
+        return true;
+    }
+    false
+}
+
+pub(super) fn is_workspace_manifest_path(rel: &str) -> bool {
+    rel == "Cargo.toml" || rel == "Cargo.lock" || rel.starts_with(".cargo/") || rel == "VERSION"
+}
+
+pub(crate) fn compute_ship_plan(
+    graph: &WorkspaceGraph,
+    changed_files: &[String],
+    live: &LiveSnapshot,
+    force_full: bool,
+    force_frontend_only: bool,
+    skip_frontend: bool,
+) -> ShipPlan {
+    let mut build = BuildSelection::default();
+    let mut reasons = Vec::new();
+
+    if force_frontend_only {
+        build.frontend = !skip_frontend;
+        reasons.push("explicit --frontend-only".into());
+        return ShipPlan {
+            mode: ShipMode::FrontendOnly,
+            build,
+            changed_files: changed_files.to_vec(),
+            reasons,
+            activate_manager: false,
+        };
+    }
+
+    let has_reusable_slot = live.release_slot_sha.is_some()
+        && live.has_slot_server
+        && live.has_slot_engine
+        && live.has_slot_sql_authority;
+
+    if force_full {
+        build = BuildSelection {
+            frontend: !skip_frontend,
+            server: true,
+            engine: true,
+            sql_authority: true,
+            manager: true,
+        };
+        reasons.push("explicit --full build requested".into());
+    } else if !has_reusable_slot {
+        build = BuildSelection {
+            frontend: !skip_frontend,
+            server: true,
+            engine: true,
+            sql_authority: true,
+            manager: true,
+        };
+        reasons.push("no complete published release slot to reuse unchanged binaries from".into());
+    } else {
+        let mut touched_crates = BTreeSet::new();
+        for rel in changed_files {
+            if is_workspace_manifest_path(rel) {
+                build.server = true;
+                build.engine = true;
+                build.sql_authority = true;
+                build.manager = true;
+                reasons.push(format!(
+                    "workspace root change '{rel}' -> rebuild all 4 runtime binaries"
+                ));
+                continue;
+            }
+            if is_frontend_path(rel) && !skip_frontend {
+                build.frontend = true;
+            }
+            if rel.starts_with("contracts/") {
+                touched_crates.insert("tofu-contracts".to_owned());
+                continue;
+            }
+            if is_doc_or_integration_test_only(rel) {
+                continue;
+            }
+            if let Some(owner) = graph.owner_of(rel) {
+                touched_crates.insert(owner.name.clone());
+            }
+        }
+
+        for crate_name in &touched_crates {
+            let mut affected = graph.dependents_of(crate_name, true);
+            affected.insert(crate_name.clone());
+            for (role, runtime_crate, _) in RUNTIME_CRATES {
+                if affected.contains(runtime_crate) {
+                    match role {
+                        "server" => build.server = true,
+                        "engine" => build.engine = true,
+                        "sql_authority" => build.sql_authority = true,
+                        "manager" => build.manager = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !touched_crates.is_empty() {
+            reasons.push(format!(
+                "changed crates [{}] -> Cargo graph requires [{}]",
+                touched_crates.into_iter().collect::<Vec<_>>().join(", "),
+                build.built_roles().join(", ")
+            ));
+        }
+
+        if !live.frontend_bundle_present && !skip_frontend {
+            build.frontend = true;
+            reasons.push("static/vite bundle missing on disk -> build frontend".into());
+        }
+        if !live.has_slot_manager && build.any_rust() {
+            build.manager = true;
+            reasons.push("no published manager-current slot -> build manager".into());
+        }
+    }
+
+    let manager_drifted = match (&live.manager_running_sha, &live.manager_published_sha) {
+        (Some(running), Some(pub_sha)) => running != pub_sha,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    if build.any_rust() && manager_drifted && !build.manager {
+        // Ensure manager-current is aligned with the running manager before confirming a Rust release.
+        build.manager = true;
+        reasons.push(
+            "running tofu-manager differs from manager-current -> publish & activate manager"
+                .into(),
+        );
+    }
+
+    let slot_matches_live = live.server_up
+        && live.running_binary_sha.is_some()
+        && live.running_binary_sha == live.release_slot_sha;
+
+    let mode = if build.all_rust() {
+        ShipMode::Full
+    } else if build.any_rust() {
+        ShipMode::Incremental
+    } else if build.frontend {
+        if reasons.is_empty() {
+            reasons.push("only frontend files changed -> zero-downtime frontend refresh".into());
+        }
+        ShipMode::FrontendOnly
+    } else if !slot_matches_live {
+        // Live server is down or serving a different binary than current slot -> republish/restart.
+        build.server = !live.has_slot_server;
+        reasons.push("live server does not match current release slot".into());
+        if build.any_rust() {
+            ShipMode::Incremental
+        } else {
+            ShipMode::ReverifyOnly
+        }
+    } else if !live.release_slot_verified || live.live_frontend_degraded || !live.live_frontend_ok {
+        reasons.push(
+            "binaries already match HEAD; reverifying receipt & live frontend in place".into(),
+        );
+        ShipMode::ReverifyOnly
+    } else {
+        reasons.push(
+            "live server, binaries, frontend, and deploy receipt are already up to date".into(),
+        );
+        ShipMode::NoOp
+    };
+
+    let activate_manager = build.manager || manager_drifted;
+
+    ShipPlan {
+        mode,
+        build,
+        changed_files: changed_files.to_vec(),
+        reasons,
+        activate_manager,
+    }
+}

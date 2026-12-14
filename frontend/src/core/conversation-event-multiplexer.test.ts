@@ -307,14 +307,23 @@ describe('hidden background tabs release the response', () => {
 
   it('does not open a response for a stream created while hidden', async () => {
     const { multiplexer, natives, setVisible } = visibilityFixture(false);
-    multiplexer.open({ conversationId: 'a', after: 'a-1' });
+    const source = multiplexer.open({ conversationId: 'a', after: 'a-1' });
+    const events: string[] = [];
+    source.addEventListener('suspend', () => events.push('suspend'));
+    source.addEventListener('resume', () => events.push('resume'));
+    expect(source.suspended).toBe(true);
     await settle();
     expect(natives).toHaveLength(0);
     setVisible(true);
+    expect(source.suspended).toBe(false);
+    expect(events).toEqual(['resume']);
     await settle();
     expect(natives).toHaveLength(1);
     expect(natives[0].streams).toEqual([
       { conversationId: 'a', after: 'a-1', streamGeneration: 1 },
     ]);
+    setVisible(false);
+    expect(source.suspended).toBe(true);
+    expect(events).toEqual(['resume', 'suspend']);
   });
 });

@@ -963,13 +963,24 @@ pub(super) fn run(
     claim: &WorkerClaim,
     config: &Map<String, Value>,
     cancel: &CancelToken,
+    preloaded_turn: Option<&Value>,
+    attempt_created_at_ms: u64,
+    attempt_started_at_ms: u64,
+    attempt_started_instant: std::time::Instant,
 ) -> Result<ExternalRunOutcome, StoreError> {
-    let turn = read_turn_record(
-        &ctx.client,
-        identity.owner_user_id,
-        &identity.conversation_id,
-        &identity.turn_id,
-    )?;
+    let owned_turn;
+    let turn = match preloaded_turn {
+        Some(turn) => turn,
+        None => {
+            owned_turn = read_turn_record(
+                &ctx.client,
+                identity.owner_user_id,
+                &identity.conversation_id,
+                &identity.turn_id,
+            )?;
+            &owned_turn
+        }
+    };
     let revision = turn["projectionRevision"].as_u64().ok_or_else(|| {
         failure(
             "external_runtime_unavailable",
@@ -1006,6 +1017,11 @@ pub(super) fn run(
         .filter(|s| !s.trim().is_empty());
     let projection = Arc::new(
         LiveProjection::new(revision, 1, String::new(), String::new(), Vec::new())
+            .with_timing_origin(
+                attempt_created_at_ms,
+                attempt_started_at_ms,
+                attempt_started_instant,
+            )
             .with_turn_metadata(initial_model, initial_provider, initial_depth),
     );
     let store = StorageV2DurableStore::new(

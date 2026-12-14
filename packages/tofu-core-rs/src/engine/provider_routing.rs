@@ -25,7 +25,7 @@ pub use tofu_contracts::direct_model_pricing::{single_request_note, SINGLE_REQUE
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -396,6 +396,113 @@ impl ModelRoutingStore for Arc<StorageV2Client> {
                 )
             })?;
         Ok(Some(ciphertext.to_owned()))
+    }
+}
+
+/// Turn-scoped caching wrapper around a [`ModelRoutingStore`].
+///
+/// Deduplicates `model_routing.get` and `model_routing.secret.get` within a
+/// single Turn (primary model, fallback model, resource context, compaction)
+/// with exact turn-lifetime scoping and zero cross-turn staleness or TTL knobs.
+pub struct CachedModelRoutingStore<S: ModelRoutingStore = Arc<StorageV2Client>> {
+    inner: S,
+    authorities: Mutex<HashMap<(u64, String), Option<Value>>>,
+    secrets: Mutex<HashMap<(u64, String, String), Option<String>>>,
+}
+
+impl<S: ModelRoutingStore> CachedModelRoutingStore<S> {
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            authorities: Mutex::new(HashMap::new()),
+            secrets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return a previously fetched authority snapshot for `(owner_user_id, tenant_id)`,
+    /// if one was already loaded during this Turn.
+    pub fn cached_authority(&self, owner_user_id: u64, tenant_id: &str) -> Option<Value> {
+        let guard = self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&(owner_user_id, tenant_id.to_owned()))
+            .and_then(Clone::clone)
+    }
+}
+
+impl<S: ModelRoutingStore> ModelRoutingStore for CachedModelRoutingStore<S> {
+    fn get_authority(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+    ) -> Result<Option<Value>, RouteResolveError> {
+        let key = (owner_user_id, tenant_id.to_owned());
+        if let Some(hit) = self
+            .authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let fetched = self.inner.get_authority(owner_user_id, tenant_id)?;
+        self.authorities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, fetched.clone());
+        Ok(fetched)
+    }
+
+    fn get_secret(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+    ) -> Result<Option<String>, RouteResolveError> {
+        let key = (
+            owner_user_id,
+            tenant_id.to_owned(),
+            secret_reference.to_owned(),
+        );
+        if let Some(hit) = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let fetched = self
+            .inner
+            .get_secret(owner_user_id, tenant_id, secret_reference)?;
+        self.secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, fetched.clone());
+        Ok(fetched)
+    }
+}
+
+impl<S: ModelRoutingStore> ModelRoutingStore for Arc<CachedModelRoutingStore<S>> {
+    fn get_authority(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+    ) -> Result<Option<Value>, RouteResolveError> {
+        (**self).get_authority(owner_user_id, tenant_id)
+    }
+
+    fn get_secret(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+    ) -> Result<Option<String>, RouteResolveError> {
+        (**self).get_secret(owner_user_id, tenant_id, secret_reference)
     }
 }
 
@@ -2951,5 +3058,73 @@ mod tests {
         assert_eq!(route.provider_id, "sub_credit_antigravity");
         assert_eq!(route.wire_model_id, "models/gemini-3-flash-preview");
         assert_eq!(route.dialect, ProviderDialect::Chat);
+    }
+
+    #[test]
+    fn cached_model_routing_store_deduplicates_authority_and_secret_reads_within_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            authority_calls: AtomicUsize,
+            secret_calls: AtomicUsize,
+        }
+
+        impl ModelRoutingStore for CountingStore {
+            fn get_authority(
+                &self,
+                _owner_user_id: u64,
+                _tenant_id: &str,
+            ) -> Result<Option<Value>, RouteResolveError> {
+                self.authority_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(json!({"revision": 3, "document": {"offerings": []}})))
+            }
+
+            fn get_secret(
+                &self,
+                _owner_user_id: u64,
+                _tenant_id: &str,
+                secret_reference: &str,
+            ) -> Result<Option<String>, RouteResolveError> {
+                self.secret_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(format!("ct:{secret_reference}")))
+            }
+        }
+
+        let inner = Arc::new(CountingStore {
+            authority_calls: AtomicUsize::new(0),
+            secret_calls: AtomicUsize::new(0),
+        });
+        struct ArcStore(Arc<CountingStore>);
+        impl ModelRoutingStore for ArcStore {
+            fn get_authority(
+                &self,
+                owner_user_id: u64,
+                tenant_id: &str,
+            ) -> Result<Option<Value>, RouteResolveError> {
+                self.0.get_authority(owner_user_id, tenant_id)
+            }
+
+            fn get_secret(
+                &self,
+                owner_user_id: u64,
+                tenant_id: &str,
+                secret_reference: &str,
+            ) -> Result<Option<String>, RouteResolveError> {
+                self.0.get_secret(owner_user_id, tenant_id, secret_reference)
+            }
+        }
+
+        let cached = CachedModelRoutingStore::new(ArcStore(Arc::clone(&inner)));
+        assert!(cached.cached_authority(7, "").is_none());
+        let a1 = cached.get_authority(7, "").unwrap();
+        let a2 = cached.get_authority(7, "").unwrap();
+        assert_eq!(a1, a2);
+        assert_eq!(cached.cached_authority(7, ""), a1);
+        assert_eq!(inner.authority_calls.load(Ordering::SeqCst), 1);
+
+        let s1 = cached.get_secret(7, "", "sec-1").unwrap();
+        let s2 = cached.get_secret(7, "", "sec-1").unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(inner.secret_calls.load(Ordering::SeqCst), 1);
     }
 }

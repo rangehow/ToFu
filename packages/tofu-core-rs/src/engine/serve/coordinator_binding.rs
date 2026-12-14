@@ -34,6 +34,20 @@ pub(crate) fn resolve_scope(
     attempt_id: &str,
     config: &serde_json::Map<String, Value>,
 ) -> Result<ReportScope, String> {
+    resolve_scope_with_turn(client, owner, conversation_id, turn_id, attempt_id, config, None)
+}
+
+/// Same as [`resolve_scope`], reusing a preloaded Turn record from the caller
+/// when available so startup never issues a duplicate `turn.get` RPC.
+pub(crate) fn resolve_scope_with_turn(
+    client: &StorageV2Client,
+    owner: u64,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    config: &serde_json::Map<String, Value>,
+    preloaded_turn: Option<&Value>,
+) -> Result<ReportScope, String> {
     let config_value = Value::Object(config.clone());
     let attribution = tofu_contracts::coordinator_report::wake_attribution(&config_value);
     if let Some(explicit) = config.get(ATTEMPT_SCOPE) {
@@ -147,15 +161,22 @@ pub(crate) fn resolve_scope(
     // the bound Coordinator conversation carries no wake provenance, so its authority comes
     // from being that conversation's live main-lane attempt. A settled, superseded, or
     // replaced Turn has cleared `currentAttemptId` and can never write the board.
-    let turn = read_turn_record(client, owner, conversation_id, turn_id).map_err(|error| {
-        format!(
-            "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: the Turn record \
-             could not be read ({}), so this Turn cannot prove it is the live attempt of the bound \
-             Coordinator conversation. {}",
-            error.message,
-            how_to_bind(owner, conversation_id, project_path, None)
-        )
-    })?;
+    let owned_turn;
+    let turn = match preloaded_turn {
+        Some(turn) => turn,
+        None => {
+            owned_turn = read_turn_record(client, owner, conversation_id, turn_id).map_err(|error| {
+                format!(
+                    "conversation {conversation_id}, turn {turn_id}, attempt {attempt_id}: the Turn record \
+                     could not be read ({}), so this Turn cannot prove it is the live attempt of the bound \
+                     Coordinator conversation. {}",
+                    error.message,
+                    how_to_bind(owner, conversation_id, project_path, None)
+                )
+            })?;
+            &owned_turn
+        }
+    };
     let lane = turn["laneId"].as_str().unwrap_or_default();
     let current = turn["currentAttemptId"].as_str().unwrap_or_default();
     let status = turn["status"].as_str().unwrap_or_default();

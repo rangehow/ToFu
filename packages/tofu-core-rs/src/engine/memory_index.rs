@@ -662,6 +662,106 @@ pub fn load_and_sync_owner_memories(
     Ok(out)
 }
 
+// ── Exact File-Stamp Caching (Zero TTLs, Exact Stat Invalidation) ───────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Self {
+                        exists: true,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        len: meta.len(),
+                        mtime_sec: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let (mtime_sec, mtime_nsec) = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                        .unwrap_or((0, 0));
+                    Self {
+                        exists: true,
+                        dev: 0,
+                        ino: 0,
+                        len: meta.len(),
+                        mtime_sec,
+                        mtime_nsec,
+                    }
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                dev: 0,
+                ino: 0,
+                len: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+            },
+        }
+    }
+}
+
+fn stamps_match(watched: &[(PathBuf, FileStamp)]) -> bool {
+    watched
+        .iter()
+        .all(|(path, expected)| FileStamp::of(path) == *expected)
+}
+
+#[derive(Clone)]
+struct StampedCacheEntry<V> {
+    watched: Vec<(PathBuf, FileStamp)>,
+    value: V,
+}
+
+type EmbeddingConfigCache = Mutex<HashMap<PathBuf, StampedCacheEntry<Option<EmbeddingEndpointConfig>>>>;
+
+fn embedding_config_cache() -> &'static EmbeddingConfigCache {
+    static CACHE: OnceLock<EmbeddingConfigCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type MyContextCache = Mutex<HashMap<(PathBuf, u64), StampedCacheEntry<Option<String>>>>;
+
+fn my_context_cache() -> &'static MyContextCache {
+    static CACHE: OnceLock<MyContextCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type ProjectInstructionsCache = Mutex<HashMap<PathBuf, StampedCacheEntry<Option<String>>>>;
+
+fn project_instructions_cache() -> &'static ProjectInstructionsCache {
+    static CACHE: OnceLock<ProjectInstructionsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type SkillsCache = Mutex<
+    HashMap<(Option<PathBuf>, Option<PathBuf>), StampedCacheEntry<BTreeMap<String, SkillEntry>>>,
+>;
+
+fn enabled_skills_cache() -> &'static SkillsCache {
+    static CACHE: OnceLock<SkillsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 // ── Optional OpenAI-Compatible Embeddings Client ─────────────────────────────
 
 /// Reads optional embedding provider settings from `<data_root>/config/server_config.json`.
@@ -671,8 +771,23 @@ pub fn load_embedding_config(data_root: Option<&Path>) -> Option<EmbeddingEndpoi
         root.join("config").join("server_config.json"),
         root.join("server_config.json"),
     ];
-    for path in candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+    let key = root.to_path_buf();
+    if let Some(cached) = embedding_config_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+    let watched: Vec<(PathBuf, FileStamp)> = candidates
+        .iter()
+        .map(|p| (p.clone(), FileStamp::of(p)))
+        .collect();
+    let mut parsed = None;
+    for path in &candidates {
+        let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<Value>(&raw) else {
@@ -702,14 +817,25 @@ pub fn load_embedding_config(data_root: Option<&Path>) -> Option<EmbeddingEndpoi
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let (Some(model), Some(base_url)) = (model, base_url) {
-            return Some(EmbeddingEndpointConfig {
+            parsed = Some(EmbeddingEndpointConfig {
                 base_url: base_url.trim_end_matches('/').to_owned(),
                 model: model.to_owned(),
                 api_key,
             });
+            break;
         }
     }
-    None
+    embedding_config_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            StampedCacheEntry {
+                watched,
+                value: parsed.clone(),
+            },
+        );
+    parsed
 }
 
 /// Fetches a dense embedding vector from an OpenAI-compatible `/embeddings` endpoint.
@@ -1535,15 +1661,36 @@ pub fn consolidate_memory_write(
 // ── Layer 1 Stable Session Context (`My Context` + `AGENTS.md` + `skills_index`) ─
 
 fn load_my_context_markdown(data_root: &Path, owner_user_id: u64) -> Option<String> {
+    let key = (data_root.to_path_buf(), owner_user_id);
+    if let Some(cached) = my_context_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+
     let scope = sanitize_profile_scope(&owner_user_id.to_string());
     let scoped_dir = data_root.join("memories").join("profiles").join(scope);
     let mut json_candidates = vec![scoped_dir.join(".tofu_user_context.json")];
     if owner_user_id <= 1 {
         json_candidates.push(data_root.join("memories").join(".tofu_user_context.json"));
     }
+    let mut md_candidates = vec![scoped_dir.join(".tofu_user_profile.md")];
+    if owner_user_id <= 1 {
+        md_candidates.push(data_root.join("memories").join(".tofu_user_profile.md"));
+    }
+    let watched: Vec<(PathBuf, FileStamp)> = json_candidates
+        .iter()
+        .chain(md_candidates.iter())
+        .map(|p| (p.clone(), FileStamp::of(p)))
+        .collect();
 
-    for path in json_candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+    let mut result = None;
+    for path in &json_candidates {
+        let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
         };
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
@@ -1627,35 +1774,61 @@ fn load_my_context_markdown(data_root: &Path, owner_user_id: u64) -> Option<Stri
             parts.push(format!("### Delegation Grants\n{}", grants.join("\n")));
         }
         if !parts.is_empty() {
-            return Some(truncate_chars(&parts.join("\n\n"), MY_CONTEXT_MAX_CHARS));
+            result = Some(truncate_chars(&parts.join("\n\n"), MY_CONTEXT_MAX_CHARS));
+            break;
         }
     }
 
     // Legacy markdown profile fallback.
-    let mut md_candidates = vec![scoped_dir.join(".tofu_user_profile.md")];
-    if owner_user_id <= 1 {
-        md_candidates.push(data_root.join("memories").join(".tofu_user_profile.md"));
-    }
-    for path in md_candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if !raw.trim().is_empty() {
-                return Some(truncate_chars(&raw, MY_CONTEXT_MAX_CHARS));
+    if result.is_none() {
+        for path in &md_candidates {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if !raw.trim().is_empty() {
+                    result = Some(truncate_chars(&raw, MY_CONTEXT_MAX_CHARS));
+                    break;
+                }
             }
         }
     }
-    None
+
+    my_context_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            StampedCacheEntry {
+                watched,
+                value: result.clone(),
+            },
+        );
+    result
 }
 
 fn load_project_instruction_files(workspace: &Path) -> Option<String> {
+    let key = workspace.to_path_buf();
+    if let Some(cached) = project_instructions_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+
     let candidates = [
         ("AGENTS.md", workspace.join("AGENTS.md")),
         (".tofu/AGENTS.md", workspace.join(".tofu").join("AGENTS.md")),
         ("CLAUDE.md", workspace.join("CLAUDE.md")),
     ];
+    let watched: Vec<(PathBuf, FileStamp)> = candidates
+        .iter()
+        .map(|(_, path)| (path.clone(), FileStamp::of(path)))
+        .collect();
     let mut parts = Vec::new();
     let mut seen_content = HashSet::new();
-    for (label, path) in candidates {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+    for (label, path) in &candidates {
+        let Ok(raw) = std::fs::read_to_string(path) else {
             continue;
         };
         let trimmed = raw.trim();
@@ -1664,11 +1837,22 @@ fn load_project_instruction_files(workspace: &Path) -> Option<String> {
         }
         parts.push(format!("### {label}\n{trimmed}"));
     }
-    if parts.is_empty() {
+    let result = if parts.is_empty() {
         None
     } else {
         Some(parts.join("\n\n"))
-    }
+    };
+    project_instructions_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            StampedCacheEntry {
+                watched,
+                value: result.clone(),
+            },
+        );
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -1683,6 +1867,20 @@ fn discover_enabled_skills(
     data_root: Option<&Path>,
     workspace: Option<&Path>,
 ) -> BTreeMap<String, SkillEntry> {
+    let key = (
+        data_root.map(Path::to_path_buf),
+        workspace.map(Path::to_path_buf),
+    );
+    if let Some(cached) = enabled_skills_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|entry| stamps_match(&entry.watched))
+        .map(|entry| entry.value.clone())
+    {
+        return cached;
+    }
+
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(root) = data_root {
         roots.push(root.join("skills").join("global"));
@@ -1691,8 +1889,10 @@ fn discover_enabled_skills(
     if let Some(ws) = workspace {
         roots.push(ws.join(".tofu").join("skills"));
     }
+    let mut watched: Vec<(PathBuf, FileStamp)> = Vec::new();
     let mut skills = BTreeMap::new();
     for dir in roots {
+        watched.push((dir.clone(), FileStamp::of(&dir)));
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -1703,7 +1903,9 @@ fn discover_enabled_skills(
             .collect();
         subdirs.sort();
         for sub in subdirs {
+            watched.push((sub.clone(), FileStamp::of(&sub)));
             let skill_file = sub.join("SKILL.md");
+            watched.push((skill_file.clone(), FileStamp::of(&skill_file)));
             if !skill_file.is_file() {
                 continue;
             }
@@ -1749,6 +1951,16 @@ fn discover_enabled_skills(
             );
         }
     }
+    enabled_skills_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            key,
+            StampedCacheEntry {
+                watched,
+                value: skills.clone(),
+            },
+        );
     skills
 }
 
@@ -1959,6 +2171,28 @@ pub fn build_turn_tail_injection(
     user_text: &str,
     memory_enabled: bool,
 ) -> Option<String> {
+    build_turn_tail_injection_with_memories(
+        client,
+        data_root,
+        workspace,
+        owner_user_id,
+        user_text,
+        memory_enabled,
+        None,
+    )
+}
+
+/// Same as [`build_turn_tail_injection`], reusing preloaded owner memories when
+/// fetched concurrently during Turn startup.
+pub fn build_turn_tail_injection_with_memories(
+    client: Option<&StorageV2Client>,
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    owner_user_id: u64,
+    user_text: &str,
+    memory_enabled: bool,
+    preloaded_memories: Option<Vec<(u64, Value)>>,
+) -> Option<String> {
     let mut blocks = Vec::new();
 
     // 1. Explicit `$skill-id` expansion.
@@ -2005,19 +2239,22 @@ pub fn build_turn_tail_injection(
 
     // 2. Hybrid-retrieved active memories for the current turn.
     if memory_enabled && !user_text.trim().is_empty() {
-        let memories: Vec<(u64, Value)> = match client {
-            Some(c) => load_and_sync_owner_memories(c, data_root, workspace, owner_user_id)
-                .unwrap_or_default(),
-            None => {
-                let mut combined = workspace
-                    .filter(|ws| ws.is_dir())
-                    .map(|ws| load_project_memory_records(ws, owner_user_id))
-                    .unwrap_or_default();
-                for v in scan_disk_memories(data_root, None, owner_user_id) {
-                    combined.push((1, v));
+        let memories: Vec<(u64, Value)> = match preloaded_memories {
+            Some(loaded) => loaded,
+            None => match client {
+                Some(c) => load_and_sync_owner_memories(c, data_root, workspace, owner_user_id)
+                    .unwrap_or_default(),
+                None => {
+                    let mut combined = workspace
+                        .filter(|ws| ws.is_dir())
+                        .map(|ws| load_project_memory_records(ws, owner_user_id))
+                        .unwrap_or_default();
+                    for v in scan_disk_memories(data_root, None, owner_user_id) {
+                        combined.push((1, v));
+                    }
+                    combined
                 }
-                combined
-            }
+            },
         };
         if !memories.is_empty() {
             let query_emb = fetch_embedding_if_configured(data_root, user_text);

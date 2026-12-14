@@ -638,7 +638,15 @@ impl WatchWake {
 
     pub(super) fn begin_watch(&self) -> Arc<Cancellation> {
         let token = Arc::new(Cancellation::new());
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&token));
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, _) = &*self.wake_state;
+        let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *woken {
+            *woken = false;
+            token.cancel();
+        } else {
+            *current = Some(Arc::clone(&token));
+        }
         token
     }
 
@@ -647,12 +655,8 @@ impl WatchWake {
     }
 
     pub(super) fn wake(&self) {
-        if let Some(token) = self
-            .current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = current.as_ref() {
             token.cancel();
         }
         let (lock, cv) = &*self.wake_state;

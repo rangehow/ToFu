@@ -70,7 +70,576 @@ pub(super) struct ProjectionAccumulator {
     thinking_depth: Option<String>,
     started_at_ms: u64,
     started_instant: std::time::Instant,
+    admission_wait_ms: u64,
+    timing: TurnTimingRecorder,
     projection_initialized: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRoundTiming {
+    round_num: u32,
+    start_offset_ms: u64,
+    first_token_offset_ms: Option<u64>,
+    llm_end_offset_ms: Option<u64>,
+    end_offset_ms: Option<u64>,
+    model: Option<String>,
+    provider_elapsed_ms: Option<u64>,
+    provider_ttft_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedStatusSpan {
+    id: String,
+    phase: String,
+    attention: &'static str,
+    start_offset_ms: u64,
+    end_offset_ms: Option<u64>,
+    last_offset_ms: u64,
+    count: u64,
+    model: Option<String>,
+    round_num: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct TurnTimingRecorder {
+    first_round_start_offset_ms: Option<u64>,
+    first_activity_offset_ms: Option<u64>,
+    first_delta_offset_ms: Option<u64>,
+    rounds: Vec<RecordedRoundTiming>,
+    retry_wait_started_ms: Option<u64>,
+    retry_wait_ms: u64,
+    compaction_started_ms: Option<u64>,
+    compaction_ms: u64,
+    approval_wait_started_ms: Option<u64>,
+    approval_wait_ms: u64,
+    status_history: Vec<RecordedStatusSpan>,
+    status_seq: u64,
+}
+
+impl TurnTimingRecorder {
+    fn new() -> Self {
+        let mut rec = Self::default();
+        rec.push_status("starting", "progress", 0, None, None);
+        rec
+    }
+
+    fn close_open_wait(&mut self, offset_ms: u64) {
+        if let Some(start) = self.retry_wait_started_ms.take() {
+            self.retry_wait_ms = self
+                .retry_wait_ms
+                .saturating_add(offset_ms.saturating_sub(start));
+        }
+        if let Some(start) = self.compaction_started_ms.take() {
+            self.compaction_ms = self
+                .compaction_ms
+                .saturating_add(offset_ms.saturating_sub(start));
+        }
+        if let Some(start) = self.approval_wait_started_ms.take() {
+            self.approval_wait_ms = self
+                .approval_wait_ms
+                .saturating_add(offset_ms.saturating_sub(start));
+        }
+    }
+
+    fn push_status(
+        &mut self,
+        phase: &str,
+        attention: &'static str,
+        offset_ms: u64,
+        model: Option<&str>,
+        round_num: Option<u32>,
+    ) {
+        if let Some(last) = self.status_history.last_mut() {
+            if last.phase == phase && last.round_num == round_num {
+                last.count = last.count.saturating_add(1);
+                last.last_offset_ms = offset_ms;
+                return;
+            }
+            last.end_offset_ms = Some(offset_ms);
+            last.last_offset_ms = offset_ms;
+        }
+        self.status_seq = self.status_seq.saturating_add(1);
+        self.status_history.push(RecordedStatusSpan {
+            id: format!("st-{}", self.status_seq),
+            phase: phase.to_owned(),
+            attention,
+            start_offset_ms: offset_ms,
+            end_offset_ms: None,
+            last_offset_ms: offset_ms,
+            count: 1,
+            model: model.filter(|s| !s.is_empty()).map(str::to_owned),
+            round_num,
+        });
+    }
+
+    fn observe(
+        &mut self,
+        offset_ms: u64,
+        event_type: Option<&str>,
+        event: &Value,
+        default_model: Option<&str>,
+    ) {
+        let round_num = event
+            .get("roundNum")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+        let event_model = event
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(default_model);
+
+        match event_type {
+            Some("round_start") => {
+                self.close_open_wait(offset_ms);
+                if let Some(prev) = self.rounds.last_mut() {
+                    if prev.end_offset_ms.is_none() {
+                        prev.end_offset_ms = Some(offset_ms);
+                    }
+                    if prev.llm_end_offset_ms.is_none() {
+                        prev.llm_end_offset_ms = Some(offset_ms);
+                    }
+                }
+                if self.first_round_start_offset_ms.is_none() {
+                    self.first_round_start_offset_ms = Some(offset_ms);
+                }
+                if self.first_activity_offset_ms.is_none() {
+                    self.first_activity_offset_ms = Some(offset_ms);
+                }
+                let rn = round_num.unwrap_or_else(|| (self.rounds.len() as u32).saturating_add(1));
+                self.rounds.push(RecordedRoundTiming {
+                    round_num: rn,
+                    start_offset_ms: offset_ms,
+                    first_token_offset_ms: None,
+                    llm_end_offset_ms: None,
+                    end_offset_ms: None,
+                    model: event_model.map(str::to_owned),
+                    provider_elapsed_ms: None,
+                    provider_ttft_ms: None,
+                });
+                self.push_status("waiting_model", "progress", offset_ms, event_model, Some(rn));
+            }
+            Some("delta") => {
+                self.close_open_wait(offset_ms);
+                if self.first_activity_offset_ms.is_none() {
+                    self.first_activity_offset_ms = Some(offset_ms);
+                }
+                if self.first_delta_offset_ms.is_none() {
+                    self.first_delta_offset_ms = Some(offset_ms);
+                }
+                let active_rn = if let Some(cur) = self.rounds.last_mut() {
+                    if cur.first_token_offset_ms.is_none() {
+                        cur.first_token_offset_ms = Some(offset_ms);
+                    }
+                    Some(cur.round_num)
+                } else {
+                    None
+                };
+                self.push_status("streaming", "progress", offset_ms, event_model, active_rn);
+            }
+            Some("tool_start") => {
+                self.close_open_wait(offset_ms);
+                if self.first_activity_offset_ms.is_none() {
+                    self.first_activity_offset_ms = Some(offset_ms);
+                }
+                let active_rn = if let Some(cur) = self.rounds.last_mut() {
+                    if cur.first_token_offset_ms.is_none() {
+                        cur.first_token_offset_ms = Some(offset_ms);
+                    }
+                    if cur.llm_end_offset_ms.is_none() {
+                        cur.llm_end_offset_ms = Some(offset_ms);
+                    }
+                    Some(cur.round_num)
+                } else {
+                    None
+                };
+                self.push_status("tool_exec", "progress", offset_ms, event_model, active_rn);
+            }
+            Some("round_usage") => {
+                let raw_usage = event.get("usage");
+                let elapsed = raw_usage
+                    .and_then(|u| u.get("stream_elapsed_ms"))
+                    .and_then(Value::as_u64);
+                let ttft = raw_usage
+                    .and_then(|u| u.get("ttft_ms").or_else(|| u.get("ttftMs")))
+                    .and_then(Value::as_u64);
+                if let Some(cur) = self.rounds.last_mut() {
+                    if cur.llm_end_offset_ms.is_none() {
+                        cur.llm_end_offset_ms = Some(offset_ms);
+                    }
+                    if cur.model.is_none() {
+                        cur.model = event_model.map(str::to_owned);
+                    }
+                    if elapsed.is_some() {
+                        cur.provider_elapsed_ms = elapsed;
+                    }
+                    if ttft.is_some() {
+                        cur.provider_ttft_ms = ttft;
+                    }
+                }
+            }
+            Some("round_end") => {
+                if let Some(cur) = self.rounds.last_mut() {
+                    if cur.llm_end_offset_ms.is_none() {
+                        cur.llm_end_offset_ms = Some(offset_ms);
+                    }
+                    cur.end_offset_ms = Some(offset_ms);
+                }
+            }
+            Some("retry_reset") => {
+                if self.retry_wait_started_ms.is_none() {
+                    self.retry_wait_started_ms = Some(offset_ms);
+                }
+                let active_rn = self.rounds.last().map(|r| r.round_num);
+                self.push_status("retrying", "wait", offset_ms, event_model, active_rn);
+            }
+            Some("compaction" | "compaction_start") => {
+                if self.compaction_started_ms.is_none() {
+                    self.compaction_started_ms = Some(offset_ms);
+                }
+                let active_rn = self.rounds.last().map(|r| r.round_num);
+                self.push_status("compaction", "wait", offset_ms, event_model, active_rn);
+            }
+            Some("compaction_done") => {
+                if let Some(start) = self.compaction_started_ms.take() {
+                    self.compaction_ms = self
+                        .compaction_ms
+                        .saturating_add(offset_ms.saturating_sub(start));
+                }
+            }
+            Some("approval_required" | "human_guidance_request" | "stdin_request") => {
+                if self.approval_wait_started_ms.is_none() {
+                    self.approval_wait_started_ms = Some(offset_ms);
+                }
+                let active_rn = self.rounds.last().map(|r| r.round_num);
+                self.push_status("approval_wait", "wait", offset_ms, event_model, active_rn);
+            }
+            Some("stdin_resolved" | "tool_result" | "tool_complete") => {
+                if let Some(start) = self.approval_wait_started_ms.take() {
+                    self.approval_wait_ms = self
+                        .approval_wait_ms
+                        .saturating_add(offset_ms.saturating_sub(start));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_trace(
+        &mut self,
+        task_id: &str,
+        trace_status: &str,
+        started_at_ms: u64,
+        total_ms: u64,
+        admission_wait_ms: u64,
+        usage: &TurnUsageTotals,
+        tool_rounds: &[Value],
+        effective_model: Option<&str>,
+    ) -> Value {
+        self.close_open_wait(total_ms);
+        let t_end = started_at_ms.saturating_add(total_ms);
+        if let Some(last_status) = self.status_history.last_mut() {
+            if last_status.end_offset_ms.is_none() {
+                last_status.end_offset_ms = Some(total_ms);
+                last_status.last_offset_ms = total_ms;
+            }
+        }
+
+        let startup_ms = self
+            .first_round_start_offset_ms
+            .or(self.first_activity_offset_ms)
+            .unwrap_or(0)
+            .min(total_ms);
+
+        let monotonic_llm_ms: u64 = self
+            .rounds
+            .iter()
+            .map(|r| {
+                let end = r.llm_end_offset_ms.or(r.end_offset_ms).unwrap_or(total_ms);
+                end.saturating_sub(r.start_offset_ms)
+            })
+            .sum();
+        let llm_ms = if usage.llm_elapsed_ms > 0 {
+            usage.llm_elapsed_ms.min(total_ms)
+        } else {
+            monotonic_llm_ms.min(total_ms)
+        };
+
+        let ttft_ms = usage
+            .first_ttft_ms
+            .or_else(|| {
+                self.rounds.first().and_then(|r| {
+                    r.provider_ttft_ms.or_else(|| {
+                        r.first_token_offset_ms
+                            .map(|ft| ft.saturating_sub(r.start_offset_ms))
+                    })
+                })
+            })
+            .or_else(|| {
+                self.first_delta_offset_ms
+                    .map(|ft| ft.saturating_sub(startup_ms))
+            })
+            .unwrap_or(0)
+            .min(total_ms);
+
+        let tool_ms: u64 = tool_rounds
+            .iter()
+            .filter_map(|row| {
+                let s = row.get("tStart").and_then(Value::as_f64)?;
+                let e = row.get("tEnd").and_then(Value::as_f64)?;
+                (e >= s).then_some((e - s).round() as u64)
+            })
+            .sum::<u64>()
+            .min(total_ms.saturating_sub(llm_ms));
+
+        let last_round_end = self
+            .rounds
+            .last()
+            .and_then(|r| r.end_offset_ms.or(r.llm_end_offset_ms));
+        let finalize_ms = last_round_end
+            .map(|end| total_ms.saturating_sub(end))
+            .unwrap_or(0)
+            .min(total_ms.saturating_sub(startup_ms));
+
+        let wait_ms = self.retry_wait_ms.min(total_ms);
+        let compaction_ms = self.compaction_ms.min(total_ms);
+        let approval_wait_ms = self.approval_wait_ms.min(total_ms);
+        let orchestration_ms = startup_ms
+            .saturating_add(finalize_ms)
+            .min(total_ms.saturating_sub(llm_ms.saturating_add(tool_ms)));
+        let accounted = llm_ms
+            .saturating_add(tool_ms)
+            .saturating_add(wait_ms)
+            .saturating_add(compaction_ms)
+            .saturating_add(approval_wait_ms)
+            .saturating_add(orchestration_ms);
+        let unattributed_ms = total_ms.saturating_sub(accounted);
+
+        let mut spans: Vec<Value> = Vec::new();
+        spans.push(json!({
+            "spanId": "turn",
+            "parent": Value::Null,
+            "depth": 0,
+            "kind": "turn",
+            "name": "turn",
+            "tStart": started_at_ms,
+            "tEnd": t_end,
+            "status": trace_status,
+            "attrs": effective_model
+                .map(|m| json!({"model": m}))
+                .unwrap_or_else(|| json!({})),
+        }));
+        if self.first_round_start_offset_ms.is_some() || startup_ms > 0 {
+            spans.push(json!({
+                "spanId": "startup",
+                "parent": "turn",
+                "depth": 1,
+                "kind": "startup",
+                "name": "startup",
+                "tStart": started_at_ms,
+                "tEnd": started_at_ms.saturating_add(startup_ms),
+                "status": "done",
+                "attrs": {},
+            }));
+        }
+        for (idx, round) in self.rounds.iter().enumerate() {
+            let round_span_id = format!("round-{}", round.round_num);
+            let r_start = started_at_ms.saturating_add(round.start_offset_ms.min(total_ms));
+            let r_end_off = round
+                .end_offset_ms
+                .or_else(|| self.rounds.get(idx + 1).map(|next| next.start_offset_ms))
+                .unwrap_or(total_ms)
+                .min(total_ms);
+            let r_end = started_at_ms.saturating_add(r_end_off).max(r_start);
+            let r_model = round.model.as_deref().or(effective_model);
+            let attrs = r_model
+                .map(|m| json!({"model": m}))
+                .unwrap_or_else(|| json!({}));
+            spans.push(json!({
+                "spanId": round_span_id,
+                "parent": "turn",
+                "depth": 1,
+                "kind": "round",
+                "name": format!("R{}", round.round_num),
+                "tStart": r_start,
+                "tEnd": r_end,
+                "status": if idx + 1 == self.rounds.len() { trace_status } else { "done" },
+                "attrs": attrs,
+            }));
+            if let Some(ft_off) = round.first_token_offset_ms {
+                let ft_t = started_at_ms
+                    .saturating_add(ft_off.min(total_ms))
+                    .clamp(r_start, r_end);
+                spans.push(json!({
+                    "spanId": format!("round-{}-ttft", round.round_num),
+                    "parent": round_span_id,
+                    "depth": 2,
+                    "kind": "llm_ttft",
+                    "name": format!("TTFT R{}", round.round_num),
+                    "tStart": r_start,
+                    "tEnd": ft_t,
+                    "status": "done",
+                    "attrs": attrs,
+                }));
+            }
+            let llm_end_off = round
+                .llm_end_offset_ms
+                .or(round.end_offset_ms)
+                .unwrap_or(r_end_off)
+                .min(total_ms);
+            let llm_end = started_at_ms
+                .saturating_add(llm_end_off)
+                .clamp(r_start, r_end);
+            spans.push(json!({
+                "spanId": format!("round-{}-llm", round.round_num),
+                "parent": round_span_id,
+                "depth": 2,
+                "kind": "llm",
+                "name": format!("LLM R{}", round.round_num),
+                "tStart": r_start,
+                "tEnd": llm_end,
+                "status": if idx + 1 == self.rounds.len() { trace_status } else { "done" },
+                "attrs": attrs,
+            }));
+        }
+        for (idx, row) in tool_rounds.iter().enumerate() {
+            let (Some(raw_s), Some(raw_e)) = (
+                row.get("tStart").and_then(Value::as_f64),
+                row.get("tEnd").and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            if !raw_s.is_finite() || !raw_e.is_finite() || raw_e < raw_s {
+                continue;
+            }
+            let s = (raw_s.round() as u64).clamp(started_at_ms, t_end);
+            let e = (raw_e.round() as u64).clamp(s, t_end);
+            let name = row
+                .get("toolName")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .unwrap_or("tool");
+            let parent = row
+                .get("llmRound")
+                .or_else(|| row.get("roundNum"))
+                .and_then(Value::as_u64)
+                .map(|rn| format!("round-{rn}"))
+                .filter(|pid| {
+                    self.rounds
+                        .iter()
+                        .any(|r| format!("round-{}", r.round_num) == *pid)
+                })
+                .unwrap_or_else(|| "turn".to_owned());
+            let tool_status = match row.get("status").and_then(Value::as_str) {
+                Some("error" | "failed" | "rejected") => "error",
+                Some("aborted" | "cancelled") => "aborted",
+                _ => "done",
+            };
+            let mut attrs = Map::new();
+            if let Some(q) = row
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|q| !q.is_empty())
+            {
+                attrs.insert("query".into(), json!(q));
+            }
+            spans.push(json!({
+                "spanId": format!("tool-{idx}"),
+                "parent": parent,
+                "depth": 2,
+                "kind": "tool",
+                "name": name,
+                "tStart": s,
+                "tEnd": e,
+                "status": tool_status,
+                "attrs": Value::Object(attrs),
+            }));
+        }
+        if last_round_end.is_some() || finalize_ms > 0 {
+            let fin_start = t_end.saturating_sub(finalize_ms);
+            spans.push(json!({
+                "spanId": "finalize",
+                "parent": "turn",
+                "depth": 1,
+                "kind": "finalize",
+                "name": "finalize",
+                "tStart": fin_start,
+                "tEnd": t_end,
+                "status": trace_status,
+                "attrs": {},
+            }));
+        }
+
+        let status_history: Vec<Value> = self
+            .status_history
+            .iter()
+            .map(|entry| {
+                let s = started_at_ms.saturating_add(entry.start_offset_ms.min(total_ms));
+                let last_obs = started_at_ms
+                    .saturating_add(entry.last_offset_ms.min(total_ms))
+                    .max(s);
+                let mut obj = Map::new();
+                obj.insert("id".into(), json!(entry.id));
+                obj.insert("phase".into(), json!(entry.phase));
+                obj.insert("attention".into(), json!(entry.attention));
+                obj.insert("tStart".into(), json!(s));
+                if let Some(end_off) = entry.end_offset_ms {
+                    obj.insert(
+                        "tEnd".into(),
+                        json!(started_at_ms.saturating_add(end_off.min(total_ms)).max(s)),
+                    );
+                }
+                obj.insert("lastObservedAt".into(), json!(last_obs));
+                obj.insert("count".into(), json!(entry.count));
+                if let Some(ref m) = entry.model {
+                    obj.insert("model".into(), json!(m));
+                }
+                if let Some(rn) = entry.round_num {
+                    obj.insert("roundNum".into(), json!(rn));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+
+        let mut summary = json!({
+            "totalMs": total_ms,
+            "llmMs": llm_ms,
+            "toolMs": tool_ms,
+            "waitMs": wait_ms,
+            "retryWaitMs": wait_ms,
+            "compactionMs": compaction_ms,
+            "approvalWaitMs": approval_wait_ms,
+            "orchestrationMs": orchestration_ms,
+            "startupMs": startup_ms,
+            "roundPrepMs": 0,
+            "roundSettleMs": 0,
+            "finalizeMs": finalize_ms,
+            "unattributedMs": unattributed_ms,
+            "ttftMs": ttft_ms,
+            "overBudget": [],
+        });
+        if admission_wait_ms > 0 {
+            summary["admissionWaitMs"] = json!(admission_wait_ms);
+        }
+
+        json!({
+            "version": 1,
+            "taskId": task_id,
+            "source": "live-projection",
+            "clockSource": "server-monotonic",
+            "status": trace_status,
+            "running": false,
+            "coverage": "full",
+            "tStart": started_at_ms,
+            "tEnd": t_end,
+            "totalMs": total_ms,
+            "summary": summary,
+            "spans": spans,
+            "statusHistory": status_history,
+        })
+    }
 }
 
 impl ProjectionAccumulator {
@@ -310,6 +879,8 @@ impl LiveProjection {
             thinking_depth: None,
             started_at_ms: now_unix_ms(),
             started_instant: std::time::Instant::now(),
+            admission_wait_ms: 0,
+            timing: TurnTimingRecorder::new(),
             projection_initialized: false,
         };
         acc.rebuild_indices();
@@ -357,6 +928,27 @@ impl LiveProjection {
         self
     }
 
+    pub fn with_timing_origin(
+        self,
+        attempt_created_at_ms: u64,
+        attempt_started_at_ms: u64,
+        attempt_started_instant: std::time::Instant,
+    ) -> Self {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            if attempt_started_at_ms > 0 {
+                state.started_at_ms = attempt_started_at_ms;
+                state.admission_wait_ms = if attempt_created_at_ms > 0 {
+                    attempt_started_at_ms.saturating_sub(attempt_created_at_ms)
+                } else {
+                    0
+                };
+            }
+            state.started_instant = attempt_started_instant;
+        }
+        self
+    }
+
     pub fn with_turn_metadata(
         self,
         model: Option<String>,
@@ -400,6 +992,18 @@ impl StorageProjection for LiveProjection {
         let mut guard_lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let guard = &mut *guard_lock;
         let event_type_str = event.get("type").and_then(Value::as_str);
+        let event_offset_ms = guard.started_instant.elapsed().as_millis() as u64;
+        let timing_model = guard
+            .usage
+            .last_model
+            .clone()
+            .or_else(|| guard.model.clone());
+        guard.timing.observe(
+            event_offset_ms,
+            event_type_str,
+            event,
+            timing_model.as_deref(),
+        );
         if terminal.is_none() && guard.projection_initialized {
             // Fast path 1: streaming text/thinking `delta` appends via `text_tail`.
             if event_type_str == Some("delta") {
@@ -486,9 +1090,12 @@ impl StorageProjection for LiveProjection {
                     .as_object()
                     .unwrap()
                     .clone();
-                if let Some(phase_value) =
-                    derive_live_phase_for_event(event_type_str, false, &guard.tool_rounds)
-                {
+                if let Some(phase_value) = derive_live_phase_for_event(
+                    event_type_str,
+                    false,
+                    &guard.tool_rounds,
+                    guard.usage.last_model.as_deref().or(guard.model.as_deref()),
+                ) {
                     event_payload.insert("phase".into(), phase_value);
                 }
                 return Ok(PreparedTurnEvent {
@@ -1602,9 +2209,12 @@ impl StorageProjection for LiveProjection {
                 .as_object()
                 .unwrap()
                 .clone();
-            if let Some(phase_value) =
-                derive_live_phase_for_event(event_type_str, false, &guard.tool_rounds)
-            {
+            if let Some(phase_value) = derive_live_phase_for_event(
+                event_type_str,
+                false,
+                &guard.tool_rounds,
+                guard.usage.last_model.as_deref().or(guard.model.as_deref()),
+            ) {
                 event_payload.insert("phase".into(), phase_value);
             }
             return Ok(PreparedTurnEvent {
@@ -1702,53 +2312,27 @@ impl StorageProjection for LiveProjection {
         if let Some(ref ledger) = guard.evidence_ledger {
             projection.insert("evidenceLedger".into(), ledger.clone());
         }
-        let now_ms = now_unix_ms();
         if terminal.is_some() && !identity.task_id.is_empty() {
             let total_ms = guard.started_instant.elapsed().as_millis() as u64;
-            let llm_ms = guard.usage.llm_elapsed_ms.min(total_ms);
-            let tool_ms: u64 = guard
-                .tool_rounds
-                .iter()
-                .filter_map(|row| {
-                    let s = row.get("tStart").and_then(Value::as_f64)?;
-                    let e = row.get("tEnd").and_then(Value::as_f64)?;
-                    (e >= s).then_some((e - s).round() as u64)
-                })
-                .sum::<u64>()
-                .min(total_ms.saturating_sub(llm_ms));
-            let unattributed_ms = total_ms.saturating_sub(llm_ms).saturating_sub(tool_ms);
             let trace_status = match effective_status {
                 "completed" => "done",
                 "interrupted" => "aborted",
                 "failed" => "error",
                 _ => "running",
             };
-            projection.insert(
-                "timingTrace".into(),
-                json!({
-                    "version": 1,
-                    "taskId": identity.task_id,
-                    "source": "live-projection",
-                    "clockSource": "server-monotonic",
-                    "status": trace_status,
-                    "running": false,
-                    "coverage": "full",
-                    "tStart": guard.started_at_ms,
-                    "tEnd": now_ms,
-                    "totalMs": total_ms,
-                    "summary": {
-                        "totalMs": total_ms,
-                        "llmMs": llm_ms,
-                        "toolMs": tool_ms,
-                        "waitMs": 0,
-                        "compactionMs": 0,
-                        "approvalWaitMs": 0,
-                        "unattributedMs": unattributed_ms,
-                        "ttftMs": 0,
-                        "overBudget": [],
-                    },
-                }),
+            let started_at_ms = guard.started_at_ms;
+            let admission_wait_ms = guard.admission_wait_ms;
+            let trace = guard.timing.build_trace(
+                &identity.task_id,
+                trace_status,
+                started_at_ms,
+                total_ms,
+                admission_wait_ms,
+                &guard.usage,
+                &guard.tool_rounds,
+                effective_model.as_deref(),
             );
+            projection.insert("timingTrace".into(), trace);
         }
         let mut attempt_error = Value::Null;
         let (status, event_type, settlement) = if let Some(summary) = terminal {
@@ -1881,9 +2465,12 @@ impl StorageProjection for LiveProjection {
             .as_object()
             .unwrap()
             .clone();
-        if let Some(phase_value) =
-            derive_live_phase_for_event(event_type_str, terminal.is_some(), &guard.tool_rounds)
-        {
+        if let Some(phase_value) = derive_live_phase_for_event(
+            event_type_str,
+            terminal.is_some(),
+            &guard.tool_rounds,
+            effective_model.as_deref(),
+        ) {
             event_payload.insert("phase".into(), phase_value);
         }
         guard.projection_initialized = true;
@@ -1934,13 +2521,20 @@ fn derive_live_phase_for_event(
     event_type: Option<&str>,
     is_terminal: bool,
     tool_rounds: &[Value],
+    model: Option<&str>,
 ) -> Option<Value> {
     if is_terminal {
         return Some(Value::Null);
     }
     match event_type {
         Some("delta") => Some(Value::Null),
-        Some("round_start") => Some(json!({"phase": "waiting_model"})),
+        Some("round_start") => {
+            if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+                Some(json!({"phase": "waiting_model", "model": m}))
+            } else {
+                Some(json!({"phase": "waiting_model"}))
+            }
+        }
         Some("retry_reset") => Some(json!({"phase": "retrying"})),
         Some("tool_start" | "tool_progress" | "tool_result" | "tool_complete") => {
             let tools = active_tool_names_for_phase(tool_rounds);
@@ -4291,5 +4885,112 @@ mod checkpoint_projection_tests {
             )
             .unwrap();
         assert_eq!(completed.projection["evidenceLedger"], ledger);
+    }
+
+    #[test]
+    fn live_projection_records_full_server_monotonic_timing_trace_with_ttft_spans_and_status_history()
+    {
+        let origin_instant = std::time::Instant::now() - std::time::Duration::from_millis(25);
+        let proj = LiveProjection::new(0, 1, String::new(), String::new(), Vec::new())
+            .with_timing_origin(1_700_000_000_000, 1_700_000_000_120, origin_instant)
+            .with_turn_metadata(Some("gemini-3.8-flash".into()), Some("google".into()), None);
+        let id = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "conv-trace".into(),
+            task_id: "conversation-attempt:att-trace".into(),
+            turn_id: "turn-trace".into(),
+            attempt_id: "att-trace".into(),
+        };
+
+        let round_start = proj
+            .prepare(&id, &json!({"type": "round_start", "roundNum": 1}), None)
+            .unwrap();
+        assert_eq!(
+            round_start.event_payload.get("phase"),
+            Some(&json!({"phase": "waiting_model", "model": "gemini-3.8-flash"}))
+        );
+
+        let _ = proj
+            .prepare(&id, &json!({"type": "delta", "content": "你好"}), None)
+            .unwrap();
+        let _ = proj
+            .prepare(
+                &id,
+                &json!({
+                    "type": "round_usage",
+                    "roundNum": 1,
+                    "model": "gemini-3.8-flash",
+                    "tag": "R1",
+                    "usage": {
+                        "prompt_tokens": 120,
+                        "completion_tokens": 12,
+                        "stream_elapsed_ms": 15,
+                        "ttft_ms": 9
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+        let _ = proj
+            .prepare(&id, &json!({"type": "round_end", "roundNum": 1}), None)
+            .unwrap();
+        let completed = proj
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+
+        let trace = &completed.projection["timingTrace"];
+        assert_eq!(trace["version"], 1);
+        assert_eq!(trace["taskId"], "conversation-attempt:att-trace");
+        assert_eq!(trace["clockSource"], "server-monotonic");
+        assert_eq!(trace["coverage"], "full");
+        assert_eq!(trace["status"], "done");
+        assert_eq!(trace["running"], false);
+        let t_start = trace["tStart"].as_u64().unwrap();
+        let t_end = trace["tEnd"].as_u64().unwrap();
+        let total_ms = trace["totalMs"].as_u64().unwrap();
+        assert_eq!(t_start, 1_700_000_000_120);
+        assert_eq!(t_end - t_start, total_ms);
+        assert!(total_ms >= 20, "must include pre-projection startup elapsed time");
+
+        let summary = &trace["summary"];
+        assert_eq!(summary["totalMs"], total_ms);
+        assert_eq!(summary["ttftMs"], 9);
+        assert_eq!(summary["admissionWaitMs"], 120);
+        assert!(summary["startupMs"].as_u64().unwrap() >= 20);
+        assert!(summary["llmMs"].as_u64().unwrap() >= 1);
+
+        let spans = trace["spans"].as_array().expect("spans array");
+        let kinds: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| s["kind"].as_str())
+            .collect();
+        assert!(kinds.contains(&"turn"), "{spans:?}");
+        assert!(kinds.contains(&"startup"), "{spans:?}");
+        assert!(kinds.contains(&"round"), "{spans:?}");
+        assert!(kinds.contains(&"llm_ttft"), "{spans:?}");
+        assert!(kinds.contains(&"llm"), "{spans:?}");
+        for span in spans {
+            assert!(span["spanId"].is_string());
+            assert!(span["attrs"].is_object());
+        }
+
+        let history = trace["statusHistory"]
+            .as_array()
+            .expect("statusHistory array");
+        let phases: Vec<&str> = history
+            .iter()
+            .filter_map(|h| h["phase"].as_str())
+            .collect();
+        assert_eq!(phases, vec!["starting", "waiting_model", "streaming"]);
+        for entry in history {
+            assert!(entry["id"].is_string());
+            assert!(entry["attention"].is_string());
+            assert!(entry["tStart"].is_u64());
+            assert!(entry["lastObservedAt"].is_u64());
+        }
     }
 }

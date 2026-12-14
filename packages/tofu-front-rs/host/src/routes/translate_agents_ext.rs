@@ -38,7 +38,6 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tofu_search_native::formatting::SearchDiagnostics;
 use tofu_search_native::fusion::SearchCandidate;
@@ -690,7 +689,6 @@ async fn persist_translation_usage(
     let _ = routes.command("record.put", payload, Some(cmd_id)).await;
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn translate_chunk(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -787,10 +785,6 @@ struct TranslateTaskRecord {
     error: Option<String>,
     usage: TranslationUsage,
     abort_tx: tokio::sync::watch::Sender<bool>,
-    #[allow(dead_code)]
-    seq: u64,
-    #[allow(dead_code)]
-    created_at_ms: i64,
     updated_at_ms: i64,
 }
 
@@ -837,11 +831,6 @@ fn translate_task_registry() -> &'static Mutex<HashMap<String, TranslateTaskReco
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn next_translate_seq() -> u64 {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
 fn register_translate_task(
     owner_user_id: i64,
     tenant_id: String,
@@ -861,8 +850,6 @@ fn register_translate_task(
         error: None,
         usage: TranslationUsage::default(),
         abort_tx,
-        seq: next_translate_seq(),
-        created_at_ms: now,
         updated_at_ms: now,
     };
     let mut guard = translate_task_registry()
@@ -1025,7 +1012,6 @@ struct ConvTranslateBinding {
     initial_projection: Map<String, Value>,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn persist_turn_translation(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1122,7 +1108,6 @@ fn push_translate_frame(
     push_channel_event(hub, owner_id, "translate", task_id, frame);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_translate_background_task(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -1507,7 +1492,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-#[allow(clippy::result_large_err)]
 fn require_scope_opt(
     method: &Method,
     path: &str,
@@ -1541,7 +1525,6 @@ fn raw_json_status(
     json_bytes_response(method, status, bytes, Some("no-store"), &[])
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_poll_batch_inner(
     owner: i64,
     tenant: &str,
@@ -1576,7 +1559,6 @@ fn handle_poll_batch_inner(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

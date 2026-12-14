@@ -87,7 +87,6 @@ fn str_field(map: &Value, key: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn reconcile(
     kind: &str,
     predicate: Option<&Predicate>,
@@ -521,7 +520,6 @@ pub fn build_status_report(
     lines.join("\n")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn poll_append_request(
     task_id: &str,
     decision: &str,
@@ -651,7 +649,6 @@ pub fn predicate_status(
     lines.join("\n")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn reconcile_update_fields(
     id_key: &str,
     id_val: &str,
@@ -783,7 +780,6 @@ pub fn parse_streak_threshold(raw: Option<&str>, default_val: i64) -> (i64, Opti
 
 /// Unified poll reconciliation: computes ambiguity streak, runs `reconcile`,
 /// derives DB update fields + command ID + audit dict in one RPC.
-#[allow(clippy::too_many_arguments)]
 pub fn reconcile_poll(
     id_key: &str,
     id_val: &str,
@@ -873,7 +869,6 @@ pub fn finalize_poll_llm_response(content: Option<&str>, usage: &Value, key: &st
 
 /// Derive final proactive poll decision, task update fields, and optional skip
 /// poll-log command in one RPC.
-#[allow(clippy::too_many_arguments)]
 pub fn finalize_proactive_poll(
     task_id: &str,
     user_id: i64,
@@ -958,7 +953,6 @@ pub fn finalize_proactive_poll(
 }
 
 /// Derive execution-start update fields + poll-log command for proactive poll.
-#[allow(clippy::too_many_arguments)]
 pub fn finalize_proactive_execution(
     task_id: &str,
     user_id: i64,

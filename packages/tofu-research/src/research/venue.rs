@@ -485,7 +485,6 @@ fn terms_for(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_edition(
     venue: &str,
     year: Option<&Value>,
@@ -980,7 +979,6 @@ fn plain_conference_body(
 /// (`acl`, `iclr`, `colm`, `neurips`, `icml`, `aaai`, `cvpr`, `ijcai`),
 /// injecting `extra_preamble` (e.g. `figures::figure_preamble_packages`) and
 /// placing `\label{tofu-pipeline-body-end}` immediately before References.
-#[allow(clippy::too_many_arguments)]
 pub fn frame_main_tex(
     family: &str,
     kit: &Value,
@@ -1214,7 +1212,6 @@ pub fn frame_main_tex(
 /// microtype protrusion, crisp margins, colored academic hyperlinks, theorem
 /// environments, `booktabs`, `pgfplots`/`tikz` palette preamble, and
 /// `natbib`-compatible citations.
-#[allow(clippy::too_many_arguments)]
 pub fn frame_fallback_ccfa_tex(
     venue_label: &str,
     title: &str,

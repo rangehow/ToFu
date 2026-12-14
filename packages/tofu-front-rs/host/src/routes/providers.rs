@@ -412,7 +412,6 @@ async fn resolve_provider_credential_ids(
     Some(ids)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -788,7 +787,6 @@ async fn handle_reveal_credential_secret(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// One sealed model-routing credential staged before its aggregate commit.
 pub(crate) struct StagedModelRoutingSecret {
     pub reference: String,

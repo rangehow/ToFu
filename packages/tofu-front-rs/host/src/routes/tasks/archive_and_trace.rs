@@ -616,7 +616,6 @@ async fn read_full_snapshot_events(
     Ok(Some(rows_out))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_task_request_payload(
     routes: &NativeRoutes,
     method: &Method,
@@ -940,7 +939,6 @@ pub(super) async fn handle_task_request_payload(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_task_raw_archive(
     routes: &NativeRoutes,
     method: &Method,

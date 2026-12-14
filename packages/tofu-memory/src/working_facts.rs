@@ -308,7 +308,6 @@ fn extend_ranges(target: &mut Map<String, Value>, refs: &Map<String, Value>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_consumer_state(
     document: Option<&Map<String, Value>>,
     version: i64,

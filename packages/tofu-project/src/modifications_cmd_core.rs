@@ -1046,7 +1046,6 @@ pub fn rc_pop_cmd_interrupt(intr: &Value, proc_pid: Option<i64>) -> Value {
     json!({"action": "consume", "label": label})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn rc_sanitize_cmd_env_base(
     env: &Map<String, Value>,
     strip_credential_vars: &[String],

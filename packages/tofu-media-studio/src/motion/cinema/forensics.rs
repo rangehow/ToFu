@@ -411,7 +411,6 @@ fn mean_full_width_line_gap_pct(a: &DetectedAnchor, b: &DetectedAnchor) -> f64 {
 }
 
 /// Run full quantitative film forensics on an in-memory frame sequence.
-#[allow(clippy::too_many_arguments)]
 pub fn analyze_frames_forensics(
     frames: &[RgbF32],
     fps: f64,
@@ -746,7 +745,6 @@ pub fn analyze_frames_forensics(
 }
 
 /// Analyze a video file from disk via FFmpeg.
-#[allow(clippy::too_many_arguments)]
 pub fn analyze_video_forensics(
     ffmpeg: &Path,
     video_path: &Path,

@@ -20,7 +20,6 @@ use tofu_orchestration::usage_accounting::{
 pub(super) const ID_PREFIX: &str = "orch_live_role_";
 const METADATA: &str = "orchestrationTextRole";
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
     routes: &NativeRoutes,
     method: &Method,
@@ -106,7 +105,6 @@ pub(super) async fn start(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn poll(
     routes: &NativeRoutes,
     method: &Method,

@@ -110,7 +110,6 @@ impl OutboundRouteService {
     /// Owns one host tenant's route policy. The callback transport authenticates
     /// the owner before invoking dispatch. Supply a fresh signing key for this
     /// service instance so reports cannot cross process epochs.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         owner_id: u64,
         config_dir: PathBuf,

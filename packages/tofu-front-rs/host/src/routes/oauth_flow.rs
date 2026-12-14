@@ -716,7 +716,6 @@ pub(crate) async fn reuse_local_codex_login(
 
 /// Complete an OAuth authorization callback by exchanging the code for tokens
 /// and persisting both the host token record and owner `model_routing` supply.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn complete_callback(
     routes: &NativeRoutes,
     owner: i64,
@@ -969,7 +968,6 @@ pub(crate) async fn complete_callback(
 
 /// Normalize, persist, and provision a token response from either server-side
 /// code exchange or browser-side token relay (`/api/oauth/store-token`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_exchanged_token(
     routes: &NativeRoutes,
     owner: i64,
@@ -1167,7 +1165,6 @@ pub(crate) async fn delete_legacy_oauth_secret(
 /// Ensure `oauth_<provider>` has an enabled provider, connection, credential with
 /// a sealed OAuth envelope (or `local_codex` marker), offerings/deployments, and
 /// `subscription_accounts` row in the owner's `model_routing` document.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_oauth_provider_in_routing(
     routes: &NativeRoutes,
     owner: i64,
@@ -1195,7 +1192,6 @@ pub(crate) async fn sync_oauth_provider_in_routing(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_oauth_provider_with_store(
     store: &RouteStore,
     config_dir: &Path,

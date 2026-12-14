@@ -798,7 +798,6 @@ fn arrow_findings(page_index: usize, graphics: &[Value], boxes: &[(String, Rect)
     findings
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn page_findings(
     records: &[Value],
     page_index: usize,

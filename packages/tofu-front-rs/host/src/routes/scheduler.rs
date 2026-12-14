@@ -160,7 +160,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -568,7 +567,6 @@ async fn handle_get_task(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_poll_log(
     routes: &NativeRoutes,
     method: &Method,
@@ -804,7 +802,6 @@ async fn handle_timer_list(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_timer_status(
     routes: &NativeRoutes,
     method: &Method,
@@ -843,7 +840,6 @@ async fn handle_timer_status(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_task_history(
     routes: &NativeRoutes,
     method: &Method,

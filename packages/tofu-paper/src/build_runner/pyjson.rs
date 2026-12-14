@@ -71,8 +71,9 @@ fn string(text: &str, out: &mut String) {
     out.push('"');
 }
 
-/// `repr(float)`: shortest round-trip digits; positional for decimal
-/// exponents in [-4, 16), else `d.ddde+XX`.
+/// `repr(float)` for JSON output: non-finite values use Python `json.dumps`
+/// spellings (`NaN`/`Infinity`/`-Infinity`); finite floats delegate to the
+/// shared CPython `repr(float)` implementation in `tofu-bytes-util`.
 pub fn float_repr(value: f64) -> String {
     if value.is_nan() {
         return "NaN".into();
@@ -80,35 +81,7 @@ pub fn float_repr(value: f64) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
     }
-    let scientific = format!("{value:e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let negative = mantissa.starts_with('-');
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let sign = if negative { "-" } else { "" };
-    if (-4..16).contains(&exponent) {
-        let point = exponent + 1;
-        let text = if point <= 0 {
-            format!("0.{}{}", "0".repeat((-point) as usize), digits)
-        } else if point as usize >= digits.len() {
-            format!("{}{}.0", digits, "0".repeat(point as usize - digits.len()))
-        } else {
-            format!(
-                "{}.{}",
-                &digits[..point as usize],
-                &digits[point as usize..]
-            )
-        };
-        format!("{sign}{text}")
-    } else {
-        let tail = if digits.len() > 1 {
-            format!("{}.{}", &digits[..1], &digits[1..])
-        } else {
-            digits.clone()
-        };
-        let exponent_sign = if exponent < 0 { '-' } else { '+' };
-        format!("{sign}{tail}e{exponent_sign}{:02}", exponent.abs())
-    }
+    tofu_bytes_util::python_float_repr(value)
 }
 
 #[cfg(test)]

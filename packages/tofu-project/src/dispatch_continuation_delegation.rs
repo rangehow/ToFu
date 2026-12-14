@@ -118,7 +118,6 @@ pub fn del_control_record(
     Value::Object(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn del_capture_policy(
     catalog_names: &[String],
     config: &Value,
@@ -932,7 +931,6 @@ pub fn cont_blocks_auto_retry(turn: &Value, attempt_id: &str) -> bool {
     error.get("retryPolicy").and_then(|rp| rp.get("automatic")) == Some(&Value::Bool(false))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cont_assemble_proposal_brief(
     reason: &str,
     due_commitments_len: usize,

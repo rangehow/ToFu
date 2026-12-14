@@ -406,7 +406,6 @@ pub fn raise_to_legibility_floor_data(deck_width: i64, theme: &Value, data_in: &
     json!({"changed": changed, "data": data})
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn validate_page_data(
     deck_title: &str,
     deck_size: [i64; 2],
@@ -866,7 +865,6 @@ fn without_source_markers(v: Option<&Value>) -> String {
     source_marker_re().replace_all(&s, "").into_owned()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn shared_author_prompt_prefix(
     deck_title: &str,
     deck_width: i64,
@@ -912,7 +910,6 @@ pub fn shared_author_prompt_prefix(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_prompt(
     deck_title: &str,
     deck_width: i64,
@@ -1158,7 +1155,6 @@ pub fn author_page_input_sha256(prompt: &str, model: &str, max_rounds: i64) -> S
     hex::encode(hasher.finalize())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn edit_page_prompt(
     deck_title: &str,
     deck_width: i64,

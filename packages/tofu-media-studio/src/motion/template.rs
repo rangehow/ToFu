@@ -70,7 +70,6 @@ pub fn scene_on_screen(scene: &Value) -> String {
     py_str_or_empty(scene.get("text")).trim().to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_scene_html(
     scene: &Value,
     width: i64,
@@ -189,7 +188,6 @@ pub fn render_scene_html(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn matches_template(
     html: &str,
     scene: &Value,

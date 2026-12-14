@@ -211,7 +211,6 @@ pub(crate) fn supervisor() -> Option<&'static Arc<dyn Supervisor>> {
 }
 
 /// Freeze, compile and stream one project exactly as the desktop worker does.
-#[allow(clippy::too_many_arguments)]
 pub fn build_streaming(
     project_root: &Path,
     main_file: &str,

@@ -823,7 +823,6 @@ pub(crate) fn compact(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn publish_response(
     client: &StorageV2Client,
     owner: i64,

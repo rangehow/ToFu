@@ -1910,7 +1910,6 @@ impl LoadedVector {
         sorted
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn search_layer_filtered<F>(
         &self,
         metric: DistanceMetric,

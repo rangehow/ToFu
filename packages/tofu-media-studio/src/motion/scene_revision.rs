@@ -500,7 +500,6 @@ fn assemble_master(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compose_final(
     request: &SceneRevisionRequest<'_>,
     job: &Path,

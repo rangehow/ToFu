@@ -63,7 +63,6 @@ pub(super) async fn handle_definition(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_definition_inactive(
     routes: &NativeRoutes,
     entity_id: &str,
@@ -162,7 +161,6 @@ pub(in crate::routes) async fn disable_responsibility_definition(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn disable_definition(
     routes: &NativeRoutes,
     entity_id: &str,
@@ -507,7 +505,6 @@ fn validate_action_arguments_allowing_sources(
     Some(collect_sources(&Value::Object(args.clone()), &mut sources).is_ok())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_definition_publish(
     routes: &NativeRoutes,
     entity_id: &str,
@@ -621,7 +618,6 @@ pub(in crate::routes) async fn publish_responsibility_definition(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn publish_definition(
     routes: &NativeRoutes,
     entity_id: &str,

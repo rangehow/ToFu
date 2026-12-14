@@ -12,7 +12,8 @@ procedural VFX passes, immutable `motion-cutlist-v1` compositor, `rustfft`
 stem analysis & `motion-audio-v2` score engine, and `media_model_facts.json`
 pre-spend cost quote/ledger gate).
 
-Entry points: `src/slides/`, `src/motion/`, `src/motion/cinema/`, `src/common/`, `src/rpc.rs`.
+Entry points: `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
+(`src/motion/AGENTS.md`), `src/motion/cinema/`, `src/common.rs`, `src/lib.rs`.
 
 ## Boundaries
 

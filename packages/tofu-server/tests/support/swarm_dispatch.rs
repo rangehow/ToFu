@@ -1148,7 +1148,10 @@ fn run_roster_with_poll(
             );
             let followup = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
             let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
-            assert_eq!(event, expected);
+            assert_eq!(
+                event, expected,
+                "unexpected provider event payload: {output}"
+            );
             let output = output.as_str().unwrap();
             if expected == "poll-completed" {
                 assert!(

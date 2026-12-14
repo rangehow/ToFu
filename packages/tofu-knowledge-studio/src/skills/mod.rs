@@ -23,16 +23,7 @@ static WS_RUN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("
 const COMMA_LIST_KEYS: &[&str] = &["tags", "keywords"];
 const MEMORY_GENERATED_ID_MAX_BYTES: usize = 192;
 
-pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
+pub use tofu_bytes_util::constant_time_eq;
 
 pub fn json_truthy(val: &Value) -> bool {
     match val {

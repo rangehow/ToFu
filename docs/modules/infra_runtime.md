@@ -90,7 +90,7 @@ ran live attempts. A route that reports what it cannot see is a lie the whole
 system inherits.
 
 `packages/tofu-front-rs/host/src/routes/quiescence.rs` carries the manager's own rule (`FrontDoorProof` in
-`packages/tofu-manager/src/http.rs`): a reader may only release on a count it
+`packages/tofu-manager/src/http/`): a reader may only release on a count it
 measured. The route asks the engine's live-attempt source attached to the
 front door (`NativeRoutes::with_live_attempts`, composed by
 `packages/tofu-server/src/composition.rs` from `live_attempts`):
@@ -1084,7 +1084,7 @@ process's parent (`manager_activation.sh` reports `procExeUnreadable: EACCES`
 on exactly this host).
 
 The mechanism was the reload ladder. `manager_reload_candidates()`
-(`packages/tofu-manager/src/http.rs`) lists the published `manager-current`, the
+(`packages/tofu-manager/src/http/`) lists the published `manager-current`, the
 workspace release build, and **`target/debug/tofu-manager`**;
 `Server::reload_candidate_executable()` picked the first candidate whose
 `source-fingerprint` equals the requested generation. A `/reload` for a source

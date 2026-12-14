@@ -249,7 +249,6 @@ font size.\n\n\
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_scene_prompt(
     scene: &Value,
     shared_prefix: &str,

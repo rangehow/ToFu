@@ -1514,7 +1514,6 @@ fn inspect_file_effect(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_model_file_effect(
     listener: TcpListener,
     server: &RunningServer,

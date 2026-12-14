@@ -59,7 +59,6 @@ fn ws_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\s+").expect("valid regex"))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_outline_prompt(
     topic: &str,
     lang: &str,

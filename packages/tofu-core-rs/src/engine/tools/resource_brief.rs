@@ -294,6 +294,18 @@ pub fn collect_owner_supply_units(
     data_root: Option<&Path>,
     owner_user_id: u64,
 ) -> Vec<SupplyUnit> {
+    collect_owner_supply_units_with_authority(client, data_root, owner_user_id, None)
+}
+
+/// Same as [`collect_owner_supply_units`], reusing a Turn's preloaded
+/// `model_routing.get` authority snapshot when available to avoid a duplicate
+/// storage roundtrip.
+pub fn collect_owner_supply_units_with_authority(
+    client: &StorageV2Client,
+    data_root: Option<&Path>,
+    owner_user_id: u64,
+    preloaded_authority: Option<&Value>,
+) -> Vec<SupplyUnit> {
     let mut units = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
@@ -324,12 +336,22 @@ pub fn collect_owner_supply_units(
 
     // 2. Owner's model-routing v2 authority (subscriptions, companion credits,
     //    local-hosted GPU models, :free API models, paid BYO).
-    let routing_req = json!({
-        "owner_user_id": owner_user_id,
-        "tenant_id": "",
-    });
-    if let Ok(authority) = client.query("model_routing.get", routing_req.as_object(), None, None) {
-        let doc = authority.get("document").unwrap_or(&authority);
+    let fetched_authority;
+    let authority_opt: Option<&Value> = match preloaded_authority {
+        Some(existing) if !existing.is_null() => Some(existing),
+        _ => {
+            let routing_req = json!({
+                "owner_user_id": owner_user_id,
+                "tenant_id": "",
+            });
+            fetched_authority = client
+                .query("model_routing.get", routing_req.as_object(), None, None)
+                .ok();
+            fetched_authority.as_ref()
+        }
+    };
+    if let Some(authority) = authority_opt {
+        let doc = authority.get("document").unwrap_or(authority);
         let plan_ids = known_plan_subscription_ids();
 
         let mut provider_urls: BTreeMap<String, String> = BTreeMap::new();

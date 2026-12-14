@@ -43,23 +43,76 @@ fn list_records(
     }
 }
 
-pub(super) fn build_system_context(
+pub(super) fn build_system_context_with_authority(
     client: &StorageV2Client,
     data_root: &Path,
     owner_user_id: u64,
     colab_execution_available: bool,
     role: SessionRole,
     charter: &ResourceCharter,
+    preloaded_authority: Option<&Value>,
 ) -> Option<String> {
     let prefix = format!("{owner_user_id}:");
     let mut lines: Vec<String> = Vec::new();
     let mut has_mounted_storage = false;
     let is_worker = role == SessionRole::TaskWorkerL2;
 
+    let colab_needed = data_root.join("config").join("colab-oauth.json").is_file()
+        && (!is_worker || charter.worker_grants.compute);
+    let gdrive_needed = data_root.join("config").join("gdrive-oauth.json").is_file()
+        && (!is_worker || charter.worker_grants.storage);
+
+    // Fetch all independent read-only supply/hub/auth/node views concurrently
+    // so resource context assembly pays a single storage roundtrip instead of
+    // 5 sequential RPCs.
+    let (supply_units, colab_row, gdrive_row, hub_rows, node_rows) = std::thread::scope(|s| {
+        let supply_h = s.spawn(|| {
+            resource_brief::collect_owner_supply_units_with_authority(
+                client,
+                Some(data_root),
+                owner_user_id,
+                preloaded_authority,
+            )
+        });
+        let colab_h = s.spawn(|| {
+            if !colab_needed {
+                return None;
+            }
+            let auth_req = json!({
+                "namespace": AUTHORIZATION_NAMESPACE,
+                "key": owner_user_id.to_string(),
+                "user_id": owner_user_id,
+            });
+            client
+                .query("record.get", auth_req.as_object(), None, None)
+                .ok()
+        });
+        let gdrive_h = s.spawn(|| {
+            if !gdrive_needed {
+                return None;
+            }
+            let auth_req = json!({
+                "namespace": GDRIVE_AUTHORIZATION_NAMESPACE,
+                "key": owner_user_id.to_string(),
+                "user_id": owner_user_id,
+            });
+            client
+                .query("record.get", auth_req.as_object(), None, None)
+                .ok()
+        });
+        let hub_h = s.spawn(|| list_records(client, HUB_ITEMS_NAMESPACE, &prefix, 200));
+        let nodes_h = s.spawn(|| list_records(client, "desktop.node.v1", &prefix, 64));
+        (
+            supply_h.join().unwrap_or_default(),
+            colab_h.join().ok().flatten(),
+            gdrive_h.join().ok().flatten(),
+            hub_h.join().unwrap_or_default(),
+            nodes_h.join().unwrap_or_default(),
+        )
+    });
+
     // 0. Intelligence Supply Pools (stable structural capabilities only — live
     //    cooldowns/quota percentages stay in `resource_brief` to preserve KV cache!)
-    let supply_units =
-        resource_brief::collect_owner_supply_units(client, Some(data_root), owner_user_id);
     let free_count = supply_units
         .iter()
         .filter(|u| u.enabled && u.tier == SupplyTier::Free)
@@ -106,17 +159,8 @@ pub(super) fn build_system_context(
     }
 
     // 1. Google Colab status (only when connected and granted for this role)
-    let colab_configured = data_root.join("config").join("colab-oauth.json").is_file();
-    if colab_configured && (!is_worker || charter.worker_grants.compute) {
-        let auth_req = json!({
-            "namespace": AUTHORIZATION_NAMESPACE,
-            "key": owner_user_id.to_string(),
-            "user_id": owner_user_id,
-        });
-        let auth_row = client
-            .query("record.get", auth_req.as_object(), None, None)
-            .ok();
-        let active_grant = auth_row
+    if colab_needed {
+        let active_grant = colab_row
             .as_ref()
             .filter(|row| !row.is_null())
             .and_then(|row| serde_json::from_value::<Authorization>(row["value"].clone()).ok())
@@ -132,16 +176,9 @@ pub(super) fn build_system_context(
     }
 
     // 1b. Native Google Drive (OAuth2 + Drive API v3)
-    let gdrive_configured = data_root.join("config").join("gdrive-oauth.json").is_file();
-    if gdrive_configured && (!is_worker || charter.worker_grants.storage) {
-        let auth_req = json!({
-            "namespace": GDRIVE_AUTHORIZATION_NAMESPACE,
-            "key": owner_user_id.to_string(),
-            "user_id": owner_user_id,
-        });
-        let active_grant = client
-            .query("record.get", auth_req.as_object(), None, None)
-            .ok()
+    if gdrive_needed {
+        let active_grant = gdrive_row
+            .as_ref()
             .filter(|row| !row.is_null())
             .and_then(|row| {
                 serde_json::from_value::<GdriveAuthorization>(row["value"].clone()).ok()
@@ -162,14 +199,11 @@ pub(super) fn build_system_context(
     }
 
     // 2. Resource Hub custom items (cloud drives, mounted storage, custom compute/network, subscriptions)
-    let mut hub_items: Vec<CustomResourceRecord> =
-        list_records(client, HUB_ITEMS_NAMESPACE, &prefix, 200)
-            .into_iter()
-            .filter_map(|row| {
-                serde_json::from_value::<CustomResourceRecord>(row["value"].clone()).ok()
-            })
-            .filter(|item| item.enabled)
-            .collect();
+    let mut hub_items: Vec<CustomResourceRecord> = hub_rows
+        .into_iter()
+        .filter_map(|row| serde_json::from_value::<CustomResourceRecord>(row["value"].clone()).ok())
+        .filter(|item| item.enabled)
+        .collect();
     hub_items.sort_by(|a, b| a.name.cmp(&b.name));
     for item in hub_items.iter().take(24) {
         if is_worker {
@@ -225,7 +259,7 @@ pub(super) fn build_system_context(
 
     // 3. Active paired devices / nodes
     let mut paired_names = Vec::new();
-    for row in list_records(client, "desktop.node.v1", &prefix, 64) {
+    for row in node_rows {
         let node = &row["value"];
         if node["owner"].as_u64() != Some(owner_user_id) || node["state"] != "active" {
             continue;

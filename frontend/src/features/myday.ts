@@ -8,12 +8,16 @@ import { featureRegistry } from '../feature-registry';
 import { t } from '../i18n';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import { getRuntimeService } from '../runtime/app-runtime.js';
+import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
+import { createDailyEndpoints } from '../api/endpoint-registry/daily';
 import {
   createMyDayGoalBoard,
   type MyDayBoardElement,
   type MyDayGoalApi,
   type MyDayGoalBoard,
 } from './myday/goal-board';
+
+attachLazyEndpoints(getRuntimeService('Api'), 'daily', createDailyEndpoints);
 
 interface MyDayPanelPresentation {
   renderCalendar(): void;

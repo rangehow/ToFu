@@ -100,6 +100,10 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "browser_read_page"
         | "browser_wait"
         | "browser_som_overlay"
+        | "browser_get_cookies"
+        | "browser_get_history"
+        | "browser_preview_page"
+        | "browser_research_page"
         // Storage read-only
         | "search_memories"
         | "recall_memory"
@@ -142,6 +146,13 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "paper_search"
         | "paper_read"
         | "paper_cite"
+        | "paper_cite_audit"
+        | "paper_citation_audit"
+        | "paper_cite_search"
+        | "paper_check"
+        | "paper_layout"
+        | "paper_propose_edits"
+        | "paper_scaffold"
         | "paper_audit"
         | "research_search"
         | "research_status"
@@ -166,6 +177,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "motion_video_env_check"
         | "motion_video_storyboard_check"
         | "motion_video_check"
+        | "motion_video_probe"
         // Retired document extraction tools (retained read-only classification
         // for replay of legacy transcripts).
         | "pdf_extract"
@@ -204,6 +216,11 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "motion_video_env_check"
         | "motion_video_storyboard_check"
         | "motion_video_check"
+        | "motion_video_render"
+        | "motion_video_probe"
+        | "motion_video_concat"
+        | "motion_video_narrate"
+        | "motion_video_mux"
         | "generate_image"
         | "generate_video"
         | "generate_audio_stem"
@@ -217,7 +234,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "search_tools" | "execute" | "execute_tools" | "execute_program"
         | "run_command" | "poll" | "check_background_command" | "kill" | "kill_background_command"
         | "git_status" | "git_diff" | "git_log"
-        | "integration_checkpoint" => {
+        | "integration_checkpoint" | "integration_submit" => {
             Some(ToolRoute::Native)
         }
 
@@ -243,7 +260,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "send_project_message" | "get_project_messages" | "consider_project_message"
         | "get_router_projects" | "router_project" | "route_to_project" | "router_portfolio"
         | "router_instruction_create" | "router_instruction_list" | "router_instruction_cancel"
-        | "owner_settings" | "router_inspect" | "router_route"
+        | "owner_settings" | "update_search_settings" | "router_inspect" | "router_route"
         | "channels_list" | "channel_threads" | "channel_read" | "channel_send" | "channels_send"
         | "channel_configure_thread" | "channel_subscribe" | "channel_unsubscribe"
         | "channel_outbox" | "channel_outbox_approve"
@@ -290,17 +307,27 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "rework_decision_memo"
         | "router_memo_rework" => Some(ToolRoute::Storage),
 
-        // Browser automation requires the live extension owner in this process.
+        // Browser automation requires the live extension owner in this process
+        // (except server-side `browser_preview_page` and HTTP-first `browser_download_url_to_server`).
         "browser_navigate" | "browser_open" | "browser_click" | "browser_type"
         | "browser_scroll" | "browser_screenshot" | "browser_press_key"
         | "browser_select_option" | "browser_wait" | "browser_drag" | "browser_som_overlay"
         | "browser_snapshot" | "browser_get_text" | "browser_read_page"
         | "browser_tabs" | "browser_list_tabs" | "browser_eval" | "browser_execute_js"
-        | "browser_close" => Some(ToolRoute::Browser),
+        | "browser_close" | "browser_close_tab" | "browser_check" | "browser_devtools"
+        | "browser_get_cookies" | "browser_get_history" | "browser_preview_page"
+        | "browser_research_page" | "browser_site" | "browser_download_url_to_server" => {
+            Some(ToolRoute::Browser)
+        }
 
         // ── Knowledge, translate, skills ─────────────────────────────────────
-        "knowledge_search" | "search_knowledge" | "knowledge_get" | "knowledge_list"
-        | "knowledge_upsert" | "knowledge_write" => Some(ToolRoute::Storage),
+        "knowledge_search" | "search_knowledge" | "knowledge_get" | "knowledge_list" => {
+            Some(ToolRoute::Storage)
+        }
+        "knowledge_upsert" | "knowledge_write" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::KnowledgeStudio,
+            op: "knowledge_upsert",
+        }),
         "translate_text" | "translate_document" => Some(ToolRoute::DomainCli {
             domain: DomainKind::KnowledgeStudio,
             op: "translate",
@@ -334,15 +361,47 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::Paper,
             op: "paper_read",
         }),
-        "paper_cite" | "paper_cite_audit" => Some(ToolRoute::DomainCli {
+        "paper_check" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
-            op: "paper_cite",
+            op: "paper_check",
+        }),
+        "paper_cite" | "paper_cite_audit" | "paper_citation_audit" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_citation_audit",
+        }),
+        "paper_cite_insert" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_cite_insert",
+        }),
+        "paper_cite_search" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_cite_search",
+        }),
+        "paper_import_arxiv" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_import_arxiv",
+        }),
+        "paper_layout" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_layout",
+        }),
+        "paper_propose_edits" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_propose_edits",
+        }),
+        "paper_scaffold" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_scaffold",
         }),
         "paper_review" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_review",
         }),
-        "paper_write" | "produce_paper" => Some(ToolRoute::DomainCli {
+        "paper_write" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::Paper,
+            op: "paper_write",
+        }),
+        "produce_paper" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_compile",
         }),
@@ -380,6 +439,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
             domain: DomainKind::MediaStudio,
             op: "slides_render",
         }),
+        "edit_slides" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "edit_slides",
+        }),
         "patch_slides" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "patch_slides",
@@ -391,6 +454,14 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         "revert_slides" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
             op: "revert_slides",
+        }),
+        "edit_video" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "edit_video",
+        }),
+        "revert_video" => Some(ToolRoute::DomainCli {
+            domain: DomainKind::MediaStudio,
+            op: "revert_video",
         }),
         "slides_qa" | "slides_inspect" => Some(ToolRoute::DomainCli {
             domain: DomainKind::MediaStudio,
@@ -489,6 +560,18 @@ fn build_builtin_tool_schemas() -> HashMap<String, Value> {
     map.insert(
         "integration_checkpoint".into(),
         json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),
+    );
+    map.insert(
+        "integration_submit".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "What changed and how it was verified."},
+                "branch": {"type": "string", "description": "Optional explicit branch to submit when running from the integration checkout."}
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        }),
     );
     map.insert(
         "paper_build".into(),
@@ -859,8 +942,20 @@ mod tests {
         assert_eq!(route_for_tool("search_knowledge"), Some(ToolRoute::Storage));
         assert_eq!(route_for_tool("knowledge_get"), Some(ToolRoute::Storage));
         assert_eq!(route_for_tool("knowledge_list"), Some(ToolRoute::Storage));
-        assert_eq!(route_for_tool("knowledge_upsert"), Some(ToolRoute::Storage));
-        assert_eq!(route_for_tool("knowledge_write"), Some(ToolRoute::Storage));
+        assert_eq!(
+            route_for_tool("knowledge_upsert"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::KnowledgeStudio,
+                op: "knowledge_upsert"
+            })
+        );
+        assert_eq!(
+            route_for_tool("knowledge_write"),
+            Some(ToolRoute::DomainCli {
+                domain: DomainKind::KnowledgeStudio,
+                op: "knowledge_upsert"
+            })
+        );
         assert_eq!(
             route_for_tool("orchestration_status"),
             Some(ToolRoute::Storage)

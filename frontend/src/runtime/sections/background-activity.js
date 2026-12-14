@@ -447,6 +447,7 @@ let backgroundConversationActivity = new Map();
 
   runtimeScope.updateBackgroundActivity = updateBackgroundActivity;
   runtimeScope.backgroundActivitySwarms = () => _last.swarms || [];
+  runtimeScope._refreshSwarmDock = _updateDock;
   runtimeScope.readDockAgentItems = _readDockAgentItems;
   runtimeScope.readDockBackgroundCommands = (convId) => summarizeBackgroundActivity(_last, convId).commands;
 

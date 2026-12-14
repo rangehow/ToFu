@@ -1,10 +1,15 @@
 import '../styles/application/09-slide-editor.css';
 /** Demand-loaded editor composition; runtime supplies transport and composer ports only. */
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
+import { getRuntimeService } from '../runtime/app-runtime.js';
+import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
+import { createSlidesEndpoints } from '../api/endpoint-registry/slides';
 import { featureRegistry, getFeatureBinding } from '../feature-registry';
 import { t } from '../i18n';
 import { createSlidesEditor } from './slides/controller';
 import type { SlidesApi } from './slides/contracts';
+
+attachLazyEndpoints(getRuntimeService('Api'), 'slides', createSlidesEndpoints);
 
 const editor = createSlidesEditor({
   document,

@@ -71,20 +71,79 @@ const CATEGORY_SQL: &str = "CASE
     ) THEN 'text'
     ELSE 'other'
 END";
-const DOCUMENT_WITH_COUNTS: &str = "
+/// External SQLite (`SQLITE_MAX_VARIABLE_NUMBER` = 32,766) and PostgreSQL wire
+/// (`i16` parameter count <= 32,767) bind-parameter ceiling per statement.
+const SQL_PROTOCOL_MAX_BIND_PARAMS: usize = 32_766;
+const KNOWLEDGE_TERM_COLS_PER_ROW: usize = 4;
+const MAX_KNOWLEDGE_TERM_ROWS_PER_STMT: usize = SQL_PROTOCOL_MAX_BIND_PARAMS / KNOWLEDGE_TERM_COLS_PER_ROW;
+
+fn document_with_counts_select(extra_select: &str, asset_where: &str) -> String {
+    format!(
+        "
     SELECT d.*,
-           (SELECT COUNT(*) FROM storage_knowledge_assets a
-            WHERE a.user_id=d.user_id AND a.document_id=d.id) AS asset_count,
-           (SELECT COUNT(*) FROM storage_knowledge_assets a
-            WHERE a.user_id=d.user_id AND a.document_id=d.id
-              AND a.enrichment_status IN ('pending','running'))
-             AS pending_asset_count,
-           (SELECT COUNT(*) FROM storage_knowledge_assets a
-            WHERE a.user_id=d.user_id AND a.document_id=d.id
-              AND a.enrichment_status IN ('no_vision','failed'))
-             AS asset_issue_count
+           COALESCE(ac.asset_count, 0) AS asset_count,
+           COALESCE(ac.pending_asset_count, 0) AS pending_asset_count,
+           COALESCE(ac.asset_issue_count, 0) AS asset_issue_count{extra_select}
     FROM storage_knowledge_documents d
-";
+    LEFT JOIN (
+        SELECT user_id, document_id,
+               COUNT(*) AS asset_count,
+               SUM(CASE WHEN enrichment_status IN ('pending','running') THEN 1 ELSE 0 END)
+                 AS pending_asset_count,
+               SUM(CASE WHEN enrichment_status IN ('no_vision','failed') THEN 1 ELSE 0 END)
+                 AS asset_issue_count
+        FROM storage_knowledge_assets
+        WHERE {asset_where}
+        GROUP BY user_id, document_id
+    ) ac ON ac.user_id = d.user_id AND ac.document_id = d.id
+"
+    )
+}
+
+fn insert_knowledge_terms_batched(
+    session: &Session<'_>,
+    user_id: i64,
+    document_id: &str,
+    term_rows: &mut Vec<(&str, i64)>,
+) -> OpResult<()> {
+    if term_rows.is_empty() {
+        return Ok(());
+    }
+    // Sort in PK order `(user_id, term, document_id, chunk_ordinal)` for B-tree locality.
+    term_rows.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()).then_with(|| a.1.cmp(&b.1)));
+    // On SQLite without logical capture, reuse one prepared statement with borrowed `&str`
+    // bindings (zero intermediate `String` clones and zero multi-KB `VALUES` SQL parsing).
+    if let Some(connection) = session.sqlite_connection() {
+        if !session.is_logical_capturing() {
+            let mut stmt = connection.prepare_cached(
+                "INSERT INTO storage_knowledge_terms(user_id,term,document_id,chunk_ordinal) VALUES (?,?,?,?)",
+            )?;
+            for &(term, chunk_ordinal) in term_rows.iter() {
+                stmt.execute(rusqlite::params![user_id, term, document_id, chunk_ordinal])?;
+            }
+            return Ok(());
+        }
+    }
+    // PostgreSQL (and SQLite logical capture): batch multi-row `VALUES` bounded strictly
+    // by the external SQLite/PostgreSQL wire bind-parameter ceiling.
+    for batch in term_rows.chunks(MAX_KNOWLEDGE_TERM_ROWS_PER_STMT) {
+        let mut sql = String::with_capacity(96 + batch.len() * 10);
+        sql.push_str("INSERT INTO storage_knowledge_terms(user_id,term,document_id,chunk_ordinal) VALUES ");
+        let mut params: Vec<SqlValue> = Vec::with_capacity(batch.len() * KNOWLEDGE_TERM_COLS_PER_ROW);
+        for (idx, &(term, chunk_ordinal)) in batch.iter().enumerate() {
+            if idx > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(?,?,?,?)");
+            params.push(SqlValue::Integer(user_id));
+            params.push(SqlValue::Text(term.to_owned()));
+            params.push(SqlValue::Text(document_id.to_owned()));
+            params.push(SqlValue::Integer(chunk_ordinal));
+        }
+        session.execute(&sql, &params)?;
+    }
+    Ok(())
+}
 
 fn protocol_error(message: impl Into<String>) -> Failure {
     StorageError::protocol(message).into()
@@ -189,18 +248,16 @@ pub(crate) fn safe_stored_name(row: &Map<String, Value>) -> OpResult<String> {
 
 /// `_search_terms(search_text)`.
 fn search_terms(search_text: &str) -> OpResult<Vec<String>> {
-    let mut terms = Vec::new();
     let mut seen = HashSet::new();
     for raw_term in pytext::split(search_text) {
         let term = casefold(raw_term);
-        if term.is_empty() || char_len(&term) > 128 {
+        let len = if term.is_ascii() { term.len() } else { char_len(&term) };
+        if term.is_empty() || len > 128 {
             return Err(protocol_error("Invalid knowledge search term"));
         }
-        if seen.insert(term.clone()) {
-            terms.push(term);
-        }
+        seen.insert(term);
     }
-    Ok(terms)
+    Ok(seen.into_iter().collect())
 }
 
 /// `_SHA256_RE.fullmatch(value)`.
@@ -525,7 +582,11 @@ fn asset_projection(row: &Row) -> OpResult<Map<String, Value>> {
 }
 
 fn document_row(session: &Session<'_>, user_id: i64, document_id: &str) -> OpResult<Option<Row>> {
-    session.fetch_one(&format!("{DOCUMENT_WITH_COUNTS} WHERE d.user_id=? AND d.id=?"), &params![user_id, document_id])
+    let select = document_with_counts_select("", "user_id=? AND document_id=?");
+    session.fetch_one(
+        &format!("{select} WHERE d.user_id=? AND d.id=?"),
+        &params![user_id, document_id, user_id, document_id],
+    )
 }
 
 /// Chunk-ordinal → `[{"id", "relation"}]` from chunk/asset link rows.
@@ -621,8 +682,14 @@ fn insert_document_dependents(session: &Session<'_>, user_id: i64, document: &Do
             ],
         )?;
     }
+    let total_terms: usize = document.chunks.iter().map(|c| c.terms.len()).sum();
+    let mut term_rows: Vec<(&str, i64)> = Vec::with_capacity(total_terms);
     for chunk in &document.chunks {
         let chunk_ordinal = bind_int(chunk.ordinal)?;
+        let chunk_ordinal_i64 = match chunk_ordinal {
+            SqlValue::Integer(value) => value,
+            _ => unreachable!("bind_int returns SqlValue::Integer"),
+        };
         session.execute(
             "INSERT INTO storage_knowledge_chunks(\
              user_id,document_id,ordinal,section,location,content,search_text) \
@@ -646,13 +713,10 @@ fn insert_document_dependents(session: &Session<'_>, user_id: i64, document: &Do
             )?;
         }
         for term in &chunk.terms {
-            session.execute(
-                "INSERT INTO storage_knowledge_terms(\
-                 user_id,term,document_id,chunk_ordinal) VALUES (?,?,?,?)",
-                &params![user_id, term, document_id, &chunk_ordinal],
-            )?;
+            term_rows.push((term.as_str(), chunk_ordinal_i64));
         }
     }
+    insert_knowledge_terms_batched(session, user_id, document_id, &mut term_rows)?;
     Ok(())
 }
 
@@ -687,12 +751,13 @@ fn insert_document(session: &Session<'_>, user_id: i64, document: &Document) -> 
 
 fn knowledge_document_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
+    let select = document_with_counts_select("", "user_id=?");
     let rows = session.fetch_all(
         &format!(
-            "{DOCUMENT_WITH_COUNTS} WHERE d.user_id=? AND d.scope IN ('library','shared') \
+            "{select} WHERE d.user_id=? AND d.scope IN ('library','shared') \
              ORDER BY d.created_at DESC, d.id DESC"
         ),
-        &params![user_id],
+        &params![user_id, user_id],
     )?;
     Ok(Value::Array(rows.iter().map(|row| document_metadata(row).map(Value::Object)).collect::<OpResult<_>>()?))
 }
@@ -885,8 +950,9 @@ pub(crate) fn knowledge_document_find_digest(session: &Session<'_>, payload: &Pa
         return Err(protocol_error("Invalid knowledge document sha256"));
     }
     let user_id = owner_id(payload)?;
+    let select = document_with_counts_select("", "user_id=?");
     let row = session
-        .fetch_one(&format!("{DOCUMENT_WITH_COUNTS} WHERE d.user_id=? AND d.sha256=?"), &params![user_id, &digest])?;
+        .fetch_one(&format!("{select} WHERE d.user_id=? AND d.sha256=?"), &params![user_id, user_id, &digest])?;
     Ok(optional(row.map(|row| document_metadata(&row)).transpose()?))
 }
 
@@ -1361,6 +1427,7 @@ fn knowledge_asset_update(session: &Session<'_>, payload: &Payload) -> OpResult<
         )?;
         if let Some(search_text) = chunk_search_text.and_then(Value::as_str) {
             let terms = search_terms(search_text)?;
+            let mut term_rows: Vec<(&str, i64)> = Vec::with_capacity(linked_chunks.len() * terms.len());
             for linked_chunk in &linked_chunks {
                 let chunk_ordinal = linked_chunk.int("chunk_ordinal")?;
                 session.execute(
@@ -1369,14 +1436,10 @@ fn knowledge_asset_update(session: &Session<'_>, payload: &Payload) -> OpResult<
                     &params![user_id, &current_document_id, chunk_ordinal],
                 )?;
                 for term in &terms {
-                    session.execute(
-                        "INSERT INTO storage_knowledge_terms(\
-                         user_id,term,document_id,chunk_ordinal) \
-                         VALUES (?,?,?,?)",
-                        &params![user_id, term, &current_document_id, chunk_ordinal],
-                    )?;
+                    term_rows.push((term.as_str(), chunk_ordinal));
                 }
             }
+            insert_knowledge_terms_batched(session, user_id, &current_document_id, &mut term_rows)?;
         }
     }
     let updated = asset_get(session, payload)?;
@@ -1444,11 +1507,10 @@ fn knowledge_catalog(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     let total_pages = 1.max((total_items + page_size - 1).div_euclid(page_size));
     let bounded_page = page.min(total_pages);
     let offset = (bounded_page - 1) * page_size;
-    let select = DOCUMENT_WITH_COUNTS.replace(
-        "    FROM storage_knowledge_documents d\n",
-        &format!(",\n           ({CATEGORY_SQL}) AS category\n    FROM storage_knowledge_documents d\n"),
-    );
-    let mut row_params = params.clone();
+    let select = document_with_counts_select(&format!(",\n           ({CATEGORY_SQL}) AS category"), "user_id=?");
+    let mut row_params = Vec::with_capacity(params.len() + 3);
+    row_params.push(SqlValue::Integer(user_id));
+    row_params.extend(params.iter().cloned());
     row_params.extend([SqlValue::Integer(page_size), SqlValue::Integer(offset)]);
     let rows = session.fetch_all(&format!("{select}{where_sql} ORDER BY {sort_sql} LIMIT ? OFFSET ?"), &row_params)?;
     let mut documents = Vec::with_capacity(rows.len());
@@ -1653,4 +1715,178 @@ fn knowledge_owner_clear(session: &Session<'_>, payload: &Payload) -> OpResult<V
     session.execute("DELETE FROM storage_knowledge_documents WHERE user_id=?", &params![user_id])?;
     session.execute("DELETE FROM storage_knowledge_settings WHERE user_id=?", &params![user_id])?;
     Ok(json!({"deleted_documents": deleted_documents}))
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_doc_payload(
+        user_id: i64,
+        doc_id: &str,
+        sha_seed: usize,
+        num_chunks: usize,
+        terms_per_chunk: usize,
+        num_assets: usize,
+    ) -> Payload {
+        let sha = format!("{sha_seed:064x}");
+        let chunks: Vec<Value> = (0..num_chunks)
+            .map(|c| {
+                let terms: Vec<String> = (0..terms_per_chunk).map(|t| format!("Term_{:03}_{:03}", c % 17, t)).collect();
+                let search_text = terms.join(" ");
+                json!({
+                    "ordinal": c,
+                    "section": format!("Section {c}"),
+                    "location": format!("p.{}", c + 1),
+                    "content": format!("Chunk {c} body text with deterministic terms."),
+                    "search_text": search_text,
+                    "assets": [],
+                })
+            })
+            .collect();
+        let assets: Vec<Value> = (0..num_assets)
+            .map(|a| {
+                let status = match a % 4 {
+                    0 => "pending",
+                    1 => "running",
+                    2 => "failed",
+                    _ => "ready",
+                };
+                json!({
+                    "id": format!("{doc_id}-asset-{a:03}"),
+                    "ordinal": a,
+                    "kind": "image",
+                    "stored_name": format!("{doc_id}_asset_{a:03}.png"),
+                    "mime_type": "image/png",
+                    "sha256": format!("{:064x}", sha_seed * 1000 + a + 1),
+                    "size_bytes": 4096,
+                    "width": 800,
+                    "height": 600,
+                    "page": a + 1,
+                    "enrichment_status": status,
+                    "created_at": 1760000000.0 + a as f64,
+                    "updated_at": 1760000000.0 + a as f64,
+                })
+            })
+            .collect();
+        into_map(json!({
+            "user_id": user_id,
+            "document_id": doc_id,
+            "document": {
+                "id": doc_id,
+                "sha256": sha,
+                "name": format!("Document {doc_id}.pdf"),
+                "stored_name": format!("{doc_id}.pdf"),
+                "kind": ".pdf",
+                "size_bytes": 1024 * 1024,
+                "method": "native",
+                "warnings_json": "[]",
+                "text_chars": num_chunks * terms_per_chunk * 12,
+                "chunk_count": num_chunks,
+                "pages": num_chunks,
+                "scope": "library",
+                "media_metadata_json": "{}",
+                "created_at": 1760000000.0 + sha_seed as f64,
+                "updated_at": 1760000000.0 + sha_seed as f64,
+                "chunks": chunks,
+                "assets": assets,
+            }
+        }))
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_knowledge_ingest_and_list() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        {
+            let session = Session::new(&connection, "bench", None, true);
+            crate::schema::initialize_schema(&session).unwrap();
+        }
+
+        // 1. Ingest a 100-chunk x 200-term knowledge document (20,000 term rows).
+        let big_payload = make_doc_payload(1, "doc-big-01", 1, 100, 200, 10);
+        let start_ingest = Instant::now();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        {
+            let session = Session::new(&connection, "bench", None, true);
+            let res = knowledge_document_create(&session, &big_payload).unwrap();
+            assert_eq!(res["created"], true);
+            assert_eq!(res["document"]["asset_count"], 10);
+            assert_eq!(res["document"]["pending_asset_count"], 6);
+            assert_eq!(res["document"]["asset_issue_count"], 2);
+        }
+        connection.execute_batch("COMMIT").unwrap();
+        let ingest_ms = start_ingest.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify exact term row count.
+        let term_count: i64 =
+            connection.query_row("SELECT COUNT(*) FROM storage_knowledge_terms", [], |r| r.get(0)).unwrap();
+        assert_eq!(term_count, 20_000);
+
+        // 2. Populate 49 more docs (50 total), each with 20 assets (1,000 assets total), and bench list.
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        {
+            let session = Session::new(&connection, "bench", None, true);
+            for d in 2..=50usize {
+                let p = make_doc_payload(1, &format!("doc-list-{d:03}"), d, 2, 10, 20);
+                let res = knowledge_document_create(&session, &p).unwrap();
+                assert_eq!(res["created"], true);
+            }
+        }
+        connection.execute_batch("COMMIT").unwrap();
+
+        let list_payload = into_map(json!({"user_id": 1}));
+        let session = Session::new(&connection, "bench", None, false);
+        let iters = 100usize;
+        let start_list = Instant::now();
+        let mut last_list = Value::Null;
+        for _ in 0..iters {
+            last_list = knowledge_document_list(&session, &list_payload).unwrap();
+        }
+        let list_ms = start_list.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let docs = last_list.as_array().unwrap();
+        assert_eq!(docs.len(), 50);
+        // Verify asset counts on doc-list-050 (20 assets: 5 pending, 5 running -> 10 pending_asset_count; 5 failed -> 5 issue).
+        assert_eq!(docs[0]["id"], "doc-list-050");
+        assert_eq!(docs[0]["asset_count"], 20);
+        assert_eq!(docs[0]["pending_asset_count"], 10);
+        assert_eq!(docs[0]["asset_issue_count"], 5);
+
+        eprintln!(
+            "[BENCH] tofu-sql-authority::knowledge_document_create (100 chunks x 200 terms = 20k rows): {:.2} ms",
+            ingest_ms
+        );
+        eprintln!("[BENCH] tofu-sql-authority::knowledge_document_list (50 docs x ~20 assets): {:.3} ms/call", list_ms);
+    }
+
+    #[test]
+    fn knowledge_document_create_batched_terms_works_under_logical_capture() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        {
+            let session = Session::new(&connection, "test", None, true);
+            crate::schema::initialize_schema(&session).unwrap();
+        }
+        let payload = make_doc_payload(1, "doc-cap-01", 7, 5, 40, 4);
+        let session = Session::new(&connection, "test", None, true);
+        session.begin_logical_capture();
+        let res = knowledge_document_create(&session, &payload).unwrap();
+        let captured = session.finish_logical_capture();
+        assert_eq!(res["created"], true);
+        assert_eq!(res["document"]["asset_count"], 4);
+        assert_eq!(res["document"]["pending_asset_count"], 2);
+        assert_eq!(res["document"]["asset_issue_count"], 1);
+        let term_count: i64 =
+            connection.query_row("SELECT COUNT(*) FROM storage_knowledge_terms", [], |r| r.get(0)).unwrap();
+        assert_eq!(term_count, 200);
+        // All 200 terms must be captured in a single multi-row INSERT statement.
+        let term_inserts: Vec<&Value> = captured
+            .iter()
+            .filter(|m| m["sql"].as_str().is_some_and(|s| s.starts_with("INSERT INTO storage_knowledge_terms(")))
+            .collect();
+        assert_eq!(term_inserts.len(), 1);
+        assert_eq!(term_inserts[0]["rowcount"], 200);
+    }
 }

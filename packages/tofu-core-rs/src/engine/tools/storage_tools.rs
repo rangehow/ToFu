@@ -38,6 +38,8 @@ use crate::engine::types::ToolRun;
 pub const MEMORY_NAMESPACE: &str = "owner_memory_v1";
 /// Owner-scoped `record.*` namespace for shared subagent artifacts.
 pub const ARTIFACT_NAMESPACE: &str = "subagent_artifact_v1";
+/// Durable `record.*` namespace for search blocklist settings (`update_search_settings`).
+pub const SEARCH_SETTINGS_NAMESPACE: &str = "search_settings_v1";
 
 const ALLOWED_TASK_TYPES: [&str; 3] = ["command", "prompt", "agent"];
 const TOOL_UPDATABLE_SCHEDULE_FIELDS: [&str; 6] = [
@@ -761,11 +763,19 @@ pub fn tool_knowledge_list(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let sort = args
+    let raw_sort = args
         .get("sort")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("updated");
+        .filter(|s| !s.is_empty())
+        .unwrap_or("updated_desc");
+    let sort = match raw_sort {
+        "updated" => "updated_desc",
+        "created" => "created_desc",
+        "name" => "name_asc",
+        "size" => "size_desc",
+        other => other,
+    };
     let payload = json!({
         "user_id": ctx.owner_user_id,
         "page": page,
@@ -783,316 +793,6 @@ pub fn tool_knowledge_list(
             is_error: false,
         },
         Err(err) => storage_err_run("knowledge_list", err),
-    }
-}
-
-fn sanitize_knowledge_name(raw: &str, fallback_hex: &str) -> String {
-    let base = raw
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
-        .collect::<String>();
-    let cleaned = base.trim_matches('.').trim();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        return format!("note-{fallback_hex}.md");
-    }
-    let truncated: String = cleaned.chars().take(230).collect();
-    if truncated.contains('.') {
-        truncated
-    } else {
-        format!("{truncated}.md")
-    }
-}
-
-fn chunk_knowledge_text(content: &str, max_bytes: usize) -> Vec<String> {
-    if content.len() <= max_bytes {
-        return vec![content.to_owned()];
-    }
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for para in content.split("\n\n") {
-        let sep = if current.is_empty() { 0 } else { 2 };
-        if !current.is_empty() && current.len() + sep + para.len() > max_bytes {
-            chunks.push(std::mem::take(&mut current));
-        }
-        if para.len() <= max_bytes {
-            if !current.is_empty() {
-                current.push_str("\n\n");
-            }
-            current.push_str(para);
-        } else {
-            if !current.is_empty() {
-                chunks.push(std::mem::take(&mut current));
-            }
-            let mut rest = para;
-            while !rest.is_empty() {
-                let mut end = rest.len().min(max_bytes);
-                while end > 0 && !rest.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end == 0 {
-                    end = rest
-                        .chars()
-                        .next()
-                        .map(char::len_utf8)
-                        .unwrap_or(rest.len());
-                }
-                let slice = &rest[..end];
-                let split_at = if end < rest.len() {
-                    slice.rfind('\n').filter(|&idx| idx > 0).unwrap_or(end)
-                } else {
-                    end
-                };
-                chunks.push(rest[..split_at].to_owned());
-                rest = rest[split_at..].trim_start_matches('\n');
-            }
-        }
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    if chunks.is_empty() {
-        chunks.push(content.to_owned());
-    }
-    chunks
-}
-
-pub fn tool_knowledge_upsert(
-    ctx: &StorageToolContext<'_>,
-    args: &Value,
-    cancel: &CancelToken,
-) -> ToolRun {
-    if cancel.is_cancelled() {
-        return ToolRun::Cancelled { entered: false };
-    }
-    if let Err(refused) = ctx.verify_owner() {
-        return refused;
-    }
-    let Some(content) = args
-        .get("content")
-        .or_else(|| args.get("text"))
-        .or_else(|| args.get("body"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return ToolRun::Finished {
-            output: "Error: knowledge_upsert requires non-empty `content` or `text`".into(),
-            is_error: true,
-        };
-    };
-    let scope = args
-        .get("scope")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("library");
-    if !matches!(scope, "library" | "draft" | "attachment" | "shared") {
-        return ToolRun::Finished {
-            output: format!(
-                "Error: invalid knowledge scope {scope:?}; expected library, draft, attachment, or shared"
-            ),
-            is_error: true,
-        };
-    }
-
-    let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    let short_digest = &digest[..12];
-
-    let raw_name = args
-        .get("name")
-        .or_else(|| args.get("title"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let name = sanitize_knowledge_name(raw_name, short_digest);
-    let kind = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 32)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
-                .filter(|ext| ext.len() <= 32)
-                .unwrap_or_else(|| ".md".to_owned())
-        });
-    let section = args
-        .get("section")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-
-    let explicit_doc_id = args
-        .get("document_id")
-        .or_else(|| args.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        });
-
-    let existing = if let Some(doc_id) = explicit_doc_id {
-        let lookup = json!({
-            "user_id": ctx.owner_user_id,
-            "document_id": doc_id,
-        });
-        match ctx
-            .client
-            .query("knowledge.document.get", lookup.as_object(), None, None)
-        {
-            Ok(Value::Object(map)) => Some(map),
-            Ok(_) => None,
-            Err(err) => return storage_err_run("knowledge_upsert", err),
-        }
-    } else {
-        None
-    };
-
-    let now_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let doc_id = explicit_doc_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("kd_{short_digest}_{}", &ctx.cmd_id("kd")[..8]));
-    let stored_name = format!("{doc_id}.md");
-
-    let raw_chunks = chunk_knowledge_text(content, 8192);
-    let mut chunks = Vec::with_capacity(raw_chunks.len());
-    for (ordinal, chunk_text) in raw_chunks.into_iter().enumerate() {
-        let search_text = tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(&json!({
-            "text": format!("{name} {section} {chunk_text}")
-        }))
-        .ok()
-        .and_then(|v| {
-            v.as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-        })
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| chunk_text.clone());
-        chunks.push(json!({
-            "ordinal": ordinal as i64,
-            "section": section,
-            "location": format!("chunk:{}", ordinal + 1),
-            "content": chunk_text,
-            "search_text": search_text,
-            "assets": [],
-        }));
-    }
-
-    let created_at = existing
-        .as_ref()
-        .and_then(|m| m.get("created_at").and_then(Value::as_f64))
-        .unwrap_or(now_s);
-    let metadata_json = json!({
-        "media_kind": "document",
-        "status": "ready",
-        "mime_type": "text/markdown",
-        "source": "knowledge_upsert",
-    })
-    .to_string();
-    let chunk_count = chunks.len() as i64;
-    let document = json!({
-        "id": doc_id,
-        "sha256": digest,
-        "name": name,
-        "stored_name": stored_name,
-        "kind": kind,
-        "size_bytes": content.len() as i64,
-        "method": "agent-upsert",
-        "warnings_json": "[]",
-        "text_chars": content.chars().count() as i64,
-        "chunk_count": chunk_count,
-        "pages": 0,
-        "scope": scope,
-        "media_metadata_json": metadata_json,
-        "created_at": created_at,
-        "updated_at": now_s,
-        "chunks": chunks,
-        "assets": [],
-    });
-
-    if let Some(existing_map) = existing {
-        let expected_updated_at = existing_map
-            .get("updated_at")
-            .and_then(Value::as_f64)
-            .unwrap_or(created_at);
-        let cmd_id = ctx.cmd_id("knowledge-replace");
-        let payload = json!({
-            "user_id": ctx.owner_user_id,
-            "document_id": doc_id,
-            "expected_updated_at": expected_updated_at,
-            "document": document,
-        });
-        match ctx.client.command(
-            "knowledge.document.replace",
-            payload.as_object(),
-            Some(&cmd_id),
-            None,
-        ) {
-            Ok(resp) => ToolRun::Finished {
-                output: json!({
-                    "ok": true,
-                    "action": "replaced",
-                    "document_id": doc_id,
-                    "sha256": digest,
-                    "chunk_count": chunk_count,
-                    "document": resp,
-                })
-                .to_string(),
-                is_error: false,
-            },
-            Err(err) => storage_err_run("knowledge_upsert", err),
-        }
-    } else {
-        let cmd_id = ctx.cmd_id("knowledge-create");
-        let payload = json!({
-            "user_id": ctx.owner_user_id,
-            "document_id": doc_id,
-            "document": document,
-        });
-        match ctx.client.command(
-            "knowledge.document.create",
-            payload.as_object(),
-            Some(&cmd_id),
-            None,
-        ) {
-            Ok(resp) => {
-                let created = resp.get("created").and_then(Value::as_bool).unwrap_or(true);
-                let final_id = resp
-                    .get("document")
-                    .and_then(|d| d.get("id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&doc_id);
-                ToolRun::Finished {
-                    output: json!({
-                        "ok": true,
-                        "action": if created { "created" } else { "reused" },
-                        "document_id": final_id,
-                        "sha256": digest,
-                        "chunk_count": chunk_count,
-                        "document": resp.get("document").cloned().unwrap_or(resp),
-                    })
-                    .to_string(),
-                    is_error: false,
-                }
-            }
-            Err(err) => storage_err_run("knowledge_upsert", err),
-        }
     }
 }
 
@@ -1281,28 +981,31 @@ pub fn tool_orchestration_run(
         .or_else(|| args.get("definition"))
         .unwrap_or(args);
     let (prepared, verdict) = tofu_orchestration::validation::prepare_definition(defn, true);
-    let valid = verdict["valid"].as_bool().unwrap_or(false);
+    let valid = verdict
+        .get("ok")
+        .or_else(|| verdict.get("valid"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let plan = prepared
         .as_ref()
         .map(tofu_orchestration::graph::compile_plan);
     let layout = prepared
         .as_ref()
         .map(tofu_orchestration::graph::project_definition_layout);
-    if !valid {
+    if !valid || prepared.is_none() {
+        let errors = verdict.get("errors").cloned().unwrap_or_else(|| json!([]));
         return ToolRun::Finished {
-            output: json!({
-                "ok": false,
-                "persisted": false,
-                "verdict": verdict,
-                "plan": plan,
-                "layout": layout,
-            })
-            .to_string(),
+            output: format!(
+                "OrchestrationValidationError: orchestration definition is invalid: {errors}"
+            ),
             is_error: true,
         };
     }
 
-    let prepared_defn = prepared.as_ref().unwrap_or(defn);
+    let prepared_defn = prepared.as_ref().unwrap();
+    let initial_phase = tofu_orchestration::validation::initial_phase_for_flow(prepared_defn);
+    let first_role = tofu_orchestration::validation::first_executed_role(prepared_defn);
+    let chat_projection = tofu_orchestration::validation::chat_projection_for_flow(prepared_defn);
     let save_def = args.get("save").and_then(Value::as_bool).unwrap_or(false);
     let mut saved_def_id = orch_id.clone();
     if save_def && loaded_row.is_none() {
@@ -1332,6 +1035,17 @@ pub fn tool_orchestration_run(
         saved_def_id = Some(def_id);
     }
 
+    let run_id = args
+        .get("run_id")
+        .or_else(|| args.get("task_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 200)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("run_{}", &ctx.cmd_id("orch-run")[..20]));
+    let adapter_state =
+        tofu_orchestration::runner_policy::adapter_init_state(&run_id, false, chat_projection);
+
     if args
         .get("dry_run")
         .and_then(Value::as_bool)
@@ -1340,9 +1054,15 @@ pub fn tool_orchestration_run(
         return ToolRun::Finished {
             output: json!({
                 "ok": true,
+                "mode": "run_prepared",
                 "dry_run": true,
                 "persisted": false,
+                "run_id": run_id,
                 "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
                 "verdict": verdict,
                 "plan": plan,
                 "layout": layout,
@@ -1352,13 +1072,6 @@ pub fn tool_orchestration_run(
         };
     }
 
-    let run_id = args
-        .get("run_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 200)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("run_{}", &ctx.cmd_id("orch-run")[..20]));
     let name = args
         .get("name")
         .and_then(Value::as_str)
@@ -1385,9 +1098,14 @@ pub fn tool_orchestration_run(
         Ok(run) => ToolRun::Finished {
             output: json!({
                 "ok": true,
+                "mode": "run_prepared",
                 "persisted": true,
                 "run_id": run_id,
                 "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
                 "verdict": verdict,
                 "plan": plan,
                 "layout": layout,
@@ -1399,8 +1117,14 @@ pub fn tool_orchestration_run(
         Err(err) if err.code == "database_unsupported" => ToolRun::Finished {
             output: json!({
                 "ok": true,
+                "mode": "run_prepared",
                 "persisted": false,
+                "run_id": run_id,
                 "orchestration_id": saved_def_id,
+                "initial_phase": initial_phase,
+                "first_role": first_role,
+                "chat_projection": chat_projection,
+                "adapter_state": adapter_state,
                 "verdict": verdict,
                 "plan": plan,
                 "layout": layout,
@@ -3855,5 +3579,327 @@ pub fn tool_read_tool_artifact_shim(
             is_error: false,
         },
         Err(err) => storage_err_run("read_tool_artifact", err),
+    }
+}
+
+/// Server-wide search source blocklist (`update_search_settings`).
+/// Validates entries via `tofu_search_native::safety::valid_blocklist_entry`, persists
+/// via storage (`record.put`), and hot-reloads `fetch_quality_settings` on disk when bound.
+pub fn tool_update_search_settings(
+    ctx: &StorageToolContext<'_>,
+    settings_file: Option<&Path>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+
+    let block_domain = args
+        .get("block_domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let unblock_domain = args
+        .get("unblock_domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let get_payload = json!({
+        "namespace": SEARCH_SETTINGS_NAMESPACE,
+        "key": "fetch_skip_domains",
+    });
+    let existing_row = match ctx
+        .client
+        .query("record.get", get_payload.as_object(), None, None)
+    {
+        Ok(row) => row,
+        Err(err) => return storage_err_run("update_search_settings.get", err),
+    };
+    let expected_version = existing_row.get("version").and_then(Value::as_u64);
+    let mut domains: Vec<String> = existing_row
+        .pointer("/value/fetch_skip_domains")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Merge any pre-existing settings file rules if storage is empty.
+    if domains.is_empty() {
+        if let Some(path) = settings_file {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(parsed) = tofu_search_native::json_lite::parse(&raw) {
+                    domains = tofu_search_native::host_search::saved_fetch_skip_domains(
+                        parsed.get("search"),
+                    );
+                }
+            }
+        }
+    }
+
+    if block_domain.is_none() && unblock_domain.is_none() {
+        return ToolRun::Finished {
+            output: json!({
+                "ok": true,
+                "action": "read",
+                "applied": [],
+                "rejected": [],
+                "fetch_skip_domains": domains,
+            })
+            .to_string(),
+            is_error: false,
+        };
+    }
+
+    let mut applied: Vec<Value> = Vec::new();
+    let mut rejected: Vec<Value> = Vec::new();
+    let mut changed = false;
+
+    if let Some(entry) = block_domain {
+        if !tofu_search_native::safety::valid_blocklist_entry(entry) {
+            let reason = tofu_search_native::safety::blocklist_entry_error(entry)
+                .unwrap_or_else(|| "invalid blocklist source rule".to_owned());
+            rejected.push(json!({"op": "block_domain", "value": entry, "reason": reason}));
+        } else if domains
+            .iter()
+            .any(|existing| tofu_search_native::safety::same_blocklist_entry(existing, entry))
+        {
+            applied
+                .push(json!({"op": "block_domain", "value": entry, "status": "already_blocked"}));
+        } else {
+            domains.push(entry.to_owned());
+            changed = true;
+            applied.push(json!({"op": "block_domain", "value": entry, "status": "blocked"}));
+        }
+    }
+
+    if let Some(entry) = unblock_domain {
+        if !tofu_search_native::safety::valid_blocklist_entry(entry) {
+            let reason = tofu_search_native::safety::blocklist_entry_error(entry)
+                .unwrap_or_else(|| "invalid blocklist source rule".to_owned());
+            rejected.push(json!({"op": "unblock_domain", "value": entry, "reason": reason}));
+        } else {
+            let before = domains.len();
+            domains.retain(|existing| {
+                !tofu_search_native::safety::same_blocklist_entry(existing, entry)
+            });
+            if domains.len() < before {
+                changed = true;
+                applied
+                    .push(json!({"op": "unblock_domain", "value": entry, "status": "unblocked"}));
+            } else {
+                rejected.push(json!({
+                    "op": "unblock_domain",
+                    "value": entry,
+                    "reason": "source rule was not in the blocklist",
+                }));
+            }
+        }
+    }
+
+    if changed {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut put_payload = json!({
+            "namespace": SEARCH_SETTINGS_NAMESPACE,
+            "key": "fetch_skip_domains",
+            "value": {
+                "fetch_skip_domains": domains,
+                "updated_at_ms": now_ms,
+                "updated_by_user_id": ctx.owner_user_id,
+            },
+        });
+        if let Some(ver) = expected_version {
+            put_payload["expected_version"] = json!(ver);
+        }
+        let cmd_id = ctx.cmd_id("search-settings-put");
+        if let Err(err) =
+            ctx.client
+                .command("record.put", put_payload.as_object(), Some(&cmd_id), None)
+        {
+            return storage_err_run("update_search_settings.put", err);
+        }
+
+        // Hot-reload settings file on disk if configured so web_fetch/web_search see it immediately.
+        if let Some(path) = settings_file {
+            let mut root_obj = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            let search_entry = root_obj
+                .entry("search".to_owned())
+                .or_insert_with(|| json!({}));
+            if !search_entry.is_object() {
+                *search_entry = json!({});
+            }
+            if let Some(sobj) = search_entry.as_object_mut() {
+                sobj.insert("fetch_skip_domains".into(), json!(domains));
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+            if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(root_obj)) {
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
+    }
+
+    let ok = rejected.is_empty();
+    ToolRun::Finished {
+        output: json!({
+            "ok": ok,
+            "changed": changed,
+            "applied": applied,
+            "rejected": rejected,
+            "fetch_skip_domains": domains,
+        })
+        .to_string(),
+        is_error: !ok && applied.is_empty(),
+    }
+}
+
+/// Persist a validated & chunked knowledge document produced by `knowledge_upsert`
+/// into owner-scoped storage (`knowledge.document.create` for new docs or CAS
+/// `knowledge.document.replace` when updating an existing document) so
+/// `knowledge_search` and `knowledge_get` can query it immediately.
+pub fn persist_knowledge_document_upsert(
+    ctx: &StorageToolContext<'_>,
+    prepared: &Value,
+    scope: &str,
+) -> Result<Value, StorageError> {
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let doc_id = prepared["id"].as_str().unwrap_or("kb_doc");
+    let sha256 = prepared["sha256"].as_str().unwrap_or("");
+    let name = prepared["name"].as_str().unwrap_or("note.md");
+    let kind = prepared["kind"].as_str().unwrap_or("text");
+    let size_bytes = prepared["size_bytes"].as_u64().unwrap_or(0);
+    let text_chars = prepared["text_chars"].as_u64().unwrap_or(0);
+    let raw_chunks = prepared["chunks"].as_array().cloned().unwrap_or_default();
+    let mut storage_chunks = Vec::with_capacity(raw_chunks.len());
+    for (idx, chunk) in raw_chunks.iter().enumerate() {
+        let content = chunk
+            .get("content")
+            .or_else(|| chunk.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let section = chunk.get("section").and_then(Value::as_str).unwrap_or("");
+        let location = chunk.get("location").and_then(Value::as_str).unwrap_or("");
+        let search_text = chunk
+            .get("search_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                tofu_knowledge_studio::knowledge::tokenize::op_search_tokens(&json!({
+                    "text": format!("{name} {section} {content}")
+                }))
+                .ok()
+                .and_then(|v| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| content.to_owned())
+            });
+        storage_chunks.push(json!({
+            "ordinal": idx,
+            "section": section,
+            "location": location,
+            "content": content,
+            "search_text": search_text,
+            "assets": [],
+        }));
+    }
+
+    let lookup = json!({
+        "user_id": ctx.owner_user_id,
+        "document_id": doc_id,
+    });
+    let existing = match ctx
+        .client
+        .query("knowledge.document.get", lookup.as_object(), None, None)
+    {
+        Ok(Value::Object(map)) => Some(map),
+        Ok(_) => None,
+        Err(err) => return Err(err),
+    };
+
+    let created_at = existing
+        .as_ref()
+        .and_then(|m| m.get("created_at").and_then(Value::as_f64))
+        .unwrap_or(now_s);
+    let stored_name = format!("{doc_id}.txt");
+    let document = json!({
+        "id": doc_id,
+        "sha256": sha256,
+        "name": name,
+        "stored_name": stored_name,
+        "kind": kind,
+        "size_bytes": size_bytes,
+        "method": "knowledge_upsert",
+        "warnings_json": "[]",
+        "text_chars": text_chars,
+        "chunk_count": storage_chunks.len(),
+        "pages": 0,
+        "scope": scope,
+        "media_metadata_json": "{}",
+        "created_at": created_at,
+        "updated_at": now_s,
+        "chunks": storage_chunks,
+        "assets": [],
+    });
+
+    if let Some(existing_map) = existing {
+        let expected_updated_at = existing_map
+            .get("updated_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(created_at);
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "document_id": doc_id,
+            "expected_updated_at": expected_updated_at,
+            "document": document,
+        });
+        let cmd_id = ctx.cmd_id("knowledge-replace");
+        ctx.client.command(
+            "knowledge.document.replace",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
+    } else {
+        let payload = json!({
+            "user_id": ctx.owner_user_id,
+            "document_id": doc_id,
+            "document": document,
+        });
+        let cmd_id = ctx.cmd_id("knowledge-upsert");
+        ctx.client.command(
+            "knowledge.document.create",
+            payload.as_object(),
+            Some(&cmd_id),
+            None,
+        )
     }
 }

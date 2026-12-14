@@ -13,7 +13,7 @@ import {
   renderSlideInspectorPanel,
   renderThemeSwatchDots,
 } from "./slide-studio-inspector";
-import { renderSlideRail, syncSlideRailSelection } from "./slide-studio-rail";
+import { renderSlideRail, syncSlideRailInPlace, syncSlideRailSelection } from "./slide-studio-rail";
 import {
   baseName,
   resolveAccentTokenColor,
@@ -60,11 +60,17 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
   let manifest: DeckManifest | null = null;
   let currentPage = Math.max(1, Number(opts.initialPage || 1));
   let selectedElementId = "";
+  let revCounter = 1;
   let iframeRev = 1;
+  const pageRevs = new Map<number, number>();
   let busy = false;
   let mounted = false;
   let lastStageKey = "";
   let lastRailKey = "";
+
+  function pageRevFor(pageNum: number): number {
+    return pageRevs.get(pageNum) ?? iframeRev;
+  }
 
   const modal = doc.createElement("div");
   modal.id = MODAL_ID;
@@ -240,26 +246,33 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     const railEl = modal.querySelector<HTMLElement>("[data-studio-rail]");
     if (!railEl || !manifest) return;
     const pages = manifest.pages || [];
-    const key = `${iframeRev}|${busy ? 1 : 0}|${pages.map((p) => `${p.page}:${p.title}:${(p.notes || "").length}`).join(",")}`;
+    const key = `${iframeRev}|${busy ? 1 : 0}|${pages.map((p, i) => {
+      const pNum = p.page || i + 1;
+      return `${pNum}@${pageRevFor(pNum)}:${p.title}:${(p.notes || "").length}`;
+    }).join(",")}`;
     if (forceRebuild || key !== lastRailKey) {
       lastRailKey = key;
-      renderSlideRail({
+      const railArgs = {
         railEl,
         manifest,
         currentPage,
         convId,
         deckPath,
         iframeRev,
+        pageRevFor,
         busy,
         api,
-        onMovePage: (fromPage, toPage) => {
+        onMovePage: (fromPage: number, toPage: number) => {
           void submitPatch(
             { page_ops: [{ op: "move_page", from_page: fromPage, to_page: toPage }] },
             t("slideStudio.saveSuccess", { page: String(toPage) }),
             toPage,
           );
         },
-      });
+      };
+      if (forceRebuild || !syncSlideRailInPlace(railArgs)) {
+        renderSlideRail(railArgs);
+      }
     } else {
       syncSlideRailSelection(railEl, currentPage);
     }
@@ -276,12 +289,13 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     if (nextBtn) nextBtn.disabled = currentPage >= total;
     if (capEl) capEl.textContent = activePage?.title || t("slideStudio.pageNum", { page: String(currentPage) });
 
-    const stageKey = `${currentPage}:${iframeRev}`;
+    const activeRev = pageRevFor(currentPage);
+    const stageKey = `${currentPage}:${activeRev}`;
     const iframe = modal.querySelector<HTMLIFrameElement>("[data-studio-iframe]");
     if (iframe && stageKey !== lastStageKey) {
       lastStageKey = stageKey;
       iframe.title = t("slideStudio.pageNum", { page: String(currentPage) });
-      iframe.src = api.cinemaSlidesPageHtmlUrl!(convId, deckPath, currentPage, iframeRev);
+      iframe.src = api.cinemaSlidesPageHtmlUrl!(convId, deckPath, currentPage, activeRev);
     }
   }
 
@@ -355,7 +369,19 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
         currentPage = data.receipt.page;
         selectedElementId = "";
       }
-      iframeRev += 1;
+      const singlePageTarget = typeof payload.page === "number"
+        && payload.page >= 1
+        && !payload.page_ops
+        && !payload.theme_preset
+        && !payload.history_action
+        ? payload.page
+        : null;
+      if (singlePageTarget !== null) {
+        pageRevs.set(singlePageTarget, ++revCounter);
+      } else {
+        iframeRev = ++revCounter;
+        pageRevs.clear();
+      }
       opts.showToast?.(successMsg, "success");
       opts.onDeckMutated?.();
     } catch (err) {
@@ -363,7 +389,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       opts.showToast?.(t("slideStudio.updateFailed", { error: msg }), "error");
     } finally {
       busy = false;
-      syncAll(true);
+      syncAll(Boolean(payload.page_ops));
     }
   }
 

@@ -54,12 +54,50 @@ fn int_or_zero(value: &SqlValue) -> OpResult<i64> {
     }
 }
 
+/// Equivalent to `build_search_text` with an explicit `role`, avoiding cloning
+/// the entire multi-MB `projection` map just to override `"role"`.
+fn build_search_text_with_role(projection: &Map<String, Value>, role: &str) -> Result<String, ()> {
+    if !matches!(role, "user" | "assistant") {
+        return Ok(String::new());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    match projection.get("content") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item {
+                    Value::String(text) => parts.push(text.as_str()),
+                    Value::Object(map) => match map.get("text") {
+                        None => parts.push(""),
+                        Some(Value::String(text)) => parts.push(text.as_str()),
+                        // `'\n'.join` raises TypeError on a non-str part.
+                        Some(_) => return Err(()),
+                    },
+                    _ => {}
+                }
+            }
+        }
+        Some(Value::String(content)) if !content.is_empty() => parts.push(content.as_str()),
+        _ => {}
+    }
+    for key in ["thinking", "translatedContent", "originalContent"] {
+        if let Some(Value::String(text)) = projection.get(key) {
+            if !text.is_empty() {
+                parts.push(text.as_str());
+            }
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
 /// `_turn_search_text(actor, projection)`.
 fn turn_search_text(actor: &str, projection: &Map<String, Value>) -> OpResult<String> {
-    let mut message = projection.clone();
     let role = if matches!(actor, "human" | "critic" | "virtual_user") { "user" } else { "assistant" };
-    message.insert("role".into(), Value::String(role.into()));
-    match build_search_text(&message) {
+    let built = if projection.get("role").and_then(Value::as_str) == Some(role) {
+        build_search_text(projection)
+    } else {
+        build_search_text_with_role(projection, role)
+    };
+    match built {
         Ok(text) => Ok(bounded_turn_search_text(text)),
         Err(()) => Err(StorageError::new("database_internal", "Turn search projection failed").into()),
     }

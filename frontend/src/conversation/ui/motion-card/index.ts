@@ -1,6 +1,7 @@
 /** Multimedia receipt composition: one shell, explicit text and WorkUnit demand ports.
  * Content owners never import this facade. No DOM, listener, cache or network work.
  */
+import '../../../styles/application/09-cinema-studio.css';
 import type { MotionRound, MotionPayload, MotionText, MotionCardPorts } from './contracts';
 import { MOTION_CARD_TITLES, MOTION_CARD_PURPOSES, MOTION_CARD_SOURCES } from './labels';
 import { detailRow, escapeValue } from './markup';

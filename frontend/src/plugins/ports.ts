@@ -6,11 +6,16 @@
  * into their startup graph.
  */
 import { createEndpointRegistry } from '../api/endpoint-registry';
+import { createTradingEndpoints } from '../api/endpoint-registry/trading';
 import { apiTransport } from '../api/transport';
+
+type PluginEndpointRegistry = ReturnType<typeof createEndpointRegistry> & {
+  trading: ReturnType<typeof createTradingEndpoints>;
+};
 
 export interface PluginHostV1 {
   readonly version: 1;
-  readonly api: ReturnType<typeof createEndpointRegistry>;
+  readonly api: PluginEndpointRegistry;
   readonly markdown: {
     parse(source: string): string;
     sanitize(html: string): string;
@@ -25,8 +30,12 @@ export interface PluginPageModule {
 }
 
 export function createPluginApiHost(document: Document): PluginApiHostV1 {
+  const base = createEndpointRegistry(apiTransport, () => document.documentElement.lang || 'zh');
+  const api: PluginEndpointRegistry = Object.assign(base, {
+    trading: createTradingEndpoints(base._ports),
+  });
   return Object.freeze({
     version: 1,
-    api: createEndpointRegistry(apiTransport, () => document.documentElement.lang || 'zh'),
+    api,
   });
 }

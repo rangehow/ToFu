@@ -136,10 +136,18 @@ mod tests {
         assert_eq!(normalize_scope_prefix("src/**").unwrap(), "src");
         assert_eq!(normalize_scope_prefix("*").unwrap(), "");
         assert_eq!(normalize_scope_prefix(".").unwrap(), "");
-        assert!(normalize_scope_prefix("/etc/passwd").is_err());
-        assert!(normalize_scope_prefix("../outside").is_err());
-        assert!(normalize_scope_prefix("src/*/x").is_err());
-        assert!(normalize_scope_prefix("C:\\Windows").is_err());
+        assert!(normalize_scope_prefix("/etc/passwd")
+            .unwrap_err()
+            .contains("must be project-relative"));
+        assert!(normalize_scope_prefix("../outside")
+            .unwrap_err()
+            .contains("Invalid traversal"));
+        assert!(normalize_scope_prefix("src/*/x")
+            .unwrap_err()
+            .contains("mid-path wildcard"));
+        assert!(normalize_scope_prefix("C:\\Windows")
+            .unwrap_err()
+            .contains("must be project-relative"));
     }
 
     #[test]

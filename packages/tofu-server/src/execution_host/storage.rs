@@ -217,6 +217,7 @@ impl NativeEnginePortsFactory {
                     sleep_fn: None,
                     circuit_breaker: None,
                     wire_extras: None,
+                    oauth_manager: None,
                 }),
             )
         } else {
@@ -593,8 +594,7 @@ impl NativeEnginePortsFactory {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
-            credential_id: String::new(),
-            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         };
         let mut routes = std::collections::HashMap::new();
         routes.insert(
@@ -639,9 +639,7 @@ impl NativeEnginePortsFactory {
                     extra_headers: fb_headers,
                     inference_profile: None,
                     max_tokens,
-                    provider_id: String::new(),
-                    credential_id: String::new(),
-                    key_tail: String::new(),
+                    ..WireEndpointTarget::default()
                 }]
             });
             routes.insert(fallback.clone(), fallback_targets);
@@ -951,6 +949,7 @@ impl NativeEnginePortsFactory {
                 sleep_fn: None,
                 circuit_breaker: None,
                 wire_extras,
+                oauth_manager: None,
             }),
             lifecycle_projection,
         ))

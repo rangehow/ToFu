@@ -75,6 +75,7 @@ impl StreamingTransportPort for NativeProviderTransport {
         Ok(StreamingHttpBody {
             status,
             retry_after_secs,
+            response_meta: Default::default(),
             reader: Box::new(ResponseReader {
                 demand,
                 cancellation,
@@ -388,9 +389,7 @@ mod tests {
                     extra_headers: Vec::new(),
                     inference_profile: None,
                     max_tokens: 32,
-                    provider_id: String::new(),
-                    credential_id: String::new(),
-                    key_tail: String::new(),
+                    ..WireEndpointTarget::default()
                 }],
             )]
             .into(),
@@ -405,6 +404,7 @@ mod tests {
             sleep_fn: None,
             circuit_breaker: None,
             wire_extras: None,
+            oauth_manager: None,
         };
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(
@@ -454,9 +454,7 @@ mod tests {
                     extra_headers: Vec::new(),
                     inference_profile: None,
                     max_tokens: 32,
-                    provider_id: String::new(),
-                    credential_id: String::new(),
-                    key_tail: String::new(),
+                    ..WireEndpointTarget::default()
                 }],
             )]
             .into(),
@@ -471,6 +469,7 @@ mod tests {
             sleep_fn: None,
             circuit_breaker: None,
             wire_extras: None,
+            oauth_manager: None,
         };
         let work = tokio::task::spawn_blocking(move || {
             provider.stream_with_stats(

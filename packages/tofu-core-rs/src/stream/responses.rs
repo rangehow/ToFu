@@ -71,6 +71,8 @@ pub(crate) struct ResponsesTranslator {
     hidden_text_output_indices: HashSet<i64>,
     emitted_text: String,
     reasoning: ReasoningReconciler,
+    encrypted_reasoning_items: Vec<Value>,
+    encrypted_reasoning_keys: HashSet<String>,
     pub response_id: Option<String>,
 }
 
@@ -137,6 +139,50 @@ fn text_or_null(value: Option<&Value>) -> Option<String> {
 impl ResponsesTranslator {
     pub(crate) fn is_slot_completed(&self, slot: i64) -> bool {
         self.completed_slots.contains(&slot)
+    }
+
+    pub(crate) fn take_encrypted_reasoning_items(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.encrypted_reasoning_items)
+    }
+
+    fn record_encrypted_reasoning_item(&mut self, item: &Map<String, Value>) {
+        let Some(encrypted) = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let dedup_key = match &id {
+            Some(item_id) => format!("id:{item_id}"),
+            None => format!("enc:{encrypted}"),
+        };
+        if !self.encrypted_reasoning_keys.insert(dedup_key) {
+            return;
+        }
+        let summary = item
+            .get("summary")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut obj = Map::new();
+        obj.insert("type".to_owned(), json!("reasoning"));
+        if let Some(item_id) = id {
+            obj.insert("id".to_owned(), Value::String(item_id));
+        }
+        obj.insert("summary".to_owned(), Value::Array(summary));
+        obj.insert(
+            "encrypted_content".to_owned(),
+            Value::String(encrypted.to_owned()),
+        );
+        self.encrypted_reasoning_items.push(Value::Object(obj));
     }
 
     fn chunk(
@@ -611,6 +657,11 @@ impl ResponsesTranslator {
             Ok(texts) => out.extend(self.reasoning_chunks(Ok(texts))),
             Err(error) => return Ok(protocol_error(&error)),
         }
+        for item in &output {
+            if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                self.record_encrypted_reasoning_item(item);
+            }
+        }
         let raw_usage = response
             .get("usage")
             .filter(|u| truthy(Some(u)))
@@ -805,6 +856,7 @@ impl ResponsesTranslator {
                         }
                     }
                     Some("reasoning") => {
+                        self.record_encrypted_reasoning_item(item);
                         let texts = self.reasoning.item(item, event.get("output_index"), false);
                         Ok(self.reasoning_chunks(texts))
                     }

@@ -76,11 +76,48 @@ pub(super) async fn collect_model_supply(
                     }
                     highlights.subscriptions += 1;
                     let pid = sub
-                        .get("provider_id")
+                        .get("provider")
+                        .or_else(|| sub.get("provider_id"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
                         .unwrap_or("sub");
                     let name = sub.get("name").and_then(Value::as_str).unwrap_or(pid);
                     let brand = sub.get("brand").and_then(Value::as_str).unwrap_or(pid);
+                    let live_quota = routes.oauth_live_quota.get(owner, pid, "");
+                    let mut quota_used_pct: Option<f64> = None;
+                    let mut quota_resets_at_ms: Option<i64> = None;
+                    let mut metrics = vec![HubMetric::text(
+                        "Accounts",
+                        account_count.max(u64::from(connected)).to_string(),
+                    )];
+                    if let Some(ref cached) = live_quota {
+                        if let Some(primary) = cached.status_quota.get("primary") {
+                            if let Some(used) = primary
+                                .get("used_percent")
+                                .and_then(Value::as_f64)
+                                .filter(|v| v.is_finite())
+                            {
+                                quota_used_pct = Some(used);
+                                let remain = (100.0 - used).clamp(0.0, 100.0);
+                                metrics.push(HubMetric::text(
+                                    "Quota Remaining",
+                                    format!("{:.0}%", remain),
+                                ));
+                            }
+                            if let Some(reset_secs) = primary
+                                .get("reset_at")
+                                .or_else(|| primary.get("resets_at"))
+                                .and_then(Value::as_i64)
+                                .filter(|&ts| ts > 0)
+                            {
+                                quota_resets_at_ms = Some(if reset_secs > 1_000_000_000_000 {
+                                    reset_secs
+                                } else {
+                                    reset_secs.saturating_mul(1000)
+                                });
+                            }
+                        }
+                    }
                     items.push(HubResourceItem {
                         id: format!("sub:{pid}"),
                         category: HubCategory::Subscriptions,
@@ -106,10 +143,7 @@ pub(super) async fn collect_model_supply(
                         mount_path: None,
                         access_mode: None,
                         linked_subscription: Some(name.to_owned()),
-                        metrics: vec![HubMetric::text(
-                            "Accounts",
-                            account_count.max(u64::from(connected)).to_string(),
-                        )],
+                        metrics,
                         tags: vec!["subscription".into(), brand.to_ascii_lowercase()],
                         notes: None,
                         source: HubSourceKind::OAuth,
@@ -124,7 +158,11 @@ pub(super) async fn collect_model_supply(
                         }),
                         supply_tier: Some(SupplyTier::Subscription),
                         free_quota: None,
-                        meta: Some(json!({ "provider_id": pid })),
+                        meta: Some(json!({
+                            "provider_id": pid,
+                            "used_percent": quota_used_pct,
+                            "resets_at_ms": quota_resets_at_ms,
+                        })),
                     });
                     supply_units.push(SupplyUnit {
                         id: format!("sub:{pid}"),
@@ -136,9 +174,9 @@ pub(super) async fn collect_model_supply(
                         family: Some(brand.to_ascii_lowercase()),
                         local_only: false,
                         enabled: connected,
-                        resets_at_ms: None,
+                        resets_at_ms: quota_resets_at_ms,
                         expires_at_ms: None,
-                        used_percent: None,
+                        used_percent: quota_used_pct,
                         unit_cost_usd_per_mtok: None,
                     });
                 }

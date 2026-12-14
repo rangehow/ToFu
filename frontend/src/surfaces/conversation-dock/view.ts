@@ -142,11 +142,14 @@ function renderTelemetrySection(
                 ? html`<span class="cd-depth-badge">${telemetry.depth}</span>`
                 : nothing}
             </div>
-            ${telemetry.providerLabel || telemetry.modes.length > 0
+            ${telemetry.providerLabel || telemetry.accountLabel || telemetry.modes.length > 0
               ? html`
                 <div class="cd-model-sub">
                   ${telemetry.providerLabel
                     ? html`<span class="cd-provider-chip">${telemetry.providerLabel}</span>`
+                    : nothing}
+                  ${telemetry.accountLabel
+                    ? html`<span class="cd-provider-chip cd-account-chip">${telemetry.accountLabel}</span>`
                     : nothing}
                   ${telemetry.modes.map((m) => html`<span class="cd-mode-chip">${m}</span>`)}
                 </div>
@@ -209,13 +212,17 @@ function renderTelemetrySection(
               ${telemetry.hasCost
                 ? html`
                   <div class="cd-cost-strip">
-                    <span class="cd-cost-strip__label">${t('convDock.sessionCost')}</span>
+                    <span class="cd-cost-strip__label">
+                      ${telemetry.isSubscriptionOnly
+                        ? `${t('finishInfo.quotaPrefix')} · ${t('convDock.sessionCost')} (≈)`
+                        : t('convDock.sessionCost')}
+                    </span>
                     <div class="cd-cost-strip__vals">
                       ${telemetry.costUsd !== null
-                        ? html`<span class="cd-cost-primary">${formatUsd(telemetry.costUsd)}</span>`
+                        ? html`<span class="cd-cost-primary">${telemetry.isSubscriptionOnly ? '≈' : ''}${formatUsd(telemetry.costUsd)}</span>`
                         : nothing}
                       ${telemetry.costCny !== null
-                        ? html`<span class=${telemetry.costUsd !== null ? 'cd-cost-secondary' : 'cd-cost-primary'}>${formatCny(telemetry.costCny)}</span>`
+                        ? html`<span class=${telemetry.costUsd !== null ? 'cd-cost-secondary' : 'cd-cost-primary'}>${telemetry.isSubscriptionOnly && telemetry.costUsd === null ? '≈' : ''}${formatCny(telemetry.costCny)}</span>`
                         : nothing}
                       ${telemetry.cacheSavingsCny !== null && telemetry.cacheSavingsCny > 0
                         ? html`<span class="cd-cost-save" title=${t('convDock.cacheSaved')}>↓${formatCny(telemetry.cacheSavingsCny)}</span>`

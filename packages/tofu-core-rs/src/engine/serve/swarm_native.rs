@@ -1838,6 +1838,7 @@ impl LaunchPort {
                                     sleep_fn: None,
                                     circuit_breaker: Some(circuit_breaker),
                                     wire_extras: None,
+                                    oauth_manager: None,
                                 };
                                 run_subagent_session(SubagentExecArgs {
                                     provider: &provider,
@@ -2732,6 +2733,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         sleep_fn: None,
         circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
         wire_extras: None,
+        oauth_manager: Some(Arc::clone(&ctx.oauth_manager)),
     };
 
     let cmd_prefix = format!("swarm-worker:{task_id}:{}", claim.fencing_token);

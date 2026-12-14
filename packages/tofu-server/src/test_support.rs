@@ -288,6 +288,7 @@ pub(crate) fn sse_chat_body(
     StreamingHttpBody {
         status: 200,
         retry_after_secs: None,
+        response_meta: Default::default(),
         reader: Box::new(Cursor::new(body.into_bytes())),
     }
 }
@@ -312,6 +313,7 @@ pub(crate) fn sse_tool_call_body(tool_name: &str, usage: Value) -> StreamingHttp
     StreamingHttpBody {
         status: 200,
         retry_after_secs: None,
+        response_meta: Default::default(),
         reader: Box::new(Cursor::new(body.into_bytes())),
     }
 }

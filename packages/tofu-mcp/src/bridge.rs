@@ -29,8 +29,11 @@ use crate::pyjson::{self, py_repr};
 use crate::queue_policy;
 use crate::result::{with_credential_notice, CallOutput, ToolResult};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -42,6 +45,66 @@ pub const MCP_DEGRADED_TIMEOUT_STREAK: u32 = 3;
 /// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (packages/tofu-core-rs/src/tools_catalog).
 pub const TOOL_WAIT_COMPLETION_ALLOWANCE_MS: f64 = 60_000.0;
 const WAIT_PARAMETERS: [&str; 3] = ["timeout_seconds", "wait_s", "timeout_sec"];
+
+/// One workspace root exposed to MCP servers via `roots/list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRoot {
+    pub uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl McpRoot {
+    pub fn new(uri: impl Into<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            name: None,
+        }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Construct a `file://` MCP root from a filesystem path.
+    pub fn from_path(path: &Path) -> Self {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let uri = reqwest::Url::from_file_path(&abs)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|()| format!("file://{}", abs.to_string_lossy()));
+        let name = abs
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Self { uri, name }
+    }
+}
+
+/// A structured server-to-client MCP notification delivered by a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerEvent {
+    pub method: String,
+    pub params: Value,
+}
+
+/// Exact catalog mutation summary produced when a server's tool catalog changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogDiff {
+    pub changed: bool,
+    pub generation: u64,
+    pub server_generation: u64,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub modified: Vec<String>,
+}
 
 /// One live MCP session (rmcp in production, fakes in tests).
 #[async_trait]
@@ -83,9 +146,65 @@ pub trait Session: Send + Sync {
     fn tools_list_changed(&self) -> bool {
         false
     }
-    /// The server's notification methods, taken once by the bridge.
+    /// Legacy server notification methods, taken once by the bridge.
     fn take_notifications(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<String>> {
         None
+    }
+    /// Structured server notifications (resources/prompts/tools/progress),
+    /// taken once by the bridge (preferred over [`Self::take_notifications`]).
+    fn take_server_events(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<ServerEvent>> {
+        None
+    }
+    /// Paginated `resources/list`.
+    async fn list_resources(&self) -> Result<Vec<Value>, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/list".into(),
+        ))
+    }
+    /// `resources/read` for one resource URI.
+    async fn read_resource(&self, _uri: &str) -> Result<Value, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/read".into(),
+        ))
+    }
+    /// Paginated `resources/templates/list`.
+    async fn list_resource_templates(&self) -> Result<Vec<Value>, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/templates/list".into(),
+        ))
+    }
+    /// `resources/subscribe` for one resource URI.
+    async fn subscribe_resource(&self, _uri: &str) -> Result<(), CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/subscribe".into(),
+        ))
+    }
+    /// `resources/unsubscribe` for one resource URI.
+    async fn unsubscribe_resource(&self, _uri: &str) -> Result<(), CallError> {
+        Err(CallError::Unavailable(
+            "session does not support resources/unsubscribe".into(),
+        ))
+    }
+    /// Paginated `prompts/list`.
+    async fn list_prompts(&self) -> Result<Vec<Value>, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support prompts/list".into(),
+        ))
+    }
+    /// `prompts/get` for one prompt name and optional arguments.
+    async fn get_prompt(
+        &self,
+        _name: &str,
+        _arguments: Option<Map<String, Value>>,
+    ) -> Result<Value, CallError> {
+        Err(CallError::Unavailable(
+            "session does not support prompts/get".into(),
+        ))
+    }
+    /// Update the active workspace roots served to `roots/list` and optionally
+    /// emit `notifications/roots/list_changed`.
+    async fn set_roots(&self, _roots: Vec<McpRoot>, _notify: bool) -> Result<(), CallError> {
+        Ok(())
     }
 }
 
@@ -124,6 +243,18 @@ pub trait Hooks: Send + Sync {
     fn reviewed_read_only(&self, _server: &str, _config: &Value) -> BTreeSet<String> {
         BTreeSet::new()
     }
+    /// Whether a downstream progress sink is active (when true, `call_tool`
+    /// automatically attaches a unique `_meta.progressToken` if absent).
+    fn has_progress_sink(&self) -> bool {
+        false
+    }
+    /// Structured MCP `notifications/progress` update forwarded from a live session.
+    fn on_progress(&self, _server: &str, _progress: Value) {}
+    /// Structured MCP server notification (`resources/list_changed`,
+    /// `resources/updated`, `prompts/list_changed`, etc.).
+    fn on_notification(&self, _server: &str, _method: &str, _params: Value) {}
+    /// Structured mid-session catalog update after `notifications/tools/list_changed`.
+    fn on_catalog_changed(&self, _server: &str, _generation: u64, _delta: Value) {}
 }
 
 pub struct NoHooks;
@@ -190,6 +321,12 @@ struct State {
     timeout_streak: BTreeMap<String, u32>,
     last_activity: BTreeMap<String, Instant>,
     generation: u64,
+    /// Per-server monotonic catalog generation counter `(owner, server)` inside this bridge.
+    server_generations: BTreeMap<String, u64>,
+    /// Active workspace roots bound to this owner bridge for `roots/list`.
+    roots: Vec<McpRoot>,
+    /// Subscribed resource URIs per server.
+    subscribed_resources: BTreeMap<String, BTreeSet<String>>,
     started: bool,
     /// `_breaker`: name → (consecutive failed reconnects, next retry epoch seconds).
     breaker: BTreeMap<String, (u32, f64)>,
@@ -258,6 +395,7 @@ pub struct Bridge {
     hooks: Arc<dyn Hooks>,
     degraded_timeout_streak: u32,
     instance: String,
+    progress_seq: AtomicU64,
     /// Host-to-binding calls (`callback.rs`): credential stores, browser devices.
     binding: Arc<dyn BindingCalls>,
     lifecycle: lifecycle::Lifecycle,
@@ -510,6 +648,7 @@ impl Bridge {
             hooks,
             degraded_timeout_streak: streak,
             instance: format!("{:x}{:x}", std::process::id(), nanos),
+            progress_seq: AtomicU64::new(1),
             binding: Arc::new(NoBinding),
             lifecycle: lifecycle::Lifecycle::default(),
             me: std::sync::OnceLock::new(),
@@ -783,14 +922,15 @@ impl Bridge {
         }
     }
 
-    /// `_replace_server_catalog`: atomically replace one catalog; true when it changed.
+    /// `_replace_server_catalog`: atomically replace one catalog and return
+    /// the exact [`CatalogDiff`] (generation & per-server generation advance on change).
     fn replace_catalog_locked(
         state: &mut State,
         name: &str,
         tools: &[Value],
         catalog_version: &str,
         reviewed: &BTreeSet<String>,
-    ) -> bool {
+    ) -> CatalogDiff {
         let mut rows: Vec<Value> = tools
             .iter()
             .map(|tool| {
@@ -815,11 +955,33 @@ impl Bridge {
         }
         let fingerprint = sha256_hex(&pyjson::dumps(&identity, pyjson::COMPACT_SORTED));
         let Some(handle) = state.servers.get_mut(name) else {
-            return false;
+            return CatalogDiff::default();
         };
         if handle.catalog_fingerprint == fingerprint {
-            return false;
+            let server_gen = state.server_generations.get(name).copied().unwrap_or(0);
+            return CatalogDiff {
+                changed: false,
+                generation: state.generation,
+                server_generation: server_gen,
+                added: Vec::new(),
+                removed: Vec::new(),
+                modified: Vec::new(),
+            };
         }
+        let previous_by_ns: BTreeMap<String, String> = state
+            .tool_index
+            .iter()
+            .filter(|(_, info)| info["server_name"] == name)
+            .map(|(ns, info)| {
+                (
+                    ns.clone(),
+                    info.get("schema_hash")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            })
+            .collect();
         let names = namespaced_tool_names(
             name,
             tools
@@ -832,17 +994,48 @@ impl Bridge {
         state
             .tool_index
             .retain(|_, info| info["server_name"] != name);
+        let mut next_by_ns: BTreeMap<String, String> = BTreeMap::new();
         for tool in tools {
             let raw = tool.get("name").and_then(Value::as_str).unwrap_or_default();
             let namespaced = names.get(raw).cloned().unwrap_or_default();
-            state.tool_index.insert(
-                namespaced.clone(),
-                info_row(name, tool, &namespaced, reviewed, catalog_version),
-            );
+            let row = info_row(name, tool, &namespaced, reviewed, catalog_version);
+            let hash = row
+                .get("schema_hash")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            next_by_ns.insert(namespaced.clone(), hash);
+            state.tool_index.insert(namespaced, row);
         }
+        let mut added = Vec::new();
+        let mut modified = Vec::new();
+        for (ns, hash) in &next_by_ns {
+            match previous_by_ns.get(ns) {
+                None => added.push(ns.clone()),
+                Some(prev_hash) if prev_hash != hash => modified.push(ns.clone()),
+                Some(_) => {}
+            }
+        }
+        let removed: Vec<String> = previous_by_ns
+            .keys()
+            .filter(|ns| !next_by_ns.contains_key(*ns))
+            .cloned()
+            .collect();
         state.generation += 1;
+        let server_generation = {
+            let entry = state.server_generations.entry(name.to_owned()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
         crate::tool_search::global().invalidate_server_catalog(name);
-        true
+        CatalogDiff {
+            changed: true,
+            generation: state.generation,
+            server_generation,
+            added,
+            removed,
+            modified,
+        }
     }
 
     fn reconnect_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -946,7 +1139,18 @@ impl Bridge {
             .filter(|t| t.truthy())
             .map(|t| Duration::from_secs_f64(t.seconds().max(0.0)));
         let _active = self.active_call(server);
-        let call = session.call_tool(tool, arguments.clone(), options.meta.clone(), read);
+        let mut meta = options.meta.clone();
+        if self.hooks.has_progress_sink() {
+            let map = meta.get_or_insert_with(Map::new);
+            if !map.contains_key("progressToken") {
+                let seq = self.progress_seq.fetch_add(1, Ordering::Relaxed);
+                map.insert(
+                    "progressToken".into(),
+                    Value::String(format!("tofu-prog-{}-{seq}", self.instance)),
+                );
+            }
+        }
+        let call = session.call_tool(tool, arguments.clone(), meta, read);
         let outcome = match &options.cancel {
             Some(cancel) => tokio::select! {
                 result = call => result,
@@ -1357,10 +1561,147 @@ impl Bridge {
         crate::result::decode_document(&output).map_err(CallError::Invalid)
     }
 
+    // ── MCP 2025/2026 resources, prompts & roots ────────────────────────────
+
+    async fn live_session(&self, server: &str) -> Result<Arc<dyn Session>, CallError> {
+        let (session, asleep) = {
+            let mut state = self.lock();
+            let handle_present = state.servers.contains_key(server);
+            let known_config = state.configs.contains_key(server);
+            if !handle_present && !known_config {
+                return Err(CallError::Invalid(format!(
+                    "MCP server not connected: {server}"
+                )));
+            }
+            state
+                .last_activity
+                .insert(server.to_owned(), self.monotonic());
+            let session = state.servers.get(server).and_then(|h| h.session.clone());
+            let asleep = session.is_none() || state.parked.contains(server);
+            (session, asleep)
+        };
+        if asleep {
+            self.reconnect_server(server)
+                .await
+                .map_err(CallError::Error)?;
+            return self
+                .lock()
+                .servers
+                .get(server)
+                .and_then(|h| h.session.clone())
+                .ok_or_else(|| CallError::Transport("Connection closed".into()));
+        }
+        session.ok_or_else(|| CallError::Transport("Connection closed".into()))
+    }
+
+    /// Paginated `resources/list` on `server`.
+    pub async fn list_resources(&self, server: &str) -> Result<Vec<Value>, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.list_resources().await
+    }
+
+    /// `resources/read` for `uri` on `server`.
+    pub async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.read_resource(uri).await
+    }
+
+    /// Paginated `resources/templates/list` on `server`.
+    pub async fn list_resource_templates(&self, server: &str) -> Result<Vec<Value>, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.list_resource_templates().await
+    }
+
+    /// `resources/subscribe` for `uri` on `server`.
+    pub async fn subscribe_resource(&self, server: &str, uri: &str) -> Result<(), CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.subscribe_resource(uri).await?;
+        self.lock()
+            .subscribed_resources
+            .entry(server.to_owned())
+            .or_default()
+            .insert(uri.to_owned());
+        Ok(())
+    }
+
+    /// `resources/unsubscribe` for `uri` on `server`.
+    pub async fn unsubscribe_resource(&self, server: &str, uri: &str) -> Result<(), CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.unsubscribe_resource(uri).await?;
+        if let Some(set) = self.lock().subscribed_resources.get_mut(server) {
+            set.remove(uri);
+        }
+        Ok(())
+    }
+
+    /// Paginated `prompts/list` on `server`.
+    pub async fn list_prompts(&self, server: &str) -> Result<Vec<Value>, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.list_prompts().await
+    }
+
+    /// `prompts/get` for `name` (with optional `arguments`) on `server`.
+    pub async fn get_prompt(
+        &self,
+        server: &str,
+        name: &str,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<Value, CallError> {
+        let session = self.live_session(server).await?;
+        let _active = self.active_call(server);
+        session.get_prompt(name, arguments).await
+    }
+
+    /// Currently bound workspace roots served to MCP servers via `roots/list`.
+    pub fn roots(&self) -> Vec<McpRoot> {
+        self.lock().roots.clone()
+    }
+
+    /// Bind active workspace roots for this owner bridge; when the list changes,
+    /// push the update to every live session and emit `notifications/roots/list_changed`.
+    pub async fn set_roots(&self, roots: Vec<McpRoot>) -> bool {
+        let sessions: Vec<Arc<dyn Session>> = {
+            let mut state = self.lock();
+            if state.roots == roots {
+                return false;
+            }
+            state.roots = roots.clone();
+            state
+                .servers
+                .values()
+                .filter_map(|h| h.session.clone())
+                .collect()
+        };
+        for session in sessions {
+            let _ = session.set_roots(roots.clone(), true).await;
+        }
+        true
+    }
+
     // ── catalog reads ────────────────────────────────────────────────────────
 
     pub fn tool_catalog_generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    /// Monotonic catalog generation for one server inside this owner bridge.
+    pub fn server_catalog_generation(&self, server: &str) -> u64 {
+        self.lock()
+            .server_generations
+            .get(server)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Snapshot of all per-server monotonic catalog generations.
+    pub fn server_catalog_generations(&self) -> BTreeMap<String, u64> {
+        self.lock().server_generations.clone()
     }
 
     pub fn get_tool_info(&self, namespaced: &str) -> Option<Value> {

@@ -298,6 +298,17 @@ impl TurnUsageTotals {
             .as_ref()
             .and_then(|d| non_empty_str(d, "key_tail"))
             .map(str::to_owned);
+        let subscription_provider = dispatch
+            .as_ref()
+            .and_then(|d| {
+                non_empty_str(d, "subscription_provider")
+                    .or_else(|| non_empty_str(d, "subscriptionProvider"))
+            })
+            .map(str::to_owned);
+        let account_id = dispatch
+            .as_ref()
+            .and_then(|d| non_empty_str(d, "account_id").or_else(|| non_empty_str(d, "accountId")))
+            .map(str::to_owned);
 
         if let Some(elapsed) = usage_map.get("stream_elapsed_ms").and_then(Value::as_u64) {
             self.llm_elapsed_ms = self.llm_elapsed_ms.saturating_add(elapsed);
@@ -426,6 +437,12 @@ impl TurnUsageTotals {
             }
             if let Some(ref pid) = effective_provider {
                 round_row.insert("providerId".into(), json!(pid));
+            }
+            if let Some(ref sub) = subscription_provider {
+                round_row.insert("subscriptionProvider".into(), json!(sub));
+            }
+            if let Some(ref acct) = account_id {
+                round_row.insert("accountId".into(), json!(acct));
             }
             round_row.insert("requestTimestampMs".into(), json!(now_unix_ms()));
             round_row.insert("usage".into(), Value::Object(usage_map.clone()));

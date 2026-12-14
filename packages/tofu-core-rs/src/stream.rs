@@ -100,6 +100,11 @@ pub struct Finished {
     pub normalized: Normalized,
     pub convention: &'static str,
     pub split_input: (i64, i64),
+    /// Opaque Responses API `reasoning` items carrying `encrypted_content`
+    /// (captured from `response.output_item.done` / `response.completed`) so
+    /// multi-round tool loops can replay them losslessly into `input[]` without
+    /// altering `Finished.message` or golden stream projections.
+    pub responses_reasoning_items: Vec<Value>,
 }
 
 impl Finished {
@@ -1518,6 +1523,10 @@ impl Accumulator {
             Translator::Gemini(translator) => translator.model_refusal.clone(),
             _ => None,
         };
+        let responses_reasoning_items = match &mut self.translator {
+            Translator::Responses(translator) => translator.take_encrypted_reasoning_items(),
+            _ => Vec::new(),
+        };
         let normalized = usage::normalize_usage(&usage)?;
         let convention = usage::usage_cache_convention(&usage)?;
         let split_input = usage::split_input_tokens(&usage)?;
@@ -1539,6 +1548,7 @@ impl Accumulator {
             normalized,
             convention,
             split_input,
+            responses_reasoning_items,
         })
     }
 }

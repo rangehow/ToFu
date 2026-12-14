@@ -1209,12 +1209,32 @@ So the manager reports on itself, and every reader compares that:
 
 | surface | field | says |
 | --- | --- | --- |
-| `/health` | `executable` | `path`, `sha256` (of `/proc/self/exe`), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`, `size`, `pid` — measured once at startup and cached (`self_image::SelfImage::current`), so it describes the image that is executing, not the file that now sits at its path |
+| `/health` | `image` | the RUNNING image, every fact from `fstat` of ONE descriptor opened on `/proc/self/exe` at startup (`self_image::SelfImage::current`): `path`, `exeLink`, `sha256` with `sha256Source` (`mapped-inode`, or `path` only when this process could not open its own image), `profile` (`debug`/`release`), `flavour` (`dev-host`/`published-release`), `pathClass`, `published`, `mtime`/`mtimeMs`, `size`, `dev`, `ino`, `nlink`, `deleted`, `pid`. `deleted` is `fstat` `nlink == 0` or the kernel's ` (deleted)` on the link — the suffix is never stripped |
+| `/health` | `pathImage` | what the PATH holds NOW, re-measured on every request: `path`, `present`, `dev`, `ino`, `size`, `mtimeMs`, `sha256` (hashed only when it is not the running inode), `sameInode`, `sameBytes`, and `replacedAt`/`replacedAtMs`, when this process first saw the two differ |
+| `/health` | `identity`, `imageMatchesPath` | `running` (the path still names this inode), `path-replaced` (the path names somebody else's bytes: this process does NOT execute the file its path holds) or `path-missing` (the inode has no path any more), and the boolean form of the same answer |
+| `/health` | `executable` | the same object as `image`, under its historical name, so every existing reader keeps working; `binarySha256` stays `image.sha256` |
 | `/health` | `reload` | `devHost`, `allowDevReload`, `optIn` (`TOFU_ALLOW_DEV_RELOAD`), `devCandidateSelectable`, `lastRefusal` (the `reload-refused:` sentence, its `generation` and the `rejected[]` candidates) and `refusedAt` — what this manager would select and the last image it refused — plus `lastRequest` (the journaled `requestedBy`, `requestId`, `candidate`, `prevSha`, `candidateAgeS` of the last reload, including one that created this process) and `requesters` (the closed set) |
 | `/status` | `supervisorReload` | the same object |
 | `/status` | `releaseVerification.serving` | the same `executable` object; `servingRelation`, `servingPathSwap`, `publishedManagerPath` and `trust` (see below) |
+| `/status` | `image`, `pathImage`, `identity`, `imageMatchesPath` | the same four, so a reader that only polls `/status` never has to guess |
 | `deploy_receipt.sh show` | `serving`, `servingRelation` | the same, re-measured by asking `${SUPERVISOR_URL}/health` — the one component that can name the image it executes |
 | `manager_activation.sh measure` | `servingImage` | the same, with `known: false` (digest only) for a manager built before the field existed |
+
+The image/path split is not decoration. On 2026-12-14 a publish (`cp` +
+`mv -f`) landed between a manager's `exec` and its first self-measurement, and
+the reply mixed two files: the digest of the inode the process had mapped
+beside the `size`, `mtime` and `pathClass` of the file that had replaced it at
+the same path, with the kernel's ` (deleted)` stripped. Re-measured afterwards
+with a real manager on this host — stopped after `exec`, its path renamed over,
+then resumed — `/health` published the running image's digest next to the
+replacement's `size` and `mtime`, and with the path removed it published
+`size: 0`, `mtime: ""` and a path naming no file. Nothing in that reply answers
+"is my fix live": hashing, stat-ing or grepping the file at the path answers
+what the PATH holds, which is the question. So the digest of record is
+`image.sha256`, the comparison is `identity`/`imageMatchesPath`, and a reader
+that wants to know whether the manager executes the published bytes compares
+`image.sha256` with the published digest — never `pathImage.sha256`, and never
+the file at the path.
 
 Both readers decide one `ServingRelation`, in the same order, with the same
 words:

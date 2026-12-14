@@ -4,3 +4,5 @@
    row its own shape. Rows share the theme's on-state: no per-capability hue. */
 #submenuExtras .submenu-item+.submenu-item{margin-top:var(--space-1)}
 .modal a.btn{display:inline-flex;align-items:center;justify-content:center}
+#browserToggle.active { background: var(--info-bg); color: var(--info-text); border-color: var(--info-border); }
+#desktopToggle.active { background: var(--accent-subtle); color: var(--accent); border-color: var(--accent-border); }

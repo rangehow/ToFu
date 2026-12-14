@@ -5,6 +5,7 @@
  * No execution, transport or durable state. Disclosure/focus preservation
  * belongs to rich-card-reconciliation; evidence belongs to its typed selector.
  */
+import '../../styles/application/08-program-execution.css';
 import { normalizeProgramPresentation, safeProgramPreview } from '../presentation/program-gateway-presentation';
 import { toolFailureText } from '../presentation/tool-failure-presentation';
 import { programByteSize, programExecutionPresentation } from '../presentation/program-execution-presentation';

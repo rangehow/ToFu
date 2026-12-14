@@ -5,6 +5,8 @@
  * renderAttachmentsBlock.
  * Dependencies: conversation-view-model, ports, icons, localized-copy.
  */
+import '../../../styles/application/02-image-results.css';
+import '../../../styles/application/02-image-batch.css';
 import type { ConversationBlockViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
 import {

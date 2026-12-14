@@ -1,4 +1,5 @@
 /** Project receipt composition and structured-body priority. DOM-free projection over injected presentation ports. */
+import '../../../styles/application/09-tool-project.css';
 import { escapeHtmlText as escapeValue } from "../../../html-safety";
 import { projectReceiptLabel, projectReceiptPurpose } from "./labels";
 import { projectReceiptDefaultOpen, projectReceiptSummaryChip } from "./policy";

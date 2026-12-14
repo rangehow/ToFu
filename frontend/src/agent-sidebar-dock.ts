@@ -6,6 +6,8 @@
  * swarm renderer through ports. One render at a time; at most one queued
  * demand per mounted disclosure. No timers, transport or durable state.
  */
+import './styles/application/32-agent-sidebar-dock.css';
+import './styles/application/08-swarm-messages.css';
 import { mountSwarmMessages, type SwarmMessagesSnapshot } from './conversation/ui/swarm-messages';
 import type { Translator } from './i18n';
 import { createButton } from './ui/button';

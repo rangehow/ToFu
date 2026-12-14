@@ -8,19 +8,30 @@
  */
 import { reconcileRichCardHtml } from '../rich-card-reconciliation';
 
+interface TableRowOffsetInfo {
+  tbodyOpenEnd: number;
+  wrapped: boolean;
+  rowEnds: number[];
+}
+
 type ManagedHtmlElement = HTMLElement & {
   _tofuRenderedHtml?: string;
   _tofuTailOffset?: number;
   _tofuTailElement?: Element;
   _tofuListLiEnds?: number[];
+  _tofuTableRowInfo?: TableRowOffsetInfo;
+  _tofuPreCodeCloseOffset?: number;
 };
 
 const liOuterHtmlCache = new WeakMap<Element, string>();
+const tableNodeOuterHtmlCache = new WeakMap<Element, string>();
 
 function clearStreamingOffsets(node: ManagedHtmlElement): void {
   delete node._tofuTailOffset;
   delete node._tofuTailElement;
   delete node._tofuListLiEnds;
+  delete node._tofuTableRowInfo;
+  delete node._tofuPreCodeCloseOffset;
 }
 
 /** Fast check that `a` and `b` are identical across `[0, end)`.
@@ -38,6 +49,129 @@ function cachedLiOuterHtml(li: Element): string {
     liOuterHtmlCache.set(li, html);
   }
   return html;
+}
+
+function cachedTableNodeOuterHtml(node: Element): string {
+  let html = tableNodeOuterHtmlCache.get(node);
+  if (html === undefined) {
+    html = node.outerHTML;
+    tableNodeOuterHtmlCache.set(node, html);
+  }
+  return html;
+}
+
+function unwrapStreamingTable(el: Element): {
+  table: Element;
+  wrapper: HTMLElement | null;
+  header: HTMLElement | null;
+} | null {
+  if (el.tagName === 'DIV' && el.classList.contains('md-table-wrapper')) {
+    const header = directClassChild<HTMLElement>(el as HTMLElement, 'table-header');
+    const table = directTagChild(el, 'TABLE');
+    if (!table || el.children.length !== (header ? 2 : 1)) return null;
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 3 && child.textContent?.trim()) return null;
+    }
+    return { table, wrapper: el as HTMLElement, header };
+  }
+  if (el.tagName === 'TABLE') {
+    return { table: el, wrapper: null, header: null };
+  }
+  return null;
+}
+
+function isPureTagContainer(parent: Element, tagName: string): boolean {
+  for (let child = parent.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1) {
+      if ((child as Element).tagName !== tagName) return false;
+    } else if (child.nodeType !== 3 || child.textContent?.trim()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isPureCellContainer(row: Element): boolean {
+  for (let child = row.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === 1) {
+      const tag = (child as Element).tagName;
+      if (tag !== 'TD' && tag !== 'TH') return false;
+    } else if (child.nodeType !== 3 || child.textContent?.trim()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recordTableRowInfo(
+  tail: Element,
+  html: string,
+  boundary: number,
+  existing?: TableRowOffsetInfo,
+  startIndex = 0,
+): TableRowOffsetInfo | undefined {
+  const unwrapped = unwrapStreamingTable(tail);
+  if (!unwrapped) return undefined;
+  const tbody = directTagChild(unwrapped.table, 'TBODY');
+  if (!tbody || !isPureTagContainer(tbody, 'TR') || tbody.children.length === 0) return undefined;
+  let tbodyOpenEnd: number;
+  if (existing && startIndex > 0) {
+    tbodyOpenEnd = existing.tbodyOpenEnd;
+  } else {
+    const tbodyStart = html.indexOf('<tbody', boundary);
+    if (tbodyStart < 0) return undefined;
+    tbodyOpenEnd = html.indexOf('>', tbodyStart);
+    if (tbodyOpenEnd < 0) return undefined;
+  }
+  let cursor = startIndex > 0 && existing && existing.rowEnds.length >= startIndex
+    ? existing.rowEnds[startIndex - 1]
+    : tbodyOpenEnd + 1;
+  const rowEnds = startIndex > 0 && existing
+    ? existing.rowEnds.slice(0, startIndex)
+    : [];
+  const rows = tbody.children;
+  for (let i = startIndex; i < rows.length; i += 1) {
+    const tr = rows[i];
+    const serialized = cachedTableNodeOuterHtml(tr);
+    const pos = html.indexOf(serialized, cursor);
+    if (pos < 0 || html.slice(cursor, pos).trim()) return undefined;
+    cursor = pos + serialized.length;
+    rowEnds.push(cursor);
+  }
+  return { tbodyOpenEnd, wrapped: Boolean(unwrapped.wrapper), rowEnds };
+}
+
+function preCloseTagOffset(tail: Element, html: string, boundary: number): number | undefined {
+  if (tail.tagName !== 'PRE') return undefined;
+  const code = directTagChild(tail, 'CODE');
+  if (!code || !isPlainTextElement(code)) return undefined;
+  if (html.endsWith('</code></pre>\n')) {
+    const off = html.length - '</code></pre>\n'.length;
+    return off > boundary ? off : undefined;
+  }
+  if (html.endsWith('</code></pre>')) {
+    const off = html.length - '</code></pre>'.length;
+    return off > boundary ? off : undefined;
+  }
+  return undefined;
+}
+
+function decodeSimpleHtmlEntities(raw: string): string | null {
+  if (!raw.includes('&')) return raw;
+  let valid = true;
+  const decoded = raw.replace(/&([^;\s]+);/g, (_m, entity: string) => {
+    if (entity === 'amp') return '&';
+    if (entity === 'lt') return '<';
+    if (entity === 'gt') return '>';
+    if (entity === 'quot') return '"';
+    if (entity === '#39') return "'";
+    valid = false;
+    return '';
+  });
+  if (!valid) return null;
+  // Reject bare/unterminated ampersands that could indicate a split entity.
+  if (raw.replace(/&(?:amp|lt|gt|quot|#39);/g, '').includes('&')) return null;
+  return decoded;
 }
 
 function recordListLiEnds(
@@ -102,8 +236,20 @@ function updateTailOffset(
   managedNode._tofuTailOffset = offset;
   if (tail.tagName === 'UL' || tail.tagName === 'OL') {
     managedNode._tofuListLiEnds = recordListLiEnds(tail, html, offset);
+    delete managedNode._tofuTableRowInfo;
+    delete managedNode._tofuPreCodeCloseOffset;
+  } else if (tail.tagName === 'PRE') {
+    managedNode._tofuPreCodeCloseOffset = preCloseTagOffset(tail, html, offset);
+    delete managedNode._tofuListLiEnds;
+    delete managedNode._tofuTableRowInfo;
+  } else if (tail.tagName === 'TABLE' || (tail.tagName === 'DIV' && tail.classList.contains('md-table-wrapper'))) {
+    managedNode._tofuTableRowInfo = recordTableRowInfo(tail, html, offset);
+    delete managedNode._tofuListLiEnds;
+    delete managedNode._tofuPreCodeCloseOffset;
   } else {
     delete managedNode._tofuListLiEnds;
+    delete managedNode._tofuTableRowInfo;
+    delete managedNode._tofuPreCodeCloseOffset;
   }
 }
 
@@ -338,6 +484,210 @@ function patchStreamingList(tail: Element, nextTail: Element): boolean {
   return true;
 }
 
+function patchTableRowInPlace(oldTr: Element, newTr: Element): boolean {
+  if (!sameAttributes(oldTr, newTr) || !isPureCellContainer(oldTr) || !isPureCellContainer(newTr)) {
+    return false;
+  }
+  const oldCells = Array.from(oldTr.children);
+  const newCells = Array.from(newTr.children);
+  if (oldCells.length !== newCells.length) return false;
+  for (let i = 0; i < oldCells.length; i += 1) {
+    const oldCell = oldCells[i];
+    const newCell = newCells[i];
+    if (oldCell.tagName !== newCell.tagName || !sameAttributes(oldCell, newCell)) {
+      oldTr.replaceChild(newCell, oldCell);
+    } else if (isPlainTextElement(oldCell) && isPlainTextElement(newCell)) {
+      const prevText = oldCell.textContent ?? '';
+      const nextText = newCell.textContent ?? '';
+      if (prevText !== nextText) {
+        if (nextText.startsWith(prevText)) appendPlainTextDelta(oldCell, nextText);
+        else setStableText(oldCell, nextText);
+      }
+    } else if (oldCell.innerHTML !== newCell.innerHTML) {
+      oldCell.innerHTML = newCell.innerHTML;
+    }
+  }
+  tableNodeOuterHtmlCache.delete(oldTr);
+  return true;
+}
+
+function patchStreamingTable(tail: Element, nextTail: Element): boolean {
+  const oldParts = unwrapStreamingTable(tail);
+  const newParts = unwrapStreamingTable(nextTail);
+  if (!oldParts || !newParts) return false;
+  if (Boolean(oldParts.wrapper) !== Boolean(newParts.wrapper)) return false;
+  if (oldParts.wrapper && newParts.wrapper && !sameAttributes(oldParts.wrapper, newParts.wrapper)) {
+    return false;
+  }
+  if (Boolean(oldParts.header) !== Boolean(newParts.header)) return false;
+  if (oldParts.header && newParts.header && oldParts.header.outerHTML !== newParts.header.outerHTML) {
+    return false;
+  }
+  const oldTable = oldParts.table;
+  const newTable = newParts.table;
+  if (!sameAttributes(oldTable, newTable)) return false;
+  for (const child of Array.from(oldTable.children)) {
+    if (child.tagName !== 'THEAD' && child.tagName !== 'TBODY') return false;
+  }
+  for (const child of Array.from(newTable.children)) {
+    if (child.tagName !== 'THEAD' && child.tagName !== 'TBODY') return false;
+  }
+  const oldHead = directTagChild(oldTable, 'THEAD');
+  const newHead = directTagChild(newTable, 'THEAD');
+  if (Boolean(oldHead) !== Boolean(newHead)) return false;
+  if (oldHead && newHead && cachedTableNodeOuterHtml(oldHead) !== newHead.outerHTML) {
+    tableNodeOuterHtmlCache.delete(oldHead);
+    oldTable.replaceChild(newHead, oldHead);
+  }
+  const oldBody = directTagChild(oldTable, 'TBODY');
+  const newBody = directTagChild(newTable, 'TBODY');
+  if (!oldBody && !newBody) return true;
+  if (!oldBody && newBody) {
+    oldTable.appendChild(newBody);
+    return true;
+  }
+  if (oldBody && !newBody) {
+    oldTable.removeChild(oldBody);
+    return true;
+  }
+  if (!sameAttributes(oldBody!, newBody!)) return false;
+  if (!isPureTagContainer(oldBody!, 'TR') || !isPureTagContainer(newBody!, 'TR')) return false;
+  const oldRows = Array.from(oldBody!.children);
+  const newRows = Array.from(newBody!.children);
+  let retainedCount = 0;
+  while (retainedCount < oldRows.length && retainedCount < newRows.length
+      && cachedTableNodeOuterHtml(oldRows[retainedCount]) === newRows[retainedCount].outerHTML) {
+    retainedCount += 1;
+  }
+  if (retainedCount < oldRows.length && retainedCount < newRows.length) {
+    if (patchTableRowInPlace(oldRows[retainedCount], newRows[retainedCount])) {
+      retainedCount += 1;
+    }
+  }
+  if (retainedCount === 0) {
+    oldBody!.replaceChildren(...newRows);
+    return true;
+  }
+  const tailAnchor = oldRows[retainedCount - 1];
+  while (tailAnchor.nextSibling) oldBody!.removeChild(tailAnchor.nextSibling);
+  for (let i = retainedCount; i < newRows.length; i += 1) {
+    oldBody!.appendChild(newRows[i]);
+  }
+  return true;
+}
+
+/** O(delta) streaming table patch: verifies settled leading `<tr>` bytes against
+ * tracked end offsets and parses ONLY the changed suffix `<tr>` rows (plus any
+ * trailing blocks after the table), retaining `.md-table-wrapper` scrollLeft,
+ * `<table>`, `<thead>`, and every unchanged leading `<tr>` DOM node. */
+function patchStreamingTableFromOffsets(
+  node: HTMLElement,
+  managedNode: ManagedHtmlElement,
+  tail: Element,
+  previous: string,
+  html: string,
+  boundary: number,
+  rowInfo: TableRowOffsetInfo,
+): boolean {
+  const parts = unwrapStreamingTable(tail);
+  if (!parts || Boolean(parts.wrapper) !== rowInfo.wrapped) return false;
+  const tbody = directTagChild(parts.table, 'TBODY');
+  if (!tbody || !isPureTagContainer(tbody, 'TR')) return false;
+  const oldLen = tbody.children.length;
+  if (oldLen === 0 || oldLen !== rowInfo.rowEnds.length) return false;
+  if (!samePrefixSlice(previous, html, rowInfo.tbodyOpenEnd + 1)) return false;
+  let retainedCount = 0;
+  if (samePrefixSlice(previous, html, rowInfo.rowEnds[oldLen - 1])) {
+    retainedCount = oldLen;
+  } else if (oldLen >= 2 && samePrefixSlice(previous, html, rowInfo.rowEnds[oldLen - 2])) {
+    retainedCount = oldLen - 1;
+  } else {
+    let lo = 0;
+    let hi = oldLen - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (samePrefixSlice(previous, html, rowInfo.rowEnds[mid - 1])) lo = mid;
+      else hi = mid - 1;
+    }
+    retainedCount = lo;
+  }
+  if (retainedCount === 0) return false;
+  const resumeOffset = rowInfo.rowEnds[retainedCount - 1];
+  const openWrapper = rowInfo.wrapped
+    ? '<div class="md-table-wrapper"><table><tbody>'
+    : '<table><tbody>';
+  const template = node.ownerDocument.createElement('template');
+  template.innerHTML = openWrapper + html.slice(resumeOffset);
+  const parsedRoot = template.content.firstChild;
+  if (!parsedRoot || parsedRoot.nodeType !== 1) return false;
+  const parsedParts = unwrapStreamingTable(parsedRoot as Element);
+  if (!parsedParts || Boolean(parsedParts.wrapper) !== rowInfo.wrapped) return false;
+  const suffixBody = directTagChild(parsedParts.table, 'TBODY');
+  if (!suffixBody || !isPureTagContainer(suffixBody, 'TR')) return false;
+
+  const newSuffixRows = Array.from(suffixBody.children);
+  let suffixIndex = 0;
+  if (retainedCount < oldLen && suffixIndex < newSuffixRows.length) {
+    if (patchTableRowInPlace(tbody.children[retainedCount], newSuffixRows[suffixIndex])) {
+      retainedCount += 1;
+      suffixIndex += 1;
+    }
+  }
+  const tailAnchor = tbody.children[retainedCount - 1];
+  while (tailAnchor.nextSibling) tbody.removeChild(tailAnchor.nextSibling);
+  for (let i = suffixIndex; i < newSuffixRows.length; i += 1) {
+    tbody.appendChild(newSuffixRows[i]);
+  }
+  while (tail.nextSibling) node.removeChild(tail.nextSibling);
+  template.content.removeChild(parsedRoot);
+  const hadTrailingSiblings = template.content.children.length > 0;
+  node.appendChild(template.content);
+  managedNode._tofuRenderedHtml = html;
+  if (!hadTrailingSiblings && node.lastElementChild === tail) {
+    managedNode._tofuTailElement = tail;
+    managedNode._tofuTailOffset = boundary;
+    managedNode._tofuTableRowInfo = recordTableRowInfo(
+      tail, html, boundary, rowInfo, Math.max(0, retainedCount - 1),
+    );
+  } else {
+    updateTailOffset(managedNode, html, resumeOffset);
+  }
+  return true;
+}
+
+/** O(delta) intra-line `<pre><code>` streaming append: bypasses `<template>`
+ * parsing completely when only trailing plain-text code bytes were appended
+ * before `</code></pre>`. */
+function patchStreamingPreFromOffsets(
+  managedNode: ManagedHtmlElement,
+  tail: Element,
+  previous: string,
+  html: string,
+  prevClose: number,
+): boolean {
+  if (tail.tagName !== 'PRE' || html.length <= previous.length) return false;
+  const closeTag = previous.slice(prevClose);
+  if ((closeTag !== '</code></pre>' && closeTag !== '</code></pre>\n')
+      || !samePrefixSlice(previous, html, prevClose)
+      || !html.endsWith(closeTag)) {
+    return false;
+  }
+  const rawDelta = html.slice(prevClose, html.length - closeTag.length);
+  if (!rawDelta || rawDelta.includes('<')) return false;
+  const decoded = decodeSimpleHtmlEntities(rawDelta);
+  if (decoded === null) return false;
+  const tailCode = directTagChild(tail, 'CODE');
+  if (!tailCode || !isPlainTextElement(tailCode)) return false;
+  if (tailCode.firstChild && tailCode.firstChild.nodeType === 3) {
+    (tailCode.firstChild as Text).appendData(decoded);
+  } else {
+    tailCode.appendChild(tailCode.ownerDocument.createTextNode(decoded));
+  }
+  managedNode._tofuRenderedHtml = html;
+  managedNode._tofuPreCodeCloseOffset = html.length - closeTag.length;
+  return true;
+}
+
 /** O(delta) streaming list patch: verifies settled leading `<li>` bytes against
  * tracked end offsets and parses ONLY the changed suffix `<li>` items (plus any
  * trailing blocks after the list), eliminating O(L^2) re-parsing and `.outerHTML` scans. */
@@ -456,9 +806,22 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
     boundary = found;
   }
 
+  // O(delta) intra-line <pre><code> fast path: avoids <template> parsing on pure appends.
+  if (tail.tagName === 'PRE' && managedNode._tofuTailElement === tail
+      && managedNode._tofuPreCodeCloseOffset !== undefined
+      && patchStreamingPreFromOffsets(managedNode, tail, previous, html, managedNode._tofuPreCodeCloseOffset)) {
+    return true;
+  }
+
   // O(delta) growing-list fast path: skips re-parsing all settled leading <li> items.
   if ((tail.tagName === 'UL' || tail.tagName === 'OL') && managedNode._tofuListLiEnds
       && patchStreamingListFromOffsets(node, managedNode, tail, previous, html, boundary, managedNode._tofuListLiEnds)) {
+    return true;
+  }
+
+  // O(delta) growing-table fast path: skips re-parsing all settled leading <tr> rows.
+  if (managedNode._tofuTableRowInfo
+      && patchStreamingTableFromOffsets(node, managedNode, tail, previous, html, boundary, managedNode._tofuTableRowInfo)) {
     return true;
   }
 
@@ -466,10 +829,10 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
   template.innerHTML = html.slice(boundary);
   const nextTail = template.content.firstChild;
   const trailingSiblingCount = template.content.children.length - 1;
-  // Growing plain paragraphs, growing plain-text <pre><code> blocks, and
-  // growing <ul>/<ol> lists patch O(delta) in place to preserve Text-node
-  // identity, scrollLeft, and native selection. Any other final block is
-  // replaced alone without re-serializing earlier blocks.
+  // Growing plain paragraphs, growing plain-text <pre><code> blocks, growing
+  // <ul>/<ol> lists, and growing GFM <table> blocks patch O(delta) in place to
+  // preserve DOM identity, scrollLeft, and native selection. Any other final
+  // block is replaced alone without re-serializing earlier blocks.
   let patchedInPlace = false;
   if (tail.tagName === 'P' && !tail.attributes.length
       && tail.childNodes.length === 1 && tail.firstChild?.nodeType === 3
@@ -481,7 +844,8 @@ export function setStreamingMarkdownHtml(node: HTMLElement, html: string): boole
     patchedInPlace = true;
   } else if (nextTail?.nodeType === 1
       && (patchStreamingPre(tail, nextTail as Element)
-        || patchStreamingList(tail, nextTail as Element))) {
+        || patchStreamingList(tail, nextTail as Element)
+        || patchStreamingTable(tail, nextTail as Element))) {
     patchedInPlace = true;
   }
   if (patchedInPlace && nextTail) {

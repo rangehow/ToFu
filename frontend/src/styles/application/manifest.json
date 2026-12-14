@@ -15,10 +15,6 @@
       "responsibility": "Composable native response surfaces"
     },
     {
-      "path": "18-artifact-review.css",
-      "responsibility": "Version-bound owner review within the artifact panel"
-    },
-    {
       "path": "01-shell-navigation.css"
     },
     {
@@ -46,12 +42,8 @@
       "responsibility": "Completed replies awaiting review in the conversation sidebar"
     },
     {
-      "path": "31-folder-settings.css",
-      "responsibility": "Sidebar folder settings workbench: default roots rail and searchable recents"
-    },
-    {
-      "path": "32-agent-sidebar-dock.css",
-      "responsibility": "Keyed background-agent dock and responsive right-hand rail"
+      "path": "31-folder-rail.css",
+      "responsibility": "Borderless sidebar project rail navigation chrome"
     },
     {
       "path": "02-inspector-tool-anchors.css",
@@ -99,25 +91,6 @@
       "responsibility": "composer footer"
     },
     {
-      "path": "02-image-toolbar.css",
-      "responsibility": "image toolbar",
-      "legacyTokenSha256": "de83a52c80d4f9f28ede8fb7792b3199bec17f79f359f3d23874a1229a77d972"
-    },
-    {
-      "path": "02-image-toolbar-model-options.css",
-      "responsibility": "image toolbar options the selected Model does not support"
-    },
-    {
-      "path": "02-image-results.css",
-      "responsibility": "image results",
-      "legacyTokenSha256": "23d87e9f975e213b3c6c50a649fa95c9aae401b4e09a41fad1ed7a624c576051"
-    },
-    {
-      "path": "02-image-batch.css",
-      "responsibility": "image batch",
-      "legacyTokenSha256": "9b21748ce9b8194bb24af81a58d9f812cc36f9629b5f93bd72c139ea2130331c"
-    },
-    {
       "path": "02-message-residency.css",
       "responsibility": "message residency"
     },
@@ -136,26 +109,6 @@
       "responsibility": "Compact .btn-sm utility and message finish cost tags"
     },
     {
-      "path": "08-swarm-shell.css",
-      "responsibility": "Parallel-execution card shell, header, verdict, completion bar and usage"
-    },
-    {
-      "path": "08-swarm-messages.css",
-      "responsibility": "Run-level agent communication and delivery evidence"
-    },
-    {
-      "path": "08-swarm-agent-cards.css",
-      "responsibility": "Agent rows, states, body spine and disclosures"
-    },
-    {
-      "path": "08-swarm-agent-activity.css",
-      "responsibility": "Agent execution timeline, results and failures"
-    },
-    {
-      "path": "08-swarm-background-status.css",
-      "responsibility": "Live verdict glyphs: spinner and background dot"
-    },
-    {
       "path": "08-injection-receipts.css",
       "responsibility": "Sub-agent, peer and steering receipts"
     },
@@ -166,18 +119,6 @@
     {
       "path": "08-conversation-signals.css",
       "responsibility": "Proactive, fallback and latency signals"
-    },
-    {
-      "path": "08-timer-panels.css",
-      "responsibility": "Timer toolbar and poll-log panel"
-    },
-    {
-      "path": "08-timer-panel-actions.css",
-      "responsibility": "Timer panel check-now action"
-    },
-    {
-      "path": "08-program-execution.css",
-      "responsibility": "Program execution status, source and output"
     },
     {
       "path": "08-round-cards.css",
@@ -268,36 +209,12 @@
       "responsibility": "Registered tool cards: localized title, summary, structured body"
     },
     {
-      "path": "09-tool-project.css",
-      "responsibility": "Structured project and production receipts"
-    },
-    {
       "path": "09-diff-details.css",
       "responsibility": "Per-edit disclosure, diff detail and approval actions"
     },
     {
       "path": "09-diff-review.css",
       "responsibility": "Revision action inside an expanded edit diff"
-    },
-    {
-      "path": "09-guidance-question.css",
-      "responsibility": "Guidance card and Markdown question"
-    },
-    {
-      "path": "09-guidance-input.css",
-      "responsibility": "Free-text answer and translation states"
-    },
-    {
-      "path": "09-guidance-choices.css",
-      "responsibility": "Option cards, notes and submitted answer"
-    },
-    {
-      "path": "09-guidance-batch.css",
-      "responsibility": "Batch guidance form and skipped state"
-    },
-    {
-      "path": "09-guidance-chat-reply.css",
-      "responsibility": "Non-blocking chat-reply question card, hint and replied/superseded rows"
     },
     {
       "path": "09-tool-failures.css",
@@ -308,44 +225,8 @@
       "responsibility": "Turn activity rows and execution failures"
     },
     {
-      "path": "09-browser-command.css",
-      "responsibility": "Browser JavaScript command identity and narrow layout"
-    },
-    {
-      "path": "10-project-apply.css",
-      "responsibility": "Project application progress"
-    },
-    {
       "path": "10-tooltips.css",
       "responsibility": "Shared positioned tooltip"
-    },
-    {
-      "path": "10-project-modal-shell.css",
-      "responsibility": "Project chooser shell and responsive panes"
-    },
-    {
-      "path": "10-project-roots.css",
-      "responsibility": "Workspace root rows and reorder"
-    },
-    {
-      "path": "10-project-workspace.css",
-      "responsibility": "Co-Pilot browser pane, pinned actions and add-path controls"
-    },
-    {
-      "path": "10-project-browser.css",
-      "responsibility": "Shared server-folder browser: breadcrumbs, filter and path jump, rows, create/delete"
-    },
-    {
-      "path": "10-project-recent.css",
-      "responsibility": "Recent paths, filters and narrow-screen layouts"
-    },
-    {
-      "path": "10-file-change-modal.css",
-      "responsibility": "File-change comparison overlay"
-    },
-    {
-      "path": "10-log-clean.css",
-      "responsibility": "Log-clean banner and comparison"
     },
     {
       "path": "10-theme-pickers.css",
@@ -383,20 +264,8 @@
       "path": "13-tofu-theme-composer-tools.css"
     },
     {
-      "path": "14-selection-popup.css",
-      "responsibility": "Selection actions and composer quote previews"
-    },
-    {
-      "path": "14-browser-setup.css",
-      "responsibility": "Browser setup instructions and desktop capability state"
-    },
-    {
       "path": "14-capability-controls.css",
       "responsibility": "Shared capability toggle state and modal-link geometry"
-    },
-    {
-      "path": "14-memory-shell.css",
-      "responsibility": "Memory frame and palette under the shared viewport policy"
     },
     {
       "path": "14-conversation-branches.css",
@@ -823,6 +692,174 @@
       "path": "35-router-watchdog.css",
       "responsibility": "Health checks (Router Watchdog) fold and header, demand-loaded with presence",
       "featureEntry": "frontend/src/features/router-watchdog.ts"
+    },
+    {
+      "path": "10-project-modal-shell.css",
+      "responsibility": "Project chooser shell and responsive panes",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-roots.css",
+      "responsibility": "Workspace root rows and reorder",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-workspace.css",
+      "responsibility": "Co-Pilot browser pane, pinned actions and add-path controls",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-browser.css",
+      "responsibility": "Shared server-folder browser: breadcrumbs, filter and path jump, rows, create/delete",
+      "featureEntry": "frontend/src/features/project/folder-browser.ts"
+    },
+    {
+      "path": "10-project-recent.css",
+      "responsibility": "Recent paths, filters and narrow-screen layouts",
+      "featureEntry": "frontend/src/features/project/workspace-rail.ts"
+    },
+    {
+      "path": "10-project-apply.css",
+      "responsibility": "Project application progress",
+      "featureEntry": "frontend/src/features/project.ts"
+    },
+    {
+      "path": "31-folder-settings.css",
+      "responsibility": "Sidebar folder settings dialog workbench: default roots rail and searchable recents",
+      "featureEntry": "frontend/src/conversation/ui/folder-settings.ts"
+    },
+    {
+      "path": "08-swarm-shell.css",
+      "responsibility": "Parallel-execution card shell, header, verdict, completion bar and usage",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-messages.css",
+      "responsibility": "Run-level agent communication and delivery evidence",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-agent-cards.css",
+      "responsibility": "Agent rows, states, body spine and disclosures",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-agent-activity.css",
+      "responsibility": "Agent execution timeline, results and failures",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "08-swarm-background-status.css",
+      "responsibility": "Live verdict glyphs: spinner and background dot",
+      "featureEntry": "frontend/src/features/swarm-runtime.ts"
+    },
+    {
+      "path": "32-agent-sidebar-dock.css",
+      "responsibility": "Keyed background-agent dock and responsive right-hand rail",
+      "featureEntry": "frontend/src/agent-sidebar-dock.ts"
+    },
+    {
+      "path": "02-image-toolbar.css",
+      "responsibility": "image toolbar",
+      "legacyTokenSha256": "de83a52c80d4f9f28ede8fb7792b3199bec17f79f359f3d23874a1229a77d972",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "02-image-toolbar-model-options.css",
+      "responsibility": "image toolbar options the selected Model does not support",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "02-image-results.css",
+      "responsibility": "image results",
+      "legacyTokenSha256": "23d87e9f975e213b3c6c50a649fa95c9aae401b4e09a41fad1ed7a624c576051",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "02-image-batch.css",
+      "responsibility": "image batch",
+      "legacyTokenSha256": "9b21748ce9b8194bb24af81a58d9f812cc36f9629b5f93bd72c139ea2130331c",
+      "featureEntry": "frontend/src/features/image.ts"
+    },
+    {
+      "path": "08-timer-panels.css",
+      "responsibility": "Timer toolbar and poll-log panel",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "08-timer-panel-actions.css",
+      "responsibility": "Timer panel check-now action",
+      "featureEntry": "frontend/src/features/utility-panels.ts"
+    },
+    {
+      "path": "14-browser-setup.css",
+      "responsibility": "Browser setup instructions and desktop capability state",
+      "featureEntry": "frontend/src/features/browser-extension.ts"
+    },
+    {
+      "path": "10-log-clean.css",
+      "responsibility": "Log-clean banner and comparison",
+      "featureEntry": "frontend/src/surfaces/log-clean/index.ts"
+    },
+    {
+      "path": "14-memory-shell.css",
+      "responsibility": "Memory frame and palette under the shared viewport policy",
+      "featureEntry": "frontend/src/features/memory/panel.ts"
+    },
+    {
+      "path": "10-file-change-modal.css",
+      "responsibility": "File-change comparison overlay",
+      "featureEntry": "frontend/src/features/misc.ts"
+    },
+    {
+      "path": "18-artifact-review.css",
+      "responsibility": "Version-bound owner review within the artifact panel",
+      "featureEntry": "frontend/src/rich-response/artifact-review.ts"
+    },
+    {
+      "path": "09-tool-project.css",
+      "responsibility": "Structured project and production receipts",
+      "featureEntry": "frontend/src/conversation/ui/project-receipt/index.ts"
+    },
+    {
+      "path": "08-program-execution.css",
+      "responsibility": "Program execution status, source and output",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-browser-command.css",
+      "responsibility": "Browser JavaScript command identity and narrow layout",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-question.css",
+      "responsibility": "Guidance card and Markdown question",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-input.css",
+      "responsibility": "Free-text answer and translation states",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-choices.css",
+      "responsibility": "Option cards, notes and submitted answer",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-batch.css",
+      "responsibility": "Batch guidance form and skipped state",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "09-guidance-chat-reply.css",
+      "responsibility": "Non-blocking chat-reply question card, hint and replied/superseded rows",
+      "featureEntry": "frontend/src/features/tool-rounds-runtime.ts"
+    },
+    {
+      "path": "14-selection-popup.css",
+      "responsibility": "Selection actions and composer quote previews",
+      "featureEntry": "frontend/src/selection-popup.ts"
     }
   ]
 }

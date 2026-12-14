@@ -1,21 +1,37 @@
-// Install the generated typed endpoint catalogue only after the retained Api
-// facade has created its stable `orchestrations` placeholder. The lightweight
-// saved-Flow catalogue remains available without loading Studio or Task Mode.
-installOrchestrationApiClient(Api);
-const _orchestrationFlowCatalog = createOrchestrationFlowCatalog({
-  api: resolveOrchestrationApiClient,
-  onError: (error) => {
-    console.warn('[Flow catalog] list failed:', error?.message ?? error);
-  },
-  onChange: (items) => {
-    if (typeof _reconcileActiveFlowCatalog === 'function') {
-      _reconcileActiveFlowCatalog(items);
+// Lazy saved-Flow catalogue facade: instantiates the real catalog only when
+// the Flow menu opens or Studio refreshes flows.
+let _orchestrationFlowCatalogImpl = null;
+function _ensureOrchestrationFlowCatalogImpl() {
+  if (_orchestrationFlowCatalogImpl) return Promise.resolve(_orchestrationFlowCatalogImpl);
+  return _ensureOrchestrationFlowPicker().then((bundle) => {
+    if (!_orchestrationFlowCatalogImpl) {
+      _orchestrationFlowCatalogImpl = bundle.createOrchestrationFlowCatalog({
+        api: bundle.resolveOrchestrationApiClient,
+        onError: (error) => {
+          console.warn('[Flow catalog] list failed:', error?.message ?? error);
+        },
+        onChange: (items) => {
+          if (typeof _reconcileActiveFlowCatalog === 'function') {
+            _reconcileActiveFlowCatalog(items);
+          }
+          if (typeof _syncActiveFlowLabel === 'function') _syncActiveFlowLabel();
+        },
+        onObserverError: (error) => {
+          console.error('[Flow catalog] change observer failed:', error);
+        },
+      });
     }
-    if (typeof _syncActiveFlowLabel === 'function') _syncActiveFlowLabel();
-  },
-  onObserverError: (error) => {
-    console.error('[Flow catalog] change observer failed:', error);
-  },
+    return _orchestrationFlowCatalogImpl;
+  });
+}
+const _orchestrationFlowCatalog = Object.freeze({
+  load: () => _ensureOrchestrationFlowCatalogImpl().then((c) => c.load()),
+  refresh: () => _ensureOrchestrationFlowCatalogImpl().then((c) => c.refresh()),
+  snapshot: () => (_orchestrationFlowCatalogImpl ? _orchestrationFlowCatalogImpl.snapshot() : []),
+  status: () => (_orchestrationFlowCatalogImpl
+    ? _orchestrationFlowCatalogImpl.status()
+    : Object.freeze({ state: 'idle', hasSnapshot: false, failure: null })),
+  invalidate: () => (_orchestrationFlowCatalogImpl ? _orchestrationFlowCatalogImpl.invalidate() : 0),
 });
 
 function _commitFeatureFlags(nextFlags) {
@@ -206,11 +222,29 @@ Object.assign(runtimeScope, {
   DebugShellState,
   ProjectPresentationShellState,
   _applyProjectData,
-  _TOOL_DISPLAY,
+  _buildSwarmPanelHTML,
+  _callTranslateAPI,
+  _isAlreadyInTarget,
+  _recoverSwarmAgents,
+  _registerCompositionCleanup: (fn) => retainedCompositionLifecycle.add(fn),
+  _resolveInjectionMediaUrl,
+  _riTaskIdForRound,
+  _SW_RECONCILE_FAST_MS,
+  _swDemandReconciliation,
+  _swarmPresentationRoundKey,
+  _tpInlineMd,
+  _uiTranslateTarget,
+  _wuScanSoon,
   closeMobileSheet,
+  convAutoTranslate,
+  convFullIdById,
+  convTitleById,
   getConvById,
+  getToolRoundsFromMsg,
+  isBranchModeActive,
+  loadLazyFeature,
   openOrchestrationFromAgentMode,
-  toolRoundSvg,
+  refreshBackgroundConversationStatuses,
   updateMobileSheet,
   _applyBrowserUI,
   _applyCodeExecUI,
@@ -321,7 +355,6 @@ Object.assign(runtimeScope, {
   TRANSLATION_CLAIMS,
   reconcileConversationCatalogMetadata,
   refreshInputSendHint,
-  resolveOrchestrationApiClient,
   renderConversationList,
   renderImagePreviews,
   renderMarkdown,

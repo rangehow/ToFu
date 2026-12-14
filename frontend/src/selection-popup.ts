@@ -5,6 +5,7 @@
 import { createButton, createDisclosureSummary, createIconButton } from './ui';
 import { iconHtml } from './icons';
 import { createLifecycleScope } from './lifecycle';
+import './styles/application/14-selection-popup.css';
 import type { Translator } from './i18n';
 
 export interface SelectedPassage {

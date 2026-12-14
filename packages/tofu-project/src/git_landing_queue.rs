@@ -176,6 +176,23 @@ fn mq_binding_source(
     MqBindingSource::Dedicated
 }
 
+/// Exact command that runs the resident driver for `checkout`: the process that
+/// reconciles pending intents until it is stopped.
+fn mq_serve_command(checkout: &Path) -> String {
+    format!(
+        "tofu-project-cli serve-landing-queue --into {} --repair-dispatcher <executable>",
+        checkout.display()
+    )
+}
+
+/// Exact command that runs one publication pass for `checkout`.
+fn mq_drain_command(checkout: &Path) -> String {
+    format!(
+        "tofu-project-cli drain-landing-queue --into {}",
+        checkout.display()
+    )
+}
+
 /// The checkout that owns a queue document bootstrapped from `common`, with the
 /// path it came from: the configured integration checkout when it belongs to
 /// this repository, otherwise the repository's own canonical (main worktree)
@@ -351,6 +368,165 @@ impl LandingQueue {
         self.read()
     }
 
+    /// Whether some process holds the queue's exclusive driver lease right now.
+    /// The lease is the only durable evidence that pending intents will be
+    /// reconciled, because repair dispatch and publication both run under it.
+    /// The probe never waits and never creates the lock file, so reading a
+    /// queue cannot disturb or invent a driver.
+    fn driver_lease_held(&self) -> ProjectResult<bool> {
+        let name = "tofu-merge-queue.driver.lock";
+        if !self.common.join(name).try_exists()? {
+            return Ok(false);
+        }
+        let lease = lock(&self.common, name)?;
+        match FileExt::try_lock_exclusive(&lease) {
+            Ok(()) => {
+                let _ = FileExt::unlock(&lease);
+                Ok(false)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// What would drain this queue, and whether anything drives it now. A
+    /// queued intent no process reconciles is stranded, so every submission
+    /// receipt and status read names the missing driver, the checkout it would
+    /// run against, and the exact command that processes the queue.
+    pub fn driver_report(&self) -> ProjectResult<Value> {
+        let live = self.driver_lease_held()?;
+        let binding = mq_binding_source(&self.common, &self.checkout, &self.env);
+        let command = mq_serve_command(&self.checkout);
+        let detail = if live {
+            "a driver holds the merge queue driver lease (tofu-merge-queue.driver.lock) and reconciles this checkout"
+                .to_owned()
+        } else {
+            format!(
+                "no process holds the merge queue driver lease (tofu-merge-queue.driver.lock): {}; `{command}` would process it",
+                binding.detail()
+            )
+        };
+        Ok(json!({
+            "state": if live { "live" } else { "absent" },
+            "process": "serve-landing-queue",
+            "command": command,
+            "drainCommand": mq_drain_command(&self.checkout),
+            "checkout": self.checkout,
+            "source": binding.id(),
+            "degraded": binding.degraded(),
+            "detail": detail,
+        }))
+    }
+
+    /// The pending intents as records with their age and whether anything will
+    /// drain them. Age is the only evidence a human has that an intent has been
+    /// waiting, so it travels with the record instead of leaving orphaned
+    /// landings as silence.
+    fn pending_view(&self, live: bool) -> ProjectResult<Vec<Value>> {
+        let read_at = now();
+        Ok(self
+            .pending()?
+            .into_iter()
+            .map(|record| {
+                let submitted = record["submittedAt"].as_i64().filter(|at| *at > 0);
+                json!({
+                    "branch": field(&record, "branch"),
+                    "owner": field(&record, "owner"),
+                    "ownerUserId": record["ownerUserId"],
+                    "state": field(&record, "state"),
+                    "sourceTip": field(&record, "sourceTip"),
+                    "submittedAt": submitted,
+                    "ageSeconds": submitted.map(|at| read_at.saturating_sub(at as u64)),
+                    "stranded": !live,
+                    "repairId": field(&record, "repairId"),
+                    "reason": field(&record, "reason"),
+                    "paths": record["paths"],
+                })
+            })
+            .collect())
+    }
+
+    /// Every pending intent with its age, and whether anything will drain it.
+    /// `landing-queue-status` prints this, so a queue with no driver enumerates
+    /// each stranded intent, its age and the command that would process it
+    /// instead of serving a document that reads as idle.
+    pub fn status_report(&self) -> ProjectResult<Value> {
+        let driver = self.driver_report()?;
+        let live = field(&driver, "state") == "live";
+        let pending = self.pending_view(live)?;
+        let oldest = pending
+            .iter()
+            .filter_map(|record| record["ageSeconds"].as_u64())
+            .max();
+        Ok(json!({
+            "document": self.queue_file,
+            "targetRef": self.target,
+            "targetCheckout": self.checkout,
+            "driver": driver,
+            "pendingCount": pending.len(),
+            "strandedCount": pending.iter().filter(|record| record["stranded"] == true).count(),
+            "oldestAgeSeconds": oldest,
+            "records": pending,
+        }))
+    }
+
+    /// Report a durable submission that this process does not drive. The record
+    /// keeps the state it was stored with (`recordState`); the receipt states
+    /// whether any process will merge it, because `queued` alone reads as
+    /// success while the intent may never be reconciled.
+    pub fn annotate_submission(&self, receipt: &mut Value) -> ProjectResult<()> {
+        let driver = self.driver_report()?;
+        let live = field(&driver, "state") == "live";
+        let pending = self.pending_view(live)?;
+        let durable = receipt
+            .get("recordState")
+            .and_then(Value::as_str)
+            .or_else(|| receipt["state"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let repair_id = field(receipt, "repairId").to_owned();
+        let reason = field(receipt, "reason").to_owned();
+        let stranded = pending
+            .iter()
+            .filter(|record| record["stranded"] == true)
+            .count();
+        let oldest = pending
+            .iter()
+            .filter_map(|record| record["ageSeconds"].as_u64())
+            .max();
+        let blocked_reason = if live && durable != "blocked" {
+            Value::Null
+        } else if live {
+            json!({
+                "kind": "source-blocked",
+                "detail": "the queued source cannot merge until its repair lands",
+                "repairId": repair_id,
+                "reason": reason,
+            })
+        } else {
+            json!({
+                "kind": "no-driver",
+                "detail": driver["detail"],
+                "process": driver["process"],
+                "command": driver["command"],
+                "drainCommand": driver["drainCommand"],
+            })
+        };
+        receipt["recordState"] = json!(durable);
+        receipt["pendingCount"] = json!(pending.len());
+        receipt["strandedCount"] = json!(stranded);
+        receipt["oldestAgeSeconds"] = json!(oldest);
+        receipt["driver"] = driver;
+        receipt["blocked"] = json!(blocked_reason.is_object());
+        if blocked_reason.is_object() {
+            receipt["state"] = json!("blocked");
+            receipt["blockedReason"] = blocked_reason;
+        } else {
+            receipt["state"] = json!(durable);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pending_publication_path(&self) -> &Path {
         &self.pending_publication
     }
@@ -478,6 +654,10 @@ impl LandingQueue {
                 "bound",
             )
         });
+        // A checkpoint that leaves the intent for someone else must state
+        // whether anyone drains it: `state: queued` alone reads as success while
+        // a queue with no driver keeps the intent forever.
+        queue.annotate_submission(&mut receipt)?;
         Ok(receipt)
     }
 
@@ -1429,5 +1609,129 @@ printf '{"commandId":"%s","disposition":"replayed"}\n' "$id"
             "{error}"
         );
         assert!(!path.exists());
+    }
+
+    /// Four branches queued at four known ages with no process holding the
+    /// driver lease: the shape a silently orphaned queue actually has.
+    fn stranded_queue(root: &TempDirGuard) -> (PathBuf, LandingQueue) {
+        let (main, _writer) = repository(root);
+        let queue = LandingQueue::open(&main, env()).unwrap();
+        let ages = [7200_i64, 5400, 3600, 1800];
+        for index in 0..ages.len() {
+            let branch = format!("feat-{index}");
+            git(&main, &["branch", &branch, "main"]);
+            queue.submit(&branch, "owner-a", 1).unwrap();
+        }
+        let path = queue_document(&main);
+        let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for (index, age) in ages.iter().enumerate() {
+            doc["records"][format!("feat-{index}")]["submittedAt"] = json!(now() as i64 - age);
+        }
+        mq_atomic_write(&path.to_string_lossy(), &doc).unwrap();
+        (main, queue)
+    }
+
+    #[test]
+    fn a_queued_intent_without_a_driver_reports_the_missing_driver() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        assert!(
+            !main
+                .join(".git")
+                .join("tofu-merge-queue.driver.lock")
+                .exists(),
+            "no driver ever ran on this repository"
+        );
+
+        let receipt = LandingQueue::checkpoint(&writer, "conversation", 1, env())
+            .expect("the intent is durably submitted");
+
+        // `queued` alone reads as success. The receipt has to say nothing will
+        // merge it, which driver is missing, and what would process it.
+        assert_eq!(receipt["recordState"], json!("queued"));
+        assert_eq!(receipt["state"], json!("blocked"));
+        assert_eq!(receipt["blocked"], json!(true));
+        assert_eq!(receipt["blockedReason"]["kind"], json!("no-driver"));
+        assert_eq!(receipt["driver"]["state"], json!("absent"));
+        assert_eq!(receipt["driver"]["process"], json!("serve-landing-queue"));
+        let command = field(&receipt["driver"], "command");
+        assert!(command.contains("serve-landing-queue"), "{command}");
+        assert!(command.contains(main.to_str().unwrap()), "{command}");
+        let reason = &receipt["blockedReason"];
+        assert_eq!(reason["process"], json!("serve-landing-queue"));
+        assert!(field(reason, "detail").contains("no process holds"));
+        assert_eq!(receipt["pendingCount"], json!(1));
+        assert_eq!(receipt["strandedCount"], json!(1));
+
+        // The durable intent is untouched: it still names its queued record so a
+        // driver can settle it, and the document was not rewritten to blocked.
+        let doc: Value = serde_json::from_slice(&fs::read(queue_document(&main)).unwrap()).unwrap();
+        assert_eq!(doc["records"]["writer"]["state"], json!("queued"));
+        assert_eq!(doc["records"]["writer"]["sourceTip"], receipt["sourceTip"]);
+        // Reporting the verdict must not invent the driver it reports missing.
+        assert!(!main
+            .join(".git")
+            .join("tofu-merge-queue.driver.lock")
+            .exists());
+    }
+
+    #[test]
+    fn a_live_driver_keeps_a_queued_intent_reported_as_queued() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (main, writer) = repository(&root);
+        let queue = LandingQueue::open(&main, env()).unwrap();
+        let _driver = queue
+            .try_acquire_driver_lock()
+            .expect("this test is the live driver");
+
+        let receipt = LandingQueue::checkpoint(&writer, "conversation", 1, env())
+            .expect("a driven queue accepts a checkpoint");
+
+        assert_eq!(receipt["driver"]["state"], json!("live"));
+        assert_eq!(receipt["state"], json!("queued"));
+        assert_eq!(receipt["recordState"], json!("queued"));
+        assert_eq!(receipt["blocked"], json!(false));
+        assert_eq!(receipt["strandedCount"], json!(0));
+        assert!(receipt.get("blockedReason").is_none());
+    }
+
+    #[test]
+    fn stranded_intents_are_enumerable_with_their_age() {
+        let root = TempDirGuard::new("tofu-merge-queue-test-").unwrap();
+        let (_main, queue) = stranded_queue(&root);
+
+        let report = queue.status_report().expect("the queue reports itself");
+        assert_eq!(report["driver"]["state"], json!("absent"));
+        assert_eq!(report["pendingCount"], json!(4));
+        assert_eq!(report["strandedCount"], json!(4));
+        assert!(
+            report["oldestAgeSeconds"].as_u64().unwrap() >= 7200,
+            "{report}"
+        );
+        let records = report["records"].as_array().expect("records enumerate");
+        assert_eq!(records.len(), 4);
+        for (index, age) in [7200_u64, 5400, 3600, 1800].iter().enumerate() {
+            let record = records
+                .iter()
+                .find(|record| record["branch"] == json!(format!("feat-{index}")))
+                .unwrap_or_else(|| panic!("feat-{index} is enumerated in {report}"));
+            assert_eq!(record["stranded"], json!(true));
+            assert!(
+                record["ageSeconds"].as_u64().unwrap() >= *age,
+                "feat-{index} age: {record}"
+            );
+        }
+
+        // A live driver turns the same four records into four intents that are
+        // being reconciled, so the report cannot be a hardcoded warning.
+        let _driver = queue.try_acquire_driver_lock().unwrap();
+        let driven = queue.status_report().unwrap();
+        assert_eq!(driven["driver"]["state"], json!("live"));
+        assert_eq!(driven["strandedCount"], json!(0));
+        assert_eq!(driven["pendingCount"], json!(4));
+        assert!(
+            driven["oldestAgeSeconds"].as_u64().unwrap() >= 7200,
+            "age survives the driver verdict: {driven}"
+        );
     }
 }

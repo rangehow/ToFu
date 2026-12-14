@@ -374,6 +374,39 @@ succeeded. `landing-queue-status` reads pending intents;
 `drain-landing-queue` runs one publication pass using the same exclusive driver
 lease. Green Spine verification retains its separate ref and state.
 
+#### A queued intent names its driver or says it has none
+
+A pending intent is only work in progress while some process holds
+`tofu-merge-queue.driver.lock`; that lease is the one durable signal that repair
+dispatch and publication are happening. A queue nobody drives keeps intents
+forever, and `state: queued` alone reads as success while that happens, so
+neither a receipt nor a status read may stop at `queued`:
+
+| report | field | values |
+| --- | --- | --- |
+| receipt and status | `driver.state` | `live` (a process holds the driver lease), `absent` (none does) |
+| receipt and status | `driver.process` | `serve-landing-queue`, the driver that drains the queue |
+| receipt and status | `driver.command` | the exact command that would process this checkout |
+| receipt and status | `driver.drainCommand` | the same driver as one publication pass |
+| receipt and status | `driver.detail` | what the missing driver means for this intent |
+| submission receipt | `recordState` | the state the durable record holds (`queued`, or `blocked` on a conflict) |
+| submission receipt | `state` | `queued` only while a driver is live; `blocked` otherwise |
+| submission receipt | `blocked`, `blockedReason` | `blockedReason.kind` is `no-driver` or `source-blocked` |
+| submission receipt | `pendingCount`, `strandedCount`, `oldestAgeSeconds` | the queue this intent joined, including every other stranded intent |
+
+A receipt never rewrites the intent: the durable record keeps its `queued`
+state so a driver that starts later settles it. `integration_submit` (both the
+checkpoint fallback and an explicit `branch`) and `queue-landing` report this,
+while a process that drives its own submission (`land`, `deliver`) keeps its own
+settlement receipt.
+
+`landing-queue-status` prints the same verdict plus every pending intent as a
+record with `branch`, `owner`, `submittedAt`, `ageSeconds`, and `stranded`, and
+the queue-wide `pendingCount`, `strandedCount` and `oldestAgeSeconds`. Without a
+driver every pending record is stranded, so four orphaned landings read as
+`strandedCount: 4` with their ages instead of as an idle document. A record's
+age is that fact, never a threshold: nothing is expired or discarded by it.
+
 ### Crash-consistent metadata stores
 
 Every durable metadata document this domain owns is published by one protocol

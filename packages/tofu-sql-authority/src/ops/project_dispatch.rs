@@ -342,7 +342,12 @@ fn list_documents(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let collection = collection(payload)?;
     let empty = Value::String(String::new());
     let prefix = identity(payload.get("prefix").unwrap_or(&empty), true)?;
-    page(session, payload, DOCUMENTS, &format!("{key}:{collection}:{prefix}"), collection == "indexes")
+    let include_value = match payload.get("include_value") {
+        None => collection == "indexes",
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(invalid_message("Dispatch include_value must be boolean").into()),
+    };
+    page(session, payload, DOCUMENTS, &format!("{key}:{collection}:{prefix}"), include_value)
 }
 
 /// `projects`.
@@ -705,5 +710,103 @@ mod witness_tests {
             declared.as_slice(),
             "project_dispatch collection whitelist drifted from the storage contract"
         );
+    }
+
+    #[test]
+    fn list_documents_include_value_parity_and_defaults() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE storage_records(\
+                    namespace TEXT NOT NULL,\
+                    record_key TEXT NOT NULL,\
+                    value_json TEXT NOT NULL,\
+                    version INTEGER NOT NULL,\
+                    updated_at_ms INTEGER NOT NULL,\
+                    PRIMARY KEY(namespace, record_key)\
+                );",
+            )
+            .unwrap();
+        let session = Session::new(&connection, "sqlite", None, true);
+        let owner = 11i64;
+        let project = "/work/dispatch-sql-parity";
+
+        let seed_payload = json!({
+            "user_id": owner,
+            "project_path": project,
+            "expected_revision": 0,
+            "head": {"format": FORMAT, "owner": owner, "projectPath": project, "state": {}},
+            "changes": [
+                {"collection": "task_nodes", "id": "node-a", "expected_version": 0, "value": {"nodeId": "node-a", "title": "A"}},
+                {"collection": "task_nodes", "id": "node-b", "expected_version": 0, "value": {"nodeId": "node-b", "title": "B"}},
+                {"collection": "decisions", "id": "dec:01", "expected_version": 0, "value": {"decisionId": "dec:01", "title": "Confirm"}},
+                {"collection": "indexes", "id": "assignments:order:001", "expected_version": 0, "value": {"id": "asgn-1"}}
+            ]
+        });
+        commit(&session, seed_payload.as_object().unwrap()).unwrap();
+
+        // Default omitted `include_value`: false for non-indexes, true for indexes.
+        let default_nodes = list_documents(
+            &session,
+            json!({"user_id": owner, "project_path": project, "collection": "task_nodes"}).as_object().unwrap(),
+        )
+        .unwrap();
+        let default_nodes = default_nodes.as_array().unwrap();
+        assert_eq!(default_nodes.len(), 2);
+        assert!(default_nodes.iter().all(|row| row.get("value").is_none()));
+
+        let default_indexes = list_documents(
+            &session,
+            json!({"user_id": owner, "project_path": project, "collection": "indexes"}).as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_indexes[0]["value"], json!({"id": "asgn-1"}));
+
+        // Explicit `include_value: false` overrides indexes default.
+        let header_only_indexes = list_documents(
+            &session,
+            json!({"user_id": owner, "project_path": project, "collection": "indexes", "include_value": false})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(header_only_indexes[0].get("value").is_none());
+
+        // Explicit `include_value: true` returns byte-identical documents to list + get.
+        for (col, ids) in [("task_nodes", vec!["node-a", "node-b"]), ("decisions", vec!["dec:01"])] {
+            let listed = list_documents(
+                &session,
+                json!({"user_id": owner, "project_path": project, "collection": col, "include_value": true})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+            let rows = listed.as_array().unwrap();
+            assert_eq!(rows.len(), ids.len());
+            for (row, id) in rows.iter().zip(ids.iter()) {
+                let got = get_document(
+                    &session,
+                    json!({"user_id": owner, "project_path": project, "collection": col, "id": id})
+                        .as_object()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(row["value"], got["value"]);
+                assert_eq!(row["version"], got["version"]);
+                assert_eq!(row["updated_at_ms"], got["updated_at_ms"]);
+            }
+        }
+
+        // Non-boolean `include_value` is rejected with database_protocol_error.
+        let invalid = list_documents(
+            &session,
+            json!({"user_id": owner, "project_path": project, "collection": "task_nodes", "include_value": 1})
+                .as_object()
+                .unwrap(),
+        );
+        assert!(matches!(
+            invalid,
+            Err(crate::error::Failure::Storage(err)) if err.code == "database_protocol_error"
+        ));
     }
 }

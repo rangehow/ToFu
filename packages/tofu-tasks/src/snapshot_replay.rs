@@ -28,10 +28,11 @@ fn as_i64_loose(v: Option<&Value>) -> i64 {
 
 fn short_content_hash(val: &Value) -> String {
     let canon = canonical_json(val);
-    let digest = hex::encode(Sha256::digest(canon.as_bytes()));
-    digest[..16].to_string()
+    let digest = Sha256::digest(canon.as_bytes());
+    hex::encode(&digest[..8])
 }
 
+#[cfg(test)]
 fn short_list_prefix_hash(items: &[Value], k: usize) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"[");
@@ -42,15 +43,67 @@ fn short_list_prefix_hash(items: &[Value], k: usize) -> String {
         hasher.update(canonical_json(item).as_bytes());
     }
     hasher.update(b"]");
-    let digest = hex::encode(hasher.finalize());
-    digest[..16].to_string()
+    let digest = hasher.finalize();
+    hex::encode(&digest[..8])
+}
+
+/// Baseline message/source vector paired with lazily materialized rolling SHA-256
+/// prefix states so repeated delta rounds verify prefixes in amortized O(delta)
+/// time instead of re-canonicalizing and hashing `0..k` every round.
+#[derive(Clone, Default)]
+struct HashedBaseline {
+    items: Vec<Value>,
+    prefix_states: Vec<Sha256>,
+}
+
+impl HashedBaseline {
+    fn from_items(items: Vec<Value>) -> Self {
+        Self {
+            items,
+            prefix_states: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn prefix_hash(&mut self, k: usize) -> String {
+        let target = k.min(self.items.len());
+        if self.prefix_states.is_empty() {
+            let mut root = Sha256::new();
+            root.update(b"[");
+            self.prefix_states.push(root);
+        }
+        while self.prefix_states.len() <= target {
+            let idx = self.prefix_states.len() - 1;
+            let mut next = self.prefix_states[idx].clone();
+            if idx > 0 {
+                next.update(b",");
+            }
+            next.update(canonical_json(&self.items[idx]).as_bytes());
+            self.prefix_states.push(next);
+        }
+        let mut finalized = self.prefix_states[target].clone();
+        finalized.update(b"]");
+        let digest = finalized.finalize();
+        hex::encode(&digest[..8])
+    }
+
+    fn apply_delta_in_place(&mut self, prefix_len: usize, tail: Vec<Value>) {
+        self.items.truncate(prefix_len);
+        if self.prefix_states.len() > prefix_len + 1 {
+            self.prefix_states.truncate(prefix_len + 1);
+        }
+        self.items.extend(tail);
+    }
 }
 
 fn restore_lineage_core(
     trace: &Map<String, Value>,
-    base_sources: Option<&[Value]>,
-) -> (Map<String, Value>, Vec<Value>) {
-    let count = base_sources.map_or(0, <[Value]>::len);
+    base_sources: &mut HashedBaseline,
+) -> Map<String, Value> {
+    let count = base_sources.len();
     let prefix_strict = as_strict_int(trace.get("prefixLen"));
     let version_ok = as_strict_int(trace.get("sourceDeltaVersion")) == Some(1);
 
@@ -65,8 +118,7 @@ fn restore_lineage_core(
         None => 0,
     };
     if reason.is_empty() {
-        let base_slice = base_sources.unwrap_or(&[]);
-        let actual_hash = short_list_prefix_hash(base_slice, kept);
+        let actual_hash = base_sources.prefix_hash(kept);
         let expected_hash = trace.get("prefixHash").and_then(Value::as_str);
         if expected_hash != Some(actual_hash.as_str()) {
             reason = "context source prefix hash mismatch".to_string();
@@ -83,15 +135,11 @@ fn restore_lineage_core(
             Vec::new()
         }
     };
-    let mut restored: Vec<Value> = Vec::with_capacity(kept + tail.len());
-    if let Some(base_slice) = base_sources {
-        restored.extend_from_slice(&base_slice[..kept]);
-    }
-    restored.extend(tail);
+    base_sources.apply_delta_in_place(kept, tail);
 
     if reason.is_empty() {
         let expected_count = as_strict_int(trace.get("sourceCount"));
-        if expected_count != Some(restored.len() as i64) {
+        if expected_count != Some(base_sources.len() as i64) {
             reason = "context source count mismatch".to_string();
         }
     }
@@ -109,7 +157,7 @@ fn restore_lineage_core(
         header.insert("degraded".into(), json!(true));
         header.insert("degradedReason".into(), json!(reason));
     }
-    (header, restored)
+    header
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -167,51 +215,39 @@ fn format_py_repr(v: &Value) -> String {
 #[derive(Default)]
 pub struct SnapshotRebuilder {
     tools_by_hash: HashMap<String, Value>,
-    baselines: HashMap<SnapshotKey, Vec<Value>>,
-    source_baselines: HashMap<(String, String, String), Vec<Value>>,
+    baselines: HashMap<SnapshotKey, HashedBaseline>,
+    source_baselines: HashMap<(String, String, String), HashedBaseline>,
 }
 
 impl SnapshotRebuilder {
-    fn apply_lineage(
+    fn resolve_lineage(
         &mut self,
         payload: &Map<String, Value>,
         event_type: &str,
-    ) -> (Map<String, Value>, Option<Vec<Value>>) {
-        let Some(trace) = payload.get("contextLineage").and_then(Value::as_object) else {
-            return (payload.clone(), None);
-        };
+    ) -> Option<Map<String, Value>> {
+        let trace = payload.get("contextLineage").and_then(Value::as_object)?;
         let key = lineage_key(payload, event_type);
-        let (header, sources) = if trace.contains_key("sourceDeltaVersion") {
-            let base = self.source_baselines.get(&key).map(Vec::as_slice);
-            restore_lineage_core(trace, base)
-        } else if let Some(srcs) = trace.get("sources").and_then(Value::as_array) {
+        let (mut header, sources) = if trace.contains_key("sourceDeltaVersion") {
+            let mut base = self.source_baselines.remove(&key).unwrap_or_default();
+            let hdr = restore_lineage_core(trace, &mut base);
+            let sources = base.items.clone();
+            self.source_baselines.insert(key, base);
+            (hdr, sources)
+        } else {
+            let srcs = trace.get("sources").and_then(Value::as_array)?;
             let mut hdr = Map::new();
             for (k, v) in trace {
                 if k != "sources" {
                     hdr.insert(k.clone(), v.clone());
                 }
             }
-            (hdr, srcs.clone())
-        } else {
-            return (payload.clone(), None);
+            let sources = srcs.clone();
+            self.source_baselines
+                .insert(key, HashedBaseline::from_items(sources.clone()));
+            (hdr, sources)
         };
-        self.source_baselines.insert(key, sources.clone());
-        let mut out = payload.clone();
-        out.insert("contextLineage".into(), Value::Object(header));
-        (out, Some(sources))
-    }
-
-    fn process_row(&mut self, row: &Value) -> Option<Value> {
-        let row_obj = row.as_object()?;
-        let payload_obj = row_obj.get("payload").and_then(Value::as_object)?;
-        let event_type = payload_obj
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| row_obj.get("type").and_then(Value::as_str))
-            .unwrap_or("");
-
-        self.rebuild(event_type, payload_obj).map(Value::Object)
+        header.insert("sources".into(), Value::Array(sources));
+        Some(header)
     }
 
     pub fn rebuild(
@@ -224,14 +260,10 @@ impl SnapshotRebuilder {
                 .get("contextLineage")
                 .is_some_and(Value::is_object)
         {
-            let (mut full, sources) = self.apply_lineage(payload_obj, event_type);
-            if let Some(srcs) = sources {
-                if let Some(cl) = full
-                    .get_mut("contextLineage")
-                    .and_then(Value::as_object_mut)
-                {
-                    cl.insert("sources".into(), Value::Array(srcs));
-                }
+            let lineage = self.resolve_lineage(payload_obj, event_type);
+            let mut full = payload_obj.clone();
+            if let Some(cl) = lineage {
+                full.insert("contextLineage".into(), Value::Object(cl));
             }
             return Some(full);
         }
@@ -257,10 +289,10 @@ impl SnapshotRebuilder {
             return Some(unavailable);
         }
 
-        let (payload, lineage_sources) = self.apply_lineage(payload_obj, event_type);
-        if let Some(tools_val) = payload.get("tools") {
+        let lineage = self.resolve_lineage(payload_obj, event_type);
+        if let Some(tools_val) = payload_obj.get("tools") {
             if tools_val.is_array() {
-                let th = payload
+                let th = payload_obj
                     .get("toolsHash")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
@@ -270,15 +302,15 @@ impl SnapshotRebuilder {
             }
         }
 
-        let key = snapshot_key(&payload);
-        let turn = payload
+        let key = snapshot_key(payload_obj);
+        let turn = payload_obj
             .get("turn")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
 
-        if !payload.contains_key(DELTA_MARKER) {
-            let mut full = payload.clone();
+        if !payload_obj.contains_key(DELTA_MARKER) {
+            let mut full = payload_obj.clone();
             let messages = full
                 .get("messages")
                 .and_then(Value::as_array)
@@ -288,26 +320,25 @@ impl SnapshotRebuilder {
             if full.get("degraded") == Some(&Value::Bool(true)) {
                 self.baselines.remove(&key);
                 self.baselines.remove(&modern_key);
+            } else if key == modern_key {
+                self.baselines
+                    .insert(key, HashedBaseline::from_items(messages));
             } else {
-                self.baselines.insert(key, messages.clone());
-                self.baselines.insert(modern_key, messages);
+                let baseline = HashedBaseline::from_items(messages);
+                self.baselines.insert(key, baseline.clone());
+                self.baselines.insert(modern_key, baseline);
             }
-            if let Some(srcs) = lineage_sources {
-                if let Some(cl) = full
-                    .get_mut("contextLineage")
-                    .and_then(Value::as_object_mut)
-                {
-                    cl.insert("sources".into(), Value::Array(srcs));
-                }
+            if let Some(cl) = lineage {
+                full.insert("contextLineage".into(), Value::Object(cl));
             }
             return Some(full);
         }
 
-        let base = self.baselines.get(&key).cloned().unwrap_or_default();
+        let mut base = self.baselines.remove(&key).unwrap_or_default();
         let base_count = base.len();
-        let mut k = as_i64_loose(payload.get("prefixLen"));
+        let mut k = as_i64_loose(payload_obj.get("prefixLen"));
         let mut full = Map::new();
-        for (name, value) in &payload {
+        for (name, value) in payload_obj {
             if !matches!(
                 name.as_str(),
                 "prefixLen"
@@ -318,11 +349,14 @@ impl SnapshotRebuilder {
                     | "tools"
                     | SNAPSHOT_DELTA_VERSION_MARKER
             ) {
+                if name == "contextLineage" && lineage.is_some() {
+                    continue;
+                }
                 full.insert(name.clone(), value.clone());
             }
         }
         let mut reason = String::new();
-        let version = payload.get(SNAPSHOT_DELTA_VERSION_MARKER);
+        let version = payload_obj.get(SNAPSHOT_DELTA_VERSION_MARKER);
         if let Some(v) = version {
             if !v.is_null() && as_strict_int(Some(v)) != Some(SNAPSHOT_DELTA_VERSION) {
                 reason = format!("unsupported snapshot delta version {}", format_py_repr(v));
@@ -340,43 +374,41 @@ impl SnapshotRebuilder {
             (k as usize).min(base_count)
         };
         if reason.is_empty() {
-            if let Some(expected_hash) = payload
+            if let Some(expected_hash) = payload_obj
                 .get("prefixHash")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let actual_hash = short_list_prefix_hash(&base, prefix_length);
+                let actual_hash = base.prefix_hash(prefix_length);
                 if actual_hash != expected_hash {
                     reason = "prefix hash mismatch — the baseline this round was recorded against is not the one reconstructed here".to_string();
                 }
             }
         }
-        let mut tail = payload.get("newMessages");
+        let mut tail = payload_obj.get("newMessages");
         if tail.is_none() && version.is_none_or(Value::is_null) {
-            tail = payload
+            tail = payload_obj
                 .get("deltaMessages")
-                .or_else(|| payload.get("messages"));
+                .or_else(|| payload_obj.get("messages"));
         }
         let tail = tail.and_then(Value::as_array).cloned().unwrap_or_default();
-        let mut history = Vec::with_capacity(prefix_length + tail.len());
-        history.extend_from_slice(&base[..prefix_length]);
-        history.extend(tail);
+        base.apply_delta_in_place(prefix_length, tail);
 
         if reason.is_empty() {
-            if let Some(expected) = as_strict_int(payload.get("messageCount")) {
-                if (history.len() as i64) != expected {
+            if let Some(expected) = as_strict_int(payload_obj.get("messageCount")) {
+                if (base.len() as i64) != expected {
                     reason = format!(
                         "rebuilt {} message(s) but the row recorded {expected}",
-                        history.len()
+                        base.len()
                     );
                 }
             }
         }
         let messages_verified =
-            reason.is_empty() && payload.get("degraded") != Some(&Value::Bool(true));
-        if let Some(inline_tools) = payload.get("tools").filter(|value| value.is_array()) {
+            reason.is_empty() && payload_obj.get("degraded") != Some(&Value::Bool(true));
+        if let Some(inline_tools) = payload_obj.get("tools").filter(|value| value.is_array()) {
             full.insert("tools".into(), inline_tools.clone());
-        } else if let Some(hash) = payload
+        } else if let Some(hash) = payload_obj
             .get("toolsHash")
             .and_then(Value::as_str)
             .filter(|hash| !hash.is_empty())
@@ -395,26 +427,25 @@ impl SnapshotRebuilder {
             full.insert("degradedReason".into(), json!(reason));
         }
         let legacy = version.is_none_or(Value::is_null);
-        if messages_verified {
-            self.baselines.insert(key, history.clone());
+        let returned_messages = if messages_verified {
+            let out_msgs = base.items.clone();
             if legacy {
-                self.baselines
-                    .insert(SnapshotKey::V2(turn), history.clone());
+                let modern_key = SnapshotKey::V2(turn);
+                if key != modern_key {
+                    self.baselines.insert(modern_key, base.clone());
+                }
             }
+            self.baselines.insert(key, base);
+            out_msgs
         } else {
-            self.baselines.remove(&key);
             if legacy {
                 self.baselines.remove(&SnapshotKey::V2(turn));
             }
-        }
-        full.insert("messages".into(), Value::Array(history));
-        if let Some(srcs) = lineage_sources {
-            if let Some(cl) = full
-                .get_mut("contextLineage")
-                .and_then(Value::as_object_mut)
-            {
-                cl.insert("sources".into(), Value::Array(srcs));
-            }
+            base.items
+        };
+        full.insert("messages".into(), Value::Array(returned_messages));
+        if let Some(cl) = lineage {
+            full.insert("contextLineage".into(), Value::Object(cl));
         }
         Some(full)
     }
@@ -430,15 +461,22 @@ pub struct WireSnapshots {
 
 impl WireSnapshots {
     pub fn observe(&mut self, event: Value) {
-        let is_snapshot = event["type"] == SNAPSHOT_TYPE;
+        let Some(payload_obj) = event.as_object() else {
+            return;
+        };
+        let event_type = payload_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_snapshot = event_type == SNAPSHOT_TYPE;
         let replay = self
             .rebuilder
             .get_or_insert_with(SnapshotRebuilder::default);
-        if let Some(mut frame) = replay.process_row(&json!({"payload": event})) {
+        if let Some(mut frame) = replay.rebuild(event_type, payload_obj) {
             if is_snapshot {
-                self.incomplete = frame["degraded"] == true;
-                self.messages = match frame["messages"].take() {
-                    Value::Array(messages) => Some(messages),
+                self.incomplete = frame.get("degraded") == Some(&Value::Bool(true));
+                self.messages = match frame.remove("messages") {
+                    Some(Value::Array(messages)) => Some(messages),
                     _ => None,
                 };
             }
@@ -735,5 +773,112 @@ mod tests {
             legacy["messages"],
             json!([m0, {"role": "assistant", "content": "v1-reply"}])
         );
+    }
+
+    #[test]
+    fn rolling_prefix_hash_matches_reference_across_truncation_and_append() {
+        let mut baseline = HashedBaseline::default();
+        assert_eq!(baseline.prefix_hash(0), short_list_prefix_hash(&[], 0));
+
+        let m0 = json!({"role": "user", "content": "first", "meta": {"b": 2, "a": 1}});
+        let m1 = json!({"role": "assistant", "content": "second"});
+        let m2 = json!({"role": "tool", "content": "third"});
+        let m3 = json!({"role": "assistant", "content": "rewound"});
+
+        baseline.apply_delta_in_place(0, vec![m0.clone(), m1.clone()]);
+        for k in 0..=2 {
+            assert_eq!(
+                baseline.prefix_hash(k),
+                short_list_prefix_hash(&baseline.items, k)
+            );
+        }
+        baseline.apply_delta_in_place(2, vec![m2.clone()]);
+        assert_eq!(
+            baseline.prefix_hash(3),
+            short_list_prefix_hash(&[m0.clone(), m1.clone(), m2.clone()], 3)
+        );
+        // Truncate prefix back to 1 (simulating compaction/rewind) and append a new tail.
+        baseline.apply_delta_in_place(1, vec![m3.clone()]);
+        for k in 0..=2 {
+            assert_eq!(
+                baseline.prefix_hash(k),
+                short_list_prefix_hash(&[m0.clone(), m3.clone()], k)
+            );
+        }
+    }
+
+    #[test]
+    fn bench_snapshot_replay() {
+        use std::time::Instant;
+
+        let n_rounds = 100usize;
+        let payload_2kb = "tool output trace line alpha=1 beta=2 gamma=3\n".repeat(45);
+        let mut frames: Vec<Map<String, Value>> = Vec::with_capacity(n_rounds + 1);
+        let mut all_msgs: Vec<Value> = Vec::with_capacity(n_rounds * 2 + 2);
+        let init_user = json!({"role": "user", "content": "Run the multi-round analysis"});
+        all_msgs.push(init_user.clone());
+        frames.push(
+            json!({
+                "turn": "t-bench",
+                "roundNum": 0,
+                "messages": [init_user],
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        for r in 0..n_rounds {
+            let prefix_len = all_msgs.len();
+            let prefix_hash = short_list_prefix_hash(&all_msgs, prefix_len);
+            let a_msg = json!({
+                "role": "assistant",
+                "content": format!("Round {r} calling tool"),
+                "tool_calls": [{"id": format!("c_{r}"), "type": "function", "function": {"name": "read_files", "arguments": "{\"path\":\"a.rs\"}"}}]
+            });
+            let t_msg = json!({
+                "role": "tool",
+                "tool_call_id": format!("c_{r}"),
+                "content": format!("r={r}\n{payload_2kb}"),
+            });
+            all_msgs.push(a_msg.clone());
+            all_msgs.push(t_msg.clone());
+            frames.push(
+                json!({
+                    "turn": "t-bench",
+                    "roundNum": r + 1,
+                    "snapshotDeltaVersion": 2,
+                    "prefixLen": prefix_len,
+                    "prefixHash": prefix_hash,
+                    "messageCount": all_msgs.len(),
+                    "newMessages": [a_msg, t_msg],
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            );
+        }
+
+        let t0 = Instant::now();
+        let mut rebuilder = SnapshotRebuilder::default();
+        let mut last_count = 0usize;
+        for frame in &frames {
+            let out = rebuilder.rebuild(SNAPSHOT_TYPE, frame).unwrap();
+            assert!(
+                !out.contains_key("degraded"),
+                "unexpected degraded: {out:?}"
+            );
+            last_count = out["messages"].as_array().unwrap().len();
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(last_count, all_msgs.len());
+
+        let report = json!({
+            "suite": "tofu-tasks",
+            "bench": "snapshot_replay",
+            "delta_rounds": n_rounds,
+            "final_messages": last_count,
+            "total_ms": (elapsed_ms * 100.0).round() / 100.0,
+        });
+        println!("TOFU_BENCH_JSON:{report}");
     }
 }

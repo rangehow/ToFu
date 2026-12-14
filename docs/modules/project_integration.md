@@ -240,6 +240,26 @@ and the source branch are retained.
   post-write verification (rejected: violates stale-binary and concurrent-editor
   safety guarantees).
 
+### Syscall narrowing, Git subprocess coalescing, and zero-base64 blob checks (2026-12-14)
+
+- **Problem**: FUSE-sensitive directory walks (`read_tools_core.rs`, `managed_repo_core.rs`) issued full-path `fs::symlink_metadata` + `File::open` syscalls even on ignored/non-matching entries; `landing_verification.rs`, `git_lanes_engine.rs`, `integration/{managed_folder,checkpoint,candidate}.rs`, and `git_landing_engine.rs` executed serial chains of read-only `git` subprocesses (`rev-parse`, `check-ignore`, `config --local`, `for-each-ref`, `hash-object -w --stdin` per file); and `bl_sanity_check_tree_rust` / `cl_tree_files_rust` base64-encoded and decoded the entire `git cat-file --batch` stdout before decoding each blob again for structural inspection.
+- **Decision**:
+  1. `packages/tofu-project/src/read_tools_core.rs`: inspect `entry.file_type()` (`d_type`, zero extra syscalls) and filter ignored directories, non-regular entries, and non-matching globs before calling `rustix::fs::statat` against the open directory fd with incremental relative paths.
+  2. `packages/tofu-project/src/managed_repo_core.rs`: replace per-path `ancestors()` `Vec<String>` allocations with zero-alloc `ancestor_slices` and combine readability + stat into one `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` + `fstat(fd)` using a single cached parent `OwnedFd` (zero thread-spawn overhead, bounded to 2 fds, exact `ELOOP` symlink fallback).
+  3. `packages/tofu-project/src/landing_verification.rs`: collapse the 4 serial `git rev-parse` calls in `lv_check_revision_prep_rust` into 1 multi-arg `rev-parse` (guarded for `-`-prefixed refs with fallback) and overlap `merge-base`, `diff --quiet`, and `ls-files --others` via `std::thread::scope`.
+  4. `packages/tofu-project/src/git_lanes_engine.rs` & `integration/{managed_folder,checkpoint,candidate}.rs`: batch `bridge_deps` into 1 `git check-ignore --no-index -z --stdin`, coalesce `rev-parse` calls in `capture_working_tree` and `lanes_save_wip`, skip `ls-files -v -z` on fresh `read-tree` / absent indexes, return `"head"` from `lanes_create_with_admin_lock`, pre-fetch branch tips and WIP refs in one `git for-each-ref` and run read-only `lanes_cleanup_merged` / `lanes_commit_checkpoint` / `require_unchanged_checkout` checks concurrently via `std::thread::scope`, collapse `checkpoint.rs::direct_revision` into 1 `git rev-parse --quiet <ref> --symbolic-full-name <ref>`, write initial `Candidate::initialize` local config directly with fallback, and avoid the duplicate pre-lock `existing_repository` probe on uncontended `prepare_managed_folder(apply=true)`.
+  5. `packages/tofu-project/src/git_landing_engine.rs`: batch `cl_generated_tree_rust` writes via one `git hash-object -w --no-filters --stdin-paths` overlapped with `read-tree`, parallelize `cl_prepare_generated_rust` tree/untracked fetches and disk reads, remove the duplicate `bl_common_dir` call in `bl_resolve_top_and_label_rust`, and parse `git cat-file --batch` stdout directly as raw byte slices in `cl_tree_files_rust` and `bl_sanity_check_tree_rust` (base64-encoding only `.py` blobs handed to Python compile checks).
+- **Alternatives considered**: Spawning `available_parallelism()` threads inside `plan_content` (measured slower on 500-file trees due to thread-creation overhead on high-core hosts and violates hardware-independent sizing; replaced by single-fd `openat`+`fstat`); using `git for-each-ref` for `direct_revision` (rejected: `for-each-ref` silently omits dangling symrefs).
+- **Reproducible `--release` benchmark results** (`packages/tofu-project/tests/bench_suite.rs`, `--test-threads=1`, base `af0800031` vs Wave P5):
+
+| Benchmark | Operation | Baseline (`--release`, ext4) | Wave P5 (`--release`, ext4 / tmpfs) | Speedup |
+|---|---|---:|---:|---:|
+| `bench_fuse_walk_and_plan_content` (3,000-file tree) | `fallback_find` | 5.79 ms | 2.53 / 1.77 ms | **2.3× / 3.3×** |
+| `bench_fuse_walk_and_plan_content` (3,000-file tree) | `plan_content` | 8.91 ms | 2.78 / 2.09 ms | **3.2× / 4.3×** |
+| `bench_git_landing_and_lanes_ops` | `lv_check_revision_prep_rust` (5×) | 117.74 ms | 45.61 / 55.14 ms | **2.6× / 2.1×** |
+| `bench_git_landing_and_lanes_ops` | `cl_generated_tree_rust` (30 files) | 1,662.89 ms | 17.48 / 13.35 ms | **95.1× / 124.6×** |
+| `bench_git_landing_and_lanes_ops` | `bl_sanity_check_tree_rust` (20 blobs) | 323.56 ms | 10.11 / 12.34 ms | **32.0× / 26.2×** |
+
 For a requested merge, use the publisher's commit receipt and confirm the
 verified source is an ancestor of the destination branch with
 `git merge-base --is-ancestor <source-commit> <target-branch>`. If publication

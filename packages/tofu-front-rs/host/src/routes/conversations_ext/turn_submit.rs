@@ -1,8 +1,8 @@
 //! Admit ordinary human text through atomic Turn birth and worker dispatch.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tofu_contracts::document_attachments::submitted_document_ids;
 use tofu_contracts::image_attachments::submitted_image_ids;
@@ -29,6 +29,129 @@ pub(super) struct ExternalTurnSelection {
     pub(super) selection: Value,
     pub(super) account: Option<String>,
     pub(super) resolved_wire_model: Option<String>,
+}
+
+fn canonical_data_dir(data_dir: &Path) -> Option<PathBuf> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(data_dir)
+        .cloned()
+    {
+        return Some(hit);
+    }
+    let canonical = data_dir.canonicalize().ok()?;
+    cache
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(data_dir.to_path_buf(), canonical.clone());
+    Some(canonical)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DefaultsFileStamp {
+    path: PathBuf,
+    #[cfg(unix)]
+    meta: Option<(u64, u64, u64, i64, i64)>,
+    #[cfg(not(unix))]
+    meta: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+fn defaults_file_stamp(path: &Path) -> DefaultsFileStamp {
+    #[cfg(unix)]
+    let meta = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let meta = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    DefaultsFileStamp {
+        path: path.to_path_buf(),
+        meta,
+    }
+}
+
+fn cached_model_defaults(
+    stamp: &DefaultsFileStamp,
+) -> Arc<tofu_model_routing::model_defaults::ModelDefaultsTable> {
+    type DefaultsSlot = Option<(
+        DefaultsFileStamp,
+        Arc<tofu_model_routing::model_defaults::ModelDefaultsTable>,
+    )>;
+    static CACHE: OnceLock<Mutex<DefaultsSlot>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, table)) = guard.as_ref() {
+            if cached_stamp == stamp {
+                return Arc::clone(table);
+            }
+        }
+    }
+    let loaded = Arc::new(
+        std::fs::read_to_string(&stamp.path)
+            .ok()
+            .and_then(|text| {
+                tofu_model_routing::model_defaults::ModelDefaultsTable::parse(&text).ok()
+            })
+            .unwrap_or_default(),
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((stamp.clone(), Arc::clone(&loaded)));
+    loaded
+}
+
+struct CachedCompiledAuthority {
+    revision: i64,
+    defaults_stamp: DefaultsFileStamp,
+    doc: Map<String, Value>,
+    authority: Arc<tofu_model_routing::selection::CompiledAuthority>,
+}
+
+fn compiled_routing_authority(
+    routes: &NativeRoutes,
+    owner: i64,
+    revision: i64,
+    doc_map: &Map<String, Value>,
+) -> Option<Arc<tofu_model_routing::selection::CompiledAuthority>> {
+    static CACHE: OnceLock<Mutex<HashMap<i64, CachedCompiledAuthority>>> = OnceLock::new();
+    let defaults_path = routes
+        .project_root()
+        .join("lib/model_info/model_inference_defaults.json");
+    let stamp = defaults_file_stamp(&defaults_path);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&owner) {
+            if entry.revision == revision && entry.defaults_stamp == stamp && entry.doc == *doc_map
+            {
+                return Some(Arc::clone(&entry.authority));
+            }
+        }
+    }
+    let defaults = cached_model_defaults(&stamp);
+    let raw_doc = Value::Object(doc_map.clone());
+    let authority = Arc::new(
+        tofu_model_routing::selection::CompiledAuthority::build(&raw_doc, false, &defaults, &[])
+            .ok()?,
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        owner,
+        CachedCompiledAuthority {
+            revision,
+            defaults_stamp: stamp,
+            doc: doc_map.clone(),
+            authority: Arc::clone(&authority),
+        },
+    );
+    Some(authority)
 }
 
 fn identity_contract() -> &'static IdentityContract {
@@ -518,7 +641,7 @@ fn verify_managed_owner_workspace_with_tenant(
     if identity["tenant_id"] != json!(resolved_tenant) {
         return None;
     }
-    let root = routes.data_dir().canonicalize().ok()?;
+    let root = canonical_data_dir(&routes.data_dir())?;
     let tenant_root = workspace_runtime_root(&root, resolved_tenant.as_deref());
     tofu_conversation_sync::workspace::verify_workspace_binding(
         config,
@@ -695,9 +818,9 @@ pub(super) fn ordinary_config(
         Ok(config) => config,
         Err(_) => return Err(AdmissionError::Unavailable),
     };
-    let root = match routes.data_dir().canonicalize() {
-        Ok(path) => path,
-        Err(_) => return Err(AdmissionError::Unavailable),
+    let root = match canonical_data_dir(&routes.data_dir()) {
+        Some(path) => path,
+        None => return Err(AdmissionError::Unavailable),
     };
     let tenant_root = workspace_runtime_root(&root, tenant);
     let resolved = match resolve_workspace_config(
@@ -902,7 +1025,22 @@ pub(super) async fn submit(
     // the server-owned whitelist, so a stale local tool preference must not
     // block every ordinary message. Project, worker, flow and plan bindings
     // keep their separate admission checks below.
-    let document = match load_conversation_meta(routes, owner, conversation_id, false).await {
+    let (document_res, prefetched_routing) = if principal.tenant_id.is_none() {
+        let (doc, routing) = tokio::join!(
+            load_conversation_meta(routes, owner, conversation_id, false),
+            routes.query(
+                "model_routing.get",
+                super::super::model_routing::model_routing_boundary(owner, ""),
+            ),
+        );
+        (doc, Some(routing))
+    } else {
+        (
+            load_conversation_meta(routes, owner, conversation_id, false).await,
+            None,
+        )
+    };
+    let document = match document_res {
         Ok(document) => document,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -1011,25 +1149,12 @@ pub(super) async fn submit(
             let explicit_cli_provider =
                 tofu_model_routing::subscriptions::is_local_cli_provider(&eff_provider);
             if explicit_external.is_some() || allow_cli_auto || explicit_cli_provider {
-                if let Ok(routing_row) = routes
-                    .query(
-                        "model_routing.get",
-                        super::super::model_routing::model_routing_boundary(owner, ""),
-                    )
-                    .await
-                {
-                    if let Some((_, doc_map)) =
-                        super::super::model_routing::validate_stored_document(&routing_row)
+                if let Some(Ok(routing_row)) = prefetched_routing.as_ref() {
+                    if let Some((revision, doc_map)) =
+                        super::super::model_routing::validate_stored_document(routing_row)
                     {
-                        let inputs = super::super::model_routing::projection_inputs(routes);
-                        let raw_doc = Value::Object(doc_map.clone());
-                        if let Ok(authority) =
-                            tofu_model_routing::selection::CompiledAuthority::build(
-                                &raw_doc,
-                                false,
-                                &inputs.defaults,
-                                &[],
-                            )
+                        if let Some(authority) =
+                            compiled_routing_authority(routes, owner, revision, doc_map)
                         {
                             let effective_pref = if let Some(ref ext) = explicit_external {
                                 ext.get("subscription")
@@ -1229,13 +1354,18 @@ pub(super) async fn submit(
                 resolved_wire_model: resolved_wire_model.clone(),
             })
         } else {
-            let routing = match routes
-                .query(
-                    "model_routing.get",
-                    super::super::model_routing::model_routing_boundary(owner, ""),
-                )
-                .await
-            {
+            let routing_res = match prefetched_routing {
+                Some(res) => res,
+                None => {
+                    routes
+                        .query(
+                            "model_routing.get",
+                            super::super::model_routing::model_routing_boundary(owner, ""),
+                        )
+                        .await
+                }
+            };
+            let routing = match routing_res {
                 Ok(routing) => routing,
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             };
@@ -1265,7 +1395,7 @@ pub(super) async fn submit(
     // the binding names exactly one conversation, so it stays the Coordinator
     // even when its identity does not use the coordinator prefix. Only other
     // conversations remain ordinary project chats.
-    let coordinator = if (coordinator_required || project_ordinary)
+    let coordinator_project = if (coordinator_required || project_ordinary)
         && principal.has_scope("conversations")
         && !conversation_id.starts_with("worker-")
         && parsed.get("laneId").is_none_or(|lane| lane == "main")
@@ -1289,47 +1419,7 @@ pub(super) async fn submit(
         if project.is_none() && coordinator_required {
             return unsupported("This conversation requires its declared execution owner");
         }
-        match project {
-            None => None,
-            Some(project) => match coordinator_turn_scope(routes, owner, project, conversation_id)
-                .await
-            {
-                Ok(Some(scope)) => {
-                    if plan_mode {
-                        return unsupported("Plan Mode requires a managed text Turn");
-                    }
-                    let Some(canonical) = scope["projectPath"].as_str() else {
-                        return unsupported(
-                            "This conversation requires its declared execution owner",
-                        );
-                    };
-                    if !coordinator_workspace_matches(config, canonical, false)
-                        || raw_settings.is_some_and(|settings| {
-                            !coordinator_workspace_matches(settings, canonical, false)
-                        })
-                        || stored_settings.is_some_and(|settings| {
-                            !coordinator_workspace_matches(settings, canonical, true)
-                        })
-                        || metadata.is_some_and(|meta| {
-                            !coordinator_workspace_matches(meta, canonical, true)
-                        })
-                    {
-                        return v4_forbidden(
-                            method,
-                            "Coordinator request exceeds its bound project scope",
-                            path,
-                            request_id,
-                        );
-                    }
-                    Some(scope)
-                }
-                Ok(None) if coordinator_required => {
-                    return unsupported("This conversation requires its declared execution owner")
-                }
-                Ok(None) => None,
-                Err(error) => return project_error_response(method, path, request_id, error),
-            },
-        }
+        project
     } else if coordinator_required {
         return unsupported("This conversation requires its declared execution owner");
     } else {
@@ -1338,14 +1428,60 @@ pub(super) async fn submit(
     let expected_revision = metadata
         .and_then(|meta| meta.get("rev"))
         .and_then(Value::as_u64);
+    let (coordinator_scope_res, references_res) = match coordinator_project {
+        Some(project) => {
+            let (scope_res, refs_res) = tokio::join!(
+                coordinator_turn_scope(routes, owner, project, conversation_id),
+                owned_references(routes, principal, owner, conversation_id, references),
+            );
+            (Some(scope_res), Some(refs_res))
+        }
+        None => (None, None),
+    };
+    let coordinator = match coordinator_scope_res {
+        None => None,
+        Some(Ok(Some(scope))) => {
+            if plan_mode {
+                return unsupported("Plan Mode requires a managed text Turn");
+            }
+            let Some(canonical) = scope["projectPath"].as_str() else {
+                return unsupported("This conversation requires its declared execution owner");
+            };
+            if !coordinator_workspace_matches(config, canonical, false)
+                || raw_settings.is_some_and(|settings| {
+                    !coordinator_workspace_matches(settings, canonical, false)
+                })
+                || stored_settings.is_some_and(|settings| {
+                    !coordinator_workspace_matches(settings, canonical, true)
+                })
+                || metadata
+                    .is_some_and(|meta| !coordinator_workspace_matches(meta, canonical, true))
+            {
+                return v4_forbidden(
+                    method,
+                    "Coordinator request exceeds its bound project scope",
+                    path,
+                    request_id,
+                );
+            }
+            Some(scope)
+        }
+        Some(Ok(None)) if coordinator_required => {
+            return unsupported("This conversation requires its declared execution owner")
+        }
+        Some(Ok(None)) => None,
+        Some(Err(error)) => return project_error_response(method, path, request_id, error),
+    };
     if document.is_some() && expected_revision.is_none() {
         return unavailable();
     }
-    let references =
-        match owned_references(routes, principal, owner, conversation_id, references).await {
-            Ok(references) => references,
-            Err(error) => return error.response(method, path, request_id),
-        };
+    let references = match match references_res {
+        Some(res) => res,
+        None => owned_references(routes, principal, owner, conversation_id, references).await,
+    } {
+        Ok(references) => references,
+        Err(error) => return error.response(method, path, request_id),
+    };
     if text.trim().is_empty()
         && references.as_ref().is_none_or(Vec::is_empty)
         && attachment_ids.is_empty()

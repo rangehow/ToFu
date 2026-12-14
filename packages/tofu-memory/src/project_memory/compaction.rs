@@ -7,15 +7,17 @@
 //! - Owner-lock safe (never overwrites owner-stated rules or cards).
 //! - Secret-redacted (uses `redact_secret_shapes` + fail-closed `secret_findings`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    compute_source_fingerprint, lock_shard_for, normalize_fingerprint_text,
-    normalize_relative_repo_path, ActorClass, ConversationSyncWatermark, CreateMemoryRequest,
-    EvidenceAnchor, MemoryKind, ProjectMemoryError, ProjectMemoryItem, ProjectMemoryStore,
-    ReviewState, TrustClass, UpdateStateRequest, Visibility,
+    apply_rule_mutation_in_memory, apply_state_update_in_memory, compute_source_fingerprint,
+    lock_shard_for, normalize_fingerprint_text, normalize_relative_repo_path, ActorClass,
+    ConversationSyncWatermark, CreateMemoryRequest, EvidenceAnchor, MemoryKind, ProjectMemoryError,
+    ProjectMemoryItem, ProjectMemoryManifest, ProjectMemoryStore, ProjectStateDoc, ReviewState,
+    RuleEntry, TombstoneEntry, TrustClass, UpdateStateRequest, Visibility,
 };
 use crate::redact::redact_all_secrets;
 use crate::storage::now_iso_utc;
@@ -90,7 +92,10 @@ impl CrystallizeReport {
     }
 }
 
-fn strip_injected_project_state_blocks(raw: &str) -> String {
+fn strip_injected_project_state_blocks(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("<project_state") {
+        return Cow::Borrowed(raw);
+    }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find("<project_state") {
@@ -113,7 +118,7 @@ fn strip_injected_project_state_blocks(raw: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 fn sanitize_compaction_text(raw: &str) -> String {
@@ -146,25 +151,6 @@ fn extract_relative_paths(workspace_root: &std::path::Path, touched: &[String]) 
     out
 }
 
-fn is_tombstoned(tombstones: &[super::TombstoneEntry], fp: &str, title_fp: &str) -> bool {
-    tombstones.iter().any(|t| {
-        t.source_fingerprints
-            .iter()
-            .any(|s| s == fp || s == title_fp)
-    })
-}
-
-fn already_exists_by_fp_or_title(
-    items: &[ProjectMemoryItem],
-    fp: &str,
-    normalized_title: &str,
-) -> bool {
-    items.iter().any(|item| {
-        item.source_fingerprint.as_deref() == Some(fp)
-            || normalize_fingerprint_text(&item.title) == normalized_title
-    })
-}
-
 fn concise_title(raw: &str, max_chars: usize) -> String {
     let first = raw
         .lines()
@@ -176,6 +162,162 @@ fn concise_title(raw: &str, max_chars: usize) -> String {
     let flat = first.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = flat.chars().take(max_chars).collect();
     clipped.trim().to_owned()
+}
+
+/// In-memory index maintained across a locked crystallization batch so dedup,
+/// tombstone checks, ID collision avoidance, rule updates, state snapshots, and
+/// manifest/INDEX rebuilds execute once per batch instead of per item.
+struct CrystallizeBatch {
+    items: Vec<ProjectMemoryItem>,
+    existing_ids: HashSet<String>,
+    existing_fps: HashSet<String>,
+    existing_normalized_titles: HashSet<String>,
+    tombstones: Vec<TombstoneEntry>,
+    tombstone_fps: HashSet<String>,
+    state: ProjectStateDoc,
+    rules: Vec<RuleEntry>,
+    items_dirty: bool,
+    state_dirty: bool,
+    rules_dirty: bool,
+}
+
+impl CrystallizeBatch {
+    fn load(store: &ProjectMemoryStore) -> Result<Self, ProjectMemoryError> {
+        let items = store.scan_active_dir_items_unlocked()?;
+        let mut existing_ids = HashSet::with_capacity(items.len());
+        let mut existing_fps = HashSet::with_capacity(items.len());
+        let mut existing_normalized_titles = HashSet::with_capacity(items.len());
+        for item in &items {
+            existing_ids.insert(item.id.clone());
+            if let Some(fp) = &item.source_fingerprint {
+                existing_fps.insert(fp.clone());
+            }
+            existing_normalized_titles.insert(normalize_fingerprint_text(&item.title));
+        }
+
+        let tombstones = store.read_tombstones_unlocked()?;
+        let mut tombstone_fps = HashSet::with_capacity(tombstones.len() * 2);
+        for t in &tombstones {
+            for fp in &t.source_fingerprints {
+                tombstone_fps.insert(fp.clone());
+            }
+        }
+
+        let state = store.read_state_unlocked()?;
+        let rules = store.read_rules_unlocked()?;
+
+        Ok(Self {
+            items,
+            existing_ids,
+            existing_fps,
+            existing_normalized_titles,
+            tombstones,
+            tombstone_fps,
+            state,
+            rules,
+            items_dirty: false,
+            state_dirty: false,
+            rules_dirty: false,
+        })
+    }
+
+    fn is_tombstoned(&self, fp: &str, title_fp: &str) -> bool {
+        self.tombstone_fps.contains(fp) || self.tombstone_fps.contains(title_fp)
+    }
+
+    fn already_exists(&self, fp: &str, normalized_title: &str) -> bool {
+        self.existing_fps.contains(fp) || self.existing_normalized_titles.contains(normalized_title)
+    }
+
+    fn record_created(&mut self, created: ProjectMemoryItem) {
+        self.existing_ids.insert(created.id.clone());
+        if let Some(fp) = &created.source_fingerprint {
+            self.existing_fps.insert(fp.clone());
+        }
+        self.existing_normalized_titles
+            .insert(normalize_fingerprint_text(&created.title));
+        self.items.push(created);
+        self.items_dirty = true;
+    }
+
+    fn flush(
+        &mut self,
+        store: &ProjectMemoryStore,
+        manifest: &mut ProjectMemoryManifest,
+        watermark_changed: bool,
+    ) -> Result<(), ProjectMemoryError> {
+        if self.rules_dirty {
+            store.write_rules_unlocked(&self.rules)?;
+        }
+        if self.state_dirty {
+            store.write_state_unlocked(&self.state)?;
+        }
+        let tree_changed = self.items_dirty || self.state_dirty || self.rules_dirty;
+        if tree_changed || watermark_changed {
+            store.rebuild_index_and_manifest_from_parts_unlocked(
+                manifest,
+                &self.state,
+                &mut self.rules,
+                &mut self.items,
+                &self.tombstones,
+                tree_changed,
+                watermark_changed,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn advance_watermark(
+    manifest: &mut ProjectMemoryManifest,
+    conversation_id: &str,
+    episode_id: Option<u64>,
+    era_id: Option<u64>,
+    rule_board_revision: Option<u64>,
+    force_timestamp: bool,
+) -> bool {
+    if conversation_id.is_empty() {
+        return false;
+    }
+    let existed = manifest.synced_conversations.contains_key(conversation_id);
+    let entry = manifest
+        .synced_conversations
+        .entry(conversation_id.to_owned())
+        .or_insert_with(|| ConversationSyncWatermark {
+            conversation_id: conversation_id.to_owned(),
+            last_episode_id: 0,
+            last_era_id: 0,
+            last_rule_board_revision: 0,
+            synced_at: now_iso_utc(),
+        });
+    let mut changed = !existed && force_timestamp;
+    if let Some(ep) = episode_id {
+        if ep > entry.last_episode_id {
+            entry.last_episode_id = ep;
+            changed = true;
+        }
+    }
+    if let Some(era) = era_id {
+        if era > entry.last_era_id {
+            entry.last_era_id = era;
+            changed = true;
+        }
+    }
+    if let Some(rev) = rule_board_revision {
+        if rev > entry.last_rule_board_revision {
+            entry.last_rule_board_revision = rev;
+            changed = true;
+        }
+    }
+    if changed || force_timestamp {
+        entry.synced_at = now_iso_utc();
+        true
+    } else {
+        if !existed {
+            manifest.synced_conversations.remove(conversation_id);
+        }
+        false
+    }
 }
 
 impl ProjectMemoryStore {
@@ -198,10 +340,27 @@ impl ProjectMemoryStore {
         &self,
         input: &EpisodeCrystallizeInput,
     ) -> Result<CrystallizeReport, ProjectMemoryError> {
-        self.ensure_initialized_locked(None)?;
+        let mut manifest = self.ensure_initialized_locked(None)?;
+        let mut batch = CrystallizeBatch::load(self)?;
+        let report = self.crystallize_episode_into_batch(input, &mut batch)?;
+        let wm_changed = advance_watermark(
+            &mut manifest,
+            &input.conversation_id,
+            Some(input.episode_id),
+            None,
+            None,
+            false,
+        );
+        batch.flush(self, &mut manifest, wm_changed)?;
+        Ok(report)
+    }
+
+    fn crystallize_episode_into_batch(
+        &self,
+        input: &EpisodeCrystallizeInput,
+        batch: &mut CrystallizeBatch,
+    ) -> Result<CrystallizeReport, ProjectMemoryError> {
         let mut report = CrystallizeReport::default();
-        let mut existing = self.scan_active_dir_items_unlocked()?;
-        let tombstones = self.read_tombstones_unlocked()?;
         let related_paths =
             extract_relative_paths(&self.workspace_root, &input.touched_files_and_symbols);
 
@@ -245,11 +404,12 @@ impl ProjectMemoryStore {
             }
             let fp = compute_source_fingerprint("episode_decision", &clean_dec);
             let title_fp = compute_source_fingerprint("title", &title);
-            if is_tombstoned(&tombstones, &fp, &title_fp) {
+            if batch.is_tombstoned(&fp, &title_fp) {
                 report.skipped_tombstoned += 1;
                 continue;
             }
-            if already_exists_by_fp_or_title(&existing, &fp, &normalize_fingerprint_text(&title)) {
+            let normalized_title = normalize_fingerprint_text(&title);
+            if batch.already_exists(&fp, &normalized_title) {
                 report.skipped_duplicate += 1;
                 continue;
             }
@@ -274,26 +434,30 @@ impl ProjectMemoryStore {
                 note: Some("Auto-distilled from online episode compaction".to_owned()),
             }];
 
-            match self.create_item_locked(CreateMemoryRequest {
-                id: None,
-                kind: MemoryKind::Decision,
-                title,
-                summary: Some(concise_title(&clean_dec, 180)),
-                body,
-                tags: tags.clone(),
-                related_paths: related_paths.clone(),
-                evidence,
-                trust: Some(TrustClass::Inferred),
-                review_state: Some(ReviewState::Pending),
-                visibility: Some(Visibility::RepoShared),
-                supersedes_id: None,
-                source_fingerprint: Some(fp),
-                author_agent: Some("tofu-online-compaction".to_owned()),
-                actor: ActorClass::Compaction,
-            }) {
+            match self.create_item_no_rebuild_locked(
+                CreateMemoryRequest {
+                    id: None,
+                    kind: MemoryKind::Decision,
+                    title,
+                    summary: Some(concise_title(&clean_dec, 180)),
+                    body,
+                    tags: tags.clone(),
+                    related_paths: related_paths.clone(),
+                    evidence,
+                    trust: Some(TrustClass::Inferred),
+                    review_state: Some(ReviewState::Pending),
+                    visibility: Some(Visibility::RepoShared),
+                    supersedes_id: None,
+                    source_fingerprint: Some(fp),
+                    author_agent: Some("tofu-online-compaction".to_owned()),
+                    actor: ActorClass::Compaction,
+                },
+                &mut batch.existing_ids,
+                &mut batch.tombstones,
+            ) {
                 Ok(created) => {
                     report.created_ids.push(created.id.clone());
-                    existing.push(created);
+                    batch.record_created(created);
                 }
                 Err(ProjectMemoryError::SecretRefused(_)) => {
                     report.skipped_secret += 1;
@@ -308,7 +472,7 @@ impl ProjectMemoryStore {
             }
         }
 
-        // Update STATE.md's compaction_snapshot without clobbering human/lead Objective or Active Focus.
+        // Update STATE.md's compaction_snapshot in-memory without clobbering human/lead Objective or Active Focus.
         let mut snapshot_parts = Vec::new();
         if !narrative_clean.is_empty() {
             snapshot_parts.push(format!(
@@ -330,41 +494,24 @@ impl ProjectMemoryStore {
         }
         if !snapshot_parts.is_empty() {
             let new_snap = snapshot_parts.join("\n");
-            let current_state = self.read_state_unlocked()?;
-            if current_state.compaction_snapshot != new_snap {
-                match self.update_state_locked(
+            if batch.state.compaction_snapshot != new_snap {
+                match apply_state_update_in_memory(
+                    &mut batch.state,
                     UpdateStateRequest {
                         compaction_snapshot: Some(new_snap),
                         ..Default::default()
                     },
                     ActorClass::Compaction,
                 ) {
-                    Ok(_) => report.state_updated = true,
+                    Ok(()) => {
+                        batch.state_dirty = true;
+                        report.state_updated = true;
+                    }
                     Err(ProjectMemoryError::SecretRefused(_)) => {
                         report.skipped_secret += 1;
                     }
                     Err(err) => return Err(err),
                 }
-            }
-        }
-
-        // Advance conversation watermark monotonically.
-        if !input.conversation_id.is_empty() {
-            let mut manifest = self.ensure_initialized_locked(None)?;
-            let entry = manifest
-                .synced_conversations
-                .entry(input.conversation_id.clone())
-                .or_insert_with(|| ConversationSyncWatermark {
-                    conversation_id: input.conversation_id.clone(),
-                    last_episode_id: 0,
-                    last_era_id: 0,
-                    last_rule_board_revision: 0,
-                    synced_at: now_iso_utc(),
-                });
-            if input.episode_id > entry.last_episode_id {
-                entry.last_episode_id = input.episode_id;
-                entry.synced_at = now_iso_utc();
-                self.write_manifest_unlocked(&manifest)?;
             }
         }
 
@@ -386,8 +533,7 @@ impl ProjectMemoryStore {
         &self,
         input: &EraCrystallizeInput,
     ) -> Result<CrystallizeReport, ProjectMemoryError> {
-        self.ensure_initialized_locked(None)?;
-        let mut report = CrystallizeReport::default();
+        let mut manifest = self.ensure_initialized_locked(None)?;
         let summary_clean = sanitize_compaction_text(&input.macro_summary);
         let milestones_clean: Vec<String> = input
             .global_milestones
@@ -396,11 +542,53 @@ impl ProjectMemoryStore {
             .filter(|m| !m.is_empty())
             .collect();
         if summary_clean.is_empty() && milestones_clean.is_empty() {
-            return Ok(report);
+            return Ok(CrystallizeReport::default());
+        }
+        let mut batch = CrystallizeBatch::load(self)?;
+        let (report, should_advance_wm) = self.crystallize_era_into_batch(
+            input,
+            &mut batch,
+            Some((summary_clean, milestones_clean)),
+        )?;
+        let wm_changed = if should_advance_wm {
+            advance_watermark(
+                &mut manifest,
+                &input.conversation_id,
+                None,
+                Some(input.era_id),
+                None,
+                false,
+            )
+        } else {
+            false
+        };
+        batch.flush(self, &mut manifest, wm_changed)?;
+        Ok(report)
+    }
+
+    fn crystallize_era_into_batch(
+        &self,
+        input: &EraCrystallizeInput,
+        batch: &mut CrystallizeBatch,
+        precleaned: Option<(String, Vec<String>)>,
+    ) -> Result<(CrystallizeReport, bool), ProjectMemoryError> {
+        let mut report = CrystallizeReport::default();
+        let (summary_clean, milestones_clean) = match precleaned {
+            Some(pair) => pair,
+            None => (
+                sanitize_compaction_text(&input.macro_summary),
+                input
+                    .global_milestones
+                    .iter()
+                    .map(|m| sanitize_compaction_text(m))
+                    .filter(|m| !m.is_empty())
+                    .collect(),
+            ),
+        };
+        if summary_clean.is_empty() && milestones_clean.is_empty() {
+            return Ok((report, false));
         }
 
-        let existing = self.scan_active_dir_items_unlocked()?;
-        let tombstones = self.read_tombstones_unlocked()?;
         let fp_source = format!(
             "{}:{}:{}..={}:{}",
             input.conversation_id,
@@ -416,13 +604,13 @@ impl ProjectMemoryStore {
         );
         let title_fp = compute_source_fingerprint("title", &title);
 
-        if is_tombstoned(&tombstones, &fp, &title_fp) {
+        if batch.is_tombstoned(&fp, &title_fp) {
             report.skipped_tombstoned += 1;
-            return Ok(report);
+            return Ok((report, false));
         }
-        if already_exists_by_fp_or_title(&existing, &fp, &normalize_fingerprint_text(&title)) {
+        if batch.already_exists(&fp, &normalize_fingerprint_text(&title)) {
             report.skipped_duplicate += 1;
-            return Ok(report);
+            return Ok((report, false));
         }
 
         let mut body = String::new();
@@ -481,50 +669,38 @@ impl ProjectMemoryStore {
             )),
         }];
 
-        match self.create_item_locked(CreateMemoryRequest {
-            id: Some(id),
-            kind: MemoryKind::Digest,
-            title,
-            summary: Some(concise_title(&summary_clean, 180)),
-            body,
-            tags,
-            related_paths: Vec::new(),
-            evidence,
-            trust: Some(TrustClass::Inferred),
-            review_state: Some(ReviewState::Pending),
-            visibility: Some(Visibility::RepoShared),
-            supersedes_id: None,
-            source_fingerprint: Some(fp),
-            author_agent: Some("tofu-online-compaction".to_owned()),
-            actor: ActorClass::Compaction,
-        }) {
-            Ok(created) => report.created_ids.push(created.id),
+        match self.create_item_no_rebuild_locked(
+            CreateMemoryRequest {
+                id: Some(id),
+                kind: MemoryKind::Digest,
+                title,
+                summary: Some(concise_title(&summary_clean, 180)),
+                body,
+                tags,
+                related_paths: Vec::new(),
+                evidence,
+                trust: Some(TrustClass::Inferred),
+                review_state: Some(ReviewState::Pending),
+                visibility: Some(Visibility::RepoShared),
+                supersedes_id: None,
+                source_fingerprint: Some(fp),
+                author_agent: Some("tofu-online-compaction".to_owned()),
+                actor: ActorClass::Compaction,
+            },
+            &mut batch.existing_ids,
+            &mut batch.tombstones,
+        ) {
+            Ok(created) => {
+                report.created_ids.push(created.id.clone());
+                batch.record_created(created);
+            }
             Err(ProjectMemoryError::SecretRefused(_)) => report.skipped_secret += 1,
             Err(ProjectMemoryError::ForbiddenOwnerLocked(_)) => report.skipped_tombstoned += 1,
             Err(ProjectMemoryError::Conflict(_)) => report.skipped_duplicate += 1,
             Err(err) => return Err(err),
         }
 
-        if !input.conversation_id.is_empty() {
-            let mut manifest = self.ensure_initialized_locked(None)?;
-            let entry = manifest
-                .synced_conversations
-                .entry(input.conversation_id.clone())
-                .or_insert_with(|| ConversationSyncWatermark {
-                    conversation_id: input.conversation_id.clone(),
-                    last_episode_id: 0,
-                    last_era_id: 0,
-                    last_rule_board_revision: 0,
-                    synced_at: now_iso_utc(),
-                });
-            if input.era_id > entry.last_era_id {
-                entry.last_era_id = input.era_id;
-                entry.synced_at = now_iso_utc();
-                self.write_manifest_unlocked(&manifest)?;
-            }
-        }
-
-        Ok(report)
+        Ok((report, true))
     }
 
     /// Backfill an already-running online Coordinator's existing `RuleBoard`, sealed `EpisodeBlock`s,
@@ -538,19 +714,39 @@ impl ProjectMemoryStore {
             .unwrap_or_else(|p| p.into_inner());
         let mut total = CrystallizeReport::default();
 
-        // 1. Sync RuleBoard entries into RULES.md (respecting owner locks).
+        let has_work = !snapshot.rule_board.is_empty()
+            || !snapshot.episodes.is_empty()
+            || !snapshot.eras.is_empty()
+            || !snapshot.conversation_id.is_empty();
+        if !has_work {
+            return Ok(total);
+        }
+
+        let mut manifest = self.ensure_initialized_locked(None)?;
+        let mut batch = CrystallizeBatch::load(self)?;
+        let mut watermark_changed = false;
+
+        // 1. Batch all RuleBoard updates in-memory (single RULES.md write on flush).
+        let conv_opt =
+            (!snapshot.conversation_id.is_empty()).then_some(snapshot.conversation_id.as_str());
         for (key, val) in &snapshot.rule_board {
             let clean_val = sanitize_compaction_text(val);
             if clean_val.is_empty() {
                 continue;
             }
-            match self.mutate_rule_locked(
+            match apply_rule_mutation_in_memory(
+                &mut batch.rules,
                 key,
                 Some(&clean_val),
                 ActorClass::Compaction,
-                (!snapshot.conversation_id.is_empty()).then_some(snapshot.conversation_id.as_str()),
+                conv_opt,
             ) {
-                Ok(_) => total.rules_synced += 1,
+                Ok(changed) => {
+                    if changed {
+                        batch.rules_dirty = true;
+                    }
+                    total.rules_synced += 1;
+                }
                 Err(ProjectMemoryError::ForbiddenOwnerLocked(_)) => {
                     total.rules_skipped_locked += 1;
                 }
@@ -562,46 +758,60 @@ impl ProjectMemoryStore {
             }
         }
 
-        // 2. Crystallize episodes in ascending order.
-        let mut episodes = snapshot.episodes.clone();
-        episodes.sort_by_key(|e| e.episode_id);
-        for ep in &episodes {
-            let r = self.crystallize_episode_locked(ep)?;
+        // 2. Crystallize episodes in ascending order without per-episode rebuilds or STATE.md writes.
+        let mut episode_refs: Vec<&EpisodeCrystallizeInput> = snapshot.episodes.iter().collect();
+        episode_refs.sort_by_key(|e| e.episode_id);
+        for ep in &episode_refs {
+            let r = self.crystallize_episode_into_batch(ep, &mut batch)?;
             total.merge(r);
+            if !ep.conversation_id.is_empty() && ep.conversation_id != snapshot.conversation_id {
+                watermark_changed |= advance_watermark(
+                    &mut manifest,
+                    &ep.conversation_id,
+                    Some(ep.episode_id),
+                    None,
+                    None,
+                    false,
+                );
+            }
         }
 
-        // 3. Crystallize eras in ascending order.
-        let mut eras = snapshot.eras.clone();
-        eras.sort_by_key(|e| e.era_id);
-        for era in &eras {
-            let r = self.crystallize_era_locked(era)?;
+        // 3. Crystallize eras in ascending order without per-era rebuilds.
+        let mut era_refs: Vec<&EraCrystallizeInput> = snapshot.eras.iter().collect();
+        era_refs.sort_by_key(|e| e.era_id);
+        for era in &era_refs {
+            let (r, should_wm) = self.crystallize_era_into_batch(era, &mut batch, None)?;
             total.merge(r);
+            if should_wm
+                && !era.conversation_id.is_empty()
+                && era.conversation_id != snapshot.conversation_id
+            {
+                watermark_changed |= advance_watermark(
+                    &mut manifest,
+                    &era.conversation_id,
+                    None,
+                    Some(era.era_id),
+                    None,
+                    false,
+                );
+            }
         }
 
-        // 4. Record conversation watermark.
+        // 4. Record conversation watermark and flush RULES.md, STATE.md, INDEX.md, and manifest.json once.
         if !snapshot.conversation_id.is_empty() {
-            let mut manifest = self.ensure_initialized_locked(None)?;
-            let max_ep = episodes.iter().map(|e| e.episode_id).max().unwrap_or(0);
-            let max_era = eras.iter().map(|e| e.era_id).max().unwrap_or(0);
-            let entry = manifest
-                .synced_conversations
-                .entry(snapshot.conversation_id.clone())
-                .or_insert_with(|| ConversationSyncWatermark {
-                    conversation_id: snapshot.conversation_id.clone(),
-                    last_episode_id: 0,
-                    last_era_id: 0,
-                    last_rule_board_revision: 0,
-                    synced_at: now_iso_utc(),
-                });
-            entry.last_episode_id = entry.last_episode_id.max(max_ep);
-            entry.last_era_id = entry.last_era_id.max(max_era);
-            entry.last_rule_board_revision = entry
-                .last_rule_board_revision
-                .max(snapshot.rule_board_revision);
-            entry.synced_at = now_iso_utc();
-            self.write_manifest_unlocked(&manifest)?;
+            let max_ep = episode_refs.iter().map(|e| e.episode_id).max().unwrap_or(0);
+            let max_era = era_refs.iter().map(|e| e.era_id).max().unwrap_or(0);
+            watermark_changed |= advance_watermark(
+                &mut manifest,
+                &snapshot.conversation_id,
+                Some(max_ep),
+                Some(max_era),
+                Some(snapshot.rule_board_revision),
+                true,
+            );
         }
 
+        batch.flush(self, &mut manifest, watermark_changed)?;
         Ok(total)
     }
 }
@@ -770,5 +980,145 @@ mod tests {
         let multiple =
             "<project_state>first</project_state> Keep me <project_state>second</project_state>!";
         assert_eq!(sanitize_compaction_text(multiple), "Keep me !");
+    }
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_crystallize_archive_snapshot() {
+        use super::super::{render_memory_card_markdown, MemoryStatus, PROJECT_MEMORY_SCHEMA};
+        use std::time::Instant;
+
+        let ws = temp_workspace("bench-archive");
+        let store = ProjectMemoryStore::new(&ws);
+        store.ensure_initialized().unwrap();
+
+        // Pre-populate 200 existing cards directly on disk to measure archive backfill against a realistic store.
+        let now = now_iso_utc();
+        for i in 0..200usize {
+            let kind = match i % 4 {
+                0 => MemoryKind::Decision,
+                1 => MemoryKind::Lesson,
+                2 => MemoryKind::Context,
+                _ => MemoryKind::Digest,
+            };
+            let id = format!("{}-seed-{i:04}", kind.id_prefix());
+            let item = ProjectMemoryItem {
+                schema: PROJECT_MEMORY_SCHEMA.to_owned(),
+                id: id.clone(),
+                kind,
+                title: format!("Seeded architecture decision number {i}"),
+                summary: format!("Summary for seeded memory item {i} in the project store"),
+                status: MemoryStatus::Active,
+                status_reason: None,
+                trust: TrustClass::Verified,
+                review_state: ReviewState::Confirmed,
+                visibility: Visibility::RepoShared,
+                revision: 1,
+                owner_locked: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                valid_from: Some(now.clone()),
+                invalidated_at: None,
+                superseded_by: None,
+                tags: vec!["seed".into(), format!("group-{}", i % 10)],
+                related_paths: Vec::new(),
+                evidence: Vec::new(),
+                source_fingerprint: Some(compute_source_fingerprint("seed", &format!("seed-{i}"))),
+                recurrence_count: 1,
+                author_agent: "bench".into(),
+                updated_by: ActorClass::Coordinator,
+                body: format!(
+                    "## Seeded Body {i}\nThis card describes invariant {i} for the repository memory store.\n"
+                ),
+            };
+            let path = ws
+                .join(".tofu/memory")
+                .join(kind.subdir())
+                .join(format!("{id}.md"));
+            fs::write(path, render_memory_card_markdown(&item)).unwrap();
+        }
+        store.rebuild_index().unwrap();
+
+        let mut rule_board = BTreeMap::new();
+        for r in 0..10usize {
+            rule_board.insert(
+                format!("rule_key_{r:02}"),
+                format!("Standing project invariant number {r} verified by benchmark."),
+            );
+        }
+        let mut episodes = Vec::with_capacity(40);
+        for ep in 1..=40u64 {
+            episodes.push(EpisodeCrystallizeInput {
+                conversation_id: "conv_bench_01".into(),
+                episode_id: ep,
+                covered_seq_range: [ep * 10, ep * 10 + 9],
+                objective_narrative: format!(
+                    "Completed engineering milestone episode #{ep} cleanly."
+                ),
+                pinned_decisions: (0..3)
+                    .map(|d| {
+                        format!(
+                            "Adopt deterministic architecture choice {ep}-{d} for subsystem {}",
+                            (ep + d) % 7
+                        )
+                    })
+                    .collect(),
+                rejected_alternatives: vec![format!("Legacy fallback path for episode {ep}")],
+                touched_files_and_symbols: Vec::new(),
+                unresolved_threads: vec![format!("Follow up verification for episode {ep}")],
+                anchor_terms: vec!["perf".into(), format!("ep{ep}")],
+            });
+        }
+        let eras = vec![
+            EraCrystallizeInput {
+                conversation_id: "conv_bench_01".into(),
+                era_id: 1,
+                covered_episode_range: [1, 20],
+                covered_seq_range: [10, 209],
+                macro_summary: "First era rollup covering episodes 1 through 20.".into(),
+                global_milestones: vec!["Milestone A".into(), "Milestone B".into()],
+                anchor_terms: vec!["era1".into()],
+            },
+            EraCrystallizeInput {
+                conversation_id: "conv_bench_01".into(),
+                era_id: 2,
+                covered_episode_range: [21, 40],
+                covered_seq_range: [210, 409],
+                macro_summary: "Second era rollup covering episodes 21 through 40.".into(),
+                global_milestones: vec!["Milestone C".into()],
+                anchor_terms: vec!["era2".into()],
+            },
+        ];
+
+        let snapshot = ArchiveSnapshotInput {
+            conversation_id: "conv_bench_01".into(),
+            episodes,
+            eras,
+            rule_board,
+            rule_board_revision: 12,
+        };
+
+        let start = Instant::now();
+        let report = store.crystallize_archive_snapshot(&snapshot).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(report.rules_synced, 10);
+        assert_eq!(report.created_ids.len(), 122);
+        assert!(report.state_updated);
+        let manifest = store.read_manifest().unwrap().unwrap();
+        let wm = manifest.synced_conversations.get("conv_bench_01").unwrap();
+        assert_eq!(wm.last_episode_id, 40);
+        assert_eq!(wm.last_era_id, 2);
+        assert_eq!(wm.last_rule_board_revision, 12);
+        let live_digest = store.compute_live_digest().unwrap();
+        assert_eq!(manifest.content_digest, live_digest);
+
+        eprintln!(
+            "[BENCH] tofu-memory::crystallize_archive_snapshot (40ep x 3dec + 2eras + 10rules into 200 cards): {:.2} ms (created={}, rules={})",
+            elapsed_ms,
+            report.created_ids.len(),
+            report.rules_synced
+        );
+        fs::remove_dir_all(&ws).unwrap();
     }
 }

@@ -46,3 +46,4 @@ pub use redaction::{
     CredentialFiles, CredentialRedactor, KnownCredentialRedactor, OwnerCredentialSource,
     VaultReadError,
 };
+pub use semantics::{SqlDialectFamily, StorageCapabilities};

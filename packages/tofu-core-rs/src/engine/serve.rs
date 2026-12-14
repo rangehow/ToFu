@@ -84,7 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tofu_storage_client::{Cancellation, StorageBackend, StorageV2Client};
+use tofu_storage_client::{Cancellation, StorageBackend, StorageCapabilities, StorageV2Client};
 
 mod adapters;
 mod bootstrap_turn;
@@ -894,89 +894,27 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
-    let storage_health = if matches!(
-        authority.backend,
-        StorageBackend::TofuDb | StorageBackend::Sqlite
-    ) {
+    let storage_caps = authority.backend.capabilities();
+    let storage_health = if storage_caps.supports_health_probe {
         authority.client.health(None)
     } else {
         Value::Null
     };
-    let can_execute_roles = authority.backend == StorageBackend::TofuDb
-        || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
-    let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
-    let trading_replay = if authority.backend == StorageBackend::TofuDb
-        || storage_health["ownerScopedWorkerClaims"] == 1
-    {
+    let research_harvest_available =
+        storage_caps.has_owner_scoped_capability(&storage_health, "ownerScopedWorkerClaims");
+    let native_swarm = storage_caps.has_owner_scoped_capability(
+        &storage_health,
+        tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY,
+    );
+    let automation_execution =
+        storage_caps.has_owner_scoped_capability(&storage_health, automation::CAPABILITY);
+    let trading_replay = if research_harvest_available {
         trading_replay::Runner::discover(&config.storage_config)
     } else {
         None
     };
-    if trading_replay.is_some() {
-        kinds.push(tofu_storage_client::trading_replay_job::kind());
-    }
-    let native_swarm = authority.backend == StorageBackend::TofuDb
-        || (authority.backend == StorageBackend::Sqlite
-            && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);
-    if native_swarm {
-        kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
-    }
-    let automation_execution =
-        authority.backend == StorageBackend::TofuDb || storage_health[automation::CAPABILITY] == 1;
-    if automation_execution {
-        kinds.extend([
-            automation::CLOCK_KIND,
-            automation::EVENT_KIND,
-            automation::RUN_KIND,
-        ]);
-    }
-    let research_harvest_available = authority.backend == StorageBackend::TofuDb
-        || storage_health["ownerScopedWorkerClaims"] == 1;
-    if research_harvest_available {
-        kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
-        kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
-        kinds.push(tofu_contracts::research_survey_map::JOB_KIND);
-        kinds.push(tofu_contracts::research_survey_map::MAP_BATCH_JOB);
-        kinds.push(tofu_contracts::research_survey_map::REDUCE_JOB);
-        kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
-        kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
-        kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
-        kinds.push(tofu_contracts::research_discovery_birth::SEARCH_JOB);
-        kinds.push(tofu_contracts::research_document::JOB_KIND);
-        kinds.push(tofu_contracts::research_ideate::JOB_KIND);
-    }
-    if authority.backend == StorageBackend::TofuDb
-        || storage_health["ownerScopedProjectIntegration"] == 1
-    {
-        kinds.push(tofu_contracts::integration_execution::JOB_KIND);
-    }
-    if authority.backend == StorageBackend::TofuDb
-        || storage_health["ownerScopedAssignmentPublication"] == 1
-    {
-        kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
-    }
-    if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
-        kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
-    }
-    if storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1 {
-        kinds.push(tofu_contracts::coordinator_deadline::JOB_KIND);
-    }
-    if can_execute_roles {
-        kinds.push(orchestration_text_role::KIND);
-    }
-    if can_execute_chains {
-        kinds.push(orchestration_text_role::CHAIN_KIND);
-        if storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
-            kinds.push(orchestration_text_role::FIRST_EDGE_KIND);
-        }
-        if storage_health["ownerScopedOrchestrationChecklistRole"] == 1 {
-            kinds.push(orchestration_text_role::CHECKLIST_KIND);
-        }
-        if storage_health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1 {
-            kinds.push(orchestration_text_role::FIRST_EDGE_CHECKLIST_KIND);
-        }
-    }
+    let kinds =
+        advertised_durable_job_kinds(storage_caps, &storage_health, trading_replay.is_some());
     let kinds = kinds.as_slice();
     handler.bind_durable_job_kinds(kinds);
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
@@ -1980,6 +1918,83 @@ pub fn load_turn_history_messages(
     load_initial_messages(client, owner_user_id, conversation_id, &turn, config)
 }
 
+/// Derive the durable worker job kinds advertised by `tofu-engine serve` from
+/// declarative [`StorageCapabilities`] and the authority's probed `health()`
+/// payload — uniform across TofuDB, SQLite, and PostgreSQL.
+fn advertised_durable_job_kinds(
+    storage_caps: StorageCapabilities,
+    storage_health: &Value,
+    trading_replay_available: bool,
+) -> Vec<&'static str> {
+    let can_execute_roles = storage_caps
+        .has_owner_scoped_capability(storage_health, "ownerScopedOrchestrationRoleExecution");
+    let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
+    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
+    if trading_replay_available {
+        kinds.push(tofu_storage_client::trading_replay_job::kind());
+    }
+    let native_swarm = storage_caps.has_owner_scoped_capability(
+        storage_health,
+        tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY,
+    );
+    if native_swarm {
+        kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
+    }
+    let automation_execution =
+        storage_caps.has_owner_scoped_capability(storage_health, automation::CAPABILITY);
+    if automation_execution {
+        kinds.extend([
+            automation::CLOCK_KIND,
+            automation::EVENT_KIND,
+            automation::RUN_KIND,
+        ]);
+    }
+    let research_harvest_available =
+        storage_caps.has_owner_scoped_capability(storage_health, "ownerScopedWorkerClaims");
+    if research_harvest_available {
+        kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
+        kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
+        kinds.push(tofu_contracts::research_survey_map::JOB_KIND);
+        kinds.push(tofu_contracts::research_survey_map::MAP_BATCH_JOB);
+        kinds.push(tofu_contracts::research_survey_map::REDUCE_JOB);
+        kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
+        kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
+        kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
+        kinds.push(tofu_contracts::research_discovery_birth::SEARCH_JOB);
+        kinds.push(tofu_contracts::research_document::JOB_KIND);
+        kinds.push(tofu_contracts::research_ideate::JOB_KIND);
+    }
+    if storage_caps.has_owner_scoped_capability(storage_health, "ownerScopedProjectIntegration") {
+        kinds.push(tofu_contracts::integration_execution::JOB_KIND);
+    }
+    if storage_caps.has_owner_scoped_capability(storage_health, "ownerScopedAssignmentPublication")
+    {
+        kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
+    }
+    if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
+        kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
+    }
+    if storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1 {
+        kinds.push(tofu_contracts::coordinator_deadline::JOB_KIND);
+    }
+    if can_execute_roles {
+        kinds.push(orchestration_text_role::KIND);
+    }
+    if can_execute_chains {
+        kinds.push(orchestration_text_role::CHAIN_KIND);
+        if storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
+            kinds.push(orchestration_text_role::FIRST_EDGE_KIND);
+        }
+        if storage_health["ownerScopedOrchestrationChecklistRole"] == 1 {
+            kinds.push(orchestration_text_role::CHECKLIST_KIND);
+        }
+        if storage_health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1 {
+            kinds.push(orchestration_text_role::FIRST_EDGE_CHECKLIST_KIND);
+        }
+    }
+    kinds
+}
+
 #[cfg(test)]
 mod restart_guard_tests {
     use super::*;
@@ -2721,5 +2736,45 @@ mod restart_guard_tests {
         watch_wake.wake();
         assert!(next.is_cancelled());
         watch_wake.end_watch();
+    }
+
+    #[test]
+    fn postgres_storage_capabilities_advertise_same_durable_job_kinds_as_sqlite() {
+        use tofu_storage_client::StorageBackend;
+
+        let pg_caps = StorageBackend::Postgres.capabilities();
+        let sqlite_caps = StorageBackend::Sqlite.capabilities();
+        assert!(pg_caps.supports_health_probe);
+        assert!(pg_caps.supports_native_execution);
+
+        let full_health = json!({
+            "ready": true,
+            "ownerScopedWorkerClaims": 1,
+            "ownerScopedProjectIntegration": 1,
+            "ownerScopedAssignmentPublication": 1,
+            "ownerScopedOrchestrationRoleExecution": 1,
+            "ownerScopedOrchestrationRoleChain": 1,
+            "ownerScopedOrchestrationFirstEdgeBranch": 1,
+            "ownerScopedOrchestrationChecklistRole": 1,
+            "ownerScopedOrchestrationFirstEdgeChecklist": 1,
+            tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY: 1,
+            automation::CAPABILITY: 1,
+            tofu_contracts::router_report_notice::CAPABILITY: 1,
+            tofu_contracts::coordinator_deadline::CAPABILITY: 1,
+        });
+
+        let pg_kinds = advertised_durable_job_kinds(pg_caps, &full_health, true);
+        let sqlite_kinds = advertised_durable_job_kinds(sqlite_caps, &full_health, true);
+        assert_eq!(pg_kinds, sqlite_kinds);
+        assert!(pg_kinds.contains(&orchestration_text_role::KIND));
+        assert!(pg_kinds.contains(&orchestration_text_role::CHAIN_KIND));
+        assert!(pg_kinds.contains(&tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND));
+        assert!(pg_kinds.contains(&automation::RUN_KIND));
+        assert!(pg_kinds.contains(&tofu_contracts::integration_execution::JOB_KIND));
+        assert!(pg_kinds.contains(&tofu_contracts::assignment_publication::JOB_KIND));
+
+        // Read-only / missing health capabilities still fail closed on Postgres.
+        let minimal = advertised_durable_job_kinds(pg_caps, &json!({"ready": true}), false);
+        assert_eq!(minimal, vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND]);
     }
 }

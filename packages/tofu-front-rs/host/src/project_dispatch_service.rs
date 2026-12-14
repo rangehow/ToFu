@@ -18,18 +18,22 @@
 //! - One authority per fact: `task_nodes`/`decisions`/`decision_memos`/
 //!   `scoped_directives` documents are the durable records; the project head
 //!   carries only the active DAG pointer (`dagPump`).
-//! - The head CAS is the only serialization point; there is no distributed
-//!   lock and no second store.
-//! - Retry bound is the contract constant [`MAX_HEAD_CAS_RETRIES`]; timestamps
-//!   are caller-supplied (`now_ms` may be overridden for replay, defaulting to
-//!   the host clock at the HTTP boundary only).
+//! - In-process concurrent transitions on the same `(owner, project)` serialize
+//!   and coalesce through a cooperative per-project coordinator so parallel DAG
+//!   worker completions combine into atomic head commits with zero in-process
+//!   CAS conflicts. Cross-process conflicts refresh without arbitrary backoff
+//!   whenever the remote head advances; [`MAX_HEAD_CAS_RETRIES`] bounds only
+//!   consecutive stalled (no-progress) cross-process conflicts.
+//! - Timestamps are caller-supplied (`now_ms` may be overridden for replay,
+//!   defaulting to the host clock at the HTTP boundary only).
 
 mod runtime;
 pub(crate) use runtime::{admit_dag, verify_dag_node};
 pub use runtime::{settle_dag_worker, WorkerCompletion};
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -58,7 +62,10 @@ use crate::routes::{
     local_now, now_millis, query_param, sha256_hex, NativeRoutes, RouteStorageError,
 };
 
-/// Maximum head-CAS publication attempts for one logical transition.
+/// Maximum consecutive stalled (no-progress) cross-process head-CAS conflicts
+/// before aborting a non-convergent commit. In-process concurrent mutations
+/// serialize and coalesce with zero CAS conflicts, and genuine cross-process
+/// head progress never counts toward this bound.
 pub const MAX_HEAD_CAS_RETRIES: usize = 8;
 /// Background liveness Tick for stale-card retirement and stalled workers.
 pub const DISPATCH_SWEEP_TICK: Duration = Duration::from_secs(15);
@@ -80,7 +87,7 @@ const RECENT_DIRECTIVE_ROWS: usize = PAGE_ROWS;
 
 // ── Error surface ──────────────────────────────────────────────────────────
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum DispatchError {
     Invalid(String),
     NotFound(String),
@@ -887,8 +894,23 @@ pub(crate) async fn change_project_lifecycle(
         "conversationId": source.conversation, "turnId": source.turn, "evidenceDagRevision": source.evidence_revision,
     })).unwrap_or(json!("owner"));
     let event_input = json!({"fromRevision": expected_revision, "target": action.target(), "reason": reason, "actor": actor});
-    for _ in 0..MAX_HEAD_CAS_RETRIES {
+    let _turn = enter_exclusive(project_queue_key(routes, user_id, project_path)).await;
+    let mut stalled_conflicts = 0usize;
+    let mut last_conflict_head_rev: Option<i64> = None;
+    loop {
         let snapshot = load_snapshot(routes, user_id, project_path).await?;
+        if let Some(prev_rev) = last_conflict_head_rev.take() {
+            if snapshot.head_revision > prev_rev {
+                stalled_conflicts = 0;
+            } else {
+                stalled_conflicts += 1;
+                if stalled_conflicts >= MAX_HEAD_CAS_RETRIES {
+                    return Err(DispatchError::Conflict(
+                        "A concurrent project update prevented the follow-up change".into(),
+                    ));
+                }
+            }
+        }
         if let Some((_version, event)) =
             read_document(routes, user_id, project_path, "lifecycle_events", &event_id).await?
         {
@@ -976,13 +998,13 @@ pub(crate) async fn change_project_lifecycle(
             .await
         {
             Ok(_) => return lifecycle_projection(routes, user_id, project_path, &next).await,
-            Err(error) if error.code == "database_conflict" => continue,
+            Err(error) if error.code == "database_conflict" => {
+                last_conflict_head_rev = Some(next.head_revision);
+                continue;
+            }
             Err(error) => return Err(error.into()),
         }
     }
-    Err(DispatchError::Conflict(
-        "A concurrent project update prevented the follow-up change".into(),
-    ))
 }
 
 /// The execution owner's command surface for DAG transition effects. The host
@@ -1393,6 +1415,323 @@ pub async fn apply_transition_effects(
     report
 }
 
+// ── Per-(owner, project) serialized coalescing mutation coordinator ────────
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProjectQueueKey {
+    routes_addr: usize,
+    user_id: i64,
+    project_path: String,
+}
+
+fn project_queue_key(routes: &NativeRoutes, user_id: i64, project_path: &str) -> ProjectQueueKey {
+    ProjectQueueKey {
+        routes_addr: std::ptr::from_ref(routes) as usize,
+        user_id,
+        project_path: project_path.to_owned(),
+    }
+}
+
+enum FollowerStep {
+    Apply {
+        working: Arc<StdMutex<DispatchSnapshot>>,
+        batch_effects: Arc<StdMutex<Vec<TransitionEffects>>>,
+        ack: tokio::sync::oneshot::Sender<bool>,
+    },
+    Committed(DispatchSnapshot),
+    Failed(DispatchError),
+    RetryQueue,
+}
+
+struct FollowerTicket {
+    step_tx: tokio::sync::mpsc::UnboundedSender<FollowerStep>,
+}
+
+enum TurnGrant {
+    Lead,
+    Join(tokio::sync::mpsc::UnboundedReceiver<FollowerStep>),
+}
+
+enum WaiterEntry {
+    Coalesceable {
+        wake: tokio::sync::oneshot::Sender<TurnGrant>,
+    },
+    Exclusive {
+        wake: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+#[derive(Default)]
+struct ProjectQueue {
+    active: bool,
+    accepting_followers: bool,
+    current_batch_followers: Vec<FollowerTicket>,
+    waiters: VecDeque<WaiterEntry>,
+}
+
+fn project_queues() -> &'static StdMutex<HashMap<ProjectQueueKey, ProjectQueue>> {
+    static QUEUES: OnceLock<StdMutex<HashMap<ProjectQueueKey, ProjectQueue>>> = OnceLock::new();
+    QUEUES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+struct LeaderGuard {
+    key: ProjectQueueKey,
+    active: bool,
+    followers: Vec<FollowerTicket>,
+    commit_started: bool,
+}
+
+impl LeaderGuard {
+    fn new(key: ProjectQueueKey) -> Self {
+        Self {
+            key,
+            active: true,
+            followers: Vec::new(),
+            commit_started: false,
+        }
+    }
+
+    fn close_admission(&mut self) {
+        let mut map = project_queues().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = map.get_mut(&self.key) {
+            queue.accepting_followers = false;
+            self.followers
+                .extend(queue.current_batch_followers.drain(..));
+        }
+    }
+
+    fn broadcast_committed(&mut self, snapshot: &DispatchSnapshot) {
+        for follower in self.followers.drain(..) {
+            let _ = follower
+                .step_tx
+                .send(FollowerStep::Committed(snapshot.clone()));
+        }
+    }
+
+    fn broadcast_failed(&mut self, error: &DispatchError) {
+        for follower in self.followers.drain(..) {
+            let _ = follower.step_tx.send(FollowerStep::Failed(error.clone()));
+        }
+    }
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let orphaned = {
+            let mut map = project_queues().lock().unwrap_or_else(|e| e.into_inner());
+            let mut orphaned = std::mem::take(&mut self.followers);
+            if let Some(queue) = map.get_mut(&self.key) {
+                queue.accepting_followers = false;
+                orphaned.extend(queue.current_batch_followers.drain(..));
+                handoff_next_turn(queue);
+                if !queue.active
+                    && queue.waiters.is_empty()
+                    && queue.current_batch_followers.is_empty()
+                {
+                    map.remove(&self.key);
+                }
+            }
+            orphaned
+        };
+        for follower in orphaned {
+            let step = if self.commit_started {
+                FollowerStep::Failed(DispatchError::Conflict(
+                    "Concurrent project dispatch commit interrupted".into(),
+                ))
+            } else {
+                FollowerStep::RetryQueue
+            };
+            let _ = follower.step_tx.send(step);
+        }
+    }
+}
+
+struct ExclusiveGuard {
+    key: ProjectQueueKey,
+}
+
+impl Drop for ExclusiveGuard {
+    fn drop(&mut self) {
+        let mut map = project_queues().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = map.get_mut(&self.key) {
+            queue.accepting_followers = false;
+            handoff_next_turn(queue);
+            if !queue.active && queue.waiters.is_empty() && queue.current_batch_followers.is_empty()
+            {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Hand off ownership of `queue` to the next live waiter in strict FIFO order.
+/// When the next live waiter is coalesceable, immediately coalesce all
+/// consecutive waiting coalesceable callers behind it into the same batch.
+fn handoff_next_turn(queue: &mut ProjectQueue) {
+    while let Some(waiter) = queue.waiters.pop_front() {
+        match waiter {
+            WaiterEntry::Exclusive { wake } => {
+                if wake.send(()).is_ok() {
+                    queue.active = true;
+                    queue.accepting_followers = false;
+                    return;
+                }
+            }
+            WaiterEntry::Coalesceable { wake } => {
+                if wake.send(TurnGrant::Lead).is_ok() {
+                    queue.active = true;
+                    queue.accepting_followers = true;
+                    while matches!(
+                        queue.waiters.front(),
+                        Some(WaiterEntry::Coalesceable { .. })
+                    ) {
+                        let Some(WaiterEntry::Coalesceable { wake: peer_wake }) =
+                            queue.waiters.pop_front()
+                        else {
+                            break;
+                        };
+                        let (step_tx, step_rx) = tokio::sync::mpsc::unbounded_channel();
+                        if peer_wake.send(TurnGrant::Join(step_rx)).is_ok() {
+                            queue
+                                .current_batch_followers
+                                .push(FollowerTicket { step_tx });
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    queue.active = false;
+    queue.accepting_followers = false;
+}
+
+enum CoalesceRole {
+    Leader(LeaderGuard),
+    Follower(tokio::sync::mpsc::UnboundedReceiver<FollowerStep>),
+}
+
+async fn enter_coalesceable(key: ProjectQueueKey) -> CoalesceRole {
+    loop {
+        let pending_rx = {
+            let mut map = project_queues().lock().unwrap_or_else(|e| e.into_inner());
+            let queue = map.entry(key.clone()).or_default();
+            if !queue.active {
+                queue.active = true;
+                queue.accepting_followers = true;
+                return CoalesceRole::Leader(LeaderGuard::new(key));
+            }
+            if queue.accepting_followers {
+                let (step_tx, step_rx) = tokio::sync::mpsc::unbounded_channel();
+                queue
+                    .current_batch_followers
+                    .push(FollowerTicket { step_tx });
+                return CoalesceRole::Follower(step_rx);
+            }
+            let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+            queue
+                .waiters
+                .push_back(WaiterEntry::Coalesceable { wake: wake_tx });
+            wake_rx
+        };
+        match pending_rx.await {
+            Ok(TurnGrant::Lead) => return CoalesceRole::Leader(LeaderGuard::new(key)),
+            Ok(TurnGrant::Join(step_rx)) => return CoalesceRole::Follower(step_rx),
+            Err(_) => continue,
+        }
+    }
+}
+
+async fn enter_exclusive(key: ProjectQueueKey) -> ExclusiveGuard {
+    loop {
+        let pending_rx = {
+            let mut map = project_queues().lock().unwrap_or_else(|e| e.into_inner());
+            let queue = map.entry(key.clone()).or_default();
+            if !queue.active {
+                queue.active = true;
+                queue.accepting_followers = false;
+                return ExclusiveGuard { key };
+            }
+            let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+            queue
+                .waiters
+                .push_back(WaiterEntry::Exclusive { wake: wake_tx });
+            wake_rx
+        };
+        if pending_rx.await.is_ok() {
+            return ExclusiveGuard { key };
+        }
+    }
+}
+
+/// Apply one transition synchronously against the shared batch working snapshot.
+/// On error, leaves `working` untouched so sibling mutations in the same
+/// coalesced batch proceed cleanly without cross-caller contamination.
+fn apply_one_transition<F, T>(
+    user_id: i64,
+    working: &StdMutex<DispatchSnapshot>,
+    batch_effects: &StdMutex<Vec<TransitionEffects>>,
+    transition: &mut F,
+) -> Result<(T, TransitionEffects), DispatchError>
+where
+    F: FnMut(&mut DispatchSnapshot) -> Result<(T, TransitionEffects), DispatchError>,
+{
+    let mut snapshot_guard = working.lock().unwrap_or_else(|e| e.into_inner());
+    let mut candidate = snapshot_guard.clone();
+    let (outcome, mut effects) = transition(&mut candidate)?;
+    runtime::bind_worker_attempts(&mut candidate, &effects, user_id)?;
+    if let Some(signal) = &effects.coordinator_wake {
+        let marker = wake_marker_key(signal);
+        let already_delivered = candidate
+            .head_state
+            .get(WAKE_MARKER_KEY)
+            .and_then(Value::as_str)
+            .is_some_and(|last| last == marker)
+            || candidate
+                .head_state
+                .get(DELIVERED_WAKES_KEY)
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|entry| entry.as_str() == Some(marker.as_str()))
+                });
+        if already_delivered {
+            // The durable marker proves this exact wake was delivered by an
+            // earlier successful commit or an earlier caller in this batch.
+            effects.coordinator_wake = None;
+        } else {
+            let mut delivered: Vec<Value> = candidate
+                .head_state
+                .get(DELIVERED_WAKES_KEY)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            delivered.push(Value::String(marker.clone()));
+            candidate
+                .head_state
+                .insert(DELIVERED_WAKES_KEY.to_owned(), Value::Array(delivered));
+            candidate
+                .head_state
+                .insert(WAKE_MARKER_KEY.to_owned(), Value::String(marker));
+        }
+    }
+    *snapshot_guard = candidate;
+    if !effects.spawn_commands.is_empty()
+        || !effects.abort_commands.is_empty()
+        || effects.coordinator_wake.is_some()
+    {
+        batch_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(effects.clone());
+    }
+    Ok((outcome, effects))
+}
+
 async fn commit_with_cas_inner<F, T>(
     routes: &NativeRoutes,
     user_id: i64,
@@ -1403,117 +1742,230 @@ async fn commit_with_cas_inner<F, T>(
 where
     F: FnMut(&mut DispatchSnapshot) -> Result<(T, TransitionEffects), DispatchError>,
 {
-    let mut attempt = 0usize;
-    loop {
-        attempt += 1;
-        let snapshot = load_snapshot(routes, user_id, project_path).await?;
-        let mut next = snapshot.clone();
-        let (outcome, mut effects) = transition(&mut next)?;
-        runtime::bind_worker_attempts(&mut next, &effects, user_id)?;
-        if let Some(signal) = &effects.coordinator_wake {
-            let marker = wake_marker_key(signal);
-            let already_delivered = next
-                .head_state
-                .get(WAKE_MARKER_KEY)
-                .and_then(Value::as_str)
-                .is_some_and(|last| last == marker)
-                || next
-                    .head_state
-                    .get(DELIVERED_WAKES_KEY)
-                    .and_then(Value::as_array)
-                    .is_some_and(|list| {
-                        list.iter()
-                            .any(|entry| entry.as_str() == Some(marker.as_str()))
-                    });
-            if already_delivered {
-                // The durable marker proves this exact wake was delivered by
-                // an earlier successful commit; a replay must not repeat it.
-                effects.coordinator_wake = None;
-            } else {
-                let mut delivered: Vec<Value> = next
-                    .head_state
-                    .get(DELIVERED_WAKES_KEY)
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                delivered.push(Value::String(marker.clone()));
-                next.head_state
-                    .insert(DELIVERED_WAKES_KEY.to_owned(), Value::Array(delivered));
-                next.head_state
-                    .insert(WAKE_MARKER_KEY.to_owned(), Value::String(marker));
+    let key = project_queue_key(routes, user_id, project_path);
+    'outer: loop {
+        // Explicit idempotency command_ids require their own single-caller receipt
+        // and serialize cleanly without coalescing; all other mutations coalesce
+        // across concurrent in-process callers into one atomic head commit.
+        let mut guard = if command_id.is_some() {
+            let exclusive = enter_exclusive(key.clone()).await;
+            let mut g = LeaderGuard::new(key.clone());
+            // Transfer turn ownership from ExclusiveGuard to LeaderGuard cleanly.
+            std::mem::forget(exclusive);
+            g.active = true;
+            g
+        } else {
+            match enter_coalesceable(key.clone()).await {
+                CoalesceRole::Leader(guard) => guard,
+                CoalesceRole::Follower(mut step_rx) => {
+                    let mut last_outcome: Option<(T, TransitionEffects)> = None;
+                    while let Some(step) = step_rx.recv().await {
+                        match step {
+                            FollowerStep::Apply {
+                                working,
+                                batch_effects,
+                                ack,
+                            } => {
+                                match apply_one_transition(
+                                    user_id,
+                                    &working,
+                                    &batch_effects,
+                                    &mut transition,
+                                ) {
+                                    Ok(pair) => {
+                                        last_outcome = Some(pair);
+                                        let _ = ack.send(true);
+                                    }
+                                    Err(err) => {
+                                        let _ = ack.send(false);
+                                        return Err(err);
+                                    }
+                                }
+                            }
+                            FollowerStep::Committed(committed_snapshot) => {
+                                let (outcome, effects) = last_outcome
+                                    .expect("coalesced follower applied transition before commit");
+                                return Ok((outcome, committed_snapshot, effects));
+                            }
+                            FollowerStep::Failed(err) => return Err(err),
+                            FollowerStep::RetryQueue => continue 'outer,
+                        }
+                    }
+                    // Leader exited before completing the batch; re-enter cleanly.
+                    continue 'outer;
+                }
             }
-        }
+        };
 
-        let mut changes = collect_changes(
-            "task_nodes",
-            &snapshot.nodes,
-            &next.nodes,
-            &snapshot.node_versions,
-        )?;
-        changes.extend(collect_changes(
-            "decisions",
-            &snapshot.decisions,
-            &next.decisions,
-            &snapshot.decision_versions,
-        )?);
-        changes.extend(collect_changes(
-            "decision_memos",
-            &snapshot.memos,
-            &next.memos,
-            &snapshot.memo_versions,
-        )?);
-        changes.extend(collect_changes(
-            "scoped_directives",
-            &snapshot.directives,
-            &next.directives,
-            &snapshot.directive_versions,
-        )?);
-
-        let mut payload = owner_payload(user_id, project_path);
-        payload.insert(
-            "expected_revision".to_owned(),
-            Value::from(snapshot.head_revision),
-        );
-        runtime::persist_effects(routes, user_id, project_path, &mut next, &effects).await?;
-        runtime::refresh_liveness_index(&mut next);
-        changes.extend(std::mem::take(&mut next.extra_changes));
-        payload.insert("head".to_owned(), json!(next.head_state));
-        payload.insert("changes".to_owned(), Value::Array(changes.clone()));
-
-        // No-op transitions (a sweep Tick with nothing to retire, a repeated
-        // idempotent resolution) never publish a head revision: the durable
-        // state is already exactly what the transition produced.
-        if changes.is_empty()
-            && !snapshot.head_value.is_null()
-            && next.head_state == snapshot.head_state
-        {
-            // The durable state already equals the transition's output. Effects
-            // are still delivered: a replayed spawn must reach the idempotent
-            // execution port even when no new revision is published.
-            return Ok((outcome, next, effects));
-        }
-
-        match routes
-            .command(
-                "project.dispatch.commit",
-                payload,
-                command_id.clone().map(|id| format!("{id}:{attempt}")),
-            )
-            .await
-        {
-            Ok(_) => return Ok((outcome, next, effects)),
-            Err(error) if error.code == "database_conflict" && attempt < MAX_HEAD_CAS_RETRIES => {
-                // Deterministic bounded backoff: attempt-indexed milliseconds,
-                // no clock read and no random jitter.
-                tokio::time::sleep(Duration::from_millis(3 * attempt as u64)).await;
+        let mut snapshot = match load_snapshot(routes, user_id, project_path).await {
+            Ok(snap) => snap,
+            Err(err) => {
+                guard.close_admission();
+                guard.broadcast_failed(&err);
+                return Err(err);
             }
-            Err(error) if error.code == "database_conflict" => {
-                return Err(DispatchError::Conflict(format!(
-                    "Head CAS did not converge after {MAX_HEAD_CAS_RETRIES} attempts: {}",
-                    error.message
-                )));
+        };
+        guard.close_admission();
+
+        let mut attempt = 0usize;
+        let mut stalled_conflicts = 0usize;
+        loop {
+            attempt += 1;
+            let working = Arc::new(StdMutex::new(snapshot.clone()));
+            let batch_effects = Arc::new(StdMutex::new(Vec::new()));
+
+            let leader_result =
+                apply_one_transition(user_id, &working, &batch_effects, &mut transition);
+
+            let mut active_followers = Vec::with_capacity(guard.followers.len());
+            for follower in guard.followers.drain(..) {
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                if follower
+                    .step_tx
+                    .send(FollowerStep::Apply {
+                        working: Arc::clone(&working),
+                        batch_effects: Arc::clone(&batch_effects),
+                        ack: ack_tx,
+                    })
+                    .is_ok()
+                {
+                    if let Ok(true) = ack_rx.await {
+                        active_followers.push(follower);
+                    }
+                }
             }
-            Err(error) => return Err(DispatchError::Storage(error)),
+            guard.followers = active_followers;
+
+            if leader_result.is_err() && guard.followers.is_empty() {
+                return Err(leader_result.err().expect("checked error"));
+            }
+
+            let mut next = Arc::try_unwrap(working)
+                .ok()
+                .expect("all followers acknowledged Apply")
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            let collected_effects = Arc::try_unwrap(batch_effects)
+                .ok()
+                .expect("all followers released batch_effects")
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let build_changes = || -> Result<Vec<Value>, DispatchError> {
+                let mut changes = collect_changes(
+                    "task_nodes",
+                    &snapshot.nodes,
+                    &next.nodes,
+                    &snapshot.node_versions,
+                )?;
+                changes.extend(collect_changes(
+                    "decisions",
+                    &snapshot.decisions,
+                    &next.decisions,
+                    &snapshot.decision_versions,
+                )?);
+                changes.extend(collect_changes(
+                    "decision_memos",
+                    &snapshot.memos,
+                    &next.memos,
+                    &snapshot.memo_versions,
+                )?);
+                changes.extend(collect_changes(
+                    "scoped_directives",
+                    &snapshot.directives,
+                    &next.directives,
+                    &snapshot.directive_versions,
+                )?);
+                Ok(changes)
+            };
+
+            let mut changes = match build_changes() {
+                Ok(changes) => changes,
+                Err(err) => {
+                    guard.broadcast_failed(&err);
+                    return Err(err);
+                }
+            };
+
+            for eff in &collected_effects {
+                if let Err(err) =
+                    runtime::persist_effects(routes, user_id, project_path, &mut next, eff).await
+                {
+                    guard.broadcast_failed(&err);
+                    return Err(err);
+                }
+            }
+            runtime::refresh_liveness_index(&mut next);
+            changes.extend(std::mem::take(&mut next.extra_changes));
+
+            // No-op transitions (a sweep Tick with nothing to retire, a repeated
+            // idempotent resolution) never publish a head revision: the durable
+            // state is already exactly what the transition produced.
+            if changes.is_empty()
+                && !snapshot.head_value.is_null()
+                && next.head_state == snapshot.head_state
+            {
+                guard.broadcast_committed(&next);
+                drop(guard);
+                let (outcome, effects) = leader_result?;
+                return Ok((outcome, next, effects));
+            }
+
+            let mut payload = owner_payload(user_id, project_path);
+            payload.insert(
+                "expected_revision".to_owned(),
+                Value::from(snapshot.head_revision),
+            );
+            payload.insert("head".to_owned(), json!(next.head_state));
+            payload.insert("changes".to_owned(), Value::Array(changes));
+
+            guard.commit_started = true;
+            match routes
+                .command(
+                    "project.dispatch.commit",
+                    payload,
+                    command_id.clone().map(|id| format!("{id}:{attempt}")),
+                )
+                .await
+            {
+                Ok(_) => {
+                    guard.broadcast_committed(&next);
+                    drop(guard);
+                    let (outcome, effects) = leader_result?;
+                    return Ok((outcome, next, effects));
+                }
+                Err(error) if error.code == "database_conflict" => {
+                    guard.commit_started = false;
+                    let reloaded = match load_snapshot(routes, user_id, project_path).await {
+                        Ok(snap) => snap,
+                        Err(load_err) => {
+                            guard.broadcast_failed(&load_err);
+                            return Err(load_err);
+                        }
+                    };
+                    if reloaded.head_revision > snapshot.head_revision {
+                        // Another process genuinely advanced the head: reset
+                        // stalled counter and re-apply cleanly without sleeping.
+                        stalled_conflicts = 0;
+                    } else {
+                        stalled_conflicts += 1;
+                        if stalled_conflicts >= MAX_HEAD_CAS_RETRIES {
+                            let conflict = DispatchError::Conflict(format!(
+                                "Head CAS did not converge after {MAX_HEAD_CAS_RETRIES} attempts: {}",
+                                error.message
+                            ));
+                            guard.broadcast_failed(&conflict);
+                            return Err(conflict);
+                        }
+                    }
+                    snapshot = reloaded;
+                }
+                Err(error) => {
+                    let storage_err = DispatchError::Storage(error);
+                    guard.broadcast_failed(&storage_err);
+                    return Err(storage_err);
+                }
+            }
         }
     }
 }
@@ -1589,10 +2041,23 @@ pub async fn publish_dag_revision(
     now_ms: i64,
 ) -> Result<Value, DispatchError> {
     let revision_id = format!("rev:{dag_revision:08}");
-    let mut attempt = 0usize;
+    let _turn = enter_exclusive(project_queue_key(routes, user_id, project_path)).await;
+    let mut stalled_conflicts = 0usize;
+    let mut last_conflict_head_rev: Option<i64> = None;
     loop {
-        attempt += 1;
         let snapshot = load_snapshot(routes, user_id, project_path).await?;
+        if let Some(prev_rev) = last_conflict_head_rev.take() {
+            if snapshot.head_revision > prev_rev {
+                stalled_conflicts = 0;
+            } else {
+                stalled_conflicts += 1;
+                if stalled_conflicts >= MAX_HEAD_CAS_RETRIES {
+                    return Err(DispatchError::Conflict(format!(
+                        "DAG revision CAS did not converge after {MAX_HEAD_CAS_RETRIES} attempts"
+                    )));
+                }
+            }
+        }
         let existing =
             read_document(routes, user_id, project_path, "dag_revisions", &revision_id).await?;
         let expected_version = existing.as_ref().map(|(version, _)| *version).unwrap_or(0);
@@ -1661,13 +2126,9 @@ pub async fn publish_dag_revision(
                     "headRevision": snapshot.head_revision + 1,
                 }));
             }
-            Err(error) if error.code == "database_conflict" && attempt < MAX_HEAD_CAS_RETRIES => {
-                tokio::time::sleep(Duration::from_millis(3 * attempt as u64)).await;
-            }
             Err(error) if error.code == "database_conflict" => {
-                return Err(DispatchError::Conflict(format!(
-                    "DAG revision CAS did not converge after {MAX_HEAD_CAS_RETRIES} attempts"
-                )));
+                last_conflict_head_rev = Some(snapshot.head_revision);
+                continue;
             }
             Err(error) => return Err(DispatchError::Storage(error)),
         }
@@ -3871,12 +4332,105 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
     Ok(executed)
 }
 
-/// Spawn the 15 s background liveness Tick. The task owns itself; the caller
-/// keeps the handle only if it wants to abort on shutdown.
+fn extract_active_owner_id(row: &Value) -> Option<u64> {
+    row.get("owner_user_id")
+        .or_else(|| row.get("ownerUserId"))
+        .or_else(|| row.get("user_id"))
+        .or_else(|| row.get("id"))
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+}
+
+/// Enumerate active positive owner IDs from the storage owner directory
+/// (`tenant.user.list`), keeping `primary_owner_id` first and falling back
+/// seamlessly to that single owner in single-user mode with zero extra
+/// overhead.
+pub async fn enumerate_active_owners(
+    routes: &NativeRoutes,
+    primary_owner_id: Option<u64>,
+    uses_sql_sidecar: bool,
+) -> Vec<u64> {
+    const PAGE_LIMIT: usize = 500;
+    let mut owners = Vec::new();
+    if let Some(primary) = primary_owner_id.filter(|&id| id > 0) {
+        owners.push(primary);
+    }
+    let mut offset = 0usize;
+    loop {
+        let mut payload = Map::new();
+        payload.insert("limit".to_owned(), json!(PAGE_LIMIT));
+        payload.insert("offset".to_owned(), json!(offset));
+        payload.insert("status".to_owned(), json!("active"));
+        if uses_sql_sidecar {
+            let Some(primary) = primary_owner_id.filter(|&id| id > 0) else {
+                break;
+            };
+            payload.insert("user_id".to_owned(), json!(primary));
+            payload.insert(
+                tofu_contracts::account_read::ADMIN_USER_SCOPE_FIELD.to_owned(),
+                json!(tofu_contracts::account_read::AccountReadScope {
+                    owner_user_id: primary,
+                    access: tofu_contracts::account_read::AccountReadAccess::Admin,
+                }),
+            );
+        }
+        let Ok(Value::Array(rows)) = routes
+            .query(tofu_contracts::account_read::ADMIN_USER_LIST, payload)
+            .await
+        else {
+            break;
+        };
+        let count = rows.len();
+        for row in &rows {
+            if let Some(uid) = extract_active_owner_id(row) {
+                if !owners.contains(&uid) {
+                    owners.push(uid);
+                }
+            }
+        }
+        if count < PAGE_LIMIT {
+            break;
+        }
+        offset = offset.saturating_add(count);
+    }
+    owners
+}
+
+/// Sweep active project dispatch state across multiple owners with strict
+/// per-owner isolation so one owner's error never starves another owner.
+pub async fn sweep_active_projects_for_owners(
+    routes: &NativeRoutes,
+    owners: &[i64],
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    now_ms: i64,
+) -> Vec<(i64, Result<usize, DispatchError>)> {
+    let mut outcomes = Vec::with_capacity(owners.len());
+    for &owner in owners {
+        let outcome = sweep_active_projects(routes, owner, port.clone(), now_ms).await;
+        outcomes.push((owner, outcome));
+    }
+    outcomes
+}
+
+/// Spawn the 15 s background liveness Tick for a single owner.
 pub fn spawn_sweeper(
     routes: std::sync::Arc<NativeRoutes>,
     user_id: i64,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_multi_owner_sweeper(routes, move || async move { vec![user_id] })
+}
+
+/// Spawn the 15 s background liveness Tick across every active owner discovered
+/// by `enumerate_owners`. In single-user mode (`owners = [primary]`), runs one
+/// sweep pass with zero extra tasks.
+pub fn spawn_multi_owner_sweeper<F, Fut>(
+    routes: std::sync::Arc<NativeRoutes>,
+    enumerate_owners: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Vec<i64>> + Send,
+{
     // Without a resident execution owner a sweep could only mutate DAG state
     // it cannot execute. The composition attaches the port; the foundation
     // front host stays quiet instead of churning retries every Tick.
@@ -3888,24 +4442,27 @@ pub fn spawn_sweeper(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            let owners = enumerate_owners().await;
             let now = now_millis();
-            if let Err(error) =
-                sweep_active_projects(&routes, user_id, Some(port.clone()), now).await
-            {
-                // Liveness must survive one project's corruption; the next Tick
-                // retries every project from its durable state.
-                eprintln!(
-                    "tofu-front-host: project dispatch sweep failed: {}",
-                    error.message()
-                );
-            }
-            if let Err(error) =
-                sweep_due_router_scheduler_tasks(&routes, user_id, port.clone()).await
-            {
-                eprintln!(
-                    "tofu-front-host: router scheduler sweep failed: {}",
-                    error.message()
-                );
+            for owner_id in owners {
+                if let Err(error) =
+                    sweep_active_projects(&routes, owner_id, Some(port.clone()), now).await
+                {
+                    // Liveness must survive one owner/project's corruption; the
+                    // next Tick retries every owner from its durable state.
+                    eprintln!(
+                        "tofu-front-host: project dispatch sweep failed for owner {owner_id}: {}",
+                        error.message()
+                    );
+                }
+                if let Err(error) =
+                    sweep_due_router_scheduler_tasks(&routes, owner_id, port.clone()).await
+                {
+                    eprintln!(
+                        "tofu-front-host: router scheduler sweep failed for owner {owner_id}: {}",
+                        error.message()
+                    );
+                }
             }
         }
     })
@@ -5565,5 +6122,570 @@ mod tests {
         assert_eq!(snap_paginated.directives, expected_directives);
         // 1 head + 1 query_many(list first pages) + 1 follow-up list page for directives = 3 RPCs!
         assert_eq!(store.rpc_calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// Strict optimistic-CAS in-memory project dispatch store used to benchmark
+    /// and verify contention-free coalesced commits and multi-owner sweeps.
+    struct CasBenchStore {
+        heads: StdMutex<HashMap<(i64, String), (i64, Value)>>,
+        docs: StdMutex<BTreeMap<String, (i64, Value)>>,
+        commit_attempts: std::sync::atomic::AtomicUsize,
+        commit_successes: std::sync::atomic::AtomicUsize,
+        cas_conflicts: std::sync::atomic::AtomicUsize,
+        head_reads: std::sync::atomic::AtomicUsize,
+        external_head_bumps_remaining: std::sync::atomic::AtomicUsize,
+        simulate_read_delay_us: u64,
+    }
+
+    impl CasBenchStore {
+        fn new(simulate_read_delay_us: u64) -> Self {
+            Self {
+                heads: StdMutex::new(HashMap::new()),
+                docs: StdMutex::new(BTreeMap::new()),
+                commit_attempts: std::sync::atomic::AtomicUsize::new(0),
+                commit_successes: std::sync::atomic::AtomicUsize::new(0),
+                cas_conflicts: std::sync::atomic::AtomicUsize::new(0),
+                head_reads: std::sync::atomic::AtomicUsize::new(0),
+                external_head_bumps_remaining: std::sync::atomic::AtomicUsize::new(0),
+                simulate_read_delay_us,
+            }
+        }
+
+        fn seed_running_nodes(&self, owner: i64, project: &str, count: usize) {
+            let mut node_ids = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = format!("node-{i:02}");
+                node_ids.push(id.clone());
+                let mut n = node(&id, 0);
+                n.state = TaskNodeState::Running {
+                    worker_conv_id: format!("worker-{owner}-{i:02}"),
+                    attempt_id: format!("att-{i:02}"),
+                    isolation: WriteIsolationMode::ReadOnly,
+                    started_at_ms: 1_000,
+                    lease_expires_at_ms: 180_000,
+                    step_count: 0,
+                    last_tool_name: None,
+                    touched_files_count: 0,
+                    last_progress_at_ms: 1_000,
+                    progress_units: 0,
+                };
+                self.docs.lock().unwrap().insert(
+                    format!(
+                        "{}{}",
+                        document_key_prefix(owner, project, "task_nodes"),
+                        id
+                    ),
+                    (1, serde_json::to_value(&n).unwrap()),
+                );
+            }
+            self.heads.lock().unwrap().insert(
+                (owner, project.to_owned()),
+                (
+                    1,
+                    json!({
+                        "owner": owner,
+                        "projectPath": project,
+                        "state": {
+                            DAG_STATE_KEY: {
+                                "dagRevision": 1,
+                                "maxParallelSlots": count,
+                                "nodeIds": node_ids,
+                                "updatedAtMs": 1_000,
+                                "needsSweep": true,
+                            }
+                        }
+                    }),
+                ),
+            );
+        }
+    }
+
+    impl crate::routes::ApiStoragePort for CasBenchStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            use std::sync::atomic::Ordering;
+            let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(1);
+            let project = payload
+                .get("project_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match operation {
+                "project.dispatch.get" => {
+                    let collection = payload
+                        .get("collection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                    if collection == HEAD_COLLECTION && id == HEADS_ROOT_ID {
+                        self.head_reads.fetch_add(1, Ordering::SeqCst);
+                        if self.simulate_read_delay_us > 0 {
+                            std::thread::sleep(Duration::from_micros(self.simulate_read_delay_us));
+                        }
+                        let heads = self.heads.lock().unwrap();
+                        return Ok(match heads.get(&(owner, project.to_owned())) {
+                            Some((ver, val)) => {
+                                json!({"value": val, "version": ver, "updated_at_ms": 0})
+                            }
+                            None => Value::Null,
+                        });
+                    }
+                    let key = format!("{}{}", document_key_prefix(owner, project, collection), id);
+                    let docs = self.docs.lock().unwrap();
+                    Ok(match docs.get(&key) {
+                        Some((ver, val)) => {
+                            json!({"value": val, "version": ver, "updated_at_ms": 0})
+                        }
+                        None => Value::Null,
+                    })
+                }
+                "project.dispatch.list" => {
+                    let collection = payload
+                        .get("collection")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let prefix = document_key_prefix(owner, project, collection);
+                    let after = payload
+                        .get("after_key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let limit = payload.get("limit").and_then(Value::as_u64).unwrap_or(64) as usize;
+                    let docs = self.docs.lock().unwrap();
+                    let rows: Vec<Value> = docs
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(&prefix) && k.as_str() > after)
+                        .take(limit)
+                        .map(|(k, (ver, val))| {
+                            json!({"key": k, "version": ver, "value": val, "updated_at_ms": 0})
+                        })
+                        .collect();
+                    Ok(Value::Array(rows))
+                }
+                "project.dispatch.projects" => {
+                    let heads = self.heads.lock().unwrap();
+                    let rows: Vec<Value> = heads
+                        .iter()
+                        .filter(|((row_owner, _), _)| *row_owner == owner)
+                        .map(|((_, proj), (ver, val))| {
+                            json!({
+                                "key": format!("{owner}:{proj}:head:root"),
+                                "value": val,
+                                "version": ver,
+                                "updated_at_ms": 0
+                            })
+                        })
+                        .collect();
+                    Ok(Value::Array(rows))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            use std::sync::atomic::Ordering;
+            if operation != "project.dispatch.commit" {
+                return Ok(json!({}));
+            }
+            self.commit_attempts.fetch_add(1, Ordering::SeqCst);
+            let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(1);
+            let project = payload
+                .get("project_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let expected = payload
+                .get("expected_revision")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let head_state = payload.get("head").cloned().unwrap_or(Value::Null);
+            let changes = payload
+                .get("changes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+
+            let mut heads = self.heads.lock().unwrap();
+            let mut docs = self.docs.lock().unwrap();
+
+            // Optional fault injection: simulate an external replica advancing
+            // the head concurrently right before our commit arrives.
+            if self
+                .external_head_bumps_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                    if v > 0 {
+                        Some(v - 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok()
+            {
+                if let Some((ver, _)) = heads.get_mut(&(owner, project.to_owned())) {
+                    *ver += 1;
+                }
+            }
+
+            let current = heads
+                .get(&(owner, project.to_owned()))
+                .map(|(v, _)| *v)
+                .unwrap_or(0);
+            if current != expected {
+                self.cas_conflicts.fetch_add(1, Ordering::SeqCst);
+                return Err(RouteStorageError::new(
+                    "database_conflict",
+                    format!("head version conflict: expected {expected}, actual {current}"),
+                    false,
+                    None,
+                    None,
+                ));
+            }
+
+            let mut staged = Vec::with_capacity(changes.len());
+            for change in &changes {
+                let col = change["collection"].as_str().unwrap_or("");
+                let id = change["id"].as_str().unwrap_or("");
+                let exp_ver = change["expected_version"].as_i64().unwrap_or(-1);
+                let val = change["value"].clone();
+                let key = format!("{}{}", document_key_prefix(owner, project, col), id);
+                let cur_ver = docs.get(&key).map(|(v, _)| *v).unwrap_or(0);
+                if cur_ver != exp_ver {
+                    self.cas_conflicts.fetch_add(1, Ordering::SeqCst);
+                    return Err(RouteStorageError::new(
+                        "database_conflict",
+                        format!("doc conflict on {col}/{id}"),
+                        false,
+                        None,
+                        None,
+                    ));
+                }
+                staged.push((key, cur_ver + 1, val));
+            }
+
+            for (key, next_ver, val) in staged {
+                docs.insert(key, (next_ver, val));
+            }
+            let next_head = current + 1;
+            heads.insert(
+                (owner, project.to_owned()),
+                (
+                    next_head,
+                    json!({
+                        "owner": owner,
+                        "projectPath": project,
+                        "state": head_state,
+                    }),
+                ),
+            );
+            self.commit_successes.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"version": next_head}))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_32_way_dag_updates_coalesce_with_zero_cas_conflicts_and_zero_starvation() {
+        use std::sync::atomic::Ordering;
+
+        const WORKERS: usize = 32;
+        const OWNER: i64 = 7;
+        const PROJECT: &str = "/workspace/proj-32way-bench";
+
+        // 1. Baseline: simulate the legacy uncoordinated 8-retry blind CAS loop
+        //    against the exact same 32-way concurrent arrival burst.
+        let legacy_store = Arc::new(CasBenchStore::new(500));
+        legacy_store.seed_running_nodes(OWNER, PROJECT, WORKERS);
+        let legacy_routes = NativeRoutes::with_store(
+            Arc::clone(&legacy_store) as Arc<dyn crate::routes::ApiStoragePort>
+        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+        let mut legacy_jobs = tokio::task::JoinSet::new();
+        for i in 0..WORKERS {
+            let routes = Arc::clone(&legacy_routes);
+            let barrier = Arc::clone(&barrier);
+            legacy_jobs.spawn(async move {
+                barrier.wait().await;
+                let node_id = format!("node-{i:02}");
+                for attempt in 1..=MAX_HEAD_CAS_RETRIES {
+                    let snap = load_snapshot(&routes, OWNER, PROJECT).await.unwrap();
+                    let mut next = snap.clone();
+                    if let Some(n) = next.nodes.get_mut(&node_id) {
+                        n.state = TaskNodeState::Succeeded {
+                            worker_conv_id: format!("worker-{OWNER}-{i:02}"),
+                            completed_at_ms: 2_000,
+                            landed_sha: Some(format!("sha-{i:02}")),
+                            note: None,
+                        };
+                    }
+                    let changes = collect_changes(
+                        "task_nodes",
+                        &snap.nodes,
+                        &next.nodes,
+                        &snap.node_versions,
+                    )
+                    .unwrap();
+                    let mut payload = owner_payload(OWNER, PROJECT);
+                    payload.insert("expected_revision".into(), Value::from(snap.head_revision));
+                    payload.insert("head".into(), json!(next.head_state));
+                    payload.insert("changes".into(), Value::Array(changes));
+                    match routes
+                        .command("project.dispatch.commit", payload, None)
+                        .await
+                    {
+                        Ok(_) => return true,
+                        Err(err)
+                            if err.code == "database_conflict"
+                                && attempt < MAX_HEAD_CAS_RETRIES =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(3 * attempt as u64)).await;
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                false
+            });
+        }
+        let mut legacy_ok = 0usize;
+        while let Some(res) = legacy_jobs.join_next().await {
+            if res.unwrap() {
+                legacy_ok += 1;
+            }
+        }
+        let legacy_conflicts = legacy_store.cas_conflicts.load(Ordering::SeqCst);
+        let legacy_commits = legacy_store.commit_successes.load(Ordering::SeqCst);
+
+        // 2. Coalesced coordinator: 32 concurrent async tasks updating distinct
+        //    DAG nodes on the same project simultaneously via `commit_dag_transition_with_cas`.
+        let coalesced_store = Arc::new(CasBenchStore::new(500));
+        coalesced_store.seed_running_nodes(OWNER, PROJECT, WORKERS);
+        let routes = NativeRoutes::with_store(
+            Arc::clone(&coalesced_store) as Arc<dyn crate::routes::ApiStoragePort>
+        );
+        let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+        let start = std::time::Instant::now();
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..WORKERS {
+            let routes = Arc::clone(&routes);
+            let barrier = Arc::clone(&barrier);
+            jobs.spawn(async move {
+                barrier.wait().await;
+                let node_id = format!("node-{i:02}");
+                commit_dag_transition_with_cas(
+                    &routes,
+                    OWNER,
+                    PROJECT,
+                    |snapshot| {
+                        let node = snapshot
+                            .nodes
+                            .get_mut(&node_id)
+                            .ok_or_else(|| DispatchError::NotFound(format!("missing {node_id}")))?;
+                        node.state = TaskNodeState::Succeeded {
+                            worker_conv_id: format!("worker-{OWNER}-{i:02}"),
+                            completed_at_ms: 2_000,
+                            landed_sha: Some(format!("sha-{i:02}")),
+                            note: None,
+                        };
+                        Ok(i)
+                    },
+                    None,
+                )
+                .await
+            });
+        }
+        let mut succeeded = 0usize;
+        while let Some(res) = jobs.join_next().await {
+            assert!(
+                res.unwrap().is_ok(),
+                "every concurrent DAG update must succeed with zero CAS starvation"
+            );
+            succeeded += 1;
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let coalesced_conflicts = coalesced_store.cas_conflicts.load(Ordering::SeqCst);
+        let coalesced_commits = coalesced_store.commit_successes.load(Ordering::SeqCst);
+        let coalesced_attempts = coalesced_store.commit_attempts.load(Ordering::SeqCst);
+
+        eprintln!(
+            "[BENCH] 32-way DAG dispatch contention: BEFORE(legacy blind CAS) ok={legacy_ok}/{WORKERS} conflicts={legacy_conflicts} commits={legacy_commits} | AFTER(coalesced coordinator) ok={succeeded}/{WORKERS} conflicts={coalesced_conflicts} commits={coalesced_commits} attempts={coalesced_attempts} elapsed={elapsed_ms:.2}ms"
+        );
+
+        assert_eq!(
+            succeeded, WORKERS,
+            "100% (32/32) concurrent updates must succeed"
+        );
+        assert_eq!(coalesced_conflicts, 0, "zero in-process CAS conflicts");
+        assert_eq!(coalesced_attempts, coalesced_commits);
+        assert!(
+            coalesced_commits < WORKERS,
+            "expected coalesced head commits (< {WORKERS}), got {coalesced_commits}"
+        );
+
+        // Verify ALL 32 distinct node transitions persisted with zero lost updates.
+        let final_snap = load_snapshot(&routes, OWNER, PROJECT).await.unwrap();
+        assert_eq!(final_snap.nodes.len(), WORKERS);
+        for i in 0..WORKERS {
+            let id = format!("node-{i:02}");
+            assert!(
+                matches!(
+                    final_snap.nodes[&id].state,
+                    TaskNodeState::Succeeded { ref landed_sha, .. } if landed_sha.as_deref() == Some(&format!("sha-{i:02}"))
+                ),
+                "node {id} lost its committed state: {:?}",
+                final_snap.nodes[&id].state
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn coalesced_batch_isolates_per_caller_business_errors_from_siblings() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(CasBenchStore::new(500));
+        store.seed_running_nodes(7, "/workspace/proj-err-iso", 8);
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>);
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..8usize {
+            let routes = Arc::clone(&routes);
+            let barrier = Arc::clone(&barrier);
+            jobs.spawn(async move {
+                barrier.wait().await;
+                let node_id = format!("node-{i:02}");
+                let result = commit_dag_transition_with_cas(
+                    &routes,
+                    7,
+                    "/workspace/proj-err-iso",
+                    |snapshot| {
+                        if i == 0 || i == 3 {
+                            // Even if a failing caller mutates candidate before
+                            // returning Err, its mutation must be rolled back.
+                            snapshot.nodes.clear();
+                            return Err(DispatchError::Invalid(format!("rejected-{i}")));
+                        }
+                        let n = snapshot.nodes.get_mut(&node_id).unwrap();
+                        n.state = TaskNodeState::Succeeded {
+                            worker_conv_id: format!("worker-7-{i:02}"),
+                            completed_at_ms: 3_000,
+                            landed_sha: Some(format!("ok-{i:02}")),
+                            note: None,
+                        };
+                        Ok(i)
+                    },
+                    None,
+                )
+                .await;
+                (i, result.is_ok())
+            });
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        while let Some(res) = jobs.join_next().await {
+            let (idx, is_ok) = res.unwrap();
+            if idx == 0 || idx == 3 {
+                assert!(
+                    !is_ok,
+                    "caller {idx} should fail with its own business error"
+                );
+                err_count += 1;
+            } else {
+                assert!(is_ok, "sibling caller {idx} must commit cleanly");
+                ok_count += 1;
+            }
+        }
+        assert_eq!(ok_count, 6);
+        assert_eq!(err_count, 2);
+        assert_eq!(store.cas_conflicts.load(Ordering::SeqCst), 0);
+        let final_snap = load_snapshot(&routes, 7, "/workspace/proj-err-iso")
+            .await
+            .unwrap();
+        assert_eq!(final_snap.nodes.len(), 8);
+        assert!(matches!(
+            final_snap.nodes["node-00"].state,
+            TaskNodeState::Running { .. }
+        ));
+        assert!(matches!(
+            final_snap.nodes["node-01"].state,
+            TaskNodeState::Succeeded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn cross_process_head_progress_converges_beyond_max_head_cas_retries() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(CasBenchStore::new(0));
+        store.seed_running_nodes(7, "/workspace/proj-xproc", 1);
+        // Inject 12 genuine cross-process head advances (> MAX_HEAD_CAS_RETRIES = 8).
+        store
+            .external_head_bumps_remaining
+            .store(MAX_HEAD_CAS_RETRIES + 4, Ordering::SeqCst);
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>);
+
+        let (_, _) = commit_dag_transition_with_cas(
+            &routes,
+            7,
+            "/workspace/proj-xproc",
+            |snapshot| {
+                snapshot.nodes.get_mut("node-00").unwrap().state = TaskNodeState::Succeeded {
+                    worker_conv_id: "worker-7-00".into(),
+                    completed_at_ms: 4_000,
+                    landed_sha: Some("xproc-sha".into()),
+                    note: None,
+                };
+                Ok(())
+            },
+            None,
+        )
+        .await
+        .expect("genuine cross-process progress must converge without retry-cap starvation");
+
+        assert_eq!(
+            store.cas_conflicts.load(Ordering::SeqCst),
+            MAX_HEAD_CAS_RETRIES + 4
+        );
+        assert_eq!(store.commit_successes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_active_projects_for_owners_isolates_multiple_owners() {
+        struct NoopPort;
+        impl DispatchEffectPort for NoopPort {
+            fn abort_worker(
+                &self,
+                _owner_user_id: i64,
+                _project_path: &str,
+                _command: &AbortWorkerCommand,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn spawn_worker(
+                &self,
+                _owner_user_id: i64,
+                _project_path: &str,
+                _command: &SpawnWorkerCommand,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(CasBenchStore::new(0));
+        store.seed_running_nodes(7, "/workspace/owner-7", 1);
+        store.seed_running_nodes(9, "/workspace/owner-9", 1);
+        let routes =
+            NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn crate::routes::ApiStoragePort>);
+        let port: Arc<dyn DispatchEffectPort> = Arc::new(NoopPort);
+
+        let outcomes = sweep_active_projects_for_owners(&routes, &[7, 9], Some(port), 5_000).await;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(outcomes[0].0, 7);
+        assert!(outcomes[0].1.is_ok());
+        assert_eq!(outcomes[1].0, 9);
+        assert!(outcomes[1].1.is_ok());
     }
 }

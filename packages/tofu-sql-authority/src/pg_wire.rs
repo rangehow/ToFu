@@ -27,7 +27,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -634,6 +634,38 @@ pub struct QueryOutput {
     pub command_tag: String,
 }
 
+/// Asynchronous PostgreSQL `LISTEN/NOTIFY` message (`NotificationResponse`, tag `'A'`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgNotification {
+    pub pid: i32,
+    pub channel: String,
+    pub payload: String,
+}
+
+/// Cloneable shutdown handle that immediately unblocks a listener connection
+/// blocked inside [`PgConnection::wait_notification`] without polling.
+#[derive(Debug)]
+pub struct PgInterruptHandle(PgInterruptSocket);
+
+#[derive(Debug)]
+enum PgInterruptSocket {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl PgInterruptHandle {
+    pub fn interrupt(&self) {
+        match &self.0 {
+            PgInterruptSocket::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            PgInterruptSocket::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
 /// Custom verifier for `sslmode=require` / `prefer` / `allow` (encryption without CA check).
 #[derive(Debug)]
 struct NoCertVerifier {
@@ -829,6 +861,22 @@ impl PgStream {
             }
         }
     }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            PgStream::Tcp(s) => s.set_read_timeout(timeout),
+            PgStream::TcpTls(s) => s.sock.set_read_timeout(timeout),
+            PgStream::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    fn interrupt_handle(&self) -> io::Result<PgInterruptHandle> {
+        match self {
+            PgStream::Tcp(s) => Ok(PgInterruptHandle(PgInterruptSocket::Tcp(s.try_clone()?))),
+            PgStream::TcpTls(s) => Ok(PgInterruptHandle(PgInterruptSocket::Tcp(s.sock.try_clone()?))),
+            PgStream::Unix(s) => Ok(PgInterruptHandle(PgInterruptSocket::Unix(s.try_clone()?))),
+        }
+    }
 }
 
 impl Read for PgStream {
@@ -867,6 +915,7 @@ pub struct PgConnection {
     pub backend_secret: i32,
     pub parameters: HashMap<String, String>,
     pub notices: Vec<String>,
+    notifications: VecDeque<PgNotification>,
     pub tls_active: bool,
     closed: bool,
 }
@@ -892,6 +941,7 @@ impl PgConnection {
             backend_secret: 0,
             parameters: HashMap::new(),
             notices: Vec::new(),
+            notifications: VecDeque::new(),
             tls_active,
             closed: false,
         };
@@ -906,6 +956,126 @@ impl PgConnection {
 
     pub fn set_io_timeout(&mut self, timeout: Option<Duration>) -> Result<(), PgError> {
         self.stream.get_mut().set_timeouts(timeout).map_err(PgError::from_io)
+    }
+
+    pub fn interrupt_handle(&self) -> Result<PgInterruptHandle, PgError> {
+        self.stream.get_ref().interrupt_handle().map_err(PgError::from_io)
+    }
+
+    /// Drain all queued asynchronous `NotificationResponse` messages in FIFO order.
+    pub fn drain_notifications(&mut self) -> Vec<PgNotification> {
+        self.notifications.drain(..).collect()
+    }
+
+    /// Pop the oldest queued asynchronous `NotificationResponse`, if any.
+    pub fn pop_notification(&mut self) -> Option<PgNotification> {
+        self.notifications.pop_front()
+    }
+
+    /// Number of decoded `NotificationResponse` messages currently buffered.
+    pub fn pending_notifications(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Subscribe this connection to a PostgreSQL `LISTEN` channel.
+    pub fn listen(&mut self, channel: &str) -> Result<(), PgError> {
+        validate_pg_channel_name(channel)?;
+        self.simple_query(&format!("LISTEN {channel}"))?;
+        Ok(())
+    }
+
+    /// Unsubscribe this connection from a PostgreSQL `LISTEN` channel.
+    pub fn unlisten(&mut self, channel: &str) -> Result<(), PgError> {
+        validate_pg_channel_name(channel)?;
+        self.simple_query(&format!("UNLISTEN {channel}"))?;
+        Ok(())
+    }
+
+    /// Emit one `SELECT pg_notify($1, $2)` notification on the current session
+    /// (delivered atomically on `COMMIT` when called inside a transaction).
+    pub fn notify(&mut self, channel: &str, payload: &str) -> Result<(), PgError> {
+        validate_pg_channel_name(channel)?;
+        self.extended_query(
+            "SELECT pg_notify($1, $2)",
+            &[SqlValue::Text(channel.to_owned()), SqlValue::Text(payload.to_owned())],
+        )?;
+        Ok(())
+    }
+
+    /// Wait up to `timeout` for the next asynchronous `NotificationResponse`.
+    ///
+    /// Returns immediately if a notification was already buffered during an
+    /// earlier query. Otherwise blocks directly on the underlying socket with
+    /// zero polling and returns `Ok(None)` cleanly without corrupting wire
+    /// framing if `timeout` elapses before a message begins.
+    pub fn wait_notification(&mut self, timeout: Duration) -> Result<Option<PgNotification>, PgError> {
+        if let Some(notification) = self.notifications.pop_front() {
+            return Ok(Some(notification));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() && self.stream.buffer().is_empty() {
+                return Ok(None);
+            }
+            let wait = if remaining.is_zero() { Duration::from_millis(1) } else { remaining };
+            let Some((tag, payload)) = self.read_message_idle(wait)? else {
+                return Ok(None);
+            };
+            match tag {
+                b'A' => return Ok(Some(parse_notification_response(&payload)?)),
+                b'N' => {
+                    let notice = parse_error_fields(&payload);
+                    self.notices.push(notice.message().to_owned());
+                }
+                b'S' => self.handle_parameter_status(&payload)?,
+                b'E' => return Err(parse_error_fields(&payload)),
+                b'Z' => {
+                    if payload.is_empty() {
+                        return Err(PgError::protocol("empty ReadyForQuery"));
+                    }
+                    self.tx_status = TxStatus::from_byte(payload[0])?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Read one backend frame while idle, preserving wire alignment when
+    /// `timeout` expires before the first byte of the next frame arrives.
+    fn read_message_idle(&mut self, timeout: Duration) -> Result<Option<(u8, Vec<u8>)>, PgError> {
+        self.stream.get_mut().set_read_timeout(Some(timeout)).map_err(PgError::from_io)?;
+        let mut tag = [0u8; 1];
+        loop {
+            match self.stream.read(&mut tag) {
+                Ok(0) => return Err(PgError::transport("PostgreSQL connection closed")),
+                Ok(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(PgError::from_io(err)),
+            }
+        }
+        // First byte of a frame arrived: finish reading the frame body with
+        // enough headroom so a boundary timeout never leaves partial framing.
+        let frame_timeout = timeout.max(Duration::from_secs(5));
+        self.stream.get_mut().set_read_timeout(Some(frame_timeout)).map_err(PgError::from_io)?;
+        let mut len_bytes = [0u8; 4];
+        self.stream.read_exact(&mut len_bytes).map_err(PgError::from_io)?;
+        let total_len = i32::from_be_bytes(len_bytes);
+        if total_len < 4 {
+            return Err(PgError::protocol(format!("invalid PostgreSQL frame length {total_len}")));
+        }
+        let body_len = (total_len - 4) as usize;
+        if body_len > MAX_BACKEND_MESSAGE_BYTES {
+            return Err(PgError::protocol(format!("PostgreSQL frame length {body_len} exceeds limit")));
+        }
+        let mut body = vec![0u8; body_len];
+        if body_len > 0 {
+            self.stream.read_exact(&mut body).map_err(PgError::from_io)?;
+        }
+        Ok(Some((tag[0], body)))
     }
 
     fn write_all_flush(&mut self, bytes: &[u8]) -> Result<(), PgError> {
@@ -1045,6 +1215,7 @@ impl PgConnection {
                     let notice = parse_error_fields(&payload);
                     self.notices.push(notice.message().to_owned());
                 }
+                b'A' => self.handle_notification_response(&payload)?,
                 b'Z' => {
                     if payload.is_empty() {
                         return Err(PgError::protocol("empty ReadyForQuery"));
@@ -1078,6 +1249,12 @@ impl PgConnection {
         let name = read_cstr(payload, &mut idx)?;
         let value = read_cstr(payload, &mut idx)?;
         self.parameters.insert(name, value);
+        Ok(())
+    }
+
+    fn handle_notification_response(&mut self, payload: &[u8]) -> Result<(), PgError> {
+        let notification = parse_notification_response(payload)?;
+        self.notifications.push_back(notification);
         Ok(())
     }
 
@@ -1128,7 +1305,7 @@ impl PgConnection {
                     self.notices.push(notice.message().to_owned());
                 }
                 b'S' => self.handle_parameter_status(&payload)?,
-                b'A' => {}
+                b'A' => self.handle_notification_response(&payload)?,
                 b'Z' => {
                     if payload.is_empty() {
                         return Err(PgError::protocol("empty ReadyForQuery"));
@@ -1200,7 +1377,8 @@ impl PgConnection {
         loop {
             let (tag, payload) = self.read_message()?;
             match tag {
-                b'1' | b'2' | b'3' | b'n' | b't' | b's' | b'I' | b'A' => {}
+                b'1' | b'2' | b'3' | b'n' | b't' | b's' | b'I' => {}
+                b'A' => self.handle_notification_response(&payload)?,
                 b'T' => {
                     output.columns = parse_row_description(&payload)?;
                 }
@@ -1405,6 +1583,30 @@ fn parse_cstr_list(buf: &[u8]) -> Result<Vec<String>, PgError> {
         out.push(s);
     }
     Ok(out)
+}
+
+fn parse_notification_response(payload: &[u8]) -> Result<PgNotification, PgError> {
+    if payload.len() < 4 {
+        return Err(PgError::protocol("truncated NotificationResponse"));
+    }
+    let pid = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let mut idx = 4usize;
+    let channel = read_cstr(payload, &mut idx)?;
+    let extra = read_cstr(payload, &mut idx)?;
+    Ok(PgNotification { pid, channel, payload: extra })
+}
+
+fn validate_pg_channel_name(channel: &str) -> Result<(), PgError> {
+    let bytes = channel.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if valid {
+        Ok(())
+    } else {
+        Err(PgError::config(format!("invalid PostgreSQL LISTEN/NOTIFY channel name: {channel:?}")))
+    }
 }
 
 fn parse_error_fields(payload: &[u8]) -> PgError {

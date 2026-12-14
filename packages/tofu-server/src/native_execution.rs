@@ -935,6 +935,13 @@ impl NativeExecution {
         ) == DurableJobAvailability::Available
     }
 
+    fn sidecar_health_capability(&self, field: &'static str) -> Option<&'static str> {
+        self.compaction_storage
+            .as_ref()
+            .filter(|(client, _)| client.capabilities().requires_health_capability_probe())
+            .map(|_| field)
+    }
+
     fn orchestration_job_availability(
         &self,
         owner: i64,
@@ -942,7 +949,6 @@ impl NativeExecution {
         capability: Option<&str>,
         gone: DurableJobAvailability,
     ) -> DurableJobAvailability {
-        use tofu_storage_client::StorageBackend;
         use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
         let (Some((client, _)), Some(path), Ok(owner)) = (
             &self.compaction_storage,
@@ -954,12 +960,14 @@ impl NativeExecution {
         if client.owner_id() != owner {
             return Unsupported;
         }
-        let capability = match (client.backend(), capability) {
-            (StorageBackend::TofuDb, capability) => capability,
-            (StorageBackend::Sqlite, capability) => {
-                capability.or(Some("ownerScopedOrchestrationRoleExecution"))
-            }
-            (StorageBackend::Postgres, _) => return Unsupported,
+        let caps = client.capabilities();
+        if !caps.supports_native_execution {
+            return Unsupported;
+        }
+        let capability = if caps.requires_health_capability_probe() {
+            capability.or(Some("ownerScopedOrchestrationRoleExecution"))
+        } else {
+            capability
         };
         let endpoint = match ControlEndpoint::probe_current_service_state(path) {
             Ok(Some(endpoint)) => endpoint,
@@ -1848,11 +1856,7 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn trading_replay_worker_availability(&self, owner: i64) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             tofu_storage_client::trading_replay_job::kind(),
@@ -1862,11 +1866,7 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn research_review_worker_availability(&self, owner: i64) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             tofu_front_host::RESEARCH_REVIEW_JOB_KIND,
@@ -1876,11 +1876,7 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn research_ideate_worker_availability(&self, owner: i64) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             tofu_front_host::RESEARCH_IDEATE_JOB_KIND,
@@ -1890,11 +1886,7 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn survey_worker_availability(&self, owner: i64, job_kind: &str) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             job_kind,
@@ -1921,11 +1913,7 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn integration_worker_available(&self, owner: i64) -> bool {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedProjectIntegration");
+        let capability = self.sidecar_health_capability("ownerScopedProjectIntegration");
         self.supports_orchestration_jobs(
             owner,
             tofu_front_host::PROJECT_INTEGRATION_JOB_KIND,
@@ -5665,5 +5653,185 @@ done
         )));
 
         drop(control);
+    }
+
+    #[test]
+    fn postgres_backend_wires_native_execution_availability_without_returning_unsupported() {
+        use crate::execution_host::{
+            CancelToken, EventSink, SessionLauncher, SessionReport, TaskControl,
+        };
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+        use tofu_core_rs::engine::resident::{
+            CommandControlServer, ControlHandler, ControlRequest,
+        };
+        use tofu_storage_client::{ClientConfig, StorageBackend, StorageV2Client};
+
+        struct NoopLauncher;
+        impl SessionLauncher for NoopLauncher {
+            fn launch(
+                &self,
+                task: &StartRequest,
+                _control: Arc<TaskControl>,
+                _cancel: CancelToken,
+                _sink: Arc<dyn EventSink>,
+            ) -> Result<SessionReport, HostError> {
+                Ok(SessionReport {
+                    task_id: task.identity.task_id.clone(),
+                    attempt_id: task.identity.attempt_id.clone(),
+                    terminal: "done",
+                    terminal_committed: true,
+                    finish_reason: Some("stop".to_owned()),
+                    content: String::new(),
+                    error_kind: None,
+                    error_detail: None,
+                    requests: 1,
+                    tools: Vec::new(),
+                    published_events: 0,
+                })
+            }
+        }
+
+        struct PgHealthControlHandler {
+            pg_port: u16,
+            kinds: Vec<&'static str>,
+        }
+
+        impl ControlHandler for PgHealthControlHandler {
+            fn handle(&self, request: &ControlRequest, _closing: bool) -> Result<Value, String> {
+                assert_eq!(request.method, "health");
+                Ok(json!({
+                    "state": "ready",
+                    "durableJobs": {
+                        "storageEndpoint": ["127.0.0.1", self.pg_port],
+                        "storageTenantId": Value::Null,
+                        "kinds": self.kinds,
+                    }
+                }))
+            }
+        }
+
+        // Start a minimal storage.v1 SQL Sidecar answering system.health for postgres.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let pg_port = listener.local_addr().unwrap().port();
+        let token = "postgres-native-execution-test-token-32b";
+        let stop_sidecar = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_sidecar_bg = Arc::clone(&stop_sidecar);
+        let sidecar = std::thread::spawn(move || {
+            while !stop_sidecar_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_sidecar_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                while !stop_sidecar_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut hdr = [0u8; 4];
+                    match stream.read_exact(&mut hdr) {
+                        Ok(()) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                    let len = u32::from_be_bytes(hdr) as usize;
+                    let mut body = vec![0u8; len];
+                    if stream.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let resp = json!({
+                        "protocol": "storage.v1",
+                        "request_id": req["request_id"],
+                        "ok": true,
+                        "result": {
+                            "ready": true,
+                            "backend": "postgres",
+                            "protocol": "storage.v1",
+                            "ownerScopedWorkerClaims": 1,
+                            "ownerScopedProjectIntegration": 1,
+                            "ownerScopedOrchestrationRoleExecution": 1,
+                        },
+                        "keep_alive": {},
+                    })
+                    .to_string();
+                    let _ = stream.write_all(&(resp.len() as u32).to_be_bytes());
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::new("127.0.0.1", pg_port, token.as_bytes(), 7, None);
+        cfg.backend = StorageBackend::Postgres;
+        let client = Arc::new(StorageV2Client::new(cfg).unwrap());
+        assert!(client.capabilities().supports_native_execution);
+        assert!(client.capabilities().requires_health_capability_probe());
+
+        let handler = Arc::new(PgHealthControlHandler {
+            pg_port,
+            kinds: vec![
+                DurableOrchestrationRole::Single.worker_kind(),
+                tofu_front_host::PROJECT_INTEGRATION_JOB_KIND,
+                tofu_storage_client::trading_replay_job::kind(),
+            ],
+        });
+        let control = CommandControlServer::start("pg-exec-svc", handler, None).unwrap();
+        let endpoint = control.endpoint().clone();
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let start = stat.rfind(')').unwrap();
+        let ticks: u64 = stat[start + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("execution-service.json");
+        std::fs::write(
+            &state,
+            json!({
+                "format": "tofu.execution-service/v1",
+                "state": "ready",
+                "serviceId": endpoint.service_id,
+                "pid": std::process::id(),
+                "processStartTime": ticks,
+                "commandControl": endpoint.to_json(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(NoopLauncher)));
+        let exec = NativeExecution::new(host)
+            .with_compaction_storage(Some(Arc::clone(&client)), dir.path().to_path_buf())
+            .with_resident_control(state);
+
+        assert_eq!(
+            exec.orchestration_worker_availability(7, DurableOrchestrationRole::Single),
+            DurableJobAvailability::Available
+        );
+        assert_eq!(
+            exec.trading_replay_worker_availability(7),
+            DurableJobAvailability::Available
+        );
+        assert!(exec.integration_worker_available(7));
+        // Wrong owner still fails closed.
+        assert_eq!(
+            exec.orchestration_worker_availability(99, DurableOrchestrationRole::Single),
+            DurableJobAvailability::Unsupported
+        );
+
+        drop(control);
+        drop(client);
+        stop_sidecar.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", pg_port));
+        let _ = sidecar.join();
     }
 }

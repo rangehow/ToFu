@@ -76,7 +76,7 @@ pub fn read_connection_file_for_owner(
         _ => return Err("storage config backend and wire protocol do not match".into()),
     };
     let owner_user_id = declared_owner
-        .or(expected_owner.filter(|_| backend == StorageBackend::TofuDb))
+        .or(expected_owner.filter(|_| backend.capabilities().allows_legacy_owner_fallback))
         .filter(|&id| id > 0)
         .ok_or_else(|| "storage config requires positive owner_user_id/ownerId".to_owned())?;
     let tenant_id = match cfg.get("tenant_id").or_else(|| cfg.get("tenantId")) {

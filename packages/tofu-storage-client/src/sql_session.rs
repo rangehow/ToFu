@@ -60,6 +60,7 @@ pub(crate) struct SqlConnector {
     token: Arc<str>,
     owner: u64,
     backend: &'static str,
+    capabilities: crate::semantics::StorageCapabilities,
 }
 
 impl SqlConnector {
@@ -82,6 +83,7 @@ impl SqlConnector {
             token: Arc::from(token),
             owner: config.owner_id,
             backend: config.backend.name(),
+            capabilities: config.capabilities(),
         })
     }
 }
@@ -101,7 +103,7 @@ impl SessionConnector for SqlConnector {
             last_timeout_nanos: 0,
             token: self.token.clone(),
             owner: self.owner,
-            backend: self.backend,
+            capabilities: self.capabilities,
             reusable: false,
             worker_owner_scope: false,
             native_swarm: false,
@@ -184,101 +186,94 @@ impl SessionConnector for SqlConnector {
                 "SQL Sidecar backend does not match connection document".into(),
             ));
         }
+        let native_exec = self.capabilities.supports_native_execution;
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
-        session.native_swarm = self.backend == "sqlite"
+        session.native_swarm = native_exec
             && session.worker_owner_scope
             && health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1;
-        session.swarm_status_reads =
-            self.backend == "sqlite" && health["ownerScopedSwarmStatus"] == 1;
+        session.swarm_status_reads = native_exec && health["ownerScopedSwarmStatus"] == 1;
         session.project_integration =
             session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication =
             session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
-        session.coordinator_report_publication = self.backend == "sqlite"
+        session.coordinator_report_publication = native_exec
             && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
-        session.coordinator_board_write = self.backend == "sqlite"
-            && session.worker_owner_scope
-            && health[coordinator_board::CAPABILITY] == 1;
-        session.coordinator_deadline_delivery = self.backend == "sqlite"
+        session.coordinator_board_write =
+            native_exec && session.worker_owner_scope && health[coordinator_board::CAPABILITY] == 1;
+        session.coordinator_deadline_delivery = native_exec
             && session.worker_owner_scope
             && health[coordinator_deadline::CAPABILITY] == 1;
-        session.coordinator_deadline_recovery = self.backend == "sqlite"
+        session.coordinator_deadline_recovery = native_exec
             && session.worker_owner_scope
             && health[coordinator_deadline::RECOVERY_CAPABILITY] == 1;
-        session.coordinator_live_guidance = self.backend == "sqlite"
-            && session.worker_owner_scope
-            && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
-        session.managed_live_guidance = self.backend == "sqlite"
-            && session.worker_owner_scope
-            && health[SQLITE_MANAGED_CAPABILITY] == 1;
-        session.managed_late_guidance = self.backend == "sqlite"
+        session.coordinator_live_guidance =
+            native_exec && session.worker_owner_scope && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
+        session.managed_live_guidance =
+            native_exec && session.worker_owner_scope && health[SQLITE_MANAGED_CAPABILITY] == 1;
+        session.managed_late_guidance = native_exec
             && session.worker_owner_scope
             && health[SQLITE_MANAGED_LATE_CAPABILITY] == 1;
-        session.router_report_notice = self.backend == "sqlite"
+        session.router_report_notice = native_exec
             && session.worker_owner_scope
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
-        session.settled_turn_edit = self.backend == "sqlite"
+        session.settled_turn_edit = native_exec
             && session.worker_owner_scope
             && health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY]
                 == 1;
-        session.automation_execution = self.backend == "sqlite"
-            && session.turn_event_owner_scope
-            && health[automation::CAPABILITY] == 1;
+        session.automation_execution =
+            native_exec && session.turn_event_owner_scope && health[automation::CAPABILITY] == 1;
         session.conversation_attempt_bounds =
-            self.backend == "sqlite" && health["ownerScopedConversationAttemptBounds"] == 1;
+            native_exec && health["ownerScopedConversationAttemptBounds"] == 1;
         session.conversation_attempt_events =
-            self.backend == "sqlite" && health["ownerScopedConversationAttemptEvents"] == 1;
+            native_exec && health["ownerScopedConversationAttemptEvents"] == 1;
         session.conversation_attempt_round_receipts =
-            self.backend == "sqlite" && health["ownerScopedConversationAttemptRoundReceipts"] == 1;
+            native_exec && health["ownerScopedConversationAttemptRoundReceipts"] == 1;
         session.conversation_attempt_timing_list =
-            self.backend == "sqlite" && health["ownerScopedConversationAttemptTimingList"] == 1;
-        session.consultation_dispatch = self.backend == "sqlite"
+            native_exec && health["ownerScopedConversationAttemptTimingList"] == 1;
+        session.consultation_dispatch = native_exec
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
-        session.billing_read = self.backend == "sqlite"
-            && health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] == 1;
-        session.wallet_ledger_read = self.backend == "sqlite"
-            && health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
-        session.admin_user_read = self.backend == "sqlite"
-            && health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
-        session.admin_user_directory = self.backend == "sqlite"
-            && health[tofu_contracts::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
-        session.admin_user_patch = self.backend == "sqlite"
+        session.billing_read =
+            native_exec && health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] == 1;
+        session.wallet_ledger_read =
+            native_exec && health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
+        session.admin_user_read =
+            native_exec && health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_directory =
+            native_exec && health[tofu_contracts::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
+        session.admin_user_patch = native_exec
             && health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
-        session.admin_user_key_mint = self.backend == "sqlite"
+        session.admin_user_key_mint = native_exec
             && health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
-        session.operator_keys = self.backend == "sqlite"
-            && health[tofu_contracts::account_patch::OPERATOR_KEY_HEALTH_FIELD] == 1;
-        session.admin_user_create = self.backend == "sqlite"
+        session.operator_keys =
+            native_exec && health[tofu_contracts::account_patch::OPERATOR_KEY_HEALTH_FIELD] == 1;
+        session.admin_user_create = native_exec
             && health[tofu_contracts::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] == 1;
         session.password_session =
-            self.backend == "sqlite" && health[tofu_contracts::password_session::HEALTH_FIELD] == 1;
-        session.manual_compaction =
-            self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
-        session.desktop_pairing =
-            self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
-        session.desktop_device_waits =
-            self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaits"] == 1;
+            native_exec && health[tofu_contracts::password_session::HEALTH_FIELD] == 1;
+        session.manual_compaction = native_exec && health["ownerScopedManualCompaction"] == 1;
+        session.desktop_pairing = native_exec && health["ownerScopedDesktopPairing"] == 1;
+        session.desktop_device_waits = native_exec && health["ownerScopedDesktopDeviceWaits"] == 1;
         session.desktop_device_wait_registration =
-            self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitRegistration"] == 1;
+            native_exec && health["ownerScopedDesktopDeviceWaitRegistration"] == 1;
         session.desktop_device_wait_delivery =
-            self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitDelivery"] == 1;
+            native_exec && health["ownerScopedDesktopDeviceWaitDelivery"] == 1;
         session.desktop_connection_observation =
-            self.backend == "sqlite" && health["ownerScopedDesktopConnectionObservation"] == 1;
+            native_exec && health["ownerScopedDesktopConnectionObservation"] == 1;
         session.desktop_confirmation =
             session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
         session.desktop_defaults =
             session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
         session.desktop_replacement =
             session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
-        session.orchestration_role_admission = self.backend == "sqlite"
+        session.orchestration_role_admission = native_exec
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
-        session.blocking_chat_completion = self.backend == "sqlite"
-            && health[tofu_contracts::headless_completion_sqlite::CAPABILITY] == 1;
+        session.blocking_chat_completion =
+            native_exec && health[tofu_contracts::headless_completion_sqlite::CAPABILITY] == 1;
         session.blocking_chat_events = session.blocking_chat_completion
             && health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] == 1;
         session.chat_stream_checkpoint = session.blocking_chat_events
@@ -316,7 +311,7 @@ struct SqlSession {
     last_timeout_nanos: u64,
     token: Arc<str>,
     owner: u64,
-    backend: &'static str,
+    capabilities: crate::semantics::StorageCapabilities,
     reusable: bool,
     worker_owner_scope: bool,
     native_swarm: bool,
@@ -2242,7 +2237,7 @@ impl SessionTransport for SqlSession {
             initial_coordination_binding(self.owner, operation, payload, command_id).is_some()
                 || replacement_coordination_binding(self.owner, operation, payload, command_id)
                     .is_some();
-        let channel_outbox_read = if self.backend == "sqlite" {
+        let channel_outbox_read = if self.capabilities.supports_native_execution {
             channel_outbox_read_scope(self.owner, operation, payload)
         } else {
             None
@@ -2596,7 +2591,7 @@ impl SessionTransport for SqlSession {
             ));
         }
         let conversation_diagnostic =
-            self.backend == "sqlite" && operation == "conversation.diagnostic";
+            self.capabilities.supports_native_execution && operation == "conversation.diagnostic";
         if conversation_diagnostic
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.contains_key("tenant_id"))
@@ -2606,7 +2601,8 @@ impl SessionTransport for SqlSession {
                 "Conversation diagnostic escaped the configured owner",
             ));
         }
-        let daily_cost_read = self.backend == "sqlite" && operation == "daily_cost.latest";
+        let daily_cost_read =
+            self.capabilities.supports_native_execution && operation == "daily_cost.latest";
         if daily_cost_read
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.len() != 1)
@@ -4157,10 +4153,13 @@ mod tests {
     fn staging_marker_alone_does_not_enable_sql_consultation_dispatch() {
         use std::{net::TcpListener, thread};
 
-        for (backend, advertise, events) in [
-            ("sqlite", false, 1),
-            ("sqlite", true, 0),
-            ("postgres", true, 1),
+        for (backend, advertise, events, expect_enabled) in [
+            ("sqlite", false, 1, false),
+            ("sqlite", true, 0, false),
+            ("postgres", false, 1, false),
+            ("postgres", true, 0, false),
+            ("sqlite", true, 1, true),
+            ("postgres", true, 1, true),
         ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -4202,6 +4201,11 @@ mod tests {
                 token: Arc::from("test-sidecar-token"),
                 owner: 7,
                 backend,
+                capabilities: if backend == "postgres" {
+                    crate::StorageBackend::Postgres.capabilities()
+                } else {
+                    crate::StorageBackend::Sqlite.capabilities()
+                },
             };
             let mut session = connector.open(Duration::from_secs(10), None).unwrap();
             let response = session
@@ -4212,7 +4216,20 @@ mod tests {
                     unix_ms_after(Duration::from_secs(10)),
                 )
                 .unwrap();
-            assert_eq!(response.payload_value, Some(json!({"version":43})));
+            let expected = if expect_enabled {
+                json!({
+                    "version": 43,
+                    "projectConsultationDispatch": 1,
+                    "projectConsultationOwnerOnly": true,
+                })
+            } else {
+                json!({"version": 43})
+            };
+            assert_eq!(
+                response.payload_value,
+                Some(expected),
+                "{backend} {advertise} {events}"
+            );
             responder.join().unwrap();
         }
     }

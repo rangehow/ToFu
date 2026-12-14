@@ -69,20 +69,22 @@ impl RouteProbe for HttpRouteProbe {
     }
 }
 
-fn effective_probe_connect_timeout(
+fn effective_probe_phase_timeouts(
     proxy: Option<&str>,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Duration {
-    // For proxied HTTPS origins, reqwest's `connect_timeout` wraps local TCP,
-    // upstream HTTP CONNECT / SOCKS5 negotiation, remote DNS/TCP, and the full
-    // end-to-end TLS handshake. Bounding that multi-hop setup by the direct-TCP
-    // `connect_timeout` aborts healthy overseas proxy routes whose full HEAD
-    // completes within the shared `connect_timeout + read_timeout` probe budget.
+) -> (Duration, Duration) {
+    // For proxied origins, local TCP connect to the proxy is sub-millisecond
+    // while upstream HTTP CONNECT / SOCKS5 negotiation, remote DNS/TCP, and
+    // end-to-end TLS handshake can sit inside a single `connect_timeout` OR
+    // `read_timeout` wait. Keep `.timeout(connect_timeout + read_timeout)` as
+    // the exact total probe ceiling without cutting off healthy overseas proxy
+    // handshakes early on an individual sub-phase timer.
     if proxy.is_some() {
-        connect_timeout.saturating_add(read_timeout)
+        let total = connect_timeout.saturating_add(read_timeout);
+        (total, total)
     } else {
-        connect_timeout
+        (connect_timeout, read_timeout)
     }
 }
 
@@ -94,14 +96,12 @@ async fn probe_once(
     read_timeout: Duration,
 ) -> Option<u16> {
     let total_timeout = connect_timeout.saturating_add(read_timeout);
+    let (phase_connect, phase_read) =
+        effective_probe_phase_timeouts(proxy, connect_timeout, read_timeout);
     let client = client_builder(proxy)
         .ok()?
-        .connect_timeout(effective_probe_connect_timeout(
-            proxy,
-            connect_timeout,
-            read_timeout,
-        ))
-        .read_timeout(read_timeout)
+        .connect_timeout(phase_connect)
+        .read_timeout(phase_read)
         .timeout(total_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -346,19 +346,59 @@ mod tests {
     }
 
     #[test]
-    fn proxied_probe_connect_budget_uses_total_probe_timeout() {
+    fn proxied_probe_phase_budgets_use_total_probe_timeout() {
         assert_eq!(
-            effective_probe_connect_timeout(None, Duration::from_secs(2), Duration::from_secs(3)),
-            Duration::from_secs(2)
+            effective_probe_phase_timeouts(None, Duration::from_secs(2), Duration::from_secs(3)),
+            (Duration::from_secs(2), Duration::from_secs(3))
         );
         assert_eq!(
-            effective_probe_connect_timeout(
+            effective_probe_phase_timeouts(
                 Some("http://127.0.0.1:17890"),
                 Duration::from_secs(2),
                 Duration::from_secs(3),
             ),
-            Duration::from_secs(5)
+            (Duration::from_secs(5), Duration::from_secs(5))
         );
+    }
+
+    #[tokio::test]
+    async fn proxied_probe_succeeds_when_response_exceeds_read_timeout_but_fits_total_budget() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            loop {
+                let mut line = String::new();
+                if socket.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // Exceeds both connect_timeout (200ms) and read_timeout (300ms),
+            // while completing well inside total_timeout (500ms).
+            std::thread::sleep(Duration::from_millis(360));
+            let _ = write!(
+                socket.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        });
+
+        let status = probe_once(
+            "http://destination.test/",
+            Some(&format!("http://{address}")),
+            ProbeMethod::Head,
+            Duration::from_millis(200),
+            Duration::from_millis(300),
+        )
+        .await;
+        fixture.join().unwrap();
+        assert_eq!(status, Some(200));
     }
 
     #[tokio::test]

@@ -168,7 +168,8 @@ impl ModelRoutingStore for SharedOAuthStore {
         tenant_id: &str,
         secret_reference: &str,
     ) -> Result<Option<String>, RouteResolveError> {
-        self.0.get_secret(owner_user_id, tenant_id, secret_reference)
+        self.0
+            .get_secret(owner_user_id, tenant_id, secret_reference)
     }
 }
 
@@ -343,7 +344,12 @@ fn codex_sse_completed(
     sse
 }
 
-fn codex_target(account_id: &str, cred_id: &str, token: &str, secret_ref: &str) -> WireEndpointTarget {
+fn codex_target(
+    account_id: &str,
+    cred_id: &str,
+    token: &str,
+    secret_ref: &str,
+) -> WireEndpointTarget {
     WireEndpointTarget {
         wire_model_id: "gpt-6.2-sol".into(),
         base_url: "https://chatgpt.com/backend-api/codex".into(),
@@ -456,7 +462,12 @@ fn codex_round_trip_preserves_encrypted_reasoning_cache_affinity_turn_state_and_
         },
     ]);
 
-    let target = codex_target("acct-A", "cred-codex", "tok-A", "oauth_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let target = codex_target(
+        "acct-A",
+        "cred-codex",
+        "tok-A",
+        "oauth_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
     let mut routes = HashMap::new();
     routes.insert("gpt-6.2-sol".into(), vec![target]);
 
@@ -511,8 +522,14 @@ fn codex_round_trip_preserves_encrypted_reasoning_cache_affinity_turn_state_and_
         .is_some_and(|h| h.starts_with("responses:")));
     assert_eq!(r1_usage["_dispatch"]["subscription_provider"], "codex");
     assert_eq!(r1_usage["_dispatch"]["account_id"], "acct-A");
-    assert_eq!(r1_usage["_subscription_quota"]["primary"]["used_percent"], 18.5);
-    assert_eq!(r1_usage["_subscription_quota"]["primary"]["remaining_percent"], 81.5);
+    assert_eq!(
+        r1_usage["_subscription_quota"]["primary"]["used_percent"],
+        18.5
+    );
+    assert_eq!(
+        r1_usage["_subscription_quota"]["primary"]["remaining_percent"],
+        81.5
+    );
 
     // Verify TurnUsageTotals stamps subscriptionProvider & accountId onto apiRounds[]
     let mut totals = TurnUsageTotals::default();
@@ -572,26 +589,39 @@ fn codex_round_trip_preserves_encrypted_reasoning_cache_affinity_turn_state_and_
         captured[0].body["prompt_cache_key"],
         captured[1].body["prompt_cache_key"]
     );
-    assert_eq!(captured[0].body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(
+        captured[0].body["include"],
+        json!(["reasoning.encrypted_content"])
+    );
     assert_eq!(captured[0].body["reasoning"]["summary"], json!("auto"));
-    assert_eq!(captured[0].header("session-id"), captured[1].header("session-id"));
-    assert_eq!(captured[0].header("session-id"), captured[0].header("session_id"));
-    assert_eq!(captured[0].header("session-id"), captured[0].header("thread-id"));
+    assert_eq!(
+        captured[0].header("session-id"),
+        captured[1].header("session-id")
+    );
+    assert_eq!(
+        captured[0].header("session-id"),
+        captured[0].header("session_id")
+    );
+    assert_eq!(
+        captured[0].header("session-id"),
+        captured[0].header("thread-id")
+    );
     assert_ne!(
         captured[0].header("x-client-request-id"),
         captured[1].header("x-client-request-id")
     );
     // Round 2 echoed x-codex-turn-state from Round 1!
-    assert_eq!(captured[1].header("x-codex-turn-state"), Some("turn-state-r1"));
+    assert_eq!(
+        captured[1].header("x-codex-turn-state"),
+        Some("turn-state-r1")
+    );
     // Attempt 1 of Round 2 included the encrypted reasoning item; self-healed attempt 2 omitted it!
     let r2_attempt1_items = captured[1].body["input"].as_array().unwrap();
     assert!(r2_attempt1_items
         .iter()
         .any(|i| i["type"] == "reasoning" && i["encrypted_content"] == "gAAAAA_encrypted_round_1"));
     let r2_attempt2_items = captured[2].body["input"].as_array().unwrap();
-    assert!(r2_attempt2_items
-        .iter()
-        .all(|i| i["type"] != "reasoning"));
+    assert!(r2_attempt2_items.iter().all(|i| i["type"] != "reasoning"));
 }
 
 #[test]
@@ -843,12 +873,20 @@ fn http_401_triggers_singleflight_refresh_and_seamless_retry_for_concurrent_call
         false,
     );
     let outcome = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered-401"));
+    assert!(
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "recovered-401")
+    );
     assert_eq!(rt2.calls.load(Ordering::SeqCst), 1);
     let captured = transport.captured.lock().unwrap();
     assert_eq!(captured.len(), 2);
-    assert_eq!(captured[0].header("authorization"), Some("Bearer old-tok-401"));
-    assert_eq!(captured[1].header("authorization"), Some("Bearer brand-new-tok"));
+    assert_eq!(
+        captured[0].header("authorization"),
+        Some("Bearer old-tok-401")
+    );
+    assert_eq!(
+        captured[1].header("authorization"),
+        Some("Bearer brand-new-tok")
+    );
 }
 
 #[test]
@@ -928,7 +966,9 @@ fn terminal_401_clears_dead_refresh_token_and_fails_over_to_healthy_sibling_acco
         false,
     );
     let outcome = provider.stream(&req, &mut |_| {}, &CancelToken::new());
-    assert!(matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "served-by-sibling-B"));
+    assert!(
+        matches!(outcome, ProviderOutcome::Completed { ref text, .. } if text == "served-by-sibling-B")
+    );
 
     // Confirm dead refresh_token was atomically cleared so subsequent forced refreshes do not loop!
     let err = mgr
@@ -953,8 +993,18 @@ fn multi_account_exact_reset_429_failover_is_instant_and_preserves_sticky_cache_
         Arc::new(move || clock_ref.load(Ordering::SeqCst)),
     );
 
-    let target_a = codex_target("acct-A", "cred-1", "tok-A", "oauth_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    let target_b = codex_target("acct-B", "cred-1", "tok-B", "oauth_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let target_a = codex_target(
+        "acct-A",
+        "cred-1",
+        "tok-A",
+        "oauth_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let target_b = codex_target(
+        "acct-B",
+        "cred-1",
+        "tok-B",
+        "oauth_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
     assert_ne!(
         target_a.endpoint_key(),
         target_b.endpoint_key(),
@@ -1001,7 +1051,10 @@ fn multi_account_exact_reset_429_failover_is_instant_and_preserves_sticky_cache_
     ]);
 
     let mut routes = HashMap::new();
-    routes.insert("gpt-6.2-sol".into(), vec![target_a.clone(), target_b.clone()]);
+    routes.insert(
+        "gpt-6.2-sol".into(),
+        vec![target_a.clone(), target_b.clone()],
+    );
     let provider = ResilientStreamingProvider {
         routes,
         transport: SharedScriptedTransport(Arc::clone(&transport)),
@@ -1031,9 +1084,16 @@ fn multi_account_exact_reset_429_failover_is_instant_and_preserves_sticky_cache_
     // Call 1: Account A -> 429 -> instant 0ms failover to Account B (zero sleeps!)
     let o1 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
     assert!(matches!(o1, ProviderOutcome::Completed { ref text, .. } if text == "ok-B-1"));
-    assert_eq!(sleep_calls.load(Ordering::SeqCst), 0, "sibling failover must be 0ms");
+    assert_eq!(
+        sleep_calls.load(Ordering::SeqCst),
+        0,
+        "sibling failover must be 0ms"
+    );
     assert_eq!(breaker.state(&target_a.endpoint_key()), CircuitState::Open);
-    assert_eq!(breaker.state(&target_b.endpoint_key()), CircuitState::Closed);
+    assert_eq!(
+        breaker.state(&target_b.endpoint_key()),
+        CircuitState::Closed
+    );
 
     // At +60s (before exact 120s reset): Account A MUST remain Open!
     clock.store(base_ms + 60_000, Ordering::SeqCst);
@@ -1043,7 +1103,10 @@ fn multi_account_exact_reset_429_failover_is_instant_and_preserves_sticky_cache_
 
     // At +121s (past exact 120s protocol reset): Account A becomes HalfOpen immediately!
     clock.store(base_ms + 121_000, Ordering::SeqCst);
-    assert_eq!(breaker.state(&target_a.endpoint_key()), CircuitState::HalfOpen);
+    assert_eq!(
+        breaker.state(&target_a.endpoint_key()),
+        CircuitState::HalfOpen
+    );
     // Same conversation stays sticky to healthy Account B to preserve Prompt Cache!
     let o3 = provider.stream(&req, &mut |_| {}, &CancelToken::new());
     assert!(matches!(o3, ProviderOutcome::Completed { ref text, .. } if text == "ok-B-sticky"));
@@ -1070,7 +1133,10 @@ fn protocol_reset_parsers_handle_codex_anthropic_gemini_and_rfc9110_dates() {
     let (_, an_meta) = parse_upstream_response_meta(
         vec![
             ("anthropic-ratelimit-unified-5h-utilization", "1.0"),
-            ("anthropic-ratelimit-unified-5h-reset", "2026-10-21T07:28:00Z"),
+            (
+                "anthropic-ratelimit-unified-5h-reset",
+                "2026-10-21T07:28:00Z",
+            ),
         ],
         now_ms,
     );
@@ -1226,7 +1292,12 @@ fn local_codex_record_stays_valid_inside_300s_refresh_buffer_until_actual_expiry
     // At exact expiry: is_expired becomes true.
     assert!(record.is_expired(1_800_000_120.0));
     // Verify ReasoningBlock cross-account isolation in wire prep
-    let target_b = codex_target("acct-B", "cred-1", "tok-B", "oauth_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let target_b = codex_target(
+        "acct-B",
+        "cred-1",
+        "tok-B",
+        "oauth_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
     let mut routes = HashMap::new();
     routes.insert("gpt-6.2-sol".into(), vec![target_b]);
     let transport = ScriptedTransport::new(vec![ScriptedStreamResponse {

@@ -279,7 +279,10 @@ impl OAuthTokenRecord {
             })
             .filter(|f| f.is_finite() && *f >= 0.0)
             .unwrap_or(0.0);
-        if expire_unix_secs <= 0.0 && !access_token.is_empty() && provider == OAuthProviderKind::Codex {
+        if expire_unix_secs <= 0.0
+            && !access_token.is_empty()
+            && provider == OAuthProviderKind::Codex
+        {
             if let Some(jwt_exp) = decode_jwt_exp(&access_token) {
                 if jwt_exp.is_finite() && jwt_exp > 0.0 {
                     expire_unix_secs = jwt_exp;

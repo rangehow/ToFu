@@ -657,7 +657,12 @@ fn is_subscription_billing_round(
     provider: Option<&str>,
     plan_ids: &std::collections::BTreeSet<String>,
 ) -> bool {
-    if non_empty_str(round_or_turn, &["subscriptionProvider", "subscription_provider"]).is_some() {
+    if non_empty_str(
+        round_or_turn,
+        &["subscriptionProvider", "subscription_provider"],
+    )
+    .is_some()
+    {
         return true;
     }
     if let Some(disp) = round_or_turn

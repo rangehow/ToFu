@@ -2045,7 +2045,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 200,
             retry_after_secs: None,
-                response_meta: Default::default(),
+            response_meta: Default::default(),
             reader: Box::new(Cursor::new(oa_body.into_bytes())),
         },
         "trace-oa-zero",
@@ -2086,7 +2086,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 200,
             retry_after_secs: None,
-                response_meta: Default::default(),
+            response_meta: Default::default(),
             reader: Box::new(Cursor::new(
                 format!("{an_start}{an_text}{an_delta}{an_stop}").into_bytes(),
             )),
@@ -2115,7 +2115,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 200,
             retry_after_secs: None,
-                response_meta: Default::default(),
+            response_meta: Default::default(),
             reader: Box::new(Cursor::new(
                 format!("{an_start}{an_text}{an_delta}{an_stop}data: trailing\n\n").into_bytes(),
             )),
@@ -2136,7 +2136,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 502,
             retry_after_secs: None,
-                response_meta: Default::default(),
+            response_meta: Default::default(),
             reader: Box::new(Cursor::new(b"upstream bad gateway".to_vec())),
         },
         "trace-502",
@@ -2572,7 +2572,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
                 return Ok(StreamingHttpBody {
                     status: 200,
                     retry_after_secs: None,
-                response_meta: Default::default(),
+                    response_meta: Default::default(),
                     reader: Box::new(Cursor::new(resp.into_bytes())),
                 });
             }
@@ -2587,7 +2587,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
                 return Ok(StreamingHttpBody {
                     status: 404,
                     retry_after_secs: None,
-                response_meta: Default::default(),
+                    response_meta: Default::default(),
                     reader: Box::new(Cursor::new(
                         b"{\"error\":{\"code\":404,\"message\":\"CachedContent not found\"}}"
                             .to_vec(),

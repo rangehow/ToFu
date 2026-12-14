@@ -1518,7 +1518,9 @@ where
             "anthropic-ratelimit-requests-remaining" | "x-ratelimit-remaining-requests" => {
                 req_remaining = val.parse::<u64>().ok();
             }
-            "anthropic-ratelimit-requests-reset" | "x-ratelimit-reset-requests" | "ratelimit-reset" => {
+            "anthropic-ratelimit-requests-reset"
+            | "x-ratelimit-reset-requests"
+            | "ratelimit-reset" => {
                 if let Some(ms) = parse_reset_timestamp_ms(val, now_ms) {
                     req_reset_ms = Some(req_reset_ms.map_or(ms, |p| p.max(ms)));
                 }
@@ -1657,8 +1659,9 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                         .as_f64()
                         .filter(|f| f.is_finite() && *f > 0.0)
                         .map(|f| now_ms.saturating_add((f * 1000.0).ceil() as u64)),
-                    Value::String(s) => parse_protocol_duration_ms(s)
-                        .map(|delta| now_ms.saturating_add(delta)),
+                    Value::String(s) => {
+                        parse_protocol_duration_ms(s).map(|delta| now_ms.saturating_add(delta))
+                    }
                     _ => None,
                 };
                 observe(ts);
@@ -1672,8 +1675,7 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                     .and_then(Value::as_str)
                 {
                     observe(
-                        parse_protocol_duration_ms(delay)
-                            .map(|delta| now_ms.saturating_add(delta)),
+                        parse_protocol_duration_ms(delay).map(|delta| now_ms.saturating_add(delta)),
                     );
                 }
             }
@@ -3611,7 +3613,13 @@ fn send_on_h2(
                 }
             }
         });
-        let _ = head_tx.send(Ok((status, retry_after_secs, response_meta, pull_tx, chunk_rx)));
+        let _ = head_tx.send(Ok((
+            status,
+            retry_after_secs,
+            response_meta,
+            pull_tx,
+            chunk_rx,
+        )));
     });
 
     match head_rx.recv() {
@@ -4725,10 +4733,7 @@ fn dispatch_delta(
             name,
             arguments,
         } => {
-            let restored_name = claude_tool_name_map
-                .get(&name)
-                .cloned()
-                .unwrap_or(name);
+            let restored_name = claude_tool_name_map.get(&name).cloned().unwrap_or(name);
             on_item(StreamItem::ToolCall(ToolCall {
                 id,
                 name: restored_name,
@@ -5801,7 +5806,9 @@ impl ProviderCircuitBreaker {
                 .iter()
                 .min_by_key(|t| {
                     let entry = map.get(&t.endpoint_key());
-                    let reset = entry.and_then(|c| c.exact_reset_until_ms).unwrap_or(u64::MAX);
+                    let reset = entry
+                        .and_then(|c| c.exact_reset_until_ms)
+                        .unwrap_or(u64::MAX);
                     let last = entry.map(|c| c.last_failure_ms).unwrap_or(0);
                     (reset, last)
                 })
@@ -5840,9 +5847,7 @@ impl ProviderCircuitBreaker {
                     .and_then(|e| e.quota.as_ref())
                     .and_then(|q| q.max_used_percent);
                 match (used_a, used_b) {
-                    (Some(ua), Some(ub)) if (ua - ub).abs() > f64::EPSILON => {
-                        ua.total_cmp(&ub)
-                    }
+                    (Some(ua), Some(ub)) if (ua - ub).abs() > f64::EPSILON => ua.total_cmp(&ub),
                     _ => idx_a.cmp(idx_b),
                 }
             });
@@ -7190,20 +7195,20 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     }
                                     let bind_sticky = !target.account_id.is_empty()
                                         || !target.subscription_provider.is_empty();
-                                    let projected_quota = if let Some(ref cb) = self.circuit_breaker
-                                    {
-                                        cb.record_success_with_telemetry(
-                                            &ep_key,
-                                            &self.lineage,
-                                            &lineage_model_key,
-                                            bind_sticky,
-                                            &response_meta,
-                                        )
-                                    } else {
-                                        response_meta.quota.as_ref().and_then(|q| {
-                                            project_subscription_quota_json(q, None)
-                                        })
-                                    };
+                                    let projected_quota =
+                                        if let Some(ref cb) = self.circuit_breaker {
+                                            cb.record_success_with_telemetry(
+                                                &ep_key,
+                                                &self.lineage,
+                                                &lineage_model_key,
+                                                bind_sticky,
+                                                &response_meta,
+                                            )
+                                        } else {
+                                            response_meta.quota.as_ref().and_then(|q| {
+                                                project_subscription_quota_json(q, None)
+                                            })
+                                        };
                                     if let ProviderOutcome::Completed { ref mut usage, .. } =
                                         report.outcome
                                     {

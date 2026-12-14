@@ -732,12 +732,14 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
     }
     let effort = responses_effort(&body, route)?;
     let retention = responses_prompt_cache_retention(&body, route).map(str::to_owned);
-    let reasoning_summary = body
-        .shift_remove("_responses_reasoning_summary")
-        .and_then(|v| match v {
-            Value::String(s) if matches!(s.as_str(), "auto" | "concise" | "detailed") => Some(s),
-            _ => None,
-        });
+    let reasoning_summary =
+        body.shift_remove("_responses_reasoning_summary")
+            .and_then(|v| match v {
+                Value::String(s) if matches!(s.as_str(), "auto" | "concise" | "detailed") => {
+                    Some(s)
+                }
+                _ => None,
+            });
     let text_verbosity = body
         .shift_remove("_responses_text_verbosity")
         .and_then(|v| match v {
@@ -747,9 +749,7 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
     let service_tier = body
         .shift_remove("_service_tier")
         .and_then(|v| match v {
-            Value::String(s)
-                if matches!(s.as_str(), "auto" | "default" | "flex" | "priority") =>
-            {
+            Value::String(s) if matches!(s.as_str(), "auto" | "default" | "flex" | "priority") => {
                 Some(s)
             }
             _ => None,
@@ -876,12 +876,13 @@ fn to_responses(mut body: Msg, route: &RouteSpec<'_>, owned_images: bool) -> Res
                     let Value::Object(mut item_map) = item else {
                         continue;
                     };
-                    let encrypted = item_map
-                        .shift_remove("encrypted_content")
-                        .and_then(|v| match v {
-                            Value::String(s) if !s.is_empty() => Some(s),
-                            _ => None,
-                        });
+                    let encrypted =
+                        item_map
+                            .shift_remove("encrypted_content")
+                            .and_then(|v| match v {
+                                Value::String(s) if !s.is_empty() => Some(s),
+                                _ => None,
+                            });
                     let Some(encrypted_content) = encrypted else {
                         continue;
                     };

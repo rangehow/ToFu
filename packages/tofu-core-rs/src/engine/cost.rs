@@ -307,9 +307,7 @@ impl TurnUsageTotals {
             .map(str::to_owned);
         let account_id = dispatch
             .as_ref()
-            .and_then(|d| {
-                non_empty_str(d, "account_id").or_else(|| non_empty_str(d, "accountId"))
-            })
+            .and_then(|d| non_empty_str(d, "account_id").or_else(|| non_empty_str(d, "accountId")))
             .map(str::to_owned);
 
         if let Some(elapsed) = usage_map.get("stream_elapsed_ms").and_then(Value::as_u64) {

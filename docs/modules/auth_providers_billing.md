@@ -114,7 +114,7 @@ Specifications: `packages/tofu-model-routing` unit tests (`cargo test`), the own
 - Mutating or copying `~/.codex/auth.json` on service refresh (violates borrowed-credential ownership and races the external Codex CLI).
 - Implementing separate refresh/quota/failover loops per vendor (Codex vs Claude vs Gemini) instead of one shared provider wire + OAuth chassis (violates Principle 4).
 
-**Specifications:** `packages/tofu-core-rs/tests/oauth_codex_excellence.rs`, `packages/tofu-oauth` unit tests, `packages/tofu-core-rs` (`engine_phase4_full_runtime`, `engine_provider_wire`, `engine_streaming_and_tools`), `packages/tofu-front-host` (`oauth_flow`, `oauth_live_quota`, `oauth_accounts`, `office_payroll`, `resources_hub`), and `frontend/src/surfaces/conversation-dock/surface.test.ts`.
+**Specifications:** `packages/tofu-core-rs/tests/oauth_codex_excellence.rs`, `packages/tofu-oauth` unit tests, `packages/tofu-core-rs` (`engine_phase4_full_runtime`, `engine_provider_wire`, `engine_streaming_and_tools`), `packages/tofu-front-rs/host` (`oauth_flow`, `oauth_live_quota`, `oauth_accounts`, `office_payroll`, `resources_hub`), and `frontend/src/surfaces/conversation-dock/surface.test.ts`.
 
 ## Personal Antigravity subscription login
 

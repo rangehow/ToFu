@@ -1761,7 +1761,9 @@ struct ProvisionedModelSpec {
 fn is_valid_oauth_account_secret_ref(s: &str) -> bool {
     s.len() == 38
         && s.starts_with("oauth_")
-        && s[6..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && s[6..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Produce a `subscription_accounts[].secret_reference` matching
@@ -1886,10 +1888,7 @@ fn load_codex_provision_models(config_dir: &Path, plan: &str) -> Vec<Provisioned
                             "source": "configured",
                         }))
                     };
-                    let prio = entry
-                        .get("priority")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(100);
+                    let prio = entry.get("priority").and_then(Value::as_i64).unwrap_or(100);
                     rows.push((
                         prio,
                         ProvisionedModelSpec {
@@ -1999,7 +1998,11 @@ mod oauth_flow_unit_tests {
         assert_eq!(models[0].context_window, 500_000);
         assert_eq!(
             models[0].capabilities,
-            vec!["text".to_owned(), "vision".to_owned(), "thinking".to_owned()]
+            vec![
+                "text".to_owned(),
+                "vision".to_owned(),
+                "thinking".to_owned()
+            ]
         );
         let prof = models[0].inference_profile.as_ref().unwrap();
         assert_eq!(prof["reasoning"]["default_effort"], "low");

@@ -303,7 +303,11 @@ mod tests {
             ProviderVendor::OpenAi
         );
         assert_eq!(
-            ProviderVendor::detect("oauth_claude", "https://api.anthropic.com/v1", "claude-opus-5"),
+            ProviderVendor::detect(
+                "oauth_claude",
+                "https://api.anthropic.com/v1",
+                "claude-opus-5"
+            ),
             ProviderVendor::Anthropic
         );
         assert_eq!(

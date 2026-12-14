@@ -1078,7 +1078,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         let deployments = collect_objects(document.get("deployments"));
         let credentials = collect_objects(document.get("credentials"));
         let subscription_accounts = collect_objects(document.get("subscription_accounts"));
-        let plan_subscription_ids = tofu_model_routing::subscriptions::known_plan_subscription_ids();
+        let plan_subscription_ids =
+            tofu_model_routing::subscriptions::known_plan_subscription_ids();
         let revocations = index_revocations(document.get("revocation_history"));
 
         type ResolvedTargets<'a> = (Option<(String, String)>, Vec<&'a Map<String, Value>>);
@@ -1717,7 +1718,9 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                                 let resolved_acct_id = if !tok.account_id.trim().is_empty() {
                                     tok.account_id.trim().to_owned()
                                 } else if provider_kind == OAuthProviderKind::Codex {
-                                    tofu_oauth::jwt::codex_access_token_account_id(&tok.access_token)
+                                    tofu_oauth::jwt::codex_access_token_account_id(
+                                        &tok.access_token,
+                                    )
                                 } else {
                                     String::new()
                                 };

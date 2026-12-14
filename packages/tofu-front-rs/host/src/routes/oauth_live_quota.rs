@@ -444,8 +444,7 @@ pub(crate) async fn resolve_bearer_for_account_row(
         .filter(|s| !s.is_empty());
 
     if let Some(reference) = secret_ref {
-        if let Some(secret) =
-            read_stored_oauth_secret_json(routes, owner, &tenant, reference).await
+        if let Some(secret) = read_stored_oauth_secret_json(routes, owner, &tenant, reference).await
         {
             if let Some(token) = secret
                 .get("access_token")
@@ -577,7 +576,10 @@ pub(crate) async fn spawn_background_refresh_if_needed(
     let Ok(owner_u64) = u64::try_from(owner) else {
         return;
     };
-    if !routes.oauth_live_quota.try_begin_flight(owner, provider, "") {
+    if !routes
+        .oauth_live_quota
+        .try_begin_flight(owner, provider, "")
+    {
         return;
     }
     let bearer = match provider {

@@ -918,6 +918,10 @@ impl SystemTaskWatch {
         }
     }
 
+    pub(crate) fn is_unread(&self) -> bool {
+        self.unread.load(Ordering::SeqCst)
+    }
+
     /// The flag the driver passes to a gated epoch as its stop flag.
     pub(crate) fn interrupt(&self) -> &AtomicBool {
         &self.interrupt
@@ -949,8 +953,13 @@ impl SystemTaskWatch {
 
     fn publish(&self, held: bool) {
         self.unread.store(false, Ordering::SeqCst);
-        if !self.held.swap(held, Ordering::SeqCst) && held {
+        let was_held = self.held.swap(held, Ordering::SeqCst);
+        if !was_held && held {
             self.raise_for_stop();
+        } else if was_held && !held {
+            if let Some(driver) = self.driver.get() {
+                driver.unpark();
+            }
         }
     }
 }

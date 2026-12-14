@@ -27,10 +27,29 @@ pub type KvEntry = (Vec<u8>, Vec<u8>);
 /// Visitor invoked per streamed entry by [`KvRead::scan_prefix_each`].
 pub type KvScanVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<(), IndexError>;
 
+/// Visitor invoked with a borrowed value slice by [`KvRead::get_with`].
+pub type KvValueVisitor<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), IndexError>;
+
 /// Read-only ordered key-value view (e.g., an MVCC snapshot or read transaction).
 pub trait KvRead {
     /// Retrieves the value associated with `key`, or `None` if absent.
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError>;
+
+    /// Invokes `f` with a borrowed slice of the value associated with `key` if present,
+    /// returning `Ok(true)` if the key existed and `Ok(false)` otherwise.
+    ///
+    /// The default implementation delegates to [`KvRead::get`], keeping all existing
+    /// implementors source-compatible while allowing in-memory or zero-copy backends
+    /// to eliminate per-lookup `Vec<u8>` clones on hot paths.
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        match self.get(key)? {
+            Some(bytes) => {
+                f(&bytes)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
 
     /// Scans all key-value pairs whose key begins with `prefix`, ordered lexicographically by key.
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError>;
@@ -65,6 +84,11 @@ impl<T: KvRead + ?Sized> KvRead for &T {
     }
 
     #[inline]
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        (**self).get_with(key, f)
+    }
+
+    #[inline]
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {
         (**self).scan_prefix(prefix)
     }
@@ -79,6 +103,11 @@ impl<T: KvRead + ?Sized> KvRead for &mut T {
     #[inline]
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
         (**self).get(key)
+    }
+
+    #[inline]
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        (**self).get_with(key, f)
     }
 
     #[inline]
@@ -191,6 +220,16 @@ impl MemKv {
 impl KvRead for MemKv {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, IndexError> {
         Ok(self.inner.get(key).cloned())
+    }
+
+    fn get_with(&self, key: &[u8], f: KvValueVisitor<'_>) -> Result<bool, IndexError> {
+        match self.inner.get(key) {
+            Some(v) => {
+                f(v)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<KvEntry>, IndexError> {

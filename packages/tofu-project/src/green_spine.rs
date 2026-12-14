@@ -56,8 +56,10 @@ impl PathOverlapAlert {
 
 #[derive(Default)]
 struct RadarState {
-    /// `(project_root, relative_path) -> (actor_id -> last_touch_ms)`
-    touches: HashMap<(String, String), BTreeMap<String, u64>>,
+    /// `project_root -> (relative_path -> (actor_id -> last_touch_ms))`
+    /// Nested maps allow borrowed `&str` lookups with zero `String` allocations
+    /// on repeated touches of existing project/path/actor keys.
+    touches: HashMap<String, HashMap<String, BTreeMap<String, u64>>>,
 }
 
 /// Process-wide Integration Radar tracking concurrent file edits across sibling
@@ -136,17 +138,45 @@ impl IntegrationRadar {
         }
         let cutoff = now_ms.saturating_sub(ttl_ms);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = guard
-            .touches
-            .entry((proj.to_owned(), rel.to_owned()))
-            .or_default();
+        let proj_map = match guard.touches.get_mut(proj) {
+            Some(map) => map,
+            None => guard.touches.entry(proj.to_owned()).or_default(),
+        };
+        let entry = match proj_map.get_mut(rel) {
+            Some(map) => map,
+            None => proj_map.entry(rel.to_owned()).or_default(),
+        };
         entry.retain(|_, ts| *ts >= cutoff);
-        let overlapping: Vec<String> = entry
-            .keys()
-            .filter(|other| other.as_str() != actor)
-            .cloned()
-            .collect();
-        entry.insert(actor.to_owned(), now_ms);
+
+        // Fast path: when zero or one live actor exists and any single live
+        // actor is the caller, there is no overlap (zero Vec / String allocs).
+        if entry.is_empty() {
+            entry.insert(actor.to_owned(), now_ms);
+            return None;
+        }
+        if entry.len() == 1 {
+            if let Some(ts) = entry.get_mut(actor) {
+                *ts = now_ms;
+                return None;
+            }
+        }
+
+        let mut overlapping: Vec<String> = Vec::with_capacity(entry.len());
+        let mut actor_present = false;
+        for other in entry.keys() {
+            if other.as_str() == actor {
+                actor_present = true;
+            } else {
+                overlapping.push(other.clone());
+            }
+        }
+        if actor_present {
+            if let Some(ts) = entry.get_mut(actor) {
+                *ts = now_ms;
+            }
+        } else {
+            entry.insert(actor.to_owned(), now_ms);
+        }
         if overlapping.is_empty() {
             None
         } else {
@@ -163,9 +193,12 @@ impl IntegrationRadar {
     /// Remove all tracked touches owned by a finished/landed `actor_id`.
     pub fn clear_actor(&self, actor_id: &str) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.touches.retain(|_, actors| {
-            actors.remove(actor_id);
-            !actors.is_empty()
+        guard.touches.retain(|_, paths| {
+            paths.retain(|_, actors| {
+                actors.remove(actor_id);
+                !actors.is_empty()
+            });
+            !paths.is_empty()
         });
     }
 
@@ -173,11 +206,11 @@ impl IntegrationRadar {
     pub fn active_overlaps(&self, project_root: &str) -> Vec<(String, Vec<String>)> {
         let cutoff = now_unix_ms().saturating_sub(DEFAULT_RADAR_TTL_MS);
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(paths) = guard.touches.get(project_root) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
-        for ((proj, rel), actors) in &guard.touches {
-            if proj != project_root {
-                continue;
-            }
+        for (rel, actors) in paths {
             let live: Vec<String> = actors
                 .iter()
                 .filter(|(_, ts)| **ts >= cutoff)

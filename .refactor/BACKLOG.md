@@ -72,12 +72,12 @@
   - **Action**: Split into cohesive semantic submodules (`mod.rs`, `syntax.rs`, `values.rs`, `expansion.rs`, `shell_state.rs`, `analyzer.rs`, `tests.rs`) preserving every delete-guard invariant.
   - **Verify**: `make test-project && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-07: Decompose `packages/tofu-storage-client/src/sql_session.rs` (4,261 LOC) & `policy.rs` inline tests (L1)**
+- [x] **[DONE] `3ce9320db` P1-07: Decompose `packages/tofu-storage-client/src/sql_session.rs` (4,260 LOC -> 11 modules <=779 LOC) & `policy.rs` inline tests (1,068 -> 568 LOC) (L1)**
   - **Target**: `packages/tofu-storage-client/src/sql_session/`, `packages/tofu-storage-client/src/policy/`
   - **Action**: Split `sql_session.rs` by semantic concern (connection/auth, framing/protocol, query/command dispatch, turn/conversation operations, tests) and move `policy.rs` inline tests (504 LOC) into sibling `tests.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-storage-client && make architecture-check`
 
-- [ ] **[TODO] P1-08: Decompose `packages/tofu-search/rust/src/http_fetch.rs` (4,340 LOC, L1)**
+- [ ] **[IN_PROGRESS] P1-08: Decompose `packages/tofu-search/rust/src/http_fetch.rs` (4,340 LOC, L1)**
   - **Target**: `packages/tofu-search/rust/src/http_fetch/`
   - **Action**: Split into cohesive semantic submodules (URL/SSRF safety policy, HTTP client/request/redirect handling, body decoding/charset, extraction/caching, tests).
   - **Verify**: `cargo test --locked --offline -p tofu-search-native && make architecture-check`

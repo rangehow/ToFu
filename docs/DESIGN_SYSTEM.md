@@ -667,6 +667,22 @@ digests to hide raw hex colors would defeat the style-token ratchet.
 
 **Alternatives rejected:** Allowing fallback-less undefined custom properties on legacy files would let silent `initial` bugs persist; keeping `highlight.js/styles/github-dark.css` with per-theme overrides duplicated CSS across startup and theme sheets; leaving `07-settings-providers-onboarding.css` critical forced every chat load to parse ~17.5 KB of Settings/Onboarding modal rules.
 
+### Tactile controls, unified Settings studio & live composer fixes (2026-12-14)
+
+**Problem:** Live visual inspection across all 19 Settings tabs and 3 themes (`tofu`, `dark`, `light`) exposed four systematic craft failures:
+1. Six independent toggle switch styles (`.stg-toggle`, `.ui-switch`, `.memory-toggle-switch`, `.kb-switch`, `.auth-src-switch`, `.pp-switch-track`) and four inconsistent range sliders (including a bloated `24px`-thick `.depth-slider` whose dark-mode thumb collapsed into a dark void) broke visual cohesion.
+2. Settings subpages mixed 2005 skeuomorphic gold/red gradients (`06-settings-modal-shell.css`, `04-search-network-advanced.css`), Neo-Brutalist dashed borders (`07-access-matrix.css`, `tools-inventory.css`, `02-mcp-apps.css`), modal width jumps (`preferences` resizing to 1180px), double select chevrons (`devices`), and hardcoded `#fff`/`#fffef5`/`rgba(26,24,20,...)` paints that broke Dark mode.
+3. Moving `02-image-toolbar.css` and `09-cinema-studio.css` into `deferredSections` stripped `.ig-toolbar`/`.cinema-toolbar` of an initial `display:none` rule in critical CSS, leaking raw unstyled browser buttons into the live chat composer; `.preset-toggle` lacked `max-width:100%`, causing `#presetEffortBadge` to overlap `#chatModeToggle` when the Conversation Dock opened.
+4. `designs/ui-lab/index.html` did not load the deferred Settings & Composer stylesheets, leaving UI Lab `settings` captures unstyled.
+
+**Decision:**
+- Defined shared tactile switch tokens (`--switch-{track-off,track-off-hover,track-border,track-inset,track-on,track-on-hover,thumb,thumb-on,thumb-shadow}`) and precision slider tokens (`--slider-{track,track-inset,fill,thumb-bg,thumb-border,thumb-shadow,thumb-halo,dot,dot-on}`), plus `--s-canvas`/`--s-card-hover` per theme in `00-design-tokens.css`; unified all six toggle families and all four range sliders (including `6px` precision `.depth-slider` rail + `18px` ringed luminous thumb, keeping `--depth-thumb-size` contract intact).
+- Migrated `06-settings-modal-shell.css` off `legacyTokenSha256` to 100% strict design tokens (`legacyTokenSha256`: 9 → **8**), standardized Settings onto one non-jumping `min(1040px, 94vw)` shell (`212px` sidebar rail + recessed `--s-canvas` + elevated `--s-white` cards), upgraded `.theme-preview` into miniature workspace cards, eliminated all remaining skeuomorphic gradients/hardcoded light fills across Settings subpages, structured `general`/`advanced`/`preset`/`devices` panels into cohesive `.settings-card`/`.devices-card` containers, and fixed double chevrons on `.settings-panel .ui-select > select`.
+- Restored critical `.ig-toolbar,.cinema-toolbar{display:none}` in `02-composer-toolbar.css`, added `max-width:100%` on `.preset-toggle` / `.preset-toggle-wrapper` in `39-shell-polish.css`, and linked the deferred Settings/Composer stylesheets in `designs/ui-lab/index.html`.
+
+**Alternatives rejected:** Adding per-tab `[data-theme="dark"]` overrides would perpetuate cascade drift; keeping modal width jumps for `preferences` caused jarring flicker when switching tabs; copying `02-image-toolbar.css` back into critical CSS would regress startup CSS size when a single 1-line `display:none` rule in `02-composer-toolbar.css` solves the leak cleanly.
+
+
 
 
 

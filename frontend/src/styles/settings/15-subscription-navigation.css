@@ -35,7 +35,8 @@
 .oauth-subscription-intro h2 {
   margin: 0;
   font-size: var(--font-size-2xl);
-  font-weight: var(--weight-bold);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.015em;
   line-height: var(--leading-title);
   color: var(--s-ink);
 }
@@ -194,10 +195,9 @@
   background: color-mix(in srgb, var(--success-bg) 18%, var(--s-white));
 }
 .oauth-subscription-grid .oauth-subscription-tile:hover {
-  border-color: var(--s-gold-dim);
-  background: var(--bg-hover);
+  border-color: var(--accent-border);
+  background: var(--s-card-hover);
   box-shadow: var(--s-shadow-sm);
-  transform: translateY(-1px);
 }
 .oauth-subscription-grid .oauth-subscription-tile:focus-visible {
   outline: 2px solid var(--s-gold-dim);

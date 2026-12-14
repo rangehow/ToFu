@@ -233,23 +233,26 @@
 .memory-card-actions{display:flex;gap:var(--space-1);align-items:center;flex-shrink:0}
 .memory-toggle-switch{display:inline-flex;align-items:center;cursor:pointer;flex-shrink:0}
 .memory-toggle-track{
-  width:32px;height:18px;
-  background:var(--s-toggle-track);
-  border:1px solid var(--border);
+  width:34px;height:19px;
+  background:var(--switch-track-off);
+  border:1px solid var(--switch-track-border);
+  box-shadow:var(--switch-track-inset);
   border-radius:var(--radius-pill);
   position:relative;
-  transition:background var(--motion-base) var(--ease-standard),border-color var(--motion-base) var(--ease-standard);
+  transition:background var(--motion-base) var(--ease-standard),border-color var(--motion-base) var(--ease-standard),box-shadow var(--motion-fast) var(--ease-standard);
 }
+.memory-toggle-switch:hover .memory-toggle-track{background:var(--switch-track-off-hover)}
 .memory-toggle-thumb{
   position:absolute;top:calc(2 * var(--control-edge-inset));left:calc(2 * var(--control-edge-inset));
-  width:12px;height:12px;
+  width:13px;height:13px;
   border-radius:var(--radius-pill);
-  background:var(--s-toggle-thumb);
-  box-shadow:var(--knob-shadow);
-  transition:left var(--motion-base) var(--ease-standard),background var(--motion-base) var(--ease-standard);
+  background:var(--switch-thumb);
+  box-shadow:var(--switch-thumb-shadow);
+  transition:transform var(--motion-base) var(--ease-spring),background var(--motion-base) var(--ease-standard);
 }
-.memory-toggle-switch.on .memory-toggle-track{background:var(--accent);border-color:var(--accent)}
-.memory-toggle-switch.on .memory-toggle-thumb{left:var(--space-4);background:var(--text-on-accent)}
+.memory-toggle-switch.on .memory-toggle-track{background:var(--switch-track-on);border-color:var(--switch-track-on);box-shadow:none}
+.memory-toggle-switch.on:hover .memory-toggle-track{background:var(--switch-track-on-hover);border-color:var(--switch-track-on-hover)}
+.memory-toggle-switch.on .memory-toggle-thumb{transform:translateX(15px);background:var(--switch-thumb-on)}
 .memory-delete-btn{
   background:none;border:none;cursor:pointer;
   padding:var(--space-1);

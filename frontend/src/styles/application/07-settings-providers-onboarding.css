@@ -501,6 +501,11 @@
   background-size: 12px;
   cursor: pointer;
 }
+/* .ui-select already draws its own masked currentColor chevron via ::after —
+   suppress the ambient background chevron so selects never show double arrows. */
+.settings-panel .ui-select > select {
+  background-image: none;
+}
 .settings-panel select:hover {
   border-color: var(--border-light);
   background-color: var(--surface-control-hover);
@@ -512,27 +517,56 @@
   box-shadow: var(--focus-ring);
 }
 .settings-panel input[type="range"] {
-  box-shadow: none;
-  background: var(--s-skin);
-  border: 1px solid var(--s-line-strong);
-  height: 8px;
-  border-radius: 999px;
+  -webkit-appearance: none;
+  appearance: none;
+  box-shadow: var(--slider-track-inset);
+  background: var(--slider-track);
+  border: 0;
+  height: 6px;
+  border-radius: var(--radius-pill);
   padding: 0;
   margin: 0;
+  cursor: pointer;
 }
 .settings-panel input[type="range"]:focus {
   transform: none;
-  box-shadow: none;
+  box-shadow: var(--slider-track-inset);
+}
+.settings-panel input[type="range"]:focus-visible::-webkit-slider-thumb {
+  box-shadow: var(--focus-ring), var(--slider-thumb-shadow);
+}
+.settings-panel input[type="range"]:focus-visible::-moz-range-thumb {
+  box-shadow: var(--focus-ring), var(--slider-thumb-shadow);
 }
 .settings-panel input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 18px;
-  height: 18px;
+  appearance: none;
+  width: 17px;
+  height: 17px;
   border-radius: 50%;
-  background: var(--s-gold);
-  border: 1px solid var(--s-line-strong);
-  box-shadow: var(--s-shadow-xs);
+  background: var(--slider-thumb-bg);
+  border: 2px solid var(--slider-thumb-border);
+  box-shadow: var(--slider-thumb-shadow);
   cursor: pointer;
+  transition: transform var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+.settings-panel input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+  box-shadow: var(--slider-thumb-halo), var(--slider-thumb-shadow);
+}
+.settings-panel input[type="range"]::-moz-range-thumb {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--slider-thumb-bg);
+  border: 2px solid var(--slider-thumb-border);
+  box-shadow: var(--slider-thumb-shadow);
+  cursor: pointer;
+  transition: transform var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+.settings-panel input[type="range"]::-moz-range-thumb:hover {
+  transform: scale(1.1);
+  box-shadow: var(--slider-thumb-halo), var(--slider-thumb-shadow);
 }
 .settings-panel .range-row {
   display: flex;

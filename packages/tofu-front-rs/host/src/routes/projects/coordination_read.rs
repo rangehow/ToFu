@@ -1136,7 +1136,53 @@ async fn load_latest_budget_and_assignments(
                 Value::String("requests".to_owned()),
             );
             req_payload.insert("id".to_owned(), Value::String(latest_id_hash.clone()));
-            let req_raw = routes.query("project.dispatch.get", req_payload).await?;
+
+            let prefix = format!("assignments:budget:{latest_id_hash}:");
+            let req_fut = routes.query("project.dispatch.get", req_payload);
+            let ids_fut = async {
+                let mut assignment_ids: Vec<String> = Vec::new();
+                let mut after_key = String::new();
+                loop {
+                    let mut list_payload = Map::new();
+                    list_payload.insert("user_id".to_owned(), Value::from(owner));
+                    list_payload
+                        .insert("project_path".to_owned(), Value::String(project.to_owned()));
+                    list_payload
+                        .insert("collection".to_owned(), Value::String("indexes".to_owned()));
+                    list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+                    list_payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
+                    list_payload.insert("limit".to_owned(), Value::from(DISPATCH_PAGE_ROWS));
+                    let page_raw = routes.query("project.dispatch.list", list_payload).await?;
+                    let Some(entries) = page_raw.as_array() else {
+                        return Err(integrity_err("Invalid dispatch page"));
+                    };
+                    if entries.is_empty() {
+                        break;
+                    }
+                    for entry in entries {
+                        let Some(k) = entry.get("key").and_then(Value::as_str) else {
+                            return Err(integrity_err("Invalid dispatch page cursor"));
+                        };
+                        if !after_key.is_empty() && k <= after_key.as_str() {
+                            return Err(integrity_err("Invalid dispatch page cursor"));
+                        }
+                        after_key = k.to_owned();
+                        if let Some(aid) = entry
+                            .get("value")
+                            .and_then(Value::as_object)
+                            .and_then(|v| v.get("id"))
+                            .and_then(Value::as_str)
+                        {
+                            assignment_ids.push(aid.to_owned());
+                        }
+                    }
+                    if (entries.len() as i64) < DISPATCH_PAGE_ROWS {
+                        break;
+                    }
+                }
+                Ok::<Vec<String>, RouteStorageError>(assignment_ids)
+            };
+            let (req_raw, assignment_ids) = tokio::try_join!(req_fut, ids_fut)?;
             let Some(budget) = req_raw
                 .as_object()
                 .and_then(|r| r.get("value"))
@@ -1149,46 +1195,6 @@ async fn load_latest_budget_and_assignments(
             };
             if budget.get("id").and_then(Value::as_str) != Some(latest_id) {
                 return Err(integrity_err("Invalid dispatch request document"));
-            }
-
-            let prefix = format!("assignments:budget:{latest_id_hash}:");
-            let mut assignment_ids: Vec<String> = Vec::new();
-            let mut after_key = String::new();
-            loop {
-                let mut list_payload = Map::new();
-                list_payload.insert("user_id".to_owned(), Value::from(owner));
-                list_payload.insert("project_path".to_owned(), Value::String(project.to_owned()));
-                list_payload.insert("collection".to_owned(), Value::String("indexes".to_owned()));
-                list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
-                list_payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
-                list_payload.insert("limit".to_owned(), Value::from(DISPATCH_PAGE_ROWS));
-                let page_raw = routes.query("project.dispatch.list", list_payload).await?;
-                let Some(entries) = page_raw.as_array() else {
-                    return Err(integrity_err("Invalid dispatch page"));
-                };
-                if entries.is_empty() {
-                    break;
-                }
-                for entry in entries {
-                    let Some(k) = entry.get("key").and_then(Value::as_str) else {
-                        return Err(integrity_err("Invalid dispatch page cursor"));
-                    };
-                    if !after_key.is_empty() && k <= after_key.as_str() {
-                        return Err(integrity_err("Invalid dispatch page cursor"));
-                    }
-                    after_key = k.to_owned();
-                    if let Some(aid) = entry
-                        .get("value")
-                        .and_then(Value::as_object)
-                        .and_then(|v| v.get("id"))
-                        .and_then(Value::as_str)
-                    {
-                        assignment_ids.push(aid.to_owned());
-                    }
-                }
-                if (entries.len() as i64) < DISPATCH_PAGE_ROWS {
-                    break;
-                }
             }
 
             let payloads: Vec<Map<String, Value>> = assignment_ids

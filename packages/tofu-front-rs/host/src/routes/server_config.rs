@@ -42,10 +42,11 @@ const SERVER_CONFIG_SAVE_FIELDS: [&str; 14] = [
     "search",
 ];
 
-const PROXY_TEST_FIELDS: [&str; 9] = [
+const PROXY_TEST_FIELDS: [&str; 10] = [
     "clear_credential",
     "credential",
     "credential_vault",
+    "enabled",
     "id",
     "name",
     "password",
@@ -443,14 +444,30 @@ async fn handle_get_server_config(
         .get("usdToCny")
         .and_then(Value::as_f64)
         .unwrap_or(crate::routes::pricing::DEFAULT_USD_CNY_RATE);
+    let mut usd_rates = pricing_data
+        .get("usdRates")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    usd_rates
+        .entry("USD".to_owned())
+        .or_insert_with(|| json!(1.0));
+    usd_rates
+        .entry("CNY".to_owned())
+        .or_insert_with(|| json!(usd_to_cny));
     let model_price_display = json!({
         "base_currency": "USD",
-        "usd_rates": {
-            "USD": 1.0,
-            "CNY": usd_to_cny,
-        },
-        "updated_at": pricing_data.get("updatedAt").and_then(Value::as_i64).unwrap_or(0),
-        "source": pricing_data.get("source").and_then(Value::as_str).unwrap_or("default"),
+        "usd_rates": Value::Object(usd_rates),
+        "updated_at": pricing_data
+            .get("exchangeRateUpdated")
+            .or_else(|| pricing_data.get("updatedAt"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        "source": pricing_data
+            .get("exchangeRateSource")
+            .or_else(|| pricing_data.get("source"))
+            .and_then(Value::as_str)
+            .unwrap_or("default"),
     });
 
     let saved_pc = saved
@@ -499,7 +516,49 @@ async fn handle_get_server_config(
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    context_policy.insert("per_model".to_owned(), json!({}));
+    let mut per_model_ctx = Map::new();
+    if let Some(owner_id) = require_owner_id(principal) {
+        let mut mr_payload = Map::new();
+        mr_payload.insert("user_id".to_owned(), Value::from(owner_id));
+        if let Ok(mr_val) = routes.query("model_routing.get", mr_payload).await {
+            if let Some(offerings) = mr_val
+                .pointer("/document/offerings")
+                .and_then(Value::as_array)
+            {
+                for off in offerings {
+                    if off.get("enabled").and_then(Value::as_bool) == Some(false) {
+                        continue;
+                    }
+                    let ctx_win = off
+                        .get("context_window")
+                        .or_else(|| off.get("contextWindow"))
+                        .or_else(|| off.pointer("/limits/context_window"))
+                        .or_else(|| off.pointer("/limits/max_context_tokens"))
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v > 0);
+                    let Some(limit) = ctx_win else {
+                        continue;
+                    };
+                    let pid = off.get("provider_id").and_then(Value::as_str).unwrap_or("");
+                    let mid = off
+                        .pointer("/model/model_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| off.get("wire_model_id").and_then(Value::as_str))
+                        .unwrap_or("");
+                    if mid.is_empty() {
+                        continue;
+                    }
+                    if !pid.is_empty() {
+                        per_model_ctx.insert(format!("{pid}::{mid}"), Value::from(limit));
+                    }
+                    per_model_ctx
+                        .entry(mid.to_owned())
+                        .or_insert_with(|| Value::from(limit));
+                }
+            }
+        }
+    }
+    context_policy.insert("per_model".to_owned(), Value::Object(per_model_ctx));
 
     let feature_flags = read_features_flags(routes);
     let mut external_runtimes: Vec<_> =
@@ -1003,8 +1062,25 @@ async fn handle_network_proxy_test(
         "global" => "https://connectivitycheck.gstatic.com/generate_204",
         _ => "https://api.openai.com/",
     };
+    let username = value_as_trimmed_str(data.get("username"));
+    let password = value_as_trimmed_str(data.get("password"));
+    let (auth_user, auth_pass) = if !username.is_empty() || !password.is_empty() {
+        (username, password)
+    } else {
+        let cred = value_as_trimmed_str(data.get("credential"));
+        if let Some((u, p)) = cred.split_once(':') {
+            (u.to_owned(), p.to_owned())
+        } else {
+            (String::new(), String::new())
+        }
+    };
     let started = std::time::Instant::now();
     let (verdict, status, error) = match reqwest::Proxy::all(&probe_proxy_url).and_then(|proxy| {
+        let proxy = if !auth_user.is_empty() || !auth_pass.is_empty() {
+            proxy.basic_auth(&auth_user, &auth_pass)
+        } else {
+            proxy
+        };
         reqwest::Client::builder()
             .proxy(proxy)
             .connect_timeout(std::time::Duration::from_secs(5))

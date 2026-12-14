@@ -225,8 +225,9 @@ export function createTaskDeliverables(ports: TaskDeliverablesPorts, changed: ()
     }
   }
   const release = ports.subscribe(frame => {
-    if (frame && frame.kind !== undefined && (frame.kind !== 'lead_deliverable'
-        || frame.conversationId !== ports.conversationId)) return;
+    if (frame && frame.kind !== undefined
+        && ((frame.kind !== 'lead_deliverable' && frame.kind !== 'coordinator_report')
+          || frame.conversationId !== ports.conversationId)) return;
     refresh();
   });
   const releaseBoard = ports.subscribeBoard?.(refresh);

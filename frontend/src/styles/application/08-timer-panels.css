@@ -1,9 +1,5 @@
-@media (max-width:1080px){.net-latency-badge{padding:var(--space-0) var(--space-2)}}
-/* ── Timer Watcher badge & panel (strict semantic tokens, three-theme parity) ── */
-.timer-trigger{position:relative;user-select:none;-webkit-user-select:none}
+/* ── Timer Watcher panel & poll-log modal (strict semantic tokens, three-theme parity) ── */
 .timer-panel{user-select:text;-webkit-user-select:text}
-.timer-trigger .tm-dot{width:6px;height:6px;border-radius:var(--radius-pill);background:var(--warning-text);animation:pulse 2s ease infinite;flex-shrink:0}
-.timer-trigger .timer-count{font-size:var(--font-size-xs);background:var(--accent);color:var(--text-on-accent);border-radius:var(--radius-pill);min-width:16px;height:16px;padding:var(--space-0) var(--space-1);display:inline-flex;align-items:center;justify-content:center;font-weight:var(--weight-semibold);line-height:1}
 .timer-panel{position:absolute;top:100%;right:var(--space-0);margin-top:var(--space-2);width:380px;max-width:calc(100vw - var(--space-8));max-height:460px;overflow-y:auto;background:var(--surface-elevated);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-popover);z-index:var(--z-dropdown);padding:var(--space-3);display:none;white-space:normal;text-align:left;cursor:default;font-size:var(--font-size-sm);font-family:var(--font-ui);color:var(--text-primary)}
 .timer-panel.visible{display:block}
 .timer-trigger:has(.timer-panel.visible){z-index:1001}
@@ -64,4 +60,3 @@
 .tpi-btn-trigger:hover{border-color:var(--success-text)}
 .tpi-btn-cancel{border-color:var(--error-border);color:var(--error-text);background:var(--error-bg)}
 .tpi-btn-cancel:hover{border-color:var(--error-text)}
-.tool-badge{font-size:var(--font-size-xs);padding:var(--space-0) var(--space-2);border-radius:var(--radius-pill);white-space:nowrap;display:none;align-items:center;background:var(--warning-bg);color:var(--warning-text);border:1px solid var(--warning-border)}.tool-badge.visible{display:inline-flex}

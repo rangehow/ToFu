@@ -3,94 +3,29 @@
  * Entries: createThinkingDepthSlider, and effectiveThinkingDepth — the one rule
  * for the rung a turn submits. Dependencies: DOM, localization, commit port. */
 // Rolling-upgrade fallback only. Current backends supply the complete ladder.
-import type { ReasoningControls } from '../api/api-v1-model-routing.generated';
-export const THINKING_DEPTH_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-export type ThinkingDepth = string;
-export const THINKING_DEPTH_LABELS: Record<string, string> = { default: 'Default', off: 'Off', enabled: 'On', lowest: 'Lowest', low: 'Low', medium: 'Med', high: 'High', xhigh: 'xHigh', max: 'Max', ultra: 'Ultra' };
-export type ReasoningControl = ReasoningControls;
-export interface DepthOptions { levels: readonly ThinkingDepth[]; visible?: boolean; defaultDepth?: string | null; available?: boolean; notice?: string; restoration?: ReasoningControls['restoration'] }
-/** Server facts only: confirmed identity uses exact Creator + Model + Provider;
- * pending identity uses exact Provider + Offering. Undefined means old backend. */
-export function projectReasoningControl(rows: readonly ReasoningControl[] | undefined,
-  ref: { creator_id?: string; model_id?: string; provider_id?: string; offering_id?: string } | null | undefined,
-  providerId: string = '', displayedModelId: string = ''): DepthOptions | undefined {
-  if (rows === undefined) return undefined;
-  const matches = rows.filter(row => ref?.offering_id
-    ? row.provider_id === ref.provider_id && row.offering_id === ref.offering_id
-    : !!ref?.creator_id && !!ref.model_id && row.creator_id === ref.creator_id
-      && row.model_id === ref.model_id && row.provider_id === providerId && !row.offering_id);
-  let row = matches.length === 1 ? matches[0] : undefined;
-  /* The composer can paint a model with no confirmed v2 ref (a provisional
-   * server default, or a conversation that never stored modelRef). The
-   * displayed model id IS the intent, so resolve it to its unique confirmed
-   * identity instead of reporting the route as unconfigured. Only a unique
-   * model_id resolves: model ids are unique across creators in the v2
-   * picker, and an ambiguous id must not silently bind one creator. */
-  if (!row && !ref?.offering_id && !ref?.model_id && displayedModelId) {
-    const byModel = rows.filter(candidate => candidate.model_id === displayedModelId
-      && candidate.creator_id && candidate.provider_id === providerId && !candidate.offering_id);
-    row = byModel.length === 1 ? byModel[0] : undefined;
-  }
-  /* A persisted provider pin may outlive the provider (renamed/removed). The
-   * exact key then matches nothing and the composer would report the route as
-   * unconfigured. Fall back to the model-level auto row, which the compiler
-   * always emits for an installed model. */
-  if (!row && !ref?.offering_id && providerId && !!ref?.creator_id && !!ref.model_id) {
-    const automatic = rows.filter(candidate => candidate.creator_id === ref.creator_id
-      && candidate.model_id === ref.model_id && !candidate.provider_id && !candidate.offering_id);
-    row = automatic.length === 1 ? automatic[0] : undefined;
-  }
-  const levels = row?.support === 'supported'
-    ? row.depths.filter(depth => depth !== 'off' || row.can_disable === true) : [];
-  const notice = row?.availability === 'no_route' ? 'mobile.depthNoRoute'
-    : !row || row.support === 'unknown' ? 'mobile.depthUnconfigured'
-    : row.support === 'supported' && levels.every(d => d === 'default') ? 'mobile.depthNoCommon'
-    : levels.filter(d => d !== 'default').length === 1 ? 'mobile.depthFixed' : '';
-  return { levels: [...new Set<ThinkingDepth>(['default', ...levels])],
-    /* Visible when a route was resolved — by exact ref, or by the unique
-     * model-id fallback above (a resolved row proves the displayed model is
-     * a known identity, so its controls should show). */
-    visible: row?.support !== 'unsupported' && !!(ref?.model_id || ref?.offering_id || row),
-    restoration: row?.restoration, defaultDepth: row?.default_depth, available: row?.support === 'supported' && row.availability !== 'no_route', notice };
-}
-export function displayThinkingDepth(depth: string | null | undefined): ThinkingDepth {
-  if (depth === 'ultra') return 'ultra';
-  return (THINKING_DEPTH_LEVELS as readonly string[]).includes(depth as string) ? depth as ThinkingDepth : 'medium';
-}
-/* A stored depth the current ladder cannot select stays committed verbatim
- * (persistence is gesture-only), but the slider paints the server's mapped
- * replacement rung instead of manufacturing an unusable flagged one. The
- * replacement was clamped against the final route intersection, so the
- * painted position is exactly what the wire would execute. */
-function restoredDepth(depth: string, selectable: readonly string[], restoration: DepthOptions['restoration'] | undefined): string {
-  if (depth === 'default' || selectable.includes(depth)) return depth;
-  const replacement = restoration?.replacements?.[depth] ?? restoration?.fallback;
-  return replacement && selectable.includes(replacement) ? replacement : depth;
-}
-/* Slider positions are native rungs; 'default' remains the only position when
- * the route declares no native rung at all. */
-function selectableLevels(levels: readonly string[]): readonly string[] {
-  const native = levels.filter(depth => depth !== 'default');
-  return native.length ? native : ['default'];
-}
-/* The rung painted for a saved depth: a saved 'default' sits on the declared
- * default rung and stays the provider default only when no declared default
- * is selectable; an unavailable saved depth parks on its replacement. */
-function paintedRung(depth: string, selectable: readonly string[],
-  defaultDepth: string | null | undefined, restoration: DepthOptions['restoration'] | undefined): string {
-  if (depth === 'default') return defaultDepth && selectable.includes(defaultDepth) ? defaultDepth : 'default';
-  return restoredDepth(depth, selectable, restoration);
-}
-/** The depth a turn submits for a saved depth: exactly the rung the slider
- * paints for it on this route (`capable` is what `sync` receives), so the wire
- * never carries the follow-the-model token while a concrete rung is shown.
- * Unknown capabilities and unmapped tokens pass through verbatim. */
-export function effectiveThinkingDepth(depth: string | null | undefined,
-  capable: boolean | DepthOptions): string | null | undefined {
-  if (typeof capable === 'boolean') return capable ? displayThinkingDepth(depth) : depth;
-  return paintedRung(depth || 'default', selectableLevels([...new Set(capable.levels)]),
-    capable.defaultDepth, capable.restoration);
-}
+import {
+  THINKING_DEPTH_LEVELS,
+  THINKING_DEPTH_LABELS,
+  projectReasoningControl,
+  displayThinkingDepth,
+  effectiveThinkingDepth,
+  paintedRung,
+  restoredDepth,
+  selectableLevels,
+  type ThinkingDepth,
+  type ReasoningControl,
+  type DepthOptions,
+} from './thinking-depth-policy';
+export {
+  THINKING_DEPTH_LEVELS,
+  THINKING_DEPTH_LABELS,
+  projectReasoningControl,
+  displayThinkingDepth,
+  effectiveThinkingDepth,
+  type ThinkingDepth,
+  type ReasoningControl,
+  type DepthOptions,
+};
 export function createThinkingDepthSlider(ports: {
   document: Document;
   translate: (key: string) => string;

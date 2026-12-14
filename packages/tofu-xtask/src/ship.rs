@@ -96,9 +96,13 @@ impl BuildSelection {
             "--offline".to_owned(),
             "--release".to_owned(),
         ];
+        // `tofu-server` embeds `tofu-engine` via argv[0] multicall dispatch
+        // (`packages/tofu-server/src/bin/tofu_server.rs`), so when both are
+        // selected we link `tofu-server` once and hardlink `tofu-engine` to it.
+        let need_standalone_engine = self.engine && !self.server;
         let flags = [
             (self.server, "tofu-server", "tofu-server"),
-            (self.engine, "tofu-core-rs", "tofu-engine"),
+            (need_standalone_engine, "tofu-core-rs", "tofu-engine"),
             (
                 self.sql_authority,
                 "tofu-sql-authority",
@@ -115,6 +119,10 @@ impl BuildSelection {
             }
         }
         args
+    }
+
+    fn uses_multicall_engine(&self) -> bool {
+        self.server && self.engine
     }
 
     fn built_roles(&self) -> Vec<&'static str> {
@@ -2392,6 +2400,18 @@ pub(crate) fn run_ship(args: &[String], root: &Path) -> Result<ExitCode, String>
         .to_owned();
 
     let release_dir = target_dir(root).join("release");
+    if plan.build.uses_multicall_engine() {
+        let server_path = release_dir.join("tofu-server");
+        let engine_path = release_dir.join("tofu-engine");
+        let tmp_link =
+            release_dir.join(format!(".tofu-engine.multicall-tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp_link);
+        fs::hard_link(&server_path, &tmp_link)
+            .or_else(|_| fs::copy(&server_path, &tmp_link).map(|_| ()))
+            .map_err(|e| format!("hardlink multicall tofu-engine -> tofu-server: {e}"))?;
+        fs::rename(&tmp_link, &engine_path)
+            .map_err(|e| format!("publish multicall tofu-engine: {e}"))?;
+    }
     let prev_slot = fs::canonicalize(root.join("data/releases/current")).ok();
     let pick_bin = |built: bool, target_name: &str, slot_name: &str| -> Result<PathBuf, String> {
         if built {
@@ -3266,6 +3286,7 @@ mod tests {
         assert!(!forced_full.build.frontend);
         assert!(forced_full.build.all_rust());
         let args = forced_full.build.cargo_build_args();
+        assert!(forced_full.build.uses_multicall_engine());
         assert_eq!(
             args,
             vec![
@@ -3278,17 +3299,32 @@ mod tests {
                 "--bin",
                 "tofu-server",
                 "-p",
+                "tofu-sql-authority",
+                "--bin",
+                "tofu-sql-authority",
+                "-p",
+                "tofu-manager",
+                "--bin",
+                "tofu-manager",
+            ]
+        );
+        // Standalone engine-only selection still builds `tofu-engine` directly.
+        let engine_only = BuildSelection {
+            engine: true,
+            ..Default::default()
+        };
+        assert!(!engine_only.uses_multicall_engine());
+        assert_eq!(
+            engine_only.cargo_build_args(),
+            vec![
+                "build",
+                "--locked",
+                "--offline",
+                "--release",
+                "-p",
                 "tofu-core-rs",
                 "--bin",
                 "tofu-engine",
-                "-p",
-                "tofu-sql-authority",
-                "--bin",
-                "tofu-sql-authority",
-                "-p",
-                "tofu-manager",
-                "--bin",
-                "tofu-manager",
             ]
         );
 

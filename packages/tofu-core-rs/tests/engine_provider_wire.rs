@@ -652,6 +652,9 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
                     extra_headers: vec![],
                     inference_profile: None,
                     max_tokens: 64,
+                    provider_id: String::new(),
+                    credential_id: String::new(),
+                    key_tail: String::new(),
                 }],
             )]),
             transport: ProviderFixture {
@@ -1938,6 +1941,9 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
             extra_headers: vec![],
             inference_profile: None,
             max_tokens: 1024,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
         }],
     );
     let provider = ResilientStreamingProvider {

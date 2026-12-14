@@ -301,3 +301,261 @@ impl<'a> DirectRequestBilling<'a> {
 fn integrity(message: &str) -> StorageError {
     StorageError::new("database_integrity", message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::direct_model_price::DirectModelPrice;
+    use crate::test_support::{seed_wallet, wallet_balance, TestAuthority};
+    use tofu_core_rs::engine::provider_routing::ProviderDialect;
+
+    const OWNER: u64 = 2;
+    const WALLET: &str = "direct-billing-wallet";
+
+    fn verified_quote(
+        model: &str,
+        provider: &str,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+    ) -> Value {
+        let price = DirectModelPrice::from_offering(&json!({
+            "currency": "USD",
+            "unit": "per_million_tokens",
+            "input": 2.0,
+            "output": 8.0,
+            "cache_read": 0.25,
+            "cache_write": 3.0,
+        }))
+        .expect("valid offering price");
+        price
+            .quote(
+                model,
+                provider,
+                &json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                }),
+                0.0,
+                ProviderDialect::Chat,
+            )
+            .expect("valid direct quote")
+    }
+
+    #[test]
+    fn admit_rejects_incomplete_identity_zero_owner_and_foreign_wallet() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        seed_wallet(&client, WALLET, 5_000);
+
+        for (request_id, held, model, provider) in [
+            ("", 100, "gpt-4.1", "openai"),
+            ("req-zero", 0, "gpt-4.1", "openai"),
+            ("req-neg", -50, "gpt-4.1", "openai"),
+            ("req-nomodel", 100, "", "openai"),
+            ("req-noprov", 100, "gpt-4.1", ""),
+        ] {
+            let billing = DirectRequestBilling::new(&client, OWNER, WALLET, request_id, held);
+            let err = billing
+                .admit(model, provider)
+                .expect_err("incomplete identity must be refused");
+            assert_eq!(err.code, "database_integrity");
+        }
+
+        // Wrong owner id for the wallet is rejected.
+        let wrong_owner = DirectRequestBilling::new(&client, OWNER + 1, WALLET, "req-owner", 100);
+        let err = wrong_owner
+            .admit("gpt-4.1", "openai")
+            .expect_err("foreign owner must be rejected");
+        assert_eq!(err.code, "database_integrity");
+
+        // Zero owner id is rejected.
+        let zero_owner = DirectRequestBilling::new(&client, 0, WALLET, "req-zero-owner", 100);
+        let err = zero_owner
+            .admit("gpt-4.1", "openai")
+            .expect_err("zero owner must be rejected");
+        assert_eq!(err.code, "database_integrity");
+
+        // Missing wallet user is rejected.
+        let missing = DirectRequestBilling::new(&client, OWNER, "no-such-wallet", "req-miss", 100);
+        let err = missing
+            .admit("gpt-4.1", "openai")
+            .expect_err("missing wallet must be rejected");
+        assert_eq!(err.code, "database_integrity");
+    }
+
+    #[test]
+    fn admit_returns_insufficient_funds_without_mutating_balance_or_admission() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        seed_wallet(&client, WALLET, 100);
+
+        let billing = DirectRequestBilling::new(&client, OWNER, WALLET, "req-low-funds", 500);
+        assert_eq!(
+            billing.admit("gpt-4.1", "openai").expect("admit call"),
+            DirectRequestAdmission::InsufficientFunds
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 100);
+        assert_eq!(
+            billing.recover().expect("recover without admission"),
+            DirectRequestRecovery::NoAdmission
+        );
+    }
+
+    #[test]
+    fn admit_is_idempotent_and_persist_and_settle_charges_exact_cost_and_refunds_remainder() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        seed_wallet(&client, WALLET, 10_000);
+
+        let billing = DirectRequestBilling::new(&client, OWNER, WALLET, "req-settle-1", 1_000);
+        assert_eq!(
+            billing.admit("gpt-4.1", "openai").expect("first admit"),
+            DirectRequestAdmission::Granted
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 9_000);
+
+        // Replay admit never double-reserves.
+        assert_eq!(
+            billing.admit("gpt-4.1", "openai").expect("replay admit"),
+            DirectRequestAdmission::AlreadyAdmitted
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 9_000);
+
+        // Recover before invoice exists reports PendingUsage.
+        assert_eq!(
+            billing.recover().expect("recover pending"),
+            DirectRequestRecovery::PendingUsage
+        );
+
+        let quote = verified_quote("gpt-4.1", "openai", 100, 10);
+        let expected_cost = quote["cost_micro"].as_i64().expect("quote cost_micro");
+        assert!(expected_cost > 0 && expected_cost < 1_000);
+
+        let invoice = json!({
+            "version": 1,
+            "wallet_user_id": WALLET,
+            "owner_user_id": OWNER,
+            "request_id": "req-settle-1",
+            "reserved_micro": 1_000,
+            "prepared_attempt_count": 1,
+            "quotes": [quote],
+            "cost_micro": expected_cost,
+        });
+        assert_eq!(
+            billing.persist_and_settle(&invoice).expect("settle"),
+            DirectRequestRecovery::Settled {
+                cost_micro: expected_cost
+            }
+        );
+        // Unspent hold is refunded: balance == initial - actual cost.
+        assert_eq!(wallet_balance(&client, WALLET), 10_000 - expected_cost);
+
+        // Idempotent recovery and replay settle return the same cost with zero drift.
+        assert_eq!(
+            billing.recover().expect("recover after settle"),
+            DirectRequestRecovery::Settled {
+                cost_micro: expected_cost
+            }
+        );
+        assert_eq!(
+            billing.persist_and_settle(&invoice).expect("replay settle"),
+            DirectRequestRecovery::Settled {
+                cost_micro: expected_cost
+            }
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 10_000 - expected_cost);
+
+        // Attempting to overwrite the frozen invoice with different evidence is refused.
+        let different_quote = verified_quote("gpt-4.1", "openai", 200, 20);
+        let different_cost = different_quote["cost_micro"].as_i64().unwrap();
+        let mutated = json!({
+            "version": 1,
+            "wallet_user_id": WALLET,
+            "owner_user_id": OWNER,
+            "request_id": "req-settle-1",
+            "reserved_micro": 1_000,
+            "prepared_attempt_count": 1,
+            "quotes": [different_quote],
+            "cost_micro": different_cost,
+        });
+        let err = billing
+            .persist_and_settle(&mutated)
+            .expect_err("mutated invoice must be refused");
+        assert_eq!(err.code, "database_integrity");
+        assert_eq!(wallet_balance(&client, WALLET), 10_000 - expected_cost);
+    }
+
+    #[test]
+    fn zero_cost_failure_refunds_full_hold_and_invalid_invoices_are_refused() {
+        let authority = TestAuthority::start(OWNER);
+        let client = authority.client();
+        seed_wallet(&client, WALLET, 5_000);
+
+        // Missing admission cannot settle.
+        let unadmitted = DirectRequestBilling::new(&client, OWNER, WALLET, "req-missing", 500);
+        let err = unadmitted
+            .persist_and_settle(&json!({}))
+            .expect_err("unadmitted request cannot settle");
+        assert_eq!(err.code, "database_integrity");
+
+        // Admit then test route mismatch and unverified price source refusals.
+        let billing = DirectRequestBilling::new(&client, OWNER, WALLET, "req-refund", 800);
+        assert_eq!(
+            billing.admit("gpt-4.1", "openai").expect("admit"),
+            DirectRequestAdmission::Granted
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 4_200);
+
+        // Wrong model in quote differs from admitted route.
+        let wrong_model_quote = verified_quote("other-model", "openai", 50, 5);
+        let wrong_route = json!({
+            "version": 1,
+            "wallet_user_id": WALLET,
+            "owner_user_id": OWNER,
+            "request_id": "req-refund",
+            "reserved_micro": 800,
+            "prepared_attempt_count": 1,
+            "quotes": [wrong_model_quote],
+            "cost_micro": wrong_model_quote["cost_micro"],
+        });
+        let err = billing
+            .persist_and_settle(&wrong_route)
+            .expect_err("route mismatch must be refused");
+        assert_eq!(err.code, "database_integrity");
+
+        // Unverified default_estimate pricing source is refused.
+        let mut unverified_quote = verified_quote("gpt-4.1", "openai", 50, 5);
+        unverified_quote["snapshot"]["source"] = json!("default_estimate");
+        let unverified = json!({
+            "version": 1,
+            "wallet_user_id": WALLET,
+            "owner_user_id": OWNER,
+            "request_id": "req-refund",
+            "reserved_micro": 800,
+            "prepared_attempt_count": 1,
+            "quotes": [unverified_quote],
+            "cost_micro": unverified_quote["cost_micro"],
+        });
+        let err = billing
+            .persist_and_settle(&unverified)
+            .expect_err("unverified price source must be refused");
+        assert_eq!(err.code, "database_integrity");
+
+        // Zero-cost settlement (e.g. failed before provider transport entry) refunds 100% of hold.
+        let refund_invoice = json!({
+            "version": 1,
+            "wallet_user_id": WALLET,
+            "owner_user_id": OWNER,
+            "request_id": "req-refund",
+            "reserved_micro": 800,
+            "prepared_attempt_count": 1,
+            "quotes": [],
+            "cost_micro": 0,
+        });
+        assert_eq!(
+            billing.persist_and_settle(&refund_invoice).expect("refund"),
+            DirectRequestRecovery::Settled { cost_micro: 0 }
+        );
+        assert_eq!(wallet_balance(&client, WALLET), 5_000);
+    }
+}

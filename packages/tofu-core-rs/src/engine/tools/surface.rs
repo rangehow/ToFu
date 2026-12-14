@@ -1208,6 +1208,79 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
         }),
     );
 
+    // ── First-class multi-conversation supervision (5 minimal primitives) ───
+    add(
+        "conversations_snapshot",
+        "Batch snapshot of owned conversations (state, pending questions, state_sig).",
+        json!({
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "states": {"type": "array", "items": {"type": "string"}},
+                "conv_ids": {"type": "array", "items": {"type": "string"}},
+                "active_only": {"type": "boolean"},
+                "limit": {"type": "integer"}
+            }
+        }),
+    );
+    add(
+        "conversation_tail",
+        "Read recent turns, blocker, and pending questions of a conversation.",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "turns": {"type": "integer"},
+                "include_tool_details": {"type": "boolean"}
+            },
+            "required": ["conversation_id"]
+        }),
+    );
+    add(
+        "conversation_create",
+        "Create a conversation and optionally start its first turn.",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "project_path": {"type": "string"},
+                "model": {"type": "string"},
+                "initial_message": {"type": "string"},
+                "idempotency_key": {"type": "string"}
+            }
+        }),
+    );
+    add(
+        "conversation_intervene",
+        "Intervene: follow_up, steer, answer pending question, resume, or stop.",
+        json!({
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "action": {"type": "string", "enum": ["follow_up", "steer", "answer", "resume", "stop", "abort"]},
+                "message": {"type": "string"},
+                "guidance_id": {"type": "string"},
+                "reason": {"type": "string"},
+                "idempotency_key": {"type": "string"}
+            },
+            "required": ["conversation_id", "action"]
+        }),
+    );
+    add(
+        "conversation_watch",
+        "Subscribe to conversation state transitions for event-driven wakeup.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["subscribe", "list", "unsubscribe"]},
+                "watch_id": {"type": "string"},
+                "conv_ids": {"type": "array", "items": {"type": "string"}},
+                "events": {"type": "array", "items": {"type": "string"}},
+                "once": {"type": "boolean"}
+            }
+        }),
+    );
+
     // ── Project mailbox messaging ────────────────────────────────────────────
     add(
         "send_project_message",
@@ -2946,11 +3019,12 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "list_project_leads",
                     "repair_project",
                     "restart_server",
-                    "list_conversations",
-                    "get_conversation",
-                    "get_conversation_status",
-                    "create_conversation",
                     "control_conversation",
+                    "conversations_snapshot",
+                    "conversation_tail",
+                    "conversation_create",
+                    "conversation_intervene",
+                    "conversation_watch",
                     "send_project_message",
                     "get_project_messages",
                     "consider_project_message",
@@ -2986,6 +3060,13 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
             if memory_on {
                 push_unique(specs, catalog, &["search_memories", "project_memory"]);
             }
+            // First-class multi-conversation supervision: expose only the 5 lean
+            // primitives to ordinary conversations without heavy coordinator bloat.
+            push_unique(
+                specs,
+                catalog,
+                &tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES,
+            );
             if opts.conversation_input_allowed && human_on {
                 push_unique(specs, catalog, &["ask_human"]);
             }
@@ -3008,11 +3089,12 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "poll",
                     "list_project_leads",
                     "repair_project",
-                    "list_conversations",
-                    "get_conversation",
-                    "get_conversation_status",
-                    "create_conversation",
                     "control_conversation",
+                    "conversations_snapshot",
+                    "conversation_tail",
+                    "conversation_create",
+                    "conversation_intervene",
+                    "conversation_watch",
                     "send_project_message",
                     "get_project_messages",
                     "consider_project_message",
@@ -3060,9 +3142,8 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     "resume_stalled_continuation",
                     "pd_dag_watchdog_sweep",
                     "topology_board",
-                    "list_conversations",
-                    "get_conversation",
-                    "get_conversation_status",
+                    "conversations_snapshot",
+                    "conversation_tail",
                     "get_project_workers",
                     "search_memories",
                 ],
@@ -3179,6 +3260,13 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     );
                 }
             }
+            // First-class multi-conversation supervision: expose only the 5 lean
+            // primitives to ordinary conversations without heavy coordinator bloat.
+            push_unique(
+                specs,
+                catalog,
+                &tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES,
+            );
             if opts.conversation_input_allowed && human_on {
                 push_unique(specs, catalog, &["ask_human"]);
             }
@@ -3879,11 +3967,36 @@ mod tests {
             .collect();
         assert!(plain_names.contains("ask_human"));
         assert!(plain_names.contains("search_memories"));
+        for tool in tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES {
+            assert!(
+                plain_names.contains(tool),
+                "ordinary chat must advertise first-class supervision tool {tool}"
+            );
+        }
+        assert!(!plain_names.contains("delegate_project_work"));
+        assert!(!plain_names.contains("route_to_project"));
+        assert!(!plain_names.contains("admit_dag"));
+        assert!(!plain_names.contains("topology_board"));
         assert!(!plain_names.contains("write_file"));
         assert!(!plain_names.contains("run_command"));
+        let supervision_specs: Vec<Value> = plain_specs
+            .iter()
+            .filter(|s| {
+                s["function"]["name"].as_str().is_some_and(|n| {
+                    tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES.contains(&n)
+                })
+            })
+            .cloned()
+            .collect();
+        let supervision_tokens = estimate_tool_schemas_tokens(Some(&supervision_specs));
         assert!(
-            estimate_tool_schemas_tokens(Some(&plain_specs)) < 1_000,
-            "plain non-workspace chat tool schemas must stay ultra-lean"
+            supervision_tokens < 550,
+            "5 supervision primitives must stay compact on the wire (got {supervision_tokens})"
+        );
+        let plain_tokens = estimate_tool_schemas_tokens(Some(&plain_specs));
+        assert!(
+            plain_tokens < 1_200,
+            "plain non-workspace chat tool schemas must stay ultra-lean (got {plain_tokens})"
         );
 
         let cfg = json!({
@@ -3943,6 +4056,11 @@ mod tests {
             .collect();
         assert!(wd_names.contains("watchdog_snapshot"));
         assert!(wd_names.contains("resume_stalled_continuation"));
+        assert!(wd_names.contains("conversations_snapshot"));
+        assert!(wd_names.contains("conversation_tail"));
+        assert!(!wd_names.contains("conversation_intervene"));
+        assert!(!wd_names.contains("conversation_create"));
+        assert!(!wd_names.contains("conversation_watch"));
         assert!(!wd_names.contains("delegate_project_work"));
         assert!(!wd_names.contains("ask_human"));
 
@@ -3969,6 +4087,12 @@ mod tests {
         assert!(w_names.contains("git_status"));
         assert!(w_names.contains("integration_checkpoint"));
         assert!(!w_names.contains("ask_human"));
+        for tool in tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES {
+            assert!(
+                !w_names.contains(tool),
+                "TaskWorkerL2 must not advertise supervision tool {tool}"
+            );
+        }
 
         let router_prompt =
             compose_system_prompt(SessionRole::GlobalRouterL0, &cfg, None, &[]).unwrap();

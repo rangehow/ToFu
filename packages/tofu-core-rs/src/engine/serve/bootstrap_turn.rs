@@ -302,38 +302,84 @@ pub(super) fn is_attended_checkpoint_recovery(
 /// receipt (presentation only), and a trailing round `settle_stopped`
 /// closed as `aborted` (a cancelled call the session settled stopped
 /// without marking usage incomplete). A discarded partial stream
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttendedUsageRefusal {
+    RoundSequenceMismatch { expected: u32, got: Option<u64> },
+    OverlappingRoundStart { pending: u32, got: u32 },
+    UnexpectedUsageReceipt,
+    UsageReceiptMismatch { expected_round: u32 },
+    MissingUsageModel,
+    EmptyUsageCounts,
+    InvalidEstimatedCost,
+    DiscardedPartialStream,
+    ResetDisallowed(&'static str),
+    UnclosedTrailingRound { round: u32 },
+    NoPaidRounds,
+}
+
 /// (`discard=true`), a fallback/retry reset, a failed trailing round and
 /// a crash-truncated round all still refuse.
-fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
+fn attended_checkpoint_usage_checked(
+    events: &[Value],
+) -> Result<TurnUsageTotals, AttendedUsageRefusal> {
     let mut usage = TurnUsageTotals::default();
     let mut pending = None;
     for row in events {
         let event = row.get("event").unwrap_or(row);
         match event["type"].as_str() {
             Some("round_start") => {
-                let round = u32::try_from(event["roundNum"].as_u64()?).ok()?;
-                if round != usage.rounds.checked_add(1)? || pending.replace(round).is_some() {
-                    return None;
+                let raw = event["roundNum"].as_u64();
+                let expected = usage.rounds.checked_add(1).ok_or(
+                    AttendedUsageRefusal::RoundSequenceMismatch {
+                        expected: usage.rounds,
+                        got: raw,
+                    },
+                )?;
+                let round = raw
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or(AttendedUsageRefusal::RoundSequenceMismatch { expected, got: raw })?;
+                if round != expected {
+                    return Err(AttendedUsageRefusal::RoundSequenceMismatch { expected, got: raw });
+                }
+                if let Some(prev) = pending.replace(round) {
+                    return Err(AttendedUsageRefusal::OverlappingRoundStart {
+                        pending: prev,
+                        got: round,
+                    });
                 }
             }
             Some("round_usage") => {
-                let round = pending.take()?;
+                let round = pending
+                    .take()
+                    .ok_or(AttendedUsageRefusal::UnexpectedUsageReceipt)?;
                 if event["roundNum"] != round || event["tag"] != format!("R{round}") {
-                    return None;
+                    return Err(AttendedUsageRefusal::UsageReceiptMismatch {
+                        expected_round: round,
+                    });
                 }
-                let model = event["model"].as_str().filter(|name| !name.is_empty())?;
+                let model = event["model"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .ok_or(AttendedUsageRefusal::MissingUsageModel)?;
                 let counts = super::super::cost::extract_usage_counts(&event["usage"]);
                 if counts.input_tokens == 0
                     && counts.output_tokens == 0
                     && counts.cache_read_tokens == 0
                 {
-                    return None;
+                    return Err(AttendedUsageRefusal::EmptyUsageCounts);
                 }
                 let paid = event["usage"]["estimated_cost_usd"]
                     .as_f64()
-                    .filter(|amount| amount.is_finite() && *amount >= 0.0)?;
+                    .filter(|amount| amount.is_finite() && *amount >= 0.0)
+                    .ok_or(AttendedUsageRefusal::InvalidEstimatedCost)?;
                 let cumulative = usage.estimated_cost_usd + paid;
-                usage.record_round(round, model, event["tag"].as_str()?, &event["usage"]);
+                let tag =
+                    event["tag"]
+                        .as_str()
+                        .ok_or(AttendedUsageRefusal::UsageReceiptMismatch {
+                            expected_round: round,
+                        })?;
+                usage.record_round(round, model, tag, &event["usage"]);
                 usage.estimated_cost_usd = cumulative;
             }
             Some("round_end") => {
@@ -346,14 +392,29 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
             }
             Some("delta_reset") => {
                 if event["discard"] == Value::Bool(true) {
-                    return None;
+                    return Err(AttendedUsageRefusal::DiscardedPartialStream);
                 }
             }
-            Some("model_fallback" | "retry_reset") => return None,
+            Some("model_fallback") => {
+                return Err(AttendedUsageRefusal::ResetDisallowed("model_fallback"));
+            }
+            Some("retry_reset") => {
+                return Err(AttendedUsageRefusal::ResetDisallowed("retry_reset"));
+            }
             _ => {}
         }
     }
-    (pending.is_none() && usage.rounds > 0).then_some(usage)
+    if let Some(round) = pending {
+        return Err(AttendedUsageRefusal::UnclosedTrailingRound { round });
+    }
+    if usage.rounds == 0 {
+        return Err(AttendedUsageRefusal::NoPaidRounds);
+    }
+    Ok(usage)
+}
+
+fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
+    attended_checkpoint_usage_checked(events).ok()
 }
 
 pub(super) fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Option<TurnUsageTotals> {
@@ -874,6 +935,9 @@ pub(super) fn build_provider_with_context_window(
             extra_headers: default_headers.clone(),
             inference_profile: None,
             max_tokens: default_max_tokens,
+            provider_id: vendor.as_str().to_owned(),
+            credential_id: String::new(),
+            key_tail: String::new(),
         };
         routes.insert(model.to_owned(), vec![make_target(model)]);
         if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
@@ -1444,7 +1508,11 @@ mod attended_usage_tests {
     fn a_discarded_partial_stream_still_refuses_the_checkpoint() {
         let mut events = paid_round(1);
         events.push(json!({"type": "delta_reset", "roundNum": 2, "discard": true}));
-        assert!(attended_checkpoint_usage(&events).is_none());
+        assert_eq!(
+            attended_checkpoint_usage_checked(&events),
+            Err(AttendedUsageRefusal::DiscardedPartialStream)
+        );
+        assert_eq!(attended_checkpoint_usage(&events), None);
     }
 
     #[test]
@@ -1455,15 +1523,20 @@ mod attended_usage_tests {
         events.push(round_start(2));
         events.push(json!({"type": "round_end", "roundNum": 2, "reason": "aborted"}));
         events.push(json!({"type": "done", "finishReason": "aborted"}));
-        let usage = attended_checkpoint_usage(&events).expect("stopped tail must match");
+        let usage = attended_checkpoint_usage_checked(&events).expect("stopped tail must match");
         assert_eq!(usage.rounds, 1);
+        assert_eq!(usage.input_tokens, 90);
     }
 
     #[test]
     fn a_crashed_trailing_round_without_round_end_still_refuses() {
         let mut events = paid_round(1);
         events.push(round_start(2));
-        assert!(attended_checkpoint_usage(&events).is_none());
+        assert_eq!(
+            attended_checkpoint_usage_checked(&events),
+            Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 })
+        );
+        assert_eq!(attended_checkpoint_usage(&events), None);
     }
 
     #[test]
@@ -1471,7 +1544,11 @@ mod attended_usage_tests {
         let mut events = paid_round(1);
         events.push(round_start(2));
         events.push(json!({"type": "round_end", "roundNum": 2, "reason": "error"}));
-        assert!(attended_checkpoint_usage(&events).is_none());
+        assert_eq!(
+            attended_checkpoint_usage_checked(&events),
+            Err(AttendedUsageRefusal::UnclosedTrailingRound { round: 2 })
+        );
+        assert_eq!(attended_checkpoint_usage(&events), None);
     }
 
     #[test]
@@ -1479,10 +1556,12 @@ mod attended_usage_tests {
         for reset in ["model_fallback", "retry_reset"] {
             let mut events = paid_round(1);
             events.push(json!({"type": reset, "roundNum": 2}));
-            assert!(
-                attended_checkpoint_usage(&events).is_none(),
-                "{reset} must refuse"
+            assert_eq!(
+                attended_checkpoint_usage_checked(&events),
+                Err(AttendedUsageRefusal::ResetDisallowed(reset)),
+                "{reset} must refuse with exact reset reason"
             );
+            assert_eq!(attended_checkpoint_usage(&events), None);
         }
     }
 }

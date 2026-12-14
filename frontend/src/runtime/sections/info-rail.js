@@ -342,6 +342,7 @@
   let _railTracksObserved = [];
   let _railTracksRO = null;
   let _railTracksMO = null;
+  let _railTracksHadVisible = false;
   /* The length last written per track: a fractional px value does not
    * round-trip through the CSSOM serializer, so compare with the write. */
   const _railTrackLength = new WeakMap();
@@ -359,7 +360,11 @@
    * style recalc + layout on every container and rail. */
   function _measureRailTracks() {
     const containers = document.querySelectorAll('.chat-container');
-    if (!containers.length) return;
+    if (!containers.length) {
+      _railTracksHadVisible = false;
+      return;
+    }
+    let anyLive = false;
     const plan = [];
     for (const cont of containers) {
       const paneClientH = cont.clientHeight;
@@ -371,6 +376,7 @@
         if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
         else live.push(rail);
       }
+      if (live.length) anyLive = true;
       const transcript = live.length ? cont.querySelector('.chat-inner') : null;
       let tracks = null;
       if (live.length && transcript) {
@@ -432,6 +438,7 @@
       }
       plan.push({ cont, paneHeight, writePaneH, hidden, tracks });
     }
+    _railTracksHadVisible = anyLive;
     for (const item of plan) {
       if (item.writePaneH) item.cont.style.setProperty('--tctx-pane-h', item.paneHeight);
       for (const rail of item.hidden) {
@@ -471,10 +478,47 @@
    * resize can also move the agent section between card and fold, which
    * mounts in-flow content and so stays on the coalesced pass. */
   function _onRailTrackResize(entries) {
+    const containerResized = entries.some((entry) => entry.target.classList.contains('chat-container'));
+    // Short-circuit immediately during streaming growth (.chat-inner resize)
+    // when zero visible .turn-ctx rails exist in the viewport.
+    if (!containerResized && !_railTracksHadVisible) return;
+    const hadVisible = _railTracksHadVisible;
     _measureRailTracks();
-    if (entries.some((entry) => entry.target.classList.contains('chat-container'))) {
+    if (containerResized && (hadVisible || _railTracksHadVisible)) {
       _scheduleRailTracks();
     }
+  }
+
+  function _onRailTrackMutations(mutations) {
+    if (!_railTracksHadVisible) {
+      let relevant = false;
+      for (let i = 0; i < mutations.length; i += 1) {
+        const m = mutations[i];
+        if (m.type === 'attributes') {
+          const el = m.target;
+          if (el && el.nodeType === 1 && (
+            el.classList?.contains('turn-ctx')
+            || (m.attributeName === 'hidden' && !el.hidden && el.querySelector?.('.turn-ctx:not([hidden])'))
+          )) {
+            relevant = true;
+            break;
+          }
+        } else if (m.type === 'childList') {
+          for (let j = 0; j < m.addedNodes.length; j += 1) {
+            const n = m.addedNodes[j];
+            if (n.nodeType !== 1) continue;
+            if (n.classList?.contains('turn-ctx')
+                || (n.childElementCount > 0 && n.querySelector?.('.turn-ctx:not([hidden])'))) {
+              relevant = true;
+              break;
+            }
+          }
+          if (relevant) break;
+        }
+      }
+      if (!relevant) return;
+    }
+    _scheduleRailTracks();
   }
 
   /* chat-inner's box changes with streaming growth and every content resize;
@@ -502,7 +546,7 @@
      * observer shares the resize observer's rebinding lifecycle. */
     if (typeof MutationObserver !== 'undefined') {
       if (_railTracksMO) _railTracksMO.disconnect();
-      else _railTracksMO = new MutationObserver(_scheduleRailTracks);
+      else _railTracksMO = new MutationObserver(_onRailTrackMutations);
       nodes.filter((n) => n.classList.contains('chat-container')).forEach((n) => {
         _railTracksMO.observe(n, { childList: true, subtree: true,
           attributes: true, attributeFilter: ['hidden', 'open'] });

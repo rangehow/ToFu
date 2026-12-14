@@ -25,10 +25,9 @@ fn sqlite_reads_historical_orchestration_run_layout() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_reads_historical_orchestration_run_layout() {
     let root = scratch("tofudb-historical-orchestration-layout");
-    let connection = |daemon: &RunningServer, owner| {
+    let connection = |daemon: &NativeAuthority, owner| {
         json!({"host":"127.0.0.1",
         "port":daemon.address.port(),"token":TOKEN,"ownerId":owner,"tenantId":1})
     };

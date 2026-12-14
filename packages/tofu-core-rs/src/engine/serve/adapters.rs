@@ -54,6 +54,7 @@ pub(super) struct ProjectionAccumulator {
     by_operation_id: HashMap<String, usize>,
     by_program_call_id: HashMap<String, Vec<usize>>,
     tool_segments: Vec<Value>,
+    seen_block_ids: HashSet<String>,
     round_seg_spans: Vec<(usize, usize)>,
     committed_segments: Vec<Value>,
     delta_touched_text: bool,
@@ -64,6 +65,11 @@ pub(super) struct ProjectionAccumulator {
     rolled_back: Vec<Value>,
     evidence_ledger: Option<Value>,
     usage: TurnUsageTotals,
+    model: Option<String>,
+    provider_id: Option<String>,
+    thinking_depth: Option<String>,
+    started_at_ms: u64,
+    started_instant: std::time::Instant,
     projection_initialized: bool,
 }
 
@@ -72,20 +78,53 @@ impl ProjectionAccumulator {
         self.by_call_id.clear();
         self.by_operation_id.clear();
         self.by_program_call_id.clear();
-        for idx in 0..self.tool_rounds.len() {
-            let row = self.tool_rounds[idx].clone();
-            self.index_row(idx, &row);
+        for (idx, row) in self.tool_rounds.iter().enumerate() {
+            Self::index_row_into(
+                idx,
+                row,
+                &mut self.by_call_id,
+                &mut self.by_operation_id,
+                &mut self.by_program_call_id,
+            );
         }
     }
 
-    fn index_row(&mut self, idx: usize, row: &Value) {
+    fn rebuild_seen_block_ids(&mut self) {
+        self.seen_block_ids.clear();
+        for seg in &self.tool_segments {
+            if let Some(id) = seg.get("blockId").and_then(Value::as_str) {
+                self.seen_block_ids.insert(id.to_owned());
+            }
+        }
+    }
+
+    fn index_row_at(&mut self, idx: usize) {
+        let Some(row) = self.tool_rounds.get(idx) else {
+            return;
+        };
+        Self::index_row_into(
+            idx,
+            row,
+            &mut self.by_call_id,
+            &mut self.by_operation_id,
+            &mut self.by_program_call_id,
+        );
+    }
+
+    fn index_row_into(
+        idx: usize,
+        row: &Value,
+        by_call_id: &mut HashMap<String, Vec<usize>>,
+        by_operation_id: &mut HashMap<String, usize>,
+        by_program_call_id: &mut HashMap<String, Vec<usize>>,
+    ) {
         if row.get("_programSynthetic") == Some(&Value::Bool(true)) {
             if let Some(pid) = row
                 .get("_programCallId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let slots = self.by_program_call_id.entry(pid.to_owned()).or_default();
+                let slots = by_program_call_id.entry(pid.to_owned()).or_default();
                 if !slots.contains(&idx) {
                     slots.push(idx);
                 }
@@ -97,7 +136,7 @@ impl ProjectionAccumulator {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            let slots = self.by_call_id.entry(cid.to_owned()).or_default();
+            let slots = by_call_id.entry(cid.to_owned()).or_default();
             if !slots.contains(&idx) {
                 slots.push(idx);
             }
@@ -108,7 +147,7 @@ impl ProjectionAccumulator {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            self.by_operation_id.insert(op.to_owned(), idx);
+            by_operation_id.insert(op.to_owned(), idx);
         }
     }
 
@@ -216,7 +255,7 @@ impl ProjectionAccumulator {
             obj.insert("_programCallId".into(), json!(program_call_id));
             self.tool_rounds.push(Value::Object(obj));
             let idx = self.tool_rounds.len() - 1;
-            self.index_row(idx, &self.tool_rounds[idx].clone());
+            self.index_row_at(idx);
             (idx, true)
         }
     }
@@ -255,6 +294,7 @@ impl LiveProjection {
             by_operation_id: HashMap::new(),
             by_program_call_id: HashMap::new(),
             tool_segments: Vec::new(),
+            seen_block_ids: HashSet::new(),
             round_seg_spans: Vec::new(),
             committed_segments: Vec::new(),
             delta_touched_text: false,
@@ -265,6 +305,11 @@ impl LiveProjection {
             rolled_back: Vec::new(),
             evidence_ledger: None,
             usage: TurnUsageTotals::default(),
+            model: None,
+            provider_id: None,
+            thinking_depth: None,
+            started_at_ms: now_unix_ms(),
+            started_instant: std::time::Instant::now(),
             projection_initialized: false,
         };
         acc.rebuild_indices();
@@ -308,6 +353,30 @@ impl LiveProjection {
         if let Some(value) = ledger.filter(Value::is_object) {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             state.evidence_ledger = Some(value);
+        }
+        self
+    }
+
+    pub fn with_turn_metadata(
+        self,
+        model: Option<String>,
+        provider_id: Option<String>,
+        thinking_depth: Option<String>,
+    ) -> Self {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.model = model.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            state.provider_id = provider_id.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
+            state.thinking_depth = thinking_depth.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            });
         }
         self
     }
@@ -436,11 +505,19 @@ impl StorageProjection for LiveProjection {
                     now_ms: now_unix_ms(),
                 });
             }
-            // Fast path 3: `round_usage` only updates top-level `["usage"]`,
-            // keeping TofuDB's zero-decode witness fast path active.
+            // Fast path 3: `round_usage` updates top-level accounting fields
+            // (`usage`, `lastRoundUsage`, `cost`, `apiRounds`, `model`,
+            // `providerId`) via top-level `set` ops, keeping TofuDB's
+            // zero-decode witness fast path active while driving live context
+            // meter & serving-route updates between tool rounds.
             if event_type_str == Some("round_usage") {
                 let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
-                let model = event.get("model").and_then(Value::as_str).unwrap_or("");
+                let model = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or(guard.model.as_deref())
+                    .unwrap_or("");
                 let tag = event.get("tag").and_then(Value::as_str).unwrap_or("R1");
                 if let Some(raw_usage) = event.get("usage") {
                     let _ = guard.usage.record_round(round_num, model, tag, raw_usage);
@@ -459,13 +536,66 @@ impl StorageProjection for LiveProjection {
                     .as_object()
                     .unwrap()
                     .clone();
+                let mut patch_ops = vec![json!({
+                    "op": "set",
+                    "path": ["usage"],
+                    "value": guard.usage.to_projection_json(),
+                })];
+                if let Some(ref lru) = guard.usage.last_round_usage {
+                    patch_ops.push(json!({
+                        "op": "set",
+                        "path": ["lastRoundUsage"],
+                        "value": lru,
+                    }));
+                }
+                if !guard.usage.api_rounds.is_empty() {
+                    patch_ops.push(json!({
+                        "op": "set",
+                        "path": ["apiRounds"],
+                        "value": guard.usage.api_rounds,
+                    }));
+                }
+                let effective_model = guard
+                    .usage
+                    .last_model
+                    .as_deref()
+                    .or(guard.model.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let effective_provider = guard
+                    .usage
+                    .last_provider_id
+                    .as_deref()
+                    .or(guard.provider_id.as_deref())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(cost_val) = guard
+                    .usage
+                    .settled_cost(effective_model.as_deref(), effective_provider.as_deref())
+                {
+                    patch_ops.push(json!({
+                        "op": "set",
+                        "path": ["cost"],
+                        "value": cost_val,
+                    }));
+                }
+                if let Some(ref m) = effective_model {
+                    patch_ops.push(json!({
+                        "op": "set",
+                        "path": ["model"],
+                        "value": m,
+                    }));
+                }
+                if let Some(ref pid) = effective_provider {
+                    patch_ops.push(json!({
+                        "op": "set",
+                        "path": ["providerId"],
+                        "value": pid,
+                    }));
+                }
                 return Ok(PreparedTurnEvent {
                     projection: Map::new(),
-                    patch_operations: Some(vec![json!({
-                        "op": "set",
-                        "path": ["usage"],
-                        "value": guard.usage.to_projection_json(),
-                    })]),
+                    patch_operations: Some(patch_ops),
                     segments_stable: true,
                     base_revision,
                     status: "running".to_owned(),
@@ -630,11 +760,10 @@ impl StorageProjection for LiveProjection {
                     let status = non_empty_str(event, "status").unwrap_or("searching");
                     set_field_tracked(row, "status", json!(status), &mut changed);
                 }
-                let row_snapshot = guard.tool_rounds[idx].clone();
-                guard.index_row(idx, &row_snapshot);
+                guard.index_row_at(idx);
                 if incremental {
                     if inserted {
-                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                     } else {
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
@@ -648,7 +777,8 @@ impl StorageProjection for LiveProjection {
             Some("tool_progress") => {
                 let cid = non_empty_str(event, "toolCallId");
                 let rn = event.get("roundNum").and_then(Value::as_i64);
-                if let Some(idx) = guard.find_tool_round_idx(cid, rn, None) {
+                let existing_idx = guard.find_tool_round_idx(cid, rn, None);
+                if let Some(idx) = existing_idx {
                     let mut changed = Vec::new();
                     if let Some(row) = guard.tool_rounds[idx].as_object_mut() {
                         copy_non_null_fields_tracked(
@@ -658,13 +788,20 @@ impl StorageProjection for LiveProjection {
                                 "status",
                                 "query",
                                 "toolArgs",
+                                "toolName",
                                 "_repaired",
                                 "tStart",
+                                "tEnd",
                                 "execStartTs",
                                 "deadlineTs",
                             ],
                             &mut changed,
                         );
+                        if !event.get("query").is_some_and(|v| !v.is_null()) {
+                            if let Some(title) = non_empty_str(event, "title") {
+                                set_field_tracked(row, "query", json!(title), &mut changed);
+                            }
+                        }
                     }
                     if !changed.is_empty() {
                         if incremental {
@@ -672,6 +809,54 @@ impl StorageProjection for LiveProjection {
                         }
                         touched_round = Some(RoundTouch::Updated(idx));
                     }
+                } else if cid.is_some() {
+                    let (idx, inserted) = guard.find_or_insert_tool_round_idx(cid, rn, None);
+                    let mut changed = Vec::new();
+                    {
+                        let row = guard.tool_rounds[idx]
+                            .as_object_mut()
+                            .expect("tool_rounds entries are JSON objects");
+                        copy_non_null_fields_tracked(
+                            row,
+                            event,
+                            TOOL_PRESENTATION_FIELDS,
+                            &mut changed,
+                        );
+                        if !row.contains_key("query") {
+                            if let Some(title) = non_empty_str(event, "title") {
+                                set_field_tracked(row, "query", json!(title), &mut changed);
+                            }
+                        }
+                        if !row.contains_key("toolName") {
+                            let fallback_name = non_empty_str(event, "toolName")
+                                .or_else(|| non_empty_str(event, "name"))
+                                .unwrap_or("external_tool");
+                            set_field_tracked(row, "toolName", json!(fallback_name), &mut changed);
+                        }
+                        if !identity.task_id.is_empty() && !row.contains_key("taskId") {
+                            row.insert("taskId".to_owned(), json!(identity.task_id));
+                            changed.push("taskId");
+                        }
+                        if !identity.attempt_id.is_empty() && !row.contains_key("attemptId") {
+                            row.insert("attemptId".to_owned(), json!(identity.attempt_id));
+                            changed.push("attemptId");
+                        }
+                        let status = non_empty_str(event, "status").unwrap_or("searching");
+                        set_field_tracked(row, "status", json!(status), &mut changed);
+                    }
+                    guard.index_row_at(idx);
+                    if incremental {
+                        if inserted {
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
+                        } else {
+                            push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
+                        }
+                    }
+                    touched_round = Some(if inserted {
+                        RoundTouch::Appended(idx)
+                    } else {
+                        RoundTouch::Updated(idx)
+                    });
                 }
             }
             Some("tool_result") => {
@@ -723,6 +908,9 @@ impl StorageProjection for LiveProjection {
                                 "_rejected",
                                 "_repaired",
                                 "_batchQueries",
+                                "_swarm",
+                                "_swarmRunId",
+                                "_swarmAgents",
                             ],
                             &mut changed,
                         );
@@ -735,11 +923,10 @@ impl StorageProjection for LiveProjection {
                             );
                         }
                     }
-                    let row_snapshot = guard.tool_rounds[idx].clone();
-                    guard.index_row(idx, &row_snapshot);
+                    guard.index_row_at(idx);
                     if incremental {
                         if inserted {
-                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                         } else {
                             push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                         }
@@ -820,11 +1007,10 @@ impl StorageProjection for LiveProjection {
                     };
                     set_field_tracked(row, "status", json!(final_status), &mut changed);
                 }
-                let row_snapshot = guard.tool_rounds[idx].clone();
-                guard.index_row(idx, &row_snapshot);
+                guard.index_row_at(idx);
                 if incremental {
                     if inserted {
-                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                     } else {
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
@@ -893,11 +1079,10 @@ impl StorageProjection for LiveProjection {
                     set_field_tracked(row, "stdinId", event["stdinId"].clone(), &mut changed);
                     set_field_tracked(row, "stdinPrompt", event["prompt"].clone(), &mut changed);
                 }
-                let row_snapshot = guard.tool_rounds[idx].clone();
-                guard.index_row(idx, &row_snapshot);
+                guard.index_row_at(idx);
                 if incremental {
                     if inserted {
-                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                        ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                     } else {
                         push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                     }
@@ -974,11 +1159,10 @@ impl StorageProjection for LiveProjection {
                             &mut changed,
                         );
                     }
-                    let row_snapshot = guard.tool_rounds[idx].clone();
-                    guard.index_row(idx, &row_snapshot);
+                    guard.index_row_at(idx);
                     if incremental {
                         if inserted {
-                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                         } else {
                             push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                         }
@@ -1049,11 +1233,10 @@ impl StorageProjection for LiveProjection {
                         set_field_tracked(row, "executionEffect", effect.clone(), &mut changed);
                         set_field_tracked(row, "status", json!("running"), &mut changed);
                     }
-                    let row_snapshot = guard.tool_rounds[idx].clone();
-                    guard.index_row(idx, &row_snapshot);
+                    guard.index_row_at(idx);
                     if incremental {
                         if inserted {
-                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                         } else {
                             push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                         }
@@ -1075,8 +1258,7 @@ impl StorageProjection for LiveProjection {
                                 &mut changed,
                             );
                         }
-                        let row_snapshot = guard.tool_rounds[idx].clone();
-                        guard.index_row(idx, &row_snapshot);
+                        guard.index_row_at(idx);
                         if !changed.is_empty() {
                             if incremental {
                                 push_round_field_ops(
@@ -1156,11 +1338,10 @@ impl StorageProjection for LiveProjection {
                             &mut changed,
                         );
                     }
-                    let row_snapshot = guard.tool_rounds[idx].clone();
-                    guard.index_row(idx, &row_snapshot);
+                    guard.index_row_at(idx);
                     if incremental {
                         if inserted {
-                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [row_snapshot]}));
+                            ops.push(json!({"op": "append", "path": ["toolRounds"], "value": [&guard.tool_rounds[idx]]}));
                         } else {
                             push_round_field_ops(&mut ops, idx, &guard.tool_rounds[idx], &changed);
                         }
@@ -1346,10 +1527,46 @@ impl StorageProjection for LiveProjection {
             }
             Some("round_usage") => {
                 let round_num = event.get("roundNum").and_then(Value::as_u64).unwrap_or(1) as u32;
-                let model = event.get("model").and_then(Value::as_str).unwrap_or("");
+                let model = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or(guard.model.as_deref())
+                    .unwrap_or("");
                 let tag = event.get("tag").and_then(Value::as_str).unwrap_or("R1");
                 if let Some(raw_usage) = event.get("usage") {
                     let _ = guard.usage.record_round(round_num, model, tag, raw_usage);
+                }
+            }
+            Some("done") => {
+                // External runtimes (e.g. ACP / Claude Code / Codex) may report
+                // turn usage on the terminal `done` event without an earlier
+                // `round_usage` frame. Fold it so usage, cost, and serving model
+                // are never dropped to zero.
+                if let Some(done_model) = event
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if guard.model.is_none() {
+                        guard.model = Some(done_model.to_owned());
+                    }
+                }
+                if guard.usage.rounds == 0 {
+                    if let Some(raw_usage) = event
+                        .get("usage")
+                        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                    {
+                        let model = event
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or(guard.model.as_deref())
+                            .unwrap_or("");
+                        let _ = guard.usage.record_round(1, model, "R1", raw_usage);
+                    }
                 }
             }
             _ => {}
@@ -1416,7 +1633,24 @@ impl StorageProjection for LiveProjection {
                 },
             );
         let effective_status = terminal_status.unwrap_or("running");
+        let effective_model = guard
+            .usage
+            .last_model
+            .as_deref()
+            .or(guard.model.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let effective_provider = guard
+            .usage
+            .last_provider_id
+            .as_deref()
+            .or(guard.provider_id.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let usage_json = guard.usage.to_projection_json();
+        let settled_cost = guard
+            .usage
+            .settled_cost(effective_model.as_deref(), effective_provider.as_deref());
         let (tool_segs, round_spans, segments) = build_projection_segments_with_spans(
             &guard.tool_rounds,
             &guard.content,
@@ -1424,6 +1658,7 @@ impl StorageProjection for LiveProjection {
             effective_status,
         );
         guard.tool_segments = tool_segs;
+        guard.rebuild_seen_block_ids();
         guard.round_seg_spans = round_spans;
         guard.committed_segments = segments.clone();
         guard.delta_touched_text = false;
@@ -1437,6 +1672,27 @@ impl StorageProjection for LiveProjection {
         .as_object()
         .unwrap()
         .clone();
+        if let Some(ref model_id) = effective_model {
+            projection.insert("model".into(), json!(model_id));
+        }
+        if let Some(ref pid) = effective_provider {
+            projection.insert("providerId".into(), json!(pid));
+        }
+        if let Some(ref depth) = guard.thinking_depth {
+            projection.insert("thinkingDepth".into(), json!(depth));
+        }
+        if let Some(ref cost_val) = settled_cost {
+            projection.insert("cost".into(), cost_val.clone());
+        }
+        if !guard.usage.api_rounds.is_empty() {
+            projection.insert(
+                "apiRounds".into(),
+                Value::Array(guard.usage.api_rounds.clone()),
+            );
+        }
+        if let Some(ref lru) = guard.usage.last_round_usage {
+            projection.insert("lastRoundUsage".into(), lru.clone());
+        }
         if let Some(fc) = guard.file_changes_json() {
             projection.insert("fileChanges".into(), fc);
         }
@@ -1445,6 +1701,54 @@ impl StorageProjection for LiveProjection {
         }
         if let Some(ref ledger) = guard.evidence_ledger {
             projection.insert("evidenceLedger".into(), ledger.clone());
+        }
+        let now_ms = now_unix_ms();
+        if terminal.is_some() && !identity.task_id.is_empty() {
+            let total_ms = guard.started_instant.elapsed().as_millis() as u64;
+            let llm_ms = guard.usage.llm_elapsed_ms.min(total_ms);
+            let tool_ms: u64 = guard
+                .tool_rounds
+                .iter()
+                .filter_map(|row| {
+                    let s = row.get("tStart").and_then(Value::as_f64)?;
+                    let e = row.get("tEnd").and_then(Value::as_f64)?;
+                    (e >= s).then_some((e - s).round() as u64)
+                })
+                .sum::<u64>()
+                .min(total_ms.saturating_sub(llm_ms));
+            let unattributed_ms = total_ms.saturating_sub(llm_ms).saturating_sub(tool_ms);
+            let trace_status = match effective_status {
+                "completed" => "done",
+                "interrupted" => "aborted",
+                "failed" => "error",
+                _ => "running",
+            };
+            projection.insert(
+                "timingTrace".into(),
+                json!({
+                    "version": 1,
+                    "taskId": identity.task_id,
+                    "source": "live-projection",
+                    "clockSource": "server-monotonic",
+                    "status": trace_status,
+                    "running": false,
+                    "coverage": "full",
+                    "tStart": guard.started_at_ms,
+                    "tEnd": now_ms,
+                    "totalMs": total_ms,
+                    "summary": {
+                        "totalMs": total_ms,
+                        "llmMs": llm_ms,
+                        "toolMs": tool_ms,
+                        "waitMs": 0,
+                        "compactionMs": 0,
+                        "approvalWaitMs": 0,
+                        "unattributedMs": unattributed_ms,
+                        "ttftMs": 0,
+                        "overBudget": [],
+                    },
+                }),
+            );
         }
         let mut attempt_error = Value::Null;
         let (status, event_type, settlement) = if let Some(summary) = terminal {
@@ -2062,52 +2366,52 @@ fn sync_committed_terminal_segments(committed: &mut Vec<Value>, content: &str, t
     }
 }
 
+/// Diff `before_tail` (`committed_segments[base..]`) against `after_tail`
+/// (the replacement slice starting at `base`) without allocating or cloning the
+/// unchanged prefix `[..base]`. Returns `false` if the diff exceeded
+/// `MAX_INCREMENTAL_SEGMENT_OPS` and the caller must emit a full `segments` set.
 fn emit_segments_tail_diff(
     ops: &mut Vec<Value>,
-    before: &[Value],
-    after: &[Value],
-    start_hint: usize,
-) {
-    let mut start = start_hint.min(before.len()).min(after.len());
-    while start < before.len() && start < after.len() && before[start] == after[start] {
-        start += 1;
+    before_tail: &[Value],
+    after_tail: &[Value],
+    base: usize,
+) -> bool {
+    let shared = before_tail.len().min(after_tail.len());
+    let mut rel = 0usize;
+    while rel < shared && before_tail[rel] == after_tail[rel] {
+        rel += 1;
     }
-    let shared = before.len().min(after.len());
-    let mut changed_indices = Vec::new();
-    for idx in start..shared {
-        if before[idx] != after[idx] {
-            changed_indices.push(idx);
+    let mut changed_rel = Vec::new();
+    for idx in rel..shared {
+        if before_tail[idx] != after_tail[idx] {
+            changed_rel.push(idx);
         }
     }
-    let tail_op = usize::from(after.len() != before.len());
-    if changed_indices.len() + tail_op > MAX_INCREMENTAL_SEGMENT_OPS {
+    let tail_op = usize::from(after_tail.len() != before_tail.len());
+    if changed_rel.len() + tail_op > MAX_INCREMENTAL_SEGMENT_OPS {
+        return false;
+    }
+    for idx in changed_rel {
         ops.push(json!({
             "op": "set",
-            "path": ["segments"],
-            "value": after,
-        }));
-        return;
-    }
-    for idx in changed_indices {
-        ops.push(json!({
-            "op": "set",
-            "path": ["segments", idx],
-            "value": after[idx],
+            "path": ["segments", base + idx],
+            "value": after_tail[idx],
         }));
     }
-    if after.len() > before.len() {
+    if after_tail.len() > before_tail.len() {
         ops.push(json!({
             "op": "append",
             "path": ["segments"],
-            "value": &after[before.len()..],
+            "value": &after_tail[before_tail.len()..],
         }));
-    } else if after.len() < before.len() {
+    } else if after_tail.len() < before_tail.len() {
         ops.push(json!({
             "op": "truncate",
             "path": ["segments"],
-            "length": after.len(),
+            "length": base + after_tail.len(),
         }));
     }
+    true
 }
 
 fn prev_non_synthetic_batch(rounds: &[Value], before_idx: usize) -> Option<(String, String)> {
@@ -2132,20 +2436,28 @@ fn apply_incremental_segment_ops(
     // Fast path A: pure text/thinking reset (`retry_reset` or discard `delta_reset`)
     // with no round mutation — only the trailing terminal segments change in O(1).
     if touched.is_none() && text_reset {
-        let k = guard.tool_segments.len();
+        let k = guard
+            .tool_segments
+            .len()
+            .min(guard.committed_segments.len());
         let terminal_after = build_terminal_segments(
             &guard.tool_segments,
             &guard.content,
             &guard.thinking,
             "running",
         );
-        let before_tail = &guard.committed_segments[k.min(guard.committed_segments.len())..];
+        let before_tail = &guard.committed_segments[k..];
         if before_tail != terminal_after.as_slice() {
-            let mut next_committed = guard.committed_segments.clone();
-            next_committed.truncate(k.min(next_committed.len()));
-            next_committed.extend(terminal_after);
-            emit_segments_tail_diff(ops, &guard.committed_segments, &next_committed, k);
-            guard.committed_segments = next_committed;
+            let incremental_ok = emit_segments_tail_diff(ops, before_tail, &terminal_after, k);
+            guard.committed_segments.truncate(k);
+            guard.committed_segments.extend(terminal_after);
+            if !incremental_ok {
+                ops.push(json!({
+                    "op": "set",
+                    "path": ["segments"],
+                    "value": guard.committed_segments,
+                }));
+            }
         }
         return;
     }
@@ -2179,8 +2491,7 @@ fn apply_incremental_segment_ops(
                         });
                         if same_block_ids {
                             let mut any_text_narration_changed = false;
-                            for k in 0..old_len {
-                                let mut replacement = new_segs[k].clone();
+                            for (k, mut replacement) in new_segs.into_iter().enumerate() {
                                 if let Some(existing_id) =
                                     guard.tool_segments[start + k].get("blockId").cloned()
                                 {
@@ -2204,23 +2515,33 @@ fn apply_incremental_segment_ops(
                                 }
                             }
                             if any_text_narration_changed {
-                                let k = guard.tool_segments.len();
+                                let k = guard
+                                    .tool_segments
+                                    .len()
+                                    .min(guard.committed_segments.len());
                                 let terminal_after = build_terminal_segments(
                                     &guard.tool_segments,
                                     &guard.content,
                                     &guard.thinking,
                                     "running",
                                 );
-                                if &guard.committed_segments[k..] != terminal_after.as_slice() {
-                                    let mut next_committed = guard.committed_segments[..k].to_vec();
-                                    next_committed.extend(terminal_after);
-                                    emit_segments_tail_diff(
+                                let before_tail = &guard.committed_segments[k..];
+                                if before_tail != terminal_after.as_slice() {
+                                    let incremental_ok = emit_segments_tail_diff(
                                         ops,
-                                        &guard.committed_segments,
-                                        &next_committed,
+                                        before_tail,
+                                        &terminal_after,
                                         k,
                                     );
-                                    guard.committed_segments = next_committed;
+                                    guard.committed_segments.truncate(k);
+                                    guard.committed_segments.extend(terminal_after);
+                                    if !incremental_ok {
+                                        ops.push(json!({
+                                            "op": "set",
+                                            "path": ["segments"],
+                                            "value": guard.committed_segments,
+                                        }));
+                                    }
                                 }
                             }
                             return;
@@ -2233,31 +2554,37 @@ fn apply_incremental_segment_ops(
 
     // Fast path C: appending a brand-new non-synthetic round at the end
     // (`tool_start`, first `tool_effect`, `stdin_request`, `human_guidance_request`) —
-    // O(1) patch touching ONLY the last 1..5 segment slots!
+    // O(1) patch touching ONLY the last 1..5 segment slots with zero prefix cloning!
     if let Some(RoundTouch::Appended(idx)) = touched {
         if !text_reset
             && idx == guard.tool_rounds.len().saturating_sub(1)
             && idx == guard.round_seg_spans.len()
+            && guard.tool_segments.len() <= guard.committed_segments.len()
         {
             if let Some(round) = guard.tool_rounds[idx].as_object() {
                 if !projection_round_is_synthetic(round) {
                     let prev_batch = prev_non_synthetic_batch(&guard.tool_rounds, idx);
                     let cur_batch = round_batch_key(round, idx);
                     let is_new_batch = prev_batch.as_ref() != Some(&cur_batch);
-                    let mut new_segs = build_segments_for_single_round(round, idx, is_new_batch);
-                    let has_duplicate_id = new_segs.iter().any(|seg| {
+                    let new_segs = build_segments_for_single_round(round, idx, is_new_batch);
+                    let has_duplicate_id = new_segs.iter().enumerate().any(|(pos, seg)| {
                         let Some(id) = seg.get("blockId").and_then(Value::as_str) else {
                             return false;
                         };
-                        guard
-                            .tool_segments
-                            .iter()
-                            .any(|old| old.get("blockId").and_then(Value::as_str) == Some(id))
+                        guard.seen_block_ids.contains(id)
+                            || new_segs[..pos]
+                                .iter()
+                                .any(|prev| prev.get("blockId").and_then(Value::as_str) == Some(id))
                     });
                     if !has_duplicate_id {
                         let start = guard.tool_segments.len();
                         let count = new_segs.len();
-                        guard.tool_segments.append(&mut new_segs);
+                        for seg in &new_segs {
+                            if let Some(id) = seg.get("blockId").and_then(Value::as_str) {
+                                guard.seen_block_ids.insert(id.to_owned());
+                            }
+                        }
+                        guard.tool_segments.extend(new_segs.iter().cloned());
                         guard.round_seg_spans.push((start, count));
                         let terminal_after = build_terminal_segments(
                             &guard.tool_segments,
@@ -2265,17 +2592,21 @@ fn apply_incremental_segment_ops(
                             &guard.thinking,
                             "running",
                         );
-                        let mut next_committed =
-                            Vec::with_capacity(guard.tool_segments.len() + terminal_after.len());
-                        next_committed.extend(guard.tool_segments.iter().cloned());
-                        next_committed.extend(terminal_after);
-                        emit_segments_tail_diff(
-                            ops,
-                            &guard.committed_segments,
-                            &next_committed,
-                            start,
-                        );
-                        guard.committed_segments = next_committed;
+                        let mut after_tail = Vec::with_capacity(count + terminal_after.len());
+                        after_tail.extend(new_segs);
+                        after_tail.extend(terminal_after);
+                        let before_tail = &guard.committed_segments[start..];
+                        let incremental_ok =
+                            emit_segments_tail_diff(ops, before_tail, &after_tail, start);
+                        guard.committed_segments.truncate(start);
+                        guard.committed_segments.extend(after_tail);
+                        if !incremental_ok {
+                            ops.push(json!({
+                                "op": "set",
+                                "path": ["segments"],
+                                "value": guard.committed_segments,
+                            }));
+                        }
                         return;
                     }
                 }
@@ -2299,8 +2630,23 @@ fn apply_incremental_segment_ops(
         &guard.thinking,
         "running",
     );
-    emit_segments_tail_diff(ops, &guard.committed_segments, &next_committed, start_hint);
+    let base = start_hint
+        .min(guard.committed_segments.len())
+        .min(next_committed.len());
+    if !emit_segments_tail_diff(
+        ops,
+        &guard.committed_segments[base..],
+        &next_committed[base..],
+        base,
+    ) {
+        ops.push(json!({
+            "op": "set",
+            "path": ["segments"],
+            "value": next_committed,
+        }));
+    }
     guard.tool_segments = tool_segs;
+    guard.rebuild_seen_block_ids();
     guard.round_seg_spans = spans;
     guard.committed_segments = next_committed;
 }
@@ -3815,7 +4161,8 @@ mod checkpoint_projection_tests {
             );
         }
 
-        // `round_usage` updates only `["usage"]` in 1 op.
+        // `round_usage` updates top-level accounting fields (`usage`,
+        // `lastRoundUsage`, `apiRounds`, `cost`, `model`) via `set` ops.
         let p_usage = projection
             .prepare(
                 &identity,
@@ -3829,11 +4176,21 @@ mod checkpoint_projection_tests {
                 None,
             )
             .unwrap();
-        assert_eq!(p_usage.patch_operations.as_ref().map(Vec::len), Some(1));
+        assert!(p_usage
+            .patch_operations
+            .as_ref()
+            .is_some_and(|ops| !ops.is_empty()));
         assert!(p_usage.segments_stable);
         apply_prepared_to_doc(&mut doc, &p_usage);
         assert_eq!(doc["usage"]["inputTokens"], 100);
         assert_eq!(doc["usage"]["outputTokens"], 25);
+        assert_eq!(doc["usage"]["prompt_tokens"], 100);
+        assert_eq!(doc["usage"]["completion_tokens"], 25);
+        assert_eq!(doc["lastRoundUsage"]["tokensIn"], 100);
+        assert_eq!(doc["lastRoundUsage"]["model"], "gpt-4.1");
+        assert_eq!(doc["model"], "gpt-4.1");
+        assert!(doc["cost"]["costCny"].as_f64().unwrap_or(0.0) > 0.0);
+        assert_eq!(doc["apiRounds"].as_array().map(Vec::len), Some(1));
 
         // `retry_reset` after a delta clears content/thinking & updates terminal segments in O(1).
         let d2 = projection

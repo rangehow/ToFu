@@ -25,7 +25,6 @@ fn sqlite_coordinator_tool_publishes_a_visible_report() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_tool_publishes_a_visible_report() {
     verify(false, ReportExercise::Text);
 }
@@ -36,7 +35,6 @@ fn sqlite_coordinator_turn_reaches_the_model() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_turn_reaches_the_model() {
     verify(false, ReportExercise::Completion);
 }
@@ -47,7 +45,6 @@ fn sqlite_coordinator_report_links_task_titles_through_the_receipt() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_report_links_task_titles_through_the_receipt() {
     verify(false, ReportExercise::TaskLinks);
 }
@@ -58,7 +55,6 @@ fn sqlite_coordinator_report_publishes_owned_workspace_files() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_report_publishes_owned_workspace_files() {
     verify(false, ReportExercise::Files);
 }
@@ -69,7 +65,6 @@ fn sqlite_office_push_observes_native_report_publication_and_read() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_office_push_observes_native_report_publication_and_read() {
     verify(false, ReportExercise::OfficeLive);
 }
@@ -80,7 +75,6 @@ fn sqlite_coordinator_commits_board_updates_and_history() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_commits_board_updates_and_history() {
     verify(false, ReportExercise::BoardWriter);
 }
@@ -91,7 +85,6 @@ fn sqlite_office_emits_a_committed_coordinator_board_update() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_office_emits_a_committed_coordinator_board_update() {
     verify(false, ReportExercise::OfficeBoard);
 }
@@ -102,7 +95,6 @@ fn sqlite_coordinator_delivers_a_due_board_commitment() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_delivers_a_due_board_commitment() {
     verify(false, ReportExercise::CommitmentDue);
 }
@@ -113,7 +105,6 @@ fn sqlite_coordinator_recovers_a_retained_deadline_schedule() {
 }
 
 #[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_recovers_a_retained_deadline_schedule() {
     verify(false, ReportExercise::RetainedDeadline);
 }
@@ -519,8 +510,8 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = provider.local_addr().unwrap();
     let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
-    catalog["document"]["models"][0]["context_window"] = json!(32768);
-    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["models"][0]["context_window"] = json!(128000);
+    catalog["document"]["offerings"][0]["context_window"] = json!(128000);
     catalog["document"]["offerings"][0]["actual_pricing"] = json!({
         "input":0,"output":0,"cache_read":0,"cache_write":0,
         "currency":"USD","unit":"per_million_tokens",

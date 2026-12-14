@@ -346,6 +346,42 @@ impl NativeExecutionHost {
         cancelled
     }
 
+    /// Wait for a task's terminal report using its `TaskControl` condition
+    /// variable rather than sleep-polling.
+    pub fn wait_for_terminal(
+        &self,
+        owner_user_id: u64,
+        task_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<SessionReport>, HostError> {
+        if owner_user_id == 0 {
+            return Err(HostError::UnauthorizedOwner);
+        }
+        let control = {
+            let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = active.get(task_id) {
+                if entry.owner_user_id != owner_user_id {
+                    return Err(HostError::TaskNotFound {
+                        task_id: task_id.to_owned(),
+                    });
+                }
+                Some(Arc::clone(&entry.control))
+            } else {
+                None
+            }
+        };
+        if let Some(control) = control {
+            return Ok(control.wait_for_terminal(timeout));
+        }
+        let settled = self.inner.settled.lock().unwrap_or_else(|e| e.into_inner());
+        match settled.get(task_id) {
+            Some(entry) if entry.owner_user_id == owner_user_id => Ok(Some(entry.report.clone())),
+            _ => Err(HostError::TaskNotFound {
+                task_id: task_id.to_owned(),
+            }),
+        }
+    }
+
     pub fn observe_settlements(&self, observer: Arc<SettlementObserver>) {
         let _ = self.inner.settlement.set(observer);
     }
@@ -681,11 +717,12 @@ impl ExecutionHostPort for NativeExecutionHost {
         let weak = Arc::downgrade(&self.inner);
         let launcher = Arc::clone(&self.inner.launcher);
         let thread_control = Arc::clone(&control);
-        let thread_request = request.clone();
+        let spawn_err_content = request.content.clone();
         let thread_key = key.clone();
         let thread_attempt = attempt_id.clone();
         let thread_owner = owner_user_id;
         let thread_conversation = request.identity.conversation_id.clone();
+        let thread_request = request;
         let thread_kind = task_kind;
         let thread_meta = meta_extra;
         let thread_created_at_ms = created_at_ms;
@@ -766,8 +803,10 @@ impl ExecutionHostPort for NativeExecutionHost {
             Err(error) => {
                 let mut active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner());
                 active.remove(&key);
-                control.finish(failed_report_detail(
-                    &request,
+                control.finish(failed_report_fields(
+                    &key,
+                    &attempt_id,
+                    spawn_err_content,
                     "execution_thread_spawn_failed",
                     &error.to_string(),
                 ));
@@ -1181,23 +1220,12 @@ impl Drop for NativeExecutionHost {
 
 /// Wait for a task's terminal report. The caller supplies the wait bound.
 pub fn wait_for_terminal(
-    host: &dyn ExecutionHostPort,
+    host: &NativeExecutionHost,
     owner_user_id: u64,
     task_id: &str,
     timeout: Duration,
 ) -> Result<Option<SessionReport>, HostError> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let snapshot = host.status(owner_user_id, task_id)?;
-        if let Some(report) = snapshot.terminal {
-            return Ok(Some(report));
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
-    }
+    host.wait_for_terminal(owner_user_id, task_id, timeout)
 }
 
 fn short_name(task_id: &str) -> String {
@@ -1237,13 +1265,29 @@ fn failed_report(request: &StartRequest, error: &HostError) -> SessionReport {
 }
 
 fn failed_report_detail(request: &StartRequest, code: &str, detail: &str) -> SessionReport {
+    failed_report_fields(
+        &request.identity.task_id,
+        &request.identity.attempt_id,
+        request.content.clone(),
+        code,
+        detail,
+    )
+}
+
+fn failed_report_fields(
+    task_id: &str,
+    attempt_id: &str,
+    content: String,
+    code: &str,
+    detail: &str,
+) -> SessionReport {
     SessionReport {
-        task_id: request.identity.task_id.clone(),
-        attempt_id: request.identity.attempt_id.clone(),
+        task_id: task_id.to_owned(),
+        attempt_id: attempt_id.to_owned(),
         terminal: "error",
         terminal_committed: false,
         finish_reason: None,
-        content: request.content.clone(),
+        content,
         error_kind: Some(code.to_owned()),
         error_detail: Some(detail.to_owned()),
         requests: 0,
@@ -1261,7 +1305,21 @@ mod conversation_abort_tests {
     use crate::execution_host::CancelToken;
     use std::sync::Arc;
 
-    struct BlockingLauncher;
+    struct BlockingLauncher {
+        entered: Option<Arc<std::sync::Barrier>>,
+    }
+
+    impl BlockingLauncher {
+        fn new() -> Self {
+            Self { entered: None }
+        }
+
+        fn with_barrier(entered: Arc<std::sync::Barrier>) -> Self {
+            Self {
+                entered: Some(entered),
+            }
+        }
+    }
 
     impl SessionLauncher for BlockingLauncher {
         fn launch(
@@ -1271,9 +1329,14 @@ mod conversation_abort_tests {
             cancel: CancelToken,
             _sink: Arc<dyn EventSink>,
         ) -> Result<SessionReport, HostError> {
-            while !cancel.is_cancelled() {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _guard = cancel.on_cancel(move || {
+                let _ = tx.send(());
+            });
+            if let Some(entered) = &self.entered {
+                entered.wait();
             }
+            let _ = rx.recv();
             Ok(SessionReport {
                 task_id: task.identity.task_id.clone(),
                 attempt_id: task.identity.attempt_id.clone(),
@@ -1314,12 +1377,18 @@ mod conversation_abort_tests {
 
     #[test]
     fn abort_conversation_finds_the_task_by_worker_conversation() {
+        let entered = Arc::new(std::sync::Barrier::new(2));
         let host = NativeExecutionHost::with_event_sink(
-            Arc::new(BlockingLauncher),
+            Arc::new(BlockingLauncher::with_barrier(Arc::clone(&entered))),
             Arc::new(NullEventSink),
         );
+        let (settled_tx, settled_rx) = std::sync::mpsc::channel();
+        host.observe_settlements(Arc::new(move |task, report| {
+            let _ = settled_tx.send((task.identity.task_id.clone(), report.status()));
+        }));
         let receipt = host.start(request("conv-worker")).expect("start");
         assert!(!receipt.duplicate);
+        entered.wait();
 
         let aborted = host
             .abort_conversation(7, "conv-worker", "parked for redline")
@@ -1338,14 +1407,41 @@ mod conversation_abort_tests {
             Err(HostError::TaskNotFound { .. })
         ));
 
-        // Let the cancelled launcher settle, then a second abort is a no-op
-        // that still resolves the same conversation.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Wait deterministically for the cancelled launcher to settle and move
+        // from `active` to `settled`, then verify a second abort is an
+        // idempotent no-op that still resolves the same conversation.
+        let report = wait_for_terminal(&host, 7, "dag-conv-worker", Duration::from_secs(5))
+            .expect("status lookup succeeds")
+            .expect("cancelled task reports terminal settlement");
+        assert_eq!(report.terminal, "aborted");
+        assert_eq!(report.status(), TaskStatus::Aborted);
+        assert_eq!(
+            settled_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("settlement observer fires"),
+            ("dag-conv-worker".to_owned(), TaskStatus::Aborted)
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host
+            .inner
+            .settled
+            .lock()
+            .unwrap()
+            .get("dag-conv-worker")
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "settled row was not published after observer returned"
+            );
+            std::thread::yield_now();
+        }
         let settled = host
             .abort_conversation(7, "conv-worker", "again")
             .expect("settled task stays addressable");
-        assert!(settled.already_cancelled || !settled.accepted);
-        let _ = TaskStatus::Aborted;
+        assert!(!settled.accepted);
+        assert!(settled.already_cancelled);
+        assert_eq!(settled.task_id, "dag-conv-worker");
     }
 
     #[test]
@@ -1403,8 +1499,24 @@ mod conversation_abort_tests {
             retry_host.start(next)
         });
 
-        // Give the retry thread time to take the stale join handle and wait on it.
-        std::thread::sleep(Duration::from_millis(30));
+        // Wait deterministically until the retry thread has taken the stale
+        // join handle out of `active` and released the admission lock to block
+        // on `join()`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host
+            .inner
+            .active
+            .lock()
+            .unwrap()
+            .get("dag-conv-slow")
+            .is_none_or(|entry| entry.join.is_some())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry thread did not take the stale join handle"
+            );
+            std::thread::yield_now();
+        }
 
         // An unrelated conversation must be admitted immediately without waiting
         // for `conv-slow`'s exiting thread.
@@ -1582,17 +1694,22 @@ mod conversation_abort_tests {
             }
         }
 
-        let observed_content = Arc::new(Mutex::new(String::new()));
-        let observed_clone = Arc::clone(&observed_content);
+        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
         let committed_host = NativeExecutionHost::with_event_sink(
             Arc::new(HeavyLauncher { committed: true }),
             Arc::new(NullEventSink),
         )
         .with_compact_settled_reports(true);
         committed_host.observe_settlements(Arc::new(move |_, report| {
-            *observed_clone.lock().unwrap() = report.content.clone();
+            let _ = observed_tx.send(report.content.clone());
         }));
         committed_host.start(request("conv-compact")).unwrap();
+        assert_eq!(
+            observed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("settlement observer receives uncompacted content"),
+            "large assistant body"
+        );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while committed_host
             .inner
@@ -1601,11 +1718,13 @@ mod conversation_abort_tests {
             .unwrap()
             .get("dag-conv-compact")
             .is_none()
-            && std::time::Instant::now() < deadline
         {
-            std::thread::sleep(Duration::from_millis(5));
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compacted settled report was not published"
+            );
+            std::thread::yield_now();
         }
-        assert_eq!(*observed_content.lock().unwrap(), "large assistant body");
         let snap = committed_host.status(7, "dag-conv-compact").unwrap();
         let report = snap.terminal.expect("settled report");
         assert!(report.terminal_committed);
@@ -1637,7 +1756,7 @@ mod conversation_abort_tests {
     #[test]
     fn owner_snapshot_and_secondary_index_stay_isolated_across_owners() {
         let host = NativeExecutionHost::with_event_sink(
-            Arc::new(BlockingLauncher),
+            Arc::new(BlockingLauncher::new()),
             Arc::new(NullEventSink),
         );
         let mut r1 = request("conv-a");

@@ -2227,7 +2227,7 @@ async fn handle_checkout(
             .filter(|s| !s.is_empty())
             .unwrap_or("127.0.0.1");
         let effective_notify = if notify_url.is_empty() {
-            format!("http://{host}/api/v1/billing/webhooks/alipay")
+            format!("http://{host}/api/v4/billing/webhooks/alipay")
         } else {
             notify_url
         };

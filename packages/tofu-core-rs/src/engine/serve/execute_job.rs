@@ -2606,6 +2606,22 @@ fn execute_conversation_attempt(
                     })
                     .collect();
                 initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
+                let proj_provider_id = attempt_config
+                    .get("preferredProviderId")
+                    .or_else(|| attempt_config.get("providerId"))
+                    .or_else(|| attempt_config.get("provider_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let proj_thinking_depth = attempt_config
+                    .get("thinkingDepth")
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .filter(|s| !s.trim().is_empty());
                 let projection = Arc::new(
                     LiveProjection::new(
                         adopted.projection_revision,
@@ -2618,6 +2634,7 @@ fn execute_conversation_attempt(
                         },
                         initial_rounds,
                     )
+                    .with_turn_metadata(Some(model.clone()), proj_provider_id, proj_thinking_depth)
                     .with_recovery_history(resumed_usage, adopted.rolled_back),
                 );
                 match StorageV2DurableStore::new(
@@ -2978,8 +2995,14 @@ fn execute_conversation_attempt(
                                 ));
                             }
                             if !tail_notes.is_empty() {
-                                let mut note_msg =
-                                    Message::text(Role::User, tail_notes.join("\n\n"));
+                                let wrapped_tail = format!(
+                                    "<system_turn_context authority=\"passive_reference_only\" authored_by=\"system\">\n\
+                                     [System-injected background context — NOT written by the user. Respond ONLY to the user's actual message below; never auto-resume recorded project objectives or open threads unless the user explicitly asks.]\n\n\
+                                     {}\n\
+                                     </system_turn_context>",
+                                    tail_notes.join("\n\n")
+                                );
+                                let mut note_msg = Message::text(Role::User, wrapped_tail);
                                 note_msg.is_meta = true;
                                 // Insert right before the current final user message
                                 // (Layer 4 tail) so Layer 1–3 KV prefix stays 100% intact.
@@ -2998,6 +3021,22 @@ fn execute_conversation_attempt(
                         tools.seed_evidence_ledger(initial_evidence_ledger.as_ref());
                         let planner_turn =
                             planner && turn["actor"] == "planner" && turn["kind"] == "plan";
+                        let proj_provider_id = attempt_config
+                            .get("preferredProviderId")
+                            .or_else(|| attempt_config.get("providerId"))
+                            .or_else(|| attempt_config.get("provider_id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let proj_thinking_depth = attempt_config
+                            .get("thinkingDepth")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .map(str::to_owned)
+                                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                            })
+                            .filter(|s| !s.trim().is_empty());
                         let projection = Arc::new(
                             LiveProjection::new(
                                 base_revision,
@@ -3005,6 +3044,11 @@ fn execute_conversation_attempt(
                                 String::new(),
                                 String::new(),
                                 Vec::new(),
+                            )
+                            .with_turn_metadata(
+                                Some(model.clone()),
+                                proj_provider_id,
+                                proj_thinking_depth,
                             )
                             .with_planner(planner_turn)
                             .with_initial_evidence_ledger(initial_evidence_ledger),
@@ -3419,6 +3463,45 @@ fn execute_conversation_attempt(
                     .or_else(|| error_obj["message"].as_str()),
                 cancel_reason.as_deref(),
             );
+            if !conversation_id.is_empty() {
+                let watch_event = match terminal_status {
+                    "succeeded"
+                        if session_outcome
+                            .content
+                            .contains("[END_TURN: awaiting_human]") =>
+                    {
+                        Some(tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser)
+                    }
+                    "succeeded" => {
+                        Some(tofu_contracts::conversation_supervision::WatchEvent::Completed)
+                    }
+                    "failed" => Some(tofu_contracts::conversation_supervision::WatchEvent::Failed),
+                    _ => None,
+                };
+                if let Some(ev) = watch_event {
+                    let detail_key =
+                        if ev == tofu_contracts::conversation_supervision::WatchEvent::Failed {
+                            error_obj["code"].as_str().or(Some("turn_failed"))
+                        } else {
+                            Some(attempt_id)
+                        };
+                    let _ = super::super::tools::conversation_supervision::dispatch_conversation_watch_transition(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        ev,
+                        Some(turn_id),
+                        detail_key,
+                        json!({
+                            "attempt_id": attempt_id,
+                            "terminal_status": terminal_status,
+                            "summary": tofu_contracts::conversation_supervision::excerpt_text(&session_outcome.content, 300),
+                            "error": if terminal_status == "failed" { error_obj.clone() } else { Value::Null },
+                        }),
+                        Some(&ctx.data_root),
+                    );
+                }
+            }
         }
         Err((code, detail)) => {
             eprintln!("tofu-engine serve: attempt {attempt_id} refused/failed: {code}: {detail}");
@@ -3452,6 +3535,22 @@ fn execute_conversation_attempt(
                 Some(&detail),
                 None,
             );
+            if !conversation_id.is_empty() {
+                let _ = super::super::tools::conversation_supervision::dispatch_conversation_watch_transition(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    tofu_contracts::conversation_supervision::WatchEvent::Failed,
+                    Some(turn_id),
+                    Some(&code),
+                    json!({
+                        "attempt_id": attempt_id,
+                        "terminal_status": "failed",
+                        "error": {"code": code, "detail": detail},
+                    }),
+                    Some(&ctx.data_root),
+                );
+            }
         }
     }
     if !conversation_id.is_empty() {

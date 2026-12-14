@@ -26,7 +26,6 @@ fn sqlite_reads_only_committed_research_workspace_history() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_reads_only_committed_research_workspace_history() {
     let root = scratch("tofudb-research-workspace-history");
     let authority = start_native_authority(&root, false);

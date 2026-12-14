@@ -1920,6 +1920,7 @@ async fn handle_snapshot(
 
             let plan_ids = known_plan_subscription_ids();
             let mut free_offerings_by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut total_offerings_by_provider: BTreeMap<String, usize> = BTreeMap::new();
             if let Some(offerings) = routing_val["document"]
                 .get("offerings")
                 .and_then(Value::as_array)
@@ -1937,6 +1938,9 @@ async fn handle_snapshot(
                     if pid.is_empty() || mid.is_empty() {
                         continue;
                     }
+                    *total_offerings_by_provider
+                        .entry(pid.to_owned())
+                        .or_insert(0) += 1;
                     let inp = off
                         .get("pricing")
                         .and_then(|p| p.get("input_per_million").and_then(Value::as_f64));
@@ -1951,15 +1955,66 @@ async fn handle_snapshot(
                     }
                 }
             }
-
-            if let Some(providers) = routing_val["document"]
-                .get("providers")
-                .and_then(Value::as_object)
+            let mut base_url_by_provider: BTreeMap<String, String> = BTreeMap::new();
+            if let Some(connections) = routing_val["document"]
+                .get("connections")
+                .and_then(Value::as_array)
             {
-                for (pid, pval) in providers {
-                    let Some(pobj) = pval.as_object() else {
+                for conn in connections {
+                    if conn.get("enabled").and_then(Value::as_bool) == Some(false) {
                         continue;
-                    };
+                    }
+                    let pid = conn
+                        .get("provider_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let url = conn
+                        .get("base_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if !pid.is_empty() {
+                        if let Some(u) = url {
+                            base_url_by_provider
+                                .entry(pid.to_owned())
+                                .or_insert_with(|| sanitize_proxy_url(u));
+                        }
+                    }
+                }
+            }
+
+            // Support BOTH canonical v2 array (`providers: [{"provider_id": ...}]`)
+            // and legacy object map (`providers: {"pid": {...}}`).
+            let mut provider_entries: Vec<(String, &Map<String, Value>)> = Vec::new();
+            match routing_val["document"].get("providers") {
+                Some(Value::Array(arr)) => {
+                    for item in arr {
+                        if let Some(pobj) = item.as_object() {
+                            let pid = pobj
+                                .get("provider_id")
+                                .or_else(|| pobj.get("id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            if !pid.is_empty() {
+                                provider_entries.push((pid.to_owned(), pobj));
+                            }
+                        }
+                    }
+                }
+                Some(Value::Object(map)) => {
+                    for (pid, pval) in map {
+                        if let Some(pobj) = pval.as_object() {
+                            provider_entries.push((pid.clone(), pobj));
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            for (pid_owned, pobj) in provider_entries {
+                let pid = &pid_owned;
+                {
                     let enabled = pobj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                     if !enabled {
                         continue;
@@ -1967,6 +2022,7 @@ async fn handle_snapshot(
                     highlights.model_providers += 1;
                     let name = pobj
                         .get("name")
+                        .or_else(|| pobj.get("display_name"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .unwrap_or(pid);
@@ -1974,12 +2030,15 @@ async fn handle_snapshot(
                         .get("base_url")
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
-                        .map(sanitize_proxy_url);
+                        .map(sanitize_proxy_url)
+                        .or_else(|| base_url_by_provider.get(pid).cloned());
                     let model_count = pobj
                         .get("models")
                         .and_then(Value::as_array)
                         .map(Vec::len)
-                        .unwrap_or(0);
+                        .unwrap_or_else(|| {
+                            total_offerings_by_provider.get(pid).copied().unwrap_or(0)
+                        });
                     let (role, linked_sub) = classify_provider(pid, &plan_ids);
                     let local = is_local_hosted_provider(pid, base_url.as_deref());
                     let free_models = free_offerings_by_provider.get(pid);

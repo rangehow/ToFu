@@ -585,10 +585,11 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         }
       }));
       releases.push(push.subscribe('project', frame => {
-        if (frame?.kind === 'lead_deliverable' && typeof frame.conversationId === 'string') {
+        if ((frame?.kind === 'lead_deliverable' || frame?.kind === 'coordinator_report')
+            && typeof frame.conversationId === 'string') {
           for (const listener of deliverableListeners) listener(frame.conversationId);
           schedulePayrollHint();
-          return;
+          if (frame.kind === 'lead_deliverable') return;
         }
         const source: SourceName | null = frame?.kind === 'coordinator_report' ? 'reports'
           : frame?.kind === 'coordinator_progress' ? 'progress' : null;

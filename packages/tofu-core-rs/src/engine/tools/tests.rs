@@ -64,10 +64,13 @@ fn workspace_walk_needs_only_search_permission_on_ancestors() {
     fs::set_permissions(&traversable, fs::Permissions::from_mode(0o111)).unwrap();
     let opened = tofu_resource_fabric::migration::open_workspace_directory(&workspace, "");
     fs::set_permissions(&traversable, fs::Permissions::from_mode(0o755)).unwrap();
+    let opened = opened.expect("a traversable but unreadable ancestor refused the workspace");
     assert!(
-        opened.is_ok(),
-        "a traversable but unreadable ancestor refused the workspace: {:?}",
-        opened.err()
+        fs::File::from(opened)
+            .metadata()
+            .expect("opened workspace metadata")
+            .is_dir(),
+        "opened workspace handle must point to a directory"
     );
     fs::remove_dir_all(&root).unwrap();
 }
@@ -713,7 +716,11 @@ fn run_command_exposes_only_home_execution_review_actions() {
     let ToolRun::RefusedBeforeEntry { reason } = port.run(&call, &CancelToken::new()) else {
         panic!("paired refusal entered the command");
     };
-    assert!(serde_json::from_str::<Value>(&reason).is_err());
+    let parse_err = serde_json::from_str::<Value>(&reason).unwrap_err();
+    assert!(
+        parse_err.is_syntax(),
+        "paired refusal should be plain text, got: {reason}"
+    );
     peer.join().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
@@ -903,8 +910,12 @@ fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
         && !runner.is_finished()
         && std::time::Instant::now() < deadline
     {
-        thread::sleep(Duration::from_millis(10));
+        thread::yield_now();
     }
+    assert!(
+        held.join("ready").exists(),
+        "command never reached ready marker"
+    );
     assert_eq!(fs::read(held.join("value")).unwrap(), b"bound");
     assert!(fs::read_to_string(held.join("descriptors"))
         .unwrap()
@@ -919,7 +930,7 @@ fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
         .open(lock_path)
         .unwrap();
     assert!(
-        lock.try_lock().is_err(),
+        matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
         "The running command lost its migration lease."
     );
     cancel.cancel("user_stop");
@@ -936,7 +947,7 @@ fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
             Err(std::fs::TryLockError::WouldBlock)
                 if std::time::Instant::now() < release_deadline =>
             {
-                thread::sleep(Duration::from_millis(10));
+                thread::yield_now();
             }
             Err(error) => panic!("Cancelled command still holds its workspace lease: {error}"),
         }
@@ -1572,6 +1583,35 @@ fn run_command_sets_child_oom_score_adj_1000_scrubs_env_and_preserves_parent() {
 }
 
 #[cfg(unix)]
+fn process_is_alive_non_zombie(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only probes process existence.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) {
+            if after_comm.starts_with('Z') || after_comm.starts_with('X') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn assert_process_reaped(pid: libc::pid_t, context: &str) {
+    let hang_guard = std::time::Instant::now() + Duration::from_secs(5);
+    while process_is_alive_non_zombie(pid) {
+        assert!(
+            std::time::Instant::now() < hang_guard,
+            "grandchild pid {pid} must be reaped with process group ({context})"
+        );
+        thread::yield_now();
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn run_command_timeout_and_cancel_reap_entire_process_group_independently() {
     let ws = temp_workspace("cmd-reap");
@@ -1579,7 +1619,13 @@ fn run_command_timeout_and_cancel_reap_entire_process_group_independently() {
 
     // 1. Timeout spawns grandchild in same process group, verifies orthogonal
     //    timed_out=true, cancelled=false, error_kind="timeout", AND grandchild reaped!
-    let cmd = format!("sleep 30 & echo $! > {} ; wait", pid_file.display());
+    let pid_tmp = ws.join("grandchild.pid.tmp");
+    let cmd = format!(
+        "sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > {} && mv {} {}; wait",
+        pid_tmp.display(),
+        pid_tmp.display(),
+        pid_file.display()
+    );
     let outcome = execute_command(
         &CommandSpec {
             command: cmd,
@@ -1598,28 +1644,43 @@ fn run_command_timeout_and_cancel_reap_entire_process_group_independently() {
     assert_eq!(outcome.error_kind.as_deref(), Some("timeout"));
 
     if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
-        if let Ok(grandchild_pid) = raw_pid.trim().parse::<libc::pid_t>() {
-            // Allow kernel brief scheduling moment to clear process table entry.
-            thread::sleep(Duration::from_millis(50));
-            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
-            assert!(
-                !alive,
-                "grandchild pid {grandchild_pid} must be reaped with process group on timeout"
-            );
-        }
+        let grandchild_pid: libc::pid_t = raw_pid
+            .trim()
+            .parse()
+            .expect("timeout grandchild pid file must contain a valid pid");
+        assert_process_reaped(grandchild_pid, "on timeout");
     }
 
     // 2. Cancel reaps process group and reports cancelled=true, timed_out=false!
+    //    Use a FIFO readiness sentinel so cancel fires strictly AFTER the shell
+    //    has spawned the grandchild and recorded its PID — zero wall-clock sleeps.
     let pid_file2 = ws.join("grandchild2.pid");
+    let ready_fifo = ws.join("grandchild2.ready.fifo");
+    let mkfifo_status = std::process::Command::new("mkfifo")
+        .arg(&ready_fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status:?}");
+
     let cancel = CancelToken::new();
     let cancel_trigger = cancel.clone();
+    let fifo_for_trigger = ready_fifo.clone();
     let trigger_thread = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(150));
+        let ready = fs::read_to_string(&fifo_for_trigger).expect("read grandchild readiness fifo");
+        let parsed: libc::pid_t = ready
+            .trim()
+            .parse()
+            .expect("readiness fifo must carry spawned grandchild pid");
+        assert!(parsed > 0);
         cancel_trigger.cancel("user_abort");
     });
     let outcome2 = execute_command(
         &CommandSpec {
-            command: format!("sleep 30 & echo $! > {} ; wait", pid_file2.display()),
+            command: format!(
+                "sleep 30 & pid=$!; printf '%s\\n' \"$pid\" > {}; printf '%s\\n' \"$pid\" > {}; wait",
+                pid_file2.display(),
+                ready_fifo.display(),
+            ),
             cwd: ws.clone(),
             timeout: Some(Duration::from_secs(10)),
             extra_env: Default::default(),
@@ -1635,16 +1696,13 @@ fn run_command_timeout_and_cancel_reap_entire_process_group_independently() {
     assert!(!outcome2.timed_out);
     assert_eq!(outcome2.error_kind.as_deref(), Some("cancelled"));
 
-    if let Ok(raw_pid) = fs::read_to_string(&pid_file2) {
-        if let Ok(grandchild_pid) = raw_pid.trim().parse::<libc::pid_t>() {
-            thread::sleep(Duration::from_millis(50));
-            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
-            assert!(
-                !alive,
-                "grandchild pid {grandchild_pid} must be reaped with process group on cancel"
-            );
-        }
-    }
+    let raw_pid2 =
+        fs::read_to_string(&pid_file2).expect("cancel readiness sentinel guarantees pid_file2");
+    let grandchild_pid2: libc::pid_t = raw_pid2
+        .trim()
+        .parse()
+        .expect("grandchild2 pid file must contain a valid pid");
+    assert_process_reaped(grandchild_pid2, "on cancel");
 
     let _ = fs::remove_dir_all(&ws);
 }

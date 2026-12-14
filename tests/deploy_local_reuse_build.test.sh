@@ -63,6 +63,18 @@
 # deploy's own `add --skip-frontend` sentence verbatim.
 set -uo pipefail
 
+# Strip inherited Git repository-override variables so throwaway fixture repos
+# and STUB_CARGO_LAND can never redirect git add/commit into an external repo.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
+
+clean_git() {
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR \
+        -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+        -u GIT_PREFIX -u GIT_SUPER_PREFIX git "$@"
+}
+
 REPO="$(cd "$(dirname "$0")/.." && pwd -P)"
 REPO_SCRIPTS="$REPO/scripts"
 DEPLOY_LOCAL_SRC="${DEPLOY_LOCAL_OVERRIDE:-$REPO_SCRIPTS/deploy_local.sh}"
@@ -201,6 +213,9 @@ new_fixture() { # name -> prints the fixture directory
     cat > "$dir/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
 if [ -n "${STUB_CARGO_LOG:-}" ]; then
     printf 'cargo %s\n' "$*" >> "$STUB_CARGO_LOG"
 fi
@@ -212,6 +227,12 @@ for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
     fi
 done
 if [ -n "${STUB_CARGO_LAND:-}" ]; then
+    top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    here="$(pwd -P)"
+    if [ "$top" != "$here" ]; then
+        printf 'stub cargo: refusing STUB_CARGO_LAND outside fixture repo (top=%s cwd=%s)\n' "$top" "$here" >&2
+        exit 98
+    fi
     printf 'a commit that landed while cargo ran\n' >> labeled.txt
     git add -A >/dev/null 2>&1 || true
     git -c user.email=test@example.invalid -c user.name=TofuTest \
@@ -353,9 +374,9 @@ STUB
     # delete the very artifacts the case is about.
     printf '/target/\n/static/vite/\n' > "$dir/project/.gitignore"
     printf 'source revision one\n' > "$dir/project/labeled.txt"
-    git -C "$dir/project" init -q
-    git -C "$dir/project" add -A
-    git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+    clean_git -C "$dir/project" init -q
+    clean_git -C "$dir/project" add -A
+    clean_git -C "$dir/project" -c user.email=test@example.invalid -c user.name=TofuTest \
         -c commit.gpgsign=false commit -q -m "fixture base"
 
     # The frontend bundle, in the shape `npm run build:frontend` leaves behind.
@@ -717,7 +738,11 @@ assert_contains "$DEPLOY_OUT" "labeled.txt" "case 3: it names the modified path"
 # ════════════════════════════════════════════════════════════════════════════
 printf '\n== case 4: an artifact was swapped ==\n'
 CASE4="$(clone_fixture "$CASE1" case4)"
-printf 'not the audited engine\n' >> "$CASE4/project/target/release/tofu-engine"
+# Replace the engine path (unlinking any multicall hardlink to tofu-server first)
+# so only the engine artifact changes.
+rm -f "$CASE4/project/target/release/tofu-engine"
+printf '#!/bin/sh\nnot the audited engine\n' > "$CASE4/project/target/release/tofu-engine"
+chmod +x "$CASE4/project/target/release/tofu-engine"
 run_deploy "$CASE4" --reuse-build "$RECEIPT1" --skip-frontend
 assert_refused "$CASE4" "24" "build-artifact-mismatch" "case 4"
 assert_contains "$DEPLOY_OUT" "'engine' artifact" "case 4: it names the artifact that changed"
@@ -849,6 +874,9 @@ CASE11="$(clone_fixture "$CASE1" case11)"
 # A stub cargo that really compiles (the explicit rebuild is the one path that may).
 cat > "$CASE11/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_PREFIX GIT_SUPER_PREFIX
 printf 'cargo %s\n' "$*" >> "${STUB_CARGO_LOG:-/dev/null}"
 mkdir -p target/release
 for name in tofu-server tofu-engine tofu-sql-authority tofu-manager; do
@@ -1036,6 +1064,58 @@ assert_contains "$PROV16" "build-source-moved" "case 16: it names the movement"
 assert_contains "$PROV16" "belong to no single tree" "case 16: it says why those bytes cannot be attributed"
 assert_equals "$(receipt_field "$SLOT1" build.sourceMovedDuringBuild)" "false" \
     "case 16: the refusal recorded nothing"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case 17: exported GIT_DIR/GIT_WORK_TREE pointing at an external canary repo
+# must NEVER pollute the canary repo (regression for e6404e281)
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case 17: external GIT_* overrides never pollute canary repo ==\n'
+CANARY17="$ROOT/canary17"
+mkdir -p "$CANARY17"
+clean_git -C "$CANARY17" init -q
+printf 'canary base\n' > "$CANARY17/canary.txt"
+clean_git -C "$CANARY17" add -A
+clean_git -C "$CANARY17" -c user.email=canary@example.invalid -c user.name=Canary \
+    -c commit.gpgsign=false commit -q -m "canary base"
+printf 'canary dirty edit\n' > "$CANARY17/dirty.txt"
+CANARY17_HEAD_BEFORE="$(clean_git -C "$CANARY17" rev-parse HEAD)"
+CANARY17_STATUS_BEFORE="$(clean_git -C "$CANARY17" status --porcelain)"
+CASE17="$(
+    GIT_DIR="$CANARY17/.git" \
+    GIT_WORK_TREE="$CANARY17" \
+    GIT_INDEX_FILE="$CANARY17/.git/index" \
+    GIT_COMMON_DIR="$CANARY17/.git" \
+    GIT_OBJECT_DIRECTORY="$CANARY17/.git/objects" \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES="$CANARY17/.git/objects" \
+        new_fixture case17
+)"
+REV17_BEFORE="$(clean_git -C "$CASE17/project" rev-parse HEAD)"
+CASE17_RC=0
+(
+    export GIT_DIR="$CANARY17/.git"
+    export GIT_WORK_TREE="$CANARY17"
+    export GIT_INDEX_FILE="$CANARY17/.git/index"
+    export GIT_COMMON_DIR="$CANARY17/.git"
+    export GIT_OBJECT_DIRECTORY="$CANARY17/.git/objects"
+    export GIT_ALTERNATE_OBJECT_DIRECTORIES="$CANARY17/.git/objects"
+    cd "$CASE17/project" || exit 1
+    STUB_CARGO_LOG="$CASE17/cargo.log" \
+        STUB_CARGO_LAND="canary isolation mid-build landing" \
+        "$CASE17/bin/cargo" build --release
+) || CASE17_RC=$?
+REV17_AFTER="$(clean_git -C "$CASE17/project" rev-parse HEAD)"
+assert_equals "$CASE17_RC" "0" "case 17: stub cargo STUB_CARGO_LAND succeeds under external GIT_* vars"
+if [ "$REV17_AFTER" != "$REV17_BEFORE" ]; then
+    ok "case 17: STUB_CARGO_LAND committed inside the throwaway fixture"
+else
+    bad "case 17: expected fixture HEAD to advance from $REV17_BEFORE"
+fi
+assert_equals "$(clean_git -C "$CANARY17" rev-parse HEAD)" "$CANARY17_HEAD_BEFORE" \
+    "case 17: external canary HEAD is untouched"
+assert_equals "$(clean_git -C "$CANARY17" rev-list --count HEAD)" "1" \
+    "case 17: external canary gained zero commits"
+assert_equals "$(clean_git -C "$CANARY17" status --porcelain)" "$CANARY17_STATUS_BEFORE" \
+    "case 17: external canary working tree & index are untouched"
 
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"

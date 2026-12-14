@@ -12,7 +12,6 @@ fn sqlite_paper_discovery_keeps_local_paths_with_mcp_enabled() {
 }
 
 #[test]
-#[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_paper_discovery_keeps_local_paths_with_mcp_enabled() {
     verify(false);
 }

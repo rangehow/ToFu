@@ -59,16 +59,17 @@ fn spawn_running_attempt(
 ) -> (CancelToken, std::thread::JoinHandle<Option<String>>) {
     let cancel = CancelToken::new();
     let guard = registry.register(registration(task, &cancel)).unwrap();
+    let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+    let hook_guard = cancel.on_cancel(move || {
+        let _ = cancelled_tx.send(());
+    });
     let token = cancel.clone();
     let handle = std::thread::spawn(move || {
-        for _ in 0..600 {
-            if token.is_cancelled() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let reason = token.reason();
-        std::thread::sleep(Duration::from_millis(20));
+        let _hook_guard = hook_guard;
+        let reason = cancelled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .ok()
+            .and_then(|()| token.reason());
         drop(guard);
         reason
     });

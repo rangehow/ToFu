@@ -24,7 +24,6 @@ fn sqlite_paper_shelf_filters_stubs_without_losing_short_pdfs() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_paper_shelf_filters_stubs_without_losing_short_pdfs() {
     let root = scratch("paper-shelf-pdfs-tofudb");
     let daemon = start_native_authority(&root, false);

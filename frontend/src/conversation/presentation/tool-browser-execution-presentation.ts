@@ -85,7 +85,7 @@ function projectArguments(value: unknown): BrowserExecutionArguments {
     try { candidate = JSON.parse(candidate); } catch { return EMPTY_ARGUMENTS; }
   }
   return {
-    code: boundedText(field(candidate, 'code'), CODE_UNITS),
+    code: boundedText(field(candidate, 'code') ?? field(candidate, 'expression'), CODE_UNITS),
     description: boundedText(field(candidate, 'description'), DESCRIPTION_UNITS),
     serializedArgumentsExceeded: false,
   };

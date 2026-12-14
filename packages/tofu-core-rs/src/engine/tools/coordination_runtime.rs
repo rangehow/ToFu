@@ -19,7 +19,7 @@ use super::storage_tools::{format_utc_iso8601, storage_err_run, StorageToolConte
 use super::tool_role_policy::{human_gate_refusal, SessionRole};
 use crate::engine::cancel::CancelToken;
 use crate::engine::cancel_cause::{self, CancelActor, CancelRecord};
-use crate::engine::resident::ActiveTurnRegistry;
+use crate::engine::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
 use crate::engine::types::ToolRun;
 
 /// Callback invoked whenever a channel tool enqueues or approves an outbox item
@@ -1485,6 +1485,7 @@ pub(super) struct CoordinationContext<'a> {
     pub data_root: Option<&'a Path>,
     pub role: SessionRole,
     pub registry: Option<&'a ActiveTurnRegistry>,
+    pub human_gates: Option<&'a PendingHumanGateRegistry>,
     pub bound_project_path: Option<&'a str>,
     pub channel_outbox_wake: Option<&'a ChannelOutboxWake>,
 }
@@ -4254,6 +4255,26 @@ pub(super) fn tool_request_user_decision(cc: &CoordinationContext<'_>, args: &Va
         };
     }
 
+    // Wake any event-driven conversation_watch subscribers immediately.
+    let _ = super::conversation_supervision::dispatch_conversation_watch_transition(
+        cc.storage.client,
+        cc.storage.owner_user_id,
+        cc.storage.conversation_id,
+        tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser,
+        (!turn_id.is_empty()).then_some(turn_id),
+        Some(&guidance_id),
+        json!({
+            "guidance_id": guidance_id,
+            "source": "decision_question",
+            "tool_name": "request_user_decision",
+            "question": question,
+            "options": options,
+            "recommendation": recommendation,
+            "blocking": blocking,
+        }),
+        cc.data_root,
+    );
+
     // Relay notice to Global Router when a non-router Coordinator opens a question.
     let mut relayed = false;
     if cc.role != SessionRole::GlobalRouterL0 {
@@ -5257,6 +5278,9 @@ pub(super) fn tool_control_conversation(cc: &CoordinationContext<'_>, args: &Val
         .unwrap_or("status");
     match action {
         "status" => tool_get_conversation_status(cc, args),
+        "answer" | "resume" => {
+            super::conversation_supervision::tool_conversation_intervene(cc, args)
+        }
         "stop" | "abort" => {
             let reason = args
                 .get("reason")

@@ -52,10 +52,10 @@ mod swarm_registry;
 pub use active_turns::{
     ActiveTurnGuard, ActiveTurnRegistration, ActiveTurnRegistry, CommandRoundGuard,
 };
-#[cfg(all(test, target_os = "linux"))]
-use background_handles::wait_for_handoff_stop;
 pub(super) use background_handles::BackgroundCommandScope;
 use background_handles::{background_start_instant, ForegroundCommandSlot};
+#[cfg(all(test, target_os = "linux"))]
+use background_handles::{wait_for_handoff_stop, HandoffStop, HandoffStopState};
 pub use background_handles::{BackgroundCommandHandle, BackgroundHandoffFn};
 #[cfg(target_os = "linux")]
 pub(super) use background_handles::{BackgroundStopTarget, RecoveredBackgroundObservation};

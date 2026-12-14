@@ -241,6 +241,67 @@ fn blank_tool_call_content(content: Option<&Value>) -> bool {
     }
 }
 
+/// Consuming variant of [`normalize_text_blocks`] avoiding per-block deep clones.
+fn normalize_text_blocks_owned(blocks: Vec<Value>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::with_capacity(blocks.len());
+    let mut pending: Vec<String> = Vec::new();
+    let mut previous_plain = false;
+    let fold_left = |out: &mut Vec<Value>, pending: &mut Vec<String>, previous_plain: bool| {
+        if !pending.is_empty() && previous_plain {
+            if let Some(Value::Object(last)) = out.last_mut() {
+                if let Some(Value::String(text)) = last.get_mut("text") {
+                    for piece in pending.iter() {
+                        text.push_str(piece);
+                    }
+                } else {
+                    last.insert("text".to_owned(), Value::String(pending.concat()));
+                }
+            }
+        }
+        pending.clear();
+    };
+    for mut block in blocks {
+        if !is_plain_text_block(&block) {
+            fold_left(&mut out, &mut pending, previous_plain);
+            previous_plain = false;
+            if !is_blank_text_block(&block) {
+                out.push(block);
+            }
+            continue;
+        }
+        let is_blank = block
+            .get("text")
+            .and_then(Value::as_str)
+            .is_none_or(py_blank);
+        if is_blank {
+            if let Some(Value::String(text)) =
+                block.as_object_mut().and_then(|map| map.get_mut("text"))
+            {
+                if !text.is_empty() {
+                    pending.push(std::mem::take(text));
+                }
+            }
+            continue;
+        }
+        if previous_plain {
+            fold_left(&mut out, &mut pending, previous_plain);
+        } else if !pending.is_empty() {
+            let mut prefix = pending.concat();
+            if let Some(Value::String(text)) =
+                block.as_object_mut().and_then(|map| map.get_mut("text"))
+            {
+                prefix.push_str(text);
+                *text = prefix;
+            }
+            pending.clear();
+        }
+        out.push(block);
+        previous_plain = true;
+    }
+    fold_left(&mut out, &mut pending, previous_plain);
+    out
+}
+
 fn strip_empty_text_blocks(messages: &mut [Msg]) {
     for message in messages.iter_mut() {
         if truthy(message.get("tool_calls"))
@@ -250,18 +311,31 @@ fn strip_empty_text_blocks(messages: &mut [Msg]) {
             message.shift_remove("content");
             continue;
         }
-        let Some(Value::Array(content)) = message.get("content") else {
-            continue;
+        let needs_normalize = match message.get("content") {
+            Some(Value::Array(content)) if !content.is_empty() => {
+                content.iter().any(is_blank_text_block)
+            }
+            _ => false,
         };
-        if content.is_empty() {
+        if !needs_normalize {
             continue;
         }
-        let kept = normalize_text_blocks(content);
-        if kept.len() == content.len() {
+        let content = match message.get_mut("content") {
+            Some(Value::Array(content)) => std::mem::take(content),
+            _ => continue,
+        };
+        let orig_len = content.len();
+        let kept = normalize_text_blocks_owned(content);
+        if kept.len() == orig_len {
+            if let Some(Value::Array(slot)) = message.get_mut("content") {
+                *slot = kept;
+            }
             continue;
         }
         if !kept.is_empty() {
-            message.insert("content".to_owned(), Value::Array(kept));
+            if let Some(Value::Array(slot)) = message.get_mut("content") {
+                *slot = kept;
+            }
         } else if truthy(message.get("tool_calls")) {
             message.shift_remove("content");
         } else {
@@ -306,8 +380,8 @@ fn fix_tool_call_wire_shape(messages: Vec<Msg>) -> Result<Vec<Msg>> {
     for (index, mut message) in messages.into_iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "assistant" && message.contains_key("tool_calls") {
-            let calls = match message.get("tool_calls") {
-                Some(Value::Array(calls)) if !calls.is_empty() => calls.clone(),
+            let calls = match message.get_mut("tool_calls") {
+                Some(Value::Array(calls)) if !calls.is_empty() => std::mem::take(calls),
                 _ => {
                     message.shift_remove("tool_calls");
                     unclaimed.clear();
@@ -453,40 +527,51 @@ fn str_field(value: Option<&Value>) -> String {
     }
 }
 
-/// `_repair_adjacent_tool_runs`.
+/// `_repair_adjacent_tool_runs`. Consumes owned `messages` in place with zero
+/// redundant message/tool-result cloning.
 fn fix_orphaned_tool_calls(messages: Vec<Msg>) -> Vec<Msg> {
     let mut repaired = Vec::with_capacity(messages.len());
+    let mut slots: Vec<Option<Msg>> = messages.into_iter().map(Some).collect();
     let mut position = 0;
-    while position < messages.len() {
-        let message = &messages[position];
-        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        if role == "tool" {
+    while position < slots.len() {
+        let mut message = slots[position].take().expect("unvisited slot");
+        let role_is_tool = message.get("role").and_then(Value::as_str) == Some("tool");
+        if role_is_tool {
             position += 1;
             continue;
         }
-        let calls = match message.get("tool_calls") {
-            Some(Value::Array(calls)) if role == "assistant" && !calls.is_empty() => calls,
-            Some(value) if role == "assistant" && truthy(Some(value)) => {
-                let stripped = crate::pyjson::without(message, "tool_calls");
-                if survives_tool_call_strip(&stripped) {
-                    repaired.push(stripped);
+        let role_is_assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
+        let has_nonempty_calls = role_is_assistant
+            && matches!(message.get("tool_calls"), Some(Value::Array(c)) if !c.is_empty());
+        if !has_nonempty_calls {
+            if role_is_assistant && truthy(message.get("tool_calls")) {
+                message.shift_remove("tool_calls");
+                if survives_tool_call_strip(&message) {
+                    repaired.push(message);
                 }
-                position += 1;
-                continue;
+            } else {
+                repaired.push(message);
             }
-            _ => {
-                repaired.push(message.clone());
-                position += 1;
-                continue;
-            }
-        };
+            position += 1;
+            continue;
+        }
         let mut end = position + 1;
-        while end < messages.len()
-            && messages[end].get("role").and_then(Value::as_str) == Some("tool")
+        while end < slots.len()
+            && slots[end]
+                .as_ref()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                == Some("tool")
         {
             end += 1;
         }
-        let mut positions_by_id: HashMap<String, VecDeque<usize>> = HashMap::new();
+        let calls = match message.get_mut("tool_calls") {
+            Some(Value::Array(calls)) => std::mem::take(calls),
+            _ => unreachable!("checked above"),
+        };
+        let orig_calls_len = calls.len();
+        let mut positions_by_id: HashMap<String, VecDeque<usize>> =
+            HashMap::with_capacity(orig_calls_len);
         for (call_position, call) in calls.iter().enumerate() {
             let id = str_field(call.get("id"));
             if !id.is_empty() {
@@ -496,36 +581,40 @@ fn fix_orphaned_tool_calls(messages: Vec<Msg>) -> Vec<Msg> {
                     .push_back(call_position);
             }
         }
-        let mut matched_calls = HashSet::new();
-        let mut matched_results = Vec::new();
-        for result in &messages[position + 1..end] {
+        let mut matched_calls = HashSet::with_capacity(orig_calls_len);
+        let mut matched_results = Vec::with_capacity(end - position - 1);
+        for slot in &mut slots[position + 1..end] {
+            let result = slot.take().expect("unvisited tool slot");
             let id = str_field(result.get("tool_call_id"));
             if let Some(queue) = positions_by_id.get_mut(&id).filter(|_| !id.is_empty()) {
                 if let Some(call_position) = queue.pop_front() {
                     matched_calls.insert(call_position);
-                    matched_results.push(result.clone());
+                    matched_results.push(result);
                 }
             }
         }
-        let kept: Vec<Value> = calls
-            .iter()
-            .enumerate()
-            .filter(|(call_position, _)| matched_calls.contains(call_position))
-            .map(|(_, call)| call.clone())
-            .collect();
-        if !kept.is_empty() {
-            if kept.len() == calls.len() {
-                repaired.push(message.clone());
-            } else {
-                let mut copy = message.clone();
-                copy.insert("tool_calls".to_owned(), Value::Array(kept));
-                repaired.push(copy);
+        if matched_calls.len() == orig_calls_len {
+            if let Some(Value::Array(slot)) = message.get_mut("tool_calls") {
+                *slot = calls;
             }
+            repaired.push(message);
+            repaired.extend(matched_results);
+        } else if !matched_calls.is_empty() {
+            let kept: Vec<Value> = calls
+                .into_iter()
+                .enumerate()
+                .filter(|(call_position, _)| matched_calls.contains(call_position))
+                .map(|(_, call)| call)
+                .collect();
+            if let Some(Value::Array(slot)) = message.get_mut("tool_calls") {
+                *slot = kept;
+            }
+            repaired.push(message);
             repaired.extend(matched_results);
         } else {
-            let stripped = crate::pyjson::without(message, "tool_calls");
-            if survives_tool_call_strip(&stripped) {
-                repaired.push(stripped);
+            message.shift_remove("tool_calls");
+            if survives_tool_call_strip(&message) {
+                repaired.push(message);
             }
         }
         position = end;
@@ -571,17 +660,14 @@ fn drop_empty_assistant_messages(messages: Vec<Msg>) -> Vec<Msg> {
         .collect()
 }
 
-fn without_hint(message: &Msg) -> Msg {
-    if message.contains_key(SEAM_HINT) {
-        crate::pyjson::without(message, SEAM_HINT)
-    } else {
-        message.clone()
-    }
+fn without_hint(mut message: Msg) -> Msg {
+    message.shift_remove(SEAM_HINT);
+    message
 }
 
-fn content_or_empty(message: &Msg) -> Value {
-    match message.get("content") {
-        Some(value) if truthy(Some(value)) => value.clone(),
+fn take_content_or_empty(message: &mut Msg) -> Value {
+    match message.shift_remove("content") {
+        Some(value) if truthy(Some(&value)) => value,
         _ => Value::String(String::new()),
     }
 }
@@ -598,9 +684,9 @@ fn as_blocks(content: Value) -> Vec<Value> {
 /// `_merge_consecutive_same_role` (merge observability is not ported).
 fn merge_consecutive_same_role(messages: Vec<Msg>) -> Vec<Msg> {
     let mut merged: Vec<Msg> = Vec::with_capacity(messages.len());
-    for message in messages {
+    for mut message in messages {
         let Some(previous) = merged.last_mut() else {
-            merged.push(without_hint(&message));
+            merged.push(without_hint(message));
             continue;
         };
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
@@ -613,24 +699,26 @@ fn merge_consecutive_same_role(messages: Vec<Msg>) -> Vec<Msg> {
             && !truthy(previous.get("tool_calls"))
             && !(role == "assistant" && (has_replay(&message) || has_replay(previous)));
         if !mergeable {
-            merged.push(without_hint(&message));
+            merged.push(without_hint(message));
             continue;
         }
-        let left = content_or_empty(previous);
-        let right = content_or_empty(&message);
+        let left = take_content_or_empty(previous);
+        let right = take_content_or_empty(&mut message);
         let combined = if left.is_array() || right.is_array() {
             let mut blocks = as_blocks(left);
             blocks.extend(as_blocks(right));
             Value::Array(blocks)
         } else {
-            let left = left.as_str().unwrap_or("").to_owned();
-            let right = right.as_str().unwrap_or("");
-            let separator = if !left.is_empty() && !right.is_empty() {
-                "\n\n"
-            } else {
-                ""
+            let mut left_str = match left {
+                Value::String(s) => s,
+                _ => String::new(),
             };
-            Value::String(format!("{left}{separator}{right}"))
+            let right_str = right.as_str().unwrap_or("");
+            if !left_str.is_empty() && !right_str.is_empty() {
+                left_str.push_str("\n\n");
+            }
+            left_str.push_str(right_str);
+            Value::String(left_str)
         };
         previous.insert("content".to_owned(), combined);
     }
@@ -670,17 +758,19 @@ fn fix_empty_user_messages(messages: &mut [Msg]) {
     }
 }
 
-fn reorder(map: &Msg, order: &[&str]) -> Msg {
-    let mut out = Msg::new();
-    for key in order {
-        if let Some(value) = map.get(*key) {
-            out.insert((*key).to_owned(), value.clone());
+fn reorder_owned(mut map: Msg, order: &[&str]) -> Msg {
+    let mut out = Msg::with_capacity(map.len());
+    for &key in order {
+        if let Some(value) = map.shift_remove(key) {
+            out.insert(key.to_owned(), value);
         }
     }
-    let mut rest: Vec<&String> = map.keys().filter(|key| !out.contains_key(*key)).collect();
-    rest.sort();
-    for key in rest {
-        out.insert(key.clone(), map[key].clone());
+    if !map.is_empty() {
+        let mut rest: Vec<(String, Value)> = map.into_iter().collect();
+        rest.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (key, value) in rest {
+            out.insert(key, value);
+        }
     }
     out
 }
@@ -697,24 +787,21 @@ const MESSAGE_ORDER: [&str; 9] = [
     "extra_content",
 ];
 
-fn canonicalize(message: &Msg) -> Msg {
-    let mut out = reorder(message, &MESSAGE_ORDER);
-    if let Some(Value::Array(calls)) = message.get("tool_calls") {
-        let calls = calls
-            .iter()
-            .map(|call| match call {
-                Value::Object(call) => {
-                    let mut call = reorder(call, &["id", "type", "function", "extra_content"]);
-                    if let Some(Value::Object(function)) = call.get("function") {
-                        let function = reorder(function, &["name", "arguments"]);
-                        call.insert("function".to_owned(), Value::Object(function));
-                    }
-                    Value::Object(call)
+fn canonicalize(message: Msg) -> Msg {
+    let mut out = reorder_owned(message, &MESSAGE_ORDER);
+    if let Some(Value::Array(calls)) = out.get_mut("tool_calls") {
+        for call in calls.iter_mut() {
+            if let Value::Object(call_map) = call {
+                let mut reordered = reorder_owned(
+                    std::mem::take(call_map),
+                    &["id", "type", "function", "extra_content"],
+                );
+                if let Some(Value::Object(function)) = reordered.get_mut("function") {
+                    *function = reorder_owned(std::mem::take(function), &["name", "arguments"]);
                 }
-                other => other.clone(),
-            })
-            .collect();
-        out.insert("tool_calls".to_owned(), Value::Array(calls));
+                *call_map = reordered;
+            }
+        }
     }
     out
 }
@@ -1045,7 +1132,7 @@ fn build_body_inner(
         clean = strip_trailing_assistant_for_claude(clean);
     }
     let messages: Vec<Value> = clean
-        .iter()
+        .into_iter()
         .map(|message| Value::Object(canonicalize(message)))
         .collect();
     body.insert("messages".to_owned(), Value::Array(messages));

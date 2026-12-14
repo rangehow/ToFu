@@ -4977,6 +4977,7 @@ mod unit_tests {
             registry: None,
             bound_project_path: None,
             channel_outbox_wake: None,
+            human_gates: None,
         };
 
         // Owner mismatch refuses router/channel/watchdog tools before entry.
@@ -4998,6 +4999,7 @@ mod unit_tests {
             registry: None,
             bound_project_path: None,
             channel_outbox_wake: None,
+            human_gates: None,
         };
         for run in [
             tool_router_portfolio(&cc_wrong, &json!({})),

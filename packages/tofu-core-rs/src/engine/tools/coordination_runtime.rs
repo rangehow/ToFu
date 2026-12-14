@@ -3160,9 +3160,7 @@ pub fn settle_delegated_worker_attempt(
         // (or a prior terminal notification for the same assignment+status) was
         // already persisted and delivered to the parent Lead, do not re-emit a
         // duplicate `[Worker Settlement Notice]`.
-        let already_notified_status = doc
-            .get("parent_notified_status")
-            .and_then(Value::as_str);
+        let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
         let already_notified_attempt = doc
             .get("parent_notified_attempt_id")
             .and_then(Value::as_str);
@@ -5290,9 +5288,15 @@ pub(super) fn tool_create_conversation(cc: &CoordinationContext<'_>, args: &Valu
         settings.insert("model".into(), json!(m));
     }
     if !cc.storage.conversation_id.is_empty() {
-        settings.insert("parentConversationId".into(), json!(cc.storage.conversation_id));
+        settings.insert(
+            "parentConversationId".into(),
+            json!(cc.storage.conversation_id),
+        );
         if cc.role.is_coordination_role() {
-            settings.insert("_coordinatorSource".into(), json!(cc.storage.conversation_id));
+            settings.insert(
+                "_coordinatorSource".into(),
+                json!(cc.storage.conversation_id),
+            );
         }
     }
     if let Some(ref fid) = parent_folder_id {

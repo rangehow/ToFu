@@ -192,7 +192,8 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
               button.setAttribute('data-tofu-action', 'openApplyModal(this)'); header.append(button);
             }
           }
-          const lineCount = (code.textContent ?? '').split('\n').length;
+          const rawCodeText = code.textContent ?? '';
+          const lineCount = (rawCodeText.endsWith('\n') ? rawCodeText.slice(0, -1) : rawCodeText).split('\n').length;
           if (lineCount > 15) {
             pre.classList.add('code-long'); pre.dataset.collapsed = 'true';
             if (header) {

@@ -1873,7 +1873,8 @@ mod tests {
                 "_coordinatorSource": "coordinator-tofu",
             }
         });
-        let attr = attribute_conversation(&worktree_worker, &bindings).expect("worktree worker attributed");
+        let attr = attribute_conversation(&worktree_worker, &bindings)
+            .expect("worktree worker attributed");
         assert_eq!(attr.dept_key, "/repo/tofu");
         assert_eq!(attr.dept_kind, "project");
         assert_eq!(attr.coordinator_id.as_deref(), Some("coordinator-tofu"));
@@ -1887,10 +1888,14 @@ mod tests {
                 "parentConversationId": "coordinator-tofu",
             }
         });
-        let child_attr = attribute_conversation(&child_conv, &bindings).expect("child conv attributed");
+        let child_attr =
+            attribute_conversation(&child_conv, &bindings).expect("child conv attributed");
         assert_eq!(child_attr.dept_key, "/repo/tofu");
         assert_eq!(child_attr.dept_kind, "project");
-        assert_eq!(child_attr.coordinator_id.as_deref(), Some("coordinator-tofu"));
+        assert_eq!(
+            child_attr.coordinator_id.as_deref(),
+            Some("coordinator-tofu")
+        );
         assert!(!child_attr.is_lead);
     }
 }

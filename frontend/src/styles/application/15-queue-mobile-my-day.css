@@ -4,13 +4,13 @@
 .pending-queue-bar {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 10px 14px;
+  gap: var(--space-1-5);
+  padding: var(--space-2-5) var(--space-3-5);
   margin: 0 0 var(--space-2) 0;
   border-radius: 12px;
   background: var(--bg-secondary);
   border: 1px solid var(--border-light);
-  box-shadow: 0 2px 12px rgba(0,0,0,0.15);
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--text-primary) 15%, transparent);
   animation: queueSlideIn 0.25s cubic-bezier(0.22,1,0.36,1);
   transition: opacity 0.2s ease, transform 0.2s ease;
   /* ★ Bound the bar so a long queue scrolls INSIDE it instead of growing
@@ -29,7 +29,7 @@
 .pending-queue-bar .queue-header {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   font-size: var(--font-size-xs);
   font-weight: 600;
   color: var(--accent);
@@ -90,7 +90,7 @@
 .pending-queue-bar .queue-items {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: var(--space-1-5);
 }
 .pending-queue-bar.queue-collapsed {
   max-height: none;
@@ -117,7 +117,7 @@
 .pending-queue-bar.queue-collapsed .queue-header .queue-header-ap {
   display: inline-flex;
   align-items: center;
-  color: #818cf8;
+  color: var(--info-text);
   flex-shrink: 0;
 }
 .pending-queue-bar .queue-header .queue-header-ap svg {
@@ -128,7 +128,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 7px 10px;
+  padding: var(--space-2) var(--space-2-5);
   border-radius: 8px;
   background: var(--bg-tertiary);
   border: 1px solid transparent;
@@ -179,9 +179,9 @@
   flex-shrink: 0;
 }
 .pending-queue-item .queue-item-attachments span {
-  padding: 2px 6px;
+  padding: var(--space-0-5) var(--space-1-5);
   border-radius: 4px;
-  background: rgba(99,102,241,0.12);
+  background: color-mix(in srgb, var(--info-text) 12%, transparent);
   color: var(--accent);
   font-size: 10px;
   font-weight: 500;
@@ -206,8 +206,8 @@
   line-height: 1;
 }
 .pending-queue-item .queue-item-cancel:hover {
-  background: rgba(239,68,68,0.12);
-  color: #ef4444;
+  background: color-mix(in srgb, var(--error-text) 12%, transparent);
+  color: var(--error-text);
 }
 /* Server-synced indicator */
 .pending-queue-item .queue-item-synced {
@@ -215,13 +215,13 @@
   color: var(--text-tertiary);
   opacity: 0.6;
   flex-shrink: 0;
-  margin-left: 2px;
-  margin-right: -2px;
+  margin-left: var(--space-0-5);
+  margin-right: calc(var(--space-0-5) * -1);
 }
 /* Clear all button */
 .queue-clear-all {
   margin-left: auto;
-  padding: 2px var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   border: none;
   border-radius: 4px;
   background: transparent;
@@ -233,8 +233,8 @@
   white-space: nowrap;
 }
 .queue-clear-all:hover {
-  background: rgba(239,68,68,0.1);
-  color: #ef4444;
+  background: color-mix(in srgb, var(--error-text) 10%, transparent);
+  color: var(--error-text);
 }
 
 /* ── Item body + source attribution line ── */
@@ -250,7 +250,7 @@
   gap: var(--space-1);
   font-size: var(--font-size-xs);
   color: var(--text-tertiary);
-  margin-bottom: 3px;
+  margin-bottom: var(--space-1);
   cursor: pointer;
 }
 .pending-queue-item .queue-item-src:hover {
@@ -271,46 +271,46 @@
    own (default, accent) / agent (violet) / operator (amber) /
    workflow (teal) / autopilot (indigo dashed). */
 .pending-queue-item.qsrc-agent {
-  border-left: 3px solid rgba(139,92,246,0.55);
-  background: rgba(139,92,246,0.08);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .pending-queue-item.qsrc-agent .queue-item-number {
-  background: #8b5cf6;
-  box-shadow: 0 1px 4px rgba(139,92,246,0.35);
+  background: var(--accent);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--search-purple) 35%, transparent);
 }
 .pending-queue-item.qsrc-agent .queue-item-src {
-  color: #a78bfa;
+  color: var(--search-purple);
 }
 .pending-queue-item.qsrc-operator {
-  border-left: 3px solid rgba(245,158,11,0.55);
-  background: rgba(245,158,11,0.08);
+  border-left: 3px solid color-mix(in srgb, var(--warning-text) 55%, transparent);
+  background: color-mix(in srgb, var(--warning-text) 8%, transparent);
 }
 .pending-queue-item.qsrc-operator .queue-item-number {
-  background: #f59e0b;
-  box-shadow: 0 1px 4px rgba(245,158,11,0.35);
+  background: var(--warning-text);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--warning-text) 35%, transparent);
 }
 .pending-queue-item.qsrc-operator .queue-item-src {
-  color: #fbbf24;
+  color: var(--warning-text);
 }
 .pending-queue-item.qsrc-workflow {
-  border-left: 3px solid rgba(45,212,191,0.55);
-  background: rgba(45,212,191,0.08);
+  border-left: 3px solid color-mix(in srgb, var(--search-cyan) 55%, transparent);
+  background: color-mix(in srgb, var(--search-cyan) 8%, transparent);
 }
 .pending-queue-item.qsrc-workflow .queue-item-number {
-  background: #14b8a6;
-  box-shadow: 0 1px 4px rgba(45,212,191,0.35);
+  background: var(--fetch-teal);
+  box-shadow: 0 1px 4px color-mix(in srgb, var(--search-cyan) 35%, transparent);
 }
 .pending-queue-item.qsrc-workflow .queue-item-src {
-  color: #2dd4bf;
+  color: var(--search-cyan);
 }
 /* Autopilot armed sentinel — indigo dashed frame, steering-wheel icon chip. */
 .pending-queue-item.pending-queue-autopilot {
-  border: 1px dashed rgba(129,140,248,0.5);
-  background: rgba(129,140,248,0.06);
+  border: 1px dashed color-mix(in srgb, var(--info-border) 50%, transparent);
+  background: color-mix(in srgb, var(--info-text) 6%, transparent);
 }
 .pending-queue-item .queue-item-autopilot-icon {
-  background: rgba(129,140,248,0.16);
-  color: #818cf8;
+  background: color-mix(in srgb, var(--info-text) 16%, transparent);
+  color: var(--info-text);
   box-shadow: none;
 }
 /* SVG glyphs inside the cancel / synced affordances. */
@@ -323,8 +323,8 @@
 .send-btn { position: relative; }
 .send-btn .queue-badge {
   position: absolute;
-  top: -6px;
-  right: -6px;
+  top: calc(var(--space-1-5) * -1);
+  right: calc(var(--space-1-5) * -1);
   min-width: 18px;
   height: 18px;
   border-radius: 9px;
@@ -361,26 +361,26 @@
 }
 
 /* ── Export-to-Images ────────────────────────────────── */
-.export-progress-toast{position:fixed;bottom:var(--space-8);left:50%;transform:translateX(-50%);background:var(--bg-tertiary);border:1px solid var(--border);border-radius:var(--radius);padding:14px var(--space-6);display:flex;align-items:center;gap:var(--space-3);z-index:10001;box-shadow:var(--shadow);font-size:var(--font-size-md);color:var(--text-primary);transition:opacity .3s,transform .3s}
+.export-progress-toast{position:fixed;bottom:var(--space-8);left:50%;transform:translateX(-50%);background:var(--bg-tertiary);border:1px solid var(--border);border-radius:var(--radius);padding:var(--space-3-5) var(--space-6);display:flex;align-items:center;gap:var(--space-3);z-index:10001;box-shadow:var(--shadow);font-size:var(--font-size-md);color:var(--text-primary);transition:opacity .3s,transform .3s}
 .export-progress-toast .export-progress-icon{font-size:var(--font-size-2xl);flex-shrink:0}
-.export-progress-toast .export-progress-body{display:flex;flex-direction:column;gap:6px;min-width:180px}
+.export-progress-toast .export-progress-body{display:flex;flex-direction:column;gap:var(--space-1-5);min-width:180px}
 .export-progress-toast .export-progress-text{font-size:var(--font-size-md);white-space:nowrap}
 .export-progress-toast .export-progress-bar-wrap{height:4px;background:var(--border);border-radius:2px;overflow:hidden}
 .export-progress-toast .export-progress-bar-fill{height:100%;background:var(--accent);border-radius:2px;transition:width .3s ease}
-.export-progress-toast.done .export-progress-bar-fill{background:#22c55e}
-.export-progress-toast.error .export-progress-bar-fill{background:#ef4444}
-.export-preview-overlay{position:fixed;inset:0;height:var(--vh100,100vh);background:rgba(0,0,0,0.85);z-index:10000;display:flex;flex-direction:column;align-items:center;overflow-y:auto;padding:var(--space-10) var(--space-5)}
-.export-preview-overlay .epv-toolbar{position:sticky;top:0;z-index:1;display:flex;gap:10px;margin-bottom:var(--space-6);padding:var(--space-3) var(--space-5);background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
-.export-preview-overlay .epv-toolbar button{padding:var(--space-2) 18px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-tertiary);color:var(--text-primary);font-size:var(--font-size-md);cursor:pointer;transition:background .2s}
+.export-progress-toast.done .export-progress-bar-fill{background:var(--success-text)}
+.export-progress-toast.error .export-progress-bar-fill{background:var(--error-text)}
+.export-preview-overlay{position:fixed;inset:0;height:var(--vh100,100vh);background:var(--scrim-deep);z-index:10000;display:flex;flex-direction:column;align-items:center;overflow-y:auto;padding:var(--space-10) var(--space-5)}
+.export-preview-overlay .epv-toolbar{position:sticky;top:0;z-index:1;display:flex;gap:var(--space-2-5);margin-bottom:var(--space-6);padding:var(--space-3) var(--space-5);background:var(--bg-secondary);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+.export-preview-overlay .epv-toolbar button{padding:var(--space-2) var(--space-4-5);border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg-tertiary);color:var(--text-primary);font-size:var(--font-size-md);cursor:pointer;transition:background .2s}
 .export-preview-overlay .epv-toolbar button:hover{background:var(--bg-hover)}
-.export-preview-overlay .epv-toolbar button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.export-preview-overlay .epv-toolbar button.primary{background:var(--accent);border-color:var(--accent);color:var(--text-on-accent)}
 .export-preview-overlay .epv-toolbar button.primary:hover{background:var(--accent-hover)}
 .export-preview-overlay .epv-grid{display:flex;flex-wrap:wrap;gap:var(--space-5);justify-content:center}
 .export-preview-overlay .epv-card{background:var(--bg-tertiary);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;cursor:pointer;transition:border-color .2s,transform .2s}
 .export-preview-overlay .epv-card:hover{border-color:var(--accent);transform:translateY(-2px)}
 .export-preview-overlay .epv-card img{display:block;height:320px;width:auto}
-.export-preview-overlay .epv-card .epv-label{padding:6px 10px;font-size:var(--font-size-xs);color:var(--text-secondary);text-align:center;background:var(--bg-secondary);display:flex;align-items:center;justify-content:space-between}
-.export-preview-overlay .epv-card .epv-label .epv-card-dl{background:none;border:none;color:var(--text-secondary);cursor:pointer;padding:2px var(--space-1);border-radius:4px;transition:color .2s,background .2s}
+.export-preview-overlay .epv-card .epv-label{padding:var(--space-1-5) var(--space-2-5);font-size:var(--font-size-xs);color:var(--text-secondary);text-align:center;background:var(--bg-secondary);display:flex;align-items:center;justify-content:space-between}
+.export-preview-overlay .epv-card .epv-label .epv-card-dl{background:none;border:none;color:var(--text-secondary);cursor:pointer;padding:var(--space-0-5) var(--space-1);border-radius:4px;transition:color .2s,background .2s}
 .export-preview-overlay .epv-card .epv-label .epv-card-dl:hover{color:var(--accent);background:var(--bg-hover)}
 
 /* ═══════════════════════════════════════════════════════════
@@ -389,7 +389,7 @@
    ═══════════════════════════════════════════════════════════ */
 
 /* ── Sidebar Backdrop (mobile overlay) ── */
-.sidebar-backdrop{display:none;position:fixed;inset:0;height:var(--vh100,100vh);background:rgba(0,0,0,0.35);z-index:25;opacity:0;transition:opacity .3s ease;-webkit-tap-highlight-color:transparent}
+.sidebar-backdrop{display:none;position:fixed;inset:0;height:var(--vh100,100vh);background:color-mix(in srgb, var(--text-primary) 35%, transparent);z-index:25;opacity:0;transition:opacity .3s ease;-webkit-tap-highlight-color:transparent}
 .sidebar-backdrop.visible{display:block;opacity:1}
 
 /* ═══════════════════════════════════════════════════════════
@@ -421,7 +421,7 @@
   html[data-rail] .sidebar{width:min(360px,80vw)!important;min-width:auto!important}
   .sidebar.collapsed{margin-left:0;transform:translateX(-100%)}
   .sidebar.has-rail.collapsed,.sidebar.has-rail.rail-collapsed.collapsed{margin-left:0!important}
-  .sidebar:not(.collapsed){transform:translateX(0);box-shadow:4px 0 24px rgba(0,0,0,0.25)}
+  .sidebar:not(.collapsed){transform:translateX(0);box-shadow:4px 0 24px color-mix(in srgb, var(--text-primary) 25%, transparent)}
   /* Tofu theme sets overflow:visible / position:relative on these for desktop
    * dropdown popovers; re-assert containment at matching (0,2,0) specificity so
    * the drawer clips correctly (same war the phone block fights). */
@@ -467,11 +467,11 @@
    * they appear on desktop hover) and give each control a comfortable touch
    * target. `.message:hover` still applies on a hybrid device with a mouse. */
   .message-actions{opacity:1}
-  .msg-action-btn{padding:6px 10px;font-size:var(--font-size-xs);min-height:36px;display:inline-flex;align-items:center}
+  .msg-action-btn{padding:var(--space-1-5) var(--space-2-5);font-size:var(--font-size-xs);min-height:36px;display:inline-flex;align-items:center}
   /* Tofu sets `.msg-action-btn{padding:3px 6px;font-size:10px}` at (0,2,0),
    * beating the plain rule above — re-assert the touch padding/font to match
    * (same war the phone block fights). */
-  [data-theme="tofu"] .msg-action-btn{padding:6px 10px;font-size:var(--font-size-xs)}
+  [data-theme="tofu"] .msg-action-btn{padding:var(--space-1-5) var(--space-2-5);font-size:var(--font-size-xs)}
 
   /* ===== INPUT AREA touch sizing =====
    * The desktop toolbar fits at this width (no ···-sheet compaction like the
@@ -502,11 +502,11 @@
    * collapses to 0 in the WebView — same class as the 11-overlay fix). */
   .preset-dropdown{position:fixed;bottom:0;left:0;right:0;top:auto;transform:none;
     min-width:auto;width:100%;border-radius:16px 16px 0 0;
-    padding:var(--space-2) var(--space-2) calc(8px + env(safe-area-inset-bottom,0px));
+    padding:var(--space-2) var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom,0px));
     max-height:60vh;max-height:calc(var(--vh100,100vh) * 0.6);overflow-y:auto;z-index:200}
   .preset-toggle-wrapper.open .preset-dropdown{transform:none}
-  .preset-dropdown-item{padding:var(--space-3) 14px;border-radius:10px;font-size:var(--font-size-md);min-height:48px}
-  .ps-dd-search{margin:-8px -8px var(--space-2);top:-8px}
+  .preset-dropdown-item{padding:var(--space-3) var(--space-3-5);border-radius:10px;font-size:var(--font-size-md);min-height:48px}
+  .ps-dd-search{margin:calc(var(--space-2) * -1) calc(var(--space-2) * -1) var(--space-2);top:calc(var(--space-2) * -1)}
 
   /* ===== COMPACT TOOLBAR (same as phone) — else the model picker vanishes =====
    * This block keeps the FULL desktop toolbar (it does NOT inherit the ≤768
@@ -607,8 +607,8 @@
   html[data-rail] .sidebar{width:82vw!important;max-width:320px;min-width:auto!important}
   .sidebar.collapsed{margin-left:0;transform:translateX(-100%)}
   .sidebar.has-rail.collapsed,.sidebar.has-rail.rail-collapsed.collapsed{margin-left:0!important}
-  .sidebar:not(.collapsed){transform:translateX(0);box-shadow:4px 0 24px rgba(0,0,0,0.25)}
-  .sidebar-header{padding:14px var(--space-4)}
+  .sidebar:not(.collapsed){transform:translateX(0);box-shadow:4px 0 24px color-mix(in srgb, var(--text-primary) 25%, transparent)}
+  .sidebar-header{padding:var(--space-3-5) var(--space-4)}
   .sidebar-header h1{font-size:15px}
   /* Sidebar-header action buttons (search / settings) — 44px touch targets.
    * Specificity must beat `.sidebar-header-actions .action-btn` (0,2,0) and the
@@ -617,25 +617,25 @@
   .sidebar-header-actions .action-btn,
   [data-theme="tofu"] .sidebar-header .action-btn{width:44px!important;height:44px!important}
   .sidebar-header-actions{gap:var(--space-1)}
-  .sidebar-action-row{padding:10px var(--space-3)}
-  .new-chat-btn{padding:10px 14px;font-size:var(--font-size-md)}
-  .sidebar-search-wrapper{padding:0 var(--space-3) 10px}
+  .sidebar-action-row{padding:var(--space-2-5) var(--space-3)}
+  .new-chat-btn{padding:var(--space-2-5) var(--space-3-5);font-size:var(--font-size-md)}
+  .sidebar-search-wrapper{padding:0 var(--space-3) var(--space-2-5)}
 
   /* ===== CONVERSATION ITEMS: larger touch targets ===== */
-  .conv-item{padding:var(--space-3) 14px!important;min-height:48px}
+  .conv-item{padding:var(--space-3) var(--space-3-5)!important;min-height:48px}
 
   /* ===== TOPBAR: clean mobile header =====
    * Mobile topbar shows ONLY: hamburger | title | model badge
    * All feature badges, action buttons, and selectors are hidden.
    * Users access those features via sidebar or settings. */
-  .topbar{height:calc(48px + env(safe-area-inset-top,0px));padding:env(safe-area-inset-top,0px) 10px 0;gap:var(--space-2);overflow:hidden!important;flex-wrap:nowrap}
+  .topbar{height:calc(48px + env(safe-area-inset-top,0px));padding:env(safe-area-inset-top,0px) var(--space-2-5) 0;gap:var(--space-2);overflow:hidden!important;flex-wrap:nowrap}
   .topbar-title{font-size:var(--font-size-lg);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   /* Hide ALL badges and action buttons — not enough room on 360px screens */
   .search-badge,.project-badge,.code-exec-badge,.browser-badge,
   .memory-badge,.scheduler-badge,.timer-trigger,
   .topbar .action-btn{display:none!important}
   /* Model badge: keep it, right-aligned, compact */
-  .model-badge{font-size:10px;padding:3px var(--space-2);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;margin-left:auto}
+  .model-badge{font-size:10px;padding:var(--space-1) var(--space-2);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;margin-left:auto}
   /* Coarse phones no longer inherit the (now pointer:fine) ≤1080 label hide, so
    * strip the topbar tool labels HERE to keep the 360px header icon-only. */
   .topbar-tool-label,.update-btn-label{display:none}
@@ -652,12 +652,12 @@
   #paperModeBtn.active{display:inline-flex!important;min-width:44px;min-height:40px;justify-content:center;flex-shrink:0}
 
   /* ===== CHAT AREA ===== */
-  .chat-inner{padding:var(--space-4) calc(12px + env(safe-area-inset-right,0px)) 120px calc(12px + env(safe-area-inset-left,0px));max-width:100%!important;overflow-x:hidden!important;word-break:break-word}
-  .welcome-icon{width:52px;height:52px;font-size:var(--font-size-3xl);margin-bottom:14px}
+  .chat-inner{padding:var(--space-4) calc(var(--space-3) + env(safe-area-inset-right,0px)) var(--chat-bottom-clearance) calc(var(--space-3) + env(safe-area-inset-left,0px));max-width:100%!important;overflow-x:hidden!important;word-break:break-word}
+  .welcome-icon{width:52px;height:52px;font-size:var(--font-size-3xl);margin-bottom:var(--space-3-5)}
   .welcome h2{font-size:20px}
   .welcome p{font-size:var(--font-size-md);max-width:320px}
-  .feature-pills{gap:6px;margin-top:var(--space-4)}
-  .feature-pill{font-size:var(--font-size-xs);padding:5px 10px}
+  .feature-pills{gap:var(--space-1-5);margin-top:var(--space-4)}
+  .feature-pill{font-size:var(--font-size-xs);padding:var(--space-1-5) var(--space-2-5)}
 
   /* --- Messages: hide avatar, remove indent, bigger font --- */
   .message{gap:0;margin-bottom:var(--space-4);flex-direction:column;max-width:100%;overflow:hidden}
@@ -678,23 +678,23 @@
   .md-content h1{font-size:19px}
   .md-content h2{font-size:17px}
   .md-content h3{font-size:15px}
-  .md-content th,.md-content td{padding:6px var(--space-2);font-size:var(--font-size-sm)}
+  .md-content th,.md-content td{padding:var(--space-1-5) var(--space-2);font-size:var(--font-size-sm)}
   .md-content ul,.md-content ol{margin-left:var(--space-4)}
-  .md-content blockquote{padding:6px var(--space-3);font-size:var(--font-size-lg)}
+  .md-content blockquote{padding:var(--space-1-5) var(--space-3);font-size:var(--font-size-lg)}
   .message-body img:not(.md-image, .ig-result-card img, .imagegen-card img, .ig-batch-slot img, .rf-img-tile img){max-width:200px;max-height:150px}
   .msg-img-thumb{width:60px;height:60px}
-  .msg-img-badge{font-size:6px;padding:0 3px}
+  .msg-img-badge{font-size:6px;padding:0 var(--space-1)}
   .msg-img-size{font-size:7px}
-  .code-header{padding:5px 10px;font-size:var(--font-size-xs)}
+  .code-header{padding:var(--space-1-5) var(--space-2-5);font-size:var(--font-size-xs)}
 
   /* --- Message actions: always visible on mobile (no hover) --- */
   .message-actions{opacity:1;position:relative;top:auto;right:auto;margin-top:var(--space-1);flex-wrap:wrap}
-  .msg-action-btn{padding:7px var(--space-3);font-size:var(--font-size-xs);min-height:44px;display:inline-flex;align-items:center}
+  .msg-action-btn{padding:var(--space-2) var(--space-3);font-size:var(--font-size-xs);min-height:44px;display:inline-flex;align-items:center}
   /* Tofu sets `.msg-action-btn{padding:3px 6px;font-size:10px}` at 0,2,0 which
    * beats the plain rule above (0,1,0): the button keeps its 44px min-height but
    * its cramped desktop padding/font, mismatching the other touch controls.
    * Re-assert comfortable touch padding/font at matching specificity. */
-  [data-theme="tofu"] .msg-action-btn{padding:7px var(--space-3);font-size:var(--font-size-xs)}
+  [data-theme="tofu"] .msg-action-btn{padding:var(--space-2) var(--space-3);font-size:var(--font-size-xs)}
   /* Tofu decorative glyphs anchored OUTSIDE their box (negative left) are
    * clipped by the mobile overflow:hidden containers, so they render as dead
    * space or a sliver on narrow screens. The active-conv left-border and the
@@ -719,16 +719,16 @@
    * All submenus (增强/工具/模式) and standalone action btns
    * are hidden behind a "more" (···) button that opens a bottom sheet.
    * This keeps the toolbar to ~4 items on a 360px screen. */
-  .input-area{padding:6px var(--space-2) calc(8px + env(safe-area-inset-bottom,0px));max-width:100%!important;overflow:hidden!important;border-top:1px solid var(--border)}
+  .input-area{padding:var(--space-1-5) var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom,0px));max-width:100%!important;overflow:hidden!important;border-top:1px solid var(--border)}
   .input-inner{max-width:100%!important;overflow:hidden!important;padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px);margin-left:0;margin-right:0;min-width:0}
   .input-box{border-radius:16px;margin-top:var(--space-2)}
-  textarea{font-size:var(--font-size-xl);padding:var(--space-3) 14px 10px;min-height:44px;max-height:140px}
+  textarea{font-size:var(--font-size-xl);padding:var(--space-3) var(--space-3-5) var(--space-2-5);min-height:44px;max-height:140px}
   /* All toolbar controls share a single 40px touch-target height so the row
    * reads as one consistent band instead of mismatched 32/36/44px pills. */
   .send-btn{width:40px;height:40px;padding:0;border-radius:12px}
 
   /* --- Toolbar: single compact row --- */
-  .input-actions{padding:var(--space-2) 10px 10px;gap:var(--space-2);overflow:hidden!important;flex-wrap:nowrap}
+  .input-actions{padding:var(--space-2) var(--space-2-5) var(--space-2-5);gap:var(--space-2);overflow:hidden!important;flex-wrap:nowrap}
   .input-actions::before{display:none}
   .input-actions-scroll{gap:var(--space-2);flex-shrink:1;min-width:0;overflow:visible}
   .input-actions-right{margin-left:auto;gap:var(--space-2);flex-shrink:0;align-items:center}
@@ -740,7 +740,7 @@
   #submenuExtras,#submenuFlow,#submenuMode,#submenuAgentMode{display:none!important}
 
   /* --- Model picker: compact, 40px tall to match the other controls --- */
-  .preset-toggle{height:40px;padding:0 10px;gap:5px;max-width:150px;overflow:hidden;box-sizing:border-box;align-items:center}
+  .preset-toggle{height:40px;padding:0 var(--space-2-5);gap:var(--space-1-5);max-width:150px;overflow:hidden;box-sizing:border-box;align-items:center}
   .preset-toggle .ps-label{font-size:var(--font-size-sm);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .preset-toggle .ps-arrow{display:none}
   .preset-toggle .ps-icon{flex-shrink:0}
@@ -776,32 +776,32 @@
    * mobile_panels.js re-parents #timerPanel to <body> and adds
    * .mobile-panel-portaled. Its desktop absolute-position rules (anchored to the
    * now-hidden topbar badge) must be overridden to a full-width sheet. */
-  .mobile-panel-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.3);z-index:259;
+  .mobile-panel-backdrop{position:fixed;inset:0;background:color-mix(in srgb, var(--text-primary) 30%, transparent);z-index:259;
     display:none;-webkit-tap-highlight-color:transparent}
   .mobile-panel-backdrop.open{display:block}
   .timer-panel.mobile-panel-portaled{position:fixed!important;top:auto!important;left:0!important;
     right:0!important;bottom:0!important;width:100%!important;max-width:100%!important;min-width:0!important;
     margin:0!important;border-radius:16px 16px 0 0!important;z-index:260!important;
     max-height:80dvh!important;max-height:calc(var(--vh100,100dvh)*0.8)!important;overflow-y:auto!important;
-    padding-bottom:calc(12px + env(safe-area-inset-bottom,0px))!important;
+    padding-bottom:calc(var(--space-3) + env(safe-area-inset-bottom,0px))!important;
     transform:translateY(100%);transition:transform .25s cubic-bezier(.4,0,.2,1);display:block!important}
   .timer-panel.mobile-panel-portaled.visible{transform:translateY(0)}
 
   /* --- Preset/submenu dropdowns: bottom sheet style on mobile --- */
   .preset-dropdown{position:fixed;bottom:0;left:0;right:0;top:auto;transform:none;min-width:auto;width:100%;
-    border-radius:16px 16px 0 0;padding:var(--space-2) var(--space-2) calc(8px + env(safe-area-inset-bottom,0px));
+    border-radius:16px 16px 0 0;padding:var(--space-2) var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom,0px));
     max-height:60dvh;max-height:calc(var(--vh100,100vh) * 0.6);overflow-y:auto;z-index:200}
   .preset-toggle-wrapper.open .preset-dropdown{transform:none}
-  .preset-dropdown-item{padding:var(--space-3) 14px;border-radius:10px;font-size:var(--font-size-md);min-height:48px}
-  .ps-dd-search{margin:-8px -8px var(--space-2);top:-8px}
+  .preset-dropdown-item{padding:var(--space-3) var(--space-3-5);border-radius:10px;font-size:var(--font-size-md);min-height:48px}
+  .ps-dd-search{margin:calc(var(--space-2) * -1) calc(var(--space-2) * -1) var(--space-2);top:calc(var(--space-2) * -1)}
 
   /* (Legacy submenu dropdowns — still used if opened directly) */
   .submenu-dropdown{position:fixed;bottom:0;left:0;right:0;top:auto;transform:none;min-width:auto;width:100%;
-    border-radius:16px 16px 0 0;padding:var(--space-2) var(--space-2) calc(8px + env(safe-area-inset-bottom,0px));
+    border-radius:16px 16px 0 0;padding:var(--space-2) var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom,0px));
     max-height:60dvh;max-height:calc(var(--vh100,100dvh)*0.6);overflow-y:auto;z-index:200}
   .submenu-dropdown::after{display:none}
   .toolbar-submenu.open .submenu-dropdown{transform:none}
-  .submenu-item{padding:var(--space-3) 14px;gap:var(--space-3);min-height:48px}
+  .submenu-item{padding:var(--space-3) var(--space-3-5);gap:var(--space-3);min-height:48px}
   .submenu-item-name{font-size:var(--font-size-lg)}
   .submenu-item-desc{font-size:var(--font-size-sm)}
   .submenu-label{display:none}
@@ -814,7 +814,7 @@
   /* ===== TOFU THEME: strip decorations on mobile =====
    * The mascot, grip wings, D-pad, sparkles, etc. eat too much
    * space on a 360px screen. Keep the warm colors but ditch the ornaments. */
-  [data-theme="tofu"] .input-area{overflow:hidden!important;padding-top:6px!important}
+  [data-theme="tofu"] .input-area{overflow:hidden!important;padding-top:var(--space-1-5)!important}
   [data-theme="tofu"] .input-area::before,
   [data-theme="tofu"] .input-area::after{display:none!important}  /* sparkles */
   [data-theme="tofu"] .input-box{border-radius:var(--radius)!important;overflow:hidden!important;
@@ -824,13 +824,13 @@
   [data-theme="tofu"] .input-row::before,
   [data-theme="tofu"] .input-row::after{display:none!important}   /* D-pad + dots */
   [data-theme="tofu"] .input-inner::before{display:none!important} /* speech bubble */
-  [data-theme="tofu"] .input-box textarea{min-height:44px!important;padding:var(--space-3) 14px 10px!important;font-size:var(--font-size-xl)}
-  [data-theme="tofu"] .input-actions{padding:var(--space-2) 10px 10px!important;gap:var(--space-2)!important}
+  [data-theme="tofu"] .input-box textarea{min-height:44px!important;padding:var(--space-3) var(--space-3-5) var(--space-2-5)!important;font-size:var(--font-size-xl)}
+  [data-theme="tofu"] .input-actions{padding:var(--space-2) var(--space-2-5) var(--space-2-5)!important;gap:var(--space-2)!important}
   /* Tofu theme sets its own padding/height on these controls (specificity
    * 0,2,0) which beats the plain mobile rules above — re-assert the unified
    * 40px square sizing at matching specificity so the row stays consistent. */
   [data-theme="tofu"] .search-mode-toggle{width:40px!important;height:40px!important;min-width:40px!important;padding:0!important;justify-content:center}
-  [data-theme="tofu"] .preset-toggle{height:40px!important;padding:0 10px!important;box-sizing:border-box}
+  [data-theme="tofu"] .preset-toggle{height:40px!important;padding:0 var(--space-2-5)!important;box-sizing:border-box}
   [data-theme="tofu"] .send-btn{width:40px!important;height:40px!important}
   [data-theme="tofu"] .input-actions::before{display:none!important}
   [data-theme="tofu"] .input-actions-scroll .input-group:not(:last-child)::after{display:none!important}
@@ -853,7 +853,7 @@
 
 
   /* --- Modals: full screen on mobile --- */
-  .modal{padding:var(--space-4);padding-bottom:calc(16px + env(safe-area-inset-bottom,0px));width:100%;max-width:100%;max-height:var(--vh100,100dvh);height:var(--vh100,100dvh);border-radius:0;border:none}
+  .modal{padding:var(--space-4);padding-bottom:calc(var(--space-4) + env(safe-area-inset-bottom,0px));width:100%;max-width:100%;max-height:var(--vh100,100dvh);height:var(--vh100,100dvh);border-radius:0;border:none}
   .modal-overlay.open{align-items:stretch}
   .modal-overlay.open:has(.ob-modal){align-items:center;padding:var(--space-4)}
   .ob-modal{height:auto;max-height:calc(var(--vh100,100dvh) - var(--space-8));width:100%;max-width:100%;border-radius:var(--s-radius-lg)}
@@ -880,7 +880,7 @@
   .settings-panel .theme-picker{grid-template-columns:repeat(3,1fr)}
     .stg-field-grid{grid-template-columns:1fr}
   .stg-edit-grid{grid-template-columns:1fr}
-  .stg-mcard{flex-wrap:wrap;gap:6px}
+  .stg-mcard{flex-wrap:wrap;gap:var(--space-1-5)}
   .stg-mcard-actions{flex-direction:row;align-self:flex-end}
     .stg-provider-badges{flex-wrap:wrap}
   .stg-provider-body textarea{min-height:60px}
@@ -888,22 +888,22 @@
   /* Project modal — tabbed single-pane layout (one full-height pane at a time) */
   .project-modal{max-width:100%}
   .project-modal.pm-workbench{width:100%;max-width:100%;height:var(--vh100,100dvh);max-height:none}
-  .pm-header{padding:14px var(--space-4) var(--space-3)}
+  .pm-header{padding:var(--space-3-5) var(--space-4) var(--space-3)}
 
   /* Segmented Browse / Workspace tabs */
-  .pm-mobile-tabs{display:flex;gap:6px;flex-shrink:0;padding:10px 14px 0}
-  .pm-mtab{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;
-    padding:9px var(--space-3);font-size:var(--font-size-md);font-weight:600;
+  .pm-mobile-tabs{display:flex;gap:var(--space-1-5);flex-shrink:0;padding:var(--space-2-5) var(--space-3-5) 0}
+  .pm-mtab{flex:1;display:flex;align-items:center;justify-content:center;gap:var(--space-1-5);
+    padding:var(--space-2-5) var(--space-3);font-size:var(--font-size-md);font-weight:600;
     color:var(--text-secondary);background:var(--bg-secondary);
     border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer}
   .pm-mtab.active{color:var(--accent);background:var(--accent-subtle);border-color:var(--accent)}
   .pm-mtab-count{font-size:10px;font-weight:700;min-width:16px;height:16px;line-height:16px;
-    text-align:center;border-radius:8px;padding:0 var(--space-1);background:var(--accent);color:#fff}
+    text-align:center;border-radius:8px;padding:0 var(--space-1);background:var(--accent);color:var(--scrim-ink)}
   .pm-mtab-count:empty{display:none}
 
   /* Single column; JS toggles which pane is visible via data-pm-view */
   .pm-body{display:flex;flex-direction:column;grid-template-columns:none;grid-template-rows:none;
-    gap:0;padding:var(--space-3) 14px;min-height:0;overflow:hidden}
+    gap:0;padding:var(--space-3) var(--space-3-5);min-height:0;overflow:hidden}
   /* Scoped to the Co-Pilot: folder settings owns its own narrow rail layout. */
   .pm-workbench .pm-browser-pane,.pm-workbench .pm-rail{flex:1 1 auto;min-height:0}
   .pm-workbench[data-pm-view="browse"] .pm-rail{display:none}
@@ -911,8 +911,8 @@
   .pm-workbench .pm-rail{gap:var(--space-3)}
   .pm-workbench .pm-rail-workspace{max-height:none;flex:1 1 auto}
   .pm-workbench .pm-rail .recent-paths{flex:0 0 auto;max-height:40%}
-  .pm-workbench .modal-actions{padding:var(--space-3) 14px}
-  .pm-workbench #projectModalStatus:not(:empty){margin:0 14px}
+  .pm-workbench .modal-actions{padding:var(--space-3) var(--space-3-5)}
+  .pm-workbench #projectModalStatus:not(:empty){margin:0 var(--space-3-5)}
 
 
   /* --- Debug panel: full width bottom --- */
@@ -924,20 +924,20 @@
   #previewModal.open{align-items:stretch;justify-content:center}
   .preview-body{max-width:none;max-height:none;width:100%;height:100%;padding:var(--space-4);box-sizing:border-box}
   .preview-text-panel{width:100%;max-height:calc(100dvh - 32px);max-height:calc(var(--vh100,100dvh) - 32px);border-radius:8px}
-  .preview-close-btn{top:var(--space-3);right:var(--space-3);width:40px;height:40px;font-size:var(--font-size-3xl);background:rgba(255,255,255,0.18)}
+  .preview-close-btn{top:var(--space-3);right:var(--space-3);width:40px;height:40px;font-size:var(--font-size-3xl);background:color-mix(in srgb, var(--surface-elevated) 18%, transparent)}
 
   .img-preview{width:52px;height:52px}
 
   /* --- Project bar --- */
-  .project-bar{padding:6px 10px;font-size:var(--font-size-xs);flex-wrap:wrap}
+  .project-bar{padding:var(--space-1-5) var(--space-2-5);font-size:var(--font-size-xs);flex-wrap:wrap}
   .project-bar-folders{max-width:60vw}
 
   /* --- Finish tags --- */
   .message-finish{flex-wrap:wrap;gap:var(--space-1)}
-  .finish-tag,.token-tag{font-size:9px;padding:2px 6px}
+  .finish-tag,.token-tag{font-size:9px;padding:var(--space-0-5) var(--space-1-5)}
 
   /* --- File changes bar --- */
-  .fc-summary{padding:5px var(--space-2);gap:var(--space-1)}
+  .fc-summary{padding:var(--space-1-5) var(--space-2);gap:var(--space-1)}
   .fc-summary-text{font-size:10px}
   .fc-file{font-size:10px;gap:var(--space-1)}
   .fc-icon{width:14px;height:14px;font-size:10px}
@@ -947,7 +947,7 @@
 
   /* --- Export preview --- */
   .export-preview-overlay{padding:var(--space-5) var(--space-2)}
-  .export-preview-overlay .epv-toolbar{flex-wrap:wrap;gap:6px;padding:10px 14px}
+  .export-preview-overlay .epv-toolbar{flex-wrap:wrap;gap:var(--space-1-5);padding:var(--space-2-5) var(--space-3-5)}
   .export-preview-overlay .epv-card img{height:200px}
 
   /* --- Log clean banner --- */
@@ -959,8 +959,8 @@
   .pdf-progress{font-size:var(--font-size-xs)}
 
   /* --- Bilingual blocks --- */
-  .bilingual-header{padding:6px 10px}
-  .bilingual-body .md-content{padding:0 10px var(--space-2);font-size:var(--font-size-sm)}
+  .bilingual-header{padding:var(--space-1-5) var(--space-2-5)}
+  .bilingual-body .md-content{padding:0 var(--space-2-5) var(--space-2);font-size:var(--font-size-sm)}
 }
 
 /* Shared composer sheets. Explicit opening works at every viewport, including
@@ -969,27 +969,27 @@
   /* ── Container + backdrop + flow-sheet ── */
   .mobile-bottom-sheet{position:fixed;bottom:0;left:0;right:0;z-index:250;
     background:var(--bg-secondary);border-radius:16px 16px 0 0;
-    box-shadow:0 -4px 24px rgba(0,0,0,0.2);padding:var(--space-3) var(--space-3) calc(12px + env(safe-area-inset-bottom,0px));
+    box-shadow:0 -4px 24px color-mix(in srgb, var(--text-primary) 20%, transparent);padding:var(--space-3) var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom,0px));
     max-height:70dvh;max-height:calc(var(--vh100,100vh) * 0.7);overflow-y:auto;transform:translateY(100%);transition:transform .25s cubic-bezier(.4,0,.2,1);
     display:none}
   .mobile-bottom-sheet.open{display:block;transform:translateY(0)}
-  .mobile-bottom-sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.3);z-index:249;
+  .mobile-bottom-sheet-backdrop{position:fixed;inset:0;background:color-mix(in srgb, var(--text-primary) 30%, transparent);z-index:249;
     display:none;-webkit-tap-highlight-color:transparent}
   .mobile-bottom-sheet-backdrop.open{display:block}
   .mobile-flow-sheet{z-index:260}
-  .mobile-flow-sheet .flow-catalog-notice{margin:0 var(--space-2) var(--space-2);padding:9px 10px;font-size:var(--font-size-sm)}
+  .mobile-flow-sheet .flow-catalog-notice{margin:0 var(--space-2) var(--space-2);padding:var(--space-2-5) var(--space-2-5);font-size:var(--font-size-sm)}
 
   /* ── Sheet content ── */
-  .mobile-sheet-header{font-size:var(--font-size-md);font-weight:700;color:var(--text-secondary);padding:var(--space-1) var(--space-2) 10px;
+  .mobile-sheet-header{font-size:var(--font-size-md);font-weight:700;color:var(--text-secondary);padding:var(--space-1) var(--space-2) var(--space-2-5);
     border-bottom:1px solid var(--border);margin-bottom:var(--space-2)}
   .mobile-sheet-section{margin-bottom:var(--space-2)}
   .mobile-sheet-section-title{font-size:10px;font-weight:700;color:var(--text-tertiary);
     text-transform:uppercase;letter-spacing:.08em;padding:var(--space-1) var(--space-2)}
-  .mobile-sheet-section-subtitle{font-size:10px;font-weight:700;color:var(--text-tertiary);letter-spacing:.04em;padding:var(--space-2) var(--space-2) 3px}
-  .mobile-workflow-section{padding-top:2px}
-  .mobile-workflow-manage{display:block;width:calc(100% - 16px);margin:var(--space-1) var(--space-2) 2px;padding:11px var(--space-3);border:1px solid var(--border);border-radius:10px;background:var(--bg-tertiary);color:var(--accent);font:700 13px/1.2 inherit;cursor:pointer}
-  .mobile-workflow-empty{padding:var(--space-4) 10px;color:var(--text-tertiary);font-size:var(--font-size-sm);line-height:1.45;text-align:center}
-  .mobile-sheet-item{display:flex;align-items:center;gap:var(--space-3);width:100%;padding:var(--space-3) 10px;border:0;border-radius:10px;background:transparent;color:inherit;font:inherit;text-align:left;
+  .mobile-sheet-section-subtitle{font-size:10px;font-weight:700;color:var(--text-tertiary);letter-spacing:.04em;padding:var(--space-2) var(--space-2) var(--space-1)}
+  .mobile-workflow-section{padding-top:var(--space-0-5)}
+  .mobile-workflow-manage{display:block;width:calc(100% - 16px);margin:var(--space-1) var(--space-2) var(--space-0-5);padding:var(--space-3) var(--space-3);border:1px solid var(--border);border-radius:10px;background:var(--bg-tertiary);color:var(--accent);font:700 13px/1.2 inherit;cursor:pointer}
+  .mobile-workflow-empty{padding:var(--space-4) var(--space-2-5);color:var(--text-tertiary);font-size:var(--font-size-sm);line-height:1.45;text-align:center}
+  .mobile-sheet-item{display:flex;align-items:center;gap:var(--space-3);width:100%;padding:var(--space-3) var(--space-2-5);border:0;border-radius:10px;background:transparent;color:inherit;font:inherit;text-align:left;
     cursor:pointer;transition:background .12s;user-select:none;min-height:44px}
   .mobile-sheet-item:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
   .mobile-sheet-item:active{background:var(--bg-hover)}
@@ -1000,7 +1000,7 @@
   .mobile-sheet-item-text{flex:1;min-width:0;display:flex;flex-direction:column}
   .mobile-sheet-item-name{font-size:var(--font-size-lg);font-weight:600;color:var(--text-primary);line-height:1.3}
   .mobile-sheet-item.active .mobile-sheet-item-name{color:var(--accent)}
-  .mobile-sheet-item-desc{font-size:var(--font-size-xs);color:var(--text-tertiary);margin-top:2px;line-height:1.3}
+  .mobile-sheet-item-desc{font-size:var(--font-size-xs);color:var(--text-tertiary);margin-top:var(--space-0-5);line-height:1.3}
   .mobile-sheet-item-check{font-size:var(--font-size-lg);color:var(--accent);opacity:0}
   .mobile-sheet-item.active .mobile-sheet-item-check{opacity:1}
   .mobile-sheet-item.disabled,.mobile-sheet-item:disabled{pointer-events:none;opacity:0.45}

@@ -345,6 +345,21 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             history.push_str(fragment);
         }
         history
+    } else if ordinary_automatic || matches!(model_quote, ModelQuote::AutomaticRestart) {
+        // Size history directly above the admission hard ceiling for the
+        // fixture window so automatic compaction triggers regardless of how
+        // lean the Round-0 tool schema surface is.
+        let ceiling =
+            tofu_core_rs::engine::compaction::AdmissionBudget::resolve(registered_capacity, 200)
+                .hard_ceiling
+                + 1024;
+        let fragment = "settled evidence ";
+        let fragment_tokens = tofu_core_rs::engine::context::estimate_text_tokens(fragment).max(1);
+        let mut history = fragment.repeat(usize::try_from(ceiling / fragment_tokens + 1).unwrap());
+        while tofu_core_rs::engine::context::estimate_text_tokens(&history) <= ceiling {
+            history.push_str(fragment);
+        }
+        history
     } else {
         "settled evidence ".repeat(1800)
     };

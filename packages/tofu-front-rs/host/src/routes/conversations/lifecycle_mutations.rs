@@ -4,7 +4,6 @@ use super::*;
 
 // ── Conversation metadata, settings, delete, restore, clone mutations ─
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_rename_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -39,7 +38,6 @@ pub(super) async fn handle_rename_conversation(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::routes) async fn persist_title(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -79,7 +77,6 @@ pub(in crate::routes) async fn persist_title(
     v4_json_response(method, StatusCode::OK, &json!({"title": title}), request_id)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_patch_settings(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -363,7 +360,6 @@ fn conversation_lifecycle_payload(
     payload
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_delete_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -496,7 +492,10 @@ async fn resolve_deleted_conversation_watchdog_signals(
                     )
                     .await;
             }
-            let has_more = raw.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+            let has_more = raw
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if !has_more || count == 0 {
                 break;
             }
@@ -504,7 +503,6 @@ async fn resolve_deleted_conversation_watchdog_signals(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_restore_conversation(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -558,7 +556,6 @@ pub(super) async fn handle_restore_conversation(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_clone_conversation(
     routes: &NativeRoutes,
     conv_id: &str,

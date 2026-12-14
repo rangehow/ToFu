@@ -810,12 +810,18 @@ async fn build_single_snapshot_item(
         .to_owned();
     let settings = meta.get("settings").or_else(|| meta_row.get("settings"));
     let project_path = settings
-        .and_then(|s| s.get("canonicalProjectPath").or_else(|| s.get("projectPath")))
+        .and_then(|s| {
+            s.get("canonicalProjectPath")
+                .or_else(|| s.get("projectPath"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
     let parent_conversation_id = settings
-        .and_then(|s| s.get("parentConversationId").or_else(|| s.get("_coordinatorSource")))
+        .and_then(|s| {
+            s.get("parentConversationId")
+                .or_else(|| s.get("_coordinatorSource"))
+        })
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
@@ -858,8 +864,7 @@ async fn build_single_snapshot_item(
         .or_else(|| active_jobs.iter().find_map(job_attempt_id));
     let latest_turn_status =
         latest_reply_turn.and_then(|t| t.get("status").and_then(Value::as_str));
-    let latest_turn_settlement_cause =
-        latest_reply_turn.and_then(extract_turn_settlement_cause);
+    let latest_turn_settlement_cause = latest_reply_turn.and_then(extract_turn_settlement_cause);
 
     let mut pending_questions = Vec::new();
     let mut seen_gids = HashSet::new();
@@ -1071,7 +1076,10 @@ async fn build_snapshot_data(
         }
         let settings = meta.get("settings").or_else(|| row.get("settings"));
         let proj = settings
-            .and_then(|s| s.get("canonicalProjectPath").or_else(|| s.get("projectPath")))
+            .and_then(|s| {
+                s.get("canonicalProjectPath")
+                    .or_else(|| s.get("projectPath"))
+            })
             .and_then(Value::as_str)
             .unwrap_or("");
         if norm_proj
@@ -1163,10 +1171,7 @@ async fn build_snapshot_data(
                 continue;
             }
             *counts.entry(parsed_state.as_str()).or_insert(0) += 1;
-            sig_pairs.push((
-                cid,
-                item["state_sig"].as_str().unwrap_or("").to_owned(),
-            ));
+            sig_pairs.push((cid, item["state_sig"].as_str().unwrap_or("").to_owned()));
             items.push(item);
         }
     };
@@ -1181,7 +1186,12 @@ async fn build_snapshot_data(
         }
         let doc_futs = unique_ids.into_iter().map(|cid| {
             let store = Arc::clone(store);
-            async move { read_conv_doc(&store, owner_id, &cid, false).await.ok().flatten() }
+            async move {
+                read_conv_doc(&store, owner_id, &cid, false)
+                    .await
+                    .ok()
+                    .flatten()
+            }
         });
         let batch: Vec<Value> = futures_util::future::join_all(doc_futs)
             .await
@@ -1194,7 +1204,8 @@ async fn build_snapshot_data(
         // Fast path for `active_only` / non-idle queries: evaluate known active
         // candidates (active jobs, active background commands, queued turns,
         // blocking pending questions) concurrently before paging the catalog.
-        let needs_active_priority = active_only || (!states.is_empty() && !states.contains(&RunState::Idle));
+        let needs_active_priority =
+            active_only || (!states.is_empty() && !states.contains(&RunState::Idle));
         if needs_active_priority {
             let mut priority_ids: Vec<String> = Vec::new();
             for cid in jobs_by_conv
@@ -1224,7 +1235,12 @@ async fn build_snapshot_data(
             if !priority_ids.is_empty() {
                 let doc_futs = priority_ids.into_iter().map(|cid| {
                     let store = Arc::clone(store);
-                    async move { read_conv_doc(&store, owner_id, &cid, false).await.ok().flatten() }
+                    async move {
+                        read_conv_doc(&store, owner_id, &cid, false)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
                 });
                 let batch: Vec<Value> = futures_util::future::join_all(doc_futs)
                     .await
@@ -1504,13 +1520,11 @@ pub(super) async fn handle_conversation_tail(
             .unwrap_or_default()
     };
 
-    let blocking_point = if let Some(first_q) = snap["pending_questions"]
-        .as_array()
-        .and_then(|arr| {
+    let blocking_point = if let Some(first_q) =
+        snap["pending_questions"].as_array().and_then(|arr| {
             arr.iter()
                 .find(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(true))
-        })
-    {
+        }) {
         json!({
             "kind": "waiting_for_user",
             "guidance_id": first_q["guidance_id"],

@@ -332,7 +332,6 @@ fn fasttext_backend_enabled() -> bool {
         .unwrap_or(false)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_message_cost(
     routes: &NativeRoutes,
     method: &Method,
@@ -405,7 +404,6 @@ pub(super) async fn handle_message_cost(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_message_cost_batch(
     routes: &NativeRoutes,
     method: &Method,

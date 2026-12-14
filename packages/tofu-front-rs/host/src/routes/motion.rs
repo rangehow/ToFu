@@ -524,7 +524,6 @@ fn json_int_loose(val: Option<&Value>, default: i64) -> Result<i64, ()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

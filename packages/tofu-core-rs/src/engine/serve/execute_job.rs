@@ -2030,11 +2030,24 @@ fn execute_conversation_attempt(
             attempt["operation"].as_str(),
             Some("checkpoint_resume" | "continue")
         );
+    let explicit_ledger_policy =
+        attempt_config.contains_key("ledgerPolicy") || attempt_config.contains_key("ledger_policy");
+    let working_view_candidate = consultation.is_none()
+        && file_worker.is_none()
+        && session_role == super::super::tools::SessionRole::Unspecified
+        && !has_project_workspace
+        && !explicit_ledger_policy
+        && !crate::pyjson::truthy(attempt_config.get("transient"))
+        && !crate::pyjson::truthy(attempt_config.get("autopilot"))
+        && !crate::pyjson::truthy(attempt_config.get("goalRunId"))
+        && !crate::pyjson::truthy(attempt_config.get("systemPrompt"))
+        && !crate::pyjson::truthy(attempt_config.get("system_prompt"));
     let ledger_operation_eligible = !matches!(
         attempt["operation"].as_str(),
         Some("regenerate" | "answer_guidance")
     );
     let ledger_will_be_active = ledger_operation_eligible
+        && !working_view_candidate
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()
@@ -2083,6 +2096,20 @@ fn execute_conversation_attempt(
             mcp_tools: &owner_mcp_tools,
         };
         super::super::tools::surface::advertise_role_tools(&mut specs, &surface_opts);
+        // Never advertise coordinator reporting/board tools on attempts where
+        // the Coordinator report binding was refused (e.g., attended Continue /
+        // checkpoint_resume recovery turns, which never own the board).
+        if coordinator_report.is_none() {
+            specs.retain(|spec| {
+                !matches!(
+                    spec["function"]["name"].as_str(),
+                    Some(
+                        super::super::tools::coordinator_report::NAME
+                            | super::super::tools::coordinator_board::NAME
+                    )
+                )
+            });
+        }
         let (stored_baseline_row, stored_disclosure_row) = if prefetch_surface_state {
             (prefetched_baseline_row, prefetched_disclosure_row)
         } else if !conversation_id.is_empty() {
@@ -2559,6 +2586,45 @@ fn execute_conversation_attempt(
     if deadline_notice {
         attempt_config.insert("tools".into(), json!([]));
     }
+    let _mcp_elicitation_guard = ctx.mcp_client.as_ref().and_then(|mcp_client| {
+        if !mcp_client.is_unspawned_without_enabled_servers(ctx.owner_user_id) {
+            let mut roots = vec![tools.workspace.clone()];
+            for extra in &tools.extra_workspace_roots {
+                if !roots.contains(extra) {
+                    roots.push(extra.clone());
+                }
+            }
+            let _ = mcp_client.set_workspace_roots(ctx.owner_user_id, &roots);
+        }
+        (conversation_input_allowed && !conversation_id.is_empty()).then(|| {
+            let gates = Arc::clone(&ctx.human_gates);
+            let owner = ctx.owner_user_id;
+            let conv_id = conversation_id.to_owned();
+            let turn = turn_id.to_owned();
+            let storage = Arc::clone(&ctx.client);
+            let data_root = ctx.data_root.clone();
+            let elicit_cancel = cancel.clone();
+            mcp_client.bind_elicitation_handler(Arc::new(move |params| {
+                ProductionToolPort::relay_mcp_elicitation_via_gate(
+                    &gates,
+                    owner,
+                    Some(&storage),
+                    Some(&conv_id),
+                    Some(&turn),
+                    Some(data_root.as_path()),
+                    &params,
+                    &elicit_cancel,
+                )
+            }))
+        })
+    });
+    let mcp_live_tools = ctx.mcp_client.as_ref().map(|mcp_client| {
+        super::super::tools::mcp::McpLiveCatalogToolPort::new(
+            &tools,
+            Arc::clone(mcp_client),
+            ctx.owner_user_id,
+        )
+    });
     let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
         _ if planner => &no_tools,
@@ -2567,7 +2633,10 @@ fn execute_conversation_attempt(
         (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => {
             &no_tools
         }
-        (None, None) => &tools,
+        (None, None) => match &mcp_live_tools {
+            Some(live) => live,
+            None => &tools,
+        },
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
         worker
@@ -2977,19 +3046,26 @@ fn execute_conversation_attempt(
                     mailbox_blocks,
                 ) = std::thread::scope(|scope| {
                     let msg_h = scope.spawn(|| {
-                        let working_view =
-                            if !ledger_eligible && consultation.is_none() && file_worker.is_none() {
-                                working_view::WorkingView::read(
-                                    &ctx.client,
-                                    &identity,
-                                    &attempt,
-                                    &turn,
-                                    &attempt_config,
-                                    &model,
-                                )
-                            } else {
-                                None
-                            };
+                        // Plain text-only non-project conversations (and non-ledger
+                        // backends/fallbacks) attempt `WorkingView::read` so scheduled
+                        // compaction and compressed working-view continuations stay
+                        // live; when `WorkingView::read` declines, `use_ledger` below
+                        // activates the unified `turn.ledger.*` context ledger.
+                        let working_view = if (working_view_candidate || !ledger_eligible)
+                            && consultation.is_none()
+                            && file_worker.is_none()
+                        {
+                            working_view::WorkingView::read(
+                                &ctx.client,
+                                &identity,
+                                &attempt,
+                                &turn,
+                                &attempt_config,
+                                &model,
+                            )
+                        } else {
+                            None
+                        };
                         if let Some((view_scope, view)) = working_view {
                             (Some(view_scope), Ok(view))
                         } else if let Some(admission) = &consultation {
@@ -3693,8 +3769,7 @@ fn execute_conversation_attempt(
                 && !super::bootstrap_turn::is_attended_checkpoint_recovery(
                     &attempt,
                     &attempt_config,
-                )
-            {
+                ) {
                 super::bootstrap_turn::try_dispatch_restart_successor(
                     ctx,
                     conversation_id,
@@ -4900,9 +4975,8 @@ fn hydrate_queued_turn_config(
         {
             next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
         } else if !project.is_empty()
-            && !next_config.contains_key(
-                super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY,
-            )
+            && !next_config
+                .contains_key(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
             && settings.get("workerAssignmentId").is_none()
         {
             let mut hasher = sha2::Sha256::new();
@@ -4912,10 +4986,11 @@ fn hydrate_queued_turn_config(
                 "namespace": tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE,
                 "key": bkey,
             });
-            if let Ok(row) = ctx.client.query("record.get", query.as_object(), None, None) {
-                if row
-                    .pointer("/value/conversationId")
-                    .and_then(Value::as_str)
+            if let Ok(row) = ctx
+                .client
+                .query("record.get", query.as_object(), None, None)
+            {
+                if row.pointer("/value/conversationId").and_then(Value::as_str)
                     == Some(conversation_id)
                 {
                     next_config.insert("sessionRole".into(), json!("project_coordinator_l1"));
@@ -7532,8 +7607,14 @@ mod settlement_and_queue_tests {
         let mut cfg = serde_json::Map::new();
         cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
         cfg.insert("planMode".into(), json!(true));
-        cfg.insert("_automationAgentAttemptBinding".into(), json!({"attempt": "a1"}));
-        cfg.insert("_coordinatorReportScope".into(), json!({"projectPath": "/repo"}));
+        cfg.insert(
+            "_automationAgentAttemptBinding".into(),
+            json!({"attempt": "a1"}),
+        );
+        cfg.insert(
+            "_coordinatorReportScope".into(),
+            json!({"projectPath": "/repo"}),
+        );
         cfg.insert("model".into(), json!("deepseek-v4.1-flash"));
 
         sanitize_queued_turn_config(&mut cfg, false);

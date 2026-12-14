@@ -43,8 +43,9 @@ function fixture(args: Record<string, unknown> = { path: 'src/example.ts', searc
     Object.defineProperty(event, 'button', { value: 0 }); target.dispatchEvent(event);
   };
   const select = (first: Element, last: Element = first) => {
-    const range = document.createRange(); range.setStart(first.firstChild!, 0);
-    range.setEnd(last.firstChild!, last.textContent!.length);
+    const range = document.createRange();
+    range.setStart(first, 0);
+    range.setEnd(last, last.childNodes.length);
     document.getSelection()!.removeAllRanges(); document.getSelection()!.addRange(range);
   };
   return { dom, document, node, input, scope, quotes, errors, block, turn, redraw, button, pointer, select,

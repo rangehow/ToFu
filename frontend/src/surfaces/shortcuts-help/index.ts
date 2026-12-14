@@ -27,20 +27,32 @@ export function buildShortcutSections(lang: string): ShortcutSection[] {
       items: [
         { label: isZh ? '打开统一命令面板' : 'Open Command Palette', keys: ['⌘', 'K'] },
         { label: isZh ? '全文搜索历史对话' : 'Full-Text Transcript Search', keys: ['⌘', '⇧', 'F'] },
+        { label: isZh ? '打开变更文件审查抽屉' : 'Open Files Changed Review Drawer', keys: ['⌘', '⇧', 'D'] },
         { label: isZh ? '切换侧边栏显示' : 'Toggle Sidebar', keys: ['⌘', 'B'] },
         { label: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock', keys: ['⌘', '\\'] },
         { label: isZh ? '打开设置' : 'Open Settings', keys: ['⌘', ','] },
-        { label: isZh ? '查看键盘快捷键' : 'Show Keyboard Shortcuts', keys: ['⌘', '/'] },
+        { label: isZh ? '查看键盘快捷键矩阵' : 'Show Keyboard Shortcut Matrix', keys: ['⌘', '/'] },
+        { label: isZh ? '快捷键速查（非输入态）' : 'Quick Shortcut Sheet (non-editing)', keys: ['?'] },
       ],
     },
     {
-      title: isZh ? '对话与编辑' : 'Conversation & Composer',
+      title: isZh ? '对话与命令面板' : 'Conversation & Palette',
       items: [
         { label: isZh ? '发送消息' : 'Send Message', keys: ['Enter'] },
         { label: isZh ? '输入框换行' : 'Insert Newline', keys: ['⇧', 'Enter'] },
         { label: isZh ? '关闭当前弹窗 / 浮层' : 'Close Active Modal / Overlay', keys: ['Esc'] },
+        { label: isZh ? '命令面板切换分类' : 'Cycle Palette Category', keys: ['Tab'] },
         { label: isZh ? '命令面板上下选择' : 'Navigate Palette Results', keys: ['↑', '↓'] },
         { label: isZh ? '命令面板执行当前项' : 'Run Selected Command', keys: ['↵'] },
+      ],
+    },
+    {
+      title: isZh ? '变更文件审查抽屉' : 'Diff Review Drawer',
+      items: [
+        { label: isZh ? '聚焦文件路径筛选框' : 'Focus File Path Filter', keys: ['/'] },
+        { label: isZh ? '切换下一个 / 上一个文件' : 'Next / Previous Changed File', keys: ['j', 'k'] },
+        { label: isZh ? '一键复制当前文件路径' : 'Copy Active File Path', keys: ['c'] },
+        { label: isZh ? '关闭审查抽屉' : 'Close Diff Review Drawer', keys: ['Esc'] },
       ],
     },
   ];

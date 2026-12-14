@@ -614,7 +614,10 @@ fn build_single_conversation_snapshot_from_turns(
         .to_owned();
     let settings = meta.get("settings").or_else(|| meta_row.get("settings"));
     let project_path = settings
-        .and_then(|s| s.get("canonicalProjectPath").or_else(|| s.get("projectPath")))
+        .and_then(|s| {
+            s.get("canonicalProjectPath")
+                .or_else(|| s.get("projectPath"))
+        })
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
@@ -656,8 +659,7 @@ fn build_single_conversation_snapshot_from_turns(
         .or_else(|| active_jobs.iter().find_map(job_attempt_id));
     let latest_turn_status =
         latest_reply_turn.and_then(|t| t.get("status").and_then(Value::as_str));
-    let latest_turn_settlement_cause =
-        latest_reply_turn.and_then(extract_turn_settlement_cause);
+    let latest_turn_settlement_cause = latest_reply_turn.and_then(extract_turn_settlement_cause);
 
     let mut pending_questions = Vec::new();
     let mut seen_gids = HashSet::new();
@@ -1248,13 +1250,10 @@ pub(super) fn tool_conversation_tail(cc: &CoordinationContext<'_>, args: &Value)
 
 fn build_blocking_point(snap: &Value, queued: bool) -> Value {
     let state = snap["run_state"].as_str().unwrap_or("idle");
-    if let Some(first_q) = snap["pending_questions"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
-                .find(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(true))
-        })
-    {
+    if let Some(first_q) = snap["pending_questions"].as_array().and_then(|arr| {
+        arr.iter()
+            .find(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(true))
+    }) {
         return json!({
             "kind": "waiting_for_user",
             "guidance_id": first_q["guidance_id"],
@@ -1366,22 +1365,18 @@ pub(super) fn tool_conversation_create(cc: &CoordinationContext<'_>, args: &Valu
         .filter(|s| !s.is_empty());
 
     let now_ms = now_unix_ms();
-    let parent_folder_id = read_conversation_doc(
-        cc.storage.client,
-        owner,
-        cc.storage.conversation_id,
-        false,
-    )
-    .ok()
-    .and_then(|doc| {
-        doc.get("settings")
-            .or_else(|| doc.pointer("/metadata/settings"))
-            .and_then(|s| s.get("folderId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
+    let parent_folder_id =
+        read_conversation_doc(cc.storage.client, owner, cc.storage.conversation_id, false)
+            .ok()
+            .and_then(|doc| {
+                doc.get("settings")
+                    .or_else(|| doc.pointer("/metadata/settings"))
+                    .and_then(|s| s.get("folderId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
     let mut settings = Map::new();
     if let Some(ref p) = project_path {
         settings.insert("projectPath".into(), json!(p));
@@ -1390,9 +1385,15 @@ pub(super) fn tool_conversation_create(cc: &CoordinationContext<'_>, args: &Valu
         settings.insert("model".into(), json!(m));
     }
     if !cc.storage.conversation_id.is_empty() {
-        settings.insert("parentConversationId".into(), json!(cc.storage.conversation_id));
+        settings.insert(
+            "parentConversationId".into(),
+            json!(cc.storage.conversation_id),
+        );
         if cc.role.is_coordination_role() {
-            settings.insert("_coordinatorSource".into(), json!(cc.storage.conversation_id));
+            settings.insert(
+                "_coordinatorSource".into(),
+                json!(cc.storage.conversation_id),
+            );
         }
     }
     if let Some(ref fid) = parent_folder_id {

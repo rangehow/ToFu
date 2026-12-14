@@ -73,7 +73,6 @@ fn dispatch_body_option(body: &[u8], headers: &HeaderMap) -> Result<String, Stri
         .ok_or_else(|| "chosenOptionId is required".to_owned())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_dispatch_dag_endpoints(
     routes: &NativeRoutes,
     method: &Method,

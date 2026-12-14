@@ -9948,6 +9948,10 @@ const _conversationSurfaceController = createConversationSurfaceController({
       return;
     }
     if (!intent.turnId) return;
+    if (intent.type === 'open-diff-drawer') {
+      runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
     if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
       if (intent.fileChangesRequest) {
         void _mutateNativeTurnFiles(
@@ -16059,6 +16063,7 @@ function _startBuildWatch() {
       toggleSearch: toggleSidebarSearch, closeSearch: closeSidebarSearch,
       openCommandPalette: () => runtimeScope.openCommandPalette?.(),
       openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
+      openDiffReviewDrawer: () => runtimeScope.openDiffReviewDrawer?.(),
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
       toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
@@ -16959,6 +16964,129 @@ function loadCompactionHistory(conversationId) {
     if (archiveId != null) updateContextBar();
   }
 
+  /* Read real prompt-segment breakdown, throughput, and cumulative session cost
+   * strictly from durable turn projections & live round telemetry (zero invented values). */
+  function _contextTelemetrySummary(conv, used, limit) {
+    const empty = {
+      systemTokens: null,
+      cachedTokens: null,
+      historyTokens: null,
+      headroomTokens: Number(limit) > 0 && used > 0 ? Math.max(0, limit - used) : null,
+      tokensPerSec: null,
+      sessionCostUsd: null,
+    };
+    if (!conv) return empty;
+    const state = runtimeScope.ConversationTurnRead?.state?.(conv);
+    const turns = runtimeScope.ConversationTurnRead?.ordered?.(conv) || [];
+    if (!turns.length) return empty;
+
+    let systemTokens = null;
+    let cachedTokens = null;
+    let tokensPerSec = null;
+    let totalCostUsd = 0;
+    let hasCost = false;
+
+    const positiveNumber = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
+
+    const readCached = (u) => {
+      if (!u || typeof u !== 'object') return null;
+      return positiveNumber(
+        u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? u.cachedTokens ?? u.cached_tokens,
+      );
+    };
+    const readSystem = (u) => {
+      if (!u || typeof u !== 'object') return null;
+      return positiveNumber(u.systemTokens ?? u.system_tokens ?? u.systemPromptTokens ?? u.system_prompt_tokens);
+    };
+
+    // Accumulate real session cost across assistant turns.
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i];
+      if (turn.actor !== 'assistant') continue;
+      const proj = turn.projection || {};
+      const costObj = proj.cost && typeof proj.cost === 'object' ? proj.cost : null;
+      const usageObj = proj.usage && typeof proj.usage === 'object' ? proj.usage : null;
+      const usd = positiveNumber(
+        costObj?.costUsd ?? costObj?.cost_usd ?? usageObj?.costUsd ?? usageObj?.cost_usd,
+      );
+      if (usd !== null) {
+        totalCostUsd += usd;
+        hasCost = true;
+      }
+    }
+
+    // Walk newest assistant turn first for latest prompt breakdown & throughput.
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i];
+      if (turn.actor !== 'assistant') continue;
+      const proj = turn.projection || {};
+      const liveUsage = state?.liveRoundUsageByTurn?.[turn.turnId];
+      const latestApiUsage = Array.isArray(proj.apiRounds) && proj.apiRounds.length
+        ? (typeof latestAgentApiRoundUsage === 'function'
+          ? latestAgentApiRoundUsage(proj.apiRounds)
+          : (proj.apiRounds[proj.apiRounds.length - 1]?.usage || null))
+        : null;
+      const sources = [liveUsage, proj.lastRoundUsage, latestApiUsage, proj.usage];
+
+      if (cachedTokens === null) {
+        for (const src of sources) {
+          const val = readCached(src);
+          if (val !== null) { cachedTokens = val; break; }
+        }
+      }
+      if (systemTokens === null) {
+        for (const src of sources) {
+          const val = readSystem(src);
+          if (val !== null) { systemTokens = val; break; }
+        }
+      }
+      if (tokensPerSec === null) {
+        for (const src of sources) {
+          const explicit = positiveNumber(src?.tokensPerSec ?? src?.tokens_per_sec);
+          if (explicit !== null) { tokensPerSec = explicit; break; }
+        }
+        if (tokensPerSec === null) {
+          const outTok = positiveNumber(
+            liveUsage?.tokensOut ?? liveUsage?.outputTokens ?? proj.lastRoundUsage?.tokensOut
+            ?? latestApiUsage?.completion_tokens ?? latestApiUsage?.output_tokens ?? latestApiUsage?.outputTokens
+            ?? proj.usage?.completion_tokens ?? proj.usage?.output_tokens ?? proj.usage?.outputTokens,
+          );
+          const durMs = positiveNumber(
+            proj.durationMs ?? proj.elapsedMs
+            ?? (turn.updatedAt && turn.createdAt && turn.updatedAt > turn.createdAt
+              ? (turn.updatedAt - turn.createdAt)
+              : null),
+          );
+          if (outTok !== null && durMs !== null) {
+            const sec = durMs > 1000 ? durMs / 1000 : durMs;
+            if (sec > 0) tokensPerSec = outTok / sec;
+          }
+        }
+      }
+      if (cachedTokens !== null && systemTokens !== null && tokensPerSec !== null) break;
+    }
+
+    const boundedSys = systemTokens !== null && used > 0 ? Math.min(used, systemTokens) : systemTokens;
+    const boundedCache = cachedTokens !== null && used > 0
+      ? Math.min(Math.max(0, used - (boundedSys || 0)), cachedTokens)
+      : cachedTokens;
+    const historyTokens = (used > 0 && (boundedSys !== null || boundedCache !== null))
+      ? Math.max(0, used - (boundedSys || 0) - (boundedCache || 0))
+      : null;
+
+    return {
+      systemTokens: boundedSys,
+      cachedTokens: boundedCache,
+      historyTokens,
+      headroomTokens: Number(limit) > 0 && used > 0 ? Math.max(0, limit - used) : null,
+      tokensPerSec,
+      sessionCostUsd: hasCost ? totalCostUsd : null,
+    };
+  }
+
   /* Read-only accounting snapshot shared with other conversation surfaces. */
   function contextUsageSummary() {
     const conv  = _activeConv();
@@ -16972,6 +17100,7 @@ function loadCompactionHistory(conversationId) {
     if (known && pctRaw >= _CRIT_THRESHOLD)          zone = 'crit';
     else if (known && pctRaw >= _compactThreshold(limit)) zone = 'hot';
     else if (known && pctRaw >= 0.60)                     zone = 'warn';
+    const telemetry = _contextTelemetrySummary(conv, used, limit);
     return {
       used, limit, zone, pctRaw,
       pct: known ? Math.round(pctRaw * 100) : null,
@@ -16980,6 +17109,7 @@ function loadCompactionHistory(conversationId) {
       known,
       hasUsage: used > 0,
       compactions: _countCompactions(conv),
+      ...telemetry,
     };
   }
 

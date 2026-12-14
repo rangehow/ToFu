@@ -95,7 +95,9 @@ export function captureToolDiffReview(button: HTMLButtonElement, text: DiffRevie
   }
   const lines: string[] = [];
   let chars = 0;
-  for (const row of binding.diff.querySelectorAll<HTMLElement>(':scope > .bdiff-line')) {
+  for (const row of binding.diff.querySelectorAll<HTMLElement>(
+    ':scope > .bdiff-line, :scope > details.bdiff-hunk-fold[open] > .bdiff-line',
+  )) {
     const code = row.querySelector('code');
     if (!code || (range && !range.intersectsNode(code))) continue;
     const line = `${row.classList.contains('bdiff-del') ? '-' : row.classList.contains('bdiff-add') ? '+' : ' '}${code.textContent ?? ''}`;

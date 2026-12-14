@@ -45,7 +45,10 @@ async fn build_bounded_page_sync_fallback(
     let mut stale_retries = 0_u8;
     let mut page_obj = loop {
         let mut payload = Map::new();
-        payload.insert("conversation_id".to_owned(), Value::String(conv_id.to_owned()));
+        payload.insert(
+            "conversation_id".to_owned(),
+            Value::String(conv_id.to_owned()),
+        );
         payload.insert("user_id".to_owned(), Value::from(user_id));
         payload.insert("lane_id".to_owned(), Value::String("main".to_owned()));
         payload.insert("before_ordinal".to_owned(), Value::from(i64::MAX));
@@ -81,12 +84,18 @@ async fn build_bounded_page_sync_fallback(
     };
 
     let mut conv_payload = Map::new();
-    conv_payload.insert("conversation_id".to_owned(), Value::String(conv_id.to_owned()));
+    conv_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
     conv_payload.insert("user_id".to_owned(), Value::from(user_id));
     conv_payload.insert("derive_messages".to_owned(), Value::Bool(false));
 
     let mut queue_payload = Map::new();
-    queue_payload.insert("conversation_id".to_owned(), Value::String(conv_id.to_owned()));
+    queue_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(conv_id.to_owned()),
+    );
     queue_payload.insert("user_id".to_owned(), Value::from(user_id));
 
     let (conv_res, queue_res) = tokio::join!(
@@ -116,9 +125,7 @@ async fn build_bounded_page_sync_fallback(
         })
         .unwrap_or_default();
 
-    let next_before_ordinal = page_obj
-        .remove("nextBeforeOrdinal")
-        .unwrap_or(Value::Null);
+    let next_before_ordinal = page_obj.remove("nextBeforeOrdinal").unwrap_or(Value::Null);
     let has_more = page_obj
         .remove("hasMore")
         .as_ref()
@@ -151,7 +158,9 @@ async fn build_bounded_page_sync_fallback(
     synthesized.insert("settings".to_owned(), settings);
     synthesized.insert(
         "turns".to_owned(),
-        page_obj.remove("turns").unwrap_or_else(|| Value::Array(Vec::new())),
+        page_obj
+            .remove("turns")
+            .unwrap_or_else(|| Value::Array(Vec::new())),
     );
     synthesized.insert(
         "attempts".to_owned(),

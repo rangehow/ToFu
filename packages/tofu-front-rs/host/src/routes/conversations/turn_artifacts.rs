@@ -125,7 +125,6 @@ fn is_supported_lazy_tool(round_record: &Map<String, Value>) -> bool {
         || (COMMAND_TOOLS.contains(&name) && is_safe_command_round(round_record))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_turn_tool_result(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -309,7 +308,6 @@ pub(super) async fn handle_turn_tool_result(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_turn_image(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -497,7 +495,6 @@ pub(super) async fn handle_turn_image(
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_turn_tool_effect(
     routes: &NativeRoutes,
     conv_id: &str,

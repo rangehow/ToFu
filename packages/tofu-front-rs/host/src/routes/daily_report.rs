@@ -285,7 +285,6 @@ fn match_get_route(path: &str) -> Option<DailyReportGetRoute> {
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -1890,7 +1889,6 @@ async fn compute_month_cost_overview(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_calendar(
     routes: &NativeRoutes,
     year: i32,
@@ -1992,7 +1990,6 @@ pub(crate) async fn backfill_yesterday_if_missing(routes: &NativeRoutes, owner_i
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_analyze_post(
     routes: &NativeRoutes,
     method: &Method,
@@ -2133,7 +2130,6 @@ async fn handle_backfill_post(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_generate_post(
     routes: &NativeRoutes,
     method: &Method,
@@ -2456,7 +2452,6 @@ async fn handle_inherited_todo_toggle(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn mutate_tomorrow_toggle(
     routes: &NativeRoutes,
     owner_id: i64,

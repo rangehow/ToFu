@@ -1,7 +1,8 @@
 # Tofu design system
 
-Status: **phases 0–4 landed** (token layer + full component catalog +
-style gate + value-identical legacy sweep). This document is the authority
+Status: **100% design-system token purity landed** (token layer + full component
+catalog + strict style gate with **0** legacy allowlist entries and **0**
+frozen `legacyTokenSha256` exemptions). This document is the authority
 for the design-token contract and the shared-control catalog; the living
 preview is designs/ui-gallery/ (retired to git history).
 
@@ -681,6 +682,22 @@ digests to hide raw hex colors would defeat the style-token ratchet.
 - Restored critical `.ig-toolbar,.cinema-toolbar{display:none}` in `02-composer-toolbar.css`, added `max-width:100%` on `.preset-toggle` / `.preset-toggle-wrapper` in `39-shell-polish.css`, and linked the deferred Settings/Composer stylesheets in `designs/ui-lab/index.html`.
 
 **Alternatives rejected:** Adding per-tab `[data-theme="dark"]` overrides would perpetuate cascade drift; keeping modal width jumps for `preferences` caused jarring flicker when switching tabs; copying `02-image-toolbar.css` back into critical CSS would regress startup CSS size when a single 1-line `display:none` rule in `02-composer-toolbar.css` solves the leak cleanly.
+
+### 100% design-system token purity & Agent Workbench UX upgrades (2026-12-14)
+
+**Problem:**
+1. Twenty-four legacy stylesheets (`16` entries in `scripts/check_style_tokens.mjs` `LEGACY_ALLOWLIST` + `8` frozen `legacyTokenSha256` copies in `frontend/src/styles/application/manifest.json`, totaling `2,522` raw hex/`rgba()`/`px` violations) still bypassed strict token enforcement, fragmenting Dark/Light/Tofu palettes across `01-shell-navigation.css`, `11-tofu-theme-foundation.css`, and Settings panels.
+2. Core agent workbench surfaces lacked intra-line word-level/syntax diff highlighting, a dedicated lazy-loaded Files Changed Review Drawer, keyed in-place `[data-node-id]` DAG & Swarm DOM reconciliation, category-filtered `⌘K` palette & `?`/`⌘/` shortcut matrix coverage, and a segmented context-budget bar with live telemetry burn-rate readouts.
+
+**Decision:**
+- **100% strict token purity (`LEGACY_ALLOWLIST`: 16 → 0, `legacyTokenSha256`: 8 → 0, violations: 2,522 → 0):** Consolidated base Dark `:root` and Tofu `[data-theme="tofu"]` token definitions into `00-design-tokens.css` as the single color-definition authority across all three themes, added micro-spacing scale tokens (`--space-0-5`…`--space-5-5`), semantic diff tokens (`--diff-{add-word,del-word,gutter-ink,hunk-bg,hunk-ink}`), and segmented context-bar tokens (`--ctx-seg-{system,cached,history,headroom}`) with WCAG AA contrast, migrated all 24 remaining legacy stylesheets using chroma-aware AST mapping + bg/fg collision auditing, and emptied both `LEGACY_ALLOWLIST` and `legacyTokenSha256` so 100% of authored CSS under `frontend/src/` is actively gated by `npm run check:styles`.
+- **Agent Workbench UX upgrades (zero startup bundle bloat):**
+  - *Syntax & word-level diff + lazy Files Changed Review Drawer*: Added `frontend/src/conversation/presentation/diff-highlight.ts` (O(N log N) Patience-anchored word/line diff with lexical syntax coloring and native `<details class="bdiff-hunk-fold">` `-U3` context folding, preserving `code.textContent` verbatim) and a lazy-loaded `lit-html` `<dialog>` drawer (`frontend/src/surfaces/diff-review-drawer/`, triggered from file-change receipts, `⌘K`, and `⌘⇧D`) with path filtering, jump list, and one-click path copy.
+  - *Keyed live DAG & Swarm observability*: Upgraded `project-coordination-canvas.ts` (`CoordinationCanvasElement.update()`), `project-coordination-board.ts`, `rich-card-reconciliation.ts`, and `streaming_swarm_panel.js` (`data-node-id`, `data-depends-on`, `_patchSwarmPanelDOM`) to reconcile `[data-node-id]` cards and `[data-edge-key]` SVG edges in place with live state pills, real elapsed durations, and connected-edge highlighting.
+  - *Full-catalog `⌘K` Command Palette & Keyboard Shortcut Matrix*: Upgraded lazy `command-palette` with category tabs (`Tab` cycling), acronym scoring, query match `<mark>` highlighting, active-theme state, and Diff Review Drawer / Compact Context entries (removing arbitrary list-length caps); expanded lazy `shortcuts-help` into a 3-section matrix (`⌘/` and `?`).
+  - *Segmented Context Budget Bar & live burn-rate readout*: Extended `context-meter.ts` and `context-bar.js` with a 4-part segmented track (System+Tools, Cached Prefix, Conversation History, Remaining Headroom) plus live `tok/s` and `$cost` readouts driven strictly by real turn/round telemetry (hidden when absent; zero invented numbers).
+
+**Alternatives rejected:** Keeping a permanent legacy allowlist or refreshing `legacyTokenSha256` digests leaves unbounded drift; eagerly bundling the Diff Review Drawer into `main.ts` would regress the startup gzip budget; synthesizing fake `tok/s` or system-prompt splits when providers omit usage fields would mislead operators.
 
 
 

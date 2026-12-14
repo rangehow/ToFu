@@ -74,31 +74,8 @@ pub fn chars_prefix(s: &str, limit: usize) -> String {
     s.chars().take(limit).collect()
 }
 
-/// Exact Python `float.__repr__`-style formatting for finite JSON floats.
-pub fn py_float_repr(f: f64) -> String {
-    if !f.is_finite() {
-        return if f.is_nan() {
-            "nan".to_owned()
-        } else if f.is_sign_negative() {
-            "-inf".to_owned()
-        } else {
-            "inf".to_owned()
-        };
-    }
-    if f == 0.0 {
-        return if f.is_sign_negative() {
-            "-0.0".to_owned()
-        } else {
-            "0.0".to_owned()
-        };
-    }
-    let s = format!("{f}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
-    }
-}
+/// Exact Python `float.__repr__`-style formatting for JSON floats.
+pub use tofu_bytes_util::python_float_repr as py_float_repr;
 
 /// Python `str(value)` for JSON values.
 pub fn py_str(value: &Value) -> String {

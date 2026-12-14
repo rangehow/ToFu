@@ -138,17 +138,37 @@ fn read_native_trace(app: &ComposedHttp, path: &str, attempt: &Value, running: b
     assert_eq!(trace["taskId"], attempt["taskId"]);
     assert_eq!(trace["running"], running);
     assert_eq!(trace["status"], if running { "running" } else { "done" });
-    assert!(attempt["startedAt"].as_u64().is_some());
-    assert_eq!(trace["tStart"], attempt["startedAt"]);
-    assert_eq!(trace["tEnd"], attempt["settledAt"]);
-    assert_eq!(trace["source"], "attempt-receipts");
-    assert_eq!(trace["coverage"], "partial");
+    let started_at = attempt["startedAt"].as_u64().expect("attempt startedAt");
+    assert_eq!(trace["tStart"], started_at);
     assert_eq!(trace["eventsAvailable"], true);
     assert_eq!(trace["eventLogAvailable"], false);
-    let history = trace["statusHistory"].as_array().unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0]["phase"], "round_start");
-    assert!(history[0]["tStart"].as_u64().is_some());
+    if running {
+        assert_eq!(trace["tEnd"], attempt["settledAt"]);
+        assert_eq!(trace["source"], "attempt-receipts");
+        assert_eq!(trace["coverage"], "partial");
+        let history = trace["statusHistory"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["phase"], "round_start");
+        assert!(history[0]["tStart"].as_u64().is_some());
+    } else {
+        // Settled native turns persist the full server-monotonic `timingTrace`
+        // emitted by `LiveProjection`, so `native_trace::read` returns it directly.
+        assert_eq!(trace["source"], "live-projection");
+        assert_eq!(trace["clockSource"], "server-monotonic");
+        assert_eq!(trace["coverage"], "full");
+        let t_end = trace["tEnd"].as_u64().expect("settled trace tEnd");
+        let total_ms = trace["totalMs"].as_u64().expect("settled trace totalMs");
+        assert_eq!(t_end.saturating_sub(started_at), total_ms);
+        assert!(trace["summary"].is_object());
+        assert_eq!(trace["summary"]["totalMs"], total_ms);
+        let spans = trace["spans"].as_array().expect("settled trace spans");
+        assert!(spans.iter().any(|s| s["kind"] == "turn"));
+        assert!(spans.iter().any(|s| s["kind"] == "round"));
+        let history = trace["statusHistory"].as_array().unwrap();
+        assert!(!history.is_empty());
+        assert!(history.iter().any(|h| h["phase"] == "waiting_model"));
+        assert!(history.iter().all(|h| h["tStart"].as_u64().is_some()));
+    }
     let serialized = trace.to_string();
     assert!(!serialized.contains("Show the live owned task."));
     assert!(!serialized.contains(PARTIAL));
@@ -566,9 +586,13 @@ fn exercise(
         live_trace.unwrap()["statusHistory"][0]["tStart"],
         live_inspection["data"]["ts"],
     );
+    let settled_history = settled_trace["statusHistory"].as_array().unwrap();
+    assert!(settled_history
+        .iter()
+        .any(|entry| entry["phase"] == "waiting_model" && entry["tStart"].as_u64().is_some()));
     assert_eq!(
-        settled_trace["statusHistory"][0]["tStart"],
         settled_inspection["data"]["ts"],
+        live_inspection["data"]["ts"],
     );
     let settled_inspection_list =
         reopened.request_one_of("GET", &inspector_list_path, TOKEN, None, &[200, 404, 503]);

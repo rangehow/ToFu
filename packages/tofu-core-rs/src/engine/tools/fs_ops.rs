@@ -343,6 +343,19 @@ pub fn workspace_relative_display(workspace_root: &Path, path: &Path) -> String 
 /// - Unlink temp file on EVERY error path
 /// - Best-effort parent directory `sync_all()` after rename
 pub fn atomic_write_file(target: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_file_with_mode(target, data, None)
+}
+
+/// Atomically replace `target`, optionally applying an explicit POSIX mode
+/// (e.g., restoring `0o755` vs `0o644` from a shadow-git checkpoint tree)
+/// instead of inheriting the current target's mode.
+pub fn atomic_write_file_with_mode(
+    target: &Path,
+    data: &[u8],
+    explicit_mode: Option<u32>,
+) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = explicit_mode;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -350,12 +363,12 @@ pub fn atomic_write_file(target: &Path, data: &[u8]) -> io::Result<()> {
     fs::create_dir_all(parent)?;
 
     #[cfg(unix)]
-    let existing_mode: Option<u32> = {
+    let existing_mode: Option<u32> = explicit_mode.map(|m| m & 0o7777).or_else(|| {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(target)
             .ok()
             .map(|m| m.permissions().mode() & 0o7777)
-    };
+    });
 
     let base_name = target
         .file_name()
@@ -531,6 +544,10 @@ impl ReadFileTracker {
 
     pub fn invalidate_path(&mut self, path: &Path) {
         self.seen_reads.retain(|(p, _), _| p != path);
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.seen_reads.clear();
     }
 
     pub fn lookup_fresh(

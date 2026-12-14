@@ -83,6 +83,17 @@ export function renderFileChangesBlock(
   }
   const actions = node.ownerDocument.createElement('div');
   actions.className = 'fc-actions conversation-file-changes__actions';
+  if (block.files.length > 0) {
+    const reviewBtn = node.ownerDocument.createElement('button');
+    reviewBtn.type = 'button';
+    reviewBtn.className = 'fc-review-btn';
+    reviewBtn.dataset.conversationAction = 'open-diff-drawer';
+    reviewBtn.textContent = textFor(ports, 'diffReview.drawer', 'Review');
+    reviewBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+    });
+    actions.append(reviewBtn);
+  }
   if (turn.status === 'completed' && block.resumeRequest) {
     const undo = block.state === 'undoing';
     const action = createButton({

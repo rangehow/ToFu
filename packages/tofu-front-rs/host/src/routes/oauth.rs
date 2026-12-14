@@ -685,7 +685,6 @@ fn read_legacy_agent_id(routes: &NativeRoutes, owner_user_id: i64) -> String {
     candidate.clone()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

@@ -108,7 +108,6 @@ fn redact_migration_plan(plan: &Value) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn load_legacy_migration_sources(
     routes: &NativeRoutes,
     method: &Method,
@@ -247,7 +246,6 @@ async fn load_legacy_migration_sources(
     Ok((server_config, byo_providers))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_migration_plan(
     routes: &NativeRoutes,
     method: &Method,
@@ -302,7 +300,6 @@ pub(super) async fn handle_migration_plan(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_migration_commit(
     routes: &NativeRoutes,
     method: &Method,
@@ -579,7 +576,6 @@ pub(super) async fn handle_migration_commit(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_listed_models_import(
     routes: &NativeRoutes,
     method: &Method,

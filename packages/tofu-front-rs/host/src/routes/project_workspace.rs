@@ -355,7 +355,6 @@ fn safe_relative_join(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-#[allow(clippy::result_large_err)]
 fn require_chat_scope(
     method: &Method,
     path: &str,
@@ -418,7 +417,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

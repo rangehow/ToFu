@@ -480,13 +480,28 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
     );
     add(
         "repo_map",
-        "Return a PageRank-ranked structural outline of workspace definitions (signatures + 1-based line numbers, no bodies).",
+        "Return a PageRank-ranked AST outline of workspace definitions (signatures + line spans, no bodies).",
         super::repo_map::repo_map_schema(),
     );
     add(
         "code_symbols",
-        "Navigate definitions, references, hover types, document/workspace symbols, and LSP diagnostics.",
+        "Navigate definitions, references, hover, call hierarchy, diagnostics, and semantic LSP/AST rename & code actions.",
         super::lsp::code_symbols_schema(),
+    );
+    add(
+        "workspace_checkpoint",
+        "Create or list zero-interference shadow-git workspace checkpoints without touching .git/index or git status.",
+        super::checkpoint_git::workspace_checkpoint_schema(),
+    );
+    add(
+        "workspace_diff",
+        "Show stat and unified diff between a shadow-git checkpoint and the current workspace (or another checkpoint).",
+        super::checkpoint_git::workspace_diff_schema(),
+    );
+    add(
+        "workspace_rewind",
+        "Atomically restore the workspace (or selected paths) to a shadow-git checkpoint while preserving .git and ignored dirs.",
+        super::checkpoint_git::workspace_rewind_schema(),
     );
     let gateway_specs = [
         (
@@ -1078,6 +1093,7 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
                 &[
                     "repo_map",
                     "code_symbols",
+                    "workspace_diff",
                     "todo_write",
                     "todo_list",
                     "store_artifact",
@@ -1086,6 +1102,13 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
                     "project_memory",
                 ],
             );
+            if opts.can_write_worker {
+                push_unique(
+                    &mut specs,
+                    catalog,
+                    &["workspace_checkpoint", "workspace_rewind"],
+                );
+            }
         }
         SessionRole::Unspecified => {
             if opts.has_project_workspace {
@@ -1095,6 +1118,9 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
                     &[
                         "repo_map",
                         "code_symbols",
+                        "workspace_checkpoint",
+                        "workspace_diff",
+                        "workspace_rewind",
                         "todo_write",
                         "todo_list",
                         "store_artifact",
@@ -1218,6 +1244,7 @@ const PLAN_MODE_BANNED_TOOLS: &[&str] = &[
     "kill_background_command",
     "integration_checkpoint",
     "integration_submit",
+    "workspace_rewind",
 ];
 
 pub fn tool_namespace_for_name(name: &str) -> String {
@@ -1268,6 +1295,12 @@ pub fn tool_namespace_for_name(name: &str) -> String {
     }
     if name.starts_with("git_") {
         return "git".into();
+    }
+    if matches!(
+        name,
+        "workspace_checkpoint" | "workspace_diff" | "workspace_rewind"
+    ) {
+        return "checkpoint".into();
     }
     if name.starts_with("schedule_") || name.starts_with("timer_") {
         return "scheduler".into();
@@ -1684,6 +1717,8 @@ pub fn is_direct_execution_tool(name: &str) -> bool {
             | "kill_background_command"
             | "integration_checkpoint"
             | "integration_submit"
+            | "workspace_checkpoint"
+            | "workspace_rewind"
             | "produce_slides"
             | "slides_create"
             | "slides_render"
@@ -2702,6 +2737,11 @@ mod tests {
             ("create_memory", "create_memory"),
             ("project_memory", "project_memory"),
             ("record_working_fact", "record_working_fact"),
+            ("workspace_checkpoint", "workspace_checkpoint"),
+            ("workspace_diff", "workspace_diff"),
+            ("workspace_rewind", "workspace_rewind"),
+            ("repo_map", "repo_map"),
+            ("code_symbols", "code_symbols"),
         ] {
             assert!(
                 !proj.wire_visible_names.contains(expected_tool),

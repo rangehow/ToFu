@@ -175,7 +175,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -491,7 +490,6 @@ async fn handle_list(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_get(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -536,7 +534,6 @@ async fn handle_get(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_versions(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -640,7 +637,6 @@ pub(crate) fn parse_pptx_geometry_bytes(data: &[u8]) -> Result<(usize, f64, f64)
     Ok((page_count, width, height))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_presentation_pages(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -768,7 +764,6 @@ async fn handle_presentation_pages(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_pin(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -1092,7 +1087,6 @@ async fn build_artifact_review_view(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_read_review(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -1184,7 +1178,6 @@ async fn handle_read_review(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_review(
     routes: &NativeRoutes,
     artifact_id: &str,
@@ -1811,7 +1804,6 @@ fn new_uuid_v4() -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_scan(
     routes: &NativeRoutes,
     method: &Method,

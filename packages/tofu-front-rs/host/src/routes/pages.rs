@@ -1153,7 +1153,6 @@ pub(crate) fn resolve_checkout_root(routes: &NativeRoutes) -> PathBuf {
     std::env::current_dir().unwrap_or(root)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

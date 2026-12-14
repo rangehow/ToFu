@@ -53,7 +53,7 @@ describe('streaming Markdown O(delta) fast paths', () => {
     const textNode = code.firstChild as Text;
     code.scrollLeft = 120;
     expect(code.className).toBe('language-ts');
-    expect(code.textContent).toBe('const x = 1;');
+    expect(code.textContent).toBe('const x = 1;\n');
 
     parseSpy.mockClear();
     sanitizeSpy.mockClear();
@@ -82,12 +82,14 @@ describe('streaming Markdown O(delta) fast paths', () => {
     expect(pre.querySelector('.apply-btn')?.textContent).toBe('Apply');
     expect(code.textContent).toContain('// <tag> & "quote"');
 
-    // Closing fence hands back to canonical parser cleanly.
+    // Closing fence hands back to canonical parser cleanly with byte-for-byte parity (zero DOM repaint).
     src += '\n```\n';
     const finalHtml = renderer.render(src, { streaming: false });
     expect(parseSpy).toHaveBeenCalledTimes(1);
     expect(sanitizeSpy).toHaveBeenCalledTimes(1);
-    expect(setCompletedMarkdownHtml(host, finalHtml)).toBe(true);
+    expect(finalHtml).toBe(html);
+    expect(setCompletedMarkdownHtml(host, finalHtml)).toBe(false);
+    expect(host.querySelector('pre')).toBe(pre);
     expect(host.querySelector('pre')?.classList.contains('code-long')).toBe(true);
     renderer.dispose();
     host.remove();

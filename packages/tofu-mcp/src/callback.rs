@@ -13,7 +13,7 @@ use crate::errors::CallError;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::{mpsc, oneshot};
 
@@ -21,6 +21,11 @@ use tokio::sync::{mpsc, oneshot};
 #[async_trait]
 pub trait BindingCalls: Send + Sync {
     async fn ask(&self, method: &str, params: Value) -> Result<Value, CallError>;
+
+    /// Whether this binding handles interactive MCP elicitation (`elicitation.create`).
+    fn supports_elicitation(&self) -> bool {
+        false
+    }
 }
 
 /// No binding attached: every call is `unavailable` (standalone use, unit tests).
@@ -40,6 +45,7 @@ pub struct CallbackChannel {
     out: mpsc::UnboundedSender<Value>,
     next: AtomicU64,
     waiting: Mutex<BTreeMap<u64, oneshot::Sender<Result<Value, CallError>>>>,
+    elicitation_enabled: AtomicBool,
 }
 
 impl CallbackChannel {
@@ -48,7 +54,13 @@ impl CallbackChannel {
             out,
             next: AtomicU64::new(1),
             waiting: Mutex::new(BTreeMap::new()),
+            elicitation_enabled: AtomicBool::new(true),
         }
+    }
+
+    /// Control whether MCP clients using this channel advertise `elicitation` capability.
+    pub fn set_elicitation_enabled(&self, enabled: bool) {
+        self.elicitation_enabled.store(enabled, Ordering::SeqCst);
     }
 
     /// Settle the call a `{"reply": n, ...}` message answers; unknown replies are dropped.
@@ -109,5 +121,9 @@ impl BindingCalls for CallbackChannel {
         receiver
             .await
             .unwrap_or_else(|_| Err(CallError::Transport("the binding closed".into())))
+    }
+
+    fn supports_elicitation(&self) -> bool {
+        self.elicitation_enabled.load(Ordering::SeqCst)
     }
 }

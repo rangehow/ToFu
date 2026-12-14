@@ -335,7 +335,6 @@ fn anthropic_base_headers(api_key: &str) -> Map<String, Value> {
 
 /// Phase 2 of `compile_native_route`: decode secret, assemble private transport
 /// payload and complete secret-free route metadata.
-#[allow(clippy::too_many_arguments)]
 pub fn native_route_finalize(
     candidate: &Value,
     base_url: &str,

@@ -1206,7 +1206,10 @@ mod tests {
         assert_eq!(blocks[1]["blockId"], "original");
         let tools: Vec<_> = blocks.iter().filter(|v| v["type"] == "tool_use").collect();
         assert_eq!(tools.len(), 3);
-        assert_eq!(tools[1]["result"]["content"], "second");
+        // Synthesized tool segments stay thin: rich `toolContent` lives once on
+        // `toolRounds` and is resolved by call identity rather than duplicated.
+        assert!(tools[1]["result"].get("content").is_none());
+        assert_eq!(normalized["toolRounds"][1]["toolContent"], "second");
         assert_eq!(tools[1]["attemptId"], "resumed");
         let prefix = blocks.iter().position(|v| v["text"] == "prefix").unwrap();
         let appended = blocks
@@ -1382,7 +1385,11 @@ mod tests {
         .unwrap()
         .clone();
 
-        let stable = stabilize_for_patch(&with_empty_segments, "assistant", "running").unwrap();
+        // Full chronological assembly from rounds runs on the unattested/seal
+        // path; a patch base with empty `segments` stays un-renumbered.
+        let mut stable = with_empty_segments.clone();
+        normalize_unattested_projection_fields(&with_empty_segments, "assistant", "running")
+            .apply_to(&mut stable);
         let segments = stable["segments"].as_array().unwrap();
         let summary: Vec<(&str, &str)> = segments
             .iter()
@@ -1448,7 +1455,9 @@ mod tests {
         .unwrap()
         .clone();
 
-        let stable = stabilize_for_patch(&projection, "assistant", "running").unwrap();
+        let mut stable = projection.clone();
+        normalize_unattested_projection_fields(&projection, "assistant", "running")
+            .apply_to(&mut stable);
         let segments = stable["segments"].as_array().unwrap();
         let summary: Vec<(&str, &str)> = segments
             .iter()

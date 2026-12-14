@@ -259,6 +259,10 @@ impl Bridge {
                     .unwrap_or_default()
             ))),
             "catalog.counts" => Ok(self.catalog_counts()),
+            "catalog.generations" => Ok(json!({
+                "generation": self.tool_catalog_generation(),
+                "servers": self.server_catalog_generations(),
+            })),
             _ => Err(CallError::Invalid(format!("unknown host method {method}"))),
         }
     }

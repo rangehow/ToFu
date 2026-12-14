@@ -538,7 +538,6 @@ pub fn registration_missing_fields(
 }
 
 /// Port of `registration.prepare_registration_document(document, previous=previous)`.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_registration_document(
     document: &Value,
     previous: &Value,

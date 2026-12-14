@@ -855,7 +855,6 @@ async fn drain_outbox_for_channel(
     earliest_retry
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn send_item_with_chunking(
     routes: &NativeRoutes,
     overrides: &SupervisorOverrides,
@@ -973,7 +972,6 @@ async fn send_item_with_chunking(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_single_send(
     routes: &NativeRoutes,
     overrides: &SupervisorOverrides,
@@ -1040,7 +1038,6 @@ async fn dispatch_single_send(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn settle_terminal_failure(
     routes: &NativeRoutes,
     outbox_key: &str,

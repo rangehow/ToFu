@@ -690,7 +690,6 @@ pub(crate) fn build_request_provenance(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,

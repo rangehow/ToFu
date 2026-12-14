@@ -889,7 +889,6 @@ fn grant_allows_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_native_task_cost(
     task_id: Option<&str>,
     owner_user_id: Option<i64>,

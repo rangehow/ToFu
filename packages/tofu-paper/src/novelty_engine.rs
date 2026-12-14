@@ -526,7 +526,6 @@ pub fn build_tournament_ideation_messages(
 /// non-fatal candidates plus exact prosecutor kill reasons / elevation directives,
 /// alongside orthogonal pivots so Round 2+ can BOTH harden promising seeds into
 /// airtight theorems AND explore genuinely orthogonal mechanisms.
-#[allow(clippy::too_many_arguments)]
 pub fn build_novelty_deepening_messages(
     topic: &str,
     venue: &str,

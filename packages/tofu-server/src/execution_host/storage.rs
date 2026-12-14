@@ -884,8 +884,9 @@ impl NativeEnginePortsFactory {
                         ledger_active,
                         can_write_worker: false,
                         has_git_workspace: ws.join(".git").exists(),
-                        conversation_input_allowed:
-                            ProductionToolPort::permits_conversation_input(Some(ctx_obj)),
+                        conversation_input_allowed: ProductionToolPort::permits_conversation_input(
+                            Some(ctx_obj),
+                        ),
                         has_project_workspace,
                         mcp_tools: &[],
                     };

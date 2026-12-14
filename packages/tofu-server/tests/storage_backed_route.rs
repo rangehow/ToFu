@@ -563,17 +563,18 @@ fn serve(
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
         if let Some(fault) = take_matching_pause(pause, &request.operation, &payload) {
-            if fault.disconnect {
-                let _ = fault.arrived.send(request.command_id.clone());
-                let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
-                let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
-                return;
-            }
+            // Execute paused commands off the reader thread so concurrent
+            // requests multiplexed on the same AsyncMuxSession socket continue
+            // making progress instead of deadlocking behind the injected pause.
             let writer = Arc::clone(&writer);
             let database = database.clone();
             thread::spawn(move || {
                 let _ = fault.arrived.send(request.command_id.clone());
                 let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
+                if fault.disconnect {
+                    let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                    return;
+                }
                 let response = execute_fake_authority_request(
                     request,
                     payload,
@@ -1407,10 +1408,17 @@ fn every_v4_get_is_storage_wired_on_a_fresh_authority() {
     let isolated_bin = root.join("empty-bin");
     std::fs::create_dir_all(&isolated_bin).expect("create isolated PATH dir");
     let authority = fake_authority_for_project(Some(root.join("authority")));
+    let isolated_home = root.join("isolated-home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
     let server = start_server_in(root, authority.port, |_, cmd| {
-        // Isolate PATH so local-CLI OAuth probes (antigravity/opencode) return
-        // missing_cli deterministically instead of invoking live host binaries.
-        cmd.env("PATH", &isolated_bin);
+        // Isolate HOME, PATH, and outbound proxy so local-CLI and internet probes
+        // fail fast deterministically instead of invoking live host binaries or DNS/TLS.
+        cmd.env("HOME", &isolated_home)
+            .env("PATH", &isolated_bin)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost");
     });
     let index: Value = serde_json::from_str(include_str!(
         "../../../contracts/api_endpoint_index_v1.json"
@@ -1542,9 +1550,17 @@ fn every_v4_mutation_is_storage_wired_on_a_fresh_authority() {
     let isolated_bin = root.join("empty-bin");
     std::fs::create_dir_all(&isolated_bin).expect("create isolated PATH dir");
     let authority = fake_authority_for_project(Some(root.join("authority")));
+    let isolated_home = root.join("isolated-home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
     let server = start_server_in(root, authority.port, |_, cmd| {
-        // Isolate PATH so local-CLI OAuth/installer routes never probe live host binaries.
-        cmd.env("PATH", &isolated_bin);
+        // Isolate HOME, PATH, and outbound proxy so local-CLI and internet-facing
+        // probes fail fast within the 1s census budget.
+        cmd.env("HOME", &isolated_home)
+            .env("PATH", &isolated_bin)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost");
     });
     let index: Value = serde_json::from_str(include_str!(
         "../../../contracts/api_endpoint_index_v1.json"
@@ -3250,14 +3266,25 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         }),
         Some("foreign-grant"),
     );
-    // A genuine pre-existing pending Turn blocks its own batch child.
+    // A genuine pre-existing worker-backed pending Turn survives boot recovery
+    // and blocks its own batch child.
+    let busy_principal = json!({
+        "kind":"user","subject_id":"1","owner_user_id":1,"tenant_id":"1","scopes":[],
+    });
     call(
         1,
         "turn.create_pair",
         json!({
             "user_id":1,"conversation_id":"stopped","command_id":"busy",
             "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
-            "input_projection":{"content":"human lane owner"},"config":{},
+            "input_projection":{"content":"human lane owner"},
+            "config":{
+                "_conversationExecutionIdentity":{
+                    "version":1,"attended":true,"principal":busy_principal,
+                },
+            },
+            "dispatch_worker":true,
+            "dispatch_principal":busy_principal,
         }),
         Some("busy"),
     );

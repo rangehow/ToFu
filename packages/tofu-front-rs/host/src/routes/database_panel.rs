@@ -87,7 +87,6 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         )
 }
 
-#[allow(clippy::result_large_err)]
 fn require_admin_personal(
     method: &Method,
     path: &str,
@@ -925,7 +924,6 @@ fn probe_candidate_entry(path: &Path, is_current: bool) -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
@@ -1161,7 +1159,6 @@ async fn handle_database_paths_post(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_database_paths_post_with_env(
     routes: &NativeRoutes,
     method: &Method,
@@ -1659,7 +1656,6 @@ fn handle_database_backend(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_update_lifecycle(
     routes: &NativeRoutes,
     method: &Method,

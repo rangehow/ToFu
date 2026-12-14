@@ -2,11 +2,11 @@
 
 ## Resident execution owner
 
-`src/engine/` owns model rounds, tool effects, settlement, fallback,
-checkpoints and compaction admission. The production execution host
-(`packages/tofu-server/src/execution_host/`) invokes the engine for a storage-owned
-attempt. `src/engine/serve.rs` composes the worker, provider transport,
-active Turn registry and private command-control interface. Personal
+`src/engine/` (`src/engine/AGENTS.md`) owns model rounds, tool effects,
+settlement, fallback, checkpoints and compaction admission. The production
+execution host (`packages/tofu-server/src/execution_host/`) invokes the engine
+for a storage-owned attempt. `src/engine/serve.rs` composes the worker, provider
+transport, active Turn registry and private command-control interface. Personal
 Antigravity execution (`src/engine/serve/antigravity.rs`) uses
 `tofu_oauth::antigravity` for the non-secret CLI/account checks; the OAuth
 crate owns that provider metadata.
@@ -16,11 +16,16 @@ crate owns that provider metadata.
 - `ports.rs` defines the engine's I/O boundaries. `storage_v2/` adapts durable
   effects to the selected authority through `tofu-storage-client`. Keep
   transport, provider credentials and durable ownership at those boundaries.
-- `tools/` owns native tool registration and dispatch. `tools/domain_cli.rs`
-  executes 15 linked pure-Rust domain crates directly in-process (zero
-  subprocess spawn). Keep one canonical result settlement path and use
-  generated `tofu_contracts` events for execution, SSE and inspector
-  projections.
+- `src/engine/tools/` owns native tool registration and dispatch, including
+  `tools/domain_cli.rs` (15 linked pure-Rust domain crates in-process, zero
+  subprocess spawn), decomposed `tools/web/` (8 modules: `mod`, `http_wire`,
+  `http_fetch`, `extract`, `fetch_tool`, `search_tool`,
+  `tests_archive_and_recovery`, `tests_search_and_extract`), and decomposed
+  `tools/router_channel_watchdog/` (10 modules: `mod`, `router_projects`,
+  `router_routing`, `router_governance`, `channel_threads`, `channel_send`,
+  `channel_outbox`, `watchdog_snapshot`, `watchdog_signals`, `watchdog_actions`).
+  Keep one canonical result settlement path and use generated `tofu_contracts`
+  events for execution, SSE and inspector projections.
 - `packages/tofu-server/` composes the public API. Public route behavior
   belongs to `packages/tofu-front-rs/host`. Verify the public entry point
   when changing a resident capability, including a named private control
@@ -41,8 +46,9 @@ remains in `docs/MODEL_REGISTRATION.md`.
 Use `Error::Unsupported` for unavailable wire representations and preserve
 `Error::Raised` for a classified upstream failure. Change the owning
 Rust contract first. Keep stable replay fixtures as executable evidence.
-`store.rs` uses the existing TofuDB protocol frames and authentication token
-derivation.
+`src/engine/storage_v2.rs` (and `src/engine/storage_v2/`) uses the existing
+`storage.v2` protocol frames and authentication token derivation via
+`tofu-storage-client`.
 
 ## Local verification
 

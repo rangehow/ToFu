@@ -8,7 +8,7 @@
 //! audit records and log lines. `cancel {"id"}` stops a running call the way
 //! an owner's Stop does. EOF on stdin disconnects every server and exits.
 
-use crate::bridge::{Bridge, Hooks};
+use crate::bridge::{Bridge, Hooks, McpRoot};
 use crate::callback::CallbackChannel;
 use crate::errors::CallError;
 use crate::relay::{call_options, RelayServer};
@@ -52,6 +52,7 @@ impl VaultResolver for MapVault {
 }
 
 struct HostHooks {
+    owner: Option<u64>,
     out: mpsc::UnboundedSender<Value>,
     settings: Arc<RwLock<Settings>>,
 }
@@ -80,6 +81,41 @@ impl Hooks for HostHooks {
             .get(server)
             .cloned()
             .unwrap_or_default()
+    }
+    fn has_progress_sink(&self) -> bool {
+        true
+    }
+    fn on_progress(&self, server: &str, progress: Value) {
+        let _ = self.out.send(json!({
+            "method": "mcp_progress",
+            "params": {
+                "owner_user_id": self.owner,
+                "server": server,
+                "progress": progress,
+            }
+        }));
+    }
+    fn on_notification(&self, server: &str, method: &str, params: Value) {
+        let _ = self.out.send(json!({
+            "method": "mcp_notification",
+            "params": {
+                "owner_user_id": self.owner,
+                "server": server,
+                "notification": method,
+                "data": params,
+            }
+        }));
+    }
+    fn on_catalog_changed(&self, server: &str, generation: u64, mut delta: Value) {
+        if let Some(obj) = delta.as_object_mut() {
+            obj.insert("owner_user_id".into(), json!(self.owner));
+            obj.entry("server").or_insert_with(|| json!(server));
+            obj.entry("generation").or_insert_with(|| json!(generation));
+        }
+        let _ = self.out.send(json!({
+            "method": "mcp_catalog_changed",
+            "params": delta,
+        }));
     }
 }
 
@@ -181,6 +217,7 @@ impl Host {
                     binding: self.binding.clone(),
                 });
                 let hooks = Arc::new(HostHooks {
+                    owner,
                     out: self.out.clone(),
                     settings: self.settings.clone(),
                 });
@@ -1066,6 +1103,77 @@ impl Host {
             m if m.starts_with("progressive.") => {
                 let bridge = self.bridge(self.owner(params)?);
                 crate::progressive::host_call(&bridge, m, params).await
+            }
+            "resources.list" => {
+                let bridge = self.bridge(self.owner(params)?);
+                let resources = bridge.list_resources(str_param(params, "server")?).await?;
+                Ok(json!({"resources": resources}))
+            }
+            "resources.read" => {
+                let bridge = self.bridge(self.owner(params)?);
+                bridge
+                    .read_resource(str_param(params, "server")?, str_param(params, "uri")?)
+                    .await
+            }
+            "resources.templates.list" => {
+                let bridge = self.bridge(self.owner(params)?);
+                let templates = bridge
+                    .list_resource_templates(str_param(params, "server")?)
+                    .await?;
+                Ok(json!({"resourceTemplates": templates}))
+            }
+            "resources.subscribe" => {
+                let bridge = self.bridge(self.owner(params)?);
+                bridge
+                    .subscribe_resource(str_param(params, "server")?, str_param(params, "uri")?)
+                    .await?;
+                Ok(json!({"subscribed": true}))
+            }
+            "resources.unsubscribe" => {
+                let bridge = self.bridge(self.owner(params)?);
+                bridge
+                    .unsubscribe_resource(str_param(params, "server")?, str_param(params, "uri")?)
+                    .await?;
+                Ok(json!({"unsubscribed": true}))
+            }
+            "prompts.list" => {
+                let bridge = self.bridge(self.owner(params)?);
+                let prompts = bridge.list_prompts(str_param(params, "server")?).await?;
+                Ok(json!({"prompts": prompts}))
+            }
+            "prompts.get" => {
+                let bridge = self.bridge(self.owner(params)?);
+                let arguments = params.get("arguments").and_then(Value::as_object).cloned();
+                bridge
+                    .get_prompt(
+                        str_param(params, "server")?,
+                        str_param(params, "name")?,
+                        arguments,
+                    )
+                    .await
+            }
+            "roots.list" => {
+                let bridge = self.bridge(self.owner(params)?);
+                Ok(json!({"roots": bridge.roots()}))
+            }
+            "roots.set" => {
+                let bridge = self.bridge(self.owner(params)?);
+                let raw_roots = params
+                    .get("roots")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| CallError::Invalid("missing array parameter roots".into()))?;
+                let mut roots = Vec::with_capacity(raw_roots.len());
+                for item in raw_roots {
+                    if let Some(uri) = item.as_str() {
+                        roots.push(McpRoot::new(uri));
+                    } else if let Ok(root) = serde_json::from_value::<McpRoot>(item.clone()) {
+                        roots.push(root);
+                    } else {
+                        return Err(CallError::Invalid("invalid MCP root entry".into()));
+                    }
+                }
+                let changed = bridge.set_roots(roots).await;
+                Ok(json!({"changed": changed, "roots": bridge.roots()}))
             }
             "catalog.settings_snapshot" => {
                 let owner = self.owner(params)?;

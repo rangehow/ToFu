@@ -205,7 +205,6 @@ pub fn failure_matches_attempts(failure: &Value, attempts: &[Value]) -> bool {
 }
 
 /// Classify typed summary error facts extracted from Python exception instances.
-#[allow(clippy::too_many_arguments)]
 pub fn classify_summary_failure_facts(
     kind: &str,
     provider_completed: bool,

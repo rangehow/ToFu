@@ -5,6 +5,7 @@
  * (features/project/workspace-rail); they read, create and delete server
  * directories and stage roots but never bind an active project. Delete this
  * retained-runtime seam when sidebar composition becomes typed. */
+import '../../styles/application/31-folder-settings.css';
 import { createButton, createDialog, createField, createIconButton, setFieldError } from '../../ui';
 import { createProjectBrowseCoordinator } from '../../core/project-browse-coordinator';
 import { createFolderBrowser } from '../../features/project/folder-browser';

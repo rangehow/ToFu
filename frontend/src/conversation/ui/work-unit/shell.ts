@@ -1,4 +1,5 @@
 /** Durable acceptance shell shared by producer receipts and explicitly accepted scene revisions. No lifecycle inference. */
+import '../../../styles/application/09-tool-project.css';
 import { escapeHtml } from '../../../html-safety';
 import { disclosureToggleHtml } from '../../presentation/disclosure-toggle';
 import type { WorkText } from './contracts';

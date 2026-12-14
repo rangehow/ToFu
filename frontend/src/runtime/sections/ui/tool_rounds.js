@@ -33,7 +33,7 @@ const _getToolDisplay = toolRoundDisplay;
  *   even if a stale `_toolRoot` field arrives. */
 function _renderToolRootPill(round, noColon) {
   if (!round || !round._toolRoot) return "";
-  const _ps = (typeof projectState !== "undefined") ? projectState : null;
+  const _ps = runtimeScope.projectState ?? null;
   const _extrasCount = (_ps && Array.isArray(_ps.extraRoots)) ? _ps.extraRoots.length : 0;
   if (_extrasCount === 0) return "";
   const _sep = noColon ? "" : ":";
@@ -1122,9 +1122,9 @@ async function _recoverTimerPolls(round) {
         triggered,
       }));
 
-      if (activeConvId) {
+      if (runtimeScope.activeConvId) {
         runtimeScope.requestAuthoritativeConversationRender?.(
-          activeConvId, { force: false, forceScroll: false },
+          runtimeScope.activeConvId, { force: false, forceScroll: false },
         );
       }
       console.info(`[Timer] Recovered ${recoveredPolls.length} polls for timer ${timerId.slice(0,12)}`);
@@ -1159,7 +1159,7 @@ const _toolGroupPorts = {
   renderLine: (round, searching) => _renderUnifiedToolLine(round, searching),
   renderSwarm: (round, allRounds, inspectorAnchorHtml) => typeof _buildSwarmPanelHTML === 'function' ? _buildSwarmPanelHTML(round, allRounds, inspectorAnchorHtml) : null,
   renderProgram: (round, batched) => programExecutionCardHtml(round, (key, _fallback, values) => t(key, values), batched, _toolGroupPorts.debugEnabled()),
-  debugEnabled: () => typeof _featureFlags !== 'undefined' && !!_featureFlags.debug_mode,
+  debugEnabled: () => !!runtimeScope._featureFlags?.debug_mode,
   taskIdForRound: (round) => typeof _riTaskIdForRound === 'function' ? _riTaskIdForRound(round) : '',
   debugLog: (message) => { if (typeof debugLog === 'function') debugLog(message, 'info'); },
 };
@@ -1496,10 +1496,10 @@ document.addEventListener("click", (event) => handleToolCardClick(
   (request, isCurrent, origin, recheck) => loadLazyFeature(
     "conversationResourceReview", () => import("../features/devices/conversation-resource-review"))
     .then((feature) => feature.openConversationResourceReview(
-      request, () => isCurrent() && (!origin || activeConvId === origin.conversation_id), origin,
-      () => isBranchModeActive() || (imageGenMode && !planMode) ? null : document.getElementById('userInput'), recheck))
+      request, () => isCurrent() && (!origin || runtimeScope.activeConvId === origin.conversation_id), origin,
+      () => isBranchModeActive() || (ImageGenerationComposerState.imageGenMode && !ImageGenerationComposerState.planMode) ? null : document.getElementById('userInput'), recheck))
     .catch(() => {}), // Lazy loading owns its recovery prompt.
-  activeConvId,
+  runtimeScope.activeConvId,
 ));
 
 /* Disclosure rows may contain a nested source/copy control, so the row cannot

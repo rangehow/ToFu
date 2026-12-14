@@ -70,86 +70,116 @@ function _nativeRegenerateInputOptions(resolved, inputEdit) {
 }
 
 /* Recovery never creates a durable browser flag. A page reload leaves the
- * ordinary settled Stop/Continue/Regenerate controls as the only continuation. */
-const _explicitFallbackRecovery = createExplicitFallbackRecovery({
-  hydrate(conversationId) {
-    return runtimeScope.ConversationTurnStore.hydrateConversation({ id: conversationId });
+ * ordinary settled Stop/Continue/Regenerate controls as the only continuation.
+ * Demand-loaded on first 429 fallback click so startup pays zero bytes. */
+let _explicitFallbackRecoveryReal = null;
+let _explicitFallbackRecoveryLoading = null;
+function _ensureExplicitFallbackRecovery() {
+  if (_explicitFallbackRecoveryReal) return Promise.resolve(_explicitFallbackRecoveryReal);
+  if (!_explicitFallbackRecoveryLoading) {
+    _explicitFallbackRecoveryLoading = loadLazyFeature(
+      'explicitFallbackRecovery',
+      () => import('../conversation/application/explicit-fallback-recovery'),
+    ).then(({ createExplicitFallbackRecovery }) => {
+      if (_explicitFallbackRecoveryReal) return _explicitFallbackRecoveryReal;
+      _explicitFallbackRecoveryReal = createExplicitFallbackRecovery({
+        hydrate(conversationId) {
+          return runtimeScope.ConversationTurnStore.hydrateConversation({ id: conversationId });
+        },
+        subscribe(conversationId, changed) {
+          const store = runtimeScope.ConversationTurnStore.ensureRuntimeStore(conversationId);
+          return store.subscribe(changed);
+        },
+        readState(conversationId) {
+          return runtimeScope.ConversationTurnStore.readRuntimeState(conversationId);
+        },
+        async prepareTarget(offer, state, signal) {
+          const conv = (typeof conversations !== 'undefined'
+            ? conversations.find(item => item?.id === offer.conversationId) : null)
+            || { id: offer.conversationId };
+          const phase = state.livePhase;
+          const turn = state.turnsById[offer.turnId];
+          const active = state.activeAttemptPhase?.attemptId
+            ? state.activeAttemptPhase.attemptId === offer.attemptId
+            : turn?.currentAttemptId === offer.attemptId;
+          if (!active || !configuredFallbackPhaseOffer(
+              phase, turn, _registeredFallbackRoute(offer.conversationId))
+              || state.commandPending[offer.turnId]
+              || turn.projectionRevision !== offer.projectionRevision
+              || turn.currentAttemptId !== offer.attemptId
+              || turn.projection?.model && turn.projection.model !== offer.currentModel) {
+            throw new Error('The 429 wait or fallback route changed; no Attempt was stopped.');
+          }
+          const previous = _captureFallbackSelectionEffects();
+          try {
+            const row = _registeredModels.find(item => item.model_id === offer.model);
+            if (!row || selectModelRoute(row) !== true
+                || config.model !== offer.model) {
+              throw new Error('The configured fallback is not an available chat route.');
+            }
+            const resolved = await _buildConvConfig(conv);
+            /* The read resolved the fallback route explicitly selected above. Do
+             * not let its conv_settings write-back silently switch it later. */
+            if (signal.aborted) throw new DOMException('Recovery superseded', 'AbortError');
+            if (resolved.disableModelFallback === true) {
+              throw new Error('This execution disables model fallback.');
+            }
+            for (const key of ['autopilot', 'activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId', '_projectDispatchAdmission']) {
+              if (resolved[key]) throw new Error('Explicit fallback is limited to ordinary main-lane chat.');
+            }
+            return { config: resolved };
+          } finally {
+            _restoreFallbackSelectionEffects(previous);
+          }
+        },
+        contextInputUpdate(turn, state) {
+          return _nativeResumeCtxOptions({ turn, state }, 'checkpoint_resume');
+        },
+        regenerateInputUpdate(turn, state) {
+          return _nativeRegenerateInputOptions({ turn, state });
+        },
+        abortAttempt(attemptId) {
+          return runtimeScope.ConversationTurnStore.abortAttempt(attemptId);
+        },
+        operateAttempt(command) {
+          return runtimeScope.ConversationTurnStore.operateConversation(
+            { id: command.conversationId }, command.turnId, command.operation, command.config, {
+              commandId: command.commandId,
+              ...(command.resumeAnchor ? { resumeAnchor: command.resumeAnchor } : {}),
+              ...(command.inputUpdate ? { inputUpdate: command.inputUpdate } : {}),
+              ...(command.expectedInputProjectionRevision !== undefined
+                ? { expectedInputProjectionRevision: command.expectedInputProjectionRevision } : {}),
+            },
+          );
+        },
+        hasAuthoritativeCommand(conversationId, commandId) {
+          return runtimeScope.ConversationTurnStore.hasAuthoritativeCommand(conversationId, commandId);
+        },
+        reportError(error) {
+          if (typeof showToast === 'function') {
+            showToast(error?.message || 'Explicit fallback recovery failed', 'error');
+          }
+        },
+        commandId: createTurnCommandId,
+      });
+      return _explicitFallbackRecoveryReal;
+    }).catch((error) => {
+      _explicitFallbackRecoveryLoading = null;
+      throw error;
+    });
+  }
+  return _explicitFallbackRecoveryLoading;
+}
+const _explicitFallbackRecovery = Object.freeze({
+  retryOffer() {
+    return _explicitFallbackRecoveryReal ? _explicitFallbackRecoveryReal.retryOffer() : null;
   },
-  subscribe(conversationId, changed) {
-    const store = runtimeScope.ConversationTurnStore.ensureRuntimeStore(conversationId);
-    return store.subscribe(changed);
+  use(offer) {
+    return _ensureExplicitFallbackRecovery().then((owner) => owner.use(offer));
   },
-  readState(conversationId) {
-    return runtimeScope.ConversationTurnStore.readRuntimeState(conversationId);
+  retry() {
+    return _explicitFallbackRecoveryReal ? _explicitFallbackRecoveryReal.retry() : Promise.resolve();
   },
-  async prepareTarget(offer, state, signal) {
-    const conv = (typeof conversations !== 'undefined'
-      ? conversations.find(item => item?.id === offer.conversationId) : null)
-      || { id: offer.conversationId };
-    const phase = state.livePhase;
-    const turn = state.turnsById[offer.turnId];
-    const active = state.activeAttemptPhase?.attemptId
-      ? state.activeAttemptPhase.attemptId === offer.attemptId
-      : turn?.currentAttemptId === offer.attemptId;
-    if (!active || !configuredFallbackPhaseOffer(
-        phase, turn, _registeredFallbackRoute(offer.conversationId))
-        || state.commandPending[offer.turnId]
-        || turn.projectionRevision !== offer.projectionRevision
-        || turn.currentAttemptId !== offer.attemptId
-        || turn.projection?.model && turn.projection.model !== offer.currentModel) {
-      throw new Error('The 429 wait or fallback route changed; no Attempt was stopped.');
-    }
-    const previous = _captureFallbackSelectionEffects();
-    try {
-      const row = _registeredModels.find(item => item.model_id === offer.model);
-      if (!row || selectModelRoute(row) !== true
-          || config.model !== offer.model) {
-        throw new Error('The configured fallback is not an available chat route.');
-      }
-      const resolved = await _buildConvConfig(conv);
-      /* The read resolved the fallback route explicitly selected above. Do
-       * not let its conv_settings write-back silently switch it later. */
-      if (signal.aborted) throw new DOMException('Recovery superseded', 'AbortError');
-      if (resolved.disableModelFallback === true) {
-        throw new Error('This execution disables model fallback.');
-      }
-      for (const key of ['autopilot', 'activeFlow', 'flowDefinition', 'flowBuiltin', 'flowId', '_projectDispatchAdmission']) {
-        if (resolved[key]) throw new Error('Explicit fallback is limited to ordinary main-lane chat.');
-      }
-      return { config: resolved };
-    } finally {
-      _restoreFallbackSelectionEffects(previous);
-    }
-  },
-  contextInputUpdate(turn, state) {
-    return _nativeResumeCtxOptions({ turn, state }, 'checkpoint_resume');
-  },
-  regenerateInputUpdate(turn, state) {
-    return _nativeRegenerateInputOptions({ turn, state });
-  },
-  abortAttempt(attemptId) {
-    return runtimeScope.ConversationTurnStore.abortAttempt(attemptId);
-  },
-  operateAttempt(command) {
-    return runtimeScope.ConversationTurnStore.operateConversation(
-      { id: command.conversationId }, command.turnId, command.operation, command.config, {
-        commandId: command.commandId,
-        ...(command.resumeAnchor ? { resumeAnchor: command.resumeAnchor } : {}),
-        ...(command.inputUpdate ? { inputUpdate: command.inputUpdate } : {}),
-        ...(command.expectedInputProjectionRevision !== undefined
-          ? { expectedInputProjectionRevision: command.expectedInputProjectionRevision } : {}),
-      },
-    );
-  },
-  hasAuthoritativeCommand(conversationId, commandId) {
-    return runtimeScope.ConversationTurnStore.hasAuthoritativeCommand(conversationId, commandId);
-  },
-  reportError(error) {
-    if (typeof showToast === 'function') {
-      showToast(error?.message || 'Explicit fallback recovery failed', 'error');
-    }
-  },
-  commandId: createTurnCommandId,
 });
 
 /* Resume operations that reopen an interrupted attempt on the same lane.
@@ -657,6 +687,9 @@ async function _createNativeBranchFromSelection(
 ) {
   if (!conv || !parentTurnId || !title?.trim()
       || typeof runtimeScope.ConversationTurnStore === 'undefined') return false;
+  const { createSelectionBranch } = await loadLazyFeature(
+    'selectionBranch', () => import('../selection-branch'),
+  );
   return createSelectionBranch({
     create: () => runtimeScope.ConversationTurnStore.createBranchLane(
       conv, parentTurnId, {
@@ -940,7 +973,7 @@ async function _mutateNativeTurnFiles(conv, turnId, operation, resumeRequest) {
   }
 }
 
-const _nativeTurnRenderers = createClassicConversationRenderers({
+const _nativeTurnRenderers = createLazyClassicConversationRenderers({
 
   configuredFallbackTarget: _registeredFallbackRoute,
   explicitFallbackRetry(conversationId, turnId) {
@@ -1195,7 +1228,11 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
       .catch(() => null);
   },
   async resumeGoalRun(runId) {
-    const { createOrchestrationTaskRequestClient } = await import('../features/orchestration/task-request');
+    const [{ createOrchestrationTaskRequestClient }, { installOrchestrationApiClient, resolveOrchestrationApiClient }] = await Promise.all([
+      import('../features/orchestration/task-request'),
+      import('../features/orchestration/api-client'),
+    ]);
+    installOrchestrationApiClient(Api);
     const result = await createOrchestrationTaskRequestClient({
       api: resolveOrchestrationApiClient(Api),
     }).resume(runId);
@@ -1262,7 +1299,10 @@ const _nativeTurnRenderers = createClassicConversationRenderers({
   },
 });
 
-const _planDecisionBar = createPlanDecisionBar({
+let _planDecisionBarImpl = null;
+let _planDecisionBarPromise = null;
+let _planDecisionActiveConvId = null;
+const _planDecisionBarOptions = {
   translate(key) {
     return typeof t === 'function' ? t(key) : '';
   },
@@ -1320,24 +1360,114 @@ const _planDecisionBar = createPlanDecisionBar({
       );
     }
   },
-});
+};
+const _planDecisionBar = {
+  activateConversation(conversationId) {
+    _planDecisionActiveConvId = conversationId || null;
+    _planDecisionBarImpl?.activateConversation(_planDecisionActiveConvId);
+  },
+  render(node, conversationId, decision) {
+    if (_planDecisionBarImpl) {
+      _planDecisionBarImpl.render(node, conversationId, decision);
+      return;
+    }
+    if (!_planDecisionBarPromise) {
+      _planDecisionBarPromise = loadLazyFeature(
+        'planDecisionBar', () => import('../conversation/ui/plan-decision-bar'),
+      ).then(({ createPlanDecisionBar }) => {
+        _planDecisionBarImpl = createPlanDecisionBar(_planDecisionBarOptions);
+        _planDecisionBarImpl.activateConversation(_planDecisionActiveConvId);
+        return _planDecisionBarImpl;
+      }).catch((error) => {
+        _planDecisionBarPromise = null;
+        throw error;
+      });
+    }
+    void _planDecisionBarPromise.then((bar) => {
+      if (node.isConnected) bar.render(node, conversationId, decision);
+    }).catch(() => {});
+  },
+};
 
-runtimeScope.PaperPreviewPresentation = createPaperPreviewChanges({
-  changed(changes) {
-    const entry = runtimeScope._paperPreviewReceipts;
-    if (typeof entry === 'function') void Promise.resolve(entry(changes)).catch((error) => {
-      console.warn('[PaperPreview] feature unavailable:', error);
+let _paperPreviewChangesImpl = null;
+let _paperPreviewChangesPromise = null;
+function _ensurePaperPreviewChanges() {
+  if (_paperPreviewChangesImpl) return Promise.resolve(_paperPreviewChangesImpl);
+  if (!_paperPreviewChangesPromise) {
+    _paperPreviewChangesPromise = loadLazyFeature(
+      'paperPreviewChanges', () => import('../features/paper/preview-changes'),
+    ).then(({ createPaperPreviewChanges }) => {
+      _paperPreviewChangesImpl = createPaperPreviewChanges({
+        changed(changes) {
+          const entry = runtimeScope._paperPreviewReceipts;
+          if (typeof entry === 'function') void Promise.resolve(entry(changes)).catch((error) => {
+            console.warn('[PaperPreview] feature unavailable:', error);
+          });
+        },
+        discover(conversationId, hint) {
+          runtimeScope._paperPreviewDiscover(conversationId, hint);
+        },
+        activated(conversationId) {
+          const entry = featureRegistry._paperPreviewActivate;
+          if (typeof entry === 'function') entry(conversationId);
+          const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
+          if (conv?.paperDocument) runtimeScope._paperPreviewDiscover(conversationId);
+        },
+      });
+      return _paperPreviewChangesImpl;
+    }).catch((error) => {
+      _paperPreviewChangesPromise = null;
+      throw error;
     });
-  },
-  discover(conversationId, hint) {
-    runtimeScope._paperPreviewDiscover(conversationId, hint);
-  },
-  activated(conversationId) {
-    const entry = featureRegistry._paperPreviewActivate;
-    if (typeof entry === 'function') entry(conversationId);
-
+  }
+  return _paperPreviewChangesPromise;
+}
+function _stateHasPaperPreviewSignal(conversationId, state) {
+  const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
+  if (conv?.paperDocument || typeof featureRegistry._paperPreviewActivate === 'function') return true;
+  const turns = state?.turnsById ? Object.values(state.turnsById) : [];
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const proj = turns[i]?.projection;
+    if (!proj) continue;
+    const files = proj.fileChanges?.files || proj.modifiedFileList;
+    if (Array.isArray(files)) {
+      for (const f of files) {
+        if (f?.source === 'overleaf' || (typeof f?.path === 'string' && /\.(?:tex|ltx|bib|cls|sty|bst)$/i.test(f.path))) {
+          return true;
+        }
+      }
+    }
+    const rounds = proj.toolRounds;
+    if (Array.isArray(rounds)) {
+      for (const r of rounds) {
+        const tn = typeof r?.toolName === 'string' ? r.toolName : '';
+        if (tn.startsWith('mcp__overleaf__') || tn.startsWith('paper_')) return true;
+      }
+    }
+  }
+  return false;
+}
+runtimeScope.PaperPreviewPresentation = Object.freeze({
+  activateConversation(conversationId) {
+    if (_paperPreviewChangesImpl) {
+      _paperPreviewChangesImpl.activateConversation(conversationId);
+      return;
+    }
+    if (!conversationId) return;
     const conv = runtimeScope.ConversationTurnStore?.findConversation?.(conversationId);
-    if (conv?.paperDocument) runtimeScope._paperPreviewDiscover(conversationId);
+    if (!conv?.paperDocument && typeof featureRegistry._paperPreviewActivate !== 'function') return;
+    void _ensurePaperPreviewChanges().then((impl) => impl.activateConversation(conversationId)).catch(() => {});
+  },
+  observe(conversationId, state, update) {
+    if (_paperPreviewChangesImpl) {
+      _paperPreviewChangesImpl.observe(conversationId, state, update);
+      return;
+    }
+    if (!_stateHasPaperPreviewSignal(conversationId, state)) return;
+    void _ensurePaperPreviewChanges().then((impl) => {
+      impl.activateConversation(activeConvId === conversationId ? conversationId : null);
+      impl.observe(conversationId, state, update);
+    }).catch(() => {});
   },
 });
 
@@ -1347,22 +1477,68 @@ runtimeScope.PlanDecisionPresentation = Object.freeze({
   },
 });
 
-const _automationTimeClient = createAutomationManagementClient();
-// Temporary retained bridge: remove with the shell migration; the typed owner
-// holds the only dialog lifetime and borrows existing conversation lifecycle.
-const _turnReviewPresentation = createTurnReviewPresentation({
-  activeConversationId: () => typeof getActiveConv === 'function' ? getActiveConv()?.id || null : null,
-  load: (convId, turnId, signal) => Api.conversations.turnReview(convId, turnId, signal),
-  save: (convId, turnId, command, signal) => Api.conversations.saveTurnReview(convId, turnId, command, signal),
-  facts: (convId, signal) => Api.conversations.workingFacts(convId, signal),
-  outputs: async (convId, signal) => {
-    const value = await Api.artifacts.forConv(convId, signal);
-    if (!Array.isArray(value?.artifacts)) throw new Error(t('turnReview.outputsError'));
-    return value.artifacts.map(item => ({ id: String(item.id), title: String(item.title || '') }));
+let _automationTimeClient = null;
+function _loadAutomationTimeClient() {
+  if (_automationTimeClient) return Promise.resolve(_automationTimeClient);
+  return import('../api/automations').then(({ createAutomationManagementClient }) => {
+    if (!_automationTimeClient) _automationTimeClient = createAutomationManagementClient();
+    return _automationTimeClient;
+  });
+}
+
+// Demand-loaded turn review dialog: startup pays zero bytes until opened.
+let _turnReviewReal = null;
+let _turnReviewLoading = null;
+let _turnReviewActiveConvId = null;
+function _ensureTurnReviewPresentation() {
+  if (_turnReviewReal) return Promise.resolve(_turnReviewReal);
+  if (!_turnReviewLoading) {
+    _turnReviewLoading = loadLazyFeature(
+      'turnReview',
+      () => import('../features/turn-review/presentation'),
+    ).then(({ createTurnReviewPresentation }) => {
+      if (_turnReviewReal) return _turnReviewReal;
+      _turnReviewReal = createTurnReviewPresentation({
+        activeConversationId: () => typeof getActiveConv === 'function' ? getActiveConv()?.id || null : null,
+        load: (convId, turnId, signal) => Api.conversations.turnReview(convId, turnId, signal),
+        save: (convId, turnId, command, signal) => Api.conversations.saveTurnReview(convId, turnId, command, signal),
+        facts: (convId, signal) => Api.conversations.workingFacts(convId, signal),
+        outputs: async (convId, signal) => {
+          const value = await Api.artifacts.forConv(convId, signal);
+          if (!Array.isArray(value?.artifacts)) throw new Error(t('turnReview.outputsError'));
+          return value.artifacts.map(item => ({ id: String(item.id), title: String(item.title || '') }));
+        },
+        openOutput: id => window.open(Api.artifacts.viewUrl(id), '_blank', 'noopener'),
+        text: (key, fallback) => { const value = t(key); return value && value !== key ? value : fallback; },
+        reportError: message => { if (typeof showToast === 'function') showToast(message, 'error'); },
+      });
+      if (_turnReviewActiveConvId) _turnReviewReal.activate(_turnReviewActiveConvId);
+      return _turnReviewReal;
+    }).catch((error) => {
+      _turnReviewLoading = null;
+      throw error;
+    });
+  }
+  return _turnReviewLoading;
+}
+const _turnReviewPresentation = Object.freeze({
+  open(convId, turnId) {
+    return _ensureTurnReviewPresentation().then((owner) => owner.open(convId, turnId));
   },
-  openOutput: id => window.open(Api.artifacts.viewUrl(id), '_blank', 'noopener'),
-  text: (key, fallback) => { const value = t(key); return value && value !== key ? value : fallback; },
-  reportError: message => { if (typeof showToast === 'function') showToast(message, 'error'); },
+  activate(convId) {
+    _turnReviewActiveConvId = convId || null;
+    _turnReviewReal?.activate(convId);
+  },
+  observe(convId, turnsById) {
+    _turnReviewReal?.observe(convId, turnsById);
+  },
+  disposeConversation(convId) {
+    _turnReviewReal?.disposeConversation(convId);
+  },
+  destroy() {
+    _turnReviewReal?.destroy();
+    _turnReviewReal = null;
+  },
 });
 if (typeof retainedCompositionLifecycle !== 'undefined') {
   retainedCompositionLifecycle.add(() => _turnReviewPresentation.destroy());
@@ -1370,7 +1546,7 @@ if (typeof retainedCompositionLifecycle !== 'undefined') {
 
 const _conversationSurfaceController = createConversationSurfaceController({
   loadTaskTimePresentations(conversationId, attemptId, signal) {
-    return _automationTimeClient.presentations(conversationId, attemptId, { signal });
+    return _loadAutomationTimeClient().then((client) => client.presentations(conversationId, attemptId, { signal }));
   },
   taskTimePresentationError(error) {
     debugLog(`[automation-time] ${error?.message || error}`);
@@ -1877,7 +2053,11 @@ runtimeScope.ConversationTurnRead = Object.freeze({
   },
 });
 
-const _backgroundActivityEvidenceChanged = createBackgroundActivityEvidenceObserver();
+const _backgroundActivityEvidenceChanged = (state, update) => (
+  runtimeScope._backgroundActivityEvidenceChangedImpl
+    ? runtimeScope._backgroundActivityEvidenceChangedImpl(state, update)
+    : false
+);
 let _lastSurfaceComp = null;
 function _bridgeComposedUpdate(conv, state, transientState, presentationState, repaint) {
   const prev = _lastSurfaceComp;

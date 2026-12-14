@@ -62,6 +62,40 @@ pub(super) fn checked_oid(value: &str) -> ProjectResult<&str> {
 }
 
 pub(super) fn direct_revision(project: &Path, reference: &str) -> ProjectResult<Option<String>> {
+    if reference.starts_with("refs/") && !reference.starts_with('-') {
+        let out = git(
+            project,
+            &[
+                "rev-parse",
+                "--quiet",
+                reference,
+                "--symbolic-full-name",
+                reference,
+            ],
+            false,
+        )?;
+        if out.code == 0 {
+            let stdout = out.stdout_str();
+            let mut lines = stdout.lines();
+            if let (Some(oid), Some(sym), None) = (lines.next(), lines.next(), lines.next()) {
+                if sym.trim() != reference {
+                    return Err(lane_err("An integration reference is symbolic"));
+                }
+                let oid = oid.trim();
+                if checked_oid(oid).is_ok() {
+                    return Ok(Some(oid.to_owned()));
+                }
+            }
+        } else {
+            let stderr = out.stderr_str();
+            if stderr.contains("dangling symref") {
+                return Err(lane_err("An integration reference is symbolic"));
+            }
+            if stderr.contains("unknown revision") {
+                return Ok(None);
+            }
+        }
+    }
     if git(project, &["symbolic-ref", "--quiet", reference], false)?.code == 0 {
         return Err(lane_err("An integration reference is symbolic"));
     }

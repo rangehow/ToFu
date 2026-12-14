@@ -177,6 +177,17 @@ fn bound_snapshot(stored: &Value, source: &Value) -> Option<Value> {
     let subject = account_fingerprint(source["account"].as_str()?);
     let mut token = validate_codex_account_snapshot(stored.as_object(), &subject).ok()?;
     token["source_binding"] = source["identity"].clone();
+    if let Some(exp) = codex_snapshot_expiry(stored, &token) {
+        token["expire"] = json!(exp);
+    }
+    if let Some(rt) = stored
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        token["refresh_token"] = json!(rt);
+    }
     Some(token)
 }
 

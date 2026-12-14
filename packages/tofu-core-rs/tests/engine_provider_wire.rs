@@ -385,6 +385,8 @@ fn adapter_retains_every_python_stream_oracle_result() {
             protocol: opts.protocol,
             model: req.model,
             max_tokens: opts.max_tokens as i64,
+            claude_tool_name_map: std::collections::HashMap::new(),
+            responses_account_hint: None,
         };
         let report = decode(
             &prepared,
@@ -569,6 +571,7 @@ fn metered_openai_stream_requires_exact_complete_wire_usage() {
             StreamingHttpBody {
                 status: 200,
                 retry_after_secs: None,
+                response_meta: Default::default(),
                 reader: Box::new(std::io::Cursor::new(body.into_bytes())),
             },
             "metered-tool",
@@ -626,6 +629,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             Ok(StreamingHttpBody {
                 status: 200,
                 retry_after_secs: None,
+                response_meta: Default::default(),
                 reader: Box::new(std::io::Cursor::new(bytes.into_bytes())),
             })
         }
@@ -655,6 +659,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
                     provider_id: String::new(),
                     credential_id: String::new(),
                     key_tail: String::new(),
+                    ..WireEndpointTarget::default()
                 }],
             )]),
             transport: ProviderFixture {
@@ -671,6 +676,7 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             sleep_fn: None,
             circuit_breaker: None,
             wire_extras: None,
+            oauth_manager: None,
         };
         let mut wallet_entries = 0;
         let port: &dyn ProviderPort = &provider;
@@ -1887,6 +1893,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
                 0 => Ok(StreamingHttpBody {
                     status: 400,
                     retry_after_secs: None,
+                response_meta: Default::default(),
                     reader: Box::new(Cursor::new(
                         br#"[{"error":{"code":400,"message":"Function calling is not enabled for models/antigravity-preview-latest","status":"INVALID_ARGUMENT"}}]"#
                             .to_vec(),
@@ -1895,6 +1902,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
                 1 => Ok(StreamingHttpBody {
                     status: 400,
                     retry_after_secs: None,
+                response_meta: Default::default(),
                     reader: Box::new(Cursor::new(
                         br#"[{"error":{"code":400,"message":"Developer instruction is not enabled for models/antigravity-preview-latest","status":"INVALID_ARGUMENT"}}]"#
                             .to_vec(),
@@ -1903,6 +1911,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
                 2 => Ok(StreamingHttpBody {
                     status: 400,
                     retry_after_secs: None,
+                response_meta: Default::default(),
                     reader: Box::new(Cursor::new(
                         br#"[{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}]"#
                             .to_vec(),
@@ -1911,6 +1920,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
                 _ => Ok(StreamingHttpBody {
                     status: 200,
                     retry_after_secs: None,
+                response_meta: Default::default(),
                     reader: Box::new(Cursor::new(
                         concat!(
                             "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
@@ -1944,6 +1954,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
     );
     let provider = ResilientStreamingProvider {
@@ -1966,6 +1977,7 @@ fn resilient_provider_retries_without_tools_and_geo_heals_on_location_block() {
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     };
     let req = ProviderRequest::new(
         "models/antigravity-preview-latest".into(),
@@ -2033,6 +2045,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 200,
             retry_after_secs: None,
+                response_meta: Default::default(),
             reader: Box::new(Cursor::new(oa_body.into_bytes())),
         },
         "trace-oa-zero",
@@ -2073,6 +2086,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 200,
             retry_after_secs: None,
+                response_meta: Default::default(),
             reader: Box::new(Cursor::new(
                 format!("{an_start}{an_text}{an_delta}{an_stop}").into_bytes(),
             )),
@@ -2101,6 +2115,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 200,
             retry_after_secs: None,
+                response_meta: Default::default(),
             reader: Box::new(Cursor::new(
                 format!("{an_start}{an_text}{an_delta}{an_stop}data: trailing\n\n").into_bytes(),
             )),
@@ -2121,6 +2136,7 @@ fn stream_decode_zero_buffers_http200_while_capturing_verified_usage_and_respons
         StreamingHttpBody {
             status: 502,
             retry_after_secs: None,
+                response_meta: Default::default(),
             reader: Box::new(Cursor::new(b"upstream bad gateway".to_vec())),
         },
         "trace-502",
@@ -2556,6 +2572,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
                 return Ok(StreamingHttpBody {
                     status: 200,
                     retry_after_secs: None,
+                response_meta: Default::default(),
                     reader: Box::new(Cursor::new(resp.into_bytes())),
                 });
             }
@@ -2570,6 +2587,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
                 return Ok(StreamingHttpBody {
                     status: 404,
                     retry_after_secs: None,
+                response_meta: Default::default(),
                     reader: Box::new(Cursor::new(
                         b"{\"error\":{\"code\":404,\"message\":\"CachedContent not found\"}}"
                             .to_vec(),
@@ -2595,6 +2613,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
             Ok(StreamingHttpBody {
                 status: 200,
                 retry_after_secs: None,
+                response_meta: Default::default(),
                 reader: Box::new(Cursor::new(sse.into_bytes())),
             })
         }
@@ -2621,6 +2640,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
             provider_id: "google".into(),
             credential_id: "cred-g".into(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
     );
     let big_system = "Repository coding rules and system architecture guide. ".repeat(220);
@@ -2649,6 +2669,7 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     };
 
     let registry = GeminiExplicitCacheRegistry::for_test();

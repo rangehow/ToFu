@@ -17,16 +17,20 @@ use tofu_oauth::cloaking::{
     build_claude_headers, build_codex_headers, resolve_codex_client_identity_from_env,
     SessionIdCache,
 };
-use tofu_oauth::jwt::codex_access_token_account_id;
+use tofu_oauth::jwt::{codex_access_token_account_id, decode_jwt_exp};
 use tofu_oauth::providers::kimi_identity_headers;
-use tofu_oauth::token_store::{read_legacy_codex_login, read_owned_codex_record, LocalCodexFiles};
+use tofu_oauth::token_store::{
+    read_legacy_codex_login, read_owned_codex_record, token_store_prepare_save, LocalCodexFiles,
+};
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
 use super::provider_routing::{
     open_secret, seal_secret, RouteResolveError, RouteResolveErrorKind, SecretKeySource,
 };
+use super::provider_wire::{HttpStreamingTransport, StreamingTransportPort};
 use super::tools::web::{http_fetch, WebToolConfig};
+use crate::wire::SealedRequest;
 
 /// Refresh tokens proactively when within 5 minutes of expiry
 /// (`packages/tofu-oauth/src/providers.rs::TOKEN_REFRESH_BUFFER_SECS`).
@@ -212,6 +216,16 @@ impl OAuthTokenRecord {
         headers
     }
 
+    /// True strictly when the access token is empty or past its actual expiry timestamp.
+    /// Used for borrowed `local_codex` tokens (owned by the local Codex CLI, which ToFu
+    /// must not proactively reject during the 300s refresh buffer while still valid).
+    pub fn is_expired(&self, now_unix_secs: f64) -> bool {
+        if self.access_token.trim().is_empty() {
+            return true;
+        }
+        self.expire_unix_secs > 0.0 && now_unix_secs >= self.expire_unix_secs
+    }
+
     pub fn needs_refresh(&self, now_unix_secs: f64) -> bool {
         if self.access_token.trim().is_empty() {
             return true;
@@ -255,7 +269,7 @@ impl OAuthTokenRecord {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Bearer")
             .to_owned();
-        let expire_unix_secs = obj
+        let mut expire_unix_secs = obj
             .get("expire")
             .or_else(|| obj.get("expires_at"))
             .and_then(|v| match v {
@@ -265,6 +279,13 @@ impl OAuthTokenRecord {
             })
             .filter(|f| f.is_finite() && *f >= 0.0)
             .unwrap_or(0.0);
+        if expire_unix_secs <= 0.0 && !access_token.is_empty() && provider == OAuthProviderKind::Codex {
+            if let Some(jwt_exp) = decode_jwt_exp(&access_token) {
+                if jwt_exp.is_finite() && jwt_exp > 0.0 {
+                    expire_unix_secs = jwt_exp;
+                }
+            }
+        }
         let client_id = obj
             .get("client_id")
             .and_then(Value::as_str)
@@ -422,27 +443,33 @@ impl OAuthRefreshTransport for RoutedOAuthRefreshTransport {
             ("Accept".to_owned(), "application/json".to_owned()),
         ];
         headers.extend_from_slice(identity_headers);
-        let mut config = self.web_config.clone();
-        if config.proxy_url.is_none() {
-            if let Ok(Value::Array(candidates)) = self.route_service.dispatch(
-                self.owner_id,
-                "network.route_candidates",
-                &json!({"url": url, "scope": "subscription"}),
-            ) {
-                if let Some(proxy_url) = candidates.into_iter().find_map(|entry| {
-                    let raw = entry.get("proxy_url").and_then(Value::as_str)?;
-                    if raw.starts_with("http://") {
-                        Some(raw.to_owned())
-                    } else {
-                        None
-                    }
-                }) {
-                    config.proxy_url = Some(proxy_url);
-                }
-            }
+        if self.web_config.proxy_url.is_none() && self.web_config.tls_config.is_none() {
+            let transport = HttpStreamingTransport::new()
+                .map_err(|err| format!("OAuth refresh transport init failed: {err:?}"))?
+                .with_route_service_scope(
+                    self.owner_id,
+                    Arc::clone(&self.route_service),
+                    "subscription",
+                );
+            let sealed = SealedRequest {
+                url: url.to_owned(),
+                headers,
+                payload: body.to_vec(),
+                tool_names: Vec::new(),
+            };
+            let mut stream = transport
+                .open_stream(&sealed, "oauth-refresh", &CancelToken::new())
+                .map_err(|err| format!("OAuth refresh request failed: {err:?}"))?;
+            let mut resp_bytes = Vec::new();
+            std::io::Read::read_to_end(&mut stream.reader, &mut resp_bytes)
+                .map_err(|err| format!("OAuth refresh response read failed: {err}"))?;
+            return Ok(OAuthHttpResponse {
+                status: stream.status,
+                body: String::from_utf8_lossy(&resp_bytes).into_owned(),
+            });
         }
         let resp = http_fetch(
-            &config,
+            &self.web_config,
             "POST",
             url,
             &headers,
@@ -662,14 +689,17 @@ impl OAuthTokenManager {
         if let Some(host_record) =
             self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now_initial)
         {
-            if !host_record.needs_refresh(now_initial) {
-                return Ok(host_record);
-            }
             if host_record.credential_source == "local_codex" {
+                if !host_record.is_expired(now_initial) {
+                    return Ok(host_record);
+                }
                 return Err(RouteResolveError::new(
                     RouteResolveErrorKind::CredentialRevoked,
                     "Shared local Codex login expired — run `codex login` or sign in again",
                 ));
+            }
+            if !host_record.needs_refresh(now_initial) {
+                return Ok(host_record);
             }
             // Service-owned host file has a refresh_token: refresh under the gate below.
         }
@@ -685,14 +715,17 @@ impl OAuthTokenManager {
         if let Some(host_record) =
             self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now)
         {
-            if !host_record.needs_refresh(now) {
-                return Ok(host_record);
-            }
             if host_record.credential_source == "local_codex" {
+                if !host_record.is_expired(now) {
+                    return Ok(host_record);
+                }
                 return Err(RouteResolveError::new(
                     RouteResolveErrorKind::CredentialRevoked,
                     "Shared local Codex login expired — run `codex login` or sign in again",
                 ));
+            }
+            if !host_record.needs_refresh(now) {
+                return Ok(host_record);
             }
             if record.refresh_token.is_empty() && !host_record.refresh_token.is_empty() {
                 record = host_record;
@@ -708,13 +741,131 @@ impl OAuthTokenManager {
             return Err(RouteResolveError::new(
                 RouteResolveErrorKind::CredentialRevoked,
                 format!(
-                    "OAuth token for {} expired and has no refresh_token",
+                    "OAuth token for {} expired and has no refresh_token — please sign in again in Settings > OAuth",
                     record.provider.as_str()
                 ),
             ));
         }
 
-        // Perform OAuth refresh exchange.
+        self.execute_refresh_locked(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &key_bytes,
+            record,
+            now,
+        )
+    }
+
+    /// Singleflight forced refresh invoked after an upstream HTTP 401 on an active OAuth
+    /// bearer token (early revocation, server-side rotation, or clock skew).
+    ///
+    /// Guarantees:
+    /// - Concurrent 401 callers on the same `(owner, tenant, secret_reference)` share one
+    ///   refresh gate; followers immediately observe the rotated token with zero extra
+    ///   upstream token-endpoint calls.
+    /// - Borrowed `local_codex` credentials re-read `~/.codex/auth.json` fresh from disk
+    ///   (succeeding if `codex` CLI already rotated it) without mutating that file.
+    /// - Terminal refresh failures (`401`/`403`/`invalid_grant`/`refresh_token_reused`)
+    ///   atomically clear the dead `refresh_token` and return `CredentialRevoked` so
+    ///   callers never loop infinitely.
+    pub fn force_refresh_access_token(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        fallback_provider: OAuthProviderKind,
+        failed_access_token: &str,
+    ) -> Result<OAuthTokenRecord, RouteResolveError> {
+        let key_bytes = self.key_source.resolve_key_bytes()?;
+        let gate = RefreshGate::for_secret(owner_user_id, tenant_id, secret_reference);
+        let _refresh = gate.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.now_secs();
+
+        let ciphertext = self
+            .store
+            .read_ciphertext(owner_user_id, tenant_id, secret_reference)?
+            .ok_or_else(|| {
+                RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialSecretMissing,
+                    format!("OAuth secret {secret_reference:?} is missing"),
+                )
+            })?;
+        let plaintext = open_secret(&ciphertext, owner_user_id, secret_reference, &key_bytes)?;
+        let mut record = parse_token_record(&plaintext, fallback_provider)?;
+
+        if let Some(host_record) =
+            self.resolve_personal_host_record(owner_user_id, tenant_id, &record, now)
+        {
+            if host_record.credential_source == "local_codex" {
+                if !host_record.access_token.is_empty()
+                    && host_record.access_token != failed_access_token
+                    && !host_record.is_expired(now)
+                {
+                    return Ok(host_record);
+                }
+                return Err(RouteResolveError::new(
+                    RouteResolveErrorKind::CredentialRevoked,
+                    "Shared local Codex token was rejected (HTTP 401) — run `codex login` or sign in again",
+                ));
+            }
+            if !host_record.access_token.is_empty()
+                && host_record.access_token != failed_access_token
+                && !host_record.is_expired(now)
+            {
+                return Ok(host_record);
+            }
+            if record.refresh_token.is_empty() && !host_record.refresh_token.is_empty() {
+                record = host_record;
+            }
+        }
+
+        // Another concurrent caller may already have refreshed this secret while we waited
+        // on the singleflight gate.
+        if !record.access_token.is_empty()
+            && !failed_access_token.is_empty()
+            && record.access_token != failed_access_token
+            && !record.is_expired(now)
+        {
+            return Ok(record);
+        }
+
+        if record.credential_source == "local_codex" {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::CredentialRevoked,
+                "Shared local Codex token was rejected (HTTP 401) — run `codex login` or sign in again",
+            ));
+        }
+
+        if record.refresh_token.is_empty() {
+            return Err(RouteResolveError::new(
+                RouteResolveErrorKind::CredentialRevoked,
+                format!(
+                    "OAuth token for {} was rejected (HTTP 401) and cannot be refreshed — please sign in again in Settings > OAuth",
+                    record.provider.as_str()
+                ),
+            ));
+        }
+
+        self.execute_refresh_locked(
+            owner_user_id,
+            tenant_id,
+            secret_reference,
+            &key_bytes,
+            record,
+            now,
+        )
+    }
+
+    fn execute_refresh_locked(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        secret_reference: &str,
+        key_bytes: &[u8],
+        mut record: OAuthTokenRecord,
+        now: f64,
+    ) -> Result<OAuthTokenRecord, RouteResolveError> {
         let (content_type, body) = build_refresh_body(&record);
         let response = self
             .transport
@@ -737,15 +888,48 @@ impl OAuthTokenManager {
             let is_terminal = response.status == 401
                 || response.status == 403
                 || TERMINAL_REFRESH_ERRORS.contains(&err_code.as_str());
+            if is_terminal {
+                // Atomically clear the invalidated refresh_token so subsequent turns
+                // fail fast with an actionable re-auth prompt instead of retrying forever.
+                record.refresh_token.clear();
+                record.expire_unix_secs = 0.0;
+                let mut invalidated = record.to_json();
+                if let Some(obj) = invalidated.as_object_mut() {
+                    obj.insert("refresh_invalidated_at".to_owned(), json!(now));
+                }
+                let iv = random_iv(now as u64, owner_user_id);
+                if let Ok(new_ciphertext) = seal_secret(
+                    &invalidated.to_string(),
+                    owner_user_id,
+                    secret_reference,
+                    key_bytes,
+                    iv,
+                    now.max(1.0) as u64,
+                ) {
+                    let _ = self.store.write_ciphertext(
+                        owner_user_id,
+                        tenant_id,
+                        secret_reference,
+                        &new_ciphertext,
+                    );
+                }
+                self.sync_personal_host_record(owner_user_id, tenant_id, &record, Some(now), now);
+            }
             let kind = if is_terminal {
                 RouteResolveErrorKind::CredentialRevoked
             } else {
                 RouteResolveErrorKind::StorageUnavailable
             };
+            let hint = if is_terminal {
+                " — please sign in again in Settings > OAuth"
+            } else {
+                ""
+            };
             return Err(RouteResolveError::new(
                 kind,
                 format!(
-                    "OAuth refresh failed (HTTP {}, error={err_code:?})",
+                    "OAuth refresh failed for {} (HTTP {}, error={err_code:?}){hint}",
+                    record.provider.as_str(),
                     response.status
                 ),
             ));
@@ -777,6 +961,18 @@ impl OAuthTokenManager {
             .filter(|&f| f.is_finite() && f > 0.0)
         {
             record.expire_unix_secs = now + expires_in;
+        } else if record.provider == OAuthProviderKind::Codex {
+            if let Some(jwt_exp) = decode_jwt_exp(&record.access_token) {
+                if jwt_exp.is_finite() && jwt_exp > 0.0 {
+                    record.expire_unix_secs = jwt_exp;
+                }
+            }
+        }
+        if record.provider == OAuthProviderKind::Codex && record.account_id.trim().is_empty() {
+            let derived = codex_access_token_account_id(&record.access_token);
+            if !derived.is_empty() {
+                record.account_id = derived;
+            }
         }
 
         // Re-seal refreshed token with strict ownership binding and write back to storage.
@@ -786,14 +982,118 @@ impl OAuthTokenManager {
             &new_plaintext,
             owner_user_id,
             secret_reference,
-            &key_bytes,
+            key_bytes,
             iv,
             now.max(1.0) as u64,
         )?;
         self.store
             .write_ciphertext(owner_user_id, tenant_id, secret_reference, &new_ciphertext)?;
+        self.sync_personal_host_record(owner_user_id, tenant_id, &record, None, now);
 
         Ok(record)
+    }
+
+    /// Best-effort atomic writeback to the personal host's `config/oauth/{provider}.json`
+    /// ONLY for service-owned files belonging to the same subject so Settings / Status /
+    /// Live Quota views stay consistent with refreshed storage tokens. Never mutates
+    /// borrowed `local_codex` / `desktop_codex` files.
+    fn sync_personal_host_record(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        record: &OAuthTokenRecord,
+        invalidated_at: Option<f64>,
+        now: f64,
+    ) {
+        if owner_user_id != 1 || !tenant_id.is_empty() {
+            return;
+        }
+        if matches!(
+            record.credential_source.as_str(),
+            "local_codex" | "desktop_codex"
+        ) {
+            return;
+        }
+        let provider_file = match record.provider {
+            OAuthProviderKind::Codex => "codex.json",
+            OAuthProviderKind::Claude => "claude.json",
+            OAuthProviderKind::Kimi => "kimi.json",
+            OAuthProviderKind::Gemini => return,
+        };
+        let Some(config_dir) = self.key_source.config_dir() else {
+            return;
+        };
+        let path = config_dir.join("oauth").join(provider_file);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(mut existing) = serde_json::from_slice::<Value>(&bytes) else {
+            return;
+        };
+        let Some(obj) = existing.as_object_mut() else {
+            return;
+        };
+        if obj
+            .get("codex_shared_reference")
+            .is_some_and(|v| !v.is_null())
+            || matches!(
+                obj.get("credential_source").and_then(Value::as_str),
+                Some("local_codex" | "desktop_codex")
+            )
+        {
+            return;
+        }
+        // Only sync when the host file matches this account (avoid overwriting the
+        // default host file when refreshing a secondary multi-account secret).
+        let existing_acct = obj
+            .get("account_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !existing_acct.is_empty()
+            && !record.account_id.trim().is_empty()
+            && existing_acct != record.account_id.trim()
+        {
+            return;
+        }
+        if let Some(ts) = invalidated_at {
+            obj.insert("refresh_token".to_owned(), json!(""));
+            obj.insert("refresh_invalidated_at".to_owned(), json!(ts));
+            obj.insert("expire".to_owned(), json!(0.0));
+        } else {
+            obj.insert("access_token".to_owned(), json!(record.access_token));
+            if !record.refresh_token.is_empty() {
+                obj.insert("refresh_token".to_owned(), json!(record.refresh_token));
+            }
+            if record.expire_unix_secs > 0.0 {
+                obj.insert("expire".to_owned(), json!(record.expire_unix_secs));
+            }
+            obj.remove("refresh_invalidated_at");
+            obj.remove("access_invalidated_at");
+        }
+        let prepared = token_store_prepare_save(Some(&existing), now);
+        let Some(payload) = prepared
+            .get("ok")
+            .and_then(Value::as_bool)
+            .filter(|&ok| ok)
+            .and_then(|_| prepared.get("payload"))
+        else {
+            return;
+        };
+        let Ok(serialized) = serde_json::to_vec_pretty(payload) else {
+            return;
+        };
+        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp_path, serialized).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            }
+            if std::fs::rename(&tmp_path, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
     }
 
     fn resolve_personal_host_record(

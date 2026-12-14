@@ -301,6 +301,7 @@ fn make_resilient(
         sleep_fn: Some(Arc::new(|_, _| true)),
         circuit_breaker: breaker,
         wire_extras: None,
+        oauth_manager: None,
     }
 }
 
@@ -468,6 +469,7 @@ fn gemini_native_streaming_thoughts_function_calls_usage_and_safety_refusal() {
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         Some(tools),
         None,
@@ -1035,6 +1037,7 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
         provider_id: String::new(),
         credential_id: String::new(),
         key_tail: String::new(),
+        ..WireEndpointTarget::default()
     };
     let primary_key = primary_target.endpoint_key();
     let secondary_target = WireEndpointTarget {
@@ -1048,6 +1051,7 @@ fn circuit_breaker_opens_routes_around_primary_and_recovers_after_cooldown() {
         provider_id: String::new(),
         credential_id: String::new(),
         key_tail: String::new(),
+        ..WireEndpointTarget::default()
     };
 
     let provider = make_resilient(

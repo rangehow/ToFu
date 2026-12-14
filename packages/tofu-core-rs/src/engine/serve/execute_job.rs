@@ -3362,6 +3362,7 @@ fn execute_conversation_attempt(
                                             sleep_fn: None,
                                             circuit_breaker: provider.circuit_breaker.clone(),
                                             wire_extras: None,
+                                            oauth_manager: provider.oauth_manager.clone(),
                                         })
                                     });
                                 let scheduled_scope = working_view.as_ref().and_then(|view| {

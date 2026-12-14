@@ -48,9 +48,10 @@ use crate::stream::{self, FeedResult, IncrementalDelta, StreamOutcome, StreamPar
 use crate::wire::{self, Protocol, SealedRequest};
 
 use super::cancel::{CancelGuard, CancelToken};
+use super::oauth::OAuthTokenManager;
 use super::ports::{ProviderPort, ProviderRequest, StreamItem};
 use super::provider_adapters::{apply_vendor_adaptations, ProviderVendor};
-use super::provider_routing::ResolvedProviderRoute;
+use super::provider_routing::{OAuthRouteContext, ResolvedProviderRoute, RouteResolveErrorKind};
 use super::types::{Message, ProviderOutcome, ReasoningBlock, ToolCall};
 
 pub struct RequestOptions<'a> {
@@ -67,6 +68,12 @@ pub struct PreparedRequest {
     pub protocol: Protocol,
     pub model: String,
     pub max_tokens: i64,
+    /// Reverse map (`cloaked_tool_name -> original_tool_name`) populated when
+    /// Claude OAuth payload cloaking renamed tools on the wire.
+    pub claude_tool_name_map: HashMap<String, String>,
+    /// Optional Responses reasoning ownership tag (`"responses"` or `"responses:<acct_fp>"`)
+    /// stamped onto captured `ReasoningBlock.provider_hint` for cross-account safety.
+    pub responses_account_hint: Option<String>,
 }
 
 /// Gemini limits the full inline video request, including Base64 and text.
@@ -319,6 +326,15 @@ pub fn prepare_with_extras(
         .messages
         .iter()
         .rposition(|message| message.cache_breakpoint);
+    let responses_account_hint = body_extras
+        .and_then(|m| m.get("_tofuResponsesAccountHint"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let omit_encrypted_reasoning = body_extras
+        .and_then(|m| m.get("_tofuOmitEncryptedReasoning"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut messages = Vec::with_capacity(request.messages.len());
     for (index, message) in request.messages.iter().enumerate() {
         let mut row = json!({"role": message.role.as_str(), "content": message.content});
@@ -371,7 +387,13 @@ pub fn prepare_with_extras(
             row["_isMeta"] = json!(true);
         }
         if !message.reasoning_blocks.is_empty() {
-            apply_reasoning_blocks(&mut row, message, options.protocol);
+            apply_reasoning_blocks(
+                &mut row,
+                message,
+                options.protocol,
+                responses_account_hint.as_deref(),
+                omit_encrypted_reasoning,
+            );
         }
         if message.cache_breakpoint && use_cache_markers {
             let marker = if Some(index) == last_breakpoint_index
@@ -434,13 +456,31 @@ pub fn prepare_with_extras(
         .shift_remove("_tofuOmitStreamOptions")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let claude_oauth_cloak = body
+        .shift_remove("_tofuClaudeOAuthCloak")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let _ = body.shift_remove("_tofuResponsesAccountHint");
+    let _ = body.shift_remove("_tofuOmitEncryptedReasoning");
     let _legacy_metered_stream_usage = body.shift_remove("_tofuMeteredStreamUsage");
+    let mut claude_tool_name_map: HashMap<String, String> = HashMap::new();
     let sealed = wire::prepare_with_payload_hook(
         body,
         options.protocol,
         &options.route,
         has_media,
         |wire_root| {
+            if options.protocol == Protocol::Anthropic && claude_oauth_cloak {
+                if let Ok((cloaked, reverse)) = tofu_oauth::cloaking::apply_claude_cloak(wire_root)
+                {
+                    *wire_root = cloaked;
+                    for (k, v) in reverse {
+                        if let Some(orig) = v.as_str() {
+                            claude_tool_name_map.insert(k, orig.to_owned());
+                        }
+                    }
+                }
+            }
             if options.protocol == Protocol::Anthropic {
                 cap_anthropic_cache_controls(wire_root, 4);
             }
@@ -464,14 +504,24 @@ pub fn prepare_with_extras(
         protocol: options.protocol,
         model: request.model.clone(),
         max_tokens,
+        claude_tool_name_map,
+        responses_account_hint,
     })
 }
 
 /// Renders structured reasoning state into the provider's own message fields.
 /// Anthropic receives native `thinking` / `redacted_thinking` blocks so a
 /// continuation after a tool call keeps its signature; Gemini attaches the
-/// thought signature to the first tool call it belongs to.
-fn apply_reasoning_blocks(message: &mut Value, source: &Message, protocol: Protocol) {
+/// thought signature to the first tool call it belongs to; OpenAI Responses
+/// receives `reasoning` items carrying `encrypted_content` strictly scoped to
+/// the same account so multi-account failover never leaks foreign encrypted state.
+fn apply_reasoning_blocks(
+    message: &mut Value,
+    source: &Message,
+    protocol: Protocol,
+    responses_account_hint: Option<&str>,
+    omit_encrypted_reasoning: bool,
+) {
     let signed_gemini = source
         .reasoning_blocks
         .iter()
@@ -500,6 +550,45 @@ fn apply_reasoning_blocks(message: &mut Value, source: &Message, protocol: Proto
             }
             if !blocks.is_empty() {
                 message["content"] = Value::Array(blocks);
+            }
+        }
+        Protocol::Responses => {
+            if omit_encrypted_reasoning {
+                return;
+            }
+            let mut items = Vec::new();
+            for block in &source.reasoning_blocks {
+                let Some(encrypted) = block.redacted_data.as_deref().filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                // Enforce cross-account encrypted_content isolation: only replay
+                // blobs created by Responses on the same account (or legacy untagged
+                // `"responses"` blocks).
+                let compatible = match (block.provider_hint.as_deref(), responses_account_hint) {
+                    (None, _) | (Some("responses"), _) => true,
+                    (Some(hint), Some(target_hint)) if hint == target_hint => true,
+                    (Some(hint), None) if hint.starts_with("responses") => true,
+                    _ => false,
+                };
+                if !compatible {
+                    continue;
+                }
+                let mut item = serde_json::Map::new();
+                item.insert("type".to_owned(), json!("reasoning"));
+                if let Some(id) = block.signature.as_deref().filter(|s| !s.is_empty()) {
+                    item.insert("id".to_owned(), json!(id));
+                }
+                let summary = match block.text.as_deref().filter(|s| !s.is_empty()) {
+                    Some(text) => json!([{"type": "summary_text", "text": text}]),
+                    None => json!([]),
+                };
+                item.insert("summary".to_owned(), summary);
+                item.insert("encrypted_content".to_owned(), json!(encrypted));
+                items.push(Value::Object(item));
+            }
+            if !items.is_empty() {
+                message["_responses_reasoning_items"] = Value::Array(items);
             }
         }
         Protocol::Gemini => {
@@ -750,8 +839,60 @@ pub struct ProviderReport {
 }
 
 /// Rebuild the structured thinking state the stream parser recorded on the
-/// finished message. Anthropic's `thinking_signature` is protocol state: a
-/// tool continuation that loses it is rejected with HTTP 400.
+/// finished message (Anthropic `thinking_signature`, Responses `encrypted_content`).
+fn reasoning_from_finished(
+    done: &stream::Finished,
+    responses_account_hint: Option<&str>,
+) -> Vec<ReasoningBlock> {
+    if !done.responses_reasoning_items.is_empty() {
+        let hint = responses_account_hint
+            .filter(|s| !s.is_empty())
+            .unwrap_or("responses")
+            .to_owned();
+        let mut blocks = Vec::with_capacity(done.responses_reasoning_items.len());
+        for item in &done.responses_reasoning_items {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let encrypted = obj
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let Some(redacted_data) = encrypted else {
+                continue;
+            };
+            let signature = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let summary_text = obj
+                .get("summary")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .filter(|s| !s.is_empty());
+            blocks.push(ReasoningBlock {
+                text: summary_text,
+                signature,
+                redacted_data: Some(redacted_data),
+                provider_hint: Some(hint.clone()),
+            });
+        }
+        if !blocks.is_empty() {
+            return blocks;
+        }
+    }
+    reasoning_from_finished_message(&done.message)
+}
+
 fn reasoning_from_finished_message(
     message: &serde_json::Map<String, Value>,
 ) -> Vec<ReasoningBlock> {
@@ -796,6 +937,8 @@ fn map_parsed_outcome(
     parsed: &canonical::Result<StreamOutcome>,
     partial_text: String,
     allow_thinking_projection: bool,
+    claude_tool_name_map: &HashMap<String, String>,
+    responses_account_hint: Option<&str>,
 ) -> ProviderOutcome {
     match parsed {
         Err(error) => ProviderOutcome::Internal {
@@ -855,13 +998,21 @@ fn map_parsed_outcome(
             let tool_calls = calls
                 .into_iter()
                 .flatten()
-                .map(|call| ToolCall {
-                    id: call["id"].as_str().unwrap_or("").to_owned(),
-                    name: call["function"]["name"].as_str().unwrap_or("").to_owned(),
-                    arguments: call["function"]["arguments"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_owned(),
+                .map(|call| {
+                    let wire_name = call["function"]["name"].as_str().unwrap_or("");
+                    let name = claude_tool_name_map
+                        .get(wire_name)
+                        .map(String::as_str)
+                        .unwrap_or(wire_name)
+                        .to_owned();
+                    ToolCall {
+                        id: call["id"].as_str().unwrap_or("").to_owned(),
+                        name,
+                        arguments: call["function"]["arguments"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned(),
+                    }
                 })
                 .collect();
             // Buffered `decode` rejects provider-private reasoning metadata because
@@ -896,7 +1047,7 @@ fn map_parsed_outcome(
                     tool_calls,
                     finish_reason: done.finish_reason().to_owned(),
                     usage: Value::Object(done.usage.clone()),
-                    reasoning_blocks: reasoning_from_finished_message(&done.message),
+                    reasoning_blocks: reasoning_from_finished(done, responses_account_hint),
                 }
             }
         }
@@ -947,6 +1098,8 @@ pub fn decode(
                 parsed.as_ref().expect("200 response parsed"),
                 partial_text,
                 false,
+                &request.claude_tool_name_map,
+                request.responses_account_hint.as_deref(),
             ),
         },
     };
@@ -1049,13 +1202,501 @@ impl<T: TransportPort> ProviderPort for WireProvider<'_, T> {
 
 // ── Incremental HTTP/1.1 streaming transport and provider ────────────────────
 
+/// One observed upstream rate-limit / quota window (e.g. Codex 5h/7d, Claude 5h/7d).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpstreamQuotaWindow {
+    pub window_minutes: Option<u64>,
+    pub used_percent: f64,
+    pub reset_at_ms: Option<u64>,
+}
+
+/// Real upstream quota window telemetry parsed directly from provider response headers
+/// (`x-codex-*`, `anthropic-ratelimit-*`, `x-ratelimit-*`). Zero client heuristics.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpstreamQuotaSnapshot {
+    /// Highest observed window utilization percentage (`0.0..=100.0`).
+    pub max_used_percent: Option<f64>,
+    /// Exact protocol reset timestamp (unix ms) when upstream explicitly reports
+    /// an exhausted window (`used_percent >= 100.0` or `remaining == 0`).
+    pub exhausted_reset_at_ms: Option<u64>,
+    /// True when upstream explicitly signals credits/unlimited bypass.
+    pub has_credits_override: bool,
+    /// Primary rolling window (e.g. 5h = 300 min) when reported.
+    pub primary: Option<UpstreamQuotaWindow>,
+    /// Secondary rolling window (e.g. 7d = 10080 min) when reported.
+    pub secondary: Option<UpstreamQuotaWindow>,
+}
+
+/// Exact protocol metadata captured from upstream HTTP/1.1 or HTTP/2 response headers.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpstreamResponseMeta {
+    /// Exact unix ms timestamp parsed from `Retry-After` (seconds, float seconds, or
+    /// RFC-9110 IMF-fixdate) or rate-limit reset headers.
+    pub retry_after_at_ms: Option<u64>,
+    /// Latest `x-codex-turn-state` header echoed by ChatGPT Codex backend for stateful
+    /// prompt-cache routing affinity.
+    pub codex_turn_state: Option<String>,
+    /// Real upstream quota telemetry when reported in response headers.
+    pub quota: Option<UpstreamQuotaSnapshot>,
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parse RFC-9110 IMF-fixdate (e.g. `"Wed, 21 Oct 2026 07:28:00 GMT"`) into unix ms.
+fn parse_http_date_unix_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()?.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("gmt") && !tz.eq_ignore_ascii_case("utc") {
+        return None;
+    }
+    let mut tparts = hms.split(':');
+    let hour: u32 = tparts.next()?.parse().ok()?;
+    let minute: u32 = tparts.next()?.parse().ok()?;
+    let second: u32 = tparts.next()?.parse().ok()?;
+    if day == 0 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    if secs < 0 {
+        return None;
+    }
+    (secs as u64).checked_mul(1000)
+}
+
+/// Parse a Go/OpenAI/Google duration string (`"1h2m3s"`, `"34s"`, `"1.5s"`, `"500ms"`)
+/// into milliseconds.
+fn parse_protocol_duration_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = s.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some((secs * 1000.0).ceil() as u64);
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut total_ms: f64 = 0.0;
+    let mut matched_any = false;
+    while idx < bytes.len() {
+        let start_num = idx;
+        while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+            idx += 1;
+        }
+        if idx == start_num {
+            return None;
+        }
+        let val: f64 = s[start_num..idx].parse().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let start_unit = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let unit = &s[start_unit..idx];
+        let mult_ms = match unit {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => return None,
+        };
+        total_ms += val * mult_ms;
+        matched_any = true;
+    }
+    if matched_any && total_ms.is_finite() {
+        Some(total_ms.ceil() as u64)
+    } else {
+        None
+    }
+}
+
+/// Parse an exact reset timestamp header value (RFC 3339, unix seconds/ms, or relative duration)
+/// into absolute unix milliseconds.
+fn parse_reset_timestamp_ms(raw: &str, now_ms: u64) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(sys) = parse_rfc3339_system_time(s) {
+        return sys
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64);
+    }
+    if let Some(http_ms) = parse_http_date_unix_ms(s) {
+        return Some(http_ms);
+    }
+    if let Ok(num) = s.parse::<f64>() {
+        if !num.is_finite() || num <= 0.0 {
+            return None;
+        }
+        // Distinguish absolute unix timestamp (seconds >= 1e9 or ms >= 1e12) from relative seconds.
+        if num >= 1_000_000_000_000.0 {
+            return Some(num.ceil() as u64);
+        }
+        if num >= 1_000_000_000.0 {
+            return Some((num * 1000.0).ceil() as u64);
+        }
+        return Some(now_ms.saturating_add((num * 1000.0).ceil() as u64));
+    }
+    parse_protocol_duration_ms(s).map(|delta| now_ms.saturating_add(delta))
+}
+
+/// Parse `Retry-After` (integer/float seconds or RFC-9110 HTTP-date) into
+/// `(retry_after_secs, exact_retry_after_at_ms)`.
+pub fn parse_retry_after_header(raw: &str, now_ms: u64) -> (Option<u64>, Option<u64>) {
+    let s = raw.trim();
+    if s.is_empty() {
+        return (None, None);
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return (
+            Some(secs),
+            Some(now_ms.saturating_add(secs.saturating_mul(1000))),
+        );
+    }
+    if let Ok(secs_f) = s.parse::<f64>() {
+        if secs_f.is_finite() && secs_f >= 0.0 {
+            let delta_ms = (secs_f * 1000.0).ceil() as u64;
+            let secs = delta_ms.div_ceil(1000);
+            return (Some(secs), Some(now_ms.saturating_add(delta_ms)));
+        }
+    }
+    if let Some(target_ms) = parse_http_date_unix_ms(s) {
+        let delta_ms = target_ms.saturating_sub(now_ms);
+        let secs = delta_ms.div_ceil(1000);
+        return (Some(secs), Some(target_ms));
+    }
+    (None, None)
+}
+
+/// Parse unified upstream response metadata (Codex, Anthropic, OpenAI/standard headers)
+/// from any `(header_name, header_value)` iterator.
+pub fn parse_upstream_response_meta<'a, I>(
+    headers: I,
+    now_ms: u64,
+) -> (Option<u64>, UpstreamResponseMeta)
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut retry_after_secs: Option<u64> = None;
+    let mut meta = UpstreamResponseMeta::default();
+
+    let mut codex_primary_used: Option<f64> = None;
+    let mut codex_primary_window_mins: Option<u64> = None;
+    let mut codex_primary_reset_ms: Option<u64> = None;
+    let mut codex_secondary_used: Option<f64> = None;
+    let mut codex_secondary_window_mins: Option<u64> = None;
+    let mut codex_secondary_reset_ms: Option<u64> = None;
+    let mut has_credits_override = false;
+
+    let mut anthropic_5h_util: Option<f64> = None;
+    let mut anthropic_5h_reset_ms: Option<u64> = None;
+    let mut anthropic_7d_util: Option<f64> = None;
+    let mut anthropic_7d_reset_ms: Option<u64> = None;
+    let mut req_remaining: Option<u64> = None;
+    let mut req_reset_ms: Option<u64> = None;
+    let mut tok_remaining: Option<u64> = None;
+    let mut tok_reset_ms: Option<u64> = None;
+
+    let parse_pct = |v: &str| -> Option<f64> {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+    };
+    let parse_bool = |v: &str| -> bool {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    };
+
+    for (raw_name, raw_val) in headers {
+        let name = raw_name.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match name.as_str() {
+            "retry-after" => {
+                let (secs, at_ms) = parse_retry_after_header(val, now_ms);
+                if secs.is_some() {
+                    retry_after_secs = secs;
+                }
+                if let Some(ms) = at_ms {
+                    meta.retry_after_at_ms = Some(meta.retry_after_at_ms.map_or(ms, |p| p.max(ms)));
+                }
+            }
+            "x-codex-turn-state" => {
+                meta.codex_turn_state = Some(val.to_owned());
+            }
+            "x-codex-primary-used-percent" => {
+                codex_primary_used = parse_pct(val);
+            }
+            "x-codex-primary-window-minutes" => {
+                codex_primary_window_mins = val.parse::<u64>().ok().filter(|&m| m > 0);
+            }
+            "x-codex-primary-reset-after-seconds" => {
+                if let Some(secs) = parse_pct(val) {
+                    codex_primary_reset_ms =
+                        Some(now_ms.saturating_add((secs * 1000.0).ceil() as u64));
+                }
+            }
+            "x-codex-primary-reset-at" => {
+                if let Some(ms) = parse_reset_timestamp_ms(val, now_ms) {
+                    codex_primary_reset_ms = Some(ms);
+                }
+            }
+            "x-codex-secondary-used-percent" => {
+                codex_secondary_used = parse_pct(val);
+            }
+            "x-codex-secondary-window-minutes" => {
+                codex_secondary_window_mins = val.parse::<u64>().ok().filter(|&m| m > 0);
+            }
+            "x-codex-secondary-reset-after-seconds" => {
+                if let Some(secs) = parse_pct(val) {
+                    codex_secondary_reset_ms =
+                        Some(now_ms.saturating_add((secs * 1000.0).ceil() as u64));
+                }
+            }
+            "x-codex-secondary-reset-at" => {
+                if let Some(ms) = parse_reset_timestamp_ms(val, now_ms) {
+                    codex_secondary_reset_ms = Some(ms);
+                }
+            }
+            "x-codex-credits-unlimited" | "x-codex-credits-has-credits" => {
+                if parse_bool(val) {
+                    has_credits_override = true;
+                }
+            }
+            "anthropic-ratelimit-unified-5h-utilization" => {
+                if let Some(u) = parse_pct(val) {
+                    anthropic_5h_util = Some(if u <= 1.0 { u * 100.0 } else { u });
+                }
+            }
+            "anthropic-ratelimit-unified-5h-reset" => {
+                anthropic_5h_reset_ms = parse_reset_timestamp_ms(val, now_ms);
+            }
+            "anthropic-ratelimit-unified-7d-utilization" => {
+                if let Some(u) = parse_pct(val) {
+                    anthropic_7d_util = Some(if u <= 1.0 { u * 100.0 } else { u });
+                }
+            }
+            "anthropic-ratelimit-unified-7d-reset" => {
+                anthropic_7d_reset_ms = parse_reset_timestamp_ms(val, now_ms);
+            }
+            "anthropic-ratelimit-requests-remaining" | "x-ratelimit-remaining-requests" => {
+                req_remaining = val.parse::<u64>().ok();
+            }
+            "anthropic-ratelimit-requests-reset" | "x-ratelimit-reset-requests" | "ratelimit-reset" => {
+                if let Some(ms) = parse_reset_timestamp_ms(val, now_ms) {
+                    req_reset_ms = Some(req_reset_ms.map_or(ms, |p| p.max(ms)));
+                }
+            }
+            "anthropic-ratelimit-tokens-remaining"
+            | "anthropic-ratelimit-input-tokens-remaining"
+            | "anthropic-ratelimit-output-tokens-remaining"
+            | "x-ratelimit-remaining-tokens" => {
+                if let Ok(rem) = val.parse::<u64>() {
+                    tok_remaining = Some(tok_remaining.map_or(rem, |p| p.min(rem)));
+                }
+            }
+            "anthropic-ratelimit-tokens-reset"
+            | "anthropic-ratelimit-input-tokens-reset"
+            | "anthropic-ratelimit-output-tokens-reset"
+            | "x-ratelimit-reset-tokens" => {
+                if let Some(ms) = parse_reset_timestamp_ms(val, now_ms) {
+                    tok_reset_ms = Some(tok_reset_ms.map_or(ms, |p| p.max(ms)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut max_used: Option<f64> = None;
+    let mut exhausted_reset: Option<u64> = None;
+    for (used_opt, reset_opt) in [
+        (codex_primary_used, codex_primary_reset_ms),
+        (codex_secondary_used, codex_secondary_reset_ms),
+        (anthropic_5h_util, anthropic_5h_reset_ms),
+        (anthropic_7d_util, anthropic_7d_reset_ms),
+    ] {
+        if let Some(used) = used_opt {
+            max_used = Some(max_used.map_or(used, |prev| prev.max(used)));
+            if used >= 100.0 {
+                if let Some(reset_ms) = reset_opt {
+                    exhausted_reset = Some(exhausted_reset.map_or(reset_ms, |p| p.max(reset_ms)));
+                }
+            }
+        }
+    }
+    if req_remaining == Some(0) {
+        if let Some(reset_ms) = req_reset_ms {
+            exhausted_reset = Some(exhausted_reset.map_or(reset_ms, |p| p.max(reset_ms)));
+        }
+    }
+    if tok_remaining == Some(0) {
+        if let Some(reset_ms) = tok_reset_ms {
+            exhausted_reset = Some(exhausted_reset.map_or(reset_ms, |p| p.max(reset_ms)));
+        }
+    }
+
+    let primary_window = codex_primary_used
+        .map(|used| UpstreamQuotaWindow {
+            window_minutes: codex_primary_window_mins.or(Some(300)),
+            used_percent: used,
+            reset_at_ms: codex_primary_reset_ms,
+        })
+        .or_else(|| {
+            anthropic_5h_util.map(|used| UpstreamQuotaWindow {
+                window_minutes: Some(300),
+                used_percent: used,
+                reset_at_ms: anthropic_5h_reset_ms,
+            })
+        });
+    let secondary_window = codex_secondary_used
+        .map(|used| UpstreamQuotaWindow {
+            window_minutes: codex_secondary_window_mins.or(Some(10_080)),
+            used_percent: used,
+            reset_at_ms: codex_secondary_reset_ms,
+        })
+        .or_else(|| {
+            anthropic_7d_util.map(|used| UpstreamQuotaWindow {
+                window_minutes: Some(10_080),
+                used_percent: used,
+                reset_at_ms: anthropic_7d_reset_ms,
+            })
+        });
+
+    if max_used.is_some()
+        || exhausted_reset.is_some()
+        || has_credits_override
+        || primary_window.is_some()
+        || secondary_window.is_some()
+    {
+        meta.quota = Some(UpstreamQuotaSnapshot {
+            max_used_percent: max_used,
+            exhausted_reset_at_ms: exhausted_reset,
+            has_credits_override,
+            primary: primary_window,
+            secondary: secondary_window,
+        });
+    }
+
+    (retry_after_secs, meta)
+}
+
+/// Extract an exact protocol reset timestamp (unix ms) from a 429 JSON error body
+/// across Codex/OpenAI (`resets_at`, `resets_in_seconds`), Anthropic, and Gemini
+/// (`error.details[].retryDelay`). Returns `None` when no exact protocol timestamp exists.
+pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> {
+    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
+    let mut best: Option<u64> = None;
+    let mut observe = |candidate: Option<u64>| {
+        if let Some(ms) = candidate {
+            if ms > now_ms {
+                best = Some(best.map_or(ms, |p| p.max(ms)));
+            }
+        }
+    };
+    let check_obj = |obj: &serde_json::Map<String, Value>, observe: &mut dyn FnMut(Option<u64>)| {
+        for key in ["resets_at", "reset_at", "retry_at"] {
+            if let Some(val) = obj.get(key) {
+                let ts = match val {
+                    Value::Number(n) => n.as_f64().and_then(|f| {
+                        if !f.is_finite() || f <= 0.0 {
+                            None
+                        } else if f >= 1_000_000_000_000.0 {
+                            Some(f.ceil() as u64)
+                        } else if f >= 1_000_000_000.0 {
+                            Some((f * 1000.0).ceil() as u64)
+                        } else {
+                            Some(now_ms.saturating_add((f * 1000.0).ceil() as u64))
+                        }
+                    }),
+                    Value::String(s) => parse_reset_timestamp_ms(s, now_ms),
+                    _ => None,
+                };
+                observe(ts);
+            }
+        }
+        for key in ["resets_in_seconds", "retry_after", "retry_after_seconds"] {
+            if let Some(val) = obj.get(key) {
+                let ts = match val {
+                    Value::Number(n) => n
+                        .as_f64()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .map(|f| now_ms.saturating_add((f * 1000.0).ceil() as u64)),
+                    Value::String(s) => parse_protocol_duration_ms(s)
+                        .map(|delta| now_ms.saturating_add(delta)),
+                    _ => None,
+                };
+                observe(ts);
+            }
+        }
+        if let Some(details) = obj.get("details").and_then(Value::as_array) {
+            for detail in details {
+                if let Some(delay) = detail
+                    .get("retryDelay")
+                    .or_else(|| detail.get("retry_delay"))
+                    .and_then(Value::as_str)
+                {
+                    observe(
+                        parse_protocol_duration_ms(delay)
+                            .map(|delta| now_ms.saturating_add(delta)),
+                    );
+                }
+            }
+        }
+    };
+
+    if let Some(root) = parsed.as_object() {
+        check_obj(root, &mut observe);
+        if let Some(err) = root.get("error").and_then(Value::as_object) {
+            check_obj(err, &mut observe);
+        }
+    }
+    best
+}
+
 /// Parsed HTTP/1.1 response status and framing metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Http1ResponseHead {
     pub status: u16,
     pub chunked: bool,
     pub content_length: Option<u64>,
     pub retry_after_secs: Option<u64>,
+    pub response_meta: UpstreamResponseMeta,
 }
 
 /// Read an HTTP/1.1 response status line and headers (skipping any `100 Continue`
@@ -1097,9 +1738,9 @@ fn read_http1_head_with_connection<R: BufRead>(
             })?;
         let mut chunked = false;
         let mut content_length: Option<u64> = None;
-        let mut retry_after_secs: Option<u64> = None;
         let mut saw_close = false;
         let mut saw_keep_alive = false;
+        let mut captured_headers: Vec<(String, String)> = Vec::new();
         loop {
             let mut line = String::new();
             let n = reader.read_line(&mut line)?;
@@ -1139,10 +1780,6 @@ fn read_http1_head_with_connection<R: BufRead>(
                         }
                     }
                     content_length = Some(parsed);
-                } else if name.eq_ignore_ascii_case("retry-after") {
-                    if let Ok(secs) = value.parse::<u64>() {
-                        retry_after_secs = Some(secs);
-                    }
                 } else if name.eq_ignore_ascii_case("connection")
                     || name.eq_ignore_ascii_case("proxy-connection")
                 {
@@ -1154,12 +1791,26 @@ fn read_http1_head_with_connection<R: BufRead>(
                             saw_keep_alive = true;
                         }
                     }
+                } else if name.eq_ignore_ascii_case("retry-after")
+                    || name.len() >= 8
+                        && (name[..8].eq_ignore_ascii_case("x-codex-")
+                            || name[..8].eq_ignore_ascii_case("x-rateli")
+                            || name[..8].eq_ignore_ascii_case("ratelimi")
+                            || name[..8].eq_ignore_ascii_case("anthropi"))
+                {
+                    captured_headers.push((name.to_owned(), value.to_owned()));
                 }
             }
         }
         if status == 100 {
             continue;
         }
+        let (retry_after_secs, response_meta) = parse_upstream_response_meta(
+            captured_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            current_unix_ms(),
+        );
         let connection_close = saw_close || (is_http10 && !saw_keep_alive);
         return Ok((
             Http1ResponseHead {
@@ -1167,6 +1818,7 @@ fn read_http1_head_with_connection<R: BufRead>(
                 chunked,
                 content_length: if chunked { None } else { content_length },
                 retry_after_secs,
+                response_meta,
             },
             connection_close,
         ));
@@ -1343,6 +1995,7 @@ impl<R: BufRead> Read for Http1BodyReader<R> {
 pub struct StreamingHttpBody {
     pub status: u16,
     pub retry_after_secs: Option<u64>,
+    pub response_meta: UpstreamResponseMeta,
     pub reader: Box<dyn Read + Send>,
 }
 
@@ -1518,6 +2171,7 @@ fn write_and_open_http1_stream<S: Read + Write + Send + 'static>(
     Ok(StreamingHttpBody {
         status: head.status,
         retry_after_secs: head.retry_after_secs,
+        response_meta: head.response_meta,
         reader: Box::new(GuardedReader {
             inner: body_reader,
             _guard: guard,
@@ -2301,6 +2955,7 @@ pub fn build_engine_route_service_with_env(
 struct EngineRouteBinding {
     owner_id: u64,
     service: Arc<OutboundRouteService>,
+    scope: Option<&'static str>,
 }
 
 const KEEP_ALIVE_IDLE_TTL: Duration = Duration::from_secs(45);
@@ -2911,11 +3566,13 @@ fn send_on_h2(
             }
         };
         let status = response.status().as_u16();
-        let retry_after_secs = response
-            .headers()
-            .get(http::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let (retry_after_secs, response_meta) = parse_upstream_response_meta(
+            response
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|vs| (k.as_str(), vs))),
+            current_unix_ms(),
+        );
         let mut recv_stream = response.into_body();
         let (pull_tx, mut pull_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<io::Result<Bytes>>();
@@ -2954,22 +3611,25 @@ fn send_on_h2(
                 }
             }
         });
-        let _ = head_tx.send(Ok((status, retry_after_secs, pull_tx, chunk_rx)));
+        let _ = head_tx.send(Ok((status, retry_after_secs, response_meta, pull_tx, chunk_rx)));
     });
 
     match head_rx.recv() {
-        Ok(Ok((status, retry_after_secs, pull_tx, chunk_rx))) => Ok(StreamingHttpBody {
-            status,
-            retry_after_secs,
-            reader: Box::new(H2BodyReader {
-                pull_tx: Some(pull_tx),
-                chunk_rx,
-                current: Bytes::new(),
-                eof: false,
-                cancel: cancel_clone,
-                _cancel_guard: cancel_guard,
-            }),
-        }),
+        Ok(Ok((status, retry_after_secs, response_meta, pull_tx, chunk_rx))) => {
+            Ok(StreamingHttpBody {
+                status,
+                retry_after_secs,
+                response_meta,
+                reader: Box::new(H2BodyReader {
+                    pull_tx: Some(pull_tx),
+                    chunk_rx,
+                    current: Bytes::new(),
+                    eof: false,
+                    cancel: cancel_clone,
+                    _cancel_guard: cancel_guard,
+                }),
+            })
+        }
         Ok(Err(err)) => Err(err),
         Err(_) => Err(if cancel.is_cancelled() {
             H2SendError::Cancelled
@@ -3077,7 +3737,27 @@ impl HttpStreamingTransport {
     /// Attach the shared outbound network route authority (`docs/NETWORK.md`)
     /// so external requests automatically use admitted proxy/direct routes.
     pub fn with_route_service(mut self, owner_id: u64, service: Arc<OutboundRouteService>) -> Self {
-        self.route_service = Some(EngineRouteBinding { owner_id, service });
+        self.route_service = Some(EngineRouteBinding {
+            owner_id,
+            service,
+            scope: None,
+        });
+        self
+    }
+
+    /// Attach the shared outbound network route authority with an explicit
+    /// policy scope (e.g. `"subscription"` for OAuth token exchanges).
+    pub fn with_route_service_scope(
+        mut self,
+        owner_id: u64,
+        service: Arc<OutboundRouteService>,
+        scope: &'static str,
+    ) -> Self {
+        self.route_service = Some(EngineRouteBinding {
+            owner_id,
+            service,
+            scope: Some(scope),
+        });
         self
     }
 
@@ -3326,6 +4006,7 @@ impl HttpStreamingTransport {
         Ok(StreamingHttpBody {
             status: head.status,
             retry_after_secs: head.retry_after_secs,
+            response_meta: head.response_meta,
             reader: Box::new(PooledBodyReader {
                 inner: Some(body_reader),
                 _guard: guard,
@@ -3613,10 +4294,15 @@ impl StreamingTransportPort for HttpStreamingTransport {
             return self.open_stream_with_proxy(&target, request, trace_id, cancel, None);
         };
 
+        let mut route_params = serde_json::Map::new();
+        route_params.insert("url".to_owned(), json!(request.url));
+        if let Some(scope) = binding.scope {
+            route_params.insert("scope".to_owned(), json!(scope));
+        }
         let candidates = match binding.service.dispatch(
             binding.owner_id,
             "network.route_candidates",
-            &json!({"url": request.url}),
+            &Value::Object(route_params),
         ) {
             Ok(Value::Array(items)) => items,
             Ok(_) => Vec::new(),
@@ -3687,10 +4373,149 @@ impl StreamingTransportPort for HttpStreamingTransport {
             };
             let started = Instant::now();
 
+            // 0. Prefer multiplexed HTTP/2 over ALPN on admitted HTTPS routes (direct
+            //    or proxied) before falling back to HTTP/1.1 keep-alive.
+            let mut fallback_tls_stream: Option<PooledTransportStream> = None;
+            let mut route_failed_advance = false;
+            if target.scheme == HttpScheme::Https
+                && self.tls.alpn_protocols.iter().any(|p| p == b"h2")
+            {
+                for _attempt in 0..2 {
+                    match self.h2_pool.acquire_or_claim_dial(&pool_key, cancel)? {
+                        H2Acquire::Http1Only => break,
+                        H2Acquire::Ready { conn_id, send } => {
+                            match send_on_h2(send, &target, request, trace_id, cancel) {
+                                Ok(body) => {
+                                    Self::report_route(
+                                        binding,
+                                        report_token,
+                                        true,
+                                        Some(started.elapsed().as_secs_f64() * 1000.0),
+                                        None,
+                                    );
+                                    return Ok(body);
+                                }
+                                Err(H2SendError::StaleBeforeSend(_)) => {
+                                    self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                    continue;
+                                }
+                                Err(H2SendError::Cancelled) => {
+                                    return Err(TransportFailure::Cancelled);
+                                }
+                                Err(H2SendError::Dropped(detail)) => {
+                                    Self::report_route(
+                                        binding,
+                                        report_token,
+                                        false,
+                                        None,
+                                        Some("midstream"),
+                                    );
+                                    return Err(TransportFailure::Dropped(detail));
+                                }
+                                Err(H2SendError::Internal(detail)) => {
+                                    return Err(TransportFailure::Internal(detail));
+                                }
+                            }
+                        }
+                        H2Acquire::ClaimedDial(dial_guard) => {
+                            let conn_id = dial_guard.dial_id();
+                            match self.dial_https_alpn_with_proxy(
+                                &target,
+                                proxy.as_ref(),
+                                &pool_key,
+                                conn_id,
+                                cancel,
+                            ) {
+                                Ok(AlpnDialOutcome::H2(send)) => {
+                                    let _ = dial_guard.finish_h2(send.clone());
+                                    match send_on_h2(send, &target, request, trace_id, cancel) {
+                                        Ok(body) => {
+                                            Self::report_route(
+                                                binding,
+                                                report_token,
+                                                true,
+                                                Some(started.elapsed().as_secs_f64() * 1000.0),
+                                                None,
+                                            );
+                                            return Ok(body);
+                                        }
+                                        Err(H2SendError::StaleBeforeSend(detail)) => {
+                                            self.h2_pool.evict_if_conn(&pool_key, conn_id);
+                                            Self::report_route(
+                                                binding,
+                                                report_token,
+                                                false,
+                                                None,
+                                                Some("network"),
+                                            );
+                                            last_err = Some(TransportFailure::Dropped(detail));
+                                            route_failed_advance = true;
+                                            break;
+                                        }
+                                        Err(H2SendError::Cancelled) => {
+                                            return Err(TransportFailure::Cancelled);
+                                        }
+                                        Err(H2SendError::Dropped(detail)) => {
+                                            Self::report_route(
+                                                binding,
+                                                report_token,
+                                                false,
+                                                None,
+                                                Some("midstream"),
+                                            );
+                                            return Err(TransportFailure::Dropped(detail));
+                                        }
+                                        Err(H2SendError::Internal(detail)) => {
+                                            return Err(TransportFailure::Internal(detail));
+                                        }
+                                    }
+                                }
+                                Ok(AlpnDialOutcome::Http1(pooled_tls)) => {
+                                    dial_guard.finish_http1();
+                                    fallback_tls_stream = Some(pooled_tls);
+                                    break;
+                                }
+                                Err(DialFailure::Cancelled) => {
+                                    return Err(TransportFailure::Cancelled);
+                                }
+                                Err(DialFailure::ProxyAuth(err)) => {
+                                    Self::report_route(
+                                        binding,
+                                        report_token,
+                                        false,
+                                        None,
+                                        Some("proxy_authentication"),
+                                    );
+                                    last_err = Some(err);
+                                    route_failed_advance = true;
+                                    break;
+                                }
+                                Err(DialFailure::Network(err)) => {
+                                    Self::report_route(
+                                        binding,
+                                        report_token,
+                                        false,
+                                        None,
+                                        Some("network"),
+                                    );
+                                    last_err = Some(err);
+                                    route_failed_advance = true;
+                                    break;
+                                }
+                                Err(DialFailure::Internal(err)) => return Err(err),
+                            }
+                        }
+                    }
+                }
+            }
+            if route_failed_advance {
+                continue;
+            }
+
             // Reuse keep-alive stream for direct and proxied routes keyed by
             // (scheme, host, port, proxy); a stale pooled socket falls through
             // to a fresh dial on the same admitted route.
-            {
+            if fallback_tls_stream.is_none() {
                 let cached = self.pool.lock().ok().and_then(|mut p| p.pop(&pool_key));
                 if let Some(stream) = cached {
                     if let Ok(cancel_socket) = stream.try_clone_socket() {
@@ -3730,27 +4555,39 @@ impl StreamingTransportPort for HttpStreamingTransport {
             }
 
             // Only proven pre-write connection-setup failures advance to another route.
-            let (stream, guard) = match self.dial_fresh_with_proxy(&target, proxy.as_ref(), cancel)
-            {
-                Ok(pair) => pair,
-                Err(DialFailure::Cancelled) => return Err(TransportFailure::Cancelled),
-                Err(DialFailure::ProxyAuth(err)) => {
-                    Self::report_route(
-                        binding,
-                        report_token,
-                        false,
-                        None,
-                        Some("proxy_authentication"),
-                    );
-                    last_err = Some(err);
-                    continue;
+            let (stream, guard) = if let Some(stream) = fallback_tls_stream {
+                let cancel_socket = stream.try_clone_socket().map_err(|err| {
+                    TransportFailure::Internal(format!("socket clone failed: {err}"))
+                })?;
+                let guard = cancel.on_cancel(move || {
+                    let _ = cancel_socket.shutdown(Shutdown::Both);
+                });
+                if cancel.is_cancelled() {
+                    return Err(TransportFailure::Cancelled);
                 }
-                Err(DialFailure::Network(err)) => {
-                    Self::report_route(binding, report_token, false, None, Some("network"));
-                    last_err = Some(err);
-                    continue;
+                (stream, guard)
+            } else {
+                match self.dial_fresh_with_proxy(&target, proxy.as_ref(), cancel) {
+                    Ok(pair) => pair,
+                    Err(DialFailure::Cancelled) => return Err(TransportFailure::Cancelled),
+                    Err(DialFailure::ProxyAuth(err)) => {
+                        Self::report_route(
+                            binding,
+                            report_token,
+                            false,
+                            None,
+                            Some("proxy_authentication"),
+                        );
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(DialFailure::Network(err)) => {
+                        Self::report_route(binding, report_token, false, None, Some("network"));
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(DialFailure::Internal(err)) => return Err(err),
                 }
-                Err(DialFailure::Internal(err)) => return Err(err),
             };
 
             // Once bytes are written on an established stream, never replay on another route.
@@ -3865,6 +4702,7 @@ impl StreamingTransportPort for Http1LoopbackTransport {
 
 fn dispatch_delta(
     delta: IncrementalDelta,
+    claude_tool_name_map: &HashMap<String, String>,
     on_item: &mut dyn FnMut(StreamItem),
     cancel: &CancelToken,
 ) {
@@ -3887,9 +4725,13 @@ fn dispatch_delta(
             name,
             arguments,
         } => {
+            let restored_name = claude_tool_name_map
+                .get(&name)
+                .cloned()
+                .unwrap_or(name);
             on_item(StreamItem::ToolCall(ToolCall {
                 id,
-                name,
+                name: restored_name,
                 arguments,
             }));
         }
@@ -4171,7 +5013,7 @@ pub fn stream_decode(
                                 on_item,
                                 cancel,
                             );
-                            dispatch_delta(other, on_item, cancel);
+                            dispatch_delta(other, &request.claude_tool_name_map, on_item, cancel);
                         }
                     }
                 });
@@ -4274,11 +5116,12 @@ pub fn stream_decode(
         };
     }
 
-    let (parsed, meta) =
-        match parser.finish_with_meta(&mut |delta| dispatch_delta(delta, on_item, cancel)) {
-            Ok((outcome, meta)) => (Ok(outcome), meta),
-            Err(err) => (Err(err), stream::StreamFinishMeta::default()),
-        };
+    let (parsed, meta) = match parser.finish_with_meta(&mut |delta| {
+        dispatch_delta(delta, &request.claude_tool_name_map, on_item, cancel)
+    }) {
+        Ok((outcome, meta)) => (Ok(outcome), meta),
+        Err(err) => (Err(err), stream::StreamFinishMeta::default()),
+    };
     let (partial_text, finished_usage) = match &parsed {
         Ok(StreamOutcome::Finished(done)) => (
             done.message
@@ -4296,7 +5139,13 @@ pub fn stream_decode(
         }
         ProviderOutcome::Cancelled { partial_text }
     } else {
-        map_parsed_outcome(&parsed, partial_text, true)
+        map_parsed_outcome(
+            &parsed,
+            partial_text,
+            true,
+            &request.claude_tool_name_map,
+            request.responses_account_hint.as_deref(),
+        )
     };
     let verified_openai_usage = match (&outcome, openai_billing) {
         (ProviderOutcome::Completed { finish_reason, .. }, Some(observer)) => {
@@ -4490,6 +5339,36 @@ pub struct WireEndpointTarget {
     pub provider_id: String,
     pub credential_id: String,
     pub key_tail: String,
+    /// Canonical subscription pool identifier (`"codex"`, `"claude"`, `"kimi"`, `"gemini"`,
+    /// `"opencode_go"`, etc.) when billed against a subscription instead of pay-per-token API.
+    pub subscription_provider: String,
+    /// Stable linked subscription/OAuth account identifier (isolated in circuit/quota pool).
+    pub account_id: String,
+    /// Safe human-readable account label/alias (never tokens/secrets).
+    pub account_label: String,
+    /// Present for OAuth routes so HTTP 401 triggers singleflight forced refresh + 1x retry.
+    pub oauth_context: Option<OAuthRouteContext>,
+}
+
+impl Default for WireEndpointTarget {
+    fn default() -> Self {
+        Self {
+            wire_model_id: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            protocol: Protocol::OpenAi,
+            extra_headers: Vec::new(),
+            inference_profile: None,
+            max_tokens: 4096,
+            provider_id: String::new(),
+            credential_id: String::new(),
+            key_tail: String::new(),
+            subscription_provider: String::new(),
+            account_id: String::new(),
+            account_label: String::new(),
+            oauth_context: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for WireEndpointTarget {
@@ -4503,6 +5382,8 @@ impl std::fmt::Debug for WireEndpointTarget {
             .field("provider_id", &self.provider_id)
             .field("credential_id", &self.credential_id)
             .field("key_tail", &self.key_tail)
+            .field("subscription_provider", &self.subscription_provider)
+            .field("account_id", &self.account_id)
             .finish()
     }
 }
@@ -4560,16 +5441,90 @@ impl WireEndpointTarget {
             provider_id: resolved.provider_id,
             credential_id: resolved.credential_id,
             key_tail,
+            subscription_provider: resolved.subscription_provider,
+            account_id: resolved.account_id,
+            account_label: resolved.account_label,
+            oauth_context: resolved.oauth_context,
         }
     }
 
+    /// Account-isolated endpoint identity so a 429/401 on Account A never poisons Account B.
     pub fn endpoint_key(&self) -> String {
-        format!(
+        let base = format!(
             "{}|{}|{}",
             self.protocol.name(),
             self.base_url.trim_end_matches('/'),
             self.wire_model_id
-        )
+        );
+        if self.credential_id.is_empty() && self.account_id.is_empty() {
+            base
+        } else {
+            format!("{base}|{}|{}", self.credential_id, self.account_id)
+        }
+    }
+
+    fn is_codex_endpoint(&self) -> bool {
+        self.base_url
+            .to_ascii_lowercase()
+            .contains("chatgpt.com/backend-api/codex")
+            || self.provider_id.eq_ignore_ascii_case("oauth_codex")
+            || self.subscription_provider.eq_ignore_ascii_case("codex")
+    }
+
+    fn is_claude_oauth_endpoint(&self) -> bool {
+        self.protocol == Protocol::Anthropic
+            && (self.provider_id.eq_ignore_ascii_case("oauth_claude")
+                || self.subscription_provider.eq_ignore_ascii_case("claude")
+                || self
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id")))
+    }
+
+    fn responses_account_hint(&self) -> Option<String> {
+        if self.protocol != Protocol::Responses {
+            return None;
+        }
+        let scope = if !self.account_id.trim().is_empty() {
+            self.account_id.trim()
+        } else if !self.credential_id.trim().is_empty() {
+            self.credential_id.trim()
+        } else {
+            return Some("responses".to_owned());
+        };
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(scope.as_bytes()));
+        Some(format!("responses:{}", &digest[..16]))
+    }
+
+    fn bearer_token(&self) -> String {
+        self.extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+                    .map(str::trim)
+            })
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    fn with_refreshed_oauth_token(&self, token: &super::oauth::OAuthTokenRecord) -> Self {
+        let mut next = self.clone();
+        let identity = token.model_headers();
+        next.extra_headers.retain(|(name, _)| {
+            !name.eq_ignore_ascii_case("authorization")
+                && !identity
+                    .iter()
+                    .any(|(field, _)| name.eq_ignore_ascii_case(field))
+        });
+        next.extra_headers.push((
+            "Authorization".to_owned(),
+            format!("Bearer {}", token.access_token),
+        ));
+        next.extra_headers.extend(identity);
+        next
     }
 }
 
@@ -4586,18 +5541,32 @@ struct EndpointCircuit {
     consecutive_failures: u32,
     opened_at_ms: Option<u64>,
     last_failure_ms: u64,
+    /// Exact protocol rate-limit/quota reset timestamp (unix ms) returned by upstream
+    /// (`Retry-After`, `x-codex-*-reset-*`, `anthropic-ratelimit-*`, 429 `resets_at`).
+    /// Never populated from client-invented magic constants (AGENTS.md Principle 5).
+    exact_reset_until_ms: Option<u64>,
+    /// Latest observed upstream quota snapshot for this endpoint/account.
+    quota: Option<UpstreamQuotaSnapshot>,
 }
 
-/// Thread-safe per-endpoint circuit breaker shared across Turns in `tofu-engine serve`.
+/// Thread-safe per-endpoint circuit breaker, exact-reset quota pool, and per-lineage
+/// sticky affinity coordinator shared across Turns in `tofu-engine serve`.
 ///
-/// Opens an endpoint after `failure_threshold` consecutive transient upstream
-/// failures (429/5xx/dropped) so subsequent requests immediately route to healthy
-/// ranked fallback endpoints; transitions to `HalfOpen` after `cooldown` so the
-/// primary automatically recovers when healthy.
+/// Design invariants:
+/// - Opens an endpoint after `failure_threshold` consecutive transient 5xx/dropped
+///   failures, OR immediately until the upstream's **exact protocol reset timestamp**
+///   when a 429 or 100%-exhausted quota header reports a reset time (zero magic
+///   cooldown constants, AGENTS.md Principle 5).
+/// - Keeps each conversation (`lineage`) sticky to its healthy account to maximize
+///   upstream KV Prompt Cache hit rate, failing over in 0 ms to the next healthy
+///   account when the sticky account cools down or returns 429/401.
+/// - Tracks the latest `x-codex-turn-state` per `(lineage, endpoint_key)`.
 pub struct ProviderCircuitBreaker {
     failure_threshold: u32,
     cooldown_ms: u64,
     endpoints: Mutex<HashMap<String, EndpointCircuit>>,
+    lineage_affinity: Mutex<HashMap<String, String>>,
+    codex_turn_states: Mutex<HashMap<(String, String), String>>,
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
@@ -4607,6 +5576,8 @@ impl ProviderCircuitBreaker {
             failure_threshold: failure_threshold.max(1),
             cooldown_ms: cooldown.as_millis() as u64,
             endpoints: Mutex::new(HashMap::new()),
+            lineage_affinity: Mutex::new(HashMap::new()),
+            codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: None,
         })
     }
@@ -4620,17 +5591,16 @@ impl ProviderCircuitBreaker {
             failure_threshold: failure_threshold.max(1),
             cooldown_ms: cooldown.as_millis() as u64,
             endpoints: Mutex::new(HashMap::new()),
+            lineage_affinity: Mutex::new(HashMap::new()),
+            codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: Some(clock_ms),
         })
     }
 
-    fn now_ms(&self) -> u64 {
+    pub fn now_ms(&self) -> u64 {
         match &self.clock_ms {
             Some(f) => f(),
-            None => std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
+            None => current_unix_ms(),
         }
     }
 
@@ -4640,6 +5610,13 @@ impl ProviderCircuitBreaker {
         let Some(entry) = map.get(endpoint_key) else {
             return CircuitState::Closed;
         };
+        if let Some(reset_until) = entry.exact_reset_until_ms {
+            return if now < reset_until {
+                CircuitState::Open
+            } else {
+                CircuitState::HalfOpen
+            };
+        }
         let Some(opened_at) = entry.opened_at_ms else {
             return CircuitState::Closed;
         };
@@ -4655,6 +5632,121 @@ impl ProviderCircuitBreaker {
         map.remove(endpoint_key);
     }
 
+    /// Record a successful response along with sticky lineage affinity (for
+    /// multi-account subscription pools), latest `x-codex-turn-state`, and exact
+    /// upstream quota telemetry. Returns a formatted `_subscription_quota` JSON
+    /// snapshot (including exact observed delta against this account's previous
+    /// reading) when upstream reported quota windows.
+    pub fn record_success_with_telemetry(
+        &self,
+        endpoint_key: &str,
+        lineage: &str,
+        lineage_model_key: &str,
+        bind_sticky_affinity: bool,
+        meta: &UpstreamResponseMeta,
+    ) -> Option<Value> {
+        let now = self.now_ms();
+        if bind_sticky_affinity && !lineage_model_key.is_empty() {
+            self.lineage_affinity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(lineage_model_key.to_owned(), endpoint_key.to_owned());
+        }
+        if !lineage.is_empty() {
+            if let Some(ref ts) = meta.codex_turn_state {
+                if !ts.is_empty() {
+                    self.codex_turn_states
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((lineage.to_owned(), endpoint_key.to_owned()), ts.clone());
+                }
+            }
+        }
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_quota = map.get(endpoint_key).and_then(|e| e.quota.clone());
+        let mut projected_quota: Option<Value> = None;
+        if let Some(ref quota) = meta.quota {
+            projected_quota = project_subscription_quota_json(quota, prev_quota.as_ref());
+            let exact_reset = quota
+                .exhausted_reset_at_ms
+                .filter(|&ms| !quota.has_credits_override && ms > now);
+            map.insert(
+                endpoint_key.to_owned(),
+                EndpointCircuit {
+                    consecutive_failures: 0,
+                    opened_at_ms: None,
+                    last_failure_ms: 0,
+                    exact_reset_until_ms: exact_reset,
+                    quota: Some(quota.clone()),
+                },
+            );
+        } else {
+            map.remove(endpoint_key);
+        }
+        projected_quota
+    }
+
+    /// Look up the latest `x-codex-turn-state` echoed by ChatGPT Codex for `(lineage, endpoint_key)`.
+    pub fn codex_turn_state(&self, lineage: &str, endpoint_key: &str) -> Option<String> {
+        if lineage.is_empty() {
+            return None;
+        }
+        self.codex_turn_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(lineage.to_owned(), endpoint_key.to_owned()))
+            .cloned()
+    }
+
+    /// Record an upstream HTTP 429 / quota exhaustion for one account/endpoint.
+    /// When the upstream protocol supplies an exact reset timestamp (`exact_reset_at_ms`),
+    /// cools down ONLY this account until that exact timestamp (zero magic constants).
+    pub fn record_rate_limit(
+        &self,
+        endpoint_key: &str,
+        exact_reset_at_ms: Option<u64>,
+        quota: Option<UpstreamQuotaSnapshot>,
+    ) -> CircuitState {
+        let now = self.now_ms();
+        let exact_reset = exact_reset_at_ms.filter(|&ms| ms > now);
+        if let Some(reset_ms) = exact_reset {
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry(endpoint_key.to_owned())
+                .or_insert(EndpointCircuit {
+                    consecutive_failures: 0,
+                    opened_at_ms: None,
+                    last_failure_ms: now,
+                    exact_reset_until_ms: None,
+                    quota: None,
+                });
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_failure_ms = now;
+            entry.exact_reset_until_ms = Some(
+                entry
+                    .exact_reset_until_ms
+                    .map_or(reset_ms, |prev| prev.max(reset_ms)),
+            );
+            if quota.is_some() {
+                entry.quota = quota;
+            }
+            CircuitState::Open
+        } else {
+            let state = self.record_transient_failure(endpoint_key);
+            if let Some(q) = quota {
+                if let Some(entry) = self
+                    .endpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(endpoint_key)
+                {
+                    entry.quota = Some(q);
+                }
+            }
+            state
+        }
+    }
+
     pub fn record_transient_failure(&self, endpoint_key: &str) -> CircuitState {
         let now = self.now_ms();
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
@@ -4664,6 +5756,8 @@ impl ProviderCircuitBreaker {
                 consecutive_failures: 0,
                 opened_at_ms: None,
                 last_failure_ms: now,
+                exact_reset_until_ms: None,
+                quota: None,
             });
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_failure_ms = now;
@@ -4676,28 +5770,84 @@ impl ProviderCircuitBreaker {
     }
 
     /// Return endpoints that are `Closed` or `HalfOpen`; if EVERY endpoint is
-    /// `Open`, fall back to probing the oldest-failed endpoint so recovery never stalls.
+    /// `Open`, fall back to probing the earliest-resetting (or oldest-failed)
+    /// endpoint so recovery never stalls.
     pub fn select_available<'a>(
         &self,
         targets: &'a [WireEndpointTarget],
     ) -> Vec<&'a WireEndpointTarget> {
-        let available: Vec<&WireEndpointTarget> = targets
-            .iter()
-            .filter(|t| self.state(&t.endpoint_key()) != CircuitState::Open)
-            .collect();
-        if !available.is_empty() || targets.is_empty() {
-            return available;
+        self.select_available_for_lineage(targets, "")
+    }
+
+    /// Lineage-aware selection: keeps each conversation sticky to its healthy
+    /// account to maximize KV Prompt Cache hits, while instantaneously failing
+    /// over to the healthiest sibling account when the sticky account is cooled.
+    pub fn select_available_for_lineage<'a>(
+        &self,
+        targets: &'a [WireEndpointTarget],
+        lineage_model_key: &str,
+    ) -> Vec<&'a WireEndpointTarget> {
+        if targets.is_empty() {
+            return Vec::new();
         }
-        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-        let oldest = targets
+        let mut available: Vec<(usize, &'a WireEndpointTarget)> = targets
             .iter()
-            .min_by_key(|t| {
-                map.get(&t.endpoint_key())
-                    .map(|c| c.last_failure_ms)
-                    .unwrap_or(0)
-            })
-            .expect("targets non-empty");
-        vec![oldest]
+            .enumerate()
+            .filter(|(_, t)| self.state(&t.endpoint_key()) != CircuitState::Open)
+            .collect();
+        if available.is_empty() {
+            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let soonest = targets
+                .iter()
+                .min_by_key(|t| {
+                    let entry = map.get(&t.endpoint_key());
+                    let reset = entry.and_then(|c| c.exact_reset_until_ms).unwrap_or(u64::MAX);
+                    let last = entry.map(|c| c.last_failure_ms).unwrap_or(0);
+                    (reset, last)
+                })
+                .expect("targets non-empty");
+            return vec![soonest];
+        }
+        if available.len() > 1 {
+            let sticky_key = if !lineage_model_key.is_empty() {
+                self.lineage_affinity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(lineage_model_key)
+                    .cloned()
+            } else {
+                None
+            };
+            let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            available.sort_by(|(idx_a, a), (idx_b, b)| {
+                let key_a = a.endpoint_key();
+                let key_b = b.endpoint_key();
+                let sticky_a = sticky_key.as_deref() == Some(key_a.as_str());
+                let sticky_b = sticky_key.as_deref() == Some(key_b.as_str());
+                if sticky_a != sticky_b {
+                    return if sticky_a {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    };
+                }
+                let used_a = map
+                    .get(&key_a)
+                    .and_then(|e| e.quota.as_ref())
+                    .and_then(|q| q.max_used_percent);
+                let used_b = map
+                    .get(&key_b)
+                    .and_then(|e| e.quota.as_ref())
+                    .and_then(|q| q.max_used_percent);
+                match (used_a, used_b) {
+                    (Some(ua), Some(ub)) if (ua - ub).abs() > f64::EPSILON => {
+                        ua.total_cmp(&ub)
+                    }
+                    _ => idx_a.cmp(idx_b),
+                }
+            });
+        }
+        available.into_iter().map(|(_, t)| t).collect()
     }
 }
 
@@ -5096,6 +6246,9 @@ pub struct ResilientStreamingProvider<T> {
     /// Optional Tool Search / PTC / `tool_choice` / wire-projection fields
     /// forwarded into `wire::prepare` -> `tool_wire::project_tool_wire`.
     pub wire_extras: Option<serde_json::Map<String, Value>>,
+    /// Optional OAuth token manager enabling singleflight HTTP 401 forced refresh
+    /// and 1x seamless retry before any stream delta is emitted.
+    pub oauth_manager: Option<Arc<OAuthTokenManager>>,
 }
 
 impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
@@ -5115,6 +6268,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         omit_tools: bool,
         fold_system: bool,
         omit_stream_options: bool,
+        omit_encrypted_reasoning: bool,
     ) -> Result<PreparedRequest, String> {
         let messages = if fold_system {
             fold_system_messages(&request.messages)
@@ -5215,10 +6369,21 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         if (omit_stream_options || stream_usage_unsupported) && metered_protocol.is_none() {
             merged_extras.insert("_tofuOmitStreamOptions".into(), json!(true));
         }
+        if let Some(hint) = target.responses_account_hint() {
+            merged_extras.insert("_tofuResponsesAccountHint".into(), json!(hint));
+        }
+        if omit_encrypted_reasoning {
+            merged_extras.insert("_tofuOmitEncryptedReasoning".into(), json!(true));
+        }
+        let is_claude_oauth = target.is_claude_oauth_endpoint();
+        if is_claude_oauth {
+            merged_extras.insert("_tofuClaudeOAuthCloak".into(), json!(true));
+        }
         let extras_ref = (!merged_extras.is_empty()).then_some(&merged_extras);
         let mut prepared = prepare_with_extras(&wire_request, &options, extras_ref)
             .map_err(|err| err.to_string())?;
-        let vendor = ProviderVendor::detect("", &target.base_url, &target.wire_model_id);
+        let vendor =
+            ProviderVendor::detect(&target.provider_id, &target.base_url, &target.wire_model_id);
         apply_vendor_adaptations(
             &mut prepared.sealed,
             target.protocol,
@@ -5227,12 +6392,30 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             None,
         );
         merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
-        if target.protocol == Protocol::Anthropic
-            && target
-                .extra_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("x-claude-code-session-id"))
-        {
+        if target.is_codex_endpoint() {
+            let mut codex_dynamic: Vec<(String, String)> = Vec::new();
+            if !self.lineage.is_empty() {
+                let stable_session = codex_lineage_uuid(&self.lineage);
+                codex_dynamic.push(("session-id".to_owned(), stable_session.clone()));
+                codex_dynamic.push(("session_id".to_owned(), stable_session.clone()));
+                codex_dynamic.push(("thread-id".to_owned(), stable_session));
+            }
+            codex_dynamic.push(("x-client-request-id".to_owned(), fresh_request_uuid()));
+            if !target.wire_model_id.trim().is_empty() {
+                codex_dynamic.push((
+                    "x-codex-routing-hint".to_owned(),
+                    format!("model={}", target.wire_model_id.trim()),
+                ));
+            }
+            if let Some(ref cb) = self.circuit_breaker {
+                if let Some(turn_state) = cb.codex_turn_state(&self.lineage, &target.endpoint_key())
+                {
+                    codex_dynamic.push(("x-codex-turn-state".to_owned(), turn_state));
+                }
+            }
+            merge_extra_headers(&mut prepared.sealed, &codex_dynamic);
+        }
+        if is_claude_oauth {
             prepared.sealed.url = tofu_oauth::cloaking::claude_oauth_url(&prepared.sealed.url);
         }
         Ok(prepared)
@@ -5532,6 +6715,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 self.retry.max_retries_per_endpoint,
             )
         };
+        let lineage_model_key = if self.lineage.is_empty() {
+            String::new()
+        } else {
+            format!("{}|{}", self.lineage, request.model)
+        };
         let mut total_attempts: u32 = 0;
         let mut last_outcome: Option<ProviderOutcome> = None;
 
@@ -5539,11 +6727,12 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             let mut pass_retry_after: Option<u64> = None;
             let mut had_transient = false;
             let candidate_targets: Vec<&WireEndpointTarget> = match &self.circuit_breaker {
-                Some(cb) => cb.select_available(targets),
+                Some(cb) => cb.select_available_for_lineage(targets, &lineage_model_key),
                 None => targets.iter().collect(),
             };
+            let total_candidates = candidate_targets.len();
 
-            for target in candidate_targets {
+            for (cand_idx, base_target) in candidate_targets.into_iter().enumerate() {
                 if cancel.is_cancelled() {
                     return (
                         ProviderOutcome::Cancelled {
@@ -5560,8 +6749,11 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 let mut omit_tools = false;
                 let mut fold_system = false;
                 let mut omit_stream_options = false;
+                let mut omit_encrypted_reasoning = false;
                 let mut geo_healed = false;
                 let mut skip_gemini_explicit_cache = false;
+                let mut refreshed_401 = false;
+                let mut refreshed_target: Option<WireEndpointTarget> = None;
                 loop {
                     if cancel.is_cancelled() {
                         return (
@@ -5571,6 +6763,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             total_attempts,
                         );
                     }
+                    let target = refreshed_target.as_ref().unwrap_or(base_target);
                     let mut prepared = match self.prepare_for_target(
                         request,
                         target,
@@ -5579,6 +6772,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         omit_tools,
                         fold_system,
                         omit_stream_options,
+                        omit_encrypted_reasoning,
                     ) {
                         Ok(p) => p,
                         Err(detail) => {
@@ -5601,6 +6795,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 omit_tools,
                                 fold_system,
                                 omit_stream_options,
+                                omit_encrypted_reasoning,
                             ) {
                                 Ok(p) => p,
                                 Err(detail) => {
@@ -5614,13 +6809,15 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         && !omit_tools
                         && !fold_system
                         && !omit_stream_options
+                        && !omit_encrypted_reasoning
                         && !geo_healed
                         && !skip_gemini_explicit_cache
+                        && !refreshed_401
                     {
                         self.trace_id.clone()
                     } else {
                         format!(
-                            "{}-a{}{}{}{}{}{}",
+                            "{}-a{}{}{}{}{}{}{}{}",
                             self.trace_id,
                             total_attempts,
                             if omit_tools { "-notools" } else { "" },
@@ -5630,12 +6827,18 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             } else {
                                 ""
                             },
+                            if omit_encrypted_reasoning {
+                                "-noenc"
+                            } else {
+                                ""
+                            },
                             if geo_healed { "-geo" } else { "" },
                             if skip_gemini_explicit_cache {
                                 "-nogcache"
                             } else {
                                 ""
-                            }
+                            },
+                            if refreshed_401 { "-reauth" } else { "" }
                         )
                     };
                     let active_gemini_cache_key =
@@ -5700,6 +6903,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                         }
                         Ok(stream) => {
                             let header_retry_after = stream.retry_after_secs;
+                            let response_meta = stream.response_meta.clone();
                             let mut emitted_any = false;
                             let mut first_token_ms: Option<u64> = None;
                             let mut report = stream_decode(
@@ -5773,6 +6977,71 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 }
                             }
                             match &report.outcome {
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    ..
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 401
+                                    && !refreshed_401
+                                    && self.oauth_manager.is_some()
+                                    && target.oauth_context.is_some() =>
+                                {
+                                    refreshed_401 = true;
+                                    let mgr = self.oauth_manager.as_ref().expect("checked");
+                                    let oauth_ctx = target.oauth_context.as_ref().expect("checked");
+                                    let failed_token = target.bearer_token();
+                                    match mgr.force_refresh_access_token(
+                                        oauth_ctx.owner_user_id,
+                                        &oauth_ctx.tenant_id,
+                                        &oauth_ctx.secret_reference,
+                                        oauth_ctx.provider_kind,
+                                        &failed_token,
+                                    ) {
+                                        Ok(fresh) => {
+                                            refreshed_target =
+                                                Some(target.with_refreshed_oauth_token(&fresh));
+                                            continue;
+                                        }
+                                        Err(err) => {
+                                            if let Some(ref cb) = self.circuit_breaker {
+                                                cb.record_transient_failure(&ep_key);
+                                            }
+                                            let revoked_outcome = ProviderOutcome::HttpError {
+                                                status: 401,
+                                                partial_text: String::new(),
+                                                detail: err.detail,
+                                            };
+                                            let has_sibling = cand_idx + 1 < total_candidates;
+                                            if err.kind == RouteResolveErrorKind::CredentialRevoked
+                                                && has_sibling
+                                            {
+                                                last_outcome = Some(revoked_outcome);
+                                                break;
+                                            }
+                                            return (revoked_outcome, total_attempts);
+                                        }
+                                    }
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if metered_protocol.is_none()
+                                    && self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
+                                    && *status == 400
+                                    && !omit_encrypted_reasoning
+                                    && target.protocol == Protocol::Responses
+                                    && is_invalid_encrypted_content_error(detail) =>
+                                {
+                                    omit_encrypted_reasoning = true;
+                                    continue;
+                                }
                                 ProviderOutcome::HttpError {
                                     status,
                                     partial_text,
@@ -5862,13 +7131,48 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 ProviderOutcome::HttpError {
                                     status,
                                     partial_text,
-                                    ..
+                                    detail,
                                 } if self.transport.allows_response_retry()
                                     && !emitted_any
                                     && partial_text.is_empty()
                                     && is_transient_http_status(*status) =>
                                 {
-                                    if let Some(ref cb) = self.circuit_breaker {
+                                    let now_ms = self
+                                        .circuit_breaker
+                                        .as_ref()
+                                        .map(|cb| cb.now_ms())
+                                        .unwrap_or_else(current_unix_ms);
+                                    if *status == 429 {
+                                        let body_reset_ms =
+                                            parse_rate_limit_reset_from_body(detail, now_ms);
+                                        let exact_reset_ms = [
+                                            response_meta.retry_after_at_ms,
+                                            response_meta
+                                                .quota
+                                                .as_ref()
+                                                .and_then(|q| q.exhausted_reset_at_ms),
+                                            body_reset_ms,
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|&ms| ms > now_ms)
+                                        .max();
+                                        if let Some(ref cb) = self.circuit_breaker {
+                                            cb.record_rate_limit(
+                                                &ep_key,
+                                                exact_reset_ms,
+                                                response_meta.quota.clone(),
+                                            );
+                                        }
+                                        if let Some(reset_ms) = exact_reset_ms {
+                                            let delta_secs =
+                                                reset_ms.saturating_sub(now_ms).div_ceil(1000);
+                                            pass_retry_after = Some(
+                                                pass_retry_after
+                                                    .map_or(delta_secs, |p| p.max(delta_secs)),
+                                            );
+                                        }
+                                    } else if let Some(ref cb) = self.circuit_breaker {
                                         cb.record_transient_failure(&ep_key);
                                     }
                                     had_transient = true;
@@ -5884,9 +7188,22 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                     if let Some(input) = fact_input.as_mut() {
                                         input.returned = admitted_facts;
                                     }
-                                    if let Some(ref cb) = self.circuit_breaker {
-                                        cb.record_success(&ep_key);
-                                    }
+                                    let bind_sticky = !target.account_id.is_empty()
+                                        || !target.subscription_provider.is_empty();
+                                    let projected_quota = if let Some(ref cb) = self.circuit_breaker
+                                    {
+                                        cb.record_success_with_telemetry(
+                                            &ep_key,
+                                            &self.lineage,
+                                            &lineage_model_key,
+                                            bind_sticky,
+                                            &response_meta,
+                                        )
+                                    } else {
+                                        response_meta.quota.as_ref().and_then(|q| {
+                                            project_subscription_quota_json(q, None)
+                                        })
+                                    };
                                     if let ProviderOutcome::Completed { ref mut usage, .. } =
                                         report.outcome
                                     {
@@ -5897,6 +7214,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                             stream_elapsed_ms,
                                             first_token_ms,
                                         );
+                                        if let Some(quota_val) = projected_quota {
+                                            if let Some(map) = usage.as_object_mut() {
+                                                map.insert(
+                                                    "_subscription_quota".to_owned(),
+                                                    quota_val,
+                                                );
+                                            }
+                                        }
                                     }
                                     return (report.outcome, total_attempts);
                                 }
@@ -5981,9 +7306,115 @@ fn stamp_dispatch_usage_metadata(
             .entry("key_tail".to_owned())
             .or_insert_with(|| json!(target.key_tail));
     }
+    if !target.subscription_provider.is_empty() {
+        dispatch
+            .entry("subscription_provider".to_owned())
+            .or_insert_with(|| json!(target.subscription_provider));
+    }
+    if !target.account_id.is_empty() {
+        dispatch
+            .entry("account_id".to_owned())
+            .or_insert_with(|| json!(target.account_id));
+    }
+    if !target.account_label.is_empty() {
+        dispatch
+            .entry("account_label".to_owned())
+            .or_insert_with(|| json!(target.account_label));
+    }
     if !dispatch.is_empty() {
         map.insert("_dispatch".to_owned(), Value::Object(dispatch));
     }
+}
+
+fn codex_lineage_uuid(lineage: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("tofu-codex-session:{lineage}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn fresh_request_uuid() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    use sha2::{Digest, Sha256};
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut b = [0u8; 16];
+    #[cfg(unix)]
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
+    if !filled {
+        let digest =
+            Sha256::digest(format!("tofu-req:{now_ns}:{seq}:{}", std::process::id()).as_bytes());
+        b.copy_from_slice(&digest[..16]);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn project_subscription_quota_json(
+    current: &UpstreamQuotaSnapshot,
+    previous: Option<&UpstreamQuotaSnapshot>,
+) -> Option<Value> {
+    let build_win = |win: &UpstreamQuotaWindow, prev: Option<&UpstreamQuotaWindow>| -> Value {
+        let used = win.used_percent.clamp(0.0, 100.0);
+        let remaining = (100.0 - used).clamp(0.0, 100.0);
+        let mut obj = serde_json::Map::new();
+        if let Some(mins) = win.window_minutes {
+            obj.insert("window_minutes".to_owned(), json!(mins));
+        }
+        obj.insert("used_percent".to_owned(), json!(used));
+        obj.insert("remaining_percent".to_owned(), json!(remaining));
+        if let Some(reset_ms) = win.reset_at_ms {
+            obj.insert("reset_at_ms".to_owned(), json!(reset_ms));
+        }
+        if let Some(p) = prev {
+            let delta = (used - p.used_percent).max(0.0);
+            obj.insert("has_previous_snapshot".to_owned(), json!(true));
+            obj.insert("observed_delta_percent".to_owned(), json!(delta));
+        }
+        Value::Object(obj)
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(ref pri) = current.primary {
+        out.insert(
+            "primary".to_owned(),
+            build_win(pri, previous.and_then(|p| p.primary.as_ref())),
+        );
+    }
+    if let Some(ref sec) = current.secondary {
+        out.insert(
+            "secondary".to_owned(),
+            build_win(sec, previous.and_then(|p| p.secondary.as_ref())),
+        );
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn is_invalid_encrypted_content_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("encrypted_content")
+        || lower.contains("invalid_encrypted")
+        || (lower.contains("reasoning") && lower.contains("decrypt"))
 }
 
 fn is_stream_options_unsupported_error(detail: &str) -> bool {
@@ -6243,7 +7674,7 @@ mod context_overflow_classification_tests {
             "prompt is too long: 210000 tokens > 200000 maximum".into(),
         )));
         assert!(matches!(
-            map_parsed_outcome(&raised, String::new(), true),
+            map_parsed_outcome(&raised, String::new(), true, &HashMap::new(), None),
             ProviderOutcome::ContextOverflow { .. }
         ));
     }
@@ -6439,12 +7870,9 @@ mod context_overflow_classification_tests {
                 base_url: "https://api.openai.com/v1".into(),
                 api_key: "sk-test".into(),
                 wire_model_id: "gpt-5.4".into(),
-                provider_id: String::new(),
-                credential_id: String::new(),
-                key_tail: String::new(),
                 max_tokens: 1024,
                 inference_profile: profile,
-                extra_headers: Vec::new(),
+                ..WireEndpointTarget::default()
             };
             let mut routes = HashMap::new();
             routes.insert("gpt-5.4".into(), vec![target]);
@@ -6460,6 +7888,7 @@ mod context_overflow_classification_tests {
                 sleep_fn: None,
                 circuit_breaker: None,
                 wire_extras: None,
+                oauth_manager: None,
                 retry: RetryBackoffConfig::default(),
             }
         };
@@ -6472,7 +7901,7 @@ mod context_overflow_classification_tests {
         let p_default = make_provider(None);
         let target_default = &p_default.routes["gpt-5.4"][0];
         let prep = p_default
-            .prepare_for_target(&req, target_default, None, None, true, false, false)
+            .prepare_for_target(&req, target_default, None, None, true, false, false, false)
             .unwrap();
         let body: Value = serde_json::from_slice(&prep.sealed.payload).unwrap();
         assert_eq!(body["stream_options"]["include_usage"], json!(true));
@@ -6482,7 +7911,7 @@ mod context_overflow_classification_tests {
         })));
         let target_unsup = &p_unsup.routes["gpt-5.4"][0];
         let prep_unsup = p_unsup
-            .prepare_for_target(&req, target_unsup, None, None, true, false, false)
+            .prepare_for_target(&req, target_unsup, None, None, true, false, false, false)
             .unwrap();
         let body_unsup: Value = serde_json::from_slice(&prep_unsup.sealed.payload).unwrap();
         assert!(body_unsup.get("stream_options").is_none());

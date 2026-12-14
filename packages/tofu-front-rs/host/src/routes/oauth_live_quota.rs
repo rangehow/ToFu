@@ -33,8 +33,13 @@ pub(crate) struct CachedOAuthQuota {
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<(i64, String), CachedOAuthQuota>,
-    in_flight: HashSet<(i64, String)>,
+    /// Keyed by `(owner_user_id, provider, account_key)` so multiple linked
+    /// accounts never overwrite each other's live quota snapshots.
+    entries: HashMap<(i64, String, String), CachedOAuthQuota>,
+    /// Tracks the latest account key cached for `(owner_user_id, provider)` so
+    /// single-account / summary lookups with empty `account_key` return immediately.
+    latest_account: HashMap<(i64, String), String>,
+    in_flight: HashSet<(i64, String, String)>,
 }
 
 /// Instance-scoped owner-keyed live OAuth quota cache (no process globals).
@@ -51,38 +56,67 @@ impl OAuthLiveQuotaCache {
         account_key: &str,
     ) -> Option<CachedOAuthQuota> {
         let guard = self.inner.lock().ok()?;
-        let entry = guard.entries.get(&(owner, provider.to_owned()))?;
-        if !account_key.is_empty()
-            && !entry.account_key.is_empty()
-            && entry.account_key != account_key
+        let effective_key = if !account_key.is_empty() {
+            account_key.to_owned()
+        } else {
+            guard
+                .latest_account
+                .get(&(owner, provider.to_owned()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if let Some(entry) = guard
+            .entries
+            .get(&(owner, provider.to_owned(), effective_key))
         {
-            return None;
+            return Some(entry.clone());
         }
-        Some(entry.clone())
+        // Fallback: if account_key was unspecified, return any cached reading for this provider.
+        if account_key.is_empty() {
+            return guard
+                .entries
+                .iter()
+                .find(|((o, p, _), _)| *o == owner && p == provider)
+                .map(|(_, entry)| entry.clone());
+        }
+        None
     }
 
     pub(crate) fn store(&self, owner: i64, provider: &str, entry: CachedOAuthQuota) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.insert((owner, provider.to_owned()), entry);
+            let acct = entry.account_key.clone();
+            guard
+                .latest_account
+                .insert((owner, provider.to_owned()), acct.clone());
+            guard
+                .entries
+                .insert((owner, provider.to_owned(), acct), entry);
         }
     }
 
     pub(crate) fn invalidate(&self, owner: i64, provider: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.entries.remove(&(owner, provider.to_owned()));
+            guard
+                .entries
+                .retain(|(o, p, _), _| !(*o == owner && p == provider));
+            guard.latest_account.remove(&(owner, provider.to_owned()));
         }
     }
 
-    fn try_begin_flight(&self, owner: i64, provider: &str) -> bool {
+    fn try_begin_flight(&self, owner: i64, provider: &str, account_key: &str) -> bool {
         let Ok(mut guard) = self.inner.lock() else {
             return false;
         };
-        guard.in_flight.insert((owner, provider.to_owned()))
+        guard
+            .in_flight
+            .insert((owner, provider.to_owned(), account_key.to_owned()))
     }
 
-    fn end_flight(&self, owner: i64, provider: &str) {
+    fn end_flight(&self, owner: i64, provider: &str, account_key: &str) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.in_flight.remove(&(owner, provider.to_owned()));
+            guard
+                .in_flight
+                .remove(&(owner, provider.to_owned(), account_key.to_owned()));
         }
     }
 }
@@ -383,6 +417,121 @@ async fn execute_fetch(
     }
 }
 
+/// Resolve an owner-bound bearer token for one specific `subscription_accounts` row
+/// so multi-account quota checks never mix tokens across sibling accounts.
+pub(crate) async fn resolve_bearer_for_account_row(
+    routes: &NativeRoutes,
+    owner: i64,
+    ctx: &AuthContext,
+    provider: &str,
+    account_row: &Map<String, Value>,
+    document: Option<&Map<String, Value>>,
+) -> Option<ResolvedOAuthBearer> {
+    let tenant = tenant_id_str(Some(ctx));
+    let account_id = account_row
+        .get("account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let method = account_row
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let secret_ref = account_row
+        .get("secret_reference")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(reference) = secret_ref {
+        if let Some(secret) =
+            read_stored_oauth_secret_json(routes, owner, &tenant, reference).await
+        {
+            if let Some(token) = secret
+                .get("access_token")
+                .or_else(|| secret.get("accessToken"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                let chatgpt_account_id = if provider == "codex" {
+                    secret
+                        .get("account_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            let derived = tofu_oauth::jwt::codex_access_token_account_id(token);
+                            (!derived.is_empty()).then_some(derived)
+                        })
+                } else {
+                    None
+                };
+                let key = if !account_id.is_empty() {
+                    account_id.to_owned()
+                } else {
+                    chatgpt_account_id
+                        .clone()
+                        .unwrap_or_else(|| token_subject(&secret))
+                };
+                return Some(ResolvedOAuthBearer {
+                    access_token: token.to_owned(),
+                    account_key: key,
+                    chatgpt_account_id,
+                });
+            }
+        }
+    }
+
+    // Borrowed local CLI or legacy default account row without its own secret ref.
+    if method == "local_cli"
+        || account_row.get("is_default").and_then(Value::as_bool) == Some(true)
+        || secret_ref.is_none()
+    {
+        let mut resolved = match provider {
+            "codex" => resolve_codex_bearer(routes, owner, ctx, document).await,
+            "claude" => resolve_claude_bearer(routes, owner, ctx, document).await,
+            _ => None,
+        }?;
+        if !account_id.is_empty() {
+            resolved.account_key = account_id.to_owned();
+        }
+        return Some(resolved);
+    }
+    None
+}
+
+/// Fetch fresh live quota for one specific `subscription_accounts` row and store it
+/// under `(owner, provider, account_key)` without overwriting sibling accounts.
+pub(crate) async fn refresh_live_oauth_quota_for_account(
+    routes: &NativeRoutes,
+    owner: i64,
+    ctx: &AuthContext,
+    provider: &str,
+    account_row: &Map<String, Value>,
+    document: Option<&Map<String, Value>>,
+) -> Result<CachedOAuthQuota, PlanQuotaFailure> {
+    let Some(network) = routes.plan_quota_network.as_deref() else {
+        return Err(PlanQuotaFailure::NetworkFailed);
+    };
+    let bearer =
+        resolve_bearer_for_account_row(routes, owner, ctx, provider, account_row, document)
+            .await
+            .ok_or(PlanQuotaFailure::CredentialUnavailable)?;
+    let owner_u64 = u64::try_from(owner).map_err(|_| PlanQuotaFailure::CredentialUnavailable)?;
+    let entry = execute_fetch(network, owner_u64, provider, &bearer).await?;
+    routes
+        .oauth_live_quota
+        .store(owner, provider, entry.clone());
+    if provider == "codex" && account_row.get("is_default").and_then(Value::as_bool) == Some(true) {
+        if let Some(ref offer) = entry.reset_offer {
+            routes.notify_codex_reset_offer_updated(owner, offer);
+        }
+    }
+    Ok(entry)
+}
+
 /// Fetch fresh live quota for `codex` or `claude` and update the owner cache.
 pub(crate) async fn refresh_live_oauth_quota(
     routes: &NativeRoutes,
@@ -428,7 +577,7 @@ pub(crate) async fn spawn_background_refresh_if_needed(
     let Ok(owner_u64) = u64::try_from(owner) else {
         return;
     };
-    if !routes.oauth_live_quota.try_begin_flight(owner, provider) {
+    if !routes.oauth_live_quota.try_begin_flight(owner, provider, "") {
         return;
     }
     let bearer = match provider {
@@ -437,7 +586,7 @@ pub(crate) async fn spawn_background_refresh_if_needed(
         _ => None,
     };
     let Some(bearer) = bearer else {
-        routes.oauth_live_quota.end_flight(owner, provider);
+        routes.oauth_live_quota.end_flight(owner, provider, "");
         return;
     };
     let cache = routes.oauth_live_quota.clone();
@@ -455,7 +604,7 @@ pub(crate) async fn spawn_background_refresh_if_needed(
             }
             cache.store(owner, &provider_owned, entry);
         }
-        cache.end_flight(owner, &provider_owned);
+        cache.end_flight(owner, &provider_owned, "");
     });
 }
 
@@ -467,4 +616,50 @@ pub(crate) fn project_cached_status_quota(entry: &CachedOAuthQuota, now: f64) ->
         obj.insert("age_seconds".to_owned(), json!(age));
     }
     quota
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_quota_cache_isolates_multiple_accounts_per_owner_and_provider() {
+        let cache = OAuthLiveQuotaCache::default();
+        cache.store(
+            1,
+            "codex",
+            CachedOAuthQuota {
+                account_key: "oa_acct_a".into(),
+                captured_at: 100.0,
+                status_quota: json!({"primary": {"used_percent": 20.0}}),
+                reset_offer: None,
+                plan_quota: json!({"status": "ok", "used": 20}),
+                plan_type: Some("pro".into()),
+            },
+        );
+        cache.store(
+            1,
+            "codex",
+            CachedOAuthQuota {
+                account_key: "oa_acct_b".into(),
+                captured_at: 101.0,
+                status_quota: json!({"primary": {"used_percent": 85.0}}),
+                reset_offer: None,
+                plan_quota: json!({"status": "ok", "used": 85}),
+                plan_type: Some("plus".into()),
+            },
+        );
+        assert_eq!(
+            cache.get(1, "codex", "oa_acct_a").unwrap().plan_quota["used"],
+            json!(20)
+        );
+        assert_eq!(
+            cache.get(1, "codex", "oa_acct_b").unwrap().plan_quota["used"],
+            json!(85)
+        );
+        assert!(cache.get(2, "codex", "oa_acct_a").is_none());
+        cache.invalidate(1, "codex");
+        assert!(cache.get(1, "codex", "oa_acct_a").is_none());
+        assert!(cache.get(1, "codex", "oa_acct_b").is_none());
+    }
 }

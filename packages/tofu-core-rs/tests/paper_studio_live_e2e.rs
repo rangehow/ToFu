@@ -363,6 +363,7 @@ fn live_deepseek_v41_flash_paper_studio_ccfa_e2e() {
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     };
 
     let port = ProductionToolPort::new(out_ws.clone(), owner_id, "live-paper-studio", None, None);

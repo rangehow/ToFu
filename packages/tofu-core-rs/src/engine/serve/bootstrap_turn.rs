@@ -227,6 +227,7 @@ impl LazyCompactionSummarizer {
                     sleep_fn: None,
                     circuit_breaker: Some(Arc::clone(&self.circuit_breaker)),
                     wire_extras: None,
+                    oauth_manager: Some(Arc::clone(&self.oauth_manager)),
                 });
                 let owner = self.owner_user_id;
                 let usage_client = Arc::clone(&self.client);
@@ -1056,8 +1057,7 @@ pub(super) fn build_provider_with_routing_store(
             inference_profile: None,
             max_tokens: default_max_tokens,
             provider_id: vendor.as_str().to_owned(),
-            credential_id: String::new(),
-            key_tail: String::new(),
+            ..WireEndpointTarget::default()
         };
         routes.insert(model.to_owned(), vec![make_target(model)]);
         if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
@@ -1196,6 +1196,7 @@ pub(super) fn build_provider_with_routing_store(
             sleep_fn: None,
             circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
             wire_extras,
+            oauth_manager: Some(Arc::clone(&ctx.oauth_manager)),
         },
         context,
     ))

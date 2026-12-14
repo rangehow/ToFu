@@ -709,6 +709,7 @@ fn single_http_roundtrip<S: Read + Write, T>(
         chunked: headers.chunked,
         content_length: headers.content_length,
         retry_after_secs: None,
+        response_meta: Default::default(),
     };
     let mut body = Http1BodyReader::new(reader, &head);
     let result = receive(&headers, &mut body, false)?;

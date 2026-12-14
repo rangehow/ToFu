@@ -64,6 +64,7 @@ pub(crate) fn invoke(
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     };
     let (outcome, evidence) = provider.stream_metered_chat_with_evidence(
         &ProviderRequest::new(model, messages, 1, true),

@@ -21,6 +21,10 @@ export interface DockTelemetryModel {
   readonly depth: string;
   readonly modes: readonly string[];
   readonly providerLabel: string;
+  /** Canonical subscription pool identifier (`codex`, `claude`, `kimi`, ...) when served via subscription. */
+  readonly subscriptionProvider?: string;
+  /** Safe linked account identifier/alias (never secrets/tokens). */
+  readonly accountLabel?: string;
   readonly turnCount: number;
   readonly assistantTurns: number;
   readonly latestDurationMs: number | null;
@@ -38,6 +42,12 @@ export interface DockTelemetryModel {
   readonly hasCost: boolean;
   readonly costUsd: number | null;
   readonly costCny: number | null;
+  /** Subscription-covered equivalent value vs direct API cash spend. */
+  readonly subscriptionCostUsd?: number | null;
+  readonly subscriptionCostCny?: number | null;
+  readonly apiCashCostUsd?: number | null;
+  readonly apiCashCostCny?: number | null;
+  readonly isSubscriptionOnly?: boolean;
   readonly cacheSavingsCny: number | null;
   readonly hasCacheBreak: boolean;
   /** Context window occupancy mirrored from context-bar.js (`contextUsageSummary`). */

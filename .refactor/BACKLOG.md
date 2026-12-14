@@ -87,12 +87,12 @@
   - **Action**: Split `project_memory/mod.rs` into domain submodules (types/records, store/persistence, query/search, state/rules, sync/compaction, tests) and extract inline tests from `contracts.rs`.
   - **Verify**: `cargo test --locked --offline -p tofu-memory && make architecture-check`
 
-- [ ] **[IN_PROGRESS] P1-10: Decompose `packages/tofu-xtask/src/tofudb_ir.rs` (4,361 LOC) & `ship.rs` (3,139 LOC) (L1)**
+- [x] **[DONE] `feea3b4b9` P1-10: Decompose `packages/tofu-xtask/src/tofudb_ir.rs` (4,360 LOC -> 12 modules) & `ship.rs` (3,803 LOC -> 9 modules) (L1)**
   - **Target**: `packages/tofu-xtask/src/tofudb_ir/`, `packages/tofu-xtask/src/ship/`
   - **Action**: Split `tofudb_ir.rs` (schema model, Rust IR codegen, validation, tests) and `ship.rs` (planner, verify-live harness, ship execution/rollback, probes, tests) into clean semantic submodules.
   - **Verify**: `cargo test --locked --offline -p tofu-xtask && make contracts-check && make architecture-check`
 
-- [ ] **[TODO] P1-11: Extract massive inline `#[cfg(test)]` blocks across L0–L2 files whose prod code is already <=800 LOC**
+- [ ] **[IN_PROGRESS] P1-11: Extract massive inline `#[cfg(test)]` blocks across L0–L2 files whose prod code is already <=800 LOC**
   - **Target**: ~20+ files across `tofu-channels-router`, `tofu-node`, `tofu-oauth`, `tofu-tasks`, `tofu-runtime-ops`, `tofu-cli`, `tofu-mcp`, `tofu-resource-fabric`, `tofu-db` (excluding peer-contended files)
   - **Action**: Move inline `#[cfg(test)] mod tests { ... }` (>250 LOC) into sibling `tests.rs` files (`#[cfg(test)] mod tests;`) so production source files fit cleanly in <=800 LOC for single-read LLM comprehension.
   - **Verify**: `cargo test --locked --offline -p tofu-channels-router -p tofu-node -p tofu-oauth -p tofu-tasks -p tofu-runtime-ops -p tofu-cli -p tofu-mcp -p tofu-resource-fabric -p tofu-db && make architecture-check`

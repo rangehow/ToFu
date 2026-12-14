@@ -52,7 +52,7 @@ an unverified migration as complete.
 
 | Concern | Owner |
 |---|---|
-| Application-side client, deadlines, retry policy | `packages/tofu-storage-client/src/` |
+| Application-side client, capabilities, deadlines, retry policy | `packages/tofu-storage-client/src/` (`StorageCapabilities` in `semantics.rs`) |
 | Native TofuDB engine, transactions, recovery | `packages/tofu-db/src/` |
 | Native storage.v2 wire and semantic operations | `packages/tofu-db/src/`, `contracts/storage_v2.json`, `contracts/storage_operations_v1.json` |
 | SQL authority server and operation dispatch | `packages/tofu-sql-authority/src/` |
@@ -127,6 +127,23 @@ Both backends implement the same operation catalog, error codes and owner
 scoping (including all 8 unified context-ledger operations via the shared
 `tofu-compaction::context_ledger` engine; `NATIVE_ONLY_STORAGE_OPERATIONS` is
 empty). Backend-specific SQL stays inside `tofu-sql-authority`.
+
+**Declarative backend capabilities (`StorageCapabilities`).** Consumers derive
+transport, watch, health-probe, native-execution, and dialect properties once
+from `StorageBackend::capabilities()` (`packages/tofu-storage-client/src/semantics.rs`)
+instead of scattering `StorageBackend::*` variant branches. Resident execution
+(`tofu-engine serve`) and `NativeExecution` probe PostgreSQL health and
+capability flags through the same boundary as SQLite.
+
+**Cross-replica `LISTEN/NOTIFY` wakeups.** On PostgreSQL, wakeable write
+transactions (worker queue mutations, task cancellations, conversation sync
+changes, and swarm result updates) emit compact `SELECT pg_notify($1, $2)`
+payloads on `tofu_authority_wake_v1` inside the committing transaction (chunked
+under PostgreSQL's 8000-byte wire limit). Each PostgreSQL `tofu-sql-authority`
+instance maintains a dedicated background `LISTEN` connection decoding wire v3
+`NotificationResponse` (`'A'`) frames directly into local `WorkerControl`
+channels (suppressing self-echoes by replica epoch and reconnecting cleanly on
+drop), giving peer replicas instant push wakeups with zero polling.
 
 ## Durable worker jobs
 

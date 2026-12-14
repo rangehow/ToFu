@@ -910,7 +910,15 @@ const BROWSER_API_ROUND_USAGE_FIELDS: &[&str] = &[
     "_subscription_quota",
     "trace_id",
 ];
-const BROWSER_API_ROUND_DISPATCH_FIELDS: &[&str] = &["key", "key_tail", "model", "provider_id"];
+const BROWSER_API_ROUND_DISPATCH_FIELDS: &[&str] = &[
+    "key",
+    "key_tail",
+    "model",
+    "provider_id",
+    "subscription_provider",
+    "account_id",
+    "account_label",
+];
 const BROWSER_API_ROUND_COST_FIELDS: &[&str] = &["costCny"];
 const BROWSER_API_ROUND_WRITE_BREAKDOWN_FIELDS: &[&str] = &[
     "write",

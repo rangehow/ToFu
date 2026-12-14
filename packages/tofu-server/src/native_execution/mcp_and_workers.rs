@@ -432,11 +432,7 @@ impl NativeExecution {
         &self,
         owner: i64,
     ) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             tofu_storage_client::trading_replay_job::kind(),
@@ -449,11 +445,7 @@ impl NativeExecution {
         &self,
         owner: i64,
     ) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             tofu_front_host::RESEARCH_REVIEW_JOB_KIND,
@@ -466,11 +458,7 @@ impl NativeExecution {
         &self,
         owner: i64,
     ) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             tofu_front_host::RESEARCH_IDEATE_JOB_KIND,
@@ -484,11 +472,7 @@ impl NativeExecution {
         owner: i64,
         job_kind: &str,
     ) -> DurableJobAvailability {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedWorkerClaims");
+        let capability = self.sidecar_health_capability("ownerScopedWorkerClaims");
         self.orchestration_job_availability(
             owner,
             job_kind,
@@ -515,11 +499,7 @@ impl NativeExecution {
     }
 
     pub(super) fn integration_worker_available_impl(&self, owner: i64) -> bool {
-        let capability = self
-            .compaction_storage
-            .as_ref()
-            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
-            .map(|_| "ownerScopedProjectIntegration");
+        let capability = self.sidecar_health_capability("ownerScopedProjectIntegration");
         self.supports_orchestration_jobs(
             owner,
             tofu_front_host::PROJECT_INTEGRATION_JOB_KIND,

@@ -289,6 +289,7 @@ fn make_resilient_provider(
         sleep_fn,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     }
 }
 
@@ -359,6 +360,7 @@ fn openai_chat_streams_thinking_text_tool_calls_and_usage() {
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig::default(),
         None,
@@ -465,6 +467,7 @@ fn openai_responses_streams_reasoning_text_zero_arg_tool_and_usage() {
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig::default(),
         None,
@@ -610,6 +613,7 @@ fn anthropic_messages_streams_thinking_signature_text_tool_use_and_usage() {
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig::default(),
         None,
@@ -709,6 +713,7 @@ fn resilient_provider_retries_429_with_retry_after_and_503_then_succeeds() {
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         }],
         RetryBackoffConfig {
             max_retries_per_endpoint: 2,
@@ -969,6 +974,7 @@ fn resilient_provider_fails_over_across_ranked_endpoints_from_storage_resolver()
             provider_id: r.provider_id,
             credential_id: r.credential_id,
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         })
         .collect();
 
@@ -1035,6 +1041,7 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
                 provider_id: String::new(),
                 credential_id: String::new(),
                 key_tail: String::new(),
+                ..WireEndpointTarget::default()
             }],
             RetryBackoffConfig {
                 max_retries_per_endpoint: 3,
@@ -1085,6 +1092,7 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
             provider_id: String::new(),
             credential_id: String::new(),
             key_tail: String::new(),
+            ..WireEndpointTarget::default()
         };
         let provider = make_resilient_provider(
             "gpt-4.1",
@@ -1135,6 +1143,7 @@ fn resilient_provider_does_not_retry_400_or_mid_stream_drop_and_cancels_during_b
                 provider_id: String::new(),
                 credential_id: String::new(),
                 key_tail: String::new(),
+                ..WireEndpointTarget::default()
             }],
             RetryBackoffConfig {
                 max_retries_per_endpoint: 2,

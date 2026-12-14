@@ -422,9 +422,6 @@ impl Server {
             if kind != "query" || request.get("command_id").is_some_and(|value| !value.is_null()) {
                 return Err(StorageError::protocol("Swarm watch requires a query without a receipt"));
             }
-            if self.backend.backend_name() != "sqlite" {
-                return Err(StorageError::new("database_unsupported", "Swarm watch requires SQLite"));
-            }
             let watch: tofu_contracts::swarm_result_watch::Request = serde_json::from_value(payload_value)
                 .map_err(|_| StorageError::protocol("Invalid Swarm watch request"))?;
             if !watch.scope.validated() || i64::try_from(watch.scope.user_id).is_err() {
@@ -471,67 +468,65 @@ impl Server {
             ("health", "system.health") => {
                 let mut health = self.backend.health(deadline);
                 health["ownerScopedWorkerClaims"] = json!(1);
-                if self.backend.backend_name() == "sqlite" {
-                    health["ownerScopedProjectIntegration"] = json!(1);
-                    health["ownerScopedAssignmentPublication"] = json!(1);
-                    if !self.read_only_preview {
-                        health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
-                        health[tofu_contracts::coordinator_board::CAPABILITY] = json!(1);
-                        health[tofu_contracts::coordinator_deadline::CAPABILITY] = json!(1);
-                        health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] = json!(1);
-                        health[tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY] = json!(1);
-                        health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
-                        health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
-                        health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
-                        health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
-                        health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
-                        health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] = json!(1);
-                    }
-                    health["ownerScopedTurnEvents"] = json!(1);
-                    health["ownerScopedConversationAttemptBounds"] = json!(1);
-                    health["ownerScopedConversationAttemptEvents"] = json!(1);
-                    health["ownerScopedConversationAttemptRoundReceipts"] = json!(1);
-                    health["ownerScopedConversationAttemptTimingList"] = json!(1);
-                    health["ownerScopedManualCompaction"] = json!(1);
-                    health["ownerScopedSwarmStatus"] = json!(1);
-                    health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] = json!(1);
-                    health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
-                    health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] = json!(1);
-                    health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
-                    health[tofu_contracts::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] = json!(1);
-                    health["ownerScopedProjectConsultationDispatch"] = json!(1);
-                    if !self.read_only_preview {
-                        health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
-                        health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] = json!(1);
-                        health[tofu_contracts::account_patch::OPERATOR_KEY_HEALTH_FIELD] = json!(1);
-                        health[tofu_contracts::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] = json!(1);
-                        health[tofu_contracts::password_session::HEALTH_FIELD] = json!(1);
-                        health["ownerScopedAutomationExecution"] = json!(1);
-                        health["ownerScopedDesktopPairing"] = json!(1);
-                        health["ownerScopedDesktopDeviceWaits"] = json!(1);
-                        health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);
-                        health["ownerScopedDesktopDeviceWaitDelivery"] = json!(1);
-                        health["ownerScopedDesktopConnectionObservation"] = json!(1);
-                        health["ownerScopedDesktopDeviceWaitSelector"] = json!(1);
-                        health["ownerScopedDesktopConfirmation"] = json!(1);
-                        health["ownerScopedDesktopDefaults"] = json!(1);
-                        health["ownerScopedDesktopReplacement"] = json!(1);
-                        health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
-                        health["ownerScopedOrchestrationRoleExecution"] = json!(1);
-                        health[tofu_contracts::headless_completion_sqlite::CAPABILITY] = json!(1);
-                        health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] = json!(1);
-                        health[tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY] = json!(1);
-                        health[tofu_contracts::headless_completion_sqlite::STOP_CAPABILITY] = json!(1);
-                        health[tofu_contracts::headless_completion_sqlite::FREE_AGENT_CAPABILITY] = json!(1);
-                        health[tofu_contracts::headless_client_sqlite::CAPABILITY] = json!(1);
-                        health["ownerScopedOrchestrationRoleChain"] = json!(1);
-                        health["ownerScopedOrchestrationFirstEdgeBranch"] = json!(1);
-                        health["ownerScopedOrchestrationChecklistRole"] = json!(1);
-                        health["ownerScopedOrchestrationFirstEdgeChecklist"] = json!(1);
-                        health["ownerScopedOrchestrationControlRecovery"] = json!(1);
-                        health["ownerScopedOrchestrationHumanGate"] = json!(1);
-                        health["ownerScopedOrchestrationHumanGateOpen"] = json!(1);
-                    }
+                health["ownerScopedProjectIntegration"] = json!(1);
+                health["ownerScopedAssignmentPublication"] = json!(1);
+                if !self.read_only_preview {
+                    health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
+                    health[tofu_contracts::coordinator_board::CAPABILITY] = json!(1);
+                    health[tofu_contracts::coordinator_deadline::CAPABILITY] = json!(1);
+                    health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] = json!(1);
+                    health[tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY] = json!(1);
+                    health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
+                    health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
+                    health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
+                    health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
+                    health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
+                    health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] = json!(1);
+                }
+                health["ownerScopedTurnEvents"] = json!(1);
+                health["ownerScopedConversationAttemptBounds"] = json!(1);
+                health["ownerScopedConversationAttemptEvents"] = json!(1);
+                health["ownerScopedConversationAttemptRoundReceipts"] = json!(1);
+                health["ownerScopedConversationAttemptTimingList"] = json!(1);
+                health["ownerScopedManualCompaction"] = json!(1);
+                health["ownerScopedSwarmStatus"] = json!(1);
+                health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] = json!(1);
+                health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
+                health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] = json!(1);
+                health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
+                health[tofu_contracts::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] = json!(1);
+                health["ownerScopedProjectConsultationDispatch"] = json!(1);
+                if !self.read_only_preview {
+                    health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_patch::OPERATOR_KEY_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::password_session::HEALTH_FIELD] = json!(1);
+                    health["ownerScopedAutomationExecution"] = json!(1);
+                    health["ownerScopedDesktopPairing"] = json!(1);
+                    health["ownerScopedDesktopDeviceWaits"] = json!(1);
+                    health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);
+                    health["ownerScopedDesktopDeviceWaitDelivery"] = json!(1);
+                    health["ownerScopedDesktopConnectionObservation"] = json!(1);
+                    health["ownerScopedDesktopDeviceWaitSelector"] = json!(1);
+                    health["ownerScopedDesktopConfirmation"] = json!(1);
+                    health["ownerScopedDesktopDefaults"] = json!(1);
+                    health["ownerScopedDesktopReplacement"] = json!(1);
+                    health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
+                    health["ownerScopedOrchestrationRoleExecution"] = json!(1);
+                    health[tofu_contracts::headless_completion_sqlite::CAPABILITY] = json!(1);
+                    health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] = json!(1);
+                    health[tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY] = json!(1);
+                    health[tofu_contracts::headless_completion_sqlite::STOP_CAPABILITY] = json!(1);
+                    health[tofu_contracts::headless_completion_sqlite::FREE_AGENT_CAPABILITY] = json!(1);
+                    health[tofu_contracts::headless_client_sqlite::CAPABILITY] = json!(1);
+                    health["ownerScopedOrchestrationRoleChain"] = json!(1);
+                    health["ownerScopedOrchestrationFirstEdgeBranch"] = json!(1);
+                    health["ownerScopedOrchestrationChecklistRole"] = json!(1);
+                    health["ownerScopedOrchestrationFirstEdgeChecklist"] = json!(1);
+                    health["ownerScopedOrchestrationControlRecovery"] = json!(1);
+                    health["ownerScopedOrchestrationHumanGate"] = json!(1);
+                    health["ownerScopedOrchestrationHumanGateOpen"] = json!(1);
                 }
                 if let Some(pipeline) = self.backend.logical_outbox() {
                     health["logical_outbox"] = pipeline.status();
@@ -618,7 +613,7 @@ impl Server {
         let account_body = if let Some(proof_field) = account_proof_field {
             use hmac::{Hmac, Mac};
             let refused = || StorageError::new("database_forbidden", "Invalid scoped account command proof");
-            if kind != "command" || self.backend.backend_name() != "sqlite" {
+            if kind != "command" {
                 return Err(refused());
             }
             let mut body = payload.clone();
@@ -671,7 +666,6 @@ impl Server {
         if payload.contains_key(password_session::LOOKUP_SCOPE_FIELD)
             && (operation != password_session::AUTHENTICATION
                 || kind != "query"
-                || self.backend.backend_name() != "sqlite"
                 || payload.get(password_session::LOOKUP_SCOPE_FIELD) != Some(&Value::Bool(true))
                 || payload.len() != 3
                 || !payload.get("user_id").and_then(Value::as_i64).is_some_and(|owner| owner > 0)
@@ -698,8 +692,7 @@ impl Server {
             .transpose()
             .map_err(|_| read_scope_error())?;
         if account_read.is_some_and(|scope| {
-            self.backend.backend_name() != "sqlite"
-                || kind != "query"
+            kind != "query"
                 || !scope.permits(&operation)
                 || (operation == ADMIN_USER_LIST
                     && payload.get("user_id").and_then(Value::as_u64) != Some(scope.owner_user_id))
@@ -721,7 +714,7 @@ impl Server {
         let compaction = payload.get("_nativeManualCompaction") == Some(&Value::Bool(true));
         let private_compaction_record =
             payload.get("namespace").and_then(Value::as_str) == Some(crate::native_manual_compaction::RECORD_NAMESPACE);
-        if (compaction && self.backend.backend_name() != "sqlite") || (private_compaction_record && !compaction) {
+        if private_compaction_record && !compaction {
             return Err(StorageError::new("database_forbidden", "Invalid native manual compaction scope"));
         }
         let device_wait = payload.get(tofu_contracts::desktop_device_waits::NATIVE_SCOPE) == Some(&Value::Bool(true));
@@ -734,9 +727,6 @@ impl Server {
                 "database_forbidden",
                 "Native desktop wait mutation requires its owner scope",
             ));
-        }
-        if device_wait && self.backend.backend_name() != "sqlite" {
-            return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
         }
         let draft_scope = payload.get("namespace").and_then(Value::as_str)
             == Some(tofu_contracts::research_protocol_draft::NAMESPACE)

@@ -68,53 +68,100 @@ async fn project_live_oauth(
     account_rows: &[Value],
 ) -> Option<Value> {
     routes.plan_quota_network.as_ref()?;
-    let result =
-        oauth_live_quota::refresh_live_oauth_quota(routes, owner, principal, provider, doc_obj)
+    let matching_rows: Vec<&Map<String, Value>> = account_rows
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|row| {
+            row.get("provider").and_then(Value::as_str) == Some(provider)
+                && !matches!(
+                    row.get("method").and_then(Value::as_str).unwrap_or(""),
+                    "api_key" | "api_credit"
+                )
+                && row
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+        })
+        .collect();
+
+    if matching_rows.is_empty() {
+        let result =
+            oauth_live_quota::refresh_live_oauth_quota(routes, owner, principal, provider, doc_obj)
+                .await;
+        return match result {
+            Ok(entry) => Some(entry.plan_quota),
+            Err(PlanQuotaFailure::CredentialUnavailable) => None,
+            Err(error) => Some(unavailable(&reason(error))),
+        };
+    }
+
+    // Fetch each linked OAuth account's real upstream quota independently in parallel
+    // so multi-account pools surface exact per-account remaining headroom and resets.
+    let fetches: Vec<_> = matching_rows
+        .iter()
+        .map(|row| async move {
+            let id = row["account_id"].as_str().unwrap_or("").to_owned();
+            let is_default = row.get("is_default").and_then(Value::as_bool) == Some(true);
+            let res = oauth_live_quota::refresh_live_oauth_quota_for_account(
+                routes, owner, principal, provider, row, doc_obj,
+            )
             .await;
-    let reading = match result {
-        Ok(entry) => entry.plan_quota,
-        Err(PlanQuotaFailure::CredentialUnavailable) => return None,
-        Err(error) => unavailable(&reason(error)),
-    };
+            (id, is_default, res)
+        })
+        .collect();
+    let results = futures_util::future::join_all(fetches).await;
+
     let mut accounts_map = Map::new();
     let mut default_id = String::new();
-    for row in account_rows.iter().filter_map(Value::as_object) {
-        if row.get("provider").and_then(Value::as_str) != Some(provider) {
-            continue;
+    let mut any_credential = false;
+    for (id, is_default, res) in results {
+        if is_default {
+            default_id = id.clone();
         }
-        let method = row.get("method").and_then(Value::as_str).unwrap_or("");
-        if matches!(method, "api_key" | "api_credit") {
-            continue;
+        match res {
+            Ok(entry) => {
+                any_credential = true;
+                accounts_map.insert(id, entry.plan_quota);
+            }
+            Err(PlanQuotaFailure::CredentialUnavailable) => {
+                accounts_map.insert(id, unavailable("credential_unavailable"));
+            }
+            Err(error) => {
+                any_credential = true;
+                accounts_map.insert(id, unavailable(&reason(error)));
+            }
         }
-        let Some(id) = row
-            .get("account_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        if row.get("is_default").and_then(Value::as_bool) == Some(true) {
-            default_id = id.to_owned();
-        }
-        accounts_map.insert(id.to_owned(), reading.clone());
+    }
+    if !any_credential {
+        return None;
     }
     if default_id.is_empty() {
         if let Some(first_id) = accounts_map.keys().next() {
             default_id = first_id.clone();
         }
     }
-    if accounts_map.is_empty() {
-        return Some(reading);
-    }
-    let mut summary = if reading["status"] == "unavailable" {
-        reading
+    let all_unavailable = accounts_map
+        .values()
+        .all(|reading| reading["status"] == "unavailable");
+    let mut summary = if all_unavailable {
+        accounts_map
+            .get(&default_id)
+            .or_else(|| accounts_map.values().next())
+            .cloned()
+            .unwrap_or_else(|| unavailable("unavailable"))
     } else {
         let input = json!({
             "accounts": accounts_map,
             "default_account_id": default_id,
             "now": now_seconds() as i64,
         });
-        op_summarize_plan_usage(&input).unwrap_or(reading)
+        op_summarize_plan_usage(&input).unwrap_or_else(|_| {
+            accounts_map
+                .get(&default_id)
+                .or_else(|| accounts_map.values().next())
+                .cloned()
+                .unwrap_or_else(|| unavailable("unavailable"))
+        })
     };
     if summary.get("accounts").is_none() {
         summary["accounts"] = Value::Object(accounts_map);

@@ -331,6 +331,7 @@ fn summary_provider(
         sleep_fn: None,
         circuit_breaker: None,
         wire_extras: None,
+        oauth_manager: None,
     }
 }
 

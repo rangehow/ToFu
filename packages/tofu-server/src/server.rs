@@ -36,14 +36,14 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         Arc::clone(&logger),
     )?;
     #[cfg(target_os = "linux")]
-    let _resource_egress = match composition.bind_resource_egress() {
-        Ok(listener) => listener,
+    let _resource_egress = match composition.bind_resource_egress().await {
+        Ok(listeners) => listeners,
         Err(error) => {
             logger.warn(
                 "server.resource_egress.unavailable",
                 &[("detail", error.to_string())],
             );
-            None
+            Vec::new()
         }
     };
     let local = listener.local_addr().map_err(ServerError::Bind)?;
@@ -173,26 +173,34 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
                 .await
         })
     };
-    // TODO(enterprise): sweep project dispatch state across all active tenant
-    // owners instead of binding a single storage_owner_id.
-    let dispatch_sweeper = composition
-        .storage_owner_id
-        .and_then(|owner| i64::try_from(owner).ok())
-        .map(|owner| {
-            tofu_front_host::project_dispatch_service::spawn_sweeper(
-                Arc::clone(&composition.native_routes),
-                owner,
-            )
-        });
+    let dispatch_sweeper = composition.storage_owner_id.map(|primary_owner| {
+        let routes = Arc::clone(&composition.native_routes);
+        let owner_routes = Arc::clone(&composition.native_routes);
+        let uses_sql_sidecar = composition.uses_sql_sidecar();
+        tofu_front_host::project_dispatch_service::spawn_multi_owner_sweeper(routes, move || {
+            let owner_routes = Arc::clone(&owner_routes);
+            async move {
+                crate::composition::enumerate_active_owners(
+                    &owner_routes,
+                    Some(primary_owner),
+                    uses_sql_sidecar,
+                )
+                .await
+                .into_iter()
+                .filter_map(|id| i64::try_from(id).ok())
+                .collect()
+            }
+        })
+    });
     #[cfg(unix)]
-    let knowledge_worker = composition
-        .knowledge_enrichment
-        .clone()
-        .map(|(worker, execution)| {
-            let stopping = Arc::clone(&stop_knowledge);
-            let logger = Arc::clone(&logger);
-            tokio::spawn(worker.run(stopping, logger, move || execution.compaction_transport()))
-        });
+    let knowledge_worker = composition.knowledge_enrichment.as_ref().map(|_| {
+        let composition = Arc::clone(&composition);
+        let stopping = Arc::clone(&stop_knowledge);
+        let logger = Arc::clone(&logger);
+        tokio::spawn(async move {
+            composition.run_knowledge_enrichment(stopping, logger).await;
+        })
+    });
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
     stop_timer_recovery.cancel();
     stop_billing_reaper.cancel();

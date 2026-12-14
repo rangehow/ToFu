@@ -420,7 +420,7 @@ impl SqlSession {
             ));
         }
         let conversation_diagnostic =
-            self.backend == "sqlite" && operation == "conversation.diagnostic";
+            self.capabilities.supports_native_execution && operation == "conversation.diagnostic";
         if conversation_diagnostic
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.contains_key("tenant_id"))
@@ -430,7 +430,8 @@ impl SqlSession {
                 "Conversation diagnostic escaped the configured owner",
             ));
         }
-        let daily_cost_read = self.backend == "sqlite" && operation == "daily_cost.latest";
+        let daily_cost_read =
+            self.capabilities.supports_native_execution && operation == "daily_cost.latest";
         if daily_cost_read
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.len() != 1)

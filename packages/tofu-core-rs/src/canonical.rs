@@ -67,7 +67,7 @@ fn unsupported<T>(what: &str) -> Result<T> {
     Err(Unsupported(what.to_owned()).into())
 }
 
-const API_MESSAGE_FIELDS: [&str; 9] = [
+const API_MESSAGE_FIELDS: [&str; 10] = [
     "role",
     "content",
     "name",
@@ -77,6 +77,7 @@ const API_MESSAGE_FIELDS: [&str; 9] = [
     "thinking_signature",
     "reasoning_details",
     "cache_control",
+    "_responses_reasoning_items",
 ];
 const SEAM_SOURCE_FIELDS: [&str; 5] = [
     "_contextComposer",
@@ -91,11 +92,12 @@ const SIDECARS: [&str; 3] = [
     "_anthropic_content_blocks",
     "_reasoning_continuity",
 ];
-const ASSISTANT_REPLAY_FIELDS: [&str; 6] = [
+const ASSISTANT_REPLAY_FIELDS: [&str; 7] = [
     "reasoning_content",
     "thinking_signature",
     "reasoning_details",
     "_responses_items",
+    "_responses_reasoning_items",
     "_anthropic_content_blocks",
     "_reasoning_continuity",
 ];
@@ -146,7 +148,8 @@ fn strip_non_api_fields(
             || (!allow_engine_reasoning
                 && (truthy(source.get("reasoning_content"))
                     || truthy(source.get("reasoning_details"))
-                    || truthy(source.get("thinking_signature"))))
+                    || truthy(source.get("thinking_signature"))
+                    || truthy(source.get("_responses_reasoning_items"))))
         {
             return unsupported("reasoning or native replay sidecars");
         }
@@ -521,6 +524,7 @@ fn survives_tool_call_strip(message: &Msg) -> bool {
             "reasoning_details",
             "thinking_signature",
             "_responses_items",
+            "_responses_reasoning_items",
             "_anthropic_content_blocks",
         ]
         .iter()
@@ -631,6 +635,7 @@ fn drop_empty_assistant_messages(messages: Vec<Msg>) -> Vec<Msg> {
             "reasoning_details",
             "thinking_signature",
             "_responses_items",
+            "_responses_reasoning_items",
             "_anthropic_content_blocks",
         ]
         .iter()

@@ -6,20 +6,24 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::control::{WorkerControl, WorkerLeaseClock};
+use crate::control::{
+    decode_pg_wake_payload, encode_pg_wake_payloads, WorkerControl, WorkerLeaseClock, PG_NOTIFY_CHANNEL,
+};
 use crate::error::{map_failure, Failure, OpResult, StorageError};
 use crate::mount;
 use crate::params;
-use crate::pg_wire::{PgConfig, PgConnection, PgPool};
+use crate::pg_wire::{PgConfig, PgConnection, PgInterruptHandle, PgPool};
 use crate::receipt;
 use crate::schema;
 use crate::session::{Row, Session, SqlValue};
-use crate::sync_util::lock_unpoisoned;
+use crate::sync_util::{lock_unpoisoned, wait_timeout_unpoisoned};
 use crate::turn_projection_cache::TurnProjectionCache;
 
 const MAX_DSN_FILE_BYTES: u64 = 16 * 1024;
@@ -920,13 +924,186 @@ enum TxPhase {
     Rollback,
 }
 
+/// Wait window per `wait_notification` socket read on the dedicated `LISTEN`
+/// connection; acts only as a liveness check while the thread sleeps in the
+/// kernel waiting for server push frames.
+const PG_NOTIFY_KEEPALIVE_WAIT: Duration = Duration::from_secs(30);
+/// Brief pause between reconnect attempts after a dropped `LISTEN` connection,
+/// immediately interruptible by `PgBackend::close()`.
+const PG_NOTIFY_RECONNECT_WAIT: Duration = Duration::from_millis(200);
+
+struct PgNotifyMetrics {
+    connected: AtomicBool,
+    received: AtomicU64,
+    published: AtomicU64,
+    reconnects: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl Default for PgNotifyMetrics {
+    fn default() -> Self {
+        Self {
+            connected: AtomicBool::new(false),
+            received: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        }
+    }
+}
+
+struct PgNotifyListener {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    interrupt: Arc<Mutex<Option<PgInterruptHandle>>>,
+    metrics: Arc<PgNotifyMetrics>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PgNotifyListener {
+    fn start(config: PgConfig, origin: String, worker_control: Arc<WorkerControl>) -> Self {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let interrupt = Arc::new(Mutex::new(None));
+        let metrics = Arc::new(PgNotifyMetrics::default());
+
+        let t_stop = Arc::clone(&stop);
+        let t_interrupt = Arc::clone(&interrupt);
+        let t_metrics = Arc::clone(&metrics);
+        let listener_cfg = config.with_application_name("tofu-storage-notify");
+
+        let handle = thread::Builder::new()
+            .name("tofu-pg-notify".into())
+            .spawn(move || {
+                let mut had_connection = false;
+                loop {
+                    if *lock_unpoisoned(&t_stop.0) {
+                        break;
+                    }
+                    let mut conn = match PgConnection::connect(&listener_cfg) {
+                        Ok(conn) => conn,
+                        Err(_) => {
+                            t_metrics.connected.store(false, Ordering::Release);
+                            t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                            if wait_stop_or_timeout(&t_stop, PG_NOTIFY_RECONNECT_WAIT) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    if let Ok(handle) = conn.interrupt_handle() {
+                        let mut slot = lock_unpoisoned(&t_interrupt);
+                        if *lock_unpoisoned(&t_stop.0) {
+                            drop(slot);
+                            conn.terminate();
+                            break;
+                        }
+                        *slot = Some(handle);
+                    }
+                    if conn.listen(PG_NOTIFY_CHANNEL).is_err() {
+                        *lock_unpoisoned(&t_interrupt) = None;
+                        t_metrics.connected.store(false, Ordering::Release);
+                        t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                        conn.terminate();
+                        if wait_stop_or_timeout(&t_stop, PG_NOTIFY_RECONNECT_WAIT) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if had_connection {
+                        t_metrics.reconnects.fetch_add(1, Ordering::Relaxed);
+                    }
+                    had_connection = true;
+                    t_metrics.connected.store(true, Ordering::Release);
+
+                    loop {
+                        if *lock_unpoisoned(&t_stop.0) {
+                            break;
+                        }
+                        match conn.wait_notification(PG_NOTIFY_KEEPALIVE_WAIT) {
+                            Ok(Some(notif)) => {
+                                if notif.channel == PG_NOTIFY_CHANNEL {
+                                    if let Some(wake) = decode_pg_wake_payload(&notif.payload) {
+                                        if worker_control.apply_remote_wake(&wake, &origin) {
+                                            t_metrics.received.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(_) => {
+                                if !*lock_unpoisoned(&t_stop.0) {
+                                    t_metrics.errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    t_metrics.connected.store(false, Ordering::Release);
+                    *lock_unpoisoned(&t_interrupt) = None;
+                    conn.terminate();
+                    if wait_stop_or_timeout(&t_stop, PG_NOTIFY_RECONNECT_WAIT) {
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        Self { stop, interrupt, metrics, thread: Mutex::new(handle) }
+    }
+
+    fn stop_and_join(&self) {
+        {
+            let mut stopped = lock_unpoisoned(&self.stop.0);
+            *stopped = true;
+            self.stop.1.notify_all();
+        }
+        if let Some(handle) = lock_unpoisoned(&self.interrupt).take() {
+            handle.interrupt();
+        }
+        if let Some(thread) = lock_unpoisoned(&self.thread).take() {
+            let _ = thread.join();
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.metrics.connected.load(Ordering::Acquire)
+    }
+
+    fn record_published(&self, count: u64) {
+        if count > 0 {
+            self.metrics.published.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "channel": PG_NOTIFY_CHANNEL,
+            "connected": self.is_connected(),
+            "received": self.metrics.received.load(Ordering::Relaxed),
+            "published": self.metrics.published.load(Ordering::Relaxed),
+            "reconnects": self.metrics.reconnects.load(Ordering::Relaxed),
+            "errors": self.metrics.errors.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn wait_stop_or_timeout(stop: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let guard = lock_unpoisoned(&stop.0);
+    if *guard {
+        return true;
+    }
+    let (guard, _) = wait_timeout_unpoisoned(&stop.1, guard, duration);
+    *guard
+}
+
 pub struct PgBackend {
     pub config: PgBackendConfig,
     read_pool: PgPool,
     write_pool: PgPool,
     pub event_read_epoch: String,
-    pub worker_control: WorkerControl,
+    pub worker_control: Arc<WorkerControl>,
     pub lease_clock: Option<WorkerLeaseClock>,
+    notify_listener: PgNotifyListener,
     preflight: Value,
     metrics: Mutex<PgMetrics>,
     turn_projection_cache: TurnProjectionCache,
@@ -1044,7 +1221,7 @@ impl PgBackend {
             idle_life,
         );
         let write_pool = PgPool::new(
-            base_pg.with_application_name("tofu-storage-write"),
+            base_pg.clone().with_application_name("tofu-storage-write"),
             config.write_pool_size,
             max_life,
             idle_life,
@@ -1073,19 +1250,29 @@ impl PgBackend {
         }
 
         let turn_projection_cache = TurnProjectionCache::new(config.turn_projection_cache_mib * 1024 * 1024);
+        let event_read_epoch = uuid::Uuid::new_v4().simple().to_string();
+        let worker_control = Arc::new(WorkerControl::default());
+        let notify_listener = PgNotifyListener::start(base_pg, event_read_epoch.clone(), Arc::clone(&worker_control));
 
         Ok(Self {
             config,
             read_pool,
             write_pool,
-            event_read_epoch: uuid::Uuid::new_v4().simple().to_string(),
-            worker_control: WorkerControl::default(),
+            event_read_epoch,
+            worker_control,
             lease_clock: None,
+            notify_listener,
             preflight,
             metrics: Mutex::new(PgMetrics { queries: 0, commands: 0, retries: 0, failures: 0 }),
             turn_projection_cache,
             closed: Mutex::new(false),
         })
+    }
+
+    /// True once the dedicated PostgreSQL `LISTEN` connection has subscribed to
+    /// [`PG_NOTIFY_CHANNEL`] and is ready to deliver cross-replica wakeups.
+    pub fn notify_listener_connected(&self) -> bool {
+        self.notify_listener.is_connected()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1115,7 +1302,7 @@ impl PgBackend {
             let remaining_ms = ((remaining_s * 1000.0) as i64).max(1);
             let lock_ms = remaining_ms.min(2000);
 
-            let outcome: OpResult<(T, Option<crate::session::WorkerHints>)> = (|| {
+            let outcome: OpResult<(T, Option<crate::session::WorkerHints>, u64)> = (|| {
                 let conn = lease.connection_mut();
                 let _ = conn.set_io_timeout(Some(Duration::from_millis((remaining_ms as u64).saturating_add(2000))));
                 // Collapse BEGIN + transaction mode + 3 timeout settings into one
@@ -1146,23 +1333,36 @@ impl PgBackend {
                 if readonly {
                     phase = TxPhase::Rollback;
                     conn.rollback()?;
-                    Ok((value, None))
+                    Ok((value, None, 0u64))
                 } else {
+                    let wake_payloads = encode_pg_wake_payloads(
+                        &self.event_read_epoch,
+                        hints.queue_changed,
+                        &hints.cancelled_tasks,
+                        &hints.conversation_changes,
+                        &hints.swarm_result_changes,
+                    );
+                    let published = wake_payloads.len() as u64;
+                    for wake_payload in &wake_payloads {
+                        conn.notify(PG_NOTIFY_CHANNEL, wake_payload)?;
+                    }
                     phase = TxPhase::Commit;
                     conn.commit()?;
-                    Ok((value, Some(hints)))
+                    Ok((value, Some(hints), published))
                 }
             })();
 
             match outcome {
-                Ok((value, hints)) => {
+                Ok((value, hints, published)) => {
                     pool.release(lease);
+                    self.notify_listener.record_published(published);
                     if let Some(hints) = hints {
                         self.worker_control.publish(
                             hints.queue_changed,
                             &hints.cancelled_tasks,
                             &hints.conversation_changes,
                         );
+                        self.worker_control.publish_swarm_results(hints.swarm_result_changes);
                     }
                     return Ok(value);
                 }
@@ -1351,6 +1551,7 @@ impl PgBackend {
             "write_pool_rotations": wp_rot.max(0),
             "read_pool": rp,
             "write_pool": wp,
+            "notify_listener": self.notify_listener.snapshot(),
             "turn_projection_cache": self.turn_projection_cache.stats(),
         })
     }
@@ -1412,12 +1613,19 @@ impl PgBackend {
 
     pub fn close(&self) {
         *lock_unpoisoned(&self.closed) = true;
+        self.notify_listener.stop_and_join();
         self.read_pool.begin_close();
         self.write_pool.begin_close();
         self.read_pool.close();
         self.write_pool.close();
         self.worker_control.close();
         self.turn_projection_cache.clear();
+    }
+}
+
+impl Drop for PgBackend {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

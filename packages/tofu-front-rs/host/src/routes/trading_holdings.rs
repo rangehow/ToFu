@@ -9,7 +9,7 @@ use super::{v4_json_response, v4_problem_with_code, v4_storage_problem, NativeRo
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::json;
-use tofu_contracts::generated_api_v1::{TradingHolding, TradingPortfolio};
+use tofu_api_contracts::generated_api_v1::{TradingHolding, TradingPortfolio};
 
 const PATH: &str = "/api/v4/trading/holdings";
 const HOLDINGS: &str = "trading_holdings";

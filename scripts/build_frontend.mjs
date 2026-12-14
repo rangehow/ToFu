@@ -136,15 +136,15 @@ async function readViteAuthoringDigest() {
  * markdown and ini grammars moved to the shared lazy highlight.js chunk, so
  * the measured startup graph fell from 631.2 to 627.4 KiB. The ceiling
  * ratchets down to lock that structural saving in; the restart policy below
- * keeps an overage from blocking a restart. */
+ * keeps an overage from blocking a restart. 508 (Wave P1, 2026-12-14):
+ * lazy-split rich-response, rich tool-round presenters, highlight.js core +
+ * grammars, model-brand-icons, 13 non-startup API endpoint domains, retained
+ * swarm/presence/mobile-panels/upload-preview runtime bundles, inline editor,
+ * coordination tool cards, cache-break dictionary, and human-guidance actions,
+ * and compiled CONVERSATION_SYNC_SCHEMAS to direct TS validators, cutting
+ * main.ts from 627.9 to 488.4 KiB gzip (-139.5 KiB / -22.2%). */
 const BUILD_MAIN_MAX_KIB = Math.max(1,
-  // Owner decision 2026-11-24: 623 -> 630. The published v0.19.3 graph
-  // (622.4 KiB under classic zlib) predates the current measuring toolchain:
-  // Node 22's motley/zlib-ng gzips the SAME startup graph ~3.5 KiB larger
-  // (625.9 KiB; node 22.6 and 22.23 emit identical hashes), so the old
-  // ceiling rejected every faithful rebuild. See
-  // docs/FRONTEND_ARCHITECTURE.md, "First-paint ceiling".
-  Number.parseInt(process.env.TOFU_BUILD_MAIN_MAX_KIB || '', 10) || 628);
+  Number.parseInt(process.env.TOFU_BUILD_MAIN_MAX_KIB || '', 10) || 508);
 
 /* Owner decision 2026-11-27: a restart must never be refused because the
  * startup graph crossed this ceiling. Automatic artifact preparation

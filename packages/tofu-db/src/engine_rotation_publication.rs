@@ -145,6 +145,7 @@ impl Engine {
         outcome: io::Result<()>,
     ) -> io::Result<u64> {
         self.async_publication_in_flight = false;
+        self.notify_publication_lane_free();
         let outcome = match (outcome, prepared.snapshot.take()) {
             // Abandoned before any CONTROL write (its WAL cover missed the
             // barrier deadline): nothing landed and CONTROL still names the

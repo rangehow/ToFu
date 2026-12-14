@@ -3,6 +3,7 @@
  * Dependencies: native UI factories. No path resolution, markup or network IO;
  * only panel-owned published-ID endpoints/actions can initiate delivery.
  */
+import '../styles/application/18-artifact-file-card.css';
 import type { ArtifactPreviewLink, ArtifactPreviewPage, ArtifactPreviewPages } from '../api/endpoint-registry/artifacts';
 import { createButton, createDialog, createDisclosureSummary } from '../ui';
 

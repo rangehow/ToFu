@@ -448,9 +448,10 @@ function _mirrorRailGeometry() {
    * one grant). .chat-inner's inline value overrides the stylesheet's 232px
    * fallback; clearing it (no rail) restores the stylesheet default. */
   const paneW = cont ? cont.clientWidth : 0;
+  const dockOpen = document.body.classList.contains('conv-dock-open');
   const msgMeasure = parseFloat(
     getComputedStyle(chatInner).getPropertyValue('--msg-measure')) || 820;
-  const granted = _adaptiveRailWidth(paneW, msgMeasure);
+  const granted = dockOpen ? 0 : _adaptiveRailWidth(paneW, msgMeasure);
   const rw = granted > 0 ? granted + 'px' : '';
   const rg = granted > 0 ? _RAIL_GAP + 'px' : '';
   /* Skip the write when unchanged — a no-op setProperty still invalidates
@@ -801,6 +802,9 @@ const _cinemaDirectorController = (() => {
     onVisibilityChange: () => {
       if (typeof _scheduleReflow === 'function') _scheduleReflow();
     },
+    onSnapshotChange: () => {
+      runtimeScope.syncConversationDock?.();
+    },
   };
   const ensure = () => {
     if (instance) return Promise.resolve(instance);
@@ -849,6 +853,21 @@ const _cinemaDirectorController = (() => {
     },
     closeDrawer() {
       instance?.closeDrawer();
+    },
+    getSnapshot() {
+      return instance ? instance.getSnapshot?.() ?? null : null;
+    },
+    openSlideStudio(deckPath, convId, page) {
+      if (instance) { instance.openSlideStudio?.(deckPath, convId, page); return; }
+      void ensure().then((ctrl) => ctrl?.openSlideStudio?.(deckPath, convId, page));
+    },
+    openVideoTheater(src, caption, opts) {
+      if (instance) { instance.openVideoTheater?.(src, caption, opts); return; }
+      void ensure().then((ctrl) => ctrl?.openVideoTheater?.(src, caption, opts));
+    },
+    previewImage(src, caption) {
+      if (instance) { instance.previewImage?.(src, caption); return; }
+      void ensure().then((ctrl) => ctrl?.previewImage?.(src, caption));
     },
   };
 })();
@@ -1204,6 +1223,7 @@ function _startBuildWatch() {
       openShortcutsHelp: () => runtimeScope.openShortcutsHelp?.(),
       openSettings: () => runtimeScope.openSettings?.(),
       toggleSidebar: () => toggleSidebar(),
+      toggleConversationDock: () => runtimeScope.toggleConversationDock?.(),
       closeApply: closeApplyModal, closePreview,
       closeMemory: () => runtimeScope.closeMemoryModal?.(),
       closeUpdate: () => runtimeScope.closeUpdateModal?.(),

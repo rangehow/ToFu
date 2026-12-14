@@ -5,6 +5,7 @@
 
 pub mod anchor;
 pub mod common;
+pub mod context_ledger;
 pub mod continuity;
 pub mod evidence;
 pub mod handoff;

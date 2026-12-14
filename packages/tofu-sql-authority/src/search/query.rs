@@ -2,6 +2,7 @@
 //! projection, never transcripts (`contracts/conversation_search_v2.json`),
 //! plus `adapters/search_support`'s accelerator budget.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -174,17 +175,29 @@ fn header_hit(conversation_id: &str, match_field: &str) -> Value {
            "match_field": match_field, "turn_id": null, "ordinal": null})
 }
 
-fn column_text(row: &Row, column: &str) -> String {
-    row.get(column).text_or_empty()
+fn column_text_cow<'a>(row: &'a Row, column: &str) -> Cow<'a, str> {
+    let value = row.get(column);
+    match value.as_str() {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(value.text_or_empty()),
+    }
+}
+
+fn lower_cow(text: &str) -> String {
+    if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        lower(text)
+    }
 }
 
 fn snippet(session: &Session<'_>, row: &Row, user_id: i64, query: &str, radius: i64) -> OpResult<Value> {
     let conversation_id = py_str(row.require("id")?);
-    let title = column_text(row, "title");
-    if lower(&title).contains(query) {
+    let title = column_text_cow(row, "title");
+    if lower_cow(&title).contains(query) {
         return Ok(header_hit(&conversation_id, "title"));
     }
-    if lower(&conversation_id).contains(query) {
+    if lower_cow(&conversation_id).contains(query) {
         return Ok(header_hit(&conversation_id, "id"));
     }
     let first = split(query)[0];
@@ -205,36 +218,57 @@ fn snippet(session: &Session<'_>, row: &Row, user_id: i64, query: &str, radius: 
 
 fn chunk_snippet(chunk: &Row, conversation_id: &str, query: &str, radius: i64) -> OpResult<Value> {
     let first = split(query)[0];
-    let text: Vec<char> = column_text(chunk, "search_text").chars().collect();
-    let source: String = text.iter().collect();
-    let folded: Vec<char> = lower(&source).chars().collect();
-    let query_chars: Vec<char> = query.chars().collect();
-    let first_chars: Vec<char> = first.chars().collect();
-    let (position, term_len) = match text::find(&folded, &query_chars) {
-        Some(position) => (Some(position), query_chars.len()),
-        None => (text::find(&folded, &first_chars), first_chars.len()),
-    };
+    let source = column_text_cow(chunk, "search_text");
     let mut snippet = String::new();
-    if let Some(position) = position {
-        if radius > 0 {
-            let (mut start_index, mut end_index) = (text.len(), text.len());
-            let mut offset = 0usize;
-            for (index, character) in text.iter().enumerate() {
-                let next_offset = offset + lower_len(*character);
-                if offset <= position && position < next_offset {
-                    start_index = index;
+    if source.is_ascii() && query.is_ascii() {
+        let folded = source.to_ascii_lowercase();
+        let (position, term_len) = match folded.find(query) {
+            Some(pos) => (Some(pos), query.len()),
+            None => (folded.find(first), first.len()),
+        };
+        if let Some(position) = position {
+            if radius > 0 {
+                let radius = radius as usize;
+                let start = position.saturating_sub(radius);
+                let end = source.len().min(position + term_len + radius);
+                let window = &source[start.min(end)..end];
+                if window.as_bytes().contains(&b'\n') {
+                    snippet = format!("…{}…", text::strip(&window.replace('\n', " ")));
+                } else {
+                    snippet = format!("…{}…", text::strip(window));
                 }
-                if offset < position + term_len && position + term_len <= next_offset {
-                    end_index = index + 1;
-                    break;
-                }
-                offset = next_offset;
             }
-            let radius = radius as usize;
-            let start = start_index.saturating_sub(radius);
-            let end = text.len().min(end_index + radius);
-            let window: String = text[start.min(end)..end].iter().collect();
-            snippet = format!("…{}…", text::strip(&window.replace('\n', " ")));
+        }
+    } else {
+        let text: Vec<char> = source.chars().collect();
+        let folded: Vec<char> = lower(&source).chars().collect();
+        let query_chars: Vec<char> = query.chars().collect();
+        let first_chars: Vec<char> = first.chars().collect();
+        let (position, term_len) = match text::find(&folded, &query_chars) {
+            Some(position) => (Some(position), query_chars.len()),
+            None => (text::find(&folded, &first_chars), first_chars.len()),
+        };
+        if let Some(position) = position {
+            if radius > 0 {
+                let (mut start_index, mut end_index) = (text.len(), text.len());
+                let mut offset = 0usize;
+                for (index, character) in text.iter().enumerate() {
+                    let next_offset = offset + lower_len(*character);
+                    if offset <= position && position < next_offset {
+                        start_index = index;
+                    }
+                    if offset < position + term_len && position + term_len <= next_offset {
+                        end_index = index + 1;
+                        break;
+                    }
+                    offset = next_offset;
+                }
+                let radius = radius as usize;
+                let start = start_index.saturating_sub(radius);
+                let end = text.len().min(end_index + radius);
+                let window: String = text[start.min(end)..end].iter().collect();
+                snippet = format!("…{}…", text::strip(&window.replace('\n', " ")));
+            }
         }
     }
     let turn_id = py_str(chunk.require("turn_id")?);
@@ -376,16 +410,24 @@ fn scan_state(value: Option<&Value>, query: &str) -> OpResult<Option<Map<String,
     Ok(extension.as_object().cloned())
 }
 
-/// `_chunk_rank(chunk, query)`.
-fn chunk_rank(chunk: &Row, query: &str) -> OpResult<(bool, bool, bool, i64, String, i64)> {
+type ChunkRankKey = (bool, bool, bool, i64, String, i64);
+
+/// `_chunk_rank(chunk, query)` reusing an already-evaluated `phrase_hit`.
+fn chunk_rank_with_hit(chunk: &Row, phrase_hit: bool) -> OpResult<ChunkRankKey> {
     Ok((
-        !lower(&column_text(chunk, "search_text")).contains(query),
+        !phrase_hit,
         chunk.require("role")?.as_str() != Some("user"),
         chunk.require("match_field")?.as_str() != Some("originalContent"),
         int(chunk.require("ordinal")?)?,
         py_str(chunk.require("turn_id")?),
         int(chunk.require("chunk_index")?)?,
     ))
+}
+
+/// `_chunk_rank(chunk, query)`.
+fn chunk_rank(chunk: &Row, query: &str) -> OpResult<ChunkRankKey> {
+    let phrase_hit = lower_cow(&column_text_cow(chunk, "search_text")).contains(query);
+    chunk_rank_with_hit(chunk, phrase_hit)
 }
 
 fn word_mask(words: &[&str], text: &str) -> i64 {
@@ -452,9 +494,9 @@ fn portable_page(session: &Session<'_>, request: &Request<'_>) -> OpResult<Value
         for header in &headers {
             headers_read += 1;
             let cid = py_str(header.require("id")?);
-            let title = lower(&column_text(header, "title"));
+            let title = lower_cow(&column_text_cow(header, "title"));
             let title_hit = title.contains(query);
-            let id_hit = lower(&cid).contains(query);
+            let id_hit = lower_cow(&cid).contains(query);
             let pending_map = if json::truthy(&pending) { pending.as_object().cloned() } else { None };
             let mut phrase_hit = title_hit
                 || id_hit
@@ -466,6 +508,7 @@ fn portable_page(session: &Session<'_>, request: &Request<'_>) -> OpResult<Value
             let mut chunk_after = pending_map.as_ref().map(|map| map["after"].clone()).unwrap_or(Value::Null);
             let mut best = pending_map.as_ref().map(|map| map["best"].clone()).unwrap_or(Value::Null);
             let mut best_chunk: Option<Row> = None;
+            let mut best_rank: Option<ChunkRankKey> = None;
             if let Value::Array(point) = &best {
                 let mut values = params![user_id, cid.as_str()].to_vec();
                 values.extend(point_params(&Value::Array(vec![point[1].clone(), point[2].clone()])));
@@ -474,6 +517,9 @@ fn portable_page(session: &Session<'_>, request: &Request<'_>) -> OpResult<Value
                      WHERE user_id=? AND conversation_id=? AND turn_id=? AND chunk_index=?",
                     &values,
                 )?;
+                if let Some(chunk) = &best_chunk {
+                    best_rank = Some(chunk_rank(chunk, query)?);
+                }
                 chunks_read += 1;
             }
             let mut complete = title_hit || id_hit;
@@ -503,21 +549,19 @@ fn portable_page(session: &Session<'_>, request: &Request<'_>) -> OpResult<Value
                 )?;
                 chunks_read += chunk_rows.len() as i64;
                 for chunk in &chunk_rows {
-                    let text = lower(&column_text(chunk, "search_text"));
-                    let point = json!([
-                        int(chunk.require("ordinal")?)?,
-                        py_str(chunk.require("turn_id")?),
-                        int(chunk.require("chunk_index")?)?
-                    ]);
+                    let text = lower_cow(&column_text_cow(chunk, "search_text"));
                     mask |= word_mask(&words, &text);
-                    phrase_hit |= text.contains(query);
+                    let chunk_phrase_hit = text.contains(query);
+                    phrase_hit |= chunk_phrase_hit;
                     if text.contains(words[0]) {
-                        let better = match &best_chunk {
+                        let candidate_rank = chunk_rank_with_hit(chunk, chunk_phrase_hit)?;
+                        let better = match &best_rank {
                             None => true,
-                            Some(current) => chunk_rank(chunk, query)? < chunk_rank(current, query)?,
+                            Some(current_rank) => candidate_rank < *current_rank,
                         };
                         if better {
-                            best = point;
+                            best = json!([candidate_rank.3, candidate_rank.4.as_str(), candidate_rank.5]);
+                            best_rank = Some(candidate_rank);
                             best_chunk = Some(chunk.clone());
                         }
                     }
@@ -682,4 +726,98 @@ pub fn attach_search_coverage(result: Value, status: &Map<String, Value>) -> Val
     result.insert("coverage".into(), Value::String(coverage.into()));
     result.insert("coverage_reasons".into(), Value::Array(unique_reasons));
     Value::Object(result)
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "perf benchmark"]
+    fn bench_portable_page_1000_chunks() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE storage_search_conversations (
+                    id TEXT NOT NULL, user_id INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    generation_token TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(user_id, id)
+                );
+                CREATE TABLE storage_search_chunks (
+                    user_id BIGINT NOT NULL, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                    chunk_index BIGINT NOT NULL, ordinal BIGINT NOT NULL, role TEXT NOT NULL,
+                    match_field TEXT NOT NULL, search_text TEXT NOT NULL, folded_text TEXT NOT NULL,
+                    generation_token TEXT NOT NULL,
+                    PRIMARY KEY(user_id, conversation_id, turn_id, chunk_index)
+                );
+                CREATE INDEX idx_storage_search_chunks_owner
+                    ON storage_search_chunks(user_id, conversation_id, ordinal, turn_id, chunk_index);",
+            )
+            .unwrap();
+        connection.execute_batch("BEGIN").unwrap();
+        {
+            let mut conv_stmt =
+                connection.prepare("INSERT INTO storage_search_conversations VALUES (?,?,?,?,?)").unwrap();
+            let mut chunk_stmt =
+                connection.prepare("INSERT INTO storage_search_chunks VALUES (?,?,?,?,?,?,?,?,?,?)").unwrap();
+            let filler = "The storage authority coordinates durable transactions across sqlite and postgres backends. "
+                .repeat(14);
+            for c in 0..20i64 {
+                let cid = format!("conv-{c:03}");
+                conv_stmt
+                    .execute(rusqlite::params![cid, 1i64, 1760000000000i64 + c * 1000, "gen1", format!("Session {c}")])
+                    .unwrap();
+                for k in 0..50i64 {
+                    let hit = if k % 5 == 0 { " Checkpoint Journal Recovery " } else { " " };
+                    let text = format!("{filler}{hit}chunk {c}:{k} details and observations.");
+                    let folded = lower(&text);
+                    chunk_stmt
+                        .execute(rusqlite::params![
+                            1i64,
+                            cid,
+                            format!("turn-{k:03}"),
+                            0i64,
+                            k,
+                            if k % 2 == 0 { "user" } else { "assistant" },
+                            "originalContent",
+                            text,
+                            folded,
+                            "gen1",
+                        ])
+                        .unwrap();
+                }
+            }
+        }
+        connection.execute_batch("COMMIT").unwrap();
+
+        let session = Session::new(&connection, "bench", None, false);
+        let req = Request { user_id: 1, query: "checkpoint journal", limit: 50, radius: 40, cursor: None };
+        let iters = 20usize;
+        let start = Instant::now();
+        let mut last = Value::Null;
+        for _ in 0..iters {
+            // Walk all pages to scan the full 1,000 chunks.
+            let mut cur: Option<Value> = None;
+            let mut total_items = 0usize;
+            loop {
+                let r = Request { cursor: cur.as_ref(), ..req };
+                let page_val = portable_page(&session, &r).unwrap();
+                total_items += page_val["items"].as_array().unwrap().len();
+                let next = page_val["next_cursor"].clone();
+                last = page_val;
+                if next.is_null() {
+                    break;
+                }
+                cur = Some(next);
+            }
+            assert_eq!(total_items, 20);
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!(
+            "[BENCH] tofu-sql-authority::portable_page (1000 chunks across 20 convs): {:.2} ms/full-scan (last_incomplete={})",
+            elapsed_ms,
+            last["incomplete"]
+        );
+    }
 }

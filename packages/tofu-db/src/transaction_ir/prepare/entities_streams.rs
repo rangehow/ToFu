@@ -280,7 +280,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     *expected_version,
                 )?;
             }
-            ctx.slots[*slot] = Some(Some(crate::versioned_document::put(
+            let put_result = crate::versioned_document::put(
                 ctx.database,
                 ctx.transaction,
                 crate::versioned_document::PutRequest {
@@ -291,7 +291,18 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                     expected_version: *expected_version,
                     updated_at_ms: *updated_at_ms,
                 },
-            )?));
+            )?;
+            if namespace == crate::hybrid_index::OWNER_MEMORY_NAMESPACE {
+                crate::hybrid_index::sync_owner_memory_put(
+                    ctx.database,
+                    ctx.transaction,
+                    ctx.transaction.owner_user_id(),
+                    logical_key,
+                    value_json,
+                    *updated_at_ms,
+                )?;
+            }
+            ctx.slots[*slot] = Some(Some(put_result));
         }
         TransactionIrStep::VersionedDocumentDelete {
             key,
@@ -308,7 +319,7 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 logical_key,
                 None,
             )?;
-            ctx.slots[*slot] = Some(Some(crate::versioned_document::delete_matching(
+            let delete_result = crate::versioned_document::delete_matching(
                 ctx.database,
                 ctx.transaction,
                 key.clone(),
@@ -316,7 +327,16 @@ pub(super) fn execute_step<F: Fn() -> bool>(
                 logical_key,
                 *expected_version,
                 expected_value_json.as_deref(),
-            )?));
+            )?;
+            if namespace == crate::hybrid_index::OWNER_MEMORY_NAMESPACE {
+                crate::hybrid_index::sync_owner_memory_delete(
+                    ctx.database,
+                    ctx.transaction,
+                    ctx.transaction.owner_user_id(),
+                    logical_key,
+                )?;
+            }
+            ctx.slots[*slot] = Some(Some(delete_result));
         }
         TransactionIrStep::StreamAppend {
             key,

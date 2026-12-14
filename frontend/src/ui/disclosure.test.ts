@@ -40,6 +40,7 @@ const NON_DISCLOSURE_GLYPHS: ReadonlyArray<{ file: RegExp; line: string; reason:
   { file: /^features\/paper\/workbench\.ts$/, line: "tab === 'video' ? '▷'", reason: 'video tool mark' },
   { file: /^runtime\/sections\/paper\/report\.js$/, line: '// ▲ up / ▼ down', reason: 'comment on score-change arrows' },
   { file: /^conversation\/presentation\/disclosure-toggle\.ts$/, line: 'no native ▶ marker', reason: 'comment' },
+  { file: /^conversation\/ui\/cinema-director\/video-theater\.ts$/, line: 'class="theater-cue-seek"', reason: 'video timeline seek play button symbol' },
 ];
 
 function cssText(sheet: string): string {

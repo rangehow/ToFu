@@ -28,6 +28,7 @@ export function buildShortcutSections(lang: string): ShortcutSection[] {
         { label: isZh ? '打开统一命令面板' : 'Open Command Palette', keys: ['⌘', 'K'] },
         { label: isZh ? '全文搜索历史对话' : 'Full-Text Transcript Search', keys: ['⌘', '⇧', 'F'] },
         { label: isZh ? '切换侧边栏显示' : 'Toggle Sidebar', keys: ['⌘', 'B'] },
+        { label: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock', keys: ['⌘', '\\'] },
         { label: isZh ? '打开设置' : 'Open Settings', keys: ['⌘', ','] },
         { label: isZh ? '查看键盘快捷键' : 'Show Keyboard Shortcuts', keys: ['⌘', '/'] },
       ],

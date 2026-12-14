@@ -397,3 +397,120 @@ pub fn storage_scan_dir(
         "stale_staging": stale_staging.into_iter().map(|(n, p)| json!([n, p])).collect::<Vec<_>>(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tempdir_guard::TempDirGuard;
+
+    #[test]
+    fn tfix_blob_encode_persist_load_and_corruption_rejection() {
+        let dir = TempDirGuard::new("tree-index-").unwrap();
+        let paths = vec![
+            "docs/readme.md".to_owned(),
+            "src/a.rs".to_owned(),
+            "src/sub/b.rs".to_owned(),
+        ];
+        let sizes = vec![100, 250, 500];
+        let mtimes = vec![10, 20, 30];
+        let partials = vec!["vendor".to_owned()];
+
+        let expected_len = tfix_blob_size("/repo", &paths, &partials);
+        let blob = encode_blob("/repo", 1234.5, &paths, &sizes, &mtimes, &partials).unwrap();
+        assert_eq!(blob.len(), expected_len);
+
+        let file = dir.path().join("0123456789abcdef0123.tfix");
+        let written = persist_write(
+            "/repo",
+            1234.5,
+            &paths,
+            &sizes,
+            &mtimes,
+            &partials,
+            file.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written, expected_len);
+
+        // Exact root loads cleanly
+        let loaded = load_disk(file.to_str().unwrap(), "/repo").expect("valid tfix loads");
+        assert_eq!(loaded["built_at"], 1234.5);
+        assert_eq!(loaded["paths"], json!(paths));
+        assert_eq!(loaded["sizes"], json!(sizes));
+        assert_eq!(loaded["partial_dirs"], json!(partials));
+
+        // Mismatched root, bad magic, or truncated blob all return None
+        assert_eq!(load_disk(file.to_str().unwrap(), "/other"), None);
+        let corrupt = dir.path().join("corrupt.tfix");
+        fs::write(&corrupt, b"BADMAGIC12345678901234567890").unwrap();
+        assert_eq!(load_disk(corrupt.to_str().unwrap(), "/repo"), None);
+        fs::write(&corrupt, &blob[..blob.len() - 3]).unwrap();
+        assert_eq!(load_disk(corrupt.to_str().unwrap(), "/repo"), None);
+
+        // Column length mismatch returns ProjectError::Value
+        let err = encode_blob("/repo", 0.0, &paths, &[1], &mtimes, &[]).unwrap_err();
+        assert_eq!(err, ProjectError::Value("column length mismatch".into()));
+    }
+
+    #[test]
+    fn prefix_bounds_covers_matching_grep_candidates_freshness_and_storage_scan() {
+        let paths = vec![
+            "docs/a.md".to_owned(),
+            "src/a.rs".to_owned(),
+            "src/sub/b.rs".to_owned(),
+            "src2/c.rs".to_owned(),
+        ];
+        let sizes = vec![10, 20, 30, 40];
+        let partials = vec!["src/sub".to_owned()];
+
+        assert_eq!(prefix_bounds(&paths, ""), (0, 4));
+        assert_eq!(prefix_bounds(&paths, "src"), (1, 3));
+        assert_eq!(prefix_bounds(&paths, "missing"), (1, 1));
+
+        assert!(covers(&paths, &partials, "src"));
+        assert!(!covers(&paths, &partials, "src/sub"));
+        assert!(!covers(&paths, &partials, "missing"));
+
+        let matches = find_matching(&paths, &sizes, "src", "*.rs", 1, true).unwrap();
+        assert_eq!(matches, vec![("src/a.rs".to_owned(), 20)]);
+
+        let (cands, total) = grep_candidates("/repo", &paths, &sizes, "src", Some("*.rs")).unwrap();
+        assert_eq!(cands, vec!["/repo/src/a.rs", "/repo/src/sub/b.rs"]);
+        assert_eq!(total, 50);
+
+        assert_eq!(freshness_evidence(5.0, 10.0, 20.0), None);
+        let stale = freshness_evidence(15.0, 10.0, 20.0).unwrap();
+        assert_eq!(stale["ageSeconds"], 15.0);
+
+        let backed_off = refresh_schedule(true, 1, 30.0, 10.0, 100.0);
+        assert_eq!(backed_off["unchanged_refreshes"], 2);
+        assert_eq!(backed_off["refresh_after_s"], 60.0);
+        let reset = refresh_schedule(false, 4, 100.0, 10.0, 100.0);
+        assert_eq!(reset["unchanged_refreshes"], 0);
+        assert_eq!(reset["refresh_after_s"], 10.0);
+
+        // storage_scan_dir distinguishes valid .tfix blobs and stale staging files
+        let dir = TempDirGuard::new("tree-scan-").unwrap();
+        let valid_name = "0123456789abcdef0123.tfix";
+        let stale_name = "0123456789abcdef0123.tfix.tmp.4242.1.99";
+        fs::write(dir.path().join(valid_name), b"12345").unwrap();
+        fs::write(dir.path().join(stale_name), b"tmp").unwrap();
+        fs::write(dir.path().join("ignore.txt"), b"x").unwrap();
+
+        let scan = storage_scan_dir(
+            dir.path().to_str().unwrap(),
+            valid_name,
+            None,
+            f64::MAX / 2.0,
+            60.0,
+        );
+        assert_eq!(scan["ok"], true);
+        assert_eq!(scan["total"], 5);
+        assert_eq!(scan["replacement"], 5);
+        assert_eq!(scan["stale_staging"], json!([[stale_name, 4242]]));
+        assert_eq!(
+            storage_scan_dir("/nonexistent/tree/dir", valid_name, None, 0.0, 1.0)["ok"],
+            false
+        );
+    }
+}

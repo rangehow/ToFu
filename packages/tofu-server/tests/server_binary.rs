@@ -329,21 +329,35 @@ fn serves_native_routes_and_never_proxies_or_spawns_python() {
         "the native chat-abort route is admitted:\n{aborted}"
     );
 
-    let refused = request(
+    let missing_kind = request(
         address,
         "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     );
     assert!(
+        missing_kind.starts_with("HTTP/1.1 400"),
+        "missing task kind must be rejected with 400 bad request:\n{missing_kind}"
+    );
+    assert!(
+        missing_kind.contains("invalid_request"),
+        "typed invalid_request code is rendered:\n{missing_kind}"
+    );
+
+    let retired_body = r#"{"kind":"retired-python-starter"}"#;
+    let refused = request(
+        address,
+        &format!(
+            "POST /api/v4/tasks/start HTTP/1.1\r\nHost: tofu-server-test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            retired_body.len(),
+            retired_body
+        ),
+    );
+    assert!(
         refused.starts_with("HTTP/1.1 501"),
-        "a non-native task start must be a typed unsupported operation:\n{refused}"
+        "an unknown/retired task kind must be a typed unsupported operation:\n{refused}"
     );
     assert!(
         refused.contains("execution_operation_unsupported"),
         "typed execution code is rendered:\n{refused}"
-    );
-    assert!(
-        refused.contains("never proxies or spawns the retained Python task starters"),
-        "refusal names the boundary:\n{refused}"
     );
 
     std::thread::sleep(Duration::from_millis(200));

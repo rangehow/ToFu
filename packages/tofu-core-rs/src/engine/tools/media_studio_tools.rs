@@ -11,11 +11,17 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_media_studio::motion::{
+    audio::{
+        manifest_request_contract, plan_narration_scenes, DEFAULT_TAIL_PAD,
+        NARRATION_MANIFEST_VERSION,
+    },
+    audio_cues::{audio_plan_errors, format_audio_attribution, mix_args, normalise_audio_plan},
     cinema::{
         budget::{
             load_approval_record, record_spend_and_check_budget, verify_approval_token,
@@ -26,8 +32,16 @@ use tofu_media_studio::motion::{
         resolve_binary,
         typography::rasterize_html_batch_default,
     },
-    gates::check_storyboard,
+    concat::{normalise_transitions, transition_args, uniform_spec},
+    gates::{
+        check_composition_html, check_storyboard, check_text_fidelity, parse_ffmpeg_probe_output,
+        parse_ffprobe_json, verify_spec,
+    },
+    render::{classify_failure, parse_render_elapsed},
     shot_recipes::shot_contract_errors,
+    srt::{format_timestamp, parse_srt, total_span},
+    subtitle::{build_ass_from_cues, style_geometry},
+    timeline::{normalise_timeline_contract, timeline_contract_errors},
 };
 use tofu_media_studio::slides::deck_composer;
 
@@ -535,12 +549,102 @@ pub fn run_slides_to_video_with_context(
     Ok((slim_tool_receipt(receipt).to_string(), staged))
 }
 
-/// Native pure-Rust `motion_video_env_check`, `motion_video_storyboard_check`,
-/// and `motion_video_check` tools.
+fn probe_media_file(path: &Path) -> Result<Value, String> {
+    if !path.is_file() {
+        return Err(format!("media file not found: {}", path.display()));
+    }
+    if let Some(ffprobe) = resolve_binary(None, "TOFU_FFPROBE_PATH", "ffprobe")
+        .or_else(|| resolve_binary(None, "TOFU_FFPROBE", "ffprobe"))
+    {
+        let out = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(path)
+            .output()
+            .map_err(|e| format!("failed to execute ffprobe: {e}"))?;
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if let Some(spec) = parse_ffprobe_json(&stdout, true) {
+                return Ok(spec);
+            }
+        }
+    }
+    if let Some(ffmpeg) = resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg")
+        .or_else(|| resolve_binary(None, "TOFU_FFMPEG", "ffmpeg"))
+    {
+        let out = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-i"])
+            .arg(path)
+            .output()
+            .map_err(|e| format!("failed to execute ffmpeg probe: {e}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(spec) = parse_ffmpeg_probe_output(&stderr, true) {
+            return Ok(spec);
+        }
+        return Err(format!(
+            "unable to parse media metadata for {}: {}",
+            path.display(),
+            stderr.lines().take(6).collect::<Vec<_>>().join(" | ")
+        ));
+    }
+    Err("ffprobe and ffmpeg are not installed on this host; run motion_video_env_check".into())
+}
+
+fn require_ffmpeg_binary() -> Result<PathBuf, String> {
+    resolve_binary(None, "TOFU_FFMPEG_PATH", "ffmpeg")
+        .or_else(|| resolve_binary(None, "TOFU_FFMPEG", "ffmpeg"))
+        .ok_or_else(|| {
+            "env_missing: ffmpeg is not installed on this host; run motion_video_env_check".into()
+        })
+}
+
+fn parse_scenes_json(raw: &str) -> Result<Vec<Value>, String> {
+    let val: Value = serde_json::from_str(raw).map_err(|e| format!("invalid scenes JSON: {e}"))?;
+    if let Some(arr) = val.as_array() {
+        Ok(arr.clone())
+    } else if let Some(arr) = val.get("scenes").and_then(Value::as_array) {
+        Ok(arr.clone())
+    } else {
+        Err("scenes JSON must be an array or an object with a 'scenes' array".into())
+    }
+}
+
+fn atomic_tmp_path(output: &Path, tag: &str) -> PathBuf {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    let stem = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.mp4");
+    parent.join(format!(".{stem}.{tag}.{}.tmp.mp4", std::process::id()))
+}
+
+/// Native pure-Rust motion video pipeline tools:
+/// `motion_video_env_check`, `motion_video_storyboard_check`, `motion_video_check`,
+/// `motion_video_probe`, `motion_video_render`, `motion_video_concat`,
+/// `motion_video_narrate`, and `motion_video_mux`.
 pub fn run_motion_video_tool(
     workspace: &Path,
     tool_name: &str,
     args: &Value,
+) -> Result<String, String> {
+    run_motion_video_tool_with_media(workspace, 0, tool_name, args, None)
+}
+
+/// Media-provider-aware variant of [`run_motion_video_tool`] so `motion_video_narrate`
+/// can invoke approved TTS synthesis when configured or degrade gracefully to a silent
+/// alignment manifest when no TTS slot is bound.
+pub fn run_motion_video_tool_with_media(
+    workspace: &Path,
+    owner_user_id: u64,
+    tool_name: &str,
+    args: &Value,
+    media_provider: Option<&MediaGenTool>,
 ) -> Result<String, String> {
     match tool_name {
         "motion_video_env_check" => {
@@ -562,20 +666,91 @@ pub fn run_motion_video_tool(
                 "blender",
             );
             let node = resolve_binary(None, "TOFU_NODE_PATH", "node");
+            let hyperframes = resolve_binary(
+                args.get("hyperframes_path").and_then(Value::as_str),
+                "TOFU_HYPERFRAMES_PATH",
+                "hyperframes",
+            );
+            let chromium = tofu_browser::pdf_print::managed_chromium(workspace);
             Ok(json!({
                 "ok": ffmpeg.is_some(),
                 "ffmpeg": ffmpeg.map(|p| p.to_string_lossy().into_owned()),
                 "ffprobe": ffprobe.map(|p| p.to_string_lossy().into_owned()),
                 "blender": blender.map(|p| p.to_string_lossy().into_owned()),
                 "node": node.map(|p| p.to_string_lossy().into_owned()),
+                "hyperframes": hyperframes.map(|p| p.to_string_lossy().into_owned()),
+                "chromium": chromium.map(|p| p.to_string_lossy().into_owned()),
                 "cinema_pure_rust_ready": true,
             })
             .to_string())
         }
-        "motion_video_storyboard_check" | "motion_video_check" => {
+        "motion_video_storyboard_check" => {
+            // Catalog form: {srt_path, scenes_path, tolerance?}
+            if let (Some(srt_rel), Some(scenes_rel)) = (
+                args.get("srt_path").and_then(Value::as_str),
+                args.get("scenes_path").and_then(Value::as_str),
+            ) {
+                let srt_file = resolve_confined_path(workspace, srt_rel)?;
+                let scenes_file = resolve_confined_path(workspace, scenes_rel)?;
+                let srt_raw = std::fs::read_to_string(&srt_file)
+                    .map_err(|e| format!("failed to read SRT {}: {e}", srt_file.display()))?;
+                let scenes_raw = std::fs::read_to_string(&scenes_file)
+                    .map_err(|e| format!("failed to read scenes {}: {e}", scenes_file.display()))?;
+                let (entries, skipped) = parse_srt(&srt_raw);
+                let srt_rows: Vec<Value> = entries
+                    .iter()
+                    .map(|e| json!({"start": e.start, "end": e.end, "text": e.text}))
+                    .collect();
+                let (span_start, span_end) = total_span(&srt_rows);
+                let scenes = parse_scenes_json(&scenes_raw)?;
+                let scenes_val = Value::Array(scenes.clone());
+                let tolerance = args
+                    .get("tolerance")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.1);
+                let findings = check_storyboard(&scenes_val, [span_start, span_end], tolerance);
+                let has_timeline_contract = scenes.iter().any(|s| {
+                    s.get("timeline_contract_version").is_some()
+                        || s.get("timeline_start_s").is_some()
+                        || s.get("render_duration_s").is_some()
+                });
+                let timeline_errs = if has_timeline_contract {
+                    timeline_contract_errors(&scenes_val)
+                } else {
+                    Vec::new()
+                };
+                let has_shot_contract = scenes.iter().any(|s| {
+                    s.get("shot_contract_version").is_some()
+                        || s.get("shot_recipe").is_some()
+                        || s.get("narrative_role").is_some()
+                });
+                let shot_errors = if has_shot_contract {
+                    shot_contract_errors(&scenes_val)
+                } else {
+                    Vec::new()
+                };
+                let ok = findings.is_empty()
+                    && timeline_errs.is_empty()
+                    && shot_errors.is_empty()
+                    && skipped == 0;
+                return Ok(json!({
+                    "ok": ok,
+                    "srt_entries": entries.len(),
+                    "srt_skipped": skipped,
+                    "srt_span": [span_start, span_end],
+                    "tolerance": tolerance,
+                    "storyboard_findings": findings,
+                    "timeline_errors": timeline_errs,
+                    "shot_contract_errors": shot_errors,
+                })
+                .to_string());
+            }
+
             let storyboard_val: Value = if let Some(path_str) = args
                 .get("path")
                 .or_else(|| args.get("storyboard_path"))
+                .or_else(|| args.get("scenes_path"))
                 .and_then(Value::as_str)
             {
                 let p = resolve_confined_path(workspace, path_str)?;
@@ -590,22 +765,802 @@ pub fn run_motion_video_tool(
 
             let scenes_val = storyboard_val.get("scenes").unwrap_or(&storyboard_val);
             let findings = check_storyboard(scenes_val, [0.5, 18.0], 0.25);
-            let mut shot_errors = Vec::new();
-            if let Some(scenes) = scenes_val.as_array() {
-                for (idx, scene) in scenes.iter().enumerate() {
-                    let errs = shot_contract_errors(scene);
-                    if !errs.is_empty() {
-                        shot_errors.push(json!({
-                            "scene_index": idx,
-                            "errors": errs,
-                        }));
+            let has_timeline_contract = scenes_val.as_array().is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.get("timeline_contract_version").is_some()
+                        || s.get("timeline_start_s").is_some()
+                        || s.get("render_duration_s").is_some()
+                })
+            });
+            let timeline_errs = if has_timeline_contract {
+                timeline_contract_errors(scenes_val)
+            } else {
+                Vec::new()
+            };
+            let has_shot_contract = scenes_val.as_array().is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.get("shot_contract_version").is_some()
+                        || s.get("shot_recipe").is_some()
+                        || s.get("narrative_role").is_some()
+                })
+            });
+            let shot_errors = if has_shot_contract {
+                shot_contract_errors(scenes_val)
+            } else {
+                Vec::new()
+            };
+            Ok(json!({
+                "ok": findings.is_empty() && timeline_errs.is_empty() && shot_errors.is_empty(),
+                "storyboard_findings": findings,
+                "timeline_errors": timeline_errs,
+                "shot_contract_errors": shot_errors,
+            })
+            .to_string())
+        }
+        "motion_video_check" => {
+            if let Some(project_dir_raw) = args.get("project_dir").and_then(Value::as_str) {
+                let project_dir = resolve_confined_path(workspace, project_dir_raw)?;
+                if !project_dir.is_dir() {
+                    return Err(format!(
+                        "motion_video_check project_dir not found: {}",
+                        project_dir.display()
+                    ));
+                }
+                let index_html = project_dir.join("index.html");
+                if !index_html.is_file() {
+                    return Err(format!(
+                        "motion_video_check requires index.html inside {}",
+                        project_dir.display()
+                    ));
+                }
+                let html = std::fs::read_to_string(&index_html)
+                    .map_err(|e| format!("failed to read {}: {e}", index_html.display()))?;
+                let composition_findings = check_composition_html(&html);
+                let mut text_fidelity_findings = Vec::new();
+                if let Some(scene) = args.get("scene") {
+                    text_fidelity_findings = check_text_fidelity(&html, scene);
+                } else if project_dir.join("scene.json").is_file() {
+                    if let Ok(raw) = std::fs::read_to_string(project_dir.join("scene.json")) {
+                        if let Ok(scene_val) = serde_json::from_str::<Value>(&raw) {
+                            text_fidelity_findings = check_text_fidelity(&html, &scene_val);
+                        }
                     }
                 }
+                let continuity_path = project_dir.join("continuity.json");
+                let continuity = if continuity_path.is_file() {
+                    let raw = std::fs::read_to_string(&continuity_path).map_err(|e| {
+                        format!("failed to read {}: {e}", continuity_path.display())
+                    })?;
+                    let parsed: Value = serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid continuity.json: {e}"))?;
+                    let handoffs = parsed
+                        .get("handoffs")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    let verified = parsed
+                        .get("verified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    json!({"present": true, "handoffs": handoffs, "verified": verified})
+                } else {
+                    json!({"present": false})
+                };
+                let ok = composition_findings.is_empty() && text_fidelity_findings.is_empty();
+                let category = if ok {
+                    "ok".to_owned()
+                } else {
+                    classify_failure("lint", &composition_findings.join("; "), "")
+                };
+                return Ok(json!({
+                    "ok": ok,
+                    "category": category,
+                    "project_dir": project_dir.to_string_lossy(),
+                    "composition_findings": composition_findings,
+                    "text_fidelity_findings": text_fidelity_findings,
+                    "continuity": continuity,
+                })
+                .to_string());
             }
+            // Fallback: storyboard validation when path/storyboard supplied without project_dir.
+            run_motion_video_tool_with_media(
+                workspace,
+                owner_user_id,
+                "motion_video_storyboard_check",
+                args,
+                media_provider,
+            )
+        }
+        "motion_video_probe" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_probe requires 'path'".to_owned())?;
+            let path = resolve_confined_path(workspace, raw_path)?;
+            let spec = probe_media_file(&path)?;
             Ok(json!({
-                "ok": findings.is_empty() && shot_errors.is_empty(),
-                "storyboard_findings": findings,
-                "shot_contract_errors": shot_errors,
+                "ok": true,
+                "path": path.to_string_lossy(),
+                "codec": spec["codec"],
+                "width": spec["width"],
+                "height": spec["height"],
+                "fps": spec["fps"],
+                "duration": spec["duration"],
+                "has_audio": spec["has_audio"],
+                "spec": spec,
+            })
+            .to_string())
+        }
+        "motion_video_render" => {
+            let project_dir_raw = args
+                .get("project_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_render requires 'project_dir'".to_owned())?;
+            let output_raw = args
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_render requires 'output'".to_owned())?;
+            let quality = args
+                .get("quality")
+                .and_then(Value::as_str)
+                .unwrap_or("standard");
+            if !matches!(quality, "draft" | "standard" | "high") {
+                return Err(format!(
+                    "motion_video_render quality must be draft, standard, or high (got '{quality}')"
+                ));
+            }
+            let fps = args.get("fps").and_then(Value::as_i64).unwrap_or(30);
+            if !matches!(fps, 24 | 30 | 60) {
+                return Err(format!(
+                    "motion_video_render fps must be 24, 30, or 60 (got {fps})"
+                ));
+            }
+
+            let project_dir = resolve_confined_path(workspace, project_dir_raw)?;
+            let output_path = resolve_confined_path(workspace, output_raw)?;
+            let index_html = project_dir.join("index.html");
+            if !index_html.is_file() {
+                return Err(format!(
+                    "motion_video_render requires index.html inside {}",
+                    project_dir.display()
+                ));
+            }
+            let html = std::fs::read_to_string(&index_html)
+                .map_err(|e| format!("failed to read {}: {e}", index_html.display()))?;
+            let composition_findings = check_composition_html(&html);
+            if !composition_findings.is_empty() {
+                return Err(format!(
+                    "composition gate failed ({}): {}",
+                    classify_failure("lint", &composition_findings.join("; "), ""),
+                    composition_findings.join("; ")
+                ));
+            }
+            let continuity_path = project_dir.join("continuity.json");
+            if continuity_path.is_file() {
+                let raw = std::fs::read_to_string(&continuity_path)
+                    .map_err(|e| format!("failed to read continuity.json: {e}"))?;
+                let parsed: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid continuity.json: {e}"))?;
+                if parsed.get("verified").and_then(Value::as_bool) != Some(true) {
+                    return Err(
+                        "continuity_failure: continuity.json handoffs have not passed verified browser checks; run motion_video_check first"
+                            .into(),
+                    );
+                }
+            }
+
+            let hyperframes = resolve_binary(
+                args.get("hyperframes_path").and_then(Value::as_str),
+                "TOFU_HYPERFRAMES_PATH",
+                "hyperframes",
+            )
+            .ok_or_else(|| {
+                "env_missing: hyperframes CLI is not installed on this host (composition pre-check passed); run motion_video_env_check or use cinema_render_cutlist for native FFmpeg rendering".to_owned()
+            })?;
+
+            if let Some(parent) = output_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create output directory: {e}"))?;
+            }
+            let tmp_out = atomic_tmp_path(&output_path, "render");
+            let out = Command::new(&hyperframes)
+                .arg("render")
+                .arg(&project_dir)
+                .arg("--output")
+                .arg(&tmp_out)
+                .arg("--quality")
+                .arg(quality)
+                .arg("--fps")
+                .arg(fps.to_string())
+                .output()
+                .map_err(|e| format!("failed to invoke hyperframes: {e}"))?;
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&tmp_out);
+                let category = classify_failure("render", &stderr, &stdout);
+                return Err(format!(
+                    "motion_video_render failed ({category}): {}",
+                    stderr.trim()
+                ));
+            }
+            std::fs::rename(&tmp_out, &output_path)
+                .map_err(|e| format!("failed to commit rendered MP4: {e}"))?;
+            let probe = probe_media_file(&output_path)?;
+            let elapsed_s = parse_render_elapsed(&stdout);
+            Ok(json!({
+                "ok": true,
+                "output": output_path.to_string_lossy(),
+                "quality": quality,
+                "fps": fps,
+                "elapsed_s": elapsed_s,
+                "probe": probe,
+            })
+            .to_string())
+        }
+        "motion_video_concat" => {
+            let inputs_raw = args
+                .get("inputs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "motion_video_concat requires 'inputs' array".to_owned())?;
+            if inputs_raw.is_empty() {
+                return Err("motion_video_concat requires at least one input clip".into());
+            }
+            let output_raw = args
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_concat requires 'output'".to_owned())?;
+            let output_path = resolve_confined_path(workspace, output_raw)?;
+
+            let mut resolved_inputs = Vec::with_capacity(inputs_raw.len());
+            for (idx, item) in inputs_raw.iter().enumerate() {
+                let raw = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!("motion_video_concat input #{idx} must be a non-empty path string")
+                    })?;
+                let p = resolve_confined_path(workspace, raw)?;
+                if !p.is_file() {
+                    return Err(format!(
+                        "motion_video_concat input not found: {}",
+                        p.display()
+                    ));
+                }
+                resolved_inputs.push(p);
+            }
+
+            let transitions = normalise_transitions(args.get("transitions"), resolved_inputs.len())
+                .map_err(|e| e.to_string())?;
+            let ffmpeg = require_ffmpeg_binary()?;
+            let mut probes = Vec::with_capacity(resolved_inputs.len());
+            for p in &resolved_inputs {
+                probes.push(probe_media_file(p)?);
+            }
+
+            let has_overlap = transitions
+                .iter()
+                .any(|t| t["duration_s"].as_f64().unwrap_or(0.0) > 0.0);
+            let is_uniform = uniform_spec(&probes);
+
+            if let Some(parent) = output_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create output directory: {e}"))?;
+            }
+            let tmp_out = atomic_tmp_path(&output_path, "concat");
+            let tmp_out_str = tmp_out.to_string_lossy().into_owned();
+            let input_strs: Vec<String> = resolved_inputs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+
+            let (method, expected_duration_s) = if resolved_inputs.len() == 1 {
+                let status = Command::new(&ffmpeg)
+                    .args(["-y", "-i"])
+                    .arg(&input_strs[0])
+                    .args(["-c", "copy", "-movflags", "+faststart", &tmp_out_str])
+                    .output()
+                    .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+                if !status.status.success() {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    return Err(format!(
+                        "ffmpeg single-clip copy failed: {}",
+                        String::from_utf8_lossy(&status.stderr).trim()
+                    ));
+                }
+                ("copy", probes[0]["duration"].as_f64().unwrap_or(0.0))
+            } else if is_uniform && !has_overlap {
+                let list_path = output_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(format!(".concat-list-{}.txt", std::process::id()));
+                let mut list_body = String::new();
+                for path_str in &input_strs {
+                    let escaped = path_str.replace('\'', "'\\''");
+                    list_body.push_str(&format!("file '{escaped}'\n"));
+                }
+                std::fs::write(&list_path, &list_body)
+                    .map_err(|e| format!("failed to write concat list: {e}"))?;
+                let out = Command::new(&ffmpeg)
+                    .args(["-y", "-f", "concat", "-safe", "0", "-i"])
+                    .arg(&list_path)
+                    .args(["-c", "copy", "-movflags", "+faststart", &tmp_out_str])
+                    .output()
+                    .map_err(|e| format!("failed to run ffmpeg concat: {e}"))?;
+                let _ = std::fs::remove_file(&list_path);
+                if !out.status.success() {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    return Err(format!(
+                        "ffmpeg lossless concat failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let total_dur: f64 = probes
+                    .iter()
+                    .map(|p| p["duration"].as_f64().unwrap_or(0.0))
+                    .sum();
+                ("copy", total_dur)
+            } else {
+                let ffmpeg_str = ffmpeg.to_string_lossy().into_owned();
+                let (argv, expected_dur) = transition_args(
+                    &ffmpeg_str,
+                    &input_strs,
+                    &probes,
+                    &transitions,
+                    &tmp_out_str,
+                )
+                .map_err(|e| e.to_string())?;
+                let out = Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .output()
+                    .map_err(|e| format!("failed to run ffmpeg transition concat: {e}"))?;
+                if !out.status.success() {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    return Err(format!(
+                        "ffmpeg transition concat failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                ("xfade", expected_dur)
+            };
+
+            std::fs::rename(&tmp_out, &output_path)
+                .map_err(|e| format!("failed to commit concatenated MP4: {e}"))?;
+            let out_probe = probe_media_file(&output_path)?;
+            let expected_w = probes[0]["width"].as_i64().unwrap_or(0);
+            let expected_h = probes[0]["height"].as_i64().unwrap_or(0);
+            let expected_fps = probes[0]["fps"].as_f64().unwrap_or(30.0);
+            let spec_errors = verify_spec(
+                &out_probe,
+                expected_w,
+                expected_h,
+                expected_fps,
+                expected_duration_s,
+                0.5,
+                false,
+            );
+            Ok(json!({
+                "ok": spec_errors.is_empty(),
+                "output": output_path.to_string_lossy(),
+                "method": method,
+                "input_count": resolved_inputs.len(),
+                "expected_duration_s": expected_duration_s,
+                "transitions": transitions,
+                "probe": out_probe,
+                "spec_errors": spec_errors,
+            })
+            .to_string())
+        }
+        "motion_video_narrate" => {
+            let scenes_rel = args
+                .get("scenes_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_narrate requires 'scenes_path'".to_owned())?;
+            let out_dir_rel = args
+                .get("out_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_narrate requires 'out_dir'".to_owned())?;
+            let alignment = args
+                .get("alignment")
+                .and_then(Value::as_str)
+                .unwrap_or("loose");
+            if !matches!(alignment, "loose" | "strict") {
+                return Err(format!(
+                    "motion_video_narrate alignment must be 'loose' or 'strict' (got '{alignment}')"
+                ));
+            }
+            let voice = args.get("voice").cloned().unwrap_or(Value::Null);
+            let speed = args.get("speed").cloned().unwrap_or(Value::Null);
+            let tail_pad = args
+                .get("tail_pad")
+                .cloned()
+                .unwrap_or_else(|| json!(DEFAULT_TAIL_PAD));
+            let contract = manifest_request_contract(&voice, &speed, alignment, &tail_pad)
+                .map_err(|e| e.to_string())?;
+
+            let scenes_file = resolve_confined_path(workspace, scenes_rel)?;
+            let out_dir = resolve_confined_path(workspace, out_dir_rel)?;
+            let scenes_raw = std::fs::read_to_string(&scenes_file)
+                .map_err(|e| format!("failed to read {}: {e}", scenes_file.display()))?;
+            let scenes = parse_scenes_json(&scenes_raw)?;
+            let plan = plan_narration_scenes(&scenes, 400);
+            if plan.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(plan
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("invalid narration storyboard")
+                    .to_owned());
+            }
+
+            let (normalized_scenes, program) = normalise_timeline_contract(&scenes, None, 30.0);
+            std::fs::create_dir_all(&out_dir)
+                .map_err(|e| format!("failed to create out_dir {}: {e}", out_dir.display()))?;
+
+            // Build synced SRT + ASS preview cues from the normalized timeline.
+            let mut cues = Vec::with_capacity(normalized_scenes.len());
+            let mut srt_text = String::new();
+            for (idx, sc) in normalized_scenes.iter().enumerate() {
+                let start = sc["timeline_start_s"].as_f64().unwrap_or(0.0);
+                let end = sc["timeline_end_s"].as_f64().unwrap_or(start);
+                let text = sc["text"].as_str().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    cues.push(json!({"start": start, "end": end, "text": text}));
+                    srt_text.push_str(&format!(
+                        "{}\n{} --> {}\n{}\n\n",
+                        idx + 1,
+                        format_timestamp(start),
+                        format_timestamp(end),
+                        text
+                    ));
+                }
+            }
+            let srt_out = out_dir.join("narration.srt");
+            if !srt_text.is_empty() {
+                std::fs::write(&srt_out, &srt_text)
+                    .map_err(|e| format!("failed to write {}: {e}", srt_out.display()))?;
+            }
+            let ass_preview = build_ass_from_cues(&cues, &style_geometry(1080, 1920, "MiSans", ""));
+
+            // If a TTS provider + budget approval is explicitly provided, synthesize voiced scenes;
+            // otherwise degrade gracefully per catalog contract (ok=false, degraded=true).
+            let has_approved_tts = media_provider.is_some()
+                && args
+                    .get("quote_hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && args
+                    .get("estimated_cost_usd")
+                    .and_then(Value::as_f64)
+                    .is_some();
+
+            if !has_approved_tts {
+                let manifest = json!({
+                    "version": NARRATION_MANIFEST_VERSION,
+                    "ok": false,
+                    "degraded": true,
+                    "detail": "No TTS slot or approved speech budget configured; deliver silent video or run cinema_cost_quote + generate_speech.",
+                    "contract": contract,
+                    "entries": plan["entries"],
+                    "silent_indexes": plan["silent_indexes"],
+                    "voiced_plans": plan["voiced_plans"],
+                    "timeline": normalized_scenes,
+                    "program": program,
+                    "srt_path": srt_out.to_string_lossy(),
+                    "subtitle_events": ass_preview["events"],
+                });
+                let manifest_path = out_dir.join("narration_manifest.json");
+                std::fs::write(
+                    &manifest_path,
+                    serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+                )
+                .map_err(|e| format!("failed to write narration_manifest.json: {e}"))?;
+                let mut out = manifest;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "manifest_path".into(),
+                        json!(manifest_path.to_string_lossy()),
+                    );
+                }
+                return Ok(out.to_string());
+            }
+
+            let mut entries = plan["entries"].as_array().cloned().unwrap_or_default();
+            let tail_pad_s = contract["tail_pad"].as_f64().unwrap_or(DEFAULT_TAIL_PAD);
+            let mut overflows = Vec::new();
+            for entry in &mut entries {
+                let scene_id = entry["scene_id"].as_str().unwrap_or("scene");
+                let text = scenes
+                    .iter()
+                    .find(|s| s["id"].as_str() == Some(scene_id))
+                    .and_then(|s| s["text"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let wav_path = out_dir.join(format!("{scene_id}.wav"));
+                let mut tts_args = args.clone();
+                if let Some(obj) = tts_args.as_object_mut() {
+                    obj.insert("text".into(), json!(text));
+                    obj.insert(
+                        "output_path".into(),
+                        json!(wav_path
+                            .strip_prefix(workspace)
+                            .unwrap_or(&wav_path)
+                            .to_string_lossy()),
+                    );
+                }
+                let (resp_str, _) = run_paid_media_generation_with_context(
+                    workspace,
+                    owner_user_id,
+                    SessionRole::Unspecified,
+                    &[],
+                    "generate_speech",
+                    &tts_args,
+                    media_provider,
+                )?;
+                let resp: Value = serde_json::from_str(&resp_str).unwrap_or_else(|_| json!({}));
+                let audio_dur = resp["duration_s"]
+                    .as_f64()
+                    .or_else(|| {
+                        probe_media_file(&wav_path)
+                            .ok()
+                            .and_then(|p| p["duration"].as_f64())
+                    })
+                    .unwrap_or(0.0);
+                let srt_dur = entry["srt_duration"].as_f64().unwrap_or(0.0);
+                let target_dur = if alignment == "loose" {
+                    srt_dur.max(audio_dur + tail_pad_s)
+                } else {
+                    srt_dur
+                };
+                let overflow = (audio_dur - srt_dur).max(0.0);
+                if alignment == "strict" && overflow > 0.05 {
+                    overflows.push(json!({
+                        "scene_id": scene_id,
+                        "audio_duration": audio_dur,
+                        "srt_duration": srt_dur,
+                        "overflow": overflow,
+                    }));
+                }
+                entry["wav"] = json!(wav_path.to_string_lossy());
+                entry["audio_duration"] = json!(audio_dur);
+                entry["target_duration"] = json!(target_dur);
+                entry["overflow"] = json!(overflow);
+            }
+            let manifest_path = out_dir.join("narration_manifest.json");
+            let manifest = json!({
+                "version": NARRATION_MANIFEST_VERSION,
+                "ok": overflows.is_empty(),
+                "degraded": false,
+                "contract": contract,
+                "entries": entries,
+                "overflows": overflows,
+                "timeline": normalized_scenes,
+                "program": program,
+                "srt_path": srt_out.to_string_lossy(),
+                "manifest_path": manifest_path.to_string_lossy(),
+            });
+            std::fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+            )
+            .map_err(|e| format!("failed to write narration_manifest.json: {e}"))?;
+            Ok(manifest.to_string())
+        }
+        "motion_video_mux" => {
+            let video_rel = args
+                .get("video")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_mux requires 'video'".to_owned())?;
+            let output_rel = args
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "motion_video_mux requires 'output'".to_owned())?;
+            let video_path = resolve_confined_path(workspace, video_rel)?;
+            let output_path = resolve_confined_path(workspace, output_rel)?;
+            if !video_path.is_file() {
+                return Err(format!(
+                    "motion_video_mux video not found: {}",
+                    video_path.display()
+                ));
+            }
+            let audio_path = match args
+                .get("audio")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => {
+                    let p = resolve_confined_path(workspace, raw)?;
+                    if !p.is_file() {
+                        return Err(format!("motion_video_mux audio not found: {}", p.display()));
+                    }
+                    Some(p)
+                }
+                None => None,
+            };
+            let audio_plan_path = match args
+                .get("audio_plan_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(resolve_confined_path(workspace, raw)?),
+                None => None,
+            };
+            if audio_plan_path.is_none() && audio_path.is_none() {
+                return Err("motion_video_mux requires either 'audio' or 'audio_plan_path'".into());
+            }
+
+            let ffmpeg = require_ffmpeg_binary()?;
+            let video_probe = probe_media_file(&video_path)?;
+            let program_duration = video_probe["duration"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .ok_or_else(|| "motion_video_mux could not determine video duration".to_owned())?;
+
+            if let Some(parent) = output_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create output directory: {e}"))?;
+            }
+            let tmp_out = atomic_tmp_path(&output_path, "mux");
+            let tmp_out_str = tmp_out.to_string_lossy().into_owned();
+            let ffmpeg_str = ffmpeg.to_string_lossy().into_owned();
+            let video_str = video_path.to_string_lossy().into_owned();
+            let audio_str = audio_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            let mut plan_receipt = Value::Null;
+            let mut attribution_path_out = Value::Null;
+
+            if let Some(plan_file) = audio_plan_path {
+                let raw_plan = std::fs::read_to_string(&plan_file).map_err(|e| {
+                    format!("failed to read audio plan {}: {e}", plan_file.display())
+                })?;
+                let plan_val: Value = serde_json::from_str(&raw_plan)
+                    .map_err(|e| format!("invalid audio_plan JSON: {e}"))?;
+                let scenes_norm = if let Some(scenes_rel) = args
+                    .get("scenes_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let sp = resolve_confined_path(workspace, scenes_rel)?;
+                    let raw_sc = std::fs::read_to_string(&sp)
+                        .map_err(|e| format!("failed to read scenes_path {}: {e}", sp.display()))?;
+                    let parsed = parse_scenes_json(&raw_sc)?;
+                    normalise_timeline_contract(&parsed, None, 30.0).0
+                } else {
+                    Vec::new()
+                };
+                let base_dir = plan_file
+                    .parent()
+                    .unwrap_or(workspace)
+                    .to_string_lossy()
+                    .into_owned();
+                let out_parent = output_path.parent().unwrap_or(workspace);
+                let stage_dir = out_parent
+                    .join(".audio-stage")
+                    .to_string_lossy()
+                    .into_owned();
+                let norm_plan = normalise_audio_plan(
+                    &plan_val,
+                    &scenes_norm,
+                    &base_dir,
+                    &stage_dir,
+                    program_duration,
+                )
+                .map_err(|e| e.to_string())?;
+                let plan_errs = audio_plan_errors(Some(&norm_plan));
+                if !plan_errs.is_empty() {
+                    return Err(format!("invalid audio plan: {}", plan_errs.join("; ")));
+                }
+                let (argv, _filter) = mix_args(
+                    &ffmpeg_str,
+                    &video_str,
+                    &audio_str,
+                    &norm_plan,
+                    &tmp_out_str,
+                )
+                .map_err(|e| e.to_string())?;
+                let out = Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .output()
+                    .map_err(|e| format!("failed to run ffmpeg audio mix: {e}"))?;
+                if !out.status.success() {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    return Err(format!(
+                        "ffmpeg audio_plan mux failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let emitted_plan = out_parent.join("audio_plan.json");
+                let _ = std::fs::write(
+                    &emitted_plan,
+                    serde_json::to_string_pretty(&norm_plan).unwrap_or_default(),
+                );
+                let attr_text = format_audio_attribution(&norm_plan);
+                let attr_path = out_parent.join("audio_attribution.txt");
+                let _ = std::fs::write(&attr_path, &attr_text);
+                plan_receipt = norm_plan;
+                attribution_path_out = json!(attr_path.to_string_lossy());
+            } else {
+                let loudnorm = args
+                    .get("loudnorm")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let mut cmd = Command::new(&ffmpeg);
+                cmd.args(["-y", "-i", &video_str, "-i", &audio_str])
+                    .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]);
+                if loudnorm {
+                    cmd.args(["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]);
+                }
+                cmd.args([
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    &tmp_out_str,
+                ]);
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("failed to run ffmpeg mux: {e}"))?;
+                if !out.status.success() {
+                    let _ = std::fs::remove_file(&tmp_out);
+                    return Err(format!(
+                        "ffmpeg mux failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+            }
+
+            std::fs::rename(&tmp_out, &output_path)
+                .map_err(|e| format!("failed to commit muxed MP4: {e}"))?;
+            let out_probe = probe_media_file(&output_path)?;
+            let expected_w = video_probe["width"].as_i64().unwrap_or(0);
+            let expected_h = video_probe["height"].as_i64().unwrap_or(0);
+            let expected_fps = video_probe["fps"].as_f64().unwrap_or(30.0);
+            let spec_errors = verify_spec(
+                &out_probe,
+                expected_w,
+                expected_h,
+                expected_fps,
+                program_duration,
+                0.5,
+                true,
+            );
+            Ok(json!({
+                "ok": out_probe["has_audio"] == true && spec_errors.is_empty(),
+                "output": output_path.to_string_lossy(),
+                "has_audio": out_probe["has_audio"],
+                "duration_s": out_probe["duration"],
+                "probe": out_probe,
+                "audio_plan": plan_receipt,
+                "attribution_path": attribution_path_out,
+                "spec_errors": spec_errors,
             })
             .to_string())
         }

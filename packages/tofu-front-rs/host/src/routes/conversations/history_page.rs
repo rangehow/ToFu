@@ -151,11 +151,70 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
         }
     }
 
-    let tool_rounds = projection
-        .get("toolRounds")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // Check `_segments_missing_tool_round` while borrowing `segments` and
+    // `toolRounds` immutably (zero clones of multi-MB `toolRounds` / `segments`).
+    // If any real tool round is absent from `segments`, return `false` cleanly
+    // before removing or mutating `segments` so `normalize_legacy` sees the
+    // untouched original projection.
+    match projection.get("segments") {
+        Some(Value::Array(items)) => {
+            if let Some(tool_rounds) = projection
+                .get("toolRounds")
+                .and_then(Value::as_array)
+                .filter(|r| !r.is_empty())
+            {
+                let mut covered_tool_ids: BTreeMap<&str, usize> = BTreeMap::new();
+                for item in items {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    if obj.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    if let Some(call_id) = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        *covered_tool_ids.entry(call_id).or_insert(0) += 1;
+                    }
+                }
+                let mut seen_rounds: BTreeMap<&str, usize> = BTreeMap::new();
+                for round in tool_rounds {
+                    let Some(obj) = round.as_object() else {
+                        continue;
+                    };
+                    if obj.get("syntheticInbox").and_then(Value::as_bool) == Some(true)
+                        || obj.get("toolName").and_then(Value::as_str) == Some("_inbox")
+                    {
+                        continue;
+                    }
+                    let call_id = obj
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if call_id.is_empty() {
+                        continue;
+                    }
+                    let occ = seen_rounds.entry(call_id).or_insert(0);
+                    *occ += 1;
+                    if *occ > covered_tool_ids.get(call_id).copied().unwrap_or(0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        None if projection
+            .get("toolRounds")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty()) =>
+        {
+            return false;
+        }
+        None | Some(_) => {}
+    }
 
     let content = projection
         .get("content")
@@ -168,12 +227,11 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
         .unwrap_or("")
         .to_owned();
 
-    let mut segments: Vec<Map<String, Value>> = match projection.get("segments") {
+    let mut segments: Vec<Map<String, Value>> = match projection.remove("segments") {
         Some(Value::Array(items)) => {
             let mut valid = Vec::with_capacity(items.len());
-            let mut covered_tool_ids: BTreeMap<String, usize> = BTreeMap::new();
             for item in items {
-                let Some(obj) = item.as_object() else {
+                let Value::Object(mut obj) = item else {
                     continue;
                 };
                 let Some(seg_type) = obj.get("type").and_then(Value::as_str) else {
@@ -184,65 +242,22 @@ pub(super) fn normalize_public_turn(turn: &mut Value) -> bool {
                         if !obj.get("text").is_some_and(Value::is_string) {
                             continue;
                         }
-                        valid.push(obj.clone());
-                    }
-                    "system_note" => {
-                        valid.push(obj.clone());
+                        valid.push(obj);
                     }
                     "tool_use" => {
-                        let mut seg = obj.clone();
-                        if let Some(result) = obj.get("result").and_then(Value::as_object) {
+                        if let Some(Value::Object(result)) = obj.get_mut("result") {
                             if result.get("status").is_some_and(|value| !value.is_string()) {
-                                let mut cleaned_result = result.clone();
-                                cleaned_result.remove("status");
-                                seg.insert("result".to_owned(), Value::Object(cleaned_result));
+                                result.remove("status");
                             }
                         }
-                        if let Some(call_id) = seg
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                        {
-                            *covered_tool_ids.entry(call_id.to_owned()).or_insert(0) += 1;
-                        }
-                        valid.push(seg);
+                        valid.push(obj);
                     }
-                    _ => valid.push(obj.clone()),
-                }
-            }
-            // Check `_segments_missing_tool_round`: a real tool round absent
-            // from `segments` marks an archived Turn that only the historical
-            // reassembly (reasoning, prose, notes, terminal order) may rebuild.
-            let mut seen_rounds: BTreeMap<String, usize> = BTreeMap::new();
-            for round in &tool_rounds {
-                let Some(obj) = round.as_object() else {
-                    continue;
-                };
-                if obj.get("syntheticInbox").and_then(Value::as_bool) == Some(true)
-                    || obj.get("toolName").and_then(Value::as_str) == Some("_inbox")
-                {
-                    continue;
-                }
-                let call_id = obj
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("");
-                if call_id.is_empty() {
-                    continue;
-                }
-                let occ = seen_rounds.entry(call_id.to_owned()).or_insert(0);
-                *occ += 1;
-                if *occ > covered_tool_ids.get(call_id).copied().unwrap_or(0) {
-                    return false;
+                    _ => valid.push(obj),
                 }
             }
             valid
         }
-        None if tool_rounds.is_empty() => Vec::new(),
-        None => return false,
-        Some(_) => Vec::new(),
+        None | Some(_) => Vec::new(),
     };
 
     // `_synchronize_terminal_blocks`
@@ -799,7 +814,7 @@ pub(super) async fn handle_turn_history_page(
                 request_id,
             ));
         }
-        let Some(obj) = answer.as_object() else {
+        let Value::Object(obj) = answer else {
             return Some(native_storage_error_response(
                 method,
                 &RouteStorageError::new(
@@ -814,7 +829,7 @@ pub(super) async fn handle_turn_history_page(
             ));
         };
         if obj.get("stale").and_then(Value::as_bool) != Some(true) {
-            stored_doc = Some(obj.clone());
+            stored_doc = Some(obj);
             break;
         }
         let head = obj.get("syncSequence").and_then(Value::as_i64).unwrap_or(0);
@@ -837,7 +852,7 @@ pub(super) async fn handle_turn_history_page(
         sequence = head;
     }
 
-    let Some(stored) = stored_doc else {
+    let Some(mut stored) = stored_doc else {
         return Some(stale_turn_page_response(
             method,
             Some(sequence),
@@ -966,11 +981,10 @@ pub(super) async fn handle_turn_history_page(
         }
     };
 
-    let mut turns = stored
-        .get("turns")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut turns = match stored.remove("turns") {
+        Some(Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
     for turn in &mut turns {
         #[cfg(unix)]
         if let Some(principal) = principal {
@@ -989,11 +1003,10 @@ pub(super) async fn handle_turn_history_page(
             ));
         }
     }
-    let attempts = stored
-        .get("attempts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let attempts = match stored.remove("attempts") {
+        Some(Value::Array(arr)) => arr,
+        _ => Vec::new(),
+    };
     let conversation_revision = stored
         .get("conversationRevision")
         .and_then(Value::as_i64)
@@ -1002,15 +1015,13 @@ pub(super) async fn handle_turn_history_page(
         .get("laneId")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .unwrap_or(&lane_id);
+        .map(str::to_owned)
+        .unwrap_or(lane_id);
     let out_before_ordinal = stored
         .get("beforeOrdinal")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let next_before_ordinal = stored
-        .get("nextBeforeOrdinal")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let next_before_ordinal = stored.remove("nextBeforeOrdinal").unwrap_or(Value::Null);
     let has_more = stored
         .get("hasMore")
         .and_then(Value::as_bool)

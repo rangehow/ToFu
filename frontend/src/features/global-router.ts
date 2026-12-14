@@ -18,6 +18,7 @@ import { createRouterResourceCharter, type RouterResourceCharterControl, type Ro
 import { createCoordinatorConversationId } from './coordinator-conversation-id';
 import { setStableAttribute, setStableHidden } from '../conversation/ui/renderers/stable-dom';
 import '../styles/application/33-project-coordination.css';
+import '../styles/application/35-global-router.css';
 
 export interface GlobalRouterPorts {
   /** GET /api/v4/router: passive, never creates the router. */

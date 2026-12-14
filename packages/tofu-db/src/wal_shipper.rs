@@ -20,10 +20,11 @@
 //!   integrity digest, every record's `parent_hash -> record_hash` linkage, and
 //!   every mirrored segment's BLAKE3 digest.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -52,6 +53,18 @@ pub struct WalShipWatermark {
     pub total_records: u64,
     pub total_segments: u64,
     pub updated_at_unix_ms: u64,
+    /// Active WAL generation at `last_shipped_sequence` so subsequent delta ships
+    /// seek directly to `wal_byte_offset` instead of rescanning from byte 0.
+    #[serde(default)]
+    pub wal_generation: Option<u64>,
+    /// Verified byte offset in `wal_generation` immediately after `last_shipped_sequence`.
+    #[serde(default)]
+    pub wal_byte_offset: u64,
+    /// Immutable source relative paths (`blocks/...`, `payload_segments/...`) already
+    /// durably mirrored to `segments/<blake3_hex>`, avoiding re-reading and re-hashing
+    /// unchanged segments on every delta ship.
+    #[serde(default)]
+    pub shipped_segments: BTreeMap<String, String>,
 }
 
 /// Metrics produced by a single [`ship_incremental_wal`] cycle.
@@ -113,7 +126,18 @@ fn hex_decode_32(hex: &str) -> io::Result<[u8; 32]> {
     Ok(out)
 }
 
-fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Atomically write and fsync `path`, leaving parent directory fsync to the caller
+/// so a batch of segment writes pays one parent-directory `fsync` instead of N.
+fn write_file_atomic_synced_no_dir_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -121,17 +145,31 @@ fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
         )
     })?;
     fs::create_dir_all(parent)?;
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), now_unix_ms()));
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}.{}",
+        std::process::id(),
+        now_unix_ms(),
+        seq
+    ));
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
     Ok(())
+}
+
+fn write_file_atomic_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target file must have a parent",
+        )
+    })?;
+    write_file_atomic_synced_no_dir_sync(path, bytes)?;
+    sync_dir(parent)
 }
 
 /// Encode a contiguous sequence of committed `WalRecord`s into a self-verifying
@@ -236,15 +274,15 @@ fn decode_wal_chunk(raw: &[u8]) -> io::Result<(String, Vec<WalRecord>)> {
     Ok((authority_uuid, records))
 }
 
-fn collect_immutable_segment_files(source_data_dir: &Path) -> Vec<PathBuf> {
+fn collect_immutable_segment_files(source_data_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
     for subdir in ["blocks", "payload_segments"] {
         let root = source_data_dir.join(subdir);
         if !root.is_dir() {
             continue;
         }
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
+        let mut stack = vec![(subdir.to_owned(), root)];
+        while let Some((rel_dir, dir)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
@@ -256,23 +294,28 @@ fn collect_immutable_segment_files(source_data_dir: &Path) -> Vec<PathBuf> {
                 if name.starts_with('.') || name.contains(".tmp") {
                     continue;
                 }
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.is_file() {
-                    files.push(path);
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let rel = format!("{rel_dir}/{name}");
+                if file_type.is_dir() {
+                    stack.push((rel, path));
+                } else if file_type.is_file() {
+                    files.push((rel, path));
                 }
             }
         }
     }
-    files.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
 
 /// Runs one incremental shipping pass from `source_data_dir` into `replica_dir`.
 ///
 /// Ships only committed WAL frames strictly newer than `shipper_watermark.json`
-/// plus any content-addressed immutable block/payload-segment files whose
-/// BLAKE3 digest is not yet present in `<replica_dir>/segments/`.
+/// (seeking directly to `wal_byte_offset` when the WAL generation matches) plus
+/// any content-addressed immutable block/payload-segment files not yet mirrored
+/// in `<replica_dir>/segments/`, batching one directory `fsync` per directory.
 pub fn ship_incremental_wal(
     source_data_dir: &Path,
     replica_dir: &Path,
@@ -283,18 +326,6 @@ pub fn ship_incremental_wal(
     let mut control = ControlFile::open(source_data_dir)?;
     let state = control.read_current()?;
     let authority_uuid = state.authority_uuid.to_string();
-
-    let vfs = Arc::new(RealVfs);
-    let mut active = ActiveLog::open_with_vfs(
-        source_data_dir,
-        Arc::clone(&vfs) as Arc<dyn crate::vfs::Vfs>,
-    )?;
-    let scanned = scan_selected_generation_chain(
-        source_data_dir,
-        &state,
-        &mut active,
-        vfs as Arc<dyn crate::vfs::Vfs>,
-    )?;
 
     let watermark_path = replica_dir.join(WATERMARK_FILENAME);
     let existing_wm: Option<WalShipWatermark> = if watermark_path.is_file() {
@@ -323,12 +354,48 @@ pub fn ship_incremental_wal(
         None => state.checkpoint_hash,
     };
 
-    let delta_records: Vec<WalRecord> = scanned
-        .recovery
-        .records
-        .into_iter()
-        .filter(|rec| rec.sequence > from_sequence)
-        .collect();
+    let vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(RealVfs);
+    let mut active = ActiveLog::open_generation_with_vfs(
+        source_data_dir,
+        state.active_log_generation,
+        Arc::clone(&vfs),
+    )?;
+
+    let can_seek_delta = existing_wm.as_ref().is_some_and(|wm| {
+        wm.wal_generation == Some(state.active_log_generation)
+            && wm.wal_byte_offset <= active.len()
+            && state
+                .sealed_log
+                .as_ref()
+                .is_none_or(|sealed| from_sequence >= sealed.terminal_sequence)
+    });
+
+    let (delta_records, next_wal_offset) = if can_seek_delta {
+        let start_offset = existing_wm.as_ref().unwrap().wal_byte_offset;
+        let recovery = active.scan_from_offset(
+            start_offset,
+            from_sequence,
+            expected_prev_hash,
+            state.durable_sequence,
+        )?;
+        let next_offset = recovery
+            .records
+            .last()
+            .map_or(start_offset, |rec| rec.end_offset);
+        (recovery.records, next_offset)
+    } else {
+        let scanned =
+            scan_selected_generation_chain(source_data_dir, &state, &mut active, Arc::clone(&vfs))?;
+        let active_records = &scanned.recovery.records[scanned.predecessor_record_count..];
+        let next_offset = active_records.last().map_or(0, |rec| rec.end_offset);
+        let delta: Vec<WalRecord> = scanned
+            .recovery
+            .records
+            .into_iter()
+            .filter(|rec| rec.sequence > from_sequence)
+            .collect();
+        (delta, next_offset)
+    };
 
     // Verify strict BLAKE3 parent_hash chain continuity before writing anything.
     let mut expected_seq = from_sequence;
@@ -358,14 +425,25 @@ pub fn ship_incremental_wal(
     let mut skipped_existing_segments = 0u64;
     let mut shipped_segment_bytes = 0u64;
     let mut seen_digests = BTreeSet::new();
+    let prev_shipped_segments = existing_wm.as_ref().map(|wm| &wm.shipped_segments);
+    let mut next_shipped_segments = BTreeMap::new();
+    let mut seg_dir_dirty = false;
 
-    for src_path in collect_immutable_segment_files(source_data_dir) {
+    for (rel_path, src_path) in collect_immutable_segment_files(source_data_dir) {
+        if let Some(known_digest) = prev_shipped_segments.and_then(|map| map.get(&rel_path)) {
+            next_shipped_segments.insert(rel_path, known_digest.clone());
+            if seen_digests.insert(known_digest.clone()) {
+                skipped_existing_segments += 1;
+            }
+            continue;
+        }
         let bytes = match fs::read(&src_path) {
             Ok(b) => b,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
         let digest_hex = blake3::hash(&bytes).to_hex().to_string();
+        next_shipped_segments.insert(rel_path, digest_hex.clone());
         if !seen_digests.insert(digest_hex.clone()) {
             continue;
         }
@@ -374,9 +452,13 @@ pub fn ship_incremental_wal(
             skipped_existing_segments += 1;
             continue;
         }
-        write_file_atomic_synced(&dst, &bytes)?;
+        write_file_atomic_synced_no_dir_sync(&dst, &bytes)?;
+        seg_dir_dirty = true;
         shipped_segments += 1;
         shipped_segment_bytes += bytes.len() as u64;
+    }
+    if seg_dir_dirty {
+        sync_dir(&seg_dir)?;
     }
 
     // 2. Write BLAKE3-verified incremental WAL chunk when new frames exist.
@@ -421,6 +503,9 @@ pub fn ship_incremental_wal(
         total_records,
         total_segments,
         updated_at_unix_ms: now_unix_ms(),
+        wal_generation: Some(state.active_log_generation),
+        wal_byte_offset: next_wal_offset,
+        shipped_segments: next_shipped_segments,
     };
     let wm_bytes = serde_json::to_vec_pretty(&next_wm)
         .map_err(|err| io::Error::other(format!("serialize watermark: {err}")))?;
@@ -621,5 +706,100 @@ mod tests {
         fs::write(&chunk_path, corrupted).unwrap();
         let err = verify_wal_replica(rep_dir.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn delta_shipping_preserves_replica_parity_across_multi_tx_and_generation_rotations() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let rep_dir = tempfile::tempdir().unwrap();
+
+        let mut db = AuthorityDatabase::initialize(src_dir.path()).unwrap();
+        // Disable deferred write overlay so checkpoint rotates generations cleanly
+        // without injecting an unshipped overlay-merge commit before retiring gen 1.
+        db.set_write_overlay_for_test(false);
+
+        // Batch 1 in generation 1.
+        for i in 0..3u64 {
+            let mut tx = db.begin(1, 1).unwrap();
+            let key = EntityKey::new(1, 1, "rot_ship", format!("g1-a-{i}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, key, format!("gen1-batch1-{i}").into_bytes())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let s1 = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        let wm1: WalShipWatermark = serde_json::from_str(
+            &fs::read_to_string(rep_dir.path().join(WATERMARK_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wm1.wal_generation, Some(1));
+        assert!(wm1.wal_byte_offset > 0);
+
+        // Batch 2 in generation 1: seeks directly to wm1.wal_byte_offset and skips already-shipped segments.
+        for i in 0..4u64 {
+            let mut tx = db.begin(1, 1).unwrap();
+            let key = EntityKey::new(1, 1, "rot_ship", format!("g1-b-{i}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, key, format!("gen1-batch2-{i}").into_bytes())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let s2 = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        assert_eq!(s2.from_sequence, s1.to_sequence);
+        assert!(s2.shipped_records >= 4);
+        assert!(s2.skipped_existing_segments >= s1.shipped_segments);
+        let wm2: WalShipWatermark = serde_json::from_str(
+            &fs::read_to_string(rep_dir.path().join(WATERMARK_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wm2.wal_generation, Some(1));
+        assert!(wm2.wal_byte_offset > wm1.wal_byte_offset);
+
+        // Force a checkpoint + WAL generation rotation, flushing immutable block segments to disk,
+        // then commit batch 3 in the new generation.
+        db.checkpoint_for_test().unwrap();
+        for i in 0..3u64 {
+            let mut tx = db.begin(1, 1).unwrap();
+            let key = EntityKey::new(1, 1, "rot_ship", format!("g2-a-{i}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, key, format!("gen2-batch3-{i}").into_bytes())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let s3 = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        assert_eq!(s3.from_sequence, s2.to_sequence);
+        assert!(s3.shipped_records >= 3);
+        let wm3: WalShipWatermark = serde_json::from_str(
+            &fs::read_to_string(rep_dir.path().join(WATERMARK_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert!(wm3.wal_generation.unwrap() > wm2.wal_generation.unwrap());
+        assert!(wm3.wal_byte_offset > 0);
+        assert!(!wm3.shipped_segments.is_empty());
+
+        // Batch 4 in the new generation: O(delta) seek in rotated generation and segment skip.
+        for i in 0..2u64 {
+            let mut tx = db.begin(1, 1).unwrap();
+            let key = EntityKey::new(1, 1, "rot_ship", format!("g2-b-{i}").as_bytes()).unwrap();
+            db.entity_put(&mut tx, key, format!("gen2-batch4-{i}").into_bytes())
+                .unwrap();
+            db.commit(tx).unwrap();
+        }
+        let s4 = ship_incremental_wal(src_dir.path(), rep_dir.path()).unwrap();
+        assert_eq!(s4.from_sequence, s3.to_sequence);
+        assert!(s4.shipped_records >= 2);
+        assert!(s4.skipped_existing_segments >= s3.shipped_segments);
+        let wm4: WalShipWatermark = serde_json::from_str(
+            &fs::read_to_string(rep_dir.path().join(WATERMARK_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wm4.wal_generation, wm3.wal_generation);
+        assert!(wm4.wal_byte_offset > wm3.wal_byte_offset);
+
+        // Full cryptographic verification of all 4 chunks + all segments across generation boundary.
+        let verified = verify_wal_replica(rep_dir.path()).unwrap();
+        assert_eq!(verified.verified_chunks, 4);
+        assert_eq!(
+            verified.verified_records,
+            s1.shipped_records + s2.shipped_records + s3.shipped_records + s4.shipped_records
+        );
+        assert_eq!(verified.highest_sequence, s4.to_sequence);
     }
 }

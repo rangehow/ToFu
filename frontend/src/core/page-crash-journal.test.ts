@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
 import contract from '../../../contracts/client_crash_v1.schema.json';
 import {
+  CLIENT_CRASH_CONTEXT_KEYS,
+  CLIENT_CRASH_ERROR_MAX_LENGTHS,
+  CLIENT_CRASH_ID_MAX_LENGTH,
+  CLIENT_CRASH_ID_PATTERN,
+  CLIENT_CRASH_LABEL_MAX_LENGTH,
+  CLIENT_CRASH_MAX_BODY_BYTES,
+} from './page-crash-contract';
+import {
   crashContext,
   crashEnvironment,
   freezeEvidenceFromReport,
@@ -628,5 +636,18 @@ describe('page crash journal inputs', () => {
       .toEqual({ message: '[sync] Error: bad {"a":1}', stack: error.stack });
     expect(renderConsoleArguments(['plain'])).toEqual({ message: 'plain' });
     expect(freezeEvidenceFromReport('not json')).toBeNull();
+  });
+
+  it('keeps extracted runtime crash bounds in exact parity with client_crash_v1.schema.json', () => {
+    expect(CLIENT_CRASH_MAX_BODY_BYTES).toBe(contract.maxBodyBytes);
+    expect(CLIENT_CRASH_LABEL_MAX_LENGTH).toBe(contract.$defs.label.maxLength);
+    expect(CLIENT_CRASH_ID_MAX_LENGTH).toBe(contract.$defs.id.maxLength);
+    expect(CLIENT_CRASH_ID_PATTERN).toBe(contract.$defs.id.pattern);
+    expect(CLIENT_CRASH_ERROR_MAX_LENGTHS).toEqual({
+      message: contract.$defs.errorBreadcrumb.properties.message.maxLength,
+      source: contract.$defs.errorBreadcrumb.properties.source.maxLength,
+      stack: contract.$defs.errorBreadcrumb.properties.stack.maxLength,
+    });
+    expect(CLIENT_CRASH_CONTEXT_KEYS).toEqual(contract.crashContextKeys);
   });
 });

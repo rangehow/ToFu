@@ -41,16 +41,16 @@ COPY --chown=tofu:tofu scripts/native-lifecycle-cli.sh /app/scripts/native-lifec
 COPY --from=frontend-builder --chown=tofu:tofu /build/static /app/static
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/target/release/tofu \
-    /build/target/release/tofu-manager \
     /build/target/release/tofu-server \
-    /build/target/release/tofu-engine \
     /build/target/release/tofu-db \
     /build/target/release/tofu-sql-authority \
-    /build/target/release/tofu-mcp-host \
-    /build/target/release/tofu-project-cli \
     /build/target/release/tofu-overleaf-mcp \
     /app/target/release/
-RUN ln -sf /app/target/release/tofu /usr/local/bin/tofu \
+RUN ln -f /app/target/release/tofu /app/target/release/tofu-manager \
+    && ln -f /app/target/release/tofu-server /app/target/release/tofu-engine \
+    && ln -f /app/target/release/tofu-server /app/target/release/tofu-mcp-host \
+    && ln -f /app/target/release/tofu-server /app/target/release/tofu-project-cli \
+    && ln -sf /app/target/release/tofu /usr/local/bin/tofu \
     && ln -sf /app/target/release/tofu-manager /usr/local/bin/tofu-manager \
     && ln -sf /app/target/release/tofu-server /usr/local/bin/tofu-server \
     && ln -sf /app/target/release/tofu-engine /usr/local/bin/tofu-engine \

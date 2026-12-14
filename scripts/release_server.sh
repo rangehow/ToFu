@@ -158,9 +158,18 @@ if [ ! -x "$REL/tofu-server" ]; then
     mv -f "$REL/tofu-server.new" "$REL/tofu-server"
 fi
 if [ -n "$ENGINE_BIN" ]; then
-    cp -p "$ENGINE_BIN" "$REL/tofu-engine.new"
-    chmod 0755 "$REL/tofu-engine.new"
-    mv -f "$REL/tofu-engine.new" "$REL/tofu-engine"
+    ENGINE_SHA="$(sha256sum "$ENGINE_BIN" | awk '{print $1}')"
+    if [ "$ENGINE_SHA" = "$SHA" ]; then
+        # Multicall binary: hardlink inside the slot instead of duplicating ~60 MB on disk.
+        if [ ! "$REL/tofu-server" -ef "$REL/tofu-engine" ]; then
+            ln -f "$REL/tofu-server" "$REL/tofu-engine.new"
+            mv -f "$REL/tofu-engine.new" "$REL/tofu-engine"
+        fi
+    else
+        cp -p "$ENGINE_BIN" "$REL/tofu-engine.new"
+        chmod 0755 "$REL/tofu-engine.new"
+        mv -f "$REL/tofu-engine.new" "$REL/tofu-engine"
+    fi
 fi
 if [ -n "$SQL_AUTHORITY_BIN" ]; then
     cp -p "$SQL_AUTHORITY_BIN" "$REL/tofu-sql-authority.new"

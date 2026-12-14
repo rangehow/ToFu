@@ -572,11 +572,16 @@ BUILD_TARGET_DIR="target/release"
 BUILD_CARGO_ARGS=(
     build --release --locked --offline
     -p tofu-server --bin tofu-server
-    -p tofu-core-rs --bin tofu-engine
     -p tofu-sql-authority --bin tofu-sql-authority
     -p tofu-manager --bin tofu-manager
-    -p tofu-mcp --bin tofu-mcp-host
     -p tofu-cli --bin tofu
+)
+# Multicall aliases served by `tofu-server` via argv[0] dispatch
+# (`packages/tofu-server/src/bin/tofu_server.rs`), hardlinked immediately after
+# `cargo build` to eliminate duplicate release links (~120 MB saved per build).
+BUILD_MULTICALL_LINKS=(
+    "target/release/tofu-server:target/release/tofu-engine"
+    "target/release/tofu-server:target/release/tofu-mcp-host"
 )
 # The artifacts the release tuple publishes, and where the build puts them. The
 # three runtime binaries are what the slot serves; the manager is published too
@@ -658,6 +663,7 @@ print_build_plan() {
     DEPLOY_PLAN_PATHS="$(printf '%s\n' "${BUILD_ARTIFACT_PATHS[@]}")" \
     DEPLOY_PLAN_KINDS="$(printf '%s\n' "${BUILD_ARTIFACT_KINDS[@]}")" \
     DEPLOY_PLAN_GENERATED="$(printf '%s\n' "${BUILD_GENERATED_PATHS[@]}")" \
+    DEPLOY_PLAN_MULTICALL="$(printf '%s\n' "${BUILD_MULTICALL_LINKS[@]}")" \
     DEPLOY_PLAN_FRONTEND_PATH="$BUILD_FRONTEND_PATH" \
     DEPLOY_PLAN_FRONTEND_MANIFEST="$BUILD_FRONTEND_MANIFEST" \
     DEPLOY_PLAN_FRONTEND_SOURCE="$BUILD_FRONTEND_SOURCE" \
@@ -687,6 +693,10 @@ const plan = {
   // `kind` is how the artifact is measured: a `file` is hashed directly, a
   // `tree` (the frontend bundle) through scripts/frontend_bundle_digest.mjs.
   artifacts: roles.map((role, index) => ({ role, path: paths[index], kind: kinds[index] })),
+  multicallLinks: lines(env.DEPLOY_PLAN_MULTICALL).map((pair) => {
+    const idx = pair.indexOf(":");
+    return { source: pair.slice(0, idx), target: pair.slice(idx + 1) };
+  }),
   generatedPaths: lines(env.DEPLOY_PLAN_GENERATED),
   // Which bytes the release actually SERVES, and where they come from. Declared
   // once, next to the artifact set, so the receipt can quote it instead of
@@ -1538,6 +1548,16 @@ build_rust_runtime() {
     (
         cd "$PROJECT"
         cargo "${BUILD_CARGO_ARGS[@]}"
+        local pair src dst tmp
+        for pair in "${BUILD_MULTICALL_LINKS[@]}"; do
+            src="${pair%%:*}"
+            dst="${pair#*:}"
+            if [ ! "$src" -ef "$dst" ]; then
+                tmp="${dst}.multicall-tmp.$$"
+                ln -f "$src" "$tmp"
+                mv -f "$tmp" "$dst"
+            fi
+        done
     )
 }
 

@@ -362,6 +362,218 @@ paths:
           $ref: "#/components/responses/ProblemResponse"
         "409":
           $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations:
+    post:
+      operationId: createConversation
+      summary: Create a conversation and optionally start its first turn
+      security:
+        - ApiKey: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string}
+                project_path: {type: string}
+                model: {type: string}
+                initial_message: {type: string}
+                caller_conv_id: {type: string}
+                idempotency_key: {type: string}
+      responses:
+        "201":
+          description: Created conversation receipt
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations/snapshot:
+    get:
+      operationId: getConversationsSnapshot
+      summary: Batch snapshot of owned conversations with run state, pending questions, and stable state_sig
+      security:
+        - ApiKey: []
+      parameters:
+        - name: project_path
+          in: query
+          schema: {type: string}
+        - name: states
+          in: query
+          schema: {type: string}
+        - name: conv_ids
+          in: query
+          schema: {type: string}
+        - name: prefix
+          in: query
+          schema: {type: string}
+        - name: active_only
+          in: query
+          schema: {type: boolean}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1}
+      responses:
+        "200":
+          description: High-SNR batch snapshot of owned conversations
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations/{conv_id}/tail:
+    get:
+      operationId: getConversationTail
+      summary: Read compact recent turns, tool summaries, blocking point, and pending questions
+      security:
+        - ApiKey: []
+      parameters:
+        - name: conv_id
+          in: path
+          required: true
+          schema: {type: string, minLength: 1}
+        - name: turns
+          in: query
+          schema: {type: integer, minimum: 1}
+        - name: include_tool_details
+          in: query
+          schema: {type: boolean}
+      responses:
+        "200":
+          description: Compact conversation tail with blocking point and pending questions
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations/{conv_id}/intervene:
+    post:
+      operationId: interveneConversation
+      summary: Intervene on an owned conversation (follow_up, steer, answer, resume, stop, abort)
+      security:
+        - ApiKey: []
+      parameters:
+        - name: conv_id
+          in: path
+          required: true
+          schema: {type: string, minLength: 1}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  enum: [follow_up, steer, answer, resume, stop, abort]
+                message: {type: string}
+                instruction: {type: string}
+                response: {type: string}
+                guidance_id: {type: string}
+                reason: {type: string}
+                model: {type: string}
+                caller_conv_id: {type: string}
+                idempotency_key: {type: string}
+      responses:
+        "200":
+          description: Audited intervention receipt
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations/watches:
+    get:
+      operationId: listConversationWatches
+      summary: List active event-driven conversation watch subscriptions
+      security:
+        - ApiKey: []
+      parameters:
+        - name: subscriber_conv_id
+          in: query
+          schema: {type: string}
+      responses:
+        "200":
+          description: Active conversation watch subscriptions
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+    post:
+      operationId: createConversationWatch
+      summary: Subscribe a supervisor conversation to conversation lifecycle transitions
+      security:
+        - ApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subscriber_conv_id]
+              properties:
+                subscriber_conv_id: {type: string, minLength: 1}
+                conv_ids:
+                  type: array
+                  items: {type: string}
+                events:
+                  type: array
+                  items:
+                    enum: [waiting_for_user, stalled, failed, completed]
+                once: {type: boolean}
+      responses:
+        "200":
+          description: Created watch subscription and immediate catch-up matches
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations/watches/{watch_id}:
+    delete:
+      operationId: deleteConversationWatch
+      summary: Unsubscribe an active conversation watch subscription
+      security:
+        - ApiKey: []
+      parameters:
+        - name: watch_id
+          in: path
+          required: true
+          schema: {type: string, minLength: 1}
+      responses:
+        "200":
+          description: Unsubscribed watch receipt
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+  /api/v4/conversations/watch-events:
+    get:
+      operationId: streamConversationWatchEvents
+      summary: Stream real-time conversation lifecycle transitions over SSE
+      security:
+        - ApiKey: []
+      parameters:
+        - name: conv_ids
+          in: query
+          schema: {type: string}
+        - name: events
+          in: query
+          schema: {type: string}
+        - name: once
+          in: query
+          schema: {type: boolean}
+      responses:
+        "200":
+          description: Server-Sent Events stream of conversation lifecycle transitions
+          content:
+            text/event-stream:
+              schema: {type: string}
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "401":
+          $ref: "#/components/responses/ProblemResponse"
 components:
   parameters:
     DispatchProjectPath:

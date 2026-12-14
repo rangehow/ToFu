@@ -622,6 +622,9 @@ impl FrontHost {
                         .await;
                     return Ok(with_request_id(response, &request_id));
                 }
+                if path == "/api/v4/conversations/watch-events" {
+                    sse.ensure_watch_started();
+                }
                 if let Some(conversation_id) = conversation_sse::match_single_events_path(path) {
                     let response = sse
                         .handle_single(

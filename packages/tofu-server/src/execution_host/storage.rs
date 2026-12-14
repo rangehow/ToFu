@@ -1131,6 +1131,56 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         Some(&self.human_gates)
     }
 
+    fn on_turn_settled(
+        &self,
+        task: &StartRequest,
+        outcome: &tofu_core_rs::engine::session::SessionOutcome,
+    ) {
+        let Some(client) = self.config.storage_client.as_ref() else {
+            return;
+        };
+        let conv_id = task.identity.conversation_id.as_str();
+        if conv_id.is_empty() || task.identity.owner_user_id == 0 {
+            return;
+        }
+        let watch_event = match outcome.kind {
+            tofu_core_rs::engine::settlement::TerminalKind::Done
+                if outcome.content.contains("[END_TURN: awaiting_human]") =>
+            {
+                Some(tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser)
+            }
+            tofu_core_rs::engine::settlement::TerminalKind::Done => {
+                Some(tofu_contracts::conversation_supervision::WatchEvent::Completed)
+            }
+            tofu_core_rs::engine::settlement::TerminalKind::Error => {
+                Some(tofu_contracts::conversation_supervision::WatchEvent::Failed)
+            }
+            tofu_core_rs::engine::settlement::TerminalKind::Aborted => None,
+        };
+        let Some(ev) = watch_event else {
+            return;
+        };
+        let detail_key = if ev == tofu_contracts::conversation_supervision::WatchEvent::Failed {
+            outcome.error_kind.as_deref().or(Some("turn_failed"))
+        } else {
+            Some(task.identity.attempt_id.as_str())
+        };
+        let _ = tofu_core_rs::engine::tools::conversation_supervision::dispatch_conversation_watch_transition(
+            client,
+            task.identity.owner_user_id,
+            conv_id,
+            ev,
+            Some(task.identity.turn_id.as_str()),
+            detail_key,
+            serde_json::json!({
+                "attempt_id": task.identity.attempt_id,
+                "summary": tofu_contracts::conversation_supervision::excerpt_text(&outcome.content, 300),
+                "error_kind": outcome.error_kind,
+            }),
+            Some(self.config.data_root.as_path()),
+        );
+    }
+
     fn enrich_messages(
         &self,
         task: &StartRequest,

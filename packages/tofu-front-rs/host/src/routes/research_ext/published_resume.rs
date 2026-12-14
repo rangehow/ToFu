@@ -231,7 +231,7 @@ pub(super) async fn resume(
                     );
                 }
                 let availability = match routes.task_execution().cloned() {
-                    Some(port) => tokio::task::spawn_blocking(move || {
+                    Some(port) => crate::spawn_blocking(move || {
                         port.research_review_worker_availability(owner)
                     })
                     .await
@@ -499,7 +499,7 @@ async fn maybe_enqueue_ideate(
     }
     let availability = match routes.task_execution().cloned() {
         Some(port) => {
-            tokio::task::spawn_blocking(move || port.research_ideate_worker_availability(owner))
+            crate::spawn_blocking(move || port.research_ideate_worker_availability(owner))
                 .await
                 .unwrap_or(DurableJobAvailability::ProbeUnavailable)
         }
@@ -815,11 +815,9 @@ async fn select_survey_phase(
             return Ok(Some((phase, Some(job))));
         }
         let availability = if let Some(port) = routes.task_execution().cloned() {
-            tokio::task::spawn_blocking(move || {
-                port.survey_worker_availability(owner, phase.kind())
-            })
-            .await
-            .map_err(|_| SurveySelectionError::ProbeUnavailable)?
+            crate::spawn_blocking(move || port.survey_worker_availability(owner, phase.kind()))
+                .await
+                .map_err(|_| SurveySelectionError::ProbeUnavailable)?
         } else {
             DurableJobAvailability::Unsupported
         };

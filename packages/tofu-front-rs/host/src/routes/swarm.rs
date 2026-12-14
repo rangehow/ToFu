@@ -674,8 +674,7 @@ async fn handle_status(
     if let Some(execution) = routes.task_execution().cloned() {
         let principal = principal.clone();
         let task = task_id.to_owned();
-        let status =
-            tokio::task::spawn_blocking(move || execution.swarm_status(&principal, &task)).await;
+        let status = crate::spawn_blocking(move || execution.swarm_status(&principal, &task)).await;
         match status {
             Ok(Ok(Some(live)))
                 if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id =>

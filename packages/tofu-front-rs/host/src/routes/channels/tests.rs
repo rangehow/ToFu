@@ -437,7 +437,7 @@ where
     let task_stop_flag = Arc::clone(&stop_flag);
     let task_stop_notify = Arc::clone(&stop_notify);
     let handler = Arc::new(handler);
-    let task = tokio::spawn(async move {
+    let task = crate::spawn_task(async move {
         loop {
             if task_stop_flag.load(Ordering::Acquire) {
                 break;
@@ -454,7 +454,7 @@ where
             let conn_stop = Arc::clone(&task_stop_notify);
             let conn_stop_flag = Arc::clone(&task_stop_flag);
             let conn_activity = Arc::clone(&activity_notify);
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 let mut raw = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let header_end = loop {
@@ -957,7 +957,7 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
         let ws_notify = Arc::clone(&store.changed);
         let code_for_srv = pairing_code.clone();
 
-        let ws_server = tokio::spawn(async move {
+        let ws_server = crate::spawn_task(async move {
             let (stream, _) = ws_listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
@@ -1261,7 +1261,7 @@ async fn qq_put_probes_oauth_and_ws_gateway_handles_pairing_passive_reply_and_fa
         let trigger_fatal = Arc::new(tokio::sync::Notify::new());
         let fatal_srv = Arc::clone(&trigger_fatal);
         let code_for_ws = pairing_code.clone();
-        let ws_server = tokio::spawn(async move {
+        let ws_server = crate::spawn_task(async move {
             let (stream, _) = ws_listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 

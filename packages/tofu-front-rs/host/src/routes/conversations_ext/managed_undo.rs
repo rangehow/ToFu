@@ -175,7 +175,7 @@ async fn apply_single(
         let data_dir = routes.data_dir();
         let quote_for_receipt = quote.clone();
         let ref_for_receipt = reference.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
+        let receipt = crate::spawn_blocking(move || {
             quote_for_receipt.read_settled_receipt(&data_dir, &ref_for_receipt)
         })
         .await
@@ -188,7 +188,7 @@ async fn apply_single(
         }
     }
     let data_dir = routes.data_dir();
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = crate::spawn_blocking(move || {
         let journal = match UndoJournal::open(&data_dir, quote, &reference) {
             Ok(Some(journal)) => journal,
             Ok(None) => return Ok(None),
@@ -264,7 +264,7 @@ async fn apply_single(
         projection["fileChanges"]["effect"] = effect;
         let expected = projection["fileChanges"].clone();
         let expected_for_reserve = expected.clone();
-        let (journal, check_and_reserve) = tokio::task::spawn_blocking(move || {
+        let (journal, check_and_reserve) = crate::spawn_blocking(move || {
             let relative = journal.quote.path.as_str();
             let root = Path::new(&journal.quote.workspace);
             let root_identity = journal.quote.root_identity;
@@ -333,7 +333,7 @@ async fn apply_single(
     let (journal, effect) = if let Some(effect) = applied {
         (journal, effect)
     } else {
-        let (journal, restored) = tokio::task::spawn_blocking(move || {
+        let (journal, restored) = crate::spawn_blocking(move || {
             let relative = journal.quote.path.as_str();
             let root = Path::new(&journal.quote.workspace);
             let root_identity = journal.quote.root_identity;
@@ -421,7 +421,7 @@ async fn apply_multi(
         let data_dir = routes.data_dir();
         let quote_for_receipt = quote.clone();
         let refs_for_receipt = references.clone();
-        let receipt = tokio::task::spawn_blocking(move || {
+        let receipt = crate::spawn_blocking(move || {
             quote_for_receipt.read_settled_receipt(&data_dir, &refs_for_receipt)
         })
         .await
@@ -435,7 +435,7 @@ async fn apply_multi(
     }
 
     let data_dir = routes.data_dir();
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = crate::spawn_blocking(move || {
         let journal = match MultiUndoJournal::open(&data_dir, quote, &references) {
             Ok(Some(journal)) => journal,
             Ok(None) => return Ok(None),
@@ -513,7 +513,7 @@ async fn apply_multi(
         projection["fileChanges"]["effect"] = effect;
         let expected = projection["fileChanges"].clone();
         let expected_for_reserve = expected.clone();
-        let (journal, preflight_and_reserve) = tokio::task::spawn_blocking(move || {
+        let (journal, preflight_and_reserve) = crate::spawn_blocking(move || {
             let outcome = journal.verify_all_current_on_disk().and_then(|()| {
                 journal
                     .reserve(&expected_for_reserve)
@@ -575,7 +575,7 @@ async fn apply_multi(
     let (journal, effect) = if let Some(effect) = applied {
         (journal, effect)
     } else {
-        let (journal, restored) = tokio::task::spawn_blocking(move || {
+        let (journal, restored) = crate::spawn_blocking(move || {
             let outcome = journal.restore_all_and_record_applied();
             (journal, outcome)
         })
@@ -686,7 +686,7 @@ pub(in crate::routes) async fn attach_legacy_file_history_resume(
         };
         let data_dir = routes.data_dir();
         let quote_for_read = quote.clone();
-        let Ok(Ok(Some(reservation))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok(Some(reservation))) = crate::spawn_blocking(move || {
             quote_for_read.read_pending_reservation(&data_dir, &reference)
         })
         .await
@@ -716,7 +716,7 @@ pub(in crate::routes) async fn attach_legacy_file_history_resume(
         };
         let data_dir = routes.data_dir();
         let quote_for_read = quote.clone();
-        let Ok(Ok(Some(reservation))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok(Some(reservation))) = crate::spawn_blocking(move || {
             quote_for_read.read_pending_reservation(&data_dir, &references)
         })
         .await

@@ -1142,7 +1142,7 @@ fn spawn_translate_background_task(
     let hub = routes.push_hub().cloned();
     let tid = task_id.clone();
 
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let bg_routes = NativeRoutes::with_store(store).with_data_dir(data_dir);
         let (masked_full, segments, has_translatable) = extract_notranslate_segments(&source_text);
 
@@ -2399,7 +2399,7 @@ pub(crate) async fn handle(
             let tid = task_id.clone();
             let query_owned = q.to_owned();
 
-            tokio::spawn(async move {
+            crate::spawn_task(async move {
                 push_channel_event(
                     hub.as_ref(),
                     owner,

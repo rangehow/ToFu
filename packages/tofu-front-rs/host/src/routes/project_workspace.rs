@@ -620,7 +620,7 @@ async fn handle_project_status(
                     .unwrap_or(0);
                 if primary_path.is_dir() {
                     let scan_path = primary_path.clone();
-                    let (fc, dc, sz, langs, disk_mods) = tokio::task::spawn_blocking(move || {
+                    let (fc, dc, sz, langs, disk_mods) = crate::spawn_blocking(move || {
                         let (fc, dc, sz, langs) = scan_project_bounded(&scan_path);
                         let disk_mods = count_project_modifications(&scan_path);
                         (fc, dc, sz, langs, disk_mods)
@@ -701,7 +701,7 @@ async fn handle_project_set(
     }
     let abs_clone = abs.clone();
     let (file_count, dir_count, total_size, languages, disk_mods) =
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let (fc, dc, sz, langs) = scan_project_bounded(&abs_clone);
             let disk_mods = count_project_modifications(&abs_clone);
             (fc, dc, sz, langs, disk_mods)
@@ -853,7 +853,7 @@ async fn handle_project_paths(
     let extras = resolved[1..].to_vec();
     let primary_clone = primary.clone();
     let (file_count, dir_count, total_size, languages, disk_mods) =
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             let (fc, dc, sz, langs) = scan_project_bounded(&primary_clone);
             let disk_mods = count_project_modifications(&primary_clone);
             (fc, dc, sz, langs, disk_mods)
@@ -913,7 +913,7 @@ async fn handle_project_rescan(
     };
     let root_clone = root.clone();
     let (file_count, dir_count, total_size, languages) =
-        tokio::task::spawn_blocking(move || scan_project_bounded(&root_clone))
+        crate::spawn_blocking(move || scan_project_bounded(&root_clone))
             .await
             .unwrap_or_default();
     let snap = {
@@ -1008,7 +1008,7 @@ async fn handle_project_rmdir(
     let dst = trash_dir.join(format!("{leaf}_{ts}"));
     let target_clone = target.clone();
     let dst_clone = dst.clone();
-    let moved = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let moved = crate::spawn_blocking(move || -> Result<(), String> {
         fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
         fs::rename(&target_clone, &dst_clone).map_err(|e| e.to_string())
     })
@@ -1099,7 +1099,7 @@ async fn handle_project_write(
         content.lines().count()
     };
     let dest_str = dest.to_string_lossy().into_owned();
-    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let write_res = crate::spawn_blocking(move || -> Result<(), String> {
         if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -1215,7 +1215,7 @@ async fn handle_write_approval(
             "approved": approved,
         })
         .to_string();
-        let result = tokio::task::spawn_blocking(move || {
+        let result = crate::spawn_blocking(move || {
             execution.answer_human_guidance(owner_id, &approval_id, &decision_payload)
         })
         .await;
@@ -1287,7 +1287,7 @@ async fn handle_gitignore_suggestions(
     let base_for_probe = base_str.clone();
     let proj_for_probe = proj.clone();
     let now = now_seconds();
-    let suggestions = tokio::task::spawn_blocking(move || {
+    let suggestions = crate::spawn_blocking(move || {
         let already_ignored: HashSet<String> =
             tofu_project::gitignore_suggest::gitignore_dir_names(&base_for_probe)
                 .into_iter()
@@ -1401,7 +1401,7 @@ async fn handle_gitignore_accept(
     }
     let base_str = proj.to_string_lossy().into_owned();
     let now = now_seconds();
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::spawn_blocking(move || {
         let already_ignored: HashSet<String> =
             tofu_project::gitignore_suggest::gitignore_dir_names(&base_str)
                 .into_iter()
@@ -1668,7 +1668,7 @@ async fn handle_project_upload(
     }
     let data = file_part.data.clone();
     let bytes_written = data.len();
-    let write_res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, bool), String> {
+    let write_res = crate::spawn_blocking(move || -> Result<(PathBuf, bool), String> {
         fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
         let (target, renamed) = pick_unique_file_path(&parent, &leaf);
         fs::write(&target, &data).map_err(|e| e.to_string())?;
@@ -1825,7 +1825,7 @@ async fn handle_project_upload_archive(
         .unwrap_or("archive")
         .to_owned();
     let root_str = root.to_string_lossy().into_owned();
-    let extracted = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let extracted = crate::spawn_blocking(move || -> Result<Value, String> {
         let (target_dir, _) = pick_unique_file_path(&parent, &stem);
         fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
         let mut files_written = 0usize;
@@ -1993,8 +1993,7 @@ async fn handle_checker_run(
     };
     let label = definition["label"].clone();
     let outcome =
-        tokio::task::spawn_blocking(move || port.run_project_checker(owner, &project, &definition))
-            .await;
+        crate::spawn_blocking(move || port.run_project_checker(owner, &project, &definition)).await;
     let mut result = match outcome {
         Ok(Ok(Value::Object(result))) => result,
         Ok(Err(error)) => {

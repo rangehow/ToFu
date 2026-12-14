@@ -25,7 +25,7 @@ pub(super) async fn dispatch(
     let principal = ctx.clone();
     let swarm = swarm.to_owned();
     let agent = agent.map(str::to_owned);
-    match tokio::task::spawn_blocking(move || {
+    match crate::spawn_blocking(move || {
         execution.control_swarm(&principal, &swarm, agent.as_deref())
     })
     .await

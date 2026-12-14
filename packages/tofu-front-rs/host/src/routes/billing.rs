@@ -919,7 +919,7 @@ async fn tenant_user_exists(
 }
 
 async fn billing_enabled_async(data_dir: std::path::PathBuf) -> bool {
-    tokio::task::spawn_blocking(move || billing_enabled(&data_dir))
+    crate::spawn_blocking(move || billing_enabled(&data_dir))
         .await
         .unwrap_or(true)
 }
@@ -1405,7 +1405,7 @@ async fn handle_put_pricing(
     }
 
     let pricing_path = routes.data_dir().join("config").join("pricing.json");
-    let saved = tokio::task::spawn_blocking(move || {
+    let saved = crate::spawn_blocking(move || {
         update_json_file_atomic(
             &pricing_path,
             default_pricing_doc(),
@@ -1483,7 +1483,7 @@ async fn handle_get_pricing(
     let data_dir = routes.data_dir();
     let ((enabled, default_margin), pdata) = tokio::join!(
         async move {
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 (billing_enabled(&data_dir), read_default_margin(&data_dir))
             })
             .await
@@ -1513,7 +1513,7 @@ async fn handle_get_pricing(
 // ── Payment webhooks & checkout (Stripe + Alipay RSA2) ───────────────
 
 async fn read_payments_settings_async(config_dir: std::path::PathBuf) -> Map<String, Value> {
-    tokio::task::spawn_blocking(move || {
+    crate::spawn_blocking(move || {
         let p = config_dir.join("payments.json");
         std::fs::read_to_string(&p)
             .ok()

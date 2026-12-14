@@ -1383,7 +1383,7 @@ async fn create_tenant_user_record(
         return Err(Ok(format!("Invalid role: {}", py_single_quote_repr(role))));
     }
     let pw = password.to_owned();
-    let password_hash = tokio::task::spawn_blocking(move || hash_password_pbkdf2(&pw))
+    let password_hash = crate::spawn_blocking(move || hash_password_pbkdf2(&pw))
         .await
         .map_err(|e| {
             Err(RouteStorageError::new(
@@ -1879,11 +1879,11 @@ async fn handle_login(
     let hash_owned = stored_hash.to_owned();
     let verified = if let Some(legacy_hash) = hash_owned.strip_prefix("bcrypt$") {
         let hash = legacy_hash.to_owned();
-        tokio::task::spawn_blocking(move || bcrypt::verify(&pw_owned, &hash).unwrap_or(false))
+        crate::spawn_blocking(move || bcrypt::verify(&pw_owned, &hash).unwrap_or(false))
             .await
             .unwrap_or(false)
     } else {
-        tokio::task::spawn_blocking(move || {
+        crate::spawn_blocking(move || {
             verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
         })
         .await

@@ -434,10 +434,10 @@ fn stream_headless_task(
     let headers = HeaderValue::from_str(&task_id)
         .map(|header| vec![(X_TOFU_TASK_ID, header)])
         .unwrap_or_default();
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let (url, headers, body) = request;
         let (line_tx, mut lines) = mpsc::channel(64);
-        let provider = tokio::spawn(async move {
+        let provider = crate::spawn_task(async move {
             stream_post_lines(&url, &headers, body, DEFAULT_LLM_TIMEOUT_SECS, line_tx).await
         });
         let mut content = String::new();
@@ -1038,7 +1038,7 @@ async fn handle_chat_stream_direct(
     } else {
         (None, None)
     };
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         // The provider exchange and settlement share one owning task, including
         // when the HTTP caller disconnects during wallet admission.
         let settlement = if let Some((prepared, admitted)) = admission_task {
@@ -1056,7 +1056,7 @@ async fn handle_chat_stream_direct(
             None
         };
         let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
-        let fut = tokio::spawn(async move {
+        let fut = crate::spawn_task(async move {
             stream_post_lines(
                 &upstream_url,
                 &upstream_headers,
@@ -1517,7 +1517,7 @@ async fn handle_agent_run(
 
     if is_async {
         let system = system_prompt.map(str::to_owned);
-        tokio::spawn(async move {
+        crate::spawn_task(async move {
             let (status, details) = match target_res {
                 Err(message) => ("error", json!({"error": message})),
                 Ok(target) => {
@@ -1953,7 +1953,7 @@ pub(crate) async fn generate_image_for_owner(
         );
         let target_path = images_dir.join(&filename);
         let bytes_to_write = img_bytes;
-        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let write_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&images_dir)?;
             std::fs::write(&target_path, &bytes_to_write)?;
             Ok(())

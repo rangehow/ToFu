@@ -24,7 +24,7 @@ pub(super) struct PreparedAdmission {
 
 impl PreparedAdmission {
     pub(super) async fn admit(self) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
-        tokio::task::spawn_blocking(move || self.execution.admit_direct_chat(self.request))
+        crate::spawn_blocking(move || self.execution.admit_direct_chat(self.request))
             .await
             .map_err(|_| unavailable())?
     }
@@ -168,7 +168,7 @@ pub(super) async fn settle_stream_usage(
             "The upstream stream did not establish complete usage.",
         )
     })?;
-    tokio::task::spawn_blocking(move || settlement.settle(usage))
+    crate::spawn_blocking(move || settlement.settle(usage))
         .await
         .map_err(|_| {
             TaskExecutionFailure::new(

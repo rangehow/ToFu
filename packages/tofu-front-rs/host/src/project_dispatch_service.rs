@@ -1208,7 +1208,7 @@ pub async fn apply_transition_effects(
                 let project = project_path.to_owned();
                 let abort_port = Arc::clone(&port);
                 let abort_project = project.clone();
-                let joined = tokio::task::spawn_blocking(move || {
+                let joined = crate::spawn_blocking(move || {
                     let mut report = EffectReport::default();
                     let mut aborted: BTreeSet<String> = BTreeSet::new();
                     for command in &abort_commands {
@@ -1352,7 +1352,7 @@ pub async fn apply_transition_effects(
                 };
                 let target = conversation_id.clone();
                 let project = project_path.to_owned();
-                match tokio::task::spawn_blocking(move || {
+                match crate::spawn_blocking(move || {
                     port.wake_coordinator(user_id, &project, &target, &key, &brief)
                 })
                 .await
@@ -2043,7 +2043,7 @@ async fn sweep_project(
         // completion while `sweep_stalled_workers` still enforces lease expiry.
         let probe_port = Arc::clone(&port);
         let worker = worker_conv_id.clone();
-        let probe = tokio::task::spawn_blocking(move || probe_port.probe_worker(user_id, &worker))
+        let probe = crate::spawn_blocking(move || probe_port.probe_worker(user_id, &worker))
             .await
             .map_err(|error| DispatchError::Unavailable(error.to_string()))?;
         match probe {
@@ -2804,25 +2804,24 @@ async fn run_daily_optimizer_task(
         })
         .filter(|p| p.is_dir())
         .collect();
-    let (projects_checked, memory_items_total, adopted_legacy) =
-        tokio::task::spawn_blocking(move || {
-            let mut checked = 0usize;
-            let mut total_items = 0usize;
-            let mut adopted = 0usize;
-            for dir in project_paths {
-                let store = tofu_memory::project_memory::ProjectMemoryStore::new(&dir);
-                if let Ok(report) = store.adopt_legacy_flat_memories() {
-                    adopted += report.adopted_ids.len();
-                }
-                if let Ok(snap) = store.snapshot(false) {
-                    checked += 1;
-                    total_items += snap.items.len();
-                }
+    let (projects_checked, memory_items_total, adopted_legacy) = crate::spawn_blocking(move || {
+        let mut checked = 0usize;
+        let mut total_items = 0usize;
+        let mut adopted = 0usize;
+        for dir in project_paths {
+            let store = tofu_memory::project_memory::ProjectMemoryStore::new(&dir);
+            if let Ok(report) = store.adopt_legacy_flat_memories() {
+                adopted += report.adopted_ids.len();
             }
-            (checked, total_items, adopted)
-        })
-        .await
-        .unwrap_or((0, 0, 0));
+            if let Ok(snap) = store.snapshot(false) {
+                checked += 1;
+                total_items += snap.items.len();
+            }
+        }
+        (checked, total_items, adopted)
+    })
+    .await
+    .unwrap_or((0, 0, 0));
 
     let mut put = Map::new();
     put.insert(
@@ -3781,7 +3780,7 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
                     let wake_conv = router_conv.clone();
                     let wake_project_owned = wake_project.clone();
                     let wake_key_owned = wake_key.clone();
-                    let wake_res = tokio::task::spawn_blocking(move || {
+                    let wake_res = crate::spawn_blocking(move || {
                         wake_port.wake_coordinator(
                             user_id,
                             &wake_project_owned,
@@ -3882,9 +3881,9 @@ pub fn spawn_sweeper(
     // it cannot execute. The composition attaches the port; the foundation
     // front host stays quiet instead of churning retries every Tick.
     let Some(port) = routes.dispatch_effects() else {
-        return tokio::spawn(async {});
+        return crate::spawn_task(async {});
     };
-    tokio::spawn(async move {
+    crate::spawn_task(async move {
         let mut ticker = tokio::time::interval(DISPATCH_SWEEP_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

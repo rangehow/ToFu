@@ -47,7 +47,7 @@ pub(super) async fn status(
     let Some(project) = active_project_path_opt(&explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);
     };
-    let git = match tokio::task::spawn_blocking(move || integration_status_facts(&project)).await {
+    let git = match crate::spawn_blocking(move || integration_status_facts(&project)).await {
         Ok(Ok(git)) => git,
         Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
         Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
@@ -66,7 +66,7 @@ pub(super) async fn status(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     let execution = routes.task_execution().cloned();
-    match tokio::task::spawn_blocking(move || {
+    match crate::spawn_blocking(move || {
         let autorun = execution.is_some_and(|port| port.integration_worker_available(owner));
         project_status(&git, &state, owner, autorun)
     })

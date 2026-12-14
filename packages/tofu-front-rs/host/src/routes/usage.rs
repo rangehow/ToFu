@@ -458,7 +458,7 @@ async fn load_usage_state_async(
     routes: &NativeRoutes,
 ) -> BTreeMap<String, BTreeMap<String, UsageRow>> {
     let path = routes.config_dir().join("usage.json");
-    tokio::task::spawn_blocking(move || load_usage_state_from_path(&path))
+    crate::spawn_blocking(move || load_usage_state_from_path(&path))
         .await
         .unwrap_or_default()
 }

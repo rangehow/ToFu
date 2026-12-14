@@ -168,7 +168,7 @@ pub(super) async fn approve(
     if item.get("state").and_then(Value::as_str) != Some("sent") {
         routes.channel_outbox_wake().notify_one();
         if let Some(execution) = routes.task_execution().cloned() {
-            let _ = tokio::task::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
+            let _ = crate::spawn_blocking(move || execution.wake_channel_outbox(owner)).await;
         }
     }
     let titles = match hydrate_thread_titles(routes, owner, std::slice::from_ref(&item)).await {

@@ -149,9 +149,39 @@ pub(super) struct CanonicalRequest {
     pub(super) ownerless_digest: Option<[u8; 32]>,
 }
 
-// Encode each borrowed value once. The outbox and both receipt digests consume
-// the same canonical bytes; removing user_id is a byte-range omission, not a
-// second cloned JSON tree or a second escaping pass. Stored bytes stay v1-compatible.
+struct SortedCanonicalValue<'a>(&'a Value);
+
+impl serde::Serialize for SortedCanonicalValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                if entries.len() > 1 {
+                    entries.sort_unstable_by_key(|(a, _)| *a);
+                }
+                let mut state = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    state.serialize_entry(k, &SortedCanonicalValue(v))?;
+                }
+                state.end()
+            }
+            Value::Array(items) => {
+                let mut state = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    state.serialize_element(&SortedCanonicalValue(item))?;
+                }
+                state.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+// Encode each borrowed value once with explicitly sorted object keys so the
+// canonical bytes and SHA-256 digests stay invariant even when Cargo unifies
+// `serde_json/preserve_order` across the workspace. Removing `user_id` is a
+// byte-range omission, not a second cloned JSON tree or a second escaping pass.
 pub(super) fn canonical_request(
     operation: &str,
     payload: &Map<String, Value>,
@@ -161,19 +191,24 @@ pub(super) fn canonical_request(
     bytes.extend_from_slice(b"{\"operation\":");
     serde_json::to_writer(&mut bytes, operation).expect("JSON strings always encode");
     bytes.extend_from_slice(b",\"payload\":{");
+    let mut entries: Vec<(&String, &Value)> = payload.iter().collect();
+    if entries.len() > 1 {
+        entries.sort_unstable_by_key(|(a, _)| *a);
+    }
     let mut owner_range = None;
-    for (index, (key, value)) in payload.iter().enumerate() {
+    for (index, (key, value)) in entries.iter().enumerate() {
         let start = bytes.len();
         if index > 0 {
             bytes.push(b',');
         }
-        serde_json::to_writer(&mut bytes, key).expect("JSON keys always encode");
+        serde_json::to_writer(&mut bytes, *key).expect("JSON keys always encode");
         bytes.push(b':');
-        serde_json::to_writer(&mut bytes, value).expect("JSON values always encode");
-        if key == "user_id" {
+        serde_json::to_writer(&mut bytes, &SortedCanonicalValue(value))
+            .expect("JSON values always encode");
+        if key.as_str() == "user_id" {
             // For the first member omit its trailing comma, otherwise its
             // leading comma. A sole member leaves the empty object intact.
-            let end = bytes.len() + usize::from(index == 0 && payload.len() > 1);
+            let end = bytes.len() + usize::from(index == 0 && entries.len() > 1);
             owner_range = Some(start..end);
         }
     }

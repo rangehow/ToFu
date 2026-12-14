@@ -65,6 +65,56 @@ pub(crate) const MAX_NATIVE_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Install the workspace-standard `ring` rustls crypto provider once per process
+/// so `reqwest` (`rustls-no-provider`) and direct `rustls` callers share one TLS
+/// crypto stack without compiling or linking `aws-lc-rs`/`aws-lc-sys`.
+pub fn ensure_tls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Type-erased `tokio::task::spawn_blocking` wrapper.
+///
+/// Boxing the closure before crossing into `tokio::task::spawn_blocking` stops
+/// rustc from monomorphizing `tokio::runtime::task::harness` and inlining
+/// hundreds of distinct blocking closures into a single monolithic CGU, letting
+/// each closure compile in parallel inside its caller module's CGU while
+/// keeping the exact `tokio::task::JoinHandle<R>` return contract.
+#[inline]
+pub(crate) fn spawn_blocking<F, R>(f: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    #[inline(never)]
+    fn inner<R: Send + 'static>(
+        f: Box<dyn FnOnce() -> R + Send + 'static>,
+    ) -> tokio::task::JoinHandle<R> {
+        tokio::task::spawn_blocking(f)
+    }
+    inner(Box::new(f))
+}
+
+/// Type-erased `tokio::spawn` wrapper for crate-internal background tasks.
+///
+/// Boxing the future collapses per-closure `tokio::runtime::task::harness`
+/// instantiations (generated twice for `multi_thread` and `current_thread`
+/// schedulers) into one stub per output type `R`, eliminating monolithic
+/// release CGU bottlenecks and duplicate machine code.
+#[inline]
+pub(crate) fn spawn_task<Fut, R>(fut: Fut) -> tokio::task::JoinHandle<R>
+where
+    Fut: std::future::Future<Output = R> + Send + 'static,
+    R: Send + 'static,
+{
+    #[inline(never)]
+    fn inner<R: Send + 'static>(
+        fut: std::pin::Pin<Box<dyn std::future::Future<Output = R> + Send + 'static>>,
+    ) -> tokio::task::JoinHandle<R> {
+        tokio::spawn(fut)
+    }
+    inner(Box::pin(fut))
+}
+
 /// Canonical process boot identifier shared across `/api/health`,
 /// `/api/v4/conversations/:id/sync`, `/api/v4/conversation-events` heartbeats,
 /// and router/restart diagnostics. Every surface inside one `tofu-server`
@@ -363,11 +413,11 @@ impl FrontHost {
                                 let routes = Arc::clone(&routes);
                                 let task_id = task_id.to_owned();
                                 if let Some(execution) = routes.task_execution().cloned() {
-                                    tokio::task::spawn_blocking(move || {
+                                    crate::spawn_blocking(move || {
                                         let _ = execution.abort_task(owner_id, &task_id);
                                     });
                                 } else {
-                                    tokio::spawn(async move {
+                                    crate::spawn_task(async move {
                                         let now_ms = crate::routes::now_millis();
                                         let payload = serde_json::Map::from_iter([
                                             ("task_id".to_owned(), serde_json::json!(task_id)),
@@ -1110,7 +1160,7 @@ pub async fn serve_with_timeouts(
     timeouts: ServeTimeouts,
 ) -> Result<(), BoxError> {
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-    tokio::task::spawn_blocking(crate::routes::non_v4::warm_executable_digest);
+    crate::spawn_blocking(crate::routes::non_v4::warm_executable_digest);
     builder
         .http1()
         .timer(TokioTimer::new())
@@ -1163,7 +1213,7 @@ pub async fn serve_with_timeouts(
                 let watcher = graceful.watcher();
                 let mut stop_rx = shutdown_watch_rx.clone();
 
-                tokio::spawn(async move {
+                crate::spawn_task(async move {
                     let mut first = [0u8; 1];
                     let ready = tokio::select! {
                         biased;

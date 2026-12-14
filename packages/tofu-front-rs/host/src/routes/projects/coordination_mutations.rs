@@ -34,7 +34,7 @@ pub(super) async fn handle_recent(
                 .to_owned()
         })
         .collect();
-    let exists_flags = tokio::task::spawn_blocking(move || {
+    let exists_flags = crate::spawn_blocking(move || {
         paths_to_check
             .into_iter()
             .map(|p| {
@@ -229,7 +229,7 @@ pub(super) async fn handle_recent_relink(
     }
     let abs_new = abs_expanded_path(&new_path);
     let check_path = abs_new.clone();
-    let is_dir = tokio::task::spawn_blocking(move || Path::new(&check_path).is_dir())
+    let is_dir = crate::spawn_blocking(move || Path::new(&check_path).is_dir())
         .await
         .unwrap_or(false);
     if !is_dir {
@@ -310,7 +310,7 @@ pub(super) async fn handle_git_root_hint(
     }
     let abs_path = abs_expanded_path(&raw_path);
     let probe = abs_path.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::spawn_blocking(move || {
         let root = Path::new(&probe);
         if !root.is_dir() {
             return None;
@@ -803,7 +803,7 @@ pub(crate) fn start_browse_directory(
     req_path: Option<String>,
     show_hidden: bool,
 ) -> tokio::task::JoinHandle<Result<Value, String>> {
-    tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    crate::spawn_blocking(move || -> Result<Value, String> {
         let raw_target = match req_path.as_deref() {
             None | Some("~") => std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()),
             Some(s) => s.to_owned(),
@@ -922,7 +922,7 @@ pub(super) async fn handle_mkdir(
         return v4_bad_request(method, "name is required", path, request_id);
     }
 
-    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+    let result = crate::spawn_blocking(move || -> Result<Value, String> {
         let abs_parent_buf = abs_lexical_path(&parent);
         let abs_parent = abs_parent_buf.to_string_lossy().into_owned();
         if !abs_parent_buf.is_dir() {

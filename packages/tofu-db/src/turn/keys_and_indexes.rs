@@ -630,12 +630,14 @@ pub(super) fn recovery_index_value(
             .and_then(Value::as_str)
             .ok_or_else(|| invalid_data("attempt recovery identity is malformed"))
     };
+    // Always insert keys in canonical alphabetical order so serialized bytes match
+    // pre-`preserve_order` on-disk locators regardless of Cargo feature unification.
     serde_json::to_vec(&json!({
         "attemptId": text("attemptId")?,
         "conversationId": text("conversationId")?,
-        "turnId": text("turnId")?,
-        "taskId": text("taskId")?,
         "projectionBytes": projection_bytes,
+        "taskId": text("taskId")?,
+        "turnId": text("turnId")?,
     }))
     .map_err(|_| invalid_data("attempt recovery index cannot be encoded"))
 }
@@ -1050,15 +1052,34 @@ pub(crate) fn attempt_event_retention_index_value(
     };
     let settled_at_ms = terminal_attempt_settled_at(attempt)?
         .ok_or_else(|| invalid_data("live attempt cannot enter event retention"))?;
+    // Always insert keys in canonical alphabetical order so serialized bytes match
+    // pre-`preserve_order` on-disk locators regardless of Cargo feature unification.
     serde_json::to_vec(&json!({
         "attemptId": text("attemptId")?,
         "conversationId": text("conversationId")?,
-        "turnId": text("turnId")?,
-        "status": text("status")?,
-        "settledAt": settled_at_ms,
         "nextSequence": next_sequence,
+        "settledAt": settled_at_ms,
+        "status": text("status")?,
+        "turnId": text("turnId")?,
     }))
     .map_err(|_| invalid_data("attempt retention index cannot be encoded"))
+}
+
+/// Compare two JSON index locator payloads while tolerating only top-level key
+/// reordering across historical builds compiled with vs without
+/// `serde_json/preserve_order`. Any field addition, removal, or value difference
+/// still fails verification.
+pub(super) fn index_locator_json_matches(expected: &[u8], stored: &[u8]) -> bool {
+    if expected == stored {
+        return true;
+    }
+    matches!(
+        (
+            serde_json::from_slice::<Value>(expected),
+            serde_json::from_slice::<Value>(stored),
+        ),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 pub(super) fn update_attempt_event_retention_index(
@@ -3283,5 +3304,42 @@ mod sync_age_index_encoding_tests {
             String::from_utf8(encoded_attempt).expect("valid utf-8"),
             r#"{"attemptId":"att-1","attemptSequence":7,"conversationId":"conv-order","occurredAt":2000,"syncSeq":43}"#
         );
+    }
+
+    #[test]
+    fn retention_and_recovery_locators_use_canonical_key_order_and_tolerate_legacy_reordering() {
+        let attempt = json!({
+            "attemptId": "att-1",
+            "conversationId": "conv-1",
+            "turnId": "turn-1",
+            "taskId": "conversation-attempt:att-1",
+            "status": "completed",
+            "settledAt": 1_700_000_000_000u64,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+
+        let retention =
+            attempt_event_retention_index_value(&attempt, 12).expect("encode retention");
+        assert_eq!(
+            String::from_utf8(retention.clone()).expect("valid utf-8"),
+            r#"{"attemptId":"att-1","conversationId":"conv-1","nextSequence":12,"settledAt":1700000000000,"status":"completed","turnId":"turn-1"}"#
+        );
+        let preserve_order_legacy = br#"{"attemptId":"att-1","conversationId":"conv-1","turnId":"turn-1","status":"completed","settledAt":1700000000000,"nextSequence":12}"#;
+        assert!(index_locator_json_matches(
+            &retention,
+            preserve_order_legacy
+        ));
+        let corrupted = br#"{"attemptId":"att-1","conversationId":"conv-1","turnId":"turn-1","status":"completed","settledAt":1700000000000,"nextSequence":13}"#;
+        assert!(!index_locator_json_matches(&retention, corrupted));
+
+        let recovery = recovery_index_value(&attempt, 4096).expect("encode recovery");
+        assert_eq!(
+            String::from_utf8(recovery.clone()).expect("valid utf-8"),
+            r#"{"attemptId":"att-1","conversationId":"conv-1","projectionBytes":4096,"taskId":"conversation-attempt:att-1","turnId":"turn-1"}"#
+        );
+        let recovery_reordered = br#"{"attemptId":"att-1","conversationId":"conv-1","turnId":"turn-1","taskId":"conversation-attempt:att-1","projectionBytes":4096}"#;
+        assert!(index_locator_json_matches(&recovery, recovery_reordered));
     }
 }

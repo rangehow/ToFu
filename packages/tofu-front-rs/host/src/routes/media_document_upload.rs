@@ -166,7 +166,7 @@ pub(super) async fn store_document(
     let data_dir = routes.data_dir().to_path_buf();
     let prepare_id = id.clone();
     let expected_digest = digest.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let prepared = crate::spawn_blocking(move || {
         prepare_document(
             &data_dir,
             owner,

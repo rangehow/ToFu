@@ -115,160 +115,28 @@ fn browser_json(run: ToolRun) -> Result<Value, String> {
     }
 }
 
+const STATIC_BROWSER_SPECS_JSON: &str = include_str!("browser_specifications.json");
+
 pub(crate) fn specifications() -> Vec<(&'static str, Value)> {
-    let mut tools = Vec::new();
-    for (name, description, extra, required) in [
-        ("browser_list_tabs", "List authorized tabs on the selected paired browser. Use a returned tab ID to identify a specific page.", json!({}), json!([])),
-        ("browser_snapshot", "Read a compact viewport snapshot with actionable references. Use scope document for controls outside the viewport.", json!({
-            "scope":{"type":"string","enum":["viewport","document"]},
-            "format":{"type":"string","enum":["compact","detailed"]},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_get_text", "Read visible text in the paired browser, including pages in the current logged-in session. Request include_records to discover candidate detail pages from a rendered list.", json!({
-            "selector":{"type":"string"},"frame_id":{"type":"integer","minimum":0},
-            "include_records":{"type":"boolean","description":"Include candidate titles, URLs and snippets from the current document or the first element matching selector. Read the detail pages to verify the candidates."}
-        }), json!([])),
-        ("browser_navigate", "Open an HTTP(S) page in an automation tab, or navigate the explicitly given tab.", json!({"url":{"type":"string"}}), json!(["url"])),
-        ("browser_click", "Click a snapshot reference, CSS selector, or viewport (x, y) coordinate on an explicitly identified page. Requires a browser write grant.", json!({
-            "ref":{"type":"string"},"selector":{"type":"string"},
-            "x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_type", "Replace a field's text by snapshot reference or CSS selector. Requires a browser write grant.", json!({
-            "ref":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
-        }), json!(["text"])),
-        ("browser_scroll", "Scroll the page or bring a selector into view on an authorized tab. Requires a browser write grant.", json!({
-            "direction":{"type":"string","enum":["up","down","top","bottom","left","right"]},
-            "amount":{"type":"integer","minimum":1},
-            "selector":{"type":"string"},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_screenshot", "Capture a background CDP screenshot (viewport or full-page) of an authorized tab without stealing focus.", json!({
-            "full_page":{"type":"boolean"},
-            "format":{"type":"string","enum":["png","jpeg","webp"]},
-            "quality":{"type":"integer","minimum":1,"maximum":100}
-        }), json!([])),
-        ("browser_press_key", "Send a keyboard key or shortcut (e.g. Enter, Escape, Tab, Control+a) to the page or target element. Requires a browser write grant.", json!({
-            "keys":{"type":"string"},"ref":{"type":"string"},"selector":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
-        }), json!(["keys"])),
-        ("browser_select_option", "Select an option on a <select> dropdown by snapshot reference or CSS selector. Requires a browser write grant.", json!({
-            "ref":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"frame_id":{"type":"integer","minimum":0}
-        }), json!(["value"])),
-        ("browser_wait", "Wait for a CSS selector or snapshot ref on the target page to become visible, hidden, attached, or detached.", json!({
-            "selector":{"type":"string"},
-            "ref":{"type":"string"},
-            "condition":{"type":"string","enum":["visible","hidden","attached","detached"]},
-            "timeout":{"type":"number","minimum":0.5,"maximum":60},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_execute_js", "Execute scoped JavaScript (expression or multi-statement body, sync or async) in the target frame with structured args. Automatically bypasses page CSP via CDP when needed. Requires a browser write grant.", json!({
-            "code":{"type":"string","description":"JavaScript expression or function body to run in the page."},
-            "expression":{"type":"string","description":"Alias for code."},
-            "description":{"type":"string","description":"Short human-readable summary of what this script does."},
-            "args":{"type":"object"},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_drag", "Drag pointer from (from_x, from_y) to (to_x, to_y) in viewport coordinates (e.g. sliders, canvas, kanban cards). Requires a browser write grant.", json!({
-            "from_x":{"type":"number","minimum":0},"from_y":{"type":"number","minimum":0},
-            "to_x":{"type":"number","minimum":0},"to_y":{"type":"number","minimum":0},
-            "steps":{"type":"integer","minimum":1,"maximum":30},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!(["from_x","from_y","to_x","to_y"])),
-        ("browser_som_overlay", "Toggle high-contrast numbered Set-of-Mark (SoM) visual badges over interactive elements so screenshots map directly to snapshot ref IDs and coordinates. Auto-cleared after browser_screenshot.", json!({
-            "show":{"type":"boolean"},
-            "max_elements":{"type":"integer","minimum":1,"maximum":250},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_close_tab", "Close one or more browser automation tabs by tab_id or tab_ids. Safety boundary: only automation tabs (opened by the agent or opened from an automation tab) may be closed; user-opened tabs are never closed.", json!({
-            "tab_ids":{"type":"array","items":{"type":"integer","minimum":1},"description":"Multiple automation tab IDs to close"}
-        }), json!([])),
-        ("browser_check", "Set a radio/checkbox/switch to an exact state (idempotent), by visible label text (preferred), snapshot ref, or CSS selector. Requires a browser write grant.", json!({
-            "text":{"type":"string","description":"Visible label of the control, fuzzy matched."},
-            "ref":{"type":"string","description":"Snapshot element reference."},
-            "selector":{"type":"string","description":"CSS selector of the control (explicit alternative to text)"},
-            "checked":{"type":"boolean","description":"Target state (default true); false unchecks."},
-            "scroll_to":{"type":"boolean","description":"Scroll the control into view first (default: true)"},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!([])),
-        ("browser_devtools", "Use a bounded DevTools Bridge in the user's Chrome: read console and exceptions, await/evaluate expressions, safely expand complex objects, inspect execution contexts, and debug JavaScript.", json!({
-            "action":{"type":"string","enum":["console_read","console_clear","context_list","evaluate","inspect","debug_start","debug_state","debug_stop","breakpoint_set","breakpoint_remove","pause","resume","step_over","step_into","step_out","frame_evaluate","script_source"]},
-            "expression":{"type":"string"},
-            "await_promise":{"type":"boolean"},
-            "observe_ms":{"type":"integer"},
-            "max_depth":{"type":"integer"},
-            "session_ttl_ms":{"type":"integer"},
-            "context_id":{"type":"integer"},
-            "session_id":{"type":"string"},
-            "source_url":{"type":"string"},
-            "line_number":{"type":"integer"},
-            "column_number":{"type":"integer"},
-            "condition":{"type":"string"},
-            "breakpoint_id":{"type":"string"},
-            "call_frame_id":{"type":"string"},
-            "script_id":{"type":"string"},
-            "frame_id":{"type":"integer","minimum":0}
-        }), json!(["action"])),
-        ("browser_get_cookies", "Inspect cookie METADATA in the user's browser, filtered by URL, domain, or name. Values are always redacted and remain inside Chrome.", json!({
-            "url":{"type":"string","description":"URL to get cookies for"},
-            "domain":{"type":"string","description":"Domain to filter cookies"},
-            "name":{"type":"string","description":"Specific cookie name to retrieve"}
-        }), json!([])),
-        ("browser_get_history", "Search the user's browser history. Returns URLs, titles, visit counts and timestamps.", json!({
-            "query":{"type":"string","description":"Search query to filter history entries (empty string = all)"},
-            "max_results":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum results to return (default 100)"}
-        }), json!([])),
-        ("browser_research_page", "Deep-read an exact URL with bounded same-origin traversal, target extraction and coverage.", json!({
-            "url":{"type":"string"},
-            "target":{"type":"object","additionalProperties":false,"properties":{
-                "kind":{"type":"string","enum":["auto","list","article","record"]},
-                "query":{"type":"string","maxLength":512},
-                "fields":{"type":"array","maxItems":12,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":64}}
-            }},
-            "mode":{"type":"string","enum":["both","content","analysis"]},
-            "max_scrolls":{"type":"integer","minimum":0,"maximum":8},
-            "max_pages":{"type":"integer","minimum":1,"maximum":5},
-            "pagination":{"type":"string","enum":["auto","links","none"]}
-        }), json!(["url"])),
-        ("browser_site", "Run a native site capability, NOT web search. Omit site to discover; pass site to inspect schemas; add operation/params to execute. Uses the selected logged-in browser.", json!({
-            "site":{"type":"string","maxLength":64},
-            "operation":{"type":"string","maxLength":64},
-            "params":{"type":"object","maxProperties":16}
-        }), json!([])),
-        ("browser_preview_page", "Render one page in a headless browser ON THE SERVER; return screenshot, console, uncaught JS errors, and failed requests. Supply either a project-relative .html path or an HTTP(S) url.", json!({
-            "path":{"type":"string","minLength":1,"description":"Project-relative .html/.htm file."},
-            "url":{"type":"string","minLength":1,"description":"HTTP(S) page URL."},
-            "width":{"type":"integer","minimum":320,"maximum":3840},
-            "height":{"type":"integer","minimum":240,"maximum":2160},
-            "full_page":{"type":"boolean"},
-            "wait_ms":{"type":"integer","minimum":0,"maximum":15000}
-        }), json!([])),
-        ("browser_download_url_to_server", "Stage one remote file ON THE TOFU SERVER. Supply exact HTTP(S) url, or text/selector (+ optional tab_id) to recover a signed link from an open tab. Tries bounded server HTTP first, then selected logged-in browser.", json!({
-            "url":{"type":"string","minLength":1,"maxLength":8192},
-            "text":{"type":"string","minLength":1,"maxLength":500},
-            "selector":{"type":"string","minLength":1,"maxLength":2048}
-        }), json!([])),
-    ] {
-        let mut properties = extra.as_object().expect("browser schema properties").clone();
-        if !matches!(name, "browser_preview_page") {
-            properties.insert("client_id".into(), json!({"type":"string"}));
-        }
-        if !matches!(
-            name,
-            "browser_list_tabs"
-                | "browser_get_cookies"
-                | "browser_get_history"
-                | "browser_research_page"
-                | "browser_site"
-                | "browser_preview_page"
-        ) {
-            properties.insert("tab_id".into(), json!({"type":"integer","minimum":1}));
-        }
-        tools.push((name, json!({"type":"function","function":{
-            "name":name,"description":description,
-            "parameters":{"type":"object","properties":properties,"required":required}
-        }})));
-    }
-    tools
+    static SPECS: std::sync::OnceLock<Vec<(String, Value)>> = std::sync::OnceLock::new();
+    SPECS
+        .get_or_init(|| {
+            let entries: Vec<Value> = serde_json::from_str(STATIC_BROWSER_SPECS_JSON)
+                .expect("valid static browser_specifications.json");
+            entries
+                .into_iter()
+                .map(|spec| {
+                    let name = spec["function"]["name"]
+                        .as_str()
+                        .expect("browser tool spec must declare function.name")
+                        .to_owned();
+                    (name, spec)
+                })
+                .collect()
+        })
+        .iter()
+        .map(|(name, spec)| (name.as_str(), spec.clone()))
+        .collect()
 }
 
 const DEVTOOLS_ACTIONS: &[&str] = &[

@@ -42,10 +42,9 @@ recovery-profile = []
 
 [dependencies]
 tofu-compaction = { path = "../tofu-compaction" }
-tofu-contracts = { path = "../tofu-contracts" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 tofu-harness-index = { path = "../tofu-harness-index" }
 tofu-runtime = { path = "../tofu-runtime", optional = true, default-features = false }
-memmap2 = "0.9"
 tempfile.workspace = true
 aes-gcm = "0.10"
 base64.workspace = true
@@ -62,7 +61,6 @@ hmac.workspace = true
 subtle = "2"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
-memchr.workspace = true
 
 regex.workspace = true
 uuid = { workspace = true, features = ["v4", "v5"] }

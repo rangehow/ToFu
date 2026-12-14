@@ -14,13 +14,14 @@ export interface RailRenderArgs {
   convId: string;
   deckPath: string;
   iframeRev: number;
+  pageRevFor?: (pageNum: number) => number;
   busy: boolean;
   api: SlideStudioApi;
   onMovePage(fromPage: number, toPage: number): void;
 }
 
 export function renderSlideRail(args: RailRenderArgs): void {
-  const { railEl, manifest, currentPage, convId, deckPath, iframeRev, busy, api } = args;
+  const { railEl, manifest, currentPage, convId, deckPath, iframeRev, pageRevFor, busy, api } = args;
   const pages = manifest.pages || [];
   const editable = manifest.editable === true;
   const deckW = Math.max(320, Number(manifest.width || 1280));
@@ -40,15 +41,16 @@ export function renderSlideRail(args: RailRenderArgs): void {
   const listHtml = pages
     .map((pg, idx) => {
       const pNum = pg.page || idx + 1;
+      const pRev = pageRevFor ? pageRevFor(pNum) : iframeRev;
       const isCur = pNum === currentPage;
       const hasNotes = Boolean((pg.notes || "").trim());
       const thumbUrl = api.cinemaSlidesPageHtmlUrl
-        ? api.cinemaSlidesPageHtmlUrl(convId, deckPath, pNum, iframeRev)
+        ? api.cinemaSlidesPageHtmlUrl(convId, deckPath, pNum, pRev)
         : "";
       const previewFrame = thumbUrl
         ? `<div class="slide-studio-thumb-preview" style="width:${thumbW}px;height:${thumbH}px">`
           + `<iframe class="slide-studio-thumb-iframe" sandbox="allow-same-origin" loading="lazy" tabindex="-1"`
-          + ` aria-hidden="true" src="${escapeHtml(thumbUrl)}"`
+          + ` aria-hidden="true" data-thumb-rev="${pRev}" src="${escapeHtml(thumbUrl)}"`
           + ` style="width:${deckW}px;height:${deckH}px;transform:scale(${scale.toFixed(4)})"></iframe>`
           + `</div>`
         : "";
@@ -77,6 +79,8 @@ export function renderSlideRail(args: RailRenderArgs): void {
     })
     .join("");
 
+  railEl.dataset.railEditable = editable ? "1" : "0";
+  railEl.dataset.railDeckDim = `${deckW}x${deckH}`;
   railEl.innerHTML =
     pageToolbar
     + `<div class="slide-studio-rail-list">${listHtml || `<div class="cinema-drawer-empty">${escapeHtml(t("slideStudio.noElements"))}</div>`}</div>`;
@@ -114,6 +118,81 @@ export function renderSlideRail(args: RailRenderArgs): void {
       });
     });
   }
+}
+
+/** Update rail buttons, selection, card text, and ONLY modified slide iframes in-place.
+ * Returns false if deck structure changed and a full renderSlideRail() rebuild is needed. */
+export function syncSlideRailInPlace(args: RailRenderArgs): boolean {
+  const { railEl, manifest, currentPage, convId, deckPath, iframeRev, pageRevFor, busy, api } = args;
+  const pages = manifest.pages || [];
+  if (!pages.length) return false;
+  const editable = manifest.editable === true;
+  const deckW = Math.max(320, Number(manifest.width || 1280));
+  const deckH = Math.max(240, Number(manifest.height || 720));
+  if (railEl.dataset.railEditable !== (editable ? "1" : "0")) return false;
+  if (railEl.dataset.railDeckDim !== `${deckW}x${deckH}`) return false;
+
+  const wraps = railEl.querySelectorAll<HTMLElement>("[data-thumb-page]");
+  if (wraps.length !== pages.length) return false;
+  const expectReorder = editable && pages.length > 1;
+  if (Boolean(wraps[0]?.querySelector(".slide-studio-thumb-reorder")) !== expectReorder) return false;
+  for (let idx = 0; idx < pages.length; idx += 1) {
+    const pNum = pages[idx].page || idx + 1;
+    if (Number(wraps[idx].dataset.thumbPage || "0") !== pNum) return false;
+  }
+
+  // Toggle toolbar button disabled states in-place.
+  const addBtn = railEl.querySelector<HTMLButtonElement>('[data-studio-action="add-page"]');
+  if (addBtn) addBtn.disabled = busy;
+  const dupBtn = railEl.querySelector<HTMLButtonElement>('[data-studio-action="duplicate-page"]');
+  if (dupBtn) dupBtn.disabled = busy;
+  const delBtn = railEl.querySelector<HTMLButtonElement>('[data-studio-action="delete-page"]');
+  if (delBtn) delBtn.disabled = busy || pages.length <= 1;
+
+  for (let idx = 0; idx < pages.length; idx += 1) {
+    const pg = pages[idx];
+    const wrap = wraps[idx];
+    const pNum = pg.page || idx + 1;
+    const pRev = pageRevFor ? pageRevFor(pNum) : iframeRev;
+    const isCur = pNum === currentPage;
+
+    wrap.classList.toggle("active", isCur);
+    wrap.querySelector(".slide-studio-thumb")?.classList.toggle("active", isCur);
+
+    const upBtn = wrap.querySelector<HTMLButtonElement>('[data-studio-action="move-page-up"]');
+    if (upBtn) upBtn.disabled = pNum <= 1 || busy;
+    const downBtn = wrap.querySelector<HTMLButtonElement>('[data-studio-action="move-page-down"]');
+    if (downBtn) downBtn.disabled = pNum >= pages.length || busy;
+
+    const titleEl = wrap.querySelector<HTMLElement>(".slide-studio-thumb-title");
+    const nextTitle = pg.title || t("slideStudio.pageNum", { page: String(pNum) });
+    if (titleEl && titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
+
+    const hasNotes = Boolean((pg.notes || "").trim());
+    const meta = [pg.layout || "", hasNotes ? t("slideStudio.notesBadge") : ""].filter(Boolean).join(" · ");
+    const bodyEl = wrap.querySelector<HTMLElement>(".slide-studio-thumb-body");
+    let metaEl = wrap.querySelector<HTMLElement>(".slide-studio-thumb-meta");
+    if (meta) {
+      if (!metaEl && bodyEl) {
+        metaEl = wrap.ownerDocument.createElement("span");
+        metaEl.className = "slide-studio-thumb-meta";
+        bodyEl.appendChild(metaEl);
+      }
+      if (metaEl && metaEl.textContent !== meta) metaEl.textContent = meta;
+    } else if (metaEl) {
+      metaEl.remove();
+    }
+
+    const iframe = wrap.querySelector<HTMLIFrameElement>(".slide-studio-thumb-iframe");
+    if (iframe && api.cinemaSlidesPageHtmlUrl) {
+      const revStr = String(pRev);
+      if (iframe.dataset.thumbRev !== revStr) {
+        iframe.dataset.thumbRev = revStr;
+        iframe.src = api.cinemaSlidesPageHtmlUrl(convId, deckPath, pNum, pRev);
+      }
+    }
+  }
+  return true;
 }
 
 /** Update ONLY active selection classes on existing rail thumbnails (zero iframe reload / zero flicker). */

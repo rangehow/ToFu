@@ -6,15 +6,17 @@
  * tool-fallback-presentation,
  * lazy-tool-result, ports, stable-dom, localized-copy.
  */
-import { renderRichResponse, disposeRichResponse } from '../../../rich-response/renderer';
-
-import { projectRichToolResult } from '../../../rich-response/tool-result';
-import { guidancePromptBlock, isGuidanceAnswerMode } from '../../../rich-response/guidance-answer';
+import {
+  disposeRichResponseIfLoaded,
+  guidancePromptBlock,
+  isGuidanceAnswerMode,
+  mayHaveRichToolResult,
+} from '../../../rich-response/detect';
 import {
   type ConversationBlockViewModel,
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
-import { mountToolResourceOfferFields } from '../tool-cards';
+import { mountToolResourceOfferFields } from '../tool-cards/core';
 import { programExecutionCardHtml } from '../program-execution-card';
 
 import { effectiveGatewayToolArgs } from '../../presentation/execution-gateway';
@@ -44,8 +46,44 @@ import { renderToolEffectNotice } from './tool-effect-notice';
 import { toolEffectNotice } from '../../presentation/tool-effect-presentation';
 
 
+interface RichToolModules {
+  renderer: typeof import('../../../rich-response/renderer');
+  toolResult: typeof import('../../../rich-response/tool-result');
+}
+let loadedRichTool: RichToolModules | null = null;
+let loadingRichTool: Promise<RichToolModules> | null = null;
+
+function loadRichToolModules(): Promise<RichToolModules> {
+  if (loadedRichTool) return Promise.resolve(loadedRichTool);
+  if (!loadingRichTool) {
+    const pending = Promise.all([
+      import('../../../rich-response/renderer'),
+      import('../../../rich-response/tool-result'),
+    ]).then(([renderer, toolResult]) => {
+      loadedRichTool = { renderer, toolResult };
+      return loadedRichTool;
+    }).catch((error: unknown) => {
+      if (loadingRichTool === pending) loadingRichTool = null;
+      throw error;
+    });
+    loadingRichTool = pending;
+  }
+  return loadingRichTool;
+}
+
+interface PendingChoiceLoad {
+  guidanceId: string;
+  controller: AbortController;
+  prefetched: ReturnType<ChoicePorts['load']>;
+  token: number;
+  run: (mod: RichToolModules) => void;
+}
+
 interface ToolBodyState {
   materialized: boolean; detach?: () => void; rich?: HTMLElement; choices?: ChoicePorts; choiceScope?: string;
+  pendingChoice?: PendingChoiceLoad;
+  pendingRichToken?: number;
+  disposed?: boolean;
   /** Unsubscribes this block from tool-card facts that settle after paint (titles, translations). */
   unsubscribeCard?: () => void;
 }
@@ -53,11 +91,18 @@ const toolBodies = new WeakMap<HTMLElement, ToolBodyState>();
 
 /** Retired by Surface unmount; no listeners or result bodies outlive the block. */
 export function disposeToolBody(node: HTMLElement): void {
-
-  const rich = toolBodies.get(node)?.rich;
-  if (rich) disposeRichResponse(rich);
-  toolBodies.get(node)?.detach?.();
-  toolBodies.get(node)?.unsubscribeCard?.();
+  const state = toolBodies.get(node);
+  if (state) {
+    state.disposed = true;
+    state.pendingRichToken = (state.pendingRichToken ?? 0) + 1;
+    if (state.pendingChoice) {
+      state.pendingChoice.controller.abort();
+      state.pendingChoice = undefined;
+    }
+    if (state.rich) disposeRichResponseIfLoaded(state.rich);
+    state.detach?.();
+    state.unsubscribeCard?.();
+  }
   toolBodies.delete(node);
 }
 
@@ -82,9 +127,7 @@ function renderToolBlockContent(
       result: block.result };
     if (loaded !== undefined) { delete round._snapshotToolResult; round.toolContent = loaded; }
     node.classList.remove('ptool-parent-child'); delete node.dataset.parentToolCallId;
-    toolBodies.get(node)?.detach?.();
-    if (toolBodies.get(node)?.rich) disposeRichResponse(toolBodies.get(node)!.rich!);
-    toolBodies.delete(node);
+    disposeToolBody(node);
     setManagedRichHtml(node, programExecutionCardHtml(round,
       (key, fallback, values) => textFor(ports, key, fallback, values)));
     bindLazyToolResult(node, reference, () => renderToolBlock(node, block, turn, ports), {
@@ -112,7 +155,11 @@ function renderToolBlockContent(
   if (bodyState.choiceScope !== choiceScope) {
     bodyState.choices = choiceConversationId && turn.turnId ? ports.choiceInteractions?.(choiceConversationId, turn.turnId) : undefined;
     bodyState.choiceScope = choiceScope;
-    if (bodyState.rich) disposeRichResponse(bodyState.rich);
+    if (bodyState.pendingChoice) {
+      bodyState.pendingChoice.controller.abort();
+      bodyState.pendingChoice = undefined;
+    }
+    if (bodyState.rich) disposeRichResponseIfLoaded(bodyState.rich);
   }
   // "Answer in conversation" scrolls to and highlights this question by its id (conversation-viewport.ts).
   const guidanceId = block.round?.toolName === 'ask_human' && typeof block.round.guidanceId === 'string' ? block.round.guidanceId : '';
@@ -134,22 +181,103 @@ function renderToolBlockContent(
     resetManagedHtml(node);
     node.dataset.rendererMode = 'native-choice';
     const questionTitle = ports.localizedText?.('rich.question', 'Question') ?? 'Question';
-    renderRichResponse(bodyState.rich, { version: 1, title: questionTitle,
-      blocks: [guidancePromptBlock(guidanceMode, guidanceId, questionTitle)] },
-      { conversationId: turn.source.conversationId, choices: bodyState.choices,
-        renderMarkdown: source => ports.renderSafeMarkdownHtml(source),
-        interactionSnapshot: JSON.stringify([turn.status, questionRound.status, questionRound.guidanceResponse]), text: (key, fallback) => ports.localizedText?.(key, fallback) ?? fallback });
+    const payload = {
+      version: 1 as const,
+      title: questionTitle,
+      blocks: [guidancePromptBlock(guidanceMode, guidanceId, questionTitle)],
+    };
+    const renderOptions = {
+      conversationId: turn.source.conversationId,
+      choices: bodyState.choices,
+      renderMarkdown: (source: string) => ports.renderSafeMarkdownHtml(source),
+      interactionSnapshot: JSON.stringify([turn.status, questionRound.status, questionRound.guidanceResponse]),
+      text: (key: string, fallback: string) => ports.localizedText?.(key, fallback) ?? fallback,
+    };
+    if (loadedRichTool) {
+      if (bodyState.pendingChoice) {
+        bodyState.pendingChoice.controller.abort();
+        bodyState.pendingChoice = undefined;
+      }
+      loadedRichTool.renderer.renderRichResponse(bodyState.rich, payload, renderOptions);
+    } else {
+      let pending = bodyState.pendingChoice;
+      if (!pending || pending.guidanceId !== guidanceId) {
+        pending?.controller.abort();
+        const controller = new AbortController();
+        const prefetched = bodyState.choices.load(guidanceId, controller.signal);
+        pending = {
+          guidanceId,
+          controller,
+          prefetched,
+          token: 0,
+          run: () => {},
+        };
+        bodyState.pendingChoice = pending;
+      }
+      const nextToken = pending.token + 1;
+      pending.token = nextToken;
+      const baseChoices = bodyState.choices;
+      const richHost = bodyState.rich;
+      pending.run = (mod) => {
+        if (bodyState.disposed || bodyState.pendingChoice !== pending || pending.token !== nextToken) return;
+        let primed: ReturnType<ChoicePorts['load']> | null = pending.prefetched;
+        const onceChoices: ChoicePorts = {
+          ...baseChoices,
+          load: (id, signal) => {
+            if (primed && id === guidanceId) {
+              const ready = primed;
+              primed = null;
+              if (signal.aborted) pending.controller.abort();
+              else signal.addEventListener('abort', () => pending.controller.abort(), { once: true });
+              return ready;
+            }
+            return baseChoices.load(id, signal);
+          },
+        };
+        bodyState.pendingChoice = undefined;
+        mod.renderer.renderRichResponse(richHost, payload, { ...renderOptions, choices: onceChoices });
+      };
+      void loadRichToolModules().then((mod) => pending?.run(mod)).catch(() => undefined);
+    }
     return;
   }
 
   const mountRich = (): void => {
     const results = Array.isArray(block.round?.results) ? block.round.results.slice(0, 16) : [];
-    const value = projectRichToolResult([loaded, block.result, block.round?.result, block.round?.toolContent, ...results], String(block.round?.toolName ?? ''));
-    if (value === null) { if (bodyState.rich) { disposeRichResponse(bodyState.rich); bodyState.rich.remove(); bodyState.rich = undefined; } return; }
-    bodyState.rich ??= node.ownerDocument.createElement('div');
-    bodyState.rich.dataset.toolRichResponse = 'true';
-    renderRichResponse(bodyState.rich,value,{conversationId:turn.source.conversationId,surfaceContext:turn.source.conversationId && turn.turnId ? {conversationId:turn.source.conversationId,turnId:turn.turnId} : undefined,choices:bodyState.choices,previewImage:ports.previewImage,text:(key,fallback) => ports.localizedText?.(key,fallback) ?? fallback});
-    node.append(bodyState.rich);
+    const candidates = [loaded, block.result, block.round?.result, block.round?.toolContent, ...results];
+    const toolName = String(block.round?.toolName ?? '');
+    if (!mayHaveRichToolResult(candidates, toolName)) {
+      bodyState.pendingRichToken = (bodyState.pendingRichToken ?? 0) + 1;
+      if (bodyState.rich) { disposeRichResponseIfLoaded(bodyState.rich); bodyState.rich.remove(); bodyState.rich = undefined; }
+      return;
+    }
+    const apply = (mod: RichToolModules): void => {
+      const value = mod.toolResult.projectRichToolResult(candidates, toolName);
+      if (value === null) {
+        if (bodyState.rich) { mod.renderer.disposeRichResponse(bodyState.rich); bodyState.rich.remove(); bodyState.rich = undefined; }
+        return;
+      }
+      bodyState.rich ??= node.ownerDocument.createElement('div');
+      bodyState.rich.dataset.toolRichResponse = 'true';
+      mod.renderer.renderRichResponse(bodyState.rich, value, {
+        conversationId: turn.source.conversationId,
+        surfaceContext: turn.source.conversationId && turn.turnId ? { conversationId: turn.source.conversationId, turnId: turn.turnId } : undefined,
+        choices: bodyState.choices,
+        previewImage: ports.previewImage,
+        text: (key, fallback) => ports.localizedText?.(key, fallback) ?? fallback,
+      });
+      node.append(bodyState.rich);
+    };
+    const token = (bodyState.pendingRichToken ?? 0) + 1;
+    bodyState.pendingRichToken = token;
+    if (loadedRichTool) {
+      apply(loadedRichTool);
+      return;
+    }
+    void loadRichToolModules().then((mod) => {
+      if (bodyState.disposed || !node.isConnected || bodyState.pendingRichToken !== token) return;
+      apply(mod);
+    }).catch(() => undefined);
   };
   bodyState.rich?.remove();
   const open = node.querySelector<HTMLDetailsElement>('.ptool-result-block')?.open;

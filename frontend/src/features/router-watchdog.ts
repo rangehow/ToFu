@@ -18,6 +18,7 @@ import type { RouterWatchdogState } from '../api/router.generated';
 import { createButton, createDisclosureSummary } from '../ui';
 import { t } from '../i18n';
 import { apiFailure, type ApiFailure } from '../api/errors';
+import '../styles/application/35-router-watchdog.css';
 import { setStableHidden } from '../conversation/ui/renderers/stable-dom';
 
 export interface RouterWatchdogPorts {

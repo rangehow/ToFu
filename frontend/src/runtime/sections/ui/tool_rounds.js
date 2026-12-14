@@ -1580,6 +1580,45 @@ function _demandToolElapsedTicker() {
   if (typeof window !== 'undefined') ToolElapsedTicker.demand();
 }
 
+// Event delegation for ptool-truncated "show all" bars (static render path)
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('click', function(e) {
+    if (!(e.target instanceof Element)) return;
+    const trunc = e.target.closest('.ptool-truncated');
+    if (!trunc) return;
+    const body = trunc.closest('.ptool-panel-body');
+    if (!body) { trunc.remove(); return; }
+    const turnEl = trunc.closest('.message[data-turn-id]');
+    if (turnEl) {
+      const conv = getActiveConv();
+      const state = conv && runtimeScope.ConversationTurnStore
+        ?.readRuntimeState?.(conv.id);
+      const turn = state?.turnsById?.[turnEl.dataset.turnId];
+      if (turn) {
+        const allRounds = turn.projection?.toolRounds || [];
+        if (allRounds.length > 0) {
+          trunc.remove();
+          if (typeof _renderToolGroupsHTML === 'function') {
+            body.innerHTML = _renderToolGroupsHTML(allRounds, allRounds);
+          } else {
+            body.innerHTML = '';
+            for (const round of allRounds) {
+              const slot = document.createElement('div');
+              slot.setAttribute('data-prn', round.roundNum);
+              slot.innerHTML = typeof _renderUnifiedToolLine === 'function'
+                ? _renderUnifiedToolLine(round, false)
+                : `<div class="ptool-line"><span class="ptool-text">${escapeHtml(round.toolName || round.query || '')}</span></div>`;
+              body.appendChild(slot);
+            }
+          }
+          return;
+        }
+      }
+    }
+    trunc.remove();
+  });
+}
+
 /* ── Lazy thinking expand ────────────────────────────────
    Don't dump 30-100k+ chars of thinking text into the DOM
    on every render — inject it only when the user expands.

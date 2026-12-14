@@ -6,6 +6,7 @@
  *   on ordinary chat and automatically appears whenever a conversation (plain chat, project chat,
  *   or delegated Worker session) produces Cinema, Slides/PPTX, or Document deliverables.
  */
+import '../../../styles/application/09-cinema-studio.css';
 import { escapeHtml } from "../../../html-safety";
 import type { SlideStudioApi } from "./studio-types";
 

@@ -1,6 +1,10 @@
 /** Native UI over persisted response data. No model markup, script or business state.
  * Entries own reader disclosure, compatible focus and abortable image requests.
  */
+import '../styles/application/03-rich-response.css';
+import '../styles/application/03-rich-choices.css';
+import '../styles/application/03-rich-citations.css';
+import '../styles/application/03-data-chart.css';
 import { createButton, createDisclosureSummary, createProgress } from '../ui';
 import { request, resolvePath } from '../api/transport';
 
@@ -18,6 +22,7 @@ import { renderSurfaceBlock } from './surface-blocks';
 import { renderGuidanceForm } from './guidance-form';
 import { renderResourcePanel } from './resource-panel';
 import { createResponseLayout } from './layout';
+import { registerRichResponseDisposer } from './detect';
 import type { SurfaceContext, ResourceHub } from './resource-client';
 export interface RichPorts {
   surfaceContext?: SurfaceContext;
@@ -49,6 +54,7 @@ export function disposeRichResponse(host: HTMLElement): void {
   mounts.get(host)?.entries.forEach(entry => entry.dispose());
   mounts.delete(host);
 }
+registerRichResponseDisposer(disposeRichResponse);
 
 /** A claimed pass cannot override an observable missed absolute budget. */
 export function metricStatus(value: metric): metric['status'] {

@@ -1,10 +1,87 @@
 /* ===== migrated source: ui/tool_rounds_rich.js ===== */
-/* Retained rich-card composition only. Delete these adapters with core dispatch migration.
- * Typed owners own markup and interaction; core owns authoritative recovery and the shared clock. */
+/* Retained rich-card composition only. Heavy presenters (checklist-card,
+ * timer-card, project-receipt, motion-card) load on demand on the first round
+ * of each family, rendering a lightweight shell synchronously and hydrating in
+ * place once the chunk resolves. Subsequent renders are synchronous. */
+const _lazyCardState = {
+  checklist: { mod: null, promise: null },
+  timer: { mod: null, promise: null },
+  project: { mod: null, promise: null },
+  motion: { mod: null, promise: null },
+};
+let _lazyCardSeq = 0;
+const _lazyCardPending = new Map();
+
+function _hydrateLazyToolCards(kind, mod) {
+  if (typeof document === 'undefined') {
+    for (const [id, entry] of _lazyCardPending) {
+      if (entry.kind === kind) _lazyCardPending.delete(id);
+    }
+    return;
+  }
+  const nodes = document.querySelectorAll(`[data-lazy-tool-kind="${kind}"]`);
+  for (const el of nodes) {
+    const id = el.getAttribute('data-lazy-tool-card');
+    const entry = id ? _lazyCardPending.get(id) : null;
+    if (!entry) continue;
+    _lazyCardPending.delete(id);
+    const html = entry.render(mod);
+    if (!html) continue;
+    const blockHost = el.closest('.conversation-block');
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    el.replaceWith(tpl.content);
+    if (blockHost && '_tofuRenderedHtml' in blockHost) {
+      delete blockHost._tofuRenderedHtml;
+    }
+  }
+  for (const [id, entry] of _lazyCardPending) {
+    if (entry.kind === kind) _lazyCardPending.delete(id);
+  }
+  if (kind === 'motion' && document.querySelector('.ptool-work-card') && typeof _wuScanSoon === 'function') {
+    _wuScanSoon();
+  }
+}
+
+function _ensureLazyCard(kind, loader) {
+  const slot = _lazyCardState[kind];
+  if (slot.mod) return Promise.resolve(slot.mod);
+  if (!slot.promise) {
+    const pending = Promise.resolve(loader()).then((mod) => {
+      slot.mod = mod;
+      _hydrateLazyToolCards(kind, mod);
+      return mod;
+    }).catch((error) => {
+      if (slot.promise === pending) slot.promise = null;
+      throw error;
+    });
+    slot.promise = pending;
+  }
+  return slot.promise;
+}
+
+function _renderLazyToolCardShell(kind, shellClass, svg, label, badgeHtml, loader, render) {
+  const slot = _lazyCardState[kind];
+  if (slot.mod) return render(slot.mod);
+  const id = String(++_lazyCardSeq);
+  _lazyCardPending.set(id, { kind, render });
+  void _ensureLazyCard(kind, loader).catch(() => undefined);
+  return `<div class="${shellClass}" data-lazy-tool-card="${id}" data-lazy-tool-kind="${kind}"><div class="ptool-line">${svg || ''}<span class="ptool-text">${escapeHtml(label || '')}</span>${badgeHtml || ''}</div></div>`;
+}
+
 const _checklistCardText = (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback;
 function _renderTodoBlock(round, svg, q, badgeHtml) {
-  return renderChecklistCard(round, svg, () => _rowRightControls(round), _checklistCardText);
+  return _renderLazyToolCardShell(
+    'checklist',
+    'ptool-todo-block',
+    svg,
+    q || round?.toolName || 'Checklist',
+    badgeHtml,
+    loadChecklistCardModule,
+    (mod) => mod.renderChecklistCard(round, svg, () => _rowRightControls(round), _checklistCardText),
+  );
 }
+
 const _timerCardPorts = Object.freeze({
   text: (key, fallback) => typeof t === 'function' ? t(key, fallback) : fallback,
   now: () => Date.now(),
@@ -15,19 +92,34 @@ const _timerCardPorts = Object.freeze({
   demandCountdown: () => { if (typeof _demandToolElapsedTicker === 'function') _demandToolElapsedTicker(); },
 });
 function _renderTimerWatcherBlock(round, svg) {
-  return renderTimerCard(round, _timerRecoveryPresentation(round), _rowRightControls(round), _timerCardPorts);
+  return _renderLazyToolCardShell(
+    'timer',
+    'ptool-timer-block',
+    svg,
+    round?.query || round?.toolName || 'Timer',
+    '',
+    loadTimerCardModule,
+    (mod) => mod.renderTimerCard(round, _timerRecoveryPresentation(round), _rowRightControls(round), _timerCardPorts),
+  );
 }
 function _tickTimerCountdowns() {
-  return refreshTimerCountdowns(document, _timerCardPorts);
+  const mod = _lazyCardState.timer.mod;
+  return mod ? mod.refreshTimerCountdowns(document, _timerCardPorts) : false;
 }
 function _timerWatcherToggle(el, ev) {
-  toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown);
+  const mod = _lazyCardState.timer.mod;
+  if (mod) { mod.toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown); return; }
+  void _ensureLazyCard('timer', loadTimerCardModule).then(m => m.toggleTimerWatcher(el, ev, _timerCardPorts.demandCountdown)).catch(() => undefined);
 }
 function _timerInstructionToggle(el, ev) {
-  toggleTimerInstruction(el, ev);
+  const mod = _lazyCardState.timer.mod;
+  if (mod) { mod.toggleTimerInstruction(el, ev); return; }
+  void _ensureLazyCard('timer', loadTimerCardModule).then(m => m.toggleTimerInstruction(el, ev)).catch(() => undefined);
 }
 function _timerPollToggle(el, ev) {
-  toggleTimerPoll(el, ev);
+  const mod = _lazyCardState.timer.mod;
+  if (mod) { mod.toggleTimerPoll(el, ev); return; }
+  void _ensureLazyCard('timer', loadTimerCardModule).then(m => m.toggleTimerPoll(el, ev)).catch(() => undefined);
 }
 
 /* Project receipt presentation is owned by typed modules. Delete this bridge
@@ -41,7 +133,15 @@ const _projectReceiptPorts = Object.freeze({
   now: () => Date.now(),
 });
 function _renderConvMetaBlock(round, svg, q, badgeHtml) {
-  return renderProjectReceipt(round, svg, badgeHtml, _projectReceiptPorts);
+  return _renderLazyToolCardShell(
+    'project',
+    'ptool-conv-meta-block',
+    svg,
+    q || round?.toolName || '',
+    badgeHtml,
+    loadProjectReceiptModule,
+    (mod) => mod.renderProjectReceipt(round, svg, badgeHtml, _projectReceiptPorts),
+  );
 }
 
 /* Multimedia receipts live in typed motion-card owners; remove this bridge
@@ -65,5 +165,13 @@ function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
       || tn === 'patch_slides' || tn === 'restyle_slides' || tn === 'edit_slides' || tn === 'revert_slides') {
     if (typeof _cinemaDirectorController !== 'undefined') _cinemaDirectorController.scheduleRefresh();
   }
-  return renderMotionCard(round, svg, badgeHtml, _motionCardPorts);
+  return _renderLazyToolCardShell(
+    'motion',
+    'ptool-motion-block',
+    svg,
+    q || tn || 'Media',
+    badgeHtml,
+    loadMotionCardModule,
+    (mod) => mod.renderMotionCard(round, svg, badgeHtml, _motionCardPorts),
+  );
 }

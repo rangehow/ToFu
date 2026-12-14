@@ -179,6 +179,50 @@
   background: var(--border-light);
 }
 
+/* Intra-line word-level diff emphasis & lexical syntax coloring */
+.bdiff-word-del,
+.bdiff-word-add {
+  color: inherit;
+  border-radius: var(--radius-xs);
+  padding: var(--space-0) var(--space-0-5);
+}
+.bdiff-word-del {
+  background: var(--diff-del-word);
+}
+.bdiff-word-add {
+  background: var(--diff-add-word);
+}
+.bdiff-tok-keyword { color: var(--syntax-keyword); }
+.bdiff-tok-string { color: var(--syntax-string); }
+.bdiff-tok-comment { color: var(--syntax-comment); font-style: italic; }
+.bdiff-tok-constant { color: var(--syntax-constant); }
+.bdiff-tok-entity { color: var(--syntax-entity); }
+
+/* Collapsible unchanged context hunks */
+.bdiff-hunk-fold {
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  margin: var(--space-0-5) var(--space-0);
+}
+.bdiff-hunk-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-0-5) var(--space-3);
+  background: var(--diff-hunk-bg);
+  color: var(--diff-hunk-ink);
+  font-size: var(--font-size-xs);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.bdiff-hunk-toggle::-webkit-details-marker { display: none; }
+.bdiff-hunk-toggle::marker { display: none; content: ""; }
+.bdiff-hunk-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 /* Write file meta */
 .ptool-write-meta {
   padding: var(--space-1) var(--space-3);

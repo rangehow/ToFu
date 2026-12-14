@@ -1716,6 +1716,10 @@ const _conversationSurfaceController = createConversationSurfaceController({
       return;
     }
     if (!intent.turnId) return;
+    if (intent.type === 'open-diff-drawer') {
+      runtimeScope.openDiffReviewDrawer?.({ turnId: intent.turnId });
+      return;
+    }
     if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
       if (intent.fileChangesRequest) {
         void _mutateNativeTurnFiles(

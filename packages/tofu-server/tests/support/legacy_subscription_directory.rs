@@ -103,15 +103,26 @@ fn verify(root: PathBuf, connection: Value, seed: impl FnOnce(Value) -> Value) {
         subscription(&baseline, "antigravity")["default_account_id"],
         ANTIGRAVITY_ACCOUNT
     );
-    for provider in ["claude", "kimi"] {
-        let file = oauth.join(format!("{provider}.json"));
-        write_fixture(&file, json!({"access_token":"opaque-legacy-fixture"}));
+    // Unrelated legacy files and empty OAuth token files must never alter the
+    // subscription directory or leak secrets into responses.
+    for (filename, content) in [
+        (
+            "unrelated-legacy.json",
+            json!({"access_token":"opaque-legacy-fixture"}),
+        ),
+        ("claude.json", json!({})),
+        ("kimi.json", json!({})),
+    ] {
+        let file = oauth.join(filename);
+        write_fixture(&file, content);
         let directory = read();
         assert_eq!(directory, baseline);
-        let account = subscription(&directory, provider);
-        assert_eq!(account["connected"], false);
-        assert_eq!(account["account_count"], 0);
-        assert_eq!(account["ready_account_count"], 0);
+        for provider in ["claude", "kimi"] {
+            let account = subscription(&directory, provider);
+            assert_eq!(account["connected"], false);
+            assert_eq!(account["account_count"], 0);
+            assert_eq!(account["ready_account_count"], 0);
+        }
         let head = request(server.address, "HEAD", DIRECTORY);
         assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
         assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");

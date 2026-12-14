@@ -226,8 +226,7 @@ fn resolve_delete_targets_and_refusal_message_cover_all_shapes() {
         resolve_delete_targets("   ", Some("/tmp/ws"), Some(env.clone()), "/home/u").is_empty()
     );
     assert!(
-        resolve_delete_targets("echo hi", Some("/tmp/ws"), Some(env.clone()), "/home/u")
-            .is_empty()
+        resolve_delete_targets("echo hi", Some("/tmp/ws"), Some(env.clone()), "/home/u").is_empty()
     );
 
     let rm_targets = resolve_delete_targets(

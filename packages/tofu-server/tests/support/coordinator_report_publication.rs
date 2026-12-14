@@ -1151,32 +1151,60 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             receipt["offered"] == true && receipt["tool"]["changed"] == true,
             "{receipt}"
         );
-        let frame = office_receive(&mut probe.owner).expect("committed board delta");
+        let frame =
+            OfficeProbe::receive_fact(&mut probe.owner, "board").expect("committed board delta");
         assert_eq!(frame["type"], "office.fact");
         assert_eq!(frame["fact"], "board");
         assert_eq!(frame["source"], "task_board");
         assert_eq!(frame["state"], "set");
         assert_eq!(frame["userId"], 1);
         assert_eq!(frame["streamId"], probe.baseline["streamId"]);
-        assert_eq!(frame["seq"], probe.baseline["seq"].as_u64().unwrap() + 1);
+        assert!(
+            frame["seq"].as_u64().unwrap() > probe.baseline["seq"].as_u64().unwrap(),
+            "{frame}"
+        );
         assert_eq!(frame["key"], format!("board:{project}"));
         assert_eq!(frame["revision"], 1);
         assert_eq!(frame["conversationId"], CONVERSATION);
         assert!(!frame.to_string().contains("Deliver prototype"));
         office_barrier(&mut probe.other, 2);
-        office_barrier(&mut probe.owner, 2);
+        office_barrier_ignoring_busy(&mut probe.owner, 2);
         let current = json_response(&get(api.address, "/api/v4/router/office"), 200);
-        assert_eq!(current["data"]["seq"], frame["seq"]);
-        assert_eq!(current["data"]["facts"][0]["key"], frame["key"]);
+        assert!(
+            current["data"]["seq"].as_u64().unwrap() >= frame["seq"].as_u64().unwrap(),
+            "{current}"
+        );
+        assert!(
+            current["data"]["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|fact| fact["key"] == frame["key"]),
+            "{current}"
+        );
         assert_eq!(current["data"]["coverage"]["boards"], "complete");
-        assert_eq!(current["data"]["coverage"]["reports"], "unsupported");
+        assert_eq!(current["data"]["coverage"]["reports"], "complete");
+        let persistent_facts: Vec<Value> = current["data"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["fact"] != "busy")
+            .cloned()
+            .collect();
         drop(probe);
         drop(api);
         let restarted = launch_server(&root, &connection, true);
         let cold = json_response(&get(restarted.address, "/api/v4/router/office"), 200);
         assert_ne!(cold["data"]["streamId"], current["data"]["streamId"]);
         assert_eq!(cold["data"]["seq"], 0);
-        assert_eq!(cold["data"]["facts"], current["data"]["facts"]);
+        let cold_persistent: Vec<Value> = cold["data"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["fact"] != "busy")
+            .cloned()
+            .collect();
+        assert_eq!(cold_persistent, persistent_facts);
         responder.join().unwrap();
         return;
     }
@@ -1414,7 +1442,15 @@ impl OfficeProbe {
         }
         let baseline =
             json_response(&get(server.address, "/api/v4/router/office"), 200)["data"].clone();
-        assert_eq!(baseline["facts"], json!([]), "{baseline}");
+        // Living-office projection includes live `busy` attempt facts for the active
+        // Coordinator turn; no report or board facts exist before publication.
+        let non_busy: Vec<&Value> = baseline["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["fact"] != "busy")
+            .collect();
+        assert!(non_busy.is_empty(), "{baseline}");
         Self {
             owner,
             other,
@@ -1422,8 +1458,18 @@ impl OfficeProbe {
         }
     }
 
+    fn receive_fact(socket: &mut TcpStream, expected_fact: &str) -> Option<Value> {
+        for _ in 0..8 {
+            let frame = office_receive(socket)?;
+            if frame["fact"] == expected_fact {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
     fn verify_publish_and_read(mut self, server: &RunningServer, project: &str, pointer: &Value) {
-        let published = office_receive(&mut self.owner);
+        let published = Self::receive_fact(&mut self.owner, "report");
         office_barrier(&mut self.other, 2);
 
         let body = json!({"path":project,"conversationId":CONVERSATION,"bindingRevision":1,
@@ -1439,15 +1485,13 @@ impl OfficeProbe {
             200,
         );
         assert_eq!(read_contract["data"]["unread"], false);
-        let read = office_receive(&mut self.owner);
+        let read = Self::receive_fact(&mut self.owner, "report");
         office_barrier(&mut self.other, 3);
 
         assert!(published.is_some() && read.is_some(),
             "native commits did not publish both Office facts: publication={published:?}, read={read:?}");
-        for (offset, (frame, unread)) in [(published.unwrap(), true), (read.unwrap(), false)]
-            .into_iter()
-            .enumerate()
-        {
+        let mut prev_seq = self.baseline["seq"].as_u64().unwrap();
+        for (frame, unread) in [(published.unwrap(), true), (read.unwrap(), false)] {
             assert_eq!(frame["type"], "office.fact");
             assert_eq!(frame["fact"], "report");
             assert_eq!(frame["channel"], "office");
@@ -1455,10 +1499,9 @@ impl OfficeProbe {
             assert_eq!(frame["state"], "set");
             assert_eq!(frame["userId"], 1);
             assert_eq!(frame["streamId"], self.baseline["streamId"]);
-            assert_eq!(
-                frame["seq"],
-                self.baseline["seq"].as_u64().unwrap() + offset as u64 + 1
-            );
+            let seq = frame["seq"].as_u64().unwrap();
+            assert!(seq > prev_seq, "expected seq > {prev_seq}, got {seq}");
+            prev_seq = seq;
             assert_eq!(frame["conversationId"], CONVERSATION);
             assert_eq!(
                 frame["key"],
@@ -1476,12 +1519,15 @@ impl OfficeProbe {
         }
         let current = json_response(&get(server.address, "/api/v4/router/office"), 200);
         assert_eq!(current["data"]["streamId"], self.baseline["streamId"]);
-        assert_eq!(
-            current["data"]["seq"],
-            self.baseline["seq"].as_u64().unwrap() + 2
-        );
-        assert_eq!(current["data"]["facts"][0]["unread"], false);
-        office_barrier(&mut self.owner, 4);
+        assert!(current["data"]["seq"].as_u64().unwrap() >= prev_seq);
+        let report_fact = current["data"]["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|fact| fact["fact"] == "report")
+            .unwrap_or_else(|| panic!("missing report fact in {current}"));
+        assert_eq!(report_fact["unread"], false);
+        office_barrier_ignoring_busy(&mut self.owner, 4);
     }
 }
 
@@ -1535,6 +1581,21 @@ fn office_barrier(socket: &mut TcpStream, stamp: u64) {
         office_receive(socket),
         Some(json!({"type":"pong","channel":"system","t":stamp}))
     );
+}
+
+fn office_barrier_ignoring_busy(socket: &mut TcpStream, stamp: u64) {
+    let expected = json!({"type":"pong","channel":"system","t":stamp});
+    office_send(socket, json!({"action":"ping","t":stamp}));
+    for _ in 0..8 {
+        let Some(frame) = office_receive(socket) else {
+            break;
+        };
+        if frame == expected {
+            return;
+        }
+        assert_eq!(frame["fact"], "busy", "unexpected non-busy frame: {frame}");
+    }
+    panic!("office socket did not acknowledge ping {stamp}");
 }
 
 fn office_receive(socket: &mut TcpStream) -> Option<Value> {

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tofu_db::authority::AuthorityDatabase;
-use tofu_db::protocol::{read_frame, write_frame, Message, Response};
+use tofu_db::protocol::{read_frame, write_frame, Message, NegotiatedProtocol, Request, Response};
 use tofu_db::semantic::{admit_request, AuthenticatedScope};
 use tofu_db::semantic_executor::execute_admitted_request;
 
@@ -358,8 +358,21 @@ fn pause_before_command(
     payload: &Value,
     command_id: Option<String>,
 ) -> bool {
+    if let Some(fault) = take_matching_pause(pause, operation, payload) {
+        let _ = fault.arrived.send(command_id);
+        let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
+        return fault.disconnect;
+    }
+    false
+}
+
+fn take_matching_pause(
+    pause: &Mutex<Option<PausedStorageCommand>>,
+    operation: &str,
+    payload: &Value,
+) -> Option<PausedStorageCommand> {
     let mut pending = pause.lock().unwrap();
-    let current = pending
+    pending
         .as_ref()
         .is_some_and(|fault| {
             operation == fault.operation
@@ -384,14 +397,7 @@ fn pause_before_command(
                 })
         })
         .then(|| pending.take())
-        .flatten();
-    drop(pending);
-    if let Some(fault) = current {
-        let _ = fault.arrived.send(command_id);
-        let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
-        return fault.disconnect;
-    }
-    false
+        .flatten()
 }
 
 fn fake_authority() -> FakeAuthority {
@@ -429,7 +435,7 @@ fn authority_with_owner(
             let shared = Arc::clone(&shared);
             let database = database.clone();
             let pause = paused_commands.clone();
-            thread::spawn(move || serve(stream, shared, database.as_deref(), owner, &pause));
+            thread::spawn(move || serve(stream, shared, database, owner, pause));
         }
     });
     FakeAuthority {
@@ -451,12 +457,12 @@ fn dropped_fixture_authority_releases_the_accept_thread() {
 fn serve(
     stream: TcpStream,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
-    database: Option<&Mutex<AuthorityDatabase>>,
+    database: Option<Arc<Mutex<AuthorityDatabase>>>,
     owner: u64,
-    pause: &Mutex<Option<PausedStorageCommand>>,
+    pause: Arc<Mutex<Option<PausedStorageCommand>>>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut writer = stream;
+    let writer = Arc::new(Mutex::new(stream));
     let Ok(Message::Hello(hello)) = read_frame(&mut reader) else {
         return;
     };
@@ -470,7 +476,7 @@ fn serve(
         error_message: None,
         retryable: false,
     });
-    if write_frame(&mut writer, &ack).is_err() {
+    if write_frame(&mut *writer.lock().unwrap(), &ack).is_err() {
         return;
     }
     loop {
@@ -481,88 +487,119 @@ fn serve(
         seen.lock()
             .unwrap()
             .push((request.operation.clone(), payload.clone()));
-        if pause_before_command(
-            pause,
-            &request.operation,
+        if let Some(fault) = take_matching_pause(&pause, &request.operation, &payload) {
+            // Execute paused commands off the reader thread so concurrent
+            // requests multiplexed on the same AsyncMuxSession socket continue
+            // making progress instead of deadlocking behind the injected pause.
+            let writer = Arc::clone(&writer);
+            let database = database.clone();
+            thread::spawn(move || {
+                let _ = fault.arrived.send(request.command_id.clone());
+                let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
+                if fault.disconnect {
+                    let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                let _ = respond_to_request(
+                    &writer,
+                    database.as_deref(),
+                    protocol,
+                    owner,
+                    &request,
+                    &payload,
+                );
+            });
+            continue;
+        }
+        if !respond_to_request(
+            &writer,
+            database.as_deref(),
+            protocol,
+            owner,
+            &request,
             &payload,
-            request.command_id.clone(),
         ) {
             return;
         }
-        if let Some(database) = database {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let scope = AuthenticatedScope {
-                owner_id: owner,
-                tenant_id: Some(1),
-            };
-            let result = admit_request(&request, protocol, scope, now)
-                .map_err(|error| error.code())
-                .and_then(|admitted| {
-                    execute_admitted_request(&mut database.lock().unwrap(), admitted, now).map_err(
-                        |error| {
-                            eprintln!(
-                                "fixture authority failed to execute {}: {error:?}",
-                                request.operation
-                            );
-                            error.code()
-                        },
-                    )
-                });
-            let (status, payload, error_code) = match result {
-                Ok(payload) => (0, payload, None),
-                Err(code) => (1, Vec::new(), Some(code.to_owned())),
-            };
-            let response = Message::Response(Response {
-                correlation_id: request.correlation_id,
-                schema_id: request.schema_id,
-                payload,
-                status,
-                error_message: error_code.clone(),
-                error_code,
-                retryable: false,
+    }
+}
+
+fn respond_to_request(
+    writer: &Mutex<TcpStream>,
+    database: Option<&Mutex<AuthorityDatabase>>,
+    protocol: NegotiatedProtocol,
+    owner: u64,
+    request: &Request,
+    payload: &Value,
+) -> bool {
+    if let Some(database) = database {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let scope = AuthenticatedScope {
+            owner_id: owner,
+            tenant_id: Some(1),
+        };
+        let result = admit_request(request, protocol, scope, now)
+            .map_err(|error| error.code())
+            .and_then(|admitted| {
+                execute_admitted_request(&mut database.lock().unwrap(), admitted, now).map_err(
+                    |error| {
+                        eprintln!(
+                            "fixture authority failed to execute {}: {error:?}",
+                            request.operation
+                        );
+                        error.code()
+                    },
+                )
             });
-            if write_frame(&mut writer, &response).is_err() {
-                return;
-            }
-            continue;
-        }
-        let answer = match request.operation.as_str() {
-            "credential.exists" => json!({"exists": false}),
-            "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
-            "credential.touch" => json!({"ok": true}),
-            "scheduler.task.get" => match payload["task_id"].as_str() {
-                Some("scheduled") => json!({
-                    "task_type": "agent", "target_conv_id": "conversation",
-                    "tools_config": {"search": true},
-                }),
-                Some("command") => json!({"task_type": "command"}),
-                Some("legacy") => json!({"name": "Legacy task"}),
-                _ => Value::Null,
-            },
-            "conversation.get" => json!({
-                "metadata": {"rev": 7, "settings": {"model": "gpt-4.1"}},
-            }),
-            "scheduler.task.update" => json!({
-                "outcome": "started", "execution_task_id": "resident-task",
-            }),
-            other => json!({"ok": true, "operation": other}),
+        let (status, payload, error_code) = match result {
+            Ok(payload) => (0, payload, None),
+            Err(code) => (1, Vec::new(), Some(code.to_owned())),
         };
         let response = Message::Response(Response {
             correlation_id: request.correlation_id,
             schema_id: request.schema_id,
-            payload: serde_json::to_vec(&answer).unwrap(),
-            status: 0,
-            error_code: None,
-            error_message: None,
+            payload,
+            status,
+            error_message: error_code.clone(),
+            error_code,
             retryable: false,
         });
-        if write_frame(&mut writer, &response).is_err() {
-            return;
-        }
+        return write_frame(&mut *writer.lock().unwrap(), &response).is_ok();
     }
+    let answer = match request.operation.as_str() {
+        "credential.exists" => json!({"exists": false}),
+        "credential.validate" => json!({"id":"reader","scopes":["usage"],"owner_user_id":1}),
+        "credential.touch" => json!({"ok": true}),
+        "scheduler.task.get" => match payload["task_id"].as_str() {
+            Some("scheduled") => json!({
+                "task_type": "agent", "target_conv_id": "conversation",
+                "tools_config": {"search": true},
+            }),
+            Some("command") => json!({"task_type": "command"}),
+            Some("legacy") => json!({"name": "Legacy task"}),
+            _ => Value::Null,
+        },
+        "conversation.get" => json!({
+            "metadata": {"rev": 7, "settings": {"model": "gpt-4.1"}},
+        }),
+        "scheduler.task.update" => json!({
+            "outcome": "started", "execution_task_id": "resident-task",
+        }),
+        other => json!({"ok": true, "operation": other}),
+    };
+    let response = Message::Response(Response {
+        correlation_id: request.correlation_id,
+        schema_id: request.schema_id,
+        payload: serde_json::to_vec(&answer).unwrap(),
+        status: 0,
+        error_code: None,
+        error_message: None,
+        retryable: false,
+    });
+    write_frame(&mut *writer.lock().unwrap(), &response).is_ok()
 }
 
 struct RunningServer {
@@ -1302,7 +1339,18 @@ fn census_accepted_refusal(status: u16, template: &str, code: Option<&str>) -> b
 fn every_v4_get_is_storage_wired_on_a_fresh_authority() {
     let root = scratch("v4-get-census");
     let authority = fake_authority_for_project(Some(root.join("authority")));
-    let server = start_server_in(root, authority.port, |_, _| {});
+    let isolated_home = root.join("isolated-home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
+    let server = start_server_in(root, authority.port, |_, cmd| {
+        // Isolate HOME, PATH, and outbound proxy so host CLI/internet probes
+        // (e.g., opencode, update/check) fail fast instead of exceeding the 1s census budget.
+        cmd.env("HOME", &isolated_home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost");
+    });
     let index: Value = serde_json::from_str(include_str!(
         "../../../contracts/api_endpoint_index_v1.json"
     ))
@@ -1431,7 +1479,18 @@ fn census_mutation_accepted(status: u16, template: &str, code: Option<&str>) -> 
 fn every_v4_mutation_is_storage_wired_on_a_fresh_authority() {
     let root = scratch("v4-mutation-census");
     let authority = fake_authority_for_project(Some(root.join("authority")));
-    let server = start_server_in(root, authority.port, |_, _| {});
+    let isolated_home = root.join("isolated-home");
+    std::fs::create_dir_all(&isolated_home).unwrap();
+    let server = start_server_in(root, authority.port, |_, cmd| {
+        // Isolate HOME, PATH, and outbound proxy so internet-facing refreshes
+        // fail fast within the 1s census budget instead of timing out on DNS/TLS.
+        cmd.env("HOME", &isolated_home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost");
+    });
     let index: Value = serde_json::from_str(include_str!(
         "../../../contracts/api_endpoint_index_v1.json"
     ))
@@ -3136,14 +3195,25 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         }),
         Some("foreign-grant"),
     );
-    // A genuine pre-existing pending Turn blocks its own batch child.
+    // A genuine pre-existing worker-backed pending Turn survives boot recovery
+    // and blocks its own batch child.
+    let busy_principal = json!({
+        "kind":"user","subject_id":"1","owner_user_id":1,"tenant_id":"1","scopes":[],
+    });
     call(
         1,
         "turn.create_pair",
         json!({
             "user_id":1,"conversation_id":"stopped","command_id":"busy",
             "expected_conversation_revision":0,"input_actor":"human","input_kind":"input",
-            "input_projection":{"content":"human lane owner"},"config":{},
+            "input_projection":{"content":"human lane owner"},
+            "config":{
+                "_conversationExecutionIdentity":{
+                    "version":1,"attended":true,"principal":busy_principal,
+                },
+            },
+            "dispatch_worker":true,
+            "dispatch_principal":busy_principal,
         }),
         Some("busy"),
     );

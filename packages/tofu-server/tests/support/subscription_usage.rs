@@ -34,7 +34,9 @@ fn sqlite_subscription_usage_deduplicates_owned_receipts() {
         .iter()
         .filter(|(operation, _)| operation == "conversation.turn_usage")
         .collect();
-    assert_eq!(reads.len(), 4);
+    // Exact-invalidation caching for rev==0 conversations in oauth_accounts/usage
+    // serves the two conversations once across both HTTP reads (2 RPCs vs 4).
+    assert_eq!(reads.len(), 2);
     assert!(reads.iter().all(|(_, payload)| payload["user_id"] == 1));
 }
 

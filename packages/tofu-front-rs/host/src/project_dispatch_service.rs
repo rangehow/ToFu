@@ -3183,6 +3183,84 @@ pub(crate) async fn sweep_due_router_scheduler_tasks_at(
         let is_daily_optimizer = task_type == "daily_optimizer"
             || matches!(system_key, "daily-optimizer" | "daily_optimizer");
         let is_commitment_due = task_type == tofu_contracts::coordinator_deadline::TASK_TYPE;
+        if is_commitment_due {
+            // Native coordinator deadline tasks are owned by the resident
+            // storage-fenced `coordinator_deadline` recovery/delivery protocol
+            // whenever a project has a live coordination binding whose revision
+            // disagrees (stale task) or a native `project.coordinator.progress.v1`
+            // board record. Never steal or fire those from the generic sweeper.
+            let raw_cmd = task
+                .get("command")
+                .or_else(|| task.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if let Ok(parsed_cmd) = serde_json::from_str::<Value>(raw_cmd) {
+                let project_path = parsed_cmd
+                    .get("projectPath")
+                    .or_else(|| parsed_cmd.get("project_path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(raw_project) = project_path {
+                    let normalized = crate::routes::normalize_project_path(raw_project);
+                    let binding_key = format!(
+                        "{user_id}:{}",
+                        crate::routes::sha256_hex(normalized.as_bytes())
+                    );
+                    let mut bp = Map::new();
+                    bp.insert(
+                        "namespace".to_owned(),
+                        Value::String("project.coordination.binding.v1".to_owned()),
+                    );
+                    bp.insert("key".to_owned(), Value::String(binding_key));
+                    bp.insert("user_id".to_owned(), Value::from(user_id));
+                    if let Ok(binding_row) = routes.query("record.get", bp).await {
+                        if !binding_row.is_null() {
+                            let binding_ver = binding_row
+                                .get("version")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let cmd_rev = parsed_cmd
+                                .get("bindingRevision")
+                                .or_else(|| parsed_cmd.get("binding_revision"))
+                                .and_then(Value::as_u64);
+                            if binding_ver > 0 && cmd_rev.is_some_and(|r| r != binding_ver) {
+                                continue;
+                            }
+                            let board_scope = tofu_contracts::coordinator_report::ReportScope {
+                                owner: u64::try_from(user_id).unwrap_or(0),
+                                project_path: normalized,
+                                coordinator_id: binding_row
+                                    .pointer("/value/conversationId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                                binding_revision: binding_ver,
+                            };
+                            let board_key =
+                                tofu_contracts::coordinator_board::head_key(&board_scope, |text| {
+                                    crate::routes::sha256_hex(text.as_bytes())
+                                });
+                            let mut head_p = Map::new();
+                            head_p.insert(
+                                "namespace".to_owned(),
+                                Value::String("project.coordinator.progress.v1".to_owned()),
+                            );
+                            head_p.insert("key".to_owned(), Value::String(board_key));
+                            head_p.insert("user_id".to_owned(), Value::from(user_id));
+                            if routes
+                                .query("record.get", head_p)
+                                .await
+                                .is_ok_and(|row| !row.is_null())
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let is_conversational = matches!(task_type, "agent" | "prompt" | "project_wake");
         let max_exec = task
             .get("max_executions")

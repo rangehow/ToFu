@@ -1842,11 +1842,24 @@ fn execute_conversation_attempt(
             attempt["operation"].as_str(),
             Some("checkpoint_resume" | "continue")
         );
+    let explicit_ledger_policy =
+        attempt_config.contains_key("ledgerPolicy") || attempt_config.contains_key("ledger_policy");
+    let working_view_candidate = consultation.is_none()
+        && file_worker.is_none()
+        && session_role == super::super::tools::SessionRole::Unspecified
+        && !has_project_workspace
+        && !explicit_ledger_policy
+        && !crate::pyjson::truthy(attempt_config.get("transient"))
+        && !crate::pyjson::truthy(attempt_config.get("autopilot"))
+        && !crate::pyjson::truthy(attempt_config.get("goalRunId"))
+        && !crate::pyjson::truthy(attempt_config.get("systemPrompt"))
+        && !crate::pyjson::truthy(attempt_config.get("system_prompt"));
     let ledger_operation_eligible = !matches!(
         attempt["operation"].as_str(),
         Some("regenerate" | "answer_guidance")
     );
     let ledger_will_be_active = ledger_operation_eligible
+        && !working_view_candidate
         && !conversation_id.is_empty()
         && consultation.is_none()
         && file_worker.is_none()
@@ -1898,6 +1911,20 @@ fn execute_conversation_attempt(
                 mcp_tools: &owner_mcp_tools,
             },
         );
+        // Never advertise coordinator reporting/board tools on attempts where
+        // the Coordinator report binding was refused (e.g., attended Continue /
+        // checkpoint_resume recovery turns, which never own the board).
+        if coordinator_report.is_none() {
+            specs.retain(|spec| {
+                !matches!(
+                    spec["function"]["name"].as_str(),
+                    Some(
+                        super::super::tools::coordinator_report::NAME
+                            | super::super::tools::coordinator_board::NAME
+                    )
+                )
+            });
+        }
         let stored_baseline_row = if !conversation_id.is_empty() {
             let get_p = json!({"namespace": baseline_ns, "key": baseline_key});
             ctx.client
@@ -2660,23 +2687,27 @@ fn execute_conversation_attempt(
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                // Legacy `WorkingView` is used only when the TofuDB unified
-                // context ledger is not active (e.g., SQLite fallback or
-                // explicit edited/rewound turn); otherwise `turn.ledger.*` is
-                // the single context authority.
-                let working_view =
-                    if !ledger_eligible && consultation.is_none() && file_worker.is_none() {
-                        working_view::WorkingView::read(
-                            &ctx.client,
-                            &identity,
-                            &attempt,
-                            &turn,
-                            &attempt_config,
-                            &model,
-                        )
-                    } else {
-                        None
-                    };
+                // Plain text-only non-project conversations (and non-ledger
+                // backends/fallbacks) attempt `WorkingView::read` so scheduled
+                // compaction and compressed working-view continuations stay
+                // live; when `WorkingView::read` declines (e.g., `transient`,
+                // media attachments, or role/project chats), `use_ledger`
+                // below activates the unified `turn.ledger.*` context ledger.
+                let working_view = if (working_view_candidate || !ledger_eligible)
+                    && consultation.is_none()
+                    && file_worker.is_none()
+                {
+                    working_view::WorkingView::read(
+                        &ctx.client,
+                        &identity,
+                        &attempt,
+                        &turn,
+                        &attempt_config,
+                        &model,
+                    )
+                } else {
+                    None
+                };
                 let (working_view, messages) = if let Some((scope, view)) = working_view {
                     (Some(scope), Ok(view))
                 } else if let Some(admission) = &consultation {

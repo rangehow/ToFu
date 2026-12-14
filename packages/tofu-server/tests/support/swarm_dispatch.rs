@@ -743,7 +743,14 @@ fn run_roster_with_poll(
                     })
                 });
             let history = request["messages"].as_array().unwrap();
-            let poll_reply = history.iter().rev().find(|message| {
+            // Only inspect tool replies produced in the current turn (after the
+            // last user message) so prior turns' tool results retained by the
+            // unified context ledger never shadow a new follow-up user prompt.
+            let current_turn_start = history
+                .iter()
+                .rposition(|message| message["role"] == "user")
+                .map_or(0, |idx| idx + 1);
+            let poll_reply = history[current_turn_start..].iter().rev().find(|message| {
                 message["role"] == "tool"
                     && message["tool_call_id"]
                         .as_str()
@@ -752,6 +759,7 @@ fn run_roster_with_poll(
             let followup = history
                 .last()
                 .and_then(|message| message["content"].as_str())
+                .map(|text| text.rsplit("\n\n").next().unwrap_or(text))
                 .and_then(|text| match text {
                     "Poll the finished fixture member." => Some("swarm-poll-completed"),
                     "Poll the foreign fixture member." => Some("swarm-poll-foreign"),
@@ -762,7 +770,28 @@ fn run_roster_with_poll(
                     _ => None,
                 });
             if let Some(child) = child {
-                assert!(request["tools"].is_null() || request["tools"] == json!([]));
+                // Wave 3A equips read-only Swarm sub-agents with scoped read-only
+                // workspace tools (never mutating, shell, or recursive swarm tools).
+                if let Some(tools) = request["tools"].as_array() {
+                    const ALLOWED_READ_ONLY: &[&str] = &[
+                        "read_file",
+                        "list_files",
+                        "glob",
+                        "grep_search",
+                        "repo_map",
+                        "code_symbols",
+                        "git_status",
+                        "git_diff",
+                        "git_log",
+                    ];
+                    for tool in tools {
+                        let name = tool["function"]["name"].as_str().unwrap_or("");
+                        assert!(
+                            ALLOWED_READ_ONLY.contains(&name),
+                            "unexpected child sub-agent tool {name:?}: {tools:?}"
+                        );
+                    }
+                }
                 publish.send(("child", json!(child.id))).unwrap();
                 let resume = requests
                     .remove(child.id)
@@ -1120,7 +1149,10 @@ fn run_roster_with_poll(
             );
             let followup = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
             let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
-            assert_eq!(event, expected);
+            assert_eq!(
+                event, expected,
+                "unexpected provider event payload: {output}"
+            );
             let output = output.as_str().unwrap();
             if expected == "poll-completed" {
                 assert!(

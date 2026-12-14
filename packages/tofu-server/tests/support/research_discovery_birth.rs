@@ -1392,25 +1392,30 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
         resident.child.kill().unwrap();
         resident.child.wait().unwrap();
         let replay = request_with_body(server.address, "POST", &route, None, "{}");
-        assert!(
-            replay.starts_with(if settled {
-                "HTTP/1.1 200 "
-            } else {
-                "HTTP/1.1 409 "
-            }),
-            "{replay}"
-        );
         if (synthesize || multi_synthesis) && settled {
+            // Once survey synthesis has settled on a budgeted run, POST /resume
+            // advances to the ideate stage and reports a retryable 503 while
+            // the resident ideate owner is stopped, leaving journal rows untouched.
+            assert!(replay.starts_with("HTTP/1.1 503 "), "{replay}");
             assert!(
-                replay.contains("\"survey_synthesis\":\"recorded\""),
+                replay.contains("\"code\":\"research_ideate_runtime_unavailable\""),
                 "{replay}"
             );
-        }
-        if reduce && !multi_synthesis && settled {
+        } else {
             assert!(
-                replay.contains("\"survey_reduce\":\"recorded\""),
+                replay.starts_with(if settled {
+                    "HTTP/1.1 200 "
+                } else {
+                    "HTTP/1.1 409 "
+                }),
                 "{replay}"
             );
+            if reduce && !multi_synthesis && settled {
+                assert!(
+                    replay.contains("\"survey_reduce\":\"recorded\""),
+                    "{replay}"
+                );
+            }
         }
         assert_eq!(journal_rows(), retained_rows);
         if !settled {
@@ -1491,7 +1496,8 @@ fn assert_public_survey_evidence(server: &RunningServer, task: &str, synthesis: 
     let detail = knowledge_batch_upload::json_response(&response, 200);
     let record = &detail["data"]["record"];
     assert_eq!(record["task_id"], task);
-    assert_eq!(record["resumable"], false);
+    // A settled survey synthesis record is ready to resume into the ideate stage.
+    assert_eq!(record["resumable"], true);
     for hidden in [
         "checkpoint",
         "request",

@@ -688,6 +688,152 @@ async fn compat_v1_preserves_anthropic_tools_system_array_and_serves_v1_response
 }
 
 #[tokio::test]
+async fn compat_v1_forwards_and_seals_opencode_session_header() {
+    let captured: Arc<Mutex<Vec<(String, HashMap<String, String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = mock_listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&captured_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let cap = Arc::clone(&cap);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let mut hdrs = HashMap::new();
+                                for (k, v) in req.headers() {
+                                    if let Ok(s) = v.to_str() {
+                                        hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+                                    }
+                                }
+                                let _ = req.into_body().collect().await;
+                                cap.lock().unwrap().push((path, hdrs));
+                                let body = json!({
+                                    "id": "chatcmpl-oc",
+                                    "object": "chat.completion",
+                                    "created": 1,
+                                    "model": "deepseek-v4.1-flash",
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": "OK" },
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": { "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12 }
+                                });
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let base = format!("http://{mock_addr}/v1");
+    let routing_doc = json!({
+        "providers": [
+            { "provider_id": "opencode_go", "protocol": "openai", "base_url": base }
+        ],
+        "connections": [
+            { "connection_id": "conn-oc", "provider_id": "opencode_go", "protocol": "openai", "base_url": base }
+        ],
+        "credentials": [],
+        "offerings": [
+            {
+                "offering_id": "off-oc",
+                "model_id": "deepseek-v4.1-flash",
+                "wire_model": "deepseek-v4.1-flash",
+                "provider_id": "opencode_go",
+                "connection_id": "conn-oc",
+                "enabled": true,
+                "capabilities": ["chat"]
+            }
+        ]
+    });
+
+    let mut tokens = HashMap::new();
+    tokens.insert("tofu_live_oc".into(), make_ctx("k-oc", &["chat"], 0, 0));
+    let srv = start_test_host(routing_doc, tokens, None).await;
+    let client = http_client();
+
+    // 1. Explicit x-opencode-session forwarded verbatim on /v1/chat/completions
+    let r = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_oc")
+        .header("x-opencode-session", "bench-session-42")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 2. Missing x-opencode-session automatically sealed for opencode_go target
+    let r = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_oc")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "user": "bench-user-7",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // 3. Explicit x-opencode-session forwarded on /v1/messages too
+    let r = client
+        .post(format!("http://{}/v1/messages", srv.addr))
+        .header("x-api-key", "tofu_live_oc")
+        .header("x-opencode-session", "bench-msg-99")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 32,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let caps = captured.lock().unwrap();
+    assert_eq!(caps.len(), 3);
+    assert_eq!(
+        caps[0].1.get("x-opencode-session").map(String::as_str),
+        Some("bench-session-42")
+    );
+    let sealed = caps[1]
+        .1
+        .get("x-opencode-session")
+        .expect("opencode_go must receive synthesized x-opencode-session when omitted");
+    assert_eq!(sealed.len(), 36, "sealed={sealed}");
+    assert_eq!(&sealed[14..15], "5", "sealed={sealed}");
+    assert_eq!(
+        caps[2].1.get("x-opencode-session").map(String::as_str),
+        Some("bench-msg-99")
+    );
+}
+
+#[tokio::test]
 async fn rate_limit_rpm_and_tpd_enforce_429_and_headers() {
     // Spawn tiny mock OpenAI upstream for TPD accounting test.
     let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

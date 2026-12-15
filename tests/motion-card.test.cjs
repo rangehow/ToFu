@@ -185,7 +185,7 @@ test('interactive cinema cards render inline media previews, approval bar, tasti
   const cDom = new JSDOM(cutHtml);
   assert.match(cDom.window.document.querySelector('video').getAttribute('src'), /conv_id=conv-42.*cut_v2\.mp4/);
   assert.match(cDom.window.document.querySelector('img[data-cinema-action="zoom"]').getAttribute('src'), /sheet_v2\.jpg/);
-  assert.ok(cDom.window.document.querySelector('[data-cinema-action="quick-prompt"]'));
+  assert.ok(cDom.window.document.querySelector('[data-cinema-action="submit-intent"]'));
   cDom.window.close();
 
   // 3. Anchor lock emits interactive candidate tasting grid with safe attribute escaping
@@ -239,7 +239,7 @@ test('unified slides and report cards render download links, QA status, revision
   const dl = dDom.window.document.querySelector('a[download="q4_deck.pptx"]');
   assert.ok(dl);
   assert.match(dl.getAttribute('href'), /conv_id=conv-99.*q4_deck\.pptx/);
-  const chips = dDom.window.document.querySelectorAll('[data-cinema-action="quick-prompt"]');
+  const chips = dDom.window.document.querySelectorAll('[data-cinema-action="submit-intent"]');
   assert.ok(chips.length >= 4);
   assert.match(dDom.window.document.body.textContent, /passed/);
   dDom.window.close();
@@ -255,7 +255,7 @@ test('unified slides and report cards render download links, QA status, revision
   const pDom = new JSDOM(planHtml);
   assert.equal(pDom.window.document.querySelector('.ptool-convmeta-src').textContent, 'Slides');
   assert.match(pDom.window.document.body.textContent, /1\. Cover <script>x<\/script>/);
-  assert.ok(pDom.window.document.querySelector('[data-cinema-action="quick-prompt"]'));
+  assert.ok(pDom.window.document.querySelector('[data-cinema-action="submit-intent"]'));
   pDom.window.close();
 
   // 3. slides_qa renders findings and auto-fix chip when issues are present
@@ -266,7 +266,7 @@ test('unified slides and report cards render download links, QA status, revision
   });
   const qaDom = new JSDOM(qaHtml);
   assert.match(qaDom.window.document.body.textContent, /Slide 3 text overflow/);
-  assert.ok(qaDom.window.document.querySelector('[data-cinema-action="quick-prompt"]'));
+  assert.ok(qaDom.window.document.querySelector('[data-cinema-action="submit-intent"]'));
   qaDom.window.close();
 
   // 4. produce_report renders PDF download + cross-deliverable handoffs (PPT + Video)
@@ -279,7 +279,7 @@ test('unified slides and report cards render download links, QA status, revision
   const pdfLink = rDom.window.document.querySelector('a[download="market_2026.pdf"]');
   assert.ok(pdfLink);
   assert.match(pdfLink.getAttribute('href'), /market_2026\.pdf/);
-  const handoffs = Array.from(rDom.window.document.querySelectorAll('[data-cinema-action="quick-prompt"]'))
+  const handoffs = Array.from(rDom.window.document.querySelectorAll('[data-cinema-action="submit-intent"]'))
     .map((el) => el.textContent);
   assert.ok(handoffs.some((t) => t.includes('PPT')));
   assert.ok(handoffs.some((t) => t.includes('短片')));
@@ -327,7 +327,8 @@ test('unified slides and report cards render download links, QA status, revision
   const rpDom = new JSDOM(richPlanHtml);
   const presetChips = rpDom.window.document.querySelectorAll('.slides-theme-chip');
   assert.equal(presetChips.length, 2);
-  assert.match(presetChips[1].dataset.cinemaPrompt, /midnight_tech/);
+  assert.equal(presetChips[1].dataset.cinemaIntent, 'slides.from_plan');
+  assert.match(presetChips[1].dataset.cinemaParams, /midnight_tech/);
   rpDom.window.close();
 
   // 7. generate_speech renders inline audio player, timestamped cue list, subtitle download links, and A/V synthesis actions

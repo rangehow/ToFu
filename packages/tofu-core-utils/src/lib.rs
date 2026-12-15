@@ -25,6 +25,7 @@ pub mod runtime_layout;
 pub mod self_update;
 pub mod server_config;
 pub mod turn_contracts;
+pub mod turn_intent;
 pub mod turn_projection;
 mod turn_timeline;
 pub mod untrusted_fence;

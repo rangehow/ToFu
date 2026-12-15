@@ -387,9 +387,19 @@ describe('batch edit failure evidence', () => {
     expect(JSON.stringify([value, metadata])).toBe(before);
   });
 
-  it('prefers per-edit outcomes and keeps multiline recovery evidence', () => {
-    const value = { ...round, toolContent: 'Applied 0/1 edits (1 failed)\n'
-      + '[1] FAIL example.py [replace] [match-not-found]: Anchor missing\nMost similar block: <unsafe>' };
+  it('prefers Rust-projected editOutcomes and keeps multiline recovery evidence', () => {
+    const value = {
+      ...round,
+      editOutcomes: [{
+        index: 1,
+        ok: false,
+        path: 'example.py',
+        operation: 'replace',
+        errorKind: 'match-not-found',
+        message: 'Anchor missing\nMost similar block: <unsafe>',
+        body: 'example.py [replace] [match-not-found]: Anchor missing\nMost similar block: <unsafe>',
+      }],
+    };
     const html = presentation.renderWriteResultHtml(value, { editSummaries: [{ ...summaries[0], detail: 'STALE DETAIL' }] }, header);
     inspect(html, document => {
       expect(document.querySelector('.ptool-edit-kind')?.textContent).toBe('match-not-found');
@@ -399,7 +409,7 @@ describe('batch edit failure evidence', () => {
     });
   });
 
-  it.each(['text', 'sparse projection'] as const)('keeps atomic SKIP rows before and after FAIL in %s results', format => {
+  it('keeps atomic SKIP rows before and after FAIL from Rust-projected editOutcomes', () => {
     const reasons = [
       'Not applied because atomic preflight failed.\nRecovery: retry the first edit.',
       'Anchor missing\nMost similar block: <unsafe>',
@@ -410,10 +420,16 @@ describe('batch edit failure evidence', () => {
       path: `${index + 1}.py`, operation: operations[index], description: `Change ${index + 1}`,
       status: 'fail', skipped: index !== 1, detail: 'STALE DETAIL',
     }));
-    const output = 'Applied 0/3 edits (1 failed); atomic preflight failed; no files written; 2 skipped\n'
-      + reasons.map((reason, index) => `[${index + 1}] ${index === 1 ? 'FAIL' : 'SKIP'} `
-        + `${index + 1}.py [${operations[index]}] ${index === 1 ? '[match-not-found]' : ''}: ${reason}`).join('\n');
-    const value = { ...round, toolContent: format === 'text' ? output : JSON.stringify({ status: 'error', summary: output }) };
+    const editOutcomes = reasons.map((reason, index) => ({
+      index: index + 1,
+      ok: false,
+      path: `${index + 1}.py`,
+      operation: operations[index],
+      ...(index === 1 ? { errorKind: 'match-not-found' } : {}),
+      message: reason,
+      body: `${index + 1}.py [${operations[index]}]${index === 1 ? ' [match-not-found]' : ''}: ${reason}`,
+    }));
+    const value = { ...round, editOutcomes };
     const metadata = { editSummaries };
     const before = JSON.stringify([value, metadata]);
     inspect(presentation.renderWriteResultHtml(value, metadata, header), document => {
@@ -439,11 +455,15 @@ describe('batch edit failure evidence', () => {
 
   it.each(['error', 'done'] as const)('separates SKIP evidence from FAIL and OK in %s batches', status => {
     const reasons = ['Anchor missing\nRecovery: read current content.', 'Not applied because atomic preflight failed.'];
-    const value = { ...round, status, toolContent: JSON.stringify({ status: 'partial',
-      summary: 'Applied 1/3 edits (1 failed)\n'
-        + `[1] FAIL example.py [replace] [match-not-found]: ${reasons[0]}\n`
-        + `[2] SKIP example.py [replace]: ${reasons[1]}\n`
-        + '[3] OK example.py [replace]: changed' }) };
+    const value = {
+      ...round,
+      status,
+      editOutcomes: [
+        { index: 1, ok: false, path: 'example.py', operation: 'replace', errorKind: 'match-not-found', message: reasons[0], body: `example.py [replace] [match-not-found]: ${reasons[0]}` },
+        { index: 2, ok: false, path: 'example.py', operation: 'replace', message: reasons[1], body: `example.py [replace]: ${reasons[1]}` },
+        { index: 3, ok: true, path: 'example.py', operation: 'replace', message: 'changed', body: 'example.py [replace]: changed' },
+      ],
+    };
     const metadata = { editSummaries: [
       { ...summaries[0], detail: 'STALE FAILURE' },
       { ...summaries[0], skipped: true, detail: 'STALE SKIP' },
@@ -509,11 +529,29 @@ describe('batch edit failure evidence', () => {
   });
 });
 
-it('unwraps the retained summary of a partial batch before displaying failed rows', () => {
-  const value = { ...round, status: 'done', toolContent: JSON.stringify({ status: 'partial',
-    summary: 'Applied 0/2 edits (2 failed)\n[1] FAIL example.py [replace]: Retained partial error\n'
-      + 'Most similar block: <unsafe>\nRecovery: read current content\n'
-      + '[2] FAIL example.py [replace]: Separate failure' }) };
+it('renders per-edit failures of a partial batch from Rust-projected editOutcomes', () => {
+  const value = {
+    ...round,
+    status: 'done',
+    editOutcomes: [
+      {
+        index: 1,
+        ok: false,
+        path: 'example.py',
+        operation: 'replace',
+        message: 'Retained partial error\nMost similar block: <unsafe>\nRecovery: read current content',
+        body: 'example.py [replace]: Retained partial error\nMost similar block: <unsafe>\nRecovery: read current content',
+      },
+      {
+        index: 2,
+        ok: false,
+        path: 'example.py',
+        operation: 'replace',
+        message: 'Separate failure',
+        body: 'example.py [replace]: Separate failure',
+      },
+    ],
+  };
   inspect(presentation.renderWriteResultHtml(value, { editSummaries: summaries.slice(0, 2) }, header), document => {
     const bodies = document.querySelectorAll('.ptool-batch-fail-detail');
     expect(bodies[0].textContent).toContain('Retained partial error');

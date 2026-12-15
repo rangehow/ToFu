@@ -327,6 +327,7 @@ struct TextInput<'a> {
     folder_id: Option<&'a Value>,
     origin: Option<&'a Value>,
     context_snapshot: Option<Value>,
+    turn_intent: Option<&'a Value>,
 }
 
 fn normalize_submitted_context(input: &Map<String, Value>) -> Option<Value> {
@@ -364,9 +365,24 @@ fn normalize_submitted_context(input: &Map<String, Value>) -> Option<Value> {
 fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
     let input = parsed.get("inputTurn").filter(|input| !input.is_null());
     let message = parsed.get("message").filter(|message| !message.is_null());
+    let top_intent = parsed.get("turnIntent").filter(|intent| !intent.is_null());
     let (input, content_key) = match (input, message) {
         (Some(input), None) => (input, "content"),
         (None, Some(message)) => (message, "text"),
+        (None, None) if top_intent.is_some() => {
+            return Some(TextInput {
+                text: "",
+                quotes: None,
+                references: None,
+                attachments: None,
+                images: None,
+                videos: None,
+                folder_id: None,
+                origin: None,
+                context_snapshot: None,
+                turn_intent: top_intent,
+            });
+        }
         _ => return None,
     };
     if let Some(text) = input.as_str() {
@@ -380,6 +396,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             folder_id: None,
             origin: None,
             context_snapshot: None,
+            turn_intent: top_intent,
         })
     } else {
         let input = input.as_object()?;
@@ -387,7 +404,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             "content" | "text" | "timestamp" | "createdAt" | "_msgId" | "replyQuotes"
             | "convRefs" | "attachments" | "videos" => false,
             "ctx" | "_ctx" | "contextSnapshot" => !value.is_null() && !value.is_object(),
-            "origin" => !value.is_null() && !value.is_object(),
+            "origin" | "turnIntent" => !value.is_null() && !value.is_object(),
             "role" => value != "user",
             "type" => value != "text" && value != "message",
             // The composer stamps the selected sidebar folder on the message;
@@ -411,8 +428,15 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
         }) {
             return None;
         }
+        let nested_intent = input.get("turnIntent").filter(|v| !v.is_null());
+        let resolved_intent = top_intent.or(nested_intent);
+        let text = match input.get(content_key).and_then(Value::as_str) {
+            Some(s) => s,
+            None if resolved_intent.is_some() => "",
+            None => return None,
+        };
         Some(TextInput {
-            text: input.get(content_key).and_then(Value::as_str)?,
+            text,
             quotes: input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
             references: input.get("convRefs").filter(|refs| !refs.is_null()),
             attachments: input.get("attachments"),
@@ -421,6 +445,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             folder_id: input.get("folderId").filter(|folder| !folder.is_null()),
             origin: input.get("origin").filter(|origin| origin.is_object()),
             context_snapshot: normalize_submitted_context(input),
+            turn_intent: resolved_intent,
         })
     }
 }
@@ -917,7 +942,7 @@ pub(super) async fn submit(
     if parsed.iter().any(|(key, value)| match key.as_str() {
         "commandId" | "config" | "message" | "inputTurn" | "conversation" | "parentTurnId"
         | "laneId" | "injectMode" => false,
-        "origin" => !value.is_null() && !value.is_object(),
+        "origin" | "turnIntent" => !value.is_null() && !value.is_object(),
         "actor" => value != "assistant",
         "kind" => value != "reply" && value != "branch_reply",
         "inputActor" => value != "human",
@@ -950,10 +975,27 @@ pub(super) async fn submit(
         folder_id,
         origin: input_origin,
         context_snapshot,
+        turn_intent: raw_turn_intent,
     }) = text_input(&parsed)
     else {
         return unsupported("This Turn input requires its declared execution owner");
     };
+    let normalized_turn_intent = match raw_turn_intent {
+        Some(raw) => match tofu_core_utils::turn_intent::normalize_turn_intent(raw) {
+            Ok(doc) => Some(doc),
+            Err(detail) => return bad_request(&detail),
+        },
+        None => None,
+    };
+    let effective_text_owned = if text.trim().is_empty() {
+        normalized_turn_intent
+            .as_ref()
+            .map(tofu_core_utils::turn_intent::turn_intent_display_label)
+            .unwrap_or_default()
+    } else {
+        text.to_owned()
+    };
+    let text = effective_text_owned.as_str();
     let turn_origin = normalize_turn_origin(
         parsed.get("origin").filter(|v| v.is_object()),
         input_origin,
@@ -1484,6 +1526,7 @@ pub(super) async fn submit(
         Err(error) => return error.response(method, path, request_id),
     };
     if text.trim().is_empty()
+        && normalized_turn_intent.is_none()
         && references.as_ref().is_none_or(Vec::is_empty)
         && attachment_ids.is_empty()
         && image_ids.is_empty()
@@ -1608,6 +1651,9 @@ pub(super) async fn submit(
     if let Some(origin) = &turn_origin {
         input_projection["origin"] = origin.clone();
     }
+    if let Some(ref intent_doc) = normalized_turn_intent {
+        input_projection["turnIntent"] = intent_doc.clone();
+    }
     if let Some(context_snapshot) = context_snapshot {
         input_projection["contextSnapshot"] = context_snapshot;
     }
@@ -1663,6 +1709,13 @@ pub(super) async fn submit(
         if let Some((attempt_id, task_id)) =
             find_active_steerable_attempt(routes, owner, conversation_id).await
         {
+            let steer_text_owned = match normalized_turn_intent.as_ref() {
+                Some(intent_doc) => {
+                    tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, text)
+                        .unwrap_or_else(|_| text.to_owned())
+                }
+                None => text.to_owned(),
+            };
             if let Ok(result) = commit_live_steer(
                 routes,
                 owner,
@@ -1670,7 +1723,7 @@ pub(super) async fn submit(
                 &attempt_id,
                 &task_id,
                 &command,
-                text,
+                &steer_text_owned,
                 input_projection.get("images"),
                 turn_origin.as_ref(),
             )
@@ -2842,6 +2895,52 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(port.wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn turn_intent_creates_structured_turn_and_rejects_unknown_intent() {
+        let store = Arc::new(SteerQueueStore {
+            tenant: 37,
+            active_jobs: json!([]),
+            reject_steer: false,
+            busy_turn_in_progress: false,
+            writes: Mutex::default(),
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("tofu-turn-intent-{}", std::process::id()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+
+        // 1. Valid typed turnIntent without raw message text synthesizes display label and stores turnIntent.
+        let mut body = browser_body();
+        body.as_object_mut().unwrap().remove("message");
+        body["turnIntent"] = json!({
+            "intent": "cinema.quote.approve",
+            "params": { "quoteHash": "qh-123456", "maxUsd": 3.5 },
+            "displayLabel": "Approve cinema budget ($3.50)"
+        });
+        let (status, resp) = request(&routes, "conv-intent", "chat", Some("37"), body).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        {
+            let writes = store.writes.lock().unwrap();
+            let create = writes
+                .iter()
+                .find(|(op, _)| op == "turn.create_pair")
+                .expect("turn.create_pair write");
+            let proj = &create.1["input_projection"];
+            assert_eq!(proj["content"], "Approve cinema budget ($3.50)");
+            assert_eq!(proj["turnIntent"]["intent"], "cinema.quote.approve");
+            assert_eq!(proj["turnIntent"]["params"]["quoteHash"], "qh-123456");
+        }
+
+        // 2. Unknown intent fails closed with HTTP 400.
+        let mut bad = browser_body();
+        bad.as_object_mut().unwrap().remove("message");
+        bad["turnIntent"] = json!({ "intent": "unknown.arbitrary.tool" });
+        let (bad_status, bad_resp) = request(&routes, "conv-intent", "chat", Some("37"), bad).await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_resp}");
+
         let _ = std::fs::remove_dir_all(data_dir);
     }
 }

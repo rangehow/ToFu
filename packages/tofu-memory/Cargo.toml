@@ -20,6 +20,7 @@ default = []
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-harness-index = { path = "../tofu-harness-index" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = "0.9"

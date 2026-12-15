@@ -478,9 +478,11 @@ describe('UnifiedMediaStudioController', () => {
       assetUrl: (id: string) => `/api/v4/media/assets/${id}`,
     } as unknown as MediaStudioApiClient;
 
+    const submitIntentSpy = vi.fn();
     const controller = new UnifiedMediaStudioController(document, {
       api: mockApi,
       focusPromptInput: focusSpy,
+      submitIntent: submitIntentSpy,
       subscribePush: (_ch, _tid, handler) => {
         pushHandlers.push(handler);
         return () => {};
@@ -535,10 +537,17 @@ describe('UnifiedMediaStudioController', () => {
     controller.setModality('speech');
     expect(toolbar.textContent).not.toContain('kf0.png');
 
-    // Verify Remix + Slides + Insert Chat + Public Share handoff.
+    // Verify typed turnIntent handoff + Insert Chat + Public Share handoff.
     const card = jobToMediaCardModel(controller.getState().jobs[0] as MediaGenerationJob);
     controller.handoffToVideo(card);
-    expect(focusSpy).toHaveBeenCalledWith(expect.stringContaining('/api/v4/media/assets/masset_v1'));
+    expect(submitIntentSpy).toHaveBeenCalledWith(
+      '',
+      expect.objectContaining({
+        intent: 'video.from_media',
+        params: expect.objectContaining({ assetUrl: '/api/v4/media/assets/masset_v1' }),
+      }),
+    );
+    expect(focusSpy).not.toHaveBeenCalled();
 
     controller.insertIntoChat(card);
     expect(focusSpy).toHaveBeenCalledWith(expect.stringContaining('masset_v1'));

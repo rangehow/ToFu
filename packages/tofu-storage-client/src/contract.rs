@@ -331,6 +331,21 @@ pub fn contract() -> &'static Contract {
 /// Owner-scoped native paper build task records.
 pub use tofu_contracts::paper_build_viewer::TASK_NAMESPACE as PAPER_BUILD_TASK_NAMESPACE;
 
+/// Owner-scoped durable paper pipeline task records (report/qa/translate/deepen/podcast/video/recommend).
+pub const PAPER_PIPELINE_TASK_NAMESPACE: &str = "paper.pipeline.task.v1";
+
+/// Owner-scoped durable translation task records.
+pub const TRANSLATE_TASK_NAMESPACE: &str = "translate.task.v1";
+
+/// Owner-scoped durable translation usage records.
+pub const TRANSLATION_USAGE_RECORD_NAMESPACE: &str = "translation_usage_v1";
+
+/// Owner-scoped durable daily report job status records.
+pub const DAILY_REPORT_JOB_NAMESPACE: &str = "daily_report.job.v1";
+
+/// Owner-scoped durable VLM PDF parse task metadata records.
+pub const PAPER_VLM_TASK_NAMESPACE: &str = "paper.vlm_task.v1";
+
 /// Owner-scoped revocable public deliverable share links (`network/public_page`).
 pub const PUBLIC_PAGES_NAMESPACE: &str = "resource_public_page_v1";
 

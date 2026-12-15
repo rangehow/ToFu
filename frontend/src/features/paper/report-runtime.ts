@@ -6,6 +6,7 @@
  */
 import { escapeHtml } from '../../html-safety';
 import { paperSourceRetryRequired } from './source-start';
+import { ensurePaperHeadlessSession } from './headless-session';
 import { makeReportStreamState } from './report-events';
 import { mountReportReader, renderReportReady } from './report-reader';
 import {
@@ -401,12 +402,14 @@ export async function generatePaperReport(
     const paperHash = /^[a-f0-9]{8,64}$/.test(offeredPaperHash)
       ? offeredPaperHash
       : '';
+    const conversationId = ensurePaperHeadlessSession(paperHash || startPaperId);
     const startBody: LooseObject = {
       lang: langKey,
       model: reportModel,
       force: Boolean(force),
       title: clientTitle,
       filename: String(target._paperPdfFilename || ''),
+      ...(conversationId ? { conversation_id: conversationId } : {}),
     };
     if (paperHash) startBody.paper_hash = paperHash;
     else startBody.paper_text = paperText;

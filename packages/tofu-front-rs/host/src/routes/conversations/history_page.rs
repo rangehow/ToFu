@@ -38,12 +38,13 @@ pub(super) fn adapt_turn_read(turn: &mut Value) {
             last_round.remove(key);
         }
     }
-    // 3. Fold any legacy top-level `initiator` into `origin` and enforce wire
-    //    hygiene (`origin.initiator` vocabulary, `_userSteerInjects[].author.text`,
-    //    `TurnToolRejection` bounds, and undeclared queue envelope fields) so stored
-    //    turns never violate `ConversationSyncSnapshot` / `ConversationTurnPage`.
+    // 3. Fold any legacy top-level `initiator` into `origin`, enrich structured
+    //    projections (`wakeEvent`, `controlOutcome`, `injectionPayload`,
+    //    `editOutcomes`), and enforce wire hygiene so stored turns never
+    //    violate `ConversationSyncSnapshot` / `ConversationTurnPage`.
     crate::conversation_sse::fold_legacy_projection_initiator(projection);
     tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(projection);
+    tofu_turn_lifecycle::structured_projection::enrich_turn_projection(turn);
 }
 
 /// Normalize one Turn for public read (`public_turn_with_stable_segments`).
@@ -483,6 +484,8 @@ pub(super) async fn handle_turn_read(
             .to_owned();
         obj.insert("presentationId".to_owned(), Value::String(fallback_id));
     }
+    crate::routes::swarm::hydrate_turn_swarm_snapshots(routes, principal, user_id, &mut stored)
+        .await;
     adapt_turn_read(&mut stored);
     if !normalize_public_turn(&mut stored) {
         // Complex/legacy projections are served as stored instead of rejecting the
@@ -993,6 +996,7 @@ pub(super) async fn handle_turn_history_page(
             )
             .await;
         }
+        crate::routes::swarm::hydrate_turn_swarm_snapshots(routes, principal, user_id, turn).await;
         adapt_turn_read(turn);
         if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
             return Some(crate::routes::v4_native_runtime_unavailable(

@@ -579,109 +579,14 @@ function _teardownReadingTracker(silent) {
   }
 }
 
-/* Reuse a uniquely keyed batch only with a surviving unique round. A derived
- * S<roundNum> is no batch identity: only a matching singleton address and the
- * same surviving object can justify reuse. Ambiguous identities fail closed. */
+/* Delegate to the single canonical Paper tool-round DOM reconciler. */
 function _reconcilePaperReportTools(root, html, rounds) {
-  var template = document.createElement('template');
-  template.innerHTML = html;
-  // A unique task-local round address identifies a projected object, not a
-  // same-number replacement; these references live only on retained nodes.
-  var owners = new Map();
-  rounds.forEach(function (round) {
-    if (typeof round.roundNum !== 'number' || !Number.isSafeInteger(round.roundNum) || round.roundNum < 0) return;
-    var key = String(round.roundNum);
-    owners.set(key, owners.has(key) ? undefined : round);
-  });
-  function collect(parent, existing) {
-    var entries = Array.from(parent.querySelectorAll('.ptool-turn')).map(function (node) {
-      var slots = Array.from(node.children).filter(function (child) { return child.hasAttribute('data-prn'); });
-      return { node: node, key: node.dataset.llmRound || '', slots: slots,
-        ids: slots.map(function (slot) { return existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn || ''); }),
-        valid: true, ambiguous: false };
-    });
-    var counts = new Map();
-    entries.forEach(function (entry) { entry.ids.forEach(function (id) { counts.set(id, (counts.get(id) || 0) + 1); }); });
-    entries.forEach(function (entry) {
-      function unique(id) { return !!id && counts.get(id) === 1; }
-      var synthetic = /(?:^|\|)S(\d+)$/.exec(entry.key);
-      var syntheticSingleton = !synthetic || (entry.slots.length === 1
-        && entry.slots[0].dataset.prn === synthetic[1]);
-      entry.valid = !!entry.key && !/#\d+$/.test(entry.key) && syntheticSingleton && entry.ids.some(unique);
-      entry.ambiguous = !entry.valid || !entry.ids.every(unique);
-    });
-    return entries;
+  if (typeof runtimeScope._reconcilePaperToolMarkup === 'function') {
+    runtimeScope._reconcilePaperToolMarkup(root, html, rounds);
+    return;
   }
-  function index(entries) {
-    var result = new Map();
-    entries.forEach(function (entry) {
-      var key = entry.key.replace(/#\d+$/, ''), values = result.get(key) || [];
-      values.push(entry); result.set(key, values);
-    });
-    return result;
-  }
-  var old = collect(root, true), next = collect(template.content, false), oldIndex = index(old), nextIndex = index(next);
-  function originalBatchKey(node) {
-    return node.hasAttribute('data-paper-batch-keyed') ? (node.dataset.paperBatchOriginalKey || '') : (node.dataset.richKey || '');
-  }
-  root._paperBatchAmbiguous = next.some(function (entry) {
-    return entry.ambiguous || (nextIndex.get(entry.key.replace(/#\d+$/, '')) || []).length !== 1;
-  });
-  var protectedKeys = [root, template.content].flatMap(function (parent) {
-    return Array.from(parent.querySelectorAll('[data-rich-key]'));
-  }).filter(function (node) {
-    return !node.hasAttribute('data-paper-batch-keyed') && !node.hasAttribute('data-paper-member-keyed');
-  }).map(function (node) { return node.dataset.richKey || ''; });
-  var prefix = 'paper-batch:';
-  while (protectedKeys.some(function (key) { return key.startsWith(prefix); })) prefix = '_' + prefix;
-  [['old', old, oldIndex, nextIndex], ['new', next, nextIndex, oldIndex]].forEach(function (side) {
-    side[1].forEach(function (entry) {
-      var base = entry.key.replace(/#\d+$/, ''), peers = side[2].get(base) || [], matches = side[3].get(base) || [];
-      var match = matches[0], shared = new Set(match ? match.ids : []);
-      var stable = entry.valid && peers.length === 1 && matches.length === 1 && match.valid
-        && entry.key === match.key && originalBatchKey(entry.node) === originalBatchKey(match.node)
-        && entry.ids.some(function (id) { return !!id && shared.has(id); });
-      entry.node.dataset.paperBatchOriginalKey = originalBatchKey(entry.node);
-      entry.node.dataset.richKey = prefix + (stable ? 'stable:' + entry.key : side[0]);
-      entry.node.dataset.paperBatchKeyed = 'true';
-    });
-  });
-  // Batch continuity does not authorize reusing a replaced member. Pair
-  // only the same unique projected object at the same task-local address.
-  function members(entries) {
-    var result = new Map();
-    entries.forEach(function (entry) { entry.ids.forEach(function (id, index) {
-      if (id) result.set(id, result.has(id) ? null : entry.slots[index]);
-    }); });
-    return result;
-  }
-  var oldMembers = members(old), nextMembers = members(next), memberKeys = new Map();
-  function originalKey(slot) {
-    return slot.hasAttribute('data-paper-member-keyed') ? (slot.dataset.paperMemberOriginalKey || '') : (slot.dataset.richKey || '');
-  }
-  oldMembers.forEach(function (previous, id) {
-    var upcoming = nextMembers.get(id);
-    if (previous && upcoming && previous.dataset.prn === upcoming.dataset.prn
-        && originalKey(previous) === originalKey(upcoming)) {
-      memberKeys.set(id, prefix + 'member:stable:' + memberKeys.size);
-    }
-  });
-  [['old', old], ['new', next]].forEach(function (side) {
-    var ordinal = 0;
-    side[1].forEach(function (entry) { entry.slots.forEach(function (slot, index) {
-      var id = entry.ids[index];
-      slot.dataset.paperMemberOriginalKey = originalKey(slot);
-      slot.dataset.richKey = (id && memberKeys.get(id)) || prefix + 'member:' + side[0] + ':' + ordinal++;
-      slot.dataset.paperMemberKeyed = 'true';
-    }); });
-  });
-  reconcileRichCardHtml(root, template.innerHTML);
-  root.querySelectorAll('.ptool-turn').forEach(function (group) {
-    Array.from(group.children).forEach(function (slot) {
-      if (slot.hasAttribute('data-prn')) slot._paperRoundOwner = owners.get(slot.dataset.prn || '');
-    });
-  });
-  root._paperRoundOwners = rounds.slice();
+  reconcileRichCardHtml(root, html);
+  root._paperRoundOwners = Array.isArray(rounds) ? rounds.slice() : [];
 }
 
 function _samePaperReportRounds(root, rounds) {

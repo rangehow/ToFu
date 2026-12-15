@@ -589,77 +589,8 @@ function _swarmUnwrapResultPayload(parsed) {
   ));
   return payload || items.find(item => item && typeof item === "object") || parsed;
 }
-function _swarmResultsByAgent(allRounds) {
-  const map = {};
-  if (!Array.isArray(allRounds)) return map;
-  const _merge = (id, patch) => {
-    if (!id) return;
-    const cur = map[id] || {};
-    for (const k in patch) {
-      // Don't overwrite an existing non-empty value with an empty one.
-      if (patch[k] === "" || patch[k] === undefined || patch[k] === null) continue;
-      cur[k] = patch[k];
-    }
-    map[id] = cur;
-  };
-  for (const r of allRounds) {
-    const tn = r && r.toolName;
-    if (tn !== "await_agents" && tn !== "get_agent_result") continue;
-    let payload;
-    try { payload = _swarmUnwrapResultPayload(JSON.parse(r.toolContent)); } catch (e) { continue; }
-    if (!payload || typeof payload !== "object") continue;
-    if (Array.isArray(payload.completed)) {
-      for (const c of payload.completed) {
-        _merge(c.agent_id, {
-          role: c.role, objective: c.objective, status: c.status,
-          elapsed: c.elapsed, tokens: c.tokens, preview: c.preview,
-          error: c.error,
-        });
-      }
-    }
-    // get_agent_result: single mode carries the agent fields at top level;
-    // batch mode (agent_ids[]) carries a `results` array of the same shape.
-    // Normalise both to a flat list of per-agent entries.
-    const gaEntries = Array.isArray(payload.results)
-      ? payload.results
-      : (payload.agent_id ? [payload] : []);
-    for (const ent of gaEntries) {
-      if (!ent || !ent.agent_id || !(ent.final_answer || ent.found)) continue;
-      // `status:'ok'` is the wrapper status, not the agent status — derive the
-      // agent status from error/final_answer presence.
-      const agentStatus = ent.error
-        ? "failed"
-        : (ent.final_answer ? "completed" : ent.status);
-      _merge(ent.agent_id, {
-        role: ent.role, objective: ent.objective, status: agentStatus,
-        elapsed: ent.elapsed, tokens: ent.tokens,
-        preview: ent.final_answer || "", error: ent.error,
-        toolCallCount: ent.tool_calls,
-      });
-    }
-  }
-  return map;
-}
 
-/* Collect every agentId proven complete by a persisted inbox-inject row.
-   `_handleSwarmInboxInject` (sse_handlers_lifecycle.js) pushes a synthetic
-   `_inboxInject` tool round carrying `inboxAgentIds` into the message's
-   toolRounds — and unlike the live-only `_swarmAgents` map, those rows are
-   persisted (survive reload). An inbox-inject for agent X means the model
-   RECEIVED X's `<swarm-update>` result, so X is definitively done. Returns a
-   Set of such agentIds. */
-function _swarmInjectedAgentIds(allRounds) {
-  const ids = new Set();
-  if (!Array.isArray(allRounds)) return ids;
-  for (const r of allRounds) {
-    if (!r || !r._inboxInject) continue;
-    const list = Array.isArray(r.inboxAgentIds) ? r.inboxAgentIds : [];
-    for (const id of list) if (id) ids.add(id);
-  }
-  return ids;
-}
-
-function _recoverSwarmAgents(round, allRounds) {
+function _recoverSwarmAgents(round, _allRounds) {
   /* Durable snapshot (root-cause fix) — preferred source after reload.
      The backend writes `round._swarmSnapshot` onto the spawn round when the
      swarm settles (and incrementally per agent), carrying each agent's REAL
@@ -760,52 +691,24 @@ function _recoverSwarmAgents(round, allRounds) {
     }
   }
   const list = (handle && Array.isArray(handle.agents)) ? handle.agents : [];
-  /* The live `_swarmAgents` array (synthesized from swarm_* SSE events) is
-     gone after a reload, but the agent RESULTS were persisted on sibling
-     await_agents / get_agent_result rounds. Cross-reference them so the
-     recovered panel shows real status + result, not objective-only stubs. */
-  const results = _swarmResultsByAgent(allRounds);
-  const enriched = Object.keys(results).length > 0;
-  /* Inbox-inject completion proof (root-cause fix — conv mr2ysg473scxv8).
-     A `<swarm-update>` drained into the model's context is DEFINITIVE proof
-     that agent X finished — and unlike the live `_swarmAgents` map it SURVIVES
-     reload, persisted as synthetic `_inboxInject` tool rows (see
-     sse_handlers_lifecycle.js `_handleSwarmInboxInject`, which stamps
-     `inboxAgentIds` onto rounds pushed into `toolRounds`). Without this, a
-     fire-and-forget swarm (no await_agents/get_agent_result sibling rounds,
-     no _swarmSnapshot) recovered every agent as `unknown` → the panel showed
-     0/N + "Unconfirmed" + 无结果 even though the chips proved the agents
-     finished and were injected. Treat an injected agentId as authoritative
-     `done` when no stronger sibling-result status exists. */
-  const injectedDone = _swarmInjectedAgentIds(allRounds);
-  if (list.length === 0) {
-    console.warn("[Swarm] _recoverSwarmAgents: spawn handle had no agents[] — panel body will be empty (round", round && round.roundNum, ")");
-  } else {
-    console.warn("[Swarm] _recoverSwarmAgents: rebuilt", list.length,
-      "agent(s) from persisted handle (results cross-referenced from sibling rounds:", enriched,
-      "; inbox-injected done:", injectedDone.size, "; round",
-      round && round.roundNum, ")");
-  }
+  /* Handle-only fallback when a brand-new launch receipt has not yet been
+     hydrated with a server-side `_swarmSnapshot`. Authoritative settled and
+     running rosters arrive directly on `round._swarmSnapshot` from Rust. */
   return list.map((a) => {
     const id = a.id || "";
-    const res = results[id] || {};
-    // Precedence: an explicit sibling-round result (await/get_agent_result)
-    // wins; else an inbox-inject for this id is authoritative `done`; else it
-    // never reported back → keep it visibly unfinished rather than faking a
-    // green "done".
-    const status = res.status || (injectedDone.has(id) ? "done" : "unknown");
+    const status = "unknown";
     return {
       id,
-      role: res.role || a.role || "agent",
+      role: a.role || "agent",
       ...normalizeSwarmAgent(a),
-      model: res.model || a.model || "",
-      objective: res.objective || a.objective || "",
+      model: a.model || "",
+      objective: a.objective || "",
       status,
       phase: status,
-      preview: res.preview || "",
-      elapsed: res.elapsed || "",
-      tokens: res.tokens || "",
-      error: res.error || "",
+      preview: "",
+      elapsed: "",
+      tokens: "",
+      error: "",
       tools: [],
     };
   });
@@ -1638,17 +1541,21 @@ async function _reconcileStuckSwarmPanelsOnce() {
         reconcileState.activeFingerprint = fingerprint;
         reconcileState.unchangedActivePolls = 0;
       }
-      /* A detached live swarm has no SSE owner, so retain status recovery but
-         back off when successive probes report the same facts. The scheduler
-         sleeps directly to the earliest due probe; 20→40→80→120s bounds both
-         browser wakeups, request noise, and terminal-detection delay. */
-      const backoffMs = Math.min(
-        120000,
-        _SW_RECONCILE_INTERVAL_MS
-          * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
-      );
-      reconcileState.nextProbeAt = now + backoffMs;
-      requestFollowup(backoffMs);
+      /* Live PushHub (`swarm` channel) + Conversation Sync v3 SSE now drive
+         active swarms and Rust hydrates `_swarmSnapshot` on every sync/history
+         read. When PushHub is connected, never arm the 20→40→80→120s periodic
+         self-rescue poll timer; only schedule a follow-up when push is offline. */
+      const pushCheck = typeof runtimeScope !== 'undefined' ? runtimeScope.pushIsConnected : undefined;
+      const pushLive = typeof pushCheck === 'function' && pushCheck() === true;
+      if (!pushLive) {
+        const backoffMs = Math.min(
+          120000,
+          _SW_RECONCILE_INTERVAL_MS
+            * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
+        );
+        reconcileState.nextProbeAt = now + backoffMs;
+        requestFollowup(backoffMs);
+      }
       _swUpdateReconciledRound(entry, (round) => {
         round._swActiveConfirmedAt = now;
         round._swarmActive = true;
@@ -1709,6 +1616,13 @@ const _swReconciliationScheduler = createSwarmReconciliationScheduler({
 function _swDemandReconciliation(delayMs = _SW_RECONCILE_INTERVAL_MS) {
   if (typeof window === 'undefined') return;
   _swReconciliationScheduler.demand(delayMs);
+}
+
+if (typeof runtimeScope !== 'undefined'
+    && typeof runtimeScope.pushOnReconnect === 'function'
+    && !runtimeScope.__swarmReconcileReconnectWired) {
+  runtimeScope.__swarmReconcileReconnectWired = true;
+  runtimeScope.pushOnReconnect(() => { _swDemandReconciliation(0); });
 }
 
 /* Update elapsed nodes in place without defeating the render fingerprint. */

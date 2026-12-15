@@ -1,15 +1,23 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearPendingComposerIntent,
+  peekPendingComposerIntent,
+} from '../conversation/application/turn-intent';
 import { t } from '../i18n';
 import { launchStudioCard } from './studio-launchpad';
 
 describe('studio-launchpad', () => {
-  it('routes project, paper, knowledge, and prefills deliverables prompt', () => {
+  afterEach(() => {
+    clearPendingComposerIntent(document);
+    document.body.innerHTML = '';
+  });
+
+  it('routes project, paper, knowledge, and attaches typed deliverables intent without mutating #userInput', () => {
     const goToWorkspace = vi.fn();
     const openProjectModal = vi.fn();
-    const textarea = document.createElement('textarea');
-    const onInput = vi.fn();
-    textarea.addEventListener('input', onInput);
+    document.body.innerHTML = '<div class="input-box"><textarea id="userInput"></textarea></div>';
+    const textarea = document.getElementById('userInput') as HTMLTextAreaElement;
 
     expect(launchStudioCard('project', { goToWorkspace, openProjectModal })).toBe(true);
     expect(openProjectModal).toHaveBeenCalledTimes(1);
@@ -28,13 +36,12 @@ describe('studio-launchpad', () => {
         translate: t,
       }),
     ).toBe(true);
-    expect(textarea.value).toBe(t('welcome.studio.deliverablePrompt'));
-    expect(onInput).toHaveBeenCalledTimes(1);
+    expect(textarea.value).toBe('');
+    expect(peekPendingComposerIntent()?.intent).toBe('deliverables.start');
 
     textarea.value = 'Existing draft';
     expect(launchStudioCard('deliverables', { getComposer: () => textarea })).toBe(true);
     expect(textarea.value).toBe('Existing draft');
-    expect(onInput).toHaveBeenCalledTimes(1);
 
     expect(launchStudioCard('unknown', { goToWorkspace, openProjectModal })).toBe(false);
   });

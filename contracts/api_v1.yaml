@@ -76555,6 +76555,313 @@ paths:
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/slides/manifest:
+    get:
+      operationId: api_v1_slides_v4_manifest_get
+      tags:
+      - slides
+      summary: Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets
+      description: Returns editable slide pages, element inventories, speaker notes, theme tokens, curated presets, and PPTX QA for a workspace-confined PPTX deck.
+      parameters:
+      - name: conv_id
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: true
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/slides/page-html:
+    get:
+      operationId: api_v1_slides_v4_page_html_get
+      tags:
+      - slides
+      summary: Render a single workspace PPTX slide page to sandboxed HTML+SVG preview
+      description: Renders a workspace-confined slide page to pure-Rust HTML+SVG with strict fail-closed Content-Security-Policy headers for interactive Slide Deck Studio preview.
+      parameters:
+      - name: conv_id
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: page
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+      responses:
+        '200':
+          description: OK
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-raw-success-response: true
+  /api/v4/slides/patch:
+    post:
+      operationId: api_v1_slides_v4_patch_post
+      tags:
+      - slides
+      summary: Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export
+      description: Applies deterministic element/note patches and/or deck-wide theme preset restyling to a workspace-confined PPTX + .pptd.json sidecar, re-exports native PPTX, and returns updated manifest and QA.
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: true
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/slides/to-video:
+    post:
+      operationId: api_v1_slides_v4_to_video_post
+      tags:
+      - slides
+      summary: Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM
+      description: Converts a workspace-confined editable PPTX/.pptd.json deck into a synchronized narrated MP4 video with per-page cached frames/audio, Ken Burns motion, vector CJK+Latin subtitles, and sidechain-ducked BGM.
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: true
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/images/generate:
     post:
       operationId: api_v1_uploads_v4_generate_image_route_0_post
@@ -95816,6 +96123,8 @@ components:
           - type: 'null'
         runId:
           type: string
+        turnIntent:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnIntentPayload'
       required:
       - commandId
       - config
@@ -97441,6 +97750,21 @@ components:
       - turnId
       - attemptId
       type: object
+    ConversationSyncV3_TurnControlOutcome:
+      additionalProperties: false
+      properties:
+        displayContent:
+          type: string
+        endTurnReason:
+          oneOf:
+          - maxLength: 64
+            type: string
+          - type: 'null'
+        idleWait:
+          type: boolean
+        silent:
+          type: boolean
+      type: object
     ConversationSyncV3_TurnConversationReference:
       additionalProperties: true
       properties:
@@ -97786,6 +98110,53 @@ components:
       - prompt
       - model
       type: object
+    ConversationSyncV3_TurnInjectionPayload:
+      additionalProperties: false
+      properties:
+        agentId:
+          maxLength: 160
+          type: string
+        elapsed:
+          maxLength: 64
+          type: string
+        error:
+          maxLength: 2000
+          type: string
+        kind:
+          enum:
+          - swarm_update
+          - task_notification
+          type: string
+        outputFile:
+          maxLength: 512
+          type: string
+        pending:
+          oneOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+        preview:
+          maxLength: 8000
+          type: string
+        previewTruncated:
+          type: boolean
+        role:
+          maxLength: 80
+          type: string
+        running:
+          oneOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+        status:
+          maxLength: 64
+          type: string
+        tokens:
+          maxLength: 64
+          type: string
+      required:
+      - kind
+      type: object
     ConversationSyncV3_TurnInjectionPreview:
       additionalProperties: true
       properties:
@@ -97797,6 +98168,8 @@ components:
           type: string
         fromConv:
           type: string
+        injectionPayload:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnInjectionPayload'
         queueId:
           description: Exact durable delivery intent consumed by this receipt; never inferred from command text.
           maxLength: 256
@@ -97806,6 +98179,22 @@ components:
           type: string
         textTruncated:
           type: boolean
+      type: object
+    ConversationSyncV3_TurnIntentPayload:
+      additionalProperties: false
+      properties:
+        displayLabel:
+          maxLength: 500
+          type: string
+        intent:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[a-z][a-z0-9._-]{0,127}$
+          type: string
+        params:
+          $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+      required:
+      - intent
       type: object
     ConversationSyncV3_TurnLastRoundUsage:
       additionalProperties: false
@@ -98232,6 +98621,8 @@ components:
           type: string
         contextSnapshot:
           $ref: '#/components/schemas/ConversationSyncV3_TurnContextSnapshot'
+        controlOutcome:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnControlOutcome'
         convRefs:
           items:
             $ref: '#/components/schemas/ConversationSyncV3_TurnConversationReference'
@@ -98329,6 +98720,8 @@ components:
           type: string
         translation:
           $ref: '#/components/schemas/ConversationSyncV3_TurnTranslation'
+        turnIntent:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnIntentPayload'
         usage:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         usageComplete:
@@ -98355,6 +98748,8 @@ components:
           type: array
         waitingOn:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+        wakeEvent:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnWakeEvent'
       type: object
     ConversationSyncV3_TurnProjectionChange:
       additionalProperties: false
@@ -99239,6 +99634,30 @@ components:
           maxLength: 240
           type: string
       type: object
+    ConversationSyncV3_TurnToolEditOutcome:
+      additionalProperties: false
+      properties:
+        body:
+          type: string
+        index:
+          minimum: 0
+          type: integer
+        kind:
+          maxLength: 64
+          type: string
+        message:
+          type: string
+        ok:
+          type: boolean
+        operation:
+          maxLength: 64
+          type: string
+        path:
+          type: string
+      required:
+      - index
+      - ok
+      type: object
     ConversationSyncV3_TurnToolRejection:
       additionalProperties: true
       properties:
@@ -99296,6 +99715,9 @@ components:
           description: Snapshot-only references for repeated, immutable request-local browser fields, including pending and running Turns. The generated browser client restores every entry from ConversationSyncSnapshot.sharedToolDocuments before TurnStore or replay patch application; live base fields are never deferred.
         _snapshotToolResult:
           $ref: '#/components/schemas/ConversationSyncV3_SnapshotToolResultReference'
+        _swarmSnapshot:
+          $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+          description: Server-hydrated settled or live swarm agent snapshot for spawn_agents rounds.
         agentId:
           description: Legacy swarm display identity. Only unstamped historical rows infer an Inspector stream from the displaying task and agent id. New producers carry inspectorRef unchanged, including its 1-based request round and opaque invocation token.
           type: string
@@ -99326,6 +99748,11 @@ components:
           type: number
         deadlineTs:
           type: number
+        editOutcomes:
+          description: Authoritative per-edit outcomes parsed server-side with closed EK_* error taxonomy.
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnToolEditOutcome'
+          type: array
         execElapsedMs:
           minimum: 0
           type: number
@@ -99520,6 +99947,45 @@ components:
         width:
           minimum: 0
           type: integer
+      type: object
+    ConversationSyncV3_TurnWakeEvent:
+      additionalProperties: false
+      properties:
+        kind:
+          enum:
+          - worker_settlement
+          - project_report
+          - project_question
+          - project_message
+          - watchdog_alert
+          - watchdog_resume
+          - watchdog_check
+          - watch_event
+          - system_event
+          - machine_brief
+          type: string
+        labelFallback:
+          maxLength: 160
+          type: string
+        labelKey:
+          maxLength: 128
+          type: string
+        summary:
+          maxLength: 1000
+          type: string
+        tone:
+          enum:
+          - success
+          - warning
+          - danger
+          - info
+          - muted
+          type: string
+      required:
+      - kind
+      - tone
+      - labelKey
+      - labelFallback
       type: object
     ConversationSyncV3_UpdateTurnRequest:
       additionalProperties: false

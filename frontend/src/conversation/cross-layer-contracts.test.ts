@@ -32,6 +32,41 @@ describe('cross-layer steer image previews', () => {
     expect(html).toContain('/api/v4/media/attachments/img_steer_01/content');
     expect(html).toContain('12KB');
   });
+
+  it('renders Rust-projected inbox injectionPayload directly without client XML regexes', () => {
+    const pres = createToolInjectionPresentation({
+      translate: t,
+      renderMarkdown: (s) => `<p>${s}</p>`,
+      iconHtml: () => '',
+      resolveConversationTitle: () => '',
+    });
+    const html = pres.renderInjectionHtml({
+      _inboxInject: true,
+      inboxCount: 1,
+      inboxAgentIds: ['worker-1'],
+      inboxPreviews: [
+        {
+          agentId: 'worker-1',
+          text: 'raw text ignored when structured injectionPayload is present',
+          injectionPayload: {
+            kind: 'swarm_update',
+            agentId: 'worker-1',
+            role: 'reviewer',
+            status: 'completed',
+            elapsed: '4.2',
+            tokens: '1200',
+            preview: 'All checks passed.',
+            running: 0,
+            pending: 0,
+          },
+        },
+      ],
+    });
+    expect(html).toContain('worker-1');
+    expect(html).toContain('reviewer');
+    expect(html).toContain('All checks passed.');
+    expect(html).not.toContain('sw-card-rawonly');
+  });
 });
 
 describe('cross-layer settings export -> import round-trip & RFC 7807 errors', () => {

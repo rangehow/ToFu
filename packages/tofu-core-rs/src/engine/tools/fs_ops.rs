@@ -1307,7 +1307,16 @@ fn edit_local_files(
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("edit target not found");
-            return (format!("Error editing {}: {err_msg}", edit.rel_path), true);
+            let err_kind = outcome
+                .get("errorKind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let detail = match err_kind {
+                Some(kind) => format!("Error editing {} [{kind}]: {err_msg}", edit.rel_path),
+                None => format!("Error editing {}: {err_msg}", edit.rel_path),
+            };
+            return (detail, true);
         }
         let next = outcome
             .get("new_content")

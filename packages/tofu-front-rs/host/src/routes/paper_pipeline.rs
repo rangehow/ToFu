@@ -24,10 +24,10 @@
 //! - `POST /api/paper/upload` (multipart PDF ingest)
 
 use crate::auth::AuthContext;
+use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget, SharedTaskExecutionPort};
 use crate::routes::http_client::{
-    post_bytes_until_stopped, request_bytes, resolve_owner_provider_target, sse_channel_response,
+    request_bytes, resolve_owner_provider_target, sse_channel_response,
 };
-use crate::routes::llm_live::{build_upstream_chat_request, extract_completion_parts};
 use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     guess_mime_type, now_millis, now_seconds, parse_json_body, percent_decode_segment,
@@ -38,10 +38,12 @@ use crate::routes::{
 use crate::BoxBody;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Response, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use tofu_storage_client::contract::PAPER_PIPELINE_TASK_NAMESPACE;
 use tokio::sync::mpsc;
 
 pub(super) mod podcast;
@@ -50,17 +52,21 @@ const MAX_ARXIV_XML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PDF_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const ARXIV_API_BASE: &str = "https://export.arxiv.org/api/query";
 
-/// Shared in-process paper task registry backing start/poll/lookup/abort across
-/// `paper_pipeline.rs` and `paper.rs` with strict `(owner_user_id, task_id)` isolation.
-#[derive(Clone, Debug)]
+/// Durable paper pipeline task record stored in Storage V2 (`paper.pipeline.task.v1`)
+/// with strict `(owner_user_id, tenant, task_id)` isolation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PaperTaskRecord {
     pub(crate) task_id: String,
     pub(crate) kind: String,
     pub(crate) owner_user_id: i64,
+    #[serde(default)]
     tenant: String,
+    #[serde(default)]
     report_language: Option<String>,
-    stop_signal: Option<PaperTaskStopSignal>,
+    #[serde(default)]
     podcast_scope: Option<podcast::Scope>,
+    #[serde(default)]
+    pub(crate) conversation_id: Option<String>,
     pub(crate) paper_hash: String,
     pub(crate) status: String,
     pub(crate) progress: f64,
@@ -73,9 +79,9 @@ pub(crate) struct PaperTaskRecord {
 }
 
 #[derive(Clone, Debug)]
-struct PaperTaskStopSignal {
-    requested: tokio::sync::watch::Sender<bool>,
-    exited: tokio::sync::watch::Receiver<bool>,
+pub(super) struct PaperTaskStopSignal {
+    pub(super) requested: tokio::sync::watch::Sender<bool>,
+    pub(super) exited: tokio::sync::watch::Receiver<bool>,
 }
 
 pub(crate) enum PaperTaskStop {
@@ -87,6 +93,10 @@ pub(crate) enum PaperTaskStop {
 
 impl PaperTaskRecord {
     pub(crate) fn to_json(&self) -> Value {
+        self.to_json_with_live(self.is_live() && has_live_signal(self.owner_user_id, &self.task_id))
+    }
+
+    fn to_json_with_live(&self, worker_active: bool) -> Value {
         let mut obj = Map::new();
         obj.insert("task_id".to_owned(), Value::String(self.task_id.clone()));
         obj.insert("taskId".to_owned(), Value::String(self.task_id.clone()));
@@ -95,6 +105,10 @@ impl PaperTaskRecord {
             "paper_hash".to_owned(),
             Value::String(self.paper_hash.clone()),
         );
+        if let Some(conv_id) = &self.conversation_id {
+            obj.insert("conversation_id".to_owned(), Value::String(conv_id.clone()));
+            obj.insert("conversationId".to_owned(), Value::String(conv_id.clone()));
+        }
         obj.insert("status".to_owned(), Value::String(self.status.clone()));
         obj.insert("progress".to_owned(), Value::from(self.progress));
         obj.insert("stage".to_owned(), Value::String(self.stage.clone()));
@@ -110,7 +124,7 @@ impl PaperTaskRecord {
             }
         }
         if self.kind == "report" {
-            obj.insert("workerActive".to_owned(), json!(self.is_live()));
+            obj.insert("workerActive".to_owned(), json!(worker_active));
             if let Some(report) = self.result["content"].as_str() {
                 obj.insert("report".to_owned(), json!(report));
             }
@@ -121,56 +135,168 @@ impl PaperTaskRecord {
         Value::Object(obj)
     }
 
-    fn is_live(&self) -> bool {
+    pub(super) fn is_live(&self) -> bool {
         matches!(self.status.as_str(), "pending" | "running") && !self.aborted
     }
 
-    fn is_owned_by(&self, owner_id: i64, tenant: &str) -> bool {
+    pub(super) fn is_owned_by(&self, owner_id: i64, tenant: &str) -> bool {
         self.owner_user_id == owner_id && self.tenant == tenant
     }
 }
 
-fn task_registry() -> &'static Mutex<HashMap<String, PaperTaskRecord>> {
-    static REG: OnceLock<Mutex<HashMap<String, PaperTaskRecord>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+/// Process-local live cancellation signals ONLY (never retains completed tasks).
+/// Durable task state lives exclusively in Storage V2 (`paper.pipeline.task.v1`).
+fn active_paper_signals() -> &'static Mutex<HashMap<(i64, String), PaperTaskStopSignal>> {
+    static SIGNALS: OnceLock<Mutex<HashMap<(i64, String), PaperTaskStopSignal>>> = OnceLock::new();
+    SIGNALS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn get_paper_task(owner_id: i64, tenant: &str, task_id: &str) -> Option<Value> {
-    let guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(task_id)
-        .filter(|r| r.is_owned_by(owner_id, tenant))
-        .map(PaperTaskRecord::to_json)
+pub(super) fn has_live_signal(owner_id: i64, task_id: &str) -> bool {
+    active_paper_signals()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(owner_id, task_id.to_owned()))
 }
 
-pub(crate) fn lookup_paper_task(owner_id: i64, kind: &str, paper_hash: &str) -> Option<Value> {
-    let guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .values()
-        .filter(|r| {
-            r.owner_user_id == owner_id
-                && r.kind == kind
-                && (paper_hash.is_empty() || r.paper_hash == paper_hash)
+pub(super) fn register_live_signal(owner_id: i64, task_id: &str, signal: PaperTaskStopSignal) {
+    active_paper_signals()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((owner_id, task_id.to_owned()), signal);
+}
+
+pub(super) fn remove_live_signal(owner_id: i64, task_id: &str) {
+    active_paper_signals()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(owner_id, task_id.to_owned()));
+}
+
+fn paper_task_record_key(owner_id: i64, task_id: &str) -> String {
+    format!("{owner_id}:{task_id}")
+}
+
+pub(super) async fn persist_paper_task(routes: &NativeRoutes, rec: &PaperTaskRecord) {
+    let Ok(value) = serde_json::to_value(rec) else {
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_PIPELINE_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(paper_task_record_key(rec.owner_user_id, &rec.task_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(rec.owner_user_id));
+    payload.insert("value".to_owned(), value);
+    let cmd_id = format!(
+        "paper-task:{}:{}:{}",
+        rec.owner_user_id,
+        rec.task_id,
+        now_millis()
+    );
+    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
+}
+
+pub(super) async fn load_paper_task_record(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    task_id: &str,
+) -> Option<PaperTaskRecord> {
+    if task_id.is_empty() {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_PIPELINE_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(paper_task_record_key(owner_id, task_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let row = routes.query("record.get", payload).await.ok()?;
+    let value = row.get("value")?.clone();
+    if value.is_null() {
+        return None;
+    }
+    let rec: PaperTaskRecord = serde_json::from_value(value).ok()?;
+    rec.is_owned_by(owner_id, tenant).then_some(rec)
+}
+
+pub(super) async fn list_owner_paper_tasks(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+) -> Vec<PaperTaskRecord> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_PIPELINE_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert("prefix".to_owned(), Value::String(format!("{owner_id}:")));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert("limit".to_owned(), Value::from(1000));
+    let Ok(resp) = routes.query("record.list", payload).await else {
+        return Vec::new();
+    };
+    resp.as_array()
+        .or_else(|| resp.get("items").and_then(Value::as_array))
+        .or_else(|| resp.get("records").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let value = item.get("value").unwrap_or(item).clone();
+            serde_json::from_value::<PaperTaskRecord>(value).ok()
         })
-        .max_by(|a, b| a.updated_at.total_cmp(&b.updated_at))
-        .map(PaperTaskRecord::to_json)
+        .filter(|rec| rec.is_owned_by(owner_id, tenant))
+        .collect()
 }
 
-pub(crate) fn lookup_paper_report_task(
+pub(crate) async fn get_paper_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    task_id: &str,
+) -> Option<Value> {
+    load_paper_task_record(routes, owner_id, tenant, task_id)
+        .await
+        .map(|rec| rec.to_json())
+}
+
+pub(crate) async fn lookup_paper_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    kind: &str,
+    paper_hash: &str,
+) -> Option<Value> {
+    list_owner_paper_tasks(routes, owner_id, tenant)
+        .await
+        .into_iter()
+        .filter(|r| r.kind == kind && (paper_hash.is_empty() || r.paper_hash == paper_hash))
+        .max_by(|a, b| a.updated_at.total_cmp(&b.updated_at))
+        .map(|rec| rec.to_json())
+}
+
+pub(crate) async fn lookup_paper_report_task(
+    routes: &NativeRoutes,
     owner_id: i64,
     tenant: &str,
     paper_hash: &str,
     language: &str,
     live_only: bool,
 ) -> Option<Value> {
-    let tasks = task_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let task = tasks
-        .values()
+    let task = list_owner_paper_tasks(routes, owner_id, tenant)
+        .await
+        .into_iter()
         .filter(|task| {
-            task.is_owned_by(owner_id, tenant)
-                && task.kind == "report"
+            task.kind == "report"
                 && task.paper_hash == paper_hash
                 && task.report_language.as_deref() == Some(language)
         })
@@ -179,43 +305,39 @@ pub(crate) fn lookup_paper_report_task(
                 .total_cmp(&right.created_at)
                 .then_with(|| left.task_id.cmp(&right.task_id))
         })?;
-    if live_only && !task.is_live() {
+    let worker_live = task.is_live() && has_live_signal(owner_id, &task.task_id);
+    if live_only && !worker_live {
         return None;
     }
     Some(json!({"task_id":task.task_id,"status":task.status,"paper_hash":task.paper_hash}))
 }
 
-pub(crate) fn abort_paper_task(owner_id: i64, task_id: &str) -> bool {
-    let mut guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(rec) = guard.get_mut(task_id) {
-        if rec.owner_user_id == owner_id && rec.podcast_scope.is_none() {
-            rec.aborted = true;
-            rec.status = "aborted".to_owned();
-            rec.updated_at = now_seconds();
-            return true;
-        }
+pub(crate) async fn abort_paper_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    task_id: &str,
+) -> bool {
+    let Some(mut rec) = load_paper_task_record(routes, owner_id, tenant, task_id).await else {
+        return false;
+    };
+    if rec.podcast_scope.is_some() {
+        return false;
     }
-    false
-}
-
-fn register_task(rec: PaperTaskRecord) {
-    let mut guard = task_registry().lock().unwrap_or_else(|e| e.into_inner());
-    insert_paper_task(&mut guard, rec);
-}
-
-fn insert_paper_task(guard: &mut HashMap<String, PaperTaskRecord>, rec: PaperTaskRecord) {
-    if guard.len() > 512 {
-        let mut keys: Vec<(String, f64)> = guard
-            .iter()
-            .filter(|(_, task)| task.podcast_scope.is_none() || !task.is_live())
-            .map(|(k, v)| (k.clone(), v.updated_at))
-            .collect();
-        keys.sort_by(|a, b| a.1.total_cmp(&b.1));
-        for (k, _) in keys.into_iter().take(128) {
-            guard.remove(&k);
-        }
+    if let Some(signal) = active_paper_signals()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(owner_id, task_id.to_owned()))
+        .cloned()
+    {
+        signal.requested.send_replace(true);
     }
-    guard.insert(rec.task_id.clone(), rec);
+    rec.aborted = true;
+    rec.status = "aborted".to_owned();
+    rec.stage = "aborted".to_owned();
+    rec.updated_at = now_seconds();
+    persist_paper_task(routes, &rec).await;
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,43 +356,39 @@ impl CancellablePaperKind {
 }
 
 pub(crate) async fn stop_paper_task(
+    routes: &NativeRoutes,
     owner_id: i64,
     tenant: &str,
     task_id: &str,
     kind: CancellablePaperKind,
 ) -> PaperTaskStop {
-    let mut exited = {
-        let tasks = task_registry()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(task) = tasks
-            .get(task_id)
-            .filter(|task| kind.matches(task) && task.is_owned_by(owner_id, tenant))
-        else {
-            return PaperTaskStop::NotFound;
-        };
-        if task.status == "aborted" {
-            return PaperTaskStop::Confirmed;
-        }
-        if !task.is_live() || (kind == CancellablePaperKind::Podcast && task.stage == "publishing")
-        {
-            return PaperTaskStop::Terminal;
-        }
-        let Some(signal) = &task.stop_signal else {
-            return PaperTaskStop::Unavailable;
-        };
-        signal.requested.send_replace(true);
-        signal.exited.clone()
+    let Some(task) = load_paper_task_record(routes, owner_id, tenant, task_id).await else {
+        return PaperTaskStop::NotFound;
     };
-
+    if !kind.matches(&task) {
+        return PaperTaskStop::NotFound;
+    }
+    if task.status == "aborted" {
+        return PaperTaskStop::Confirmed;
+    }
+    if !task.is_live() || (kind == CancellablePaperKind::Podcast && task.stage == "publishing") {
+        return PaperTaskStop::Terminal;
+    }
+    let signal = active_paper_signals()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(owner_id, task_id.to_owned()))
+        .cloned();
+    let Some(signal) = signal else {
+        return PaperTaskStop::Unavailable;
+    };
+    signal.requested.send_replace(true);
+    let mut exited = signal.exited;
     if exited.wait_for(|exited| *exited).await.is_err() {
         return PaperTaskStop::Unavailable;
     }
-    let tasks = task_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if tasks
-        .get(task_id)
+    if load_paper_task_record(routes, owner_id, tenant, task_id)
+        .await
         .is_some_and(|task| task.aborted && task.status == "aborted")
     {
         PaperTaskStop::Confirmed
@@ -279,48 +397,118 @@ pub(crate) async fn stop_paper_task(
     }
 }
 
-fn finish_paper_task(task_id: &str, outcome: Result<Option<Value>, String>) -> Option<Value> {
-    let mut tasks = task_registry()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let task = tasks.get_mut(task_id)?;
+pub(super) async fn finish_paper_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+    task_id: &str,
+    stop_requested: bool,
+    outcome: Result<Option<Value>, String>,
+) -> Option<Value> {
+    let mut task = load_paper_task_record(routes, owner_id, tenant, task_id).await?;
     if task.aborted {
         return None;
     }
-    let stop_requested = task
-        .stop_signal
-        .as_ref()
-        .is_some_and(|signal| *signal.requested.borrow());
     let outcome = if stop_requested {
         outcome.map(|_| None)
     } else {
         outcome
     };
     task.updated_at = now_seconds();
-    match outcome {
+    let event = match outcome {
         Ok(None) => {
             task.aborted = true;
             task.status = "aborted".to_owned();
             task.stage = "aborted".to_owned();
-            Some(json!({"type":"aborted","status":"aborted"}))
+            json!({"type":"aborted","status":"aborted"})
         }
         Ok(Some(result)) => {
             task.status = "done".to_owned();
             task.progress = 1.0;
             task.stage = "done".to_owned();
             task.result = result.clone();
-            Some(json!({"type":"done","status":"done","progress":1.0,"result":result}))
+            persist_domain_artifact(routes, &task, &result).await;
+            json!({"type":"done","status":"done","progress":1.0,"result":result})
         }
         Err(error) => {
             task.status = "error".to_owned();
             task.stage = "error".to_owned();
             task.error = Some(error.clone());
-            Some(json!({"type":"error","status":"error","error":error}))
+            json!({"type":"error","status":"error","error":error})
         }
+    };
+    persist_paper_task(routes, &task).await;
+    if let Some(conv_id) = &task.conversation_id {
+        routes.notify_conv_changed(owner_id, conv_id, None, false);
+    }
+    Some(event)
+}
+
+async fn persist_domain_artifact(routes: &NativeRoutes, task: &PaperTaskRecord, result: &Value) {
+    if task.paper_hash.is_empty() {
+        return;
+    }
+    let content = result.get("content").and_then(Value::as_str).unwrap_or("");
+    if content.is_empty() {
+        return;
+    }
+    let model = result
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match task.kind.as_str() {
+        "report" => {
+            let lang = task.report_language.as_deref().unwrap_or("zh");
+            let mut payload = Map::new();
+            payload.insert("user_id".to_owned(), Value::from(task.owner_user_id));
+            payload.insert(
+                "paper_hash".to_owned(),
+                Value::String(task.paper_hash.clone()),
+            );
+            payload.insert("lang".to_owned(), Value::String(lang.to_owned()));
+            payload.insert("report".to_owned(), Value::String(content.to_owned()));
+            payload.insert("model".to_owned(), Value::String(model.to_owned()));
+            payload.insert(
+                "meta".to_owned(),
+                json!({ "task_id": task.task_id, "conversation_id": task.conversation_id }),
+            );
+            payload.insert("created_at".to_owned(), json!(task.created_at as i64));
+            let _ = routes
+                .command(
+                    "paper.report.upsert",
+                    payload,
+                    Some(format!("paper-report-upsert:{}", task.task_id)),
+                )
+                .await;
+        }
+        "translate" => {
+            let lang = result
+                .get("target_lang")
+                .and_then(Value::as_str)
+                .unwrap_or("zh");
+            let mut payload = Map::new();
+            payload.insert("user_id".to_owned(), Value::from(task.owner_user_id));
+            payload.insert(
+                "paper_hash".to_owned(),
+                Value::String(task.paper_hash.clone()),
+            );
+            payload.insert("lang".to_owned(), Value::String(lang.to_owned()));
+            payload.insert("translated".to_owned(), Value::String(content.to_owned()));
+            payload.insert("model".to_owned(), Value::String(model.to_owned()));
+            payload.insert("created_at".to_owned(), json!(task.created_at as i64));
+            let _ = routes
+                .command(
+                    "paper.translation.upsert",
+                    payload,
+                    Some(format!("paper-translation-upsert:{}", task.task_id)),
+                )
+                .await;
+        }
+        _ => {}
     }
 }
 
-fn push_paper_event(
+pub(super) fn push_paper_event(
     hub: Option<&Arc<crate::push::hub::PushHub>>,
     owner_id: i64,
     channel: &str,
@@ -763,17 +951,58 @@ async fn ingest_pdf_bytes_into_library(
     Ok(out)
 }
 
+pub(super) async fn execute_paper_headless_text(
+    execution: Option<&SharedTaskExecutionPort>,
+    owner_id: i64,
+    tenant: &str,
+    lineage: &str,
+    target: &crate::routes::http_client::ResolvedProviderTarget,
+    system_prompt: Option<&str>,
+    messages: Vec<Value>,
+    temperature: Option<f64>,
+    max_output_tokens: Option<u64>,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<(String, String)>, String> {
+    let Some(port) = execution else {
+        return Err("Headless execution host is unavailable".to_owned());
+    };
+    let req = HeadlessTextRequest {
+        tenant_id: tenant.to_owned(),
+        lineage: lineage.to_owned(),
+        target: HeadlessTextTarget {
+            model_id: target.model_id.clone(),
+            wire_model: target.wire_model.clone(),
+            provider_id: target.provider_id.clone(),
+            base_url: target.base_url.clone(),
+            protocol: target.protocol.clone(),
+            api_key: target.api_key.clone(),
+            extra_headers: target.extra_headers.clone(),
+        },
+        system_prompt: system_prompt.map(str::to_owned),
+        messages,
+        temperature,
+        max_output_tokens,
+        cancel: stop,
+    };
+    match port.execute_headless_text(owner_id, req).await {
+        Ok(Some(resp)) => Ok(Some((resp.text, resp.model))),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err.detail),
+    }
+}
+
 async fn run_paper_llm_text(
     routes: &NativeRoutes,
     owner_id: i64,
     tenant: &str,
+    kind: &str,
     model: Option<&str>,
     system_prompt: &str,
     user_prompt: &str,
-    mut stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Option<(String, String)>, String> {
     let resolve = resolve_owner_provider_target(routes, owner_id, tenant, model, None, "chat");
-    let target = if let Some(signal) = stop.as_deref_mut() {
+    let target = if let Some(signal) = stop.as_mut() {
         tokio::select! {
             biased;
             _ = signal.wait_for(|requested| *requested) => return Ok(None),
@@ -782,73 +1011,30 @@ async fn run_paper_llm_text(
     } else {
         resolve.await?
     };
-    let messages = vec![json!({"role": "user", "content": user_prompt})];
-    let (url, hdrs, req_body) = build_upstream_chat_request(
+    execute_paper_headless_text(
+        routes.task_execution(),
+        owner_id,
+        tenant,
+        &format!("paper_{kind}"),
         &target,
-        &messages,
         Some(system_prompt),
-        false,
+        vec![json!({"role": "user", "content": user_prompt})],
         None,
-        Some(4096),
         None,
-    );
-    let content =
-        request_paper_chat_text(&target, url, hdrs, req_body, stop, 120, 8 * 1024 * 1024).await?;
-    Ok(content.map(|text| (text, target.model_id)))
+        stop,
+    )
+    .await
 }
 
-async fn request_paper_chat_text(
-    target: &crate::routes::http_client::ResolvedProviderTarget,
-    url: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
-    timeout_seconds: u64,
-    response_limit: usize,
-) -> Result<Option<String>, String> {
-    let response = match stop {
-        Some(signal) => {
-            post_bytes_until_stopped(
-                &url,
-                &headers,
-                body,
-                timeout_seconds,
-                response_limit,
-                signal,
-            )
-            .await
-        }
-        None => request_bytes(
-            "POST",
-            &url,
-            &headers,
-            Some(body),
-            timeout_seconds,
-            false,
-            response_limit,
-        )
-        .await
-        .map(Some),
-    }
-    .map_err(|error| error.detail)?;
-    let Some(resp) = response else {
-        return Ok(None);
-    };
-    if !(200..300).contains(&resp.status) {
-        return Err(format!("Upstream provider HTTP {}", resp.status));
-    }
-    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-    let (content, _, _) = extract_completion_parts(&target.protocol, &parsed);
-    Ok(Some(content))
-}
-
-fn spawn_paper_background_task(
+#[allow(clippy::too_many_arguments)]
+async fn spawn_paper_background_task(
     routes: &NativeRoutes,
     owner_id: i64,
     tenant: String,
     kind: &'static str,
     push_channel: &'static str,
     paper_hash: String,
+    conversation_id: Option<String>,
     model: Option<String>,
     system_prompt: &'static str,
     user_prompt: String,
@@ -860,18 +1046,12 @@ fn spawn_paper_background_task(
         random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let now = now_seconds();
-    let (stop, mut cancellation, finished) = if kind == "report" {
-        let (requested, cancellation) = tokio::sync::watch::channel(false);
-        let (finished, exited) = tokio::sync::watch::channel(false);
-        (
-            Some(PaperTaskStopSignal { requested, exited }),
-            Some(cancellation),
-            Some(finished),
-        )
-    } else {
-        (None, None, None)
-    };
-    register_task(PaperTaskRecord {
+    let (requested, cancellation) = tokio::sync::watch::channel(false);
+    let (finished, exited) = tokio::sync::watch::channel(false);
+    let stop_signal = PaperTaskStopSignal { requested, exited };
+    register_live_signal(owner_id, &task_id, stop_signal.clone());
+
+    let record = PaperTaskRecord {
         task_id: task_id.clone(),
         kind: kind.to_owned(),
         owner_user_id: owner_id,
@@ -880,8 +1060,8 @@ fn spawn_paper_background_task(
             .as_str()
             .filter(|_| kind == "report")
             .map(str::to_owned),
-        stop_signal: stop.clone(),
         podcast_scope: None,
+        conversation_id: conversation_id.clone(),
         paper_hash: paper_hash.clone(),
         status: "running".to_owned(),
         progress: 0.05,
@@ -891,12 +1071,14 @@ fn spawn_paper_background_task(
         aborted: false,
         created_at: now,
         updated_at: now,
-    });
+    };
+    persist_paper_task(routes, &record).await;
 
     let store = routes.store_arc();
-    let config_dir = routes.config_dir();
     let data_dir = routes.data_dir();
     let hub = routes.push_hub().cloned();
+    let execution = routes.task_execution().cloned();
+    let conv_notify = routes.clone_for_background(store, data_dir, execution);
     let tid = task_id.clone();
 
     crate::spawn_task(async move {
@@ -907,17 +1089,15 @@ fn spawn_paper_background_task(
             &tid,
             json!({"type": "progress", "stage": "running", "progress": 0.25}),
         );
-        // Resolve provider using a lightweight NativeRoutes backed by the same store/dirs.
-        let bg_routes = NativeRoutes::with_store(store).with_data_dir(data_dir);
-        let _ = config_dir;
         let outcome = run_paper_llm_text(
-            &bg_routes,
+            &conv_notify,
             owner_id,
             &tenant,
+            kind,
             model.as_deref(),
             system_prompt,
             &user_prompt,
-            cancellation.as_mut(),
+            Some(cancellation.clone()),
         )
         .await
         .map(|response| {
@@ -930,12 +1110,19 @@ fn spawn_paper_background_task(
                 Value::Object(report)
             })
         });
-        let event = finish_paper_task(&tid, outcome);
-        // Retain the signal's sender even if the registry evicts this task.
-        drop(stop);
-        if let Some(finished) = finished {
-            finished.send_replace(true);
-        }
+        let stop_requested = *stop_signal.requested.borrow();
+        let event = finish_paper_task(
+            &conv_notify,
+            owner_id,
+            &tenant,
+            &tid,
+            stop_requested,
+            outcome,
+        )
+        .await;
+        remove_live_signal(owner_id, &tid);
+        drop(stop_signal);
+        finished.send_replace(true);
         if let Some(event) = event {
             push_paper_event(hub.as_ref(), owner_id, push_channel, &tid, event);
         }
@@ -1007,6 +1194,13 @@ pub(crate) async fn start_paper_translate_task(
         .unwrap_or("zh")
         .to_owned();
     let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+    let conversation_id = obj
+        .get("conversation_id")
+        .or_else(|| obj.get("conversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let task_id = spawn_paper_background_task(
         routes,
         owner_id,
@@ -1014,14 +1208,13 @@ pub(crate) async fn start_paper_translate_task(
         "translate",
         "paper_translate",
         paper_hash,
+        conversation_id,
         model,
         "Translate the academic paper accurately into the requested language.",
-        format!(
-            "Target language: {lang}\n\n{}",
-            text.chars().take(12_000).collect::<String>()
-        ),
+        format!("Target language: {lang}\n\n{text}"),
         json!({"target_lang": lang}),
-    );
+    )
+    .await;
     v4_json_response(
         method,
         StatusCode::OK,
@@ -1072,6 +1265,13 @@ pub(crate) async fn start_paper_report_task(
         .unwrap_or("zh")
         .to_owned();
     let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+    let conversation_id = obj
+        .get("conversation_id")
+        .or_else(|| obj.get("conversationId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let task_id = spawn_paper_background_task(
         routes,
         owner_id,
@@ -1079,14 +1279,13 @@ pub(crate) async fn start_paper_report_task(
         "report",
         "paper_report",
         paper_hash,
+        conversation_id,
         model,
         "Produce a thorough structured academic reading report in Markdown.",
-        format!(
-            "Language: {lang}\n\nPaper:\n{}",
-            text.chars().take(12_000).collect::<String>()
-        ),
+        format!("Language: {lang}\n\nPaper:\n{text}"),
         json!({"lang": lang}),
-    );
+    )
+    .await;
     v4_json_response(
         method,
         StatusCode::OK,
@@ -1835,26 +2034,38 @@ pub(crate) async fn handle(
                 .and_then(Value::as_str)
                 .unwrap_or("zh")
                 .to_owned();
-            let text_excerpt = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .chars()
-                .take(8000)
-                .collect::<String>();
+            let raw_text = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            let text_body = if raw_text.is_empty() && !paper_hash.is_empty() {
+                load_library_paper_text(routes, owner_id, &paper_hash).await
+            } else {
+                raw_text.to_owned()
+            };
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+            let conversation_id = obj
+                .get("conversation_id")
+                .or_else(|| obj.get("conversationId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
                 owner_id,
                 tenant_id_str(Some(ctx)),
                 "translate",
                 "paper_translate",
-                if paper_hash.is_empty() { filename.clone() } else { paper_hash.clone() },
+                if paper_hash.is_empty() {
+                    filename.clone()
+                } else {
+                    paper_hash.clone()
+                },
+                conversation_id,
                 model,
                 "You are an expert academic paper translator. Preserve formulas and citations.",
-                format!("Translate the following academic paper content into {target_lang}:\n\n{text_excerpt}"),
+                format!("Translate the following academic paper content into {target_lang}:\n\n{text_body}"),
                 json!({"target_lang": target_lang, "filename": filename, "mode": "pdf"}),
-            );
+            )
+            .await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -1942,8 +2153,20 @@ pub(crate) async fn handle(
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let context = obj.get("text").and_then(Value::as_str).unwrap_or("");
+            let raw_context = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            let context = if raw_context.is_empty() && !paper_hash.is_empty() {
+                load_library_paper_text(routes, owner_id, &paper_hash).await
+            } else {
+                raw_context.to_owned()
+            };
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+            let conversation_id = obj
+                .get("conversation_id")
+                .or_else(|| obj.get("conversationId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
                 owner_id,
@@ -1951,14 +2174,13 @@ pub(crate) async fn handle(
                 "qa",
                 "paper_qa",
                 paper_hash,
+                conversation_id,
                 model,
                 "Answer questions strictly grounded in the provided academic paper.",
-                format!(
-                    "Question: {question}\n\nPaper context:\n{}",
-                    context.chars().take(12_000).collect::<String>()
-                ),
+                format!("Question: {question}\n\nPaper context:\n{context}"),
                 json!({"question": question}),
-            );
+            )
+            .await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2000,6 +2222,13 @@ pub(crate) async fn handle(
                 .trim()
                 .to_owned();
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+            let conversation_id = obj
+                .get("conversation_id")
+                .or_else(|| obj.get("conversationId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
                 owner_id,
@@ -2007,11 +2236,13 @@ pub(crate) async fn handle(
                 "deepen",
                 "paper_deepen",
                 paper_hash,
+                conversation_id,
                 model,
                 "Provide a deep technical explanation and derivation of the selected passage.",
-                selection.chars().take(8000).collect(),
+                selection.to_owned(),
                 json!({"selection": selection}),
-            );
+            )
+            .await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2040,8 +2271,8 @@ pub(crate) async fn handle(
                 .unwrap_or("")
                 .trim()
                 .to_owned();
-            let text = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if paper_hash.is_empty() && text.is_empty() {
+            let raw_text = obj.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if paper_hash.is_empty() && raw_text.is_empty() {
                 return Some(v4_bad_request(
                     method,
                     "paper_hash or text is required",
@@ -2049,12 +2280,24 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
+            let text = if raw_text.is_empty() && !paper_hash.is_empty() {
+                load_library_paper_text(routes, owner_id, &paper_hash).await
+            } else {
+                raw_text.to_owned()
+            };
             let lang = obj
                 .get("lang")
                 .and_then(Value::as_str)
                 .unwrap_or("zh")
                 .to_owned();
             let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+            let conversation_id = obj
+                .get("conversation_id")
+                .or_else(|| obj.get("conversationId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let task_id = spawn_paper_background_task(
                 routes,
                 owner_id,
@@ -2062,14 +2305,13 @@ pub(crate) async fn handle(
                 "video",
                 "paper_video",
                 paper_hash,
+                conversation_id,
                 model,
                 "Create a scene-by-scene explainer video script and narration storyboard for the paper.",
-                format!(
-                    "Language: {lang}\n\nPaper:\n{}",
-                    text.chars().take(12_000).collect::<String>()
-                ),
+                format!("Language: {lang}\n\nPaper:\n{text}"),
                 json!({"lang": lang}),
-            );
+            )
+            .await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2113,6 +2355,13 @@ pub(crate) async fn handle(
             }
             if path == "/api/v4/paper/recommend/start" {
                 let model = obj.get("model").and_then(Value::as_str).map(str::to_owned);
+                let conversation_id = obj
+                    .get("conversation_id")
+                    .or_else(|| obj.get("conversationId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let task_id = spawn_paper_background_task(
                     routes,
                     owner_id,
@@ -2120,11 +2369,13 @@ pub(crate) async fn handle(
                     "recommend",
                     "paper_recommend",
                     paper_hash,
+                    conversation_id,
                     model,
                     "Recommend related academic papers with concise rationale for each.",
                     format!("Find closely related papers for: {title}"),
                     json!({"query": title}),
-                );
+                )
+                .await;
                 return Some(v4_json_response(
                     method,
                     StatusCode::OK,

@@ -6,7 +6,7 @@ import '../styles/application/38-devices.css';
  */
 import { t } from '../i18n';
 import { toast } from '../ui';
-import { prefillWorkUnitComposer } from '../conversation/ui/work-unit/composer';
+import { attachPendingComposerIntent } from '../conversation/application/turn-intent';
 import { featureRegistry } from '../feature-registry';
 import { invokeFeatureEntry, type FeatureCallable } from '../runtime-bridge';
 import {
@@ -19,7 +19,6 @@ import { openRemoteAccess } from './devices/remote_access';
 import { openResourceChange, prepareResourceChange } from './devices/resource_change';
 import { openDeviceDrawer } from './devices/drawer';
 import { openAddDeviceWizard } from './devices/wizard';
-import { resourceChatPrompt } from './devices/resource_catalog';
 import { closeDevicesOverlay, openDevicesOverlay, openBrowserAccessSettings } from './devices/navigation';
 import { ensureRelay } from './devices/relay';
 import { getDevicesStore } from './devices/shell';
@@ -149,10 +148,16 @@ export function _mountDevicesPage(): void {
         },
         allocationId => {
           goToWorkspace('chat');
-          const prompt = allocationId
-            ? t('devicesPage.colab.chatUse', { id: allocationId })
-            : t('devicesPage.colab.chatUseAuto');
-          prefillWorkUnitComposer(document, prompt, () => {});
+          attachPendingComposerIntent(
+            {
+              intent: 'devices.colab.use',
+              ...(allocationId ? { params: { allocationId } } : {}),
+              displayLabel: allocationId
+                ? `Colab · ${allocationId}`
+                : 'Google Colab',
+            },
+            { doc: document },
+          );
         },
       );
     } else if (sub === 'gdrive' && (rest.length === 0 || (rest.length === 1 && rest[0] === 'authorization-failed'))) {
@@ -165,7 +170,13 @@ export function _mountDevicesPage(): void {
         },
         () => {
           goToWorkspace('chat');
-          prefillWorkUnitComposer(document, t('devicesPage.gdrive.chatUse'), () => {});
+          attachPendingComposerIntent(
+            {
+              intent: 'devices.gdrive.use',
+              displayLabel: 'Google Drive',
+            },
+            { doc: document },
+          );
         },
       );
     } else if (sub === 'remote' && rest.length === 0) {
@@ -191,7 +202,14 @@ export function _mountDevicesPage(): void {
         closed();
       }, allocationId => {
         goToWorkspace('chat');
-        prefillWorkUnitComposer(document, t('devicesPage.colab.chatUse', { id: allocationId }), () => {});
+        attachPendingComposerIntent(
+          {
+            intent: 'devices.colab.use',
+            ...(allocationId ? { params: { allocationId } } : {}),
+            displayLabel: allocationId ? `Colab · ${allocationId}` : 'Google Colab',
+          },
+          { doc: document },
+        );
       }, initialReview, resumeAfterApply ? { returnToPreflight: true } : undefined);
     } else {
       entry.close = openDeviceDrawer(store, safeDecodeURIComponent([sub, ...rest].join('/')),
@@ -209,7 +227,22 @@ export function _mountDevicesPage(): void {
     backToChat: () => goToWorkspace('chat'),
     askResources: resource => {
       goToWorkspace('chat');
-      prefillWorkUnitComposer(document, resourceChatPrompt(resource), () => {});
+      const resId = resource?.id || resource?.address || '';
+      const resName = resource?.name || resId || t('devicesPage.resources.inventory');
+      const resourceKind = resource?.registration?.kind;
+      attachPendingComposerIntent(
+        {
+          intent: 'devices.resource.use',
+          params: {
+            resourceId: resId,
+            ...(resourceKind ? { resourceKind } : {}),
+            name: resName,
+            ...(resource?.customPrompt ? { instruction: resource.customPrompt } : {}),
+          },
+          displayLabel: `${t('devicesPage.resources.inventory')}: ${resName}`,
+        },
+        { doc: document },
+      );
     },
     openColab: () => openChild('devices/colab', 'colab'),
     openGdrive: () => openChild('devices/gdrive', 'gdrive'),

@@ -71,7 +71,6 @@ test('real source inventory has no undocumented deferred HTTP calls', () => {
     'frontend/src/features/paper/media-artifact.ts|value',
     'frontend/src/features/devices/relay.ts|route',
     'frontend/src/runtime/sections/_prelude.js|url',
-    'frontend/src/runtime/sections/image-gen.js|data.image_url',
     'frontend/src/runtime/sections/knowledge.js|value',
     'frontend/src/runtime/sections/main/conversation_turn_store.js|value',
     'frontend/src/runtime/sections/main/conversation_turn_store.js|url',

@@ -117,6 +117,20 @@
                 },
                 "commandId": "s",
                 "fromConv": "s",
+                "injectionPayload": {
+                  "agentId": "s",
+                  "elapsed": "s",
+                  "error": "s",
+                  "kind": "swarm_update",
+                  "outputFile": "s",
+                  "pending": 1,
+                  "preview": "s",
+                  "previewTruncated": true,
+                  "role": "s",
+                  "running": 1,
+                  "status": "s",
+                  "tokens": "s"
+                },
                 "queueId": "s",
                 "text": "s",
                 "textTruncated": true
@@ -216,6 +230,20 @@
                 },
                 "commandId": "s",
                 "fromConv": "s",
+                "injectionPayload": {
+                  "agentId": "s",
+                  "elapsed": "s",
+                  "error": "s",
+                  "kind": "swarm_update",
+                  "outputFile": "s",
+                  "pending": 1,
+                  "preview": "s",
+                  "previewTruncated": true,
+                  "role": "s",
+                  "running": 1,
+                  "status": "s",
+                  "tokens": "s"
+                },
                 "queueId": "s",
                 "text": "s",
                 "textTruncated": true
@@ -294,6 +322,20 @@
                 },
                 "commandId": "s",
                 "fromConv": "s",
+                "injectionPayload": {
+                  "agentId": "s",
+                  "elapsed": "s",
+                  "error": "s",
+                  "kind": "swarm_update",
+                  "outputFile": "s",
+                  "pending": 1,
+                  "preview": "s",
+                  "previewTruncated": true,
+                  "role": "s",
+                  "running": 1,
+                  "status": "s",
+                  "tokens": "s"
+                },
                 "queueId": "s",
                 "text": "s",
                 "textTruncated": true
@@ -392,6 +434,20 @@
                 },
                 "commandId": "s",
                 "fromConv": "s",
+                "injectionPayload": {
+                  "agentId": "s",
+                  "elapsed": "s",
+                  "error": "s",
+                  "kind": "swarm_update",
+                  "outputFile": "s",
+                  "pending": 1,
+                  "preview": "s",
+                  "previewTruncated": true,
+                  "role": "s",
+                  "running": 1,
+                  "status": "s",
+                  "tokens": "s"
+                },
                 "queueId": "s",
                 "text": "s",
                 "textTruncated": true
@@ -525,6 +581,12 @@
         "contextSnapshot": {
           "blockId": "s",
           "snapshot": {}
+        },
+        "controlOutcome": {
+          "displayContent": "s",
+          "endTurnReason": "s",
+          "idleWait": true,
+          "silent": true
         },
         "convRefs": [
           {
@@ -1027,6 +1089,7 @@
               "toolCallId": "s",
               "turnId": "s"
             },
+            "_swarmSnapshot": {},
             "agentId": "s",
             "assistantContent": "s",
             "attemptId": "s",
@@ -1039,6 +1102,17 @@
             ],
             "deadlineRemainingMs": 1.5,
             "deadlineTs": 1.5,
+            "editOutcomes": [
+              {
+                "body": "s",
+                "index": 1,
+                "kind": "s",
+                "message": "s",
+                "ok": true,
+                "operation": "s",
+                "path": "s"
+              }
+            ],
             "execElapsedMs": 1.5,
             "execStartTs": 1.5,
             "execTimingAtMs": 1.5,
@@ -1195,6 +1269,11 @@
           "statusMessage": "s",
           "taskId": "s"
         },
+        "turnIntent": {
+          "displayLabel": "s",
+          "intent": "cinema.starter",
+          "params": {}
+        },
         "usage": {},
         "usageComplete": true,
         "usageRecovery": {
@@ -1227,7 +1306,14 @@
             "width": 1
           }
         ],
-        "waitingOn": {}
+        "waitingOn": {},
+        "wakeEvent": {
+          "kind": "worker_settlement",
+          "labelFallback": "s",
+          "labelKey": "s",
+          "summary": "s",
+          "tone": "success"
+        }
       },
       "projectionRevision": 1,
       "runId": "s",

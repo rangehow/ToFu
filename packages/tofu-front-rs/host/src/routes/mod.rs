@@ -65,6 +65,7 @@ mod knowledge_reindex;
 mod knowledge_source;
 pub mod licensing;
 mod lifecycle_restart;
+#[allow(dead_code)]
 pub mod llm_live;
 pub mod local_serve;
 pub mod logs;
@@ -881,6 +882,30 @@ impl NativeRoutes {
 
     pub(crate) fn task_execution(&self) -> Option<&execution::SharedTaskExecutionPort> {
         self.task_execution.as_ref()
+    }
+
+    /// Construct a lightweight detached `NativeRoutes` sharing the store,
+    /// directories, push hub, wake broker, and `TaskExecutionPort` for spawned
+    /// background tasks.
+    pub(crate) fn clone_for_background(
+        &self,
+        store: Arc<dyn ApiStoragePort>,
+        data_dir: PathBuf,
+        execution: Option<execution::SharedTaskExecutionPort>,
+    ) -> Arc<Self> {
+        let mut bg = Self::with_store(store)
+            .with_data_dir(data_dir)
+            .with_uploads_dir(self.uploads_dir());
+        if let Some(hub) = self.push_hub.clone() {
+            bg = bg.with_push_hub(hub);
+        }
+        if let Some(broker) = self.wake_broker.clone() {
+            bg = bg.with_wake_broker(broker);
+        }
+        if let Some(port) = execution {
+            bg = bg.with_task_execution(port);
+        }
+        bg
     }
 
     /// Attach the engine's live-attempt source for `GET /health/quiescence`.

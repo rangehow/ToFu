@@ -19,13 +19,12 @@
 
 use crate::auth::AuthContext;
 use crate::push::hub::PushHub;
+use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget};
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, validate_public_fetch_url_async,
 };
+use crate::routes::llm_live::generate_image_for_owner;
 use crate::routes::llm_live::task_journal::TaskJournal;
-use crate::routes::llm_live::{
-    build_upstream_chat_request, extract_completion_parts, generate_image_for_owner,
-};
 use crate::routes::paper_pipeline::{start_paper_report_task, start_paper_translate_task};
 use crate::routes::{
     is_strict_int, json_bytes_response, now_millis, parse_json_body, percent_decode_segment,
@@ -35,6 +34,7 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -44,6 +44,7 @@ use tofu_search_native::fusion::SearchCandidate;
 use tofu_search_native::host_search::{saved_fetch_skip_domains, strict_saved_skip_domains};
 use tofu_search_native::http_fetch::{RuntimeConfig, SearchRequest, SearchRuntime};
 use tofu_search_native::json_lite;
+use tofu_storage_client::contract::TRANSLATE_TASK_NAMESPACE;
 
 const SYNC_TRANSLATE_MAX_CHARS: usize = 8000;
 const TRANSLATE_CHUNK_MAX_CHARS: usize = 6000;
@@ -609,13 +610,14 @@ fn translation_system_prompt(source_lang: &str, target_lang: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TranslationUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
 }
 
 impl TranslationUsage {
+    #[cfg(test)]
     fn from_value(usage: &Value) -> Self {
         let prompt_tokens = usage
             .get("prompt_tokens")
@@ -728,51 +730,51 @@ async fn translate_chunk(
                 .await
                 .map_err(TranslateError::NoSlot)?,
         };
+    let Some(port) = routes.task_execution() else {
+        return Err(TranslateError::NoSlot(
+            "Headless execution host is unavailable".to_owned(),
+        ));
+    };
     let sys_prompt = translation_system_prompt(source_lang, target_lang);
-    let messages = vec![json!({ "role": "user", "content": chunk })];
-    let (url, hdrs, req_body) = build_upstream_chat_request(
-        &target,
-        &messages,
-        Some(&sys_prompt),
-        false,
-        Some(0.1),
-        Some(4096),
-        None,
-    );
-    let resp = request_bytes(
-        "POST",
-        &url,
-        &hdrs,
-        Some(req_body),
-        120,
-        false,
-        8 * 1024 * 1024,
-    )
-    .await
-    .map_err(|e| {
-        if e.timed_out {
-            TranslateError::Timeout(e.detail)
-        } else {
-            TranslateError::Upstream(e.detail)
-        }
-    })?;
-    if !(200..300).contains(&resp.status) {
-        return Err(TranslateError::Upstream(format!(
-            "Translation provider HTTP {}",
-            resp.status
-        )));
-    }
-    let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
-    let (content, usage, _) = extract_completion_parts(&target.protocol, &parsed);
-    Ok((
-        content.trim().to_owned(),
-        target.model_id,
-        TranslationUsage::from_value(&usage),
-    ))
+    let req = HeadlessTextRequest {
+        tenant_id: tenant.to_owned(),
+        lineage: "translate_chunk".to_owned(),
+        target: HeadlessTextTarget {
+            model_id: target.model_id.clone(),
+            wire_model: target.wire_model.clone(),
+            provider_id: target.provider_id.clone(),
+            base_url: target.base_url.clone(),
+            protocol: target.protocol.clone(),
+            api_key: target.api_key.clone(),
+            extra_headers: target.extra_headers.clone(),
+        },
+        system_prompt: Some(sys_prompt),
+        messages: vec![json!({ "role": "user", "content": chunk })],
+        temperature: Some(0.1),
+        max_output_tokens: Some(4096),
+        cancel: None,
+    };
+    let resp = port
+        .execute_headless_text(owner_id, req)
+        .await
+        .map_err(|e| {
+            if e.status == StatusCode::GATEWAY_TIMEOUT || e.code == "headless_text_dropped" {
+                TranslateError::Timeout(e.detail)
+            } else {
+                TranslateError::Upstream(e.detail)
+            }
+        })?
+        .ok_or_else(|| TranslateError::Upstream("Translation cancelled".to_owned()))?;
+    let usage = TranslationUsage {
+        prompt_tokens: resp.input_tokens.max(0) as u64,
+        completion_tokens: resp.output_tokens.max(0) as u64,
+    };
+    Ok((resp.text.trim().to_owned(), resp.model, usage))
 }
 
-// ── Owner-scoped TranslateTaskRegistry (no live-work eviction caps) ─────
+// ── Owner-scoped Durable TranslateTaskStore (zero volatile RAM registry) ──
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct TranslateTaskRecord {
     task_id: String,
     owner_user_id: i64,
@@ -784,7 +786,6 @@ struct TranslateTaskRecord {
     status_message: String,
     error: Option<String>,
     usage: TranslationUsage,
-    abort_tx: tokio::sync::watch::Sender<bool>,
     updated_at_ms: i64,
 }
 
@@ -826,20 +827,85 @@ impl TranslateTaskRecord {
     }
 }
 
-fn translate_task_registry() -> &'static Mutex<HashMap<String, TranslateTaskRecord>> {
-    static REG: OnceLock<Mutex<HashMap<String, TranslateTaskRecord>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+/// Process-local live abort channels ONLY (removed as soon as a worker finishes).
+/// Durable task state lives in Storage V2 (`translate.task.v1`).
+fn active_translate_aborts(
+) -> &'static Mutex<HashMap<(i64, String), tokio::sync::watch::Sender<bool>>> {
+    static ABORTS: OnceLock<Mutex<HashMap<(i64, String), tokio::sync::watch::Sender<bool>>>> =
+        OnceLock::new();
+    ABORTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn register_translate_task(
+fn translate_task_key(owner_user_id: i64, task_id: &str) -> String {
+    format!("{owner_user_id}:{task_id}")
+}
+
+async fn persist_translate_task(routes: &NativeRoutes, rec: &TranslateTaskRecord) {
+    let Ok(value) = serde_json::to_value(rec) else {
+        return;
+    };
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(TRANSLATE_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(translate_task_key(rec.owner_user_id, &rec.task_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(rec.owner_user_id));
+    payload.insert("value".to_owned(), value);
+    let cmd_id = format!(
+        "translate-task:{}:{}:{}",
+        rec.owner_user_id,
+        rec.task_id,
+        now_millis()
+    );
+    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
+}
+
+async fn load_translate_task_record(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    task_id: &str,
+) -> Option<TranslateTaskRecord> {
+    if task_id.is_empty() {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(TRANSLATE_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(translate_task_key(owner_user_id, task_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_user_id));
+    let row = routes.query("record.get", payload).await.ok()?;
+    let value = row.get("value")?.clone();
+    if value.is_null() {
+        return None;
+    }
+    let rec: TranslateTaskRecord = serde_json::from_value(value).ok()?;
+    rec.is_owned_by(owner_user_id, tenant_id).then_some(rec)
+}
+
+async fn register_translate_task(
+    routes: &NativeRoutes,
     owner_user_id: i64,
     tenant_id: String,
     task_id: String,
 ) -> tokio::sync::watch::Receiver<bool> {
     let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
+    active_translate_aborts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((owner_user_id, task_id.clone()), abort_tx);
     let now = now_millis();
     let rec = TranslateTaskRecord {
-        task_id: task_id.clone(),
+        task_id,
         owner_user_id,
         tenant_id,
         status: "running".to_owned(),
@@ -849,85 +915,94 @@ fn register_translate_task(
         status_message: "Translating…".to_owned(),
         error: None,
         usage: TranslationUsage::default(),
-        abort_tx,
         updated_at_ms: now,
     };
-    let mut guard = translate_task_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.insert(task_id, rec);
+    persist_translate_task(routes, &rec).await;
     abort_rx
 }
 
-fn get_translate_task(owner_user_id: i64, tenant_id: &str, task_id: &str) -> Option<Value> {
-    let guard = translate_task_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(task_id)
-        .filter(|rec| rec.is_owned_by(owner_user_id, tenant_id))
-        .map(TranslateTaskRecord::to_poll_json)
+async fn get_translate_task(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    task_id: &str,
+) -> Option<Value> {
+    load_translate_task_record(routes, owner_user_id, tenant_id, task_id)
+        .await
+        .map(|rec| rec.to_poll_json())
 }
 
-fn poll_translate_batch(owner_user_id: i64, tenant_id: &str, task_ids: &[Value]) -> Vec<Value> {
-    let guard = translate_task_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    task_ids
-        .iter()
-        .map(|tid| {
-            if let Some(id_str) = tid.as_str() {
-                if let Some(rec) = guard
-                    .get(id_str)
-                    .filter(|r| r.is_owned_by(owner_user_id, tenant_id))
-                {
-                    return rec.to_poll_json();
-                }
+async fn poll_translate_batch(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    task_ids: &[Value],
+) -> Vec<Value> {
+    let mut items = Vec::with_capacity(task_ids.len());
+    for tid in task_ids {
+        if let Some(id_str) = tid.as_str() {
+            if let Some(rec) =
+                load_translate_task_record(routes, owner_user_id, tenant_id, id_str).await
+            {
+                items.push(rec.to_poll_json());
+                continue;
             }
-            json!({ "taskId": tid, "status": "not_found" })
-        })
-        .collect()
+        }
+        items.push(json!({ "taskId": tid, "status": "not_found" }));
+    }
+    items
 }
 
-fn abort_translate_task(owner_user_id: i64, tenant_id: &str, task_id: &str) -> bool {
-    let mut guard = translate_task_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(rec) = guard
-        .get_mut(task_id)
-        .filter(|r| r.is_owned_by(owner_user_id, tenant_id))
+async fn abort_translate_task(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    task_id: &str,
+) -> bool {
+    let Some(mut rec) = load_translate_task_record(routes, owner_user_id, tenant_id, task_id).await
     else {
         return false;
     };
-    let _ = rec.abort_tx.send(true);
+    if let Some(abort_tx) = active_translate_aborts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(owner_user_id, task_id.to_owned()))
+        .cloned()
+    {
+        let _ = abort_tx.send(true);
+    }
     if rec.status == "running" {
         rec.status = "aborted".to_owned();
         rec.status_message = "Aborted".to_owned();
         rec.updated_at_ms = now_millis();
+        persist_translate_task(routes, &rec).await;
     }
     true
 }
 
-fn update_translate_task_partial(
+async fn update_translate_task_partial(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
     task_id: &str,
     partial: String,
     model: String,
     status_message: String,
 ) {
-    let mut guard = translate_task_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(rec) = guard.get_mut(task_id) {
-        if rec.status != "running" {
-            return;
-        }
-        rec.partial = partial;
-        if !model.is_empty() {
-            rec.model = model;
-        }
-        rec.status_message = status_message;
-        rec.updated_at_ms = now_millis();
+    let Some(mut rec) = load_translate_task_record(routes, owner_user_id, tenant_id, task_id).await
+    else {
+        return;
+    };
+    if rec.status != "running" {
+        return;
     }
+    rec.partial = partial;
+    if !model.is_empty() {
+        rec.model = model;
+    }
+    rec.status_message = status_message;
+    rec.updated_at_ms = now_millis();
+    persist_translate_task(routes, &rec).await;
 }
 
 enum TranslateTaskOutcome {
@@ -940,11 +1015,19 @@ enum TranslateTaskOutcome {
     Aborted,
 }
 
-fn finish_translate_task(task_id: &str, outcome: TranslateTaskOutcome) {
-    let mut guard = translate_task_registry()
+async fn finish_translate_task(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    task_id: &str,
+    outcome: TranslateTaskOutcome,
+) {
+    active_translate_aborts()
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let Some(rec) = guard.get_mut(task_id) else {
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(owner_user_id, task_id.to_owned()));
+    let Some(mut rec) = load_translate_task_record(routes, owner_user_id, tenant_id, task_id).await
+    else {
         return;
     };
     if rec.status == "aborted" {
@@ -975,6 +1058,7 @@ fn finish_translate_task(task_id: &str, outcome: TranslateTaskOutcome) {
             rec.status_message = "Aborted".to_owned();
         }
     }
+    persist_translate_task(routes, &rec).await;
 }
 
 fn push_channel_event(
@@ -1079,7 +1163,10 @@ async fn persist_turn_translation(
             .command("turn.projection.update", upd, Some(cmd_id))
             .await
         {
-            Ok(_) => break,
+            Ok(_) => {
+                routes.notify_conv_changed(owner_id, &binding.conv_id, None, false);
+                break;
+            }
             Err(err) if err.code == "database_conflict" || err.code == "turn_projection_stale" => {
                 continue;
             }
@@ -1108,7 +1195,7 @@ fn push_translate_frame(
     push_channel_event(hub, owner_id, "translate", task_id, frame);
 }
 
-fn spawn_translate_background_task(
+async fn spawn_translate_background_task(
     routes: &NativeRoutes,
     owner_id: i64,
     tenant: String,
@@ -1121,14 +1208,17 @@ fn spawn_translate_background_task(
         "tr_{}",
         random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
     );
-    let mut abort_rx = register_translate_task(owner_id, tenant.clone(), task_id.clone());
-    let store = routes.store_arc();
-    let data_dir = routes.data_dir();
+    let mut abort_rx =
+        register_translate_task(routes, owner_id, tenant.clone(), task_id.clone()).await;
+    let bg_routes = routes.clone_for_background(
+        routes.store_arc(),
+        routes.data_dir(),
+        routes.task_execution().cloned(),
+    );
     let hub = routes.push_hub().cloned();
     let tid = task_id.clone();
 
     crate::spawn_task(async move {
-        let bg_routes = NativeRoutes::with_store(store).with_data_dir(data_dir);
         let (masked_full, segments, has_translatable) = extract_notranslate_segments(&source_text);
 
         if !has_translatable {
@@ -1147,13 +1237,17 @@ fn spawn_translate_background_task(
                 .await;
             }
             finish_translate_task(
+                &bg_routes,
+                owner_id,
+                &tenant,
                 &tid,
                 TranslateTaskOutcome::Done {
                     translated: final_text,
                     model: model.clone(),
                     usage: TranslationUsage::default(),
                 },
-            );
+            )
+            .await;
             push_translate_frame(
                 hub.as_ref(),
                 owner_id,
@@ -1177,7 +1271,14 @@ fn spawn_translate_background_task(
 
         for (idx, (chunk, sep_before)) in chunks.into_iter().enumerate() {
             if *abort_rx.borrow() {
-                finish_translate_task(&tid, TranslateTaskOutcome::Aborted);
+                finish_translate_task(
+                    &bg_routes,
+                    owner_id,
+                    &tenant,
+                    &tid,
+                    TranslateTaskOutcome::Aborted,
+                )
+                .await;
                 push_translate_frame(
                     hub.as_ref(),
                     owner_id,
@@ -1203,7 +1304,14 @@ fn spawn_translate_background_task(
             };
 
             let Some(res) = step else {
-                finish_translate_task(&tid, TranslateTaskOutcome::Aborted);
+                finish_translate_task(
+                    &bg_routes,
+                    owner_id,
+                    &tenant,
+                    &tid,
+                    TranslateTaskOutcome::Aborted,
+                )
+                .await;
                 push_translate_frame(
                     hub.as_ref(),
                     owner_id,
@@ -1228,11 +1336,15 @@ fn spawn_translate_background_task(
                         "Translating…".to_owned()
                     };
                     update_translate_task_partial(
+                        &bg_routes,
+                        owner_id,
+                        &tenant,
                         &tid,
                         partial_restored.clone(),
                         used_model.clone(),
                         status_msg.clone(),
-                    );
+                    )
+                    .await;
                     if idx + 1 < total_chunks {
                         push_translate_frame(
                             hub.as_ref(),
@@ -1250,7 +1362,14 @@ fn spawn_translate_background_task(
                 }
                 Err(err) => {
                     let msg = err.message().to_owned();
-                    finish_translate_task(&tid, TranslateTaskOutcome::Error(msg.clone()));
+                    finish_translate_task(
+                        &bg_routes,
+                        owner_id,
+                        &tenant,
+                        &tid,
+                        TranslateTaskOutcome::Error(msg.clone()),
+                    )
+                    .await;
                     push_translate_frame(
                         hub.as_ref(),
                         owner_id,
@@ -1268,7 +1387,14 @@ fn spawn_translate_background_task(
         }
 
         if *abort_rx.borrow() {
-            finish_translate_task(&tid, TranslateTaskOutcome::Aborted);
+            finish_translate_task(
+                &bg_routes,
+                owner_id,
+                &tenant,
+                &tid,
+                TranslateTaskOutcome::Aborted,
+            )
+            .await;
             push_translate_frame(
                 hub.as_ref(),
                 owner_id,
@@ -1294,13 +1420,17 @@ fn spawn_translate_background_task(
             .await;
         }
         finish_translate_task(
+            &bg_routes,
+            owner_id,
+            &tenant,
             &tid,
             TranslateTaskOutcome::Done {
                 translated: final_text,
                 model: used_model.clone(),
                 usage: total_usage.clone(),
             },
-        );
+        )
+        .await;
         let mut done_frame = json!({
             "type": "done",
             "status": "done",
@@ -1525,7 +1655,9 @@ fn raw_json_status(
     json_bytes_response(method, status, bytes, Some("no-store"), &[])
 }
 
-fn handle_poll_batch_inner(
+#[allow(clippy::too_many_arguments)]
+async fn handle_poll_batch_inner(
+    routes: &NativeRoutes,
     owner: i64,
     tenant: &str,
     method: &Method,
@@ -1550,7 +1682,7 @@ fn handle_poll_batch_inner(
             ));
         }
     };
-    let items = poll_translate_batch(owner, tenant, &task_ids);
+    let items = poll_translate_batch(routes, owner, tenant, &task_ids).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,
@@ -1576,7 +1708,7 @@ pub(crate) async fn handle(
                 Err(r) => return Some(r),
             };
             let tenant = tenant_id_str(principal);
-            match get_translate_task(owner, &tenant, &task_id) {
+            match get_translate_task(routes, owner, &tenant, &task_id).await {
                 Some(payload) => Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -1603,7 +1735,7 @@ pub(crate) async fn handle(
                 Err(r) => return Some(r),
             };
             let tenant = tenant_id_str(principal);
-            match get_translate_task(owner, &tenant, &task_id) {
+            match get_translate_task(routes, owner, &tenant, &task_id).await {
                 Some(payload) => Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -1624,7 +1756,10 @@ pub(crate) async fn handle(
                 Err(r) => return Some(r),
             };
             let tenant = tenant_id_str(principal);
-            handle_poll_batch_inner(owner, &tenant, method, path, headers, body, request_id)
+            handle_poll_batch_inner(
+                routes, owner, &tenant, method, path, headers, body, request_id,
+            )
+            .await
         }
         TranslateAgentsRoute::AgentsTranslatePollBatch => {
             let owner = match require_scope_opt(
@@ -1638,7 +1773,10 @@ pub(crate) async fn handle(
                 Err(r) => return Some(r),
             };
             let tenant = tenant_id_str(principal);
-            handle_poll_batch_inner(owner, &tenant, method, path, headers, body, request_id)
+            handle_poll_batch_inner(
+                routes, owner, &tenant, method, path, headers, body, request_id,
+            )
+            .await
         }
         TranslateAgentsRoute::TranslateAbort(task_id) => {
             let owner = match require_scope_opt(method, path, principal, None, request_id) {
@@ -1646,7 +1784,7 @@ pub(crate) async fn handle(
                 Err(r) => return Some(r),
             };
             let tenant = tenant_id_str(principal);
-            if abort_translate_task(owner, &tenant, &task_id) {
+            if abort_translate_task(routes, owner, &tenant, &task_id).await {
                 Some(v4_json_response(
                     method,
                     StatusCode::OK,
@@ -1904,7 +2042,8 @@ pub(crate) async fn handle(
                 target_lang,
                 source_lang,
                 conv_binding,
-            );
+            )
+            .await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2054,7 +2193,8 @@ pub(crate) async fn handle(
                 target_lang,
                 source_lang,
                 None,
-            );
+            )
+            .await;
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -2531,24 +2671,60 @@ mod tests {
     use http::header::CONTENT_TYPE;
     use http_body_util::BodyExt;
 
-    struct DummyStore;
+    struct DummyStore {
+        records: Mutex<BTreeMap<(String, String), Value>>,
+    }
+
+    impl DummyStore {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(BTreeMap::new()),
+            }
+        }
+    }
 
     impl ApiStoragePort for DummyStore {
         fn query(
             &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
+            operation: &str,
+            payload: &Map<String, Value>,
         ) -> Result<Value, RouteStorageError> {
-            Ok(Value::Null)
+            let guard = self.records.lock().unwrap();
+            match operation {
+                "record.get" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+                    let key = payload["key"].as_str().unwrap_or_default().to_owned();
+                    Ok(guard
+                        .get(&(ns, key))
+                        .map(|v| json!({ "value": v, "version": 1 }))
+                        .unwrap_or(Value::Null))
+                }
+                _ => Ok(Value::Null),
+            }
         }
 
         fn command(
             &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
+            operation: &str,
+            payload: &Map<String, Value>,
             _command_id: Option<&str>,
         ) -> Result<Value, RouteStorageError> {
-            Ok(json!({ "ok": true }))
+            let mut guard = self.records.lock().unwrap();
+            match operation {
+                "record.put" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+                    let key = payload["key"].as_str().unwrap_or_default().to_owned();
+                    guard.insert((ns, key), payload["value"].clone());
+                    Ok(json!({ "ok": true, "version": 1 }))
+                }
+                "record.delete" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+                    let key = payload["key"].as_str().unwrap_or_default().to_owned();
+                    guard.remove(&(ns, key));
+                    Ok(json!({ "ok": true }))
+                }
+                _ => Ok(json!({ "ok": true })),
+            }
         }
     }
 
@@ -2651,32 +2827,49 @@ mod tests {
 
     #[tokio::test]
     async fn translate_registry_start_poll_batch_and_abort_lifecycle() {
+        let store = Arc::new(DummyStore::new());
+        let routes = NativeRoutes::with_store(store.clone());
         let owner_a = 9101;
         let owner_b = 9102;
         let tenant = "tenant-reg-test";
         let task_id = format!("tr_unit_lifecycle_{}", now_millis());
-        let abort_rx = register_translate_task(owner_a, tenant.to_owned(), task_id.clone());
+        let abort_rx =
+            register_translate_task(&routes, owner_a, tenant.to_owned(), task_id.clone()).await;
         assert!(!*abort_rx.borrow());
 
         // Owner + tenant isolation on single poll.
-        let polled = get_translate_task(owner_a, tenant, &task_id).expect("owner can poll");
+        let polled = get_translate_task(&routes, owner_a, tenant, &task_id)
+            .await
+            .expect("owner can poll");
         assert_eq!(polled["status"], json!("running"));
         assert_eq!(polled["taskId"], json!(task_id));
-        assert!(get_translate_task(owner_b, tenant, &task_id).is_none());
-        assert!(get_translate_task(owner_a, "other-tenant", &task_id).is_none());
+        assert!(get_translate_task(&routes, owner_b, tenant, &task_id)
+            .await
+            .is_none());
+        assert!(
+            get_translate_task(&routes, owner_a, "other-tenant", &task_id)
+                .await
+                .is_none()
+        );
 
         // Partial update surfaces on poll and poll-batch.
         update_translate_task_partial(
+            &routes,
+            owner_a,
+            tenant,
             &task_id,
             "阶段译文".to_owned(),
             "test-model".to_owned(),
             "Translating (1/2)…".to_owned(),
-        );
+        )
+        .await;
         let batch = poll_translate_batch(
+            &routes,
             owner_a,
             tenant,
             &[json!(task_id.clone()), json!("tr_missing_task")],
-        );
+        )
+        .await;
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0]["status"], json!("running"));
         assert_eq!(batch[0]["partial"], json!("阶段译文"));
@@ -2685,35 +2878,42 @@ mod tests {
         assert_eq!(batch[1]["status"], json!("not_found"));
 
         // Foreign owner cannot abort; owning user aborts cleanly and signals watch channel.
-        assert!(!abort_translate_task(owner_b, tenant, &task_id));
+        assert!(!abort_translate_task(&routes, owner_b, tenant, &task_id).await);
         assert!(!*abort_rx.borrow());
-        assert!(abort_translate_task(owner_a, tenant, &task_id));
+        assert!(abort_translate_task(&routes, owner_a, tenant, &task_id).await);
         assert!(*abort_rx.borrow());
 
-        let after_abort = get_translate_task(owner_a, tenant, &task_id).expect("record retained");
+        let after_abort = get_translate_task(&routes, owner_a, tenant, &task_id)
+            .await
+            .expect("record retained");
         assert_eq!(after_abort["status"], json!("aborted"));
 
         // Terminal abort cannot be overwritten by late completion.
         finish_translate_task(
+            &routes,
+            owner_a,
+            tenant,
             &task_id,
             TranslateTaskOutcome::Done {
                 translated: "should not overwrite".to_owned(),
                 model: "test-model".to_owned(),
                 usage: TranslationUsage::default(),
             },
-        );
-        let still_aborted =
-            get_translate_task(owner_a, tenant, &task_id).expect("record still aborted");
+        )
+        .await;
+        let still_aborted = get_translate_task(&routes, owner_a, tenant, &task_id)
+            .await
+            .expect("record still aborted");
         assert_eq!(still_aborted["status"], json!("aborted"));
 
-        // Verify HTTP route surface for poll/poll-batch/abort.
-        let routes = NativeRoutes::with_store(Arc::new(DummyStore));
+        // Simulate restart: a fresh NativeRoutes backed by the same durable store still polls the record.
+        let restarted_routes = NativeRoutes::with_store(store.clone());
         let principal_a = test_principal(owner_a, tenant, &["agents:translate"]);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
 
         let poll_resp = handle(
-            &routes,
+            &restarted_routes,
             &Method::GET,
             &format!("/api/v4/translate/poll/{task_id}"),
             &headers,
@@ -2746,7 +2946,8 @@ mod tests {
 
         // Verify HTTP poll-batch and HTTP abort endpoints.
         let task_id_2 = format!("tr_unit_http_abort_{}", now_millis());
-        let abort_rx_2 = register_translate_task(owner_a, tenant.to_owned(), task_id_2.clone());
+        let abort_rx_2 =
+            register_translate_task(&routes, owner_a, tenant.to_owned(), task_id_2.clone()).await;
         let batch_body = serde_json::to_vec(&json!({
             "taskIds": [task_id_2, "nonexistent-batch-id"],
         }))
@@ -2820,7 +3021,7 @@ mod tests {
 
     #[tokio::test]
     async fn agents_browser_fetch_refuses_ssrf_private_and_loopback_urls() {
-        let routes = NativeRoutes::with_store(Arc::new(DummyStore));
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore::new()));
         let principal = test_principal(77, "tenant-ssrf", &["agents:browser"]);
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
@@ -2853,19 +3054,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn translate_registry_never_evicts_running_tasks_and_tracks_usage() {
+    #[tokio::test]
+    async fn translate_registry_never_evicts_running_tasks_and_tracks_usage() {
+        let routes = NativeRoutes::with_store(Arc::new(DummyStore::new()));
         let prefix = format!("tr_no_cap_{}_", now_millis());
         let mut ids = Vec::with_capacity(520);
         for idx in 0..520 {
             let id = format!("{prefix}{idx}");
-            let _rx = register_translate_task(999, "t-cap".into(), id.clone());
+            let _rx = register_translate_task(&routes, 999, "t-cap".into(), id.clone()).await;
             ids.push(id);
         }
         // Every single registered running task must remain present (no 512 cap).
         for id in &ids {
             assert!(
-                get_translate_task(999, "t-cap", id).is_some(),
+                get_translate_task(&routes, 999, "t-cap", id)
+                    .await
+                    .is_some(),
                 "live translate task {id} must never be evicted"
             );
         }
@@ -2874,22 +3078,28 @@ mod tests {
             "completion_tokens": 45,
         }));
         finish_translate_task(
+            &routes,
+            999,
+            "t-cap",
             &ids[0],
             TranslateTaskOutcome::Done {
                 translated: "ok".into(),
                 model: "cheap-1".into(),
                 usage,
             },
-        );
-        let polled = get_translate_task(999, "t-cap", &ids[0]).unwrap();
+        )
+        .await;
+        let polled = get_translate_task(&routes, 999, "t-cap", &ids[0])
+            .await
+            .unwrap();
         assert_eq!(polled["usage"]["prompt_tokens"], json!(120));
         assert_eq!(polled["usage"]["completion_tokens"], json!(45));
         assert_eq!(polled["usage"]["total_tokens"], json!(165));
 
-        // Clean up test entries from process-wide registry.
-        let mut guard = translate_task_registry().lock().unwrap();
+        // Clean up live abort senders.
+        let mut guard = active_translate_aborts().lock().unwrap();
         for id in &ids {
-            guard.remove(id);
+            guard.remove(&(999, id.clone()));
         }
     }
 }

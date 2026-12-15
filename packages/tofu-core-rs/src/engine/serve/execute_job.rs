@@ -2501,10 +2501,7 @@ fn execute_conversation_attempt(
         port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone())
             .with_force_read_only(force_swarm_read_only)
     });
-    #[cfg(target_os = "linux")]
-    {
-        tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
-    }
+    tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
     }

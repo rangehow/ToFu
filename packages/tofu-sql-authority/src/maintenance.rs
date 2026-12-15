@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -544,17 +543,17 @@ fn lease_is_live(data_dir: &Path, lease: &Map<String, Value>) -> bool {
     let Some(pid) = lease_pid(lease) else {
         return false;
     };
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+    if !crate::platform::pid_signalable_alive(pid) {
         return false;
     }
     let lock_path = data_dir.join(".storage-sidecar.lock");
     let Ok(handle) = File::open(&lock_path) else {
         return false;
     };
-    if unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if crate::platform::try_lock_exclusive(&handle).is_err() {
         return true;
     }
-    unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_UN) };
+    crate::platform::unlock_file(&handle);
     false
 }
 

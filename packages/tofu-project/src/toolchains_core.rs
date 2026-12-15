@@ -5,7 +5,6 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -462,9 +461,16 @@ fn which_in_dirs(program: &str, dirs: &[String]) -> Option<String> {
             continue;
         }
         let candidate = Path::new(dir).join(program);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
-                return Some(candidate.to_string_lossy().into_owned());
+        if crate::fs_compat::is_executable_file(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with_ext = candidate.with_extension(ext);
+                if crate::fs_compat::is_executable_file(&with_ext) {
+                    return Some(with_ext.to_string_lossy().into_owned());
+                }
             }
         }
     }

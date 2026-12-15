@@ -9,9 +9,8 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, PipeWriter, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +57,7 @@ fn unique_dir(tag: &str) -> PathBuf {
 }
 
 struct IsolatedTofuDb {
-    lease: Option<UnixStream>,
+    lease: Option<PipeWriter>,
     worker: Option<JoinHandle<()>>,
     port: u16,
 }
@@ -71,8 +70,8 @@ impl IsolatedTofuDb {
         let config =
             DaemonConfig::new(db_dir, OWNER_ID, Some(TENANT_ID), &mut AUTH_SECRET.to_vec())
                 .unwrap();
-        let (lease, reader) = UnixStream::pair().unwrap();
-        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let (reader, lease) = std::io::pipe().unwrap();
+        let (ready, mut writer) = std::io::pipe().unwrap();
         let worker = thread::spawn(move || {
             serve_supervised(config, reader, &mut writer).unwrap();
         });

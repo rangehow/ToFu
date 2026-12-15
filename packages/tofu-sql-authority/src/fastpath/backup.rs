@@ -46,10 +46,7 @@ impl Fastpath {
             backup::job(&temporary, &self.local_db, "verifying", estimate, None)?;
             // immutable=1 prevents SQLite from creating sidecars or modifying a
             // hard-linked snapshot during verification, even on connection close.
-            let uri = format!(
-                "file:{}?immutable=1",
-                temporary.to_string_lossy().replace('%', "%25").replace('?', "%3f").replace('#', "%23")
-            );
+            let uri = crate::platform::sqlite_immutable_uri(&temporary);
             let connection =
                 Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?;
             connection.progress_handler(1000, Some(move || Instant::now() >= at));
@@ -105,15 +102,7 @@ impl Fastpath {
     }
 }
 fn iso_timestamp(seconds: f64) -> String {
-    let time = seconds as libc::time_t;
-    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
-    unsafe {
-        libc::gmtime_r(&time, utc.as_mut_ptr());
-        let utc = utc.assume_init();
-        let mut bytes = [0u8; 64];
-        let n = libc::strftime(bytes.as_mut_ptr().cast(), bytes.len(), c"%Y-%m-%dT%H:%M:%S".as_ptr(), &utc);
-        format!("{}.{:06}+00:00", String::from_utf8_lossy(&bytes[..n]), ((seconds.fract() * 1e6) as u32))
-    }
+    crate::platform::format_utc_iso_from_secs_f64(seconds)
 }
 
 fn pin(source: &Path, destination: &Path, require_hardlink: bool, at: Instant) -> OpResult<&'static str> {
@@ -121,10 +110,10 @@ fn pin(source: &Path, destination: &Path, require_hardlink: bool, at: Instant) -
         Ok(()) => return Ok("hardlink"),
         Err(error) => error,
     };
-    if !matches!(error.raw_os_error(), Some(libc::EXDEV | libc::EPERM | libc::EOPNOTSUPP)) {
+    if !crate::platform::hard_link_fallback_allowed(&error) {
         return Err(storage::io(error));
     }
-    if error.raw_os_error() != Some(libc::EXDEV) {
+    if !crate::platform::is_cross_device_error(&error) {
         let sibling = storage::appended(source, &format!(".backup-link-{}", uuid::Uuid::new_v4().simple()));
         if fs::hard_link(source, &sibling).is_ok() {
             let source_parent = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));

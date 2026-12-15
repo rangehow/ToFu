@@ -452,14 +452,29 @@ rl.on('line', async (line) => {
 });
 "#;
 
+fn write_node_shim(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let shim = dir.join(name);
+        std::fs::write(&shim, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        shim
+    }
+    #[cfg(windows)]
+    {
+        let shim = dir.join(format!("{name}.cmd"));
+        std::fs::write(&shim, "@echo off\r\nnode %*\r\n").unwrap();
+        shim
+    }
+}
+
 #[tokio::test]
 async fn stdio_full_2025_2026_protocol_surface_resources_prompts_roots_progress_and_elicitation() {
     let scratch = tempfile::tempdir().unwrap();
     let script = scratch.path().join("mock_2026.mjs");
     std::fs::write(&script, FULL_SURFACE_MOCK_SERVER_MJS).unwrap();
-    let shim = scratch.path().join("mock-2026");
-    std::fs::write(&shim, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
-    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let shim = write_node_shim(scratch.path(), "mock-2026");
 
     let binding = InteractiveBinding::with_replies(vec![
         json!({"action": "accept", "content": {"email": "alice@example.com", "confirm": true}}),
@@ -756,9 +771,7 @@ async fn unattended_client_omits_elicitation_capability_and_declines_cleanly() {
     let scratch = tempfile::tempdir().unwrap();
     let script = scratch.path().join("mock_2026.mjs");
     std::fs::write(&script, FULL_SURFACE_MOCK_SERVER_MJS).unwrap();
-    let shim = scratch.path().join("mock-2026");
-    std::fs::write(&shim, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
-    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let shim = write_node_shim(scratch.path(), "mock-2026");
 
     let connector = make_connector(&scratch, Arc::new(NoBinding));
     let bridge = Bridge::new(Some(9), connector, RecordingHooks::new()).shared();

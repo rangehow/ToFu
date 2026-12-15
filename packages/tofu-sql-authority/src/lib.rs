@@ -23,6 +23,7 @@ pub mod ops;
 pub mod payload;
 pub mod pg_backend;
 pub mod pg_wire;
+pub mod platform;
 pub mod receipt;
 pub mod schema;
 pub mod search;

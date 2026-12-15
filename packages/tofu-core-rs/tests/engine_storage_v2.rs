@@ -247,6 +247,7 @@ fn foreign_events_are_rejected_before_transport() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[path = "support/engine_recovery.rs"]
 mod scratch_recovery;
 

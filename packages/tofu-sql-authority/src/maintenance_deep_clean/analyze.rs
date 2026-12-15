@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -331,7 +330,7 @@ pub(super) fn operator_managed_large_file_inventory(
             continue;
         }
         let alloc = allocated_bytes(&meta);
-        let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+        let mtime = crate::platform::mtime_secs_f64(&meta);
         total_logical += meta.len();
         total_allocated += alloc;
         rows.push(json!({
@@ -410,14 +409,14 @@ pub(super) fn operator_managed_directory_inventory(data_dir: &Path) -> Value {
                 let entry_name = entry.file_name().to_string_lossy().into_owned();
                 let logical = meta.len();
                 let alloc = allocated_bytes(&meta);
-                let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 / 1e9;
+                let mtime = crate::platform::mtime_secs_f64(&meta);
                 let item = json!({
                     "name": entry_name,
                     "path": path.to_string_lossy(),
                     "logical_bytes": logical,
                     "allocated_bytes": alloc,
                     "modified_at_unix_s": (mtime * 1000.0).round() / 1000.0,
-                    "hard_link_count": meta.nlink().max(1),
+                    "hard_link_count": crate::platform::hard_link_count(&path, &meta),
                 });
                 artifacts.push((alloc, entry_name, item, logical));
             }

@@ -13,6 +13,7 @@ pub(super) use public_page::peer_public_page;
 mod placement;
 #[cfg(target_os = "linux")]
 mod workspace_file;
+#[cfg(unix)]
 mod workspace_lease;
 #[cfg(target_os = "linux")]
 mod workspace_remote_write;

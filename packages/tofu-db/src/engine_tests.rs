@@ -5417,6 +5417,7 @@
         vfs.cap_directory_entries(&shard, DOLPHINFS_DIRECTORY_ENTRY_CAP).unwrap();
         let refused = vfs.create_dir(&shard.join("probe")).unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(121), "DolphinFS's exact errno: {refused}");
+        #[cfg(target_os = "linux")]
         assert_eq!(refused.raw_os_error(), Some(libc::EREMOTEIO));
 
         let (after, after_filler) = spilled_commit_payloads(SHARD, "refused at the cap", 0xb2);

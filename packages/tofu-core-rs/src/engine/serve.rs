@@ -107,13 +107,15 @@ use bootstrap_turn::{
 };
 use execute_job::{execute_claimed_job, interruptible_sleep, propagate_cancel_hints};
 pub use signals_and_leases::write_control_file_atomic;
+#[cfg(windows)]
+use signals_and_leases::ManagerStdinWatcher;
 use signals_and_leases::{
     compute_self_binary_fingerprint, current_hostname, current_worker_process, install_redactor,
-    load_storage_config, manager_process_alive, read_prepublished_state_record, ControlFileGuard,
-    WatchWake,
+    load_storage_config, manager_process_alive, read_prepublished_state_record, signals,
+    ControlFileGuard, WatchWake,
 };
 #[cfg(unix)]
-use signals_and_leases::{signals, LeaseFdGuard, ManagerFdWatcher};
+use signals_and_leases::{LeaseFdGuard, ManagerFdWatcher};
 
 /// Minimal scalar fields required by `execute_job::settle_panicked_job` so
 /// worker threads never clone the full claimed job JSON payload up front.
@@ -701,7 +703,10 @@ fn random_hex(byte_len: usize) -> String {
         .and_then(|mut f| f.read_exact(&mut bytes))
         .is_ok();
     #[cfg(not(unix))]
-    let filled = false;
+    let filled = {
+        use ring::rand::SecureRandom;
+        ring::rand::SystemRandom::new().fill(&mut bytes).is_ok()
+    };
     if !filled {
         use sha2::{Digest, Sha256};
         let seed = format!("{}-{}", std::process::id(), now_unix_ms());
@@ -721,15 +726,19 @@ fn random_hex(byte_len: usize) -> String {
 /// True while `pid` is a live process, used to tell a planned-restart overlap
 /// (the predecessor is still draining) from a run that vanished.
 ///
-/// Only Linux publishes `/proc/{pid}`; elsewhere we cannot prove a process is
-/// gone and answer `true`, because leaving a record in flight is honest while
-/// stamping a verdict on a possibly-live engine is not.
+/// Linux checks `/proc/{pid}` and Windows queries `GetExitCodeProcess`; elsewhere
+/// we cannot prove a process is gone and answer `true`, because leaving a record
+/// in flight is honest while stamping a verdict on a possibly-live engine is not.
 fn pid_is_live(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         Path::new(&format!("/proc/{pid}")).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::engine::win32::pid_is_alive(pid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         true
@@ -742,7 +751,11 @@ pub fn read_proc_start_ticks(pid: u32) -> Option<u64> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         proc_start_ticks(&stat)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        crate::engine::win32::process_start_ticks(pid)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         None
@@ -1014,6 +1027,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             )
         })
     };
+    #[cfg(windows)]
+    let supervised = config.manager_pid.is_some();
+    #[cfg(not(windows))]
     let supervised = config.manager_fd.is_some();
 
     let trigger_shutdown: Arc<dyn Fn(&str) + Send + Sync> = {
@@ -1075,8 +1091,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     handler.bind_shutdown_hook(Arc::clone(&trigger_shutdown));
 
-    // 2. Install async-signal-safe SIGTERM/SIGINT self-pipe handler.
-    #[cfg(unix)]
+    // 2. Install stop-signal handler (`SIGTERM`/`SIGINT` self-pipe on Unix;
+    //    `SetConsoleCtrlHandler` on Windows).
+    #[cfg(any(unix, windows))]
     let _signal_guard = {
         let stop_fn = Arc::clone(&trigger_shutdown);
         let intent_root = config.data_root.clone();
@@ -1097,7 +1114,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         .map_err(|err| format!("failed installing signal handlers: {err}"))?
     };
 
-    // 3. Start dedicated `--manager-fd` EOF watcher thread (if supervised).
+    // 3. Start dedicated manager-control EOF watcher thread (if supervised):
+    //    `--manager-fd` pipe on Unix, or piped `stdin` when `--manager-pid` is
+    //    supplied by `tofu-manager.exe` on Windows.
     #[cfg(unix)]
     let _manager_watcher = match config.manager_fd {
         Some(fd) => {
@@ -1113,6 +1132,27 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             })?)
         }
         None => None,
+    };
+    #[cfg(windows)]
+    let _manager_watcher = if config.manager_pid.is_some() {
+        let eof_flag = Arc::clone(&manager_eof);
+        let stop_fn = Arc::clone(&trigger_shutdown);
+        let intent_root = config.data_root.clone();
+        Some(
+            ManagerStdinWatcher::start(move || {
+                eof_flag.store(true, Ordering::SeqCst);
+                restart_forensics::record_shutdown_intent(
+                    &intent_root,
+                    pid,
+                    started_at_ms,
+                    "manager_stdin_eof",
+                );
+                stop_fn("server_shutdown");
+            })
+            .map_err(|err| format!("failed starting manager stdin watcher: {err}"))?,
+        )
+    } else {
+        None
     };
 
     // 4. Verify live manager identity before publishing readiness / claiming work.
@@ -1152,7 +1192,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let mut state_record: Option<Map<String, Value>> = if let Some(ref state_path) =
         config.state_file
     {
-        let mut record = prepublished_record.unwrap_or_default();
+        let mut record = prepublished_record
+            .or_else(|| read_prepublished_state_record(state_path, &service_id, pid))
+            .unwrap_or_default();
         let ready_at_ms = now_unix_ms();
         record.insert("format".into(), json!(EXECUTION_SERVICE_FORMAT));
         record.insert("serviceId".into(), json!(service_id));
@@ -1576,7 +1618,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_deref(),
-        config.manager_fd.is_some(),
+        supervised,
     );
     // Only a stop this process observed as a supervisor's planned restart may
     // name a restart (`engine::restart_drain::restart_identity_for_stop`): a
@@ -1634,11 +1676,29 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
 
     if let Some(ref state_path) = config.state_file {
         let hit_eof = manager_eof.load(Ordering::SeqCst);
-        if manager_prepublished && !hit_eof {
-            // Manager explicitly stopped us via SIGTERM while holding `managerControl`:
-            // confirm clean `stopped` state so `tofu-manager`'s `stop()` records exit
-            // evidence and unlinks the state file.
-            if let Some(ref mut rec) = state_record {
+        let confirm_stopped = should_confirm_stopped_state(
+            manager_prepublished,
+            hit_eof,
+            cfg!(windows),
+            config.manager_pid.is_some(),
+        );
+        if confirm_stopped {
+            // Manager stopped us gracefully (SIGTERM while holding `managerControl`
+            // on Unix, or stdin pipe EOF on Windows): confirm clean `stopped` state
+            // so `tofu-manager`'s `stop()` verifies clean exit and unlinks the file.
+            let latest = read_prepublished_state_record(state_path, &service_id, pid);
+            let merged = match (latest, state_record.as_mut()) {
+                (Some(mut disk), Some(mem)) => {
+                    for (k, v) in mem.iter() {
+                        disk.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    Some(disk)
+                }
+                (Some(disk), None) => Some(disk),
+                (None, Some(mem)) => Some(mem.clone()),
+                (None, None) => None,
+            };
+            if let Some(mut rec) = merged {
                 rec.insert("state".into(), json!("stopped"));
                 rec.insert("error".into(), json!(""));
                 rec.insert(
@@ -1648,8 +1708,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                         "error": "",
                     }),
                 );
-                if let Err(err) = write_control_file_atomic(state_path, &Value::Object(rec.clone()))
-                {
+                if let Err(err) = write_control_file_atomic(state_path, &Value::Object(rec)) {
                     eprintln!(
                         "tofu-engine serve: failed writing shutdown state file {}: {err}",
                         state_path.display()
@@ -1657,7 +1716,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 }
             }
         } else {
-            // Manager-fd pipe EOF or standalone shutdown: remove state file cleanly.
+            // Manager-fd pipe EOF (Unix) or standalone shutdown: remove state file cleanly.
             let _ = fs::remove_file(state_path);
         }
     }
@@ -1741,6 +1800,15 @@ impl BackgroundSweeper {
             let _ = handle.join();
         }
     }
+}
+
+fn should_confirm_stopped_state(
+    manager_prepublished: bool,
+    hit_eof: bool,
+    is_windows: bool,
+    has_manager_pid: bool,
+) -> bool {
+    (manager_prepublished && !hit_eof) || (is_windows && has_manager_pid)
 }
 
 fn watch_cursor_queue_changed(prev: &Value, next: &Value) -> bool {
@@ -2280,6 +2348,7 @@ mod restart_guard_tests {
         let _ = fs::remove_dir_all(&slow_dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_real_crash_after_an_intent_is_still_a_crash_and_still_trips_the_storm() {
         let base = 1_700_000_000_000u64;
@@ -2485,6 +2554,7 @@ mod restart_guard_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_real_sigkill_trio_arms_the_crash_gate_and_not_the_drain_guard() {
         let base = 1_700_000_000_000u64;
@@ -2776,5 +2846,20 @@ mod restart_guard_tests {
         // Read-only / missing health capabilities still fail closed on Postgres.
         let minimal = advertised_durable_job_kinds(pg_caps, &json!({"ready": true}), false);
         assert_eq!(minimal, vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND]);
+    }
+
+    #[test]
+    fn shutdown_state_confirmation_matches_unix_and_windows_manager_contracts() {
+        // Unix: confirm `stopped` only when manager prepublished `managerControl` and did not EOF.
+        assert!(should_confirm_stopped_state(true, false, false, true));
+        assert!(!should_confirm_stopped_state(true, true, false, true));
+        assert!(!should_confirm_stopped_state(false, false, false, false));
+
+        // Windows: `tofu-manager.exe` stops `tofu-engine.exe` by closing piped stdin (EOF)
+        // without a Unix `managerControl` object, and asserts `"state": "stopped"` after exit.
+        assert!(should_confirm_stopped_state(false, true, true, true));
+        assert!(should_confirm_stopped_state(false, false, true, true));
+        assert!(!should_confirm_stopped_state(false, true, true, false));
+        assert!(!should_confirm_stopped_state(false, false, true, false));
     }
 }

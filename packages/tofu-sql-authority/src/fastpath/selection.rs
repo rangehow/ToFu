@@ -5,8 +5,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use storage::{appended, io, load, sync_dir, write_json};
@@ -38,8 +37,10 @@ fn candidate_dirs(data_dir: &Path) -> OpResult<Vec<(PathBuf, bool)>> {
         } else if !home.is_empty() && home != "/" {
             candidates.push((PathBuf::from(home).join(".local/state/tofu-fastpath").join(&key), false));
         }
-        candidates
-            .push((std::env::temp_dir().join(format!("tofu-fastpath-{}-{key}", unsafe { libc::getuid() })), true));
+        candidates.push((
+            std::env::temp_dir().join(format!("tofu-fastpath-{}-{key}", crate::platform::current_user_tag())),
+            true,
+        ));
     }
     Ok(candidates)
 }
@@ -138,13 +139,8 @@ pub fn select(data_dir: &Path, classic: &Path) -> OpResult<Selection> {
         if fs::create_dir_all(&candidate).is_err() {
             continue;
         }
-        if explicit.is_empty() {
-            let same = fs::metadata(&candidate)
-                .and_then(|a| fs::metadata(data_dir).map(|b| a.dev() == b.dev()))
-                .unwrap_or(true);
-            if same {
-                continue;
-            }
+        if explicit.is_empty() && crate::platform::same_volume(&candidate, data_dir) {
+            continue;
         }
         let probe = (|| -> OpResult<Value> {
             probe_wal(&candidate)?;
@@ -214,7 +210,7 @@ fn benchmark(directory: &Path) -> OpResult<f64> {
     let result = (|| -> OpResult<f64> {
         let mut file = OpenOptions::new().create_new(true).write(true).open(&path).map_err(io)?;
         let mut bytes = [0u8; 4096];
-        File::open("/dev/urandom").map_err(io)?.read_exact(&mut bytes).map_err(io)?;
+        crate::platform::fill_os_random(&mut bytes).map_err(io)?;
         let mut samples = Vec::new();
         for _ in 0..16 {
             let at = Instant::now();

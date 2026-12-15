@@ -6,16 +6,22 @@
 //! `tofu_manager::slog!`, and in-place `/reload` re-exec keeping retained
 //! resident-service descriptors open.
 
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tofu_manager::http::{Config, Server};
 use tofu_manager::{manager, resident, slog};
 
+#[cfg(unix)]
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn on_signal(signum: libc::c_int) {
     let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -26,6 +32,7 @@ extern "C" fn on_signal(signum: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 fn install_signal_pipe(server: Arc<Server>) {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -53,8 +60,130 @@ fn install_signal_pipe(server: Arc<Server>) {
         });
 }
 
+#[cfg(windows)]
+static WINDOWS_SERVER: std::sync::OnceLock<std::sync::Mutex<Option<Arc<Server>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+extern "system" fn on_windows_ctrl(ctrl_type: u32) -> tofu_manager::win32::Bool {
+    if matches!(
+        ctrl_type,
+        tofu_manager::win32::CTRL_C_EVENT
+            | tofu_manager::win32::CTRL_BREAK_EVENT
+            | tofu_manager::win32::CTRL_CLOSE_EVENT
+            | tofu_manager::win32::CTRL_LOGOFF_EVENT
+            | tofu_manager::win32::CTRL_SHUTDOWN_EVENT
+    ) {
+        if let Some(slot) = WINDOWS_SERVER.get() {
+            if let Some(server) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = server.shutdown_signal.compare_exchange(
+                    0,
+                    (ctrl_type as i32) + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                server.request_shutdown();
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(windows)]
+fn install_signal_pipe(server: Arc<Server>) {
+    let slot = WINDOWS_SERVER.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+    tofu_manager::win32::install_ctrl_handler(on_windows_ctrl);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn install_signal_pipe(_server: Arc<Server>) {}
+
 fn print_usage() {
-    eprintln!("usage: tofu manager [--source-root PATH] [--stop-source-on-exit]");
+    eprintln!(
+        "usage: tofu manager [--source-root PATH] [--stop-source-on-exit]\n       \
+         tofu manager source-fingerprint [--project PATH]"
+    );
+}
+
+fn run_source_fingerprint(args: &[String]) -> i32 {
+    if args.is_empty() {
+        println!(
+            "{}",
+            tofu_manager::fingerprint::installed_source_fingerprint()
+        );
+        return 0;
+    }
+    let mut project: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--project" {
+            let Some(value) = args.get(index + 1) else {
+                print_usage();
+                return 2;
+            };
+            project = Some(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--project=") {
+            if value.is_empty() {
+                print_usage();
+                return 2;
+            }
+            project = Some(PathBuf::from(value));
+            index += 1;
+        } else {
+            print_usage();
+            return 2;
+        }
+    }
+    let Some(project) = project else {
+        print_usage();
+        return 2;
+    };
+    let embedded = tofu_manager::fingerprint::installed_source_fingerprint();
+    let (document, exit_code) = match tofu_manager::fingerprint::checkout_source_fingerprint(
+        &project,
+    ) {
+        Ok(Some(checkout)) => {
+            let matched = checkout == embedded;
+            (
+                serde_json::json!({
+                    "schema": "tofu.manager.source-fingerprint/v1",
+                    "project": project.to_string_lossy(),
+                    "embedded": embedded,
+                    "checkout": checkout,
+                    "match": matched,
+                }),
+                if matched { 0 } else { 3 },
+            )
+        }
+        Ok(None) => (
+            serde_json::json!({
+                "schema": "tofu.manager.source-fingerprint/v1",
+                "project": project.to_string_lossy(),
+                "embedded": embedded,
+                "checkout": serde_json::Value::Null,
+                "match": false,
+                "error": "no manager checkout in that project: nothing to compare the embedded fingerprint with",
+            }),
+            4,
+        ),
+        Err(error) => (
+            serde_json::json!({
+                "schema": "tofu.manager.source-fingerprint/v1",
+                "project": project.to_string_lossy(),
+                "embedded": embedded,
+                "checkout": serde_json::Value::Null,
+                "match": false,
+                "error": error.to_string(),
+            }),
+            4,
+        ),
+    };
+    println!("{document}");
+    exit_code
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,6 +250,10 @@ fn bind_listener(host: &str, port: u16) -> Result<std::net::TcpListener, String>
 /// `current_exe()` with `&full_args[1..]`), and `sub_args` are the arguments
 /// after `tofu manager`.
 pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
+    tofu_manager::self_image::retain_running_handle();
+    if sub_args.first().map(String::as_str) == Some("source-fingerprint") {
+        return run_source_fingerprint(&sub_args[1..]);
+    }
     let parsed = match parse_args(sub_args) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => {
@@ -211,20 +344,39 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
                 .map(|record| record.candidate_sha256.as_str())
                 .unwrap_or(""),
         );
+        let executable = server
+            .pending_exec()
+            .map(|(_, path)| path)
+            .unwrap_or_else(|| {
+                std::env::current_exe().unwrap_or_else(|_| {
+                    full_args
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "tofu".into())
+                        .into()
+                })
+            });
         server.prepare_exec();
-        let executable = std::env::current_exe().unwrap_or_else(|_| {
-            full_args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "tofu".into())
-                .into()
-        });
-        use std::os::unix::process::CommandExt;
-        let error = std::process::Command::new(executable)
-            .args(full_args.get(1..).unwrap_or(&[]))
-            .exec();
-        slog!(Error, "re-exec failed: {error}");
-        return 1;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&executable)
+                .args(full_args.get(1..).unwrap_or(&[]))
+                .exec();
+            slog!(Error, "re-exec failed: {error}");
+            return 1;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut cmd = std::process::Command::new(&executable);
+            cmd.args(full_args.get(1..).unwrap_or(&[]));
+            tofu_manager::win32::configure_background_command(&mut cmd);
+            if let Err(error) = cmd.spawn() {
+                slog!(Error, "re-exec spawn failed: {error}");
+                return 1;
+            }
+            return 0;
+        }
     }
 
     0
@@ -294,6 +446,20 @@ mod tests {
 
         assert_eq!(
             run(&s(&["tofu", "manager", "--bogus"]), &s(&["--bogus"])),
+            2
+        );
+        assert_eq!(
+            run(
+                &s(&["tofu-manager", "source-fingerprint"]),
+                &s(&["source-fingerprint"])
+            ),
+            0
+        );
+        assert_eq!(
+            run(
+                &s(&["tofu-manager", "source-fingerprint", "--project"]),
+                &s(&["source-fingerprint", "--project"])
+            ),
             2
         );
         assert_eq!(

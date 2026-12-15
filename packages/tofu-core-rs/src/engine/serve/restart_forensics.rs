@@ -558,6 +558,7 @@ mod forensics_tests {
         assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_kill_after_an_intent_is_still_a_crash_and_the_evidence_wins() {
         let dir = temp_dir("intent-evidence");
@@ -626,6 +627,7 @@ mod forensics_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn classification_separates_clean_sigterm_and_panic() {
         let clean_dir = temp_dir("clean");

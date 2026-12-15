@@ -90,7 +90,7 @@
 
 use crate::json::{read_object, Object, ObjectExt};
 use crate::self_image::SelfImage;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::self_image::SHA256_SOURCE_MAPPED_INODE;
 use serde_json::{json, Value};
 use std::fs;
@@ -1150,7 +1150,7 @@ fn is_missing(path: &Path) -> bool {
     matches!(fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::Value as Json;

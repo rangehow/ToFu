@@ -586,6 +586,13 @@ impl NativeRoutes {
     }
 
     pub fn ensure_webhook_dispatcher_with(self: &Arc<Self>, hub: &Arc<PushHub>) {
+        // Defer spawning when `FrontHost` is composed synchronously outside a
+        // Tokio runtime (e.g. `tofu-server check` or sync test setup);
+        // `FrontHost::serve_with_timeouts` attaches the dispatcher once the
+        // runtime enters async serving.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
         if self.webhook_dispatcher_attached.set(()).is_ok() {
             crate::webhooks_engine::attach_webhook_dispatcher_for_routes(hub, self);
         }

@@ -69,6 +69,7 @@ pub mod local_serve;
 pub mod logs;
 pub mod mcp;
 pub mod mcp_media_ext;
+pub mod mcp_server;
 pub mod media;
 mod media_document_upload;
 pub mod memory;
@@ -423,6 +424,10 @@ pub struct NativeRoutes {
     /// fast path; the JSON carries the recovery timestamp and last cause.
     storage_health: Mutex<Value>,
     storage_ready: AtomicBool,
+    pub(crate) mcp_server: mcp_server::McpServerState,
+    pub(crate) route_health: Mutex<tofu_model_routing::health::HealthTable>,
+    pub(crate) rate_limiter: Arc<crate::rate_limit::ApiKeyRateLimiter>,
+    webhook_dispatcher_attached: OnceLock<()>,
 }
 
 impl NativeRoutes {
@@ -504,6 +509,10 @@ impl NativeRoutes {
                 "host": Value::Null,
             })),
             storage_ready: AtomicBool::new(true),
+            mcp_server: mcp_server::McpServerState::default(),
+            route_health: Mutex::new(tofu_model_routing::health::HealthTable::new(1024, 300.0)),
+            rate_limiter: Arc::new(crate::rate_limit::ApiKeyRateLimiter::new()),
+            webhook_dispatcher_attached: OnceLock::new(),
         })
     }
 
@@ -546,6 +555,22 @@ impl NativeRoutes {
             .expect("push hub attaches before NativeRoutes is shared")
             .push_hub = Some(hub);
         self
+    }
+
+    pub fn rate_limiter(&self) -> Arc<crate::rate_limit::ApiKeyRateLimiter> {
+        Arc::clone(&self.rate_limiter)
+    }
+
+    pub fn ensure_webhook_dispatcher(self: &Arc<Self>) {
+        if let Some(hub) = &self.push_hub {
+            self.ensure_webhook_dispatcher_with(hub);
+        }
+    }
+
+    pub fn ensure_webhook_dispatcher_with(self: &Arc<Self>, hub: &Arc<PushHub>) {
+        if self.webhook_dispatcher_attached.set(()).is_ok() {
+            crate::webhooks_engine::attach_webhook_dispatcher_for_routes(hub, self);
+        }
     }
 
     /// Attach the native conversation SSE wake broker so native conversation

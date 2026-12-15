@@ -33,14 +33,18 @@ pub mod doctor;
 pub mod frontend_artifact;
 pub mod healthcheck;
 pub mod http_client;
+pub mod keys;
 pub mod login_url;
 pub mod manager_cmd;
+pub mod mcp_serve;
+pub mod plugin;
 pub mod prepare;
 pub mod project_memory;
 pub mod python_wheels;
 pub mod runtime_repair;
 pub mod support_bundle;
 pub mod update;
+pub mod webhooks;
 
 use crate::ctl::CtlConfig;
 use crate::doctor::DoctorMode;
@@ -297,6 +301,10 @@ pub fn run(args: &[String]) -> i32 {
         "manager" => manager_cmd::run(args, rest),
         "ctl" => ctl::run(rest),
         "conv" => conv::run(rest),
+        "mcp-serve" => mcp_serve::run(rest),
+        "keys" => keys::run(rest),
+        "webhooks" => webhooks::run(rest),
+        "plugin" => plugin::run(rest),
         "inspect-conversation" => ctl::run(&args[1..]),
         "doctor" => run_top_level_doctor(rest),
         "healthcheck" => healthcheck::run(rest),

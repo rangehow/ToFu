@@ -44,6 +44,9 @@ test('browser HTTP calls resolve to published operations in the native route con
   for (const { method, path, file, line } of inventory.endpoints) {
     // The separately installed trading plugin owns this URL namespace.
     if (path === '/api/v4/trading' || path.startsWith('/api/v4/trading/')) continue;
+    // The generic plugin host slot factory resolves `/api/v4/<plugin-namespace>`
+    // base URLs for separately installed plugins declared via `tofu-plugin.toml`.
+    if (file === 'frontend/src/plugins/ports.ts' && method == null && path === '/api/v4/<dynamic>') continue;
     const resolved = contract.endpoints.some(endpoint => {
       const rightMethod = method == null || method === '<dynamic>' || endpoint.method === method
         || (method === 'HEAD' && endpoint.method === 'GET');

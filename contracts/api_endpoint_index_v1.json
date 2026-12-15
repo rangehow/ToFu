@@ -18400,6 +18400,69 @@
       ]
     },
     {
+      "method": "PATCH",
+      "path": "/api/v4/webhooks/<sub_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update a webhook subscription",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "update_sub",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/webhooks/<sub_id>/deliveries",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List recorded webhook delivery attempts",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "list_deliveries",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/webhooks/<sub_id>/test",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Deliver a signed test event to a webhook subscription",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "test_sub",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/videos/<filename>",
       "transport": "http",
@@ -18634,6 +18697,72 @@
       ]
     },
     {
+      "method": "DELETE",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Terminate an MCP Streamable HTTP session",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_delete",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "MCP Streamable HTTP SSE event stream",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_get",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "MCP Streamable HTTP JSON-RPC endpoint",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_post",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/metrics",
       "transport": "http",
@@ -18802,6 +18931,28 @@
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
       "handler": "models",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+        "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "transport": "http",
+      "responseContract": null,
+      "summary": "OpenAI-compatible Responses API",
+      "tags": [
+        "compat:openai"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+      "handler": "responses",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"

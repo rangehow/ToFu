@@ -234,6 +234,9 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
     if path.starts_with("/v1/") {
         return compat_llm::claims_mutation(method, path);
     }
+    if path == "/mcp" {
+        return mcp_server::claims_mutation(method, path);
+    }
 
     false
 }
@@ -543,7 +546,7 @@ fn dispatch_v4<'a>(
             }
             None
         })),
-        "webhooks" => Some(Box::pin(webhooks::handle(routes, m, p, h, b, auth, rid))),
+        "webhooks" => Some(Box::pin(webhooks::handle(routes, m, p, q, h, b, auth, rid))),
         _ => None,
     }
 }
@@ -656,6 +659,9 @@ fn dispatch_non_api<'a>(routes: &'a NativeRoutes, req: &'a RouteRequest<'a>) -> 
 
     if p.starts_with("/v1/") {
         return Box::pin(compat_llm::handle(routes, m, p, h, b, auth, rid));
+    }
+    if p == "/mcp" {
+        return Box::pin(mcp_server::handle(routes, m, p, q, h, b, auth, rid));
     }
     if p == "/metrics" || p.starts_with("/health/") {
         return Box::pin(non_v4::handle(routes, m, p, q, h, b, auth, rid));

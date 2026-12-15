@@ -1,71 +1,52 @@
 # OpenAI Compatibility Adapter
 
-Use any OpenAI SDK or downstream tool with Tofu by changing two lines:
+Point any OpenAI-compatible SDK, IDE, or agent runtime (Codex CLI, OpenAI Agents SDK, Cursor, Continue, Cline, OpenWebUI, LangChain) at ToFu's native Rust `/v1/*` gateway:
 
-```python
-from openai import OpenAI
-client = OpenAI(
-    api_key="tofu_live_…",                 # ← Tofu API key
-    base_url="https://your-tofu/v1",        # ← Tofu server
-)
+```ts
+import OpenAI from "openai";
+const client = new OpenAI({
+  apiKey: "tofu_live_…",
+  baseURL: "https://your-tofu/v1",
+});
 ```
 
 ## Endpoints
 
-| Path                       | Status      | Notes                              |
-|----------------------------|-------------|------------------------------------|
-| `POST /v1/chat/completions`| **Stable**  | Sync + streaming. Tools supported. |
-| `GET  /v1/models`          | **Stable**  | Lists every model in the dispatcher.|
-| `POST /v1/embeddings`      | **Stable**  | Proxies to dispatcher's embedding model. |
+| Path | Status | Notes |
+|------|--------|-------|
+| `POST /v1/chat/completions` | **Stable** | Blocking + SSE streaming, full tools/reasoning/JSON schema preservation, cross-protocol Anthropic/Responses translation. |
+| `POST /v1/responses` | **Stable** | OpenAI Responses API (blocking + SSE streaming) for Codex CLI and OpenAI Agents SDK. Native passthrough on `openai_responses` upstreams and full translation on Chat/Anthropic upstreams. |
+| `GET  /v1/models` | **Stable** | Lists enabled, non-stale models from `tofu.model-routing/v2` (and legacy flat documents). |
+| `POST /v1/embeddings` | **Stable** | Proxies to the routed embedding deployment with extra headers and usage accounting. |
 
-## Mapping rules
+## Mapping rules & parameter preservation
 
-### Request
+Owned by `packages/tofu-front-rs/host/src/routes/compat_llm.rs`, `packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs`, `packages/tofu-front-rs/host/src/routes/compat_llm/routing.rs`, and `packages/tofu-front-rs/host/src/routes/llm_live.rs`.
 
-| OpenAI field         | Tofu mapping                                   |
-|----------------------|------------------------------------------------|
-| `model`              | Used directly; resolved via dispatcher.        |
-| `messages`           | Passed through; vision blocks supported.       |
-| `tools`              | Passed through. Disables Tofu's auto tools.    |
-| `tool_choice`        | Passed through.                                |
-| `temperature`        | `cfg.temperature`                              |
-| `max_tokens`         | `cfg.maxTokens`                                |
-| `top_p`              | `cfg.topP`                                     |
-| `stop`               | `cfg.stop`                                     |
-| `seed`               | `cfg.seed`                                     |
-| `response_format`    | `cfg.responseFormat` → forwarded verbatim to the upstream engine (JSON mode / `json_schema`). Enforcement depends on the provider. |
-| `stream`             | Streaming on/off                               |
-| `user`               | `cfg.user` (audit only)                        |
-| `reasoning_effort`   | Maps `low/medium/high` → `medium/high/max` for `cfg.thinkingDepth` and turns on `cfg.thinkingEnabled`. The legacy Tofu label `ultra` is normalized to GPT-5.6's official top value, `max`. |
+### Request fields preserved
 
-### Response
+| Field | Behavior |
+|-------|----------|
+| `model` | Resolved via `tofu-model-routing` (`CompiledAuthority::resolve_compatible_model`) with smart candidate ranking, multi-subscription overflow, and health-table failover. Optional `tofu.creator_id` / `tofu.preferred_provider_id` hints narrow selection. |
+| `messages` | Full OpenAI Chat message history including vision `image_url`, `assistant.tool_calls`, and `role: "tool"` turns (translated bidirectionally for Anthropic and Responses upstreams). |
+| `tools`, `tool_choice`, `parallel_tool_calls` | Preserved verbatim for OpenAI/Responses upstreams and mapped to Anthropic `tools` / `tool_choice` (`disable_parallel_tool_use`) when routed to Claude. |
+| `response_format` | Forwarded to OpenAI verbatim and mapped to Responses `text.format` via `packages/tofu-front-rs/host/src/llm_wire/responses_outbound.rs`. |
+| `max_tokens`, `max_completion_tokens`, `max_output_tokens` | Preserved natively per upstream protocol. |
+| `temperature`, `top_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `user`, `metadata`, `service_tier`, `store` | Preserved without silent dropping. |
+| `reasoning_effort`, `reasoning`, `thinking` | Preserved natively and mapped across OpenAI `reasoning_effort` ↔ Anthropic `thinking.budget_tokens` ↔ Responses `reasoning.effort`. |
 
-* Standard `chat.completion` shape.
-* Bonus field: `task_id` — pass to `/api/v4/tasks/…` for replay/abort.
-* Streaming chunks have `tofu` envelope on non-text events (phase,
-  tool_call, snapshots) — vanilla SDKs ignore unknown fields safely.
+### Cross-protocol streaming & Responses SSE
 
-## Auth
+* OpenAI ↔ Anthropic streaming translates text deltas, `thinking_delta` ↔ `reasoning_content`, `tool_use` / `input_json_delta` ↔ `tool_calls`, mapped `finish_reason` / `stop_reason`, and token usage.
+* `POST /v1/responses` with `stream: true` emits spec-compliant `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta` / `done`, `response.function_call_arguments.delta` / `done`, `response.output_item.done`, and `response.completed`.
 
-* `Authorization: Bearer tofu_live_…` (preferred)
+## Auth, Rate Limits & Usage Accounting
 
-OpenAI SDKs put the key in `Authorization` automatically.
-
-## Tested clients
-
-* `openai` Python SDK (sync + async + streaming + tools)
-* `langchain-openai`
-* OpenWebUI
-* Continue.dev / Cline (set provider to "OpenAI-compatible")
-* Aider (`--openai-api-base /v1`)
-* `litellm` proxy
+* `Authorization: Bearer tofu_live_…` (requires scope `chat` or `admin`).
+* Per-key `rate_limit_rpm` and `rate_limit_tpd` are enforced by `packages/tofu-front-rs/host/src/rate_limit.rs`, emitting `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, `X-RateLimit-Reset-Requests`, `X-RateLimit-Limit-Tokens`, `X-RateLimit-Remaining-Tokens`, `X-RateLimit-Reset-Tokens`, and `Retry-After` on HTTP 429.
+* Every successful blocking or streaming `/v1/*` call records real request and token totals into `<config_dir>/usage.json` (served by `GET /api/v4/usage`) and updates the key's daily TPD bucket.
 
 ## Caveats
 
-* Function-call streaming is collated by the orchestrator; OpenAI's
-  per-token tool argument deltas are not surfaced as separate frames.
-  The final tool_calls array is correct.
-* `n` > 1 is not supported — `n=1` only.
-* Logprobs are not supported.
-* `parallel_tool_calls=false` is honored when Tofu's underlying
-  provider supports it (Anthropic always sequential).
+* `n > 1` is not fanned out locally; upstream support applies.
+* Cross-origin browser access requires opting in via `TOFU_CORS_ORIGINS`.

@@ -104,7 +104,7 @@ fn require_scope<'a>(
     Ok((ctx, owner_id))
 }
 
-fn is_anthropic_protocol(protocol: &str) -> bool {
+pub(crate) fn is_anthropic_protocol(protocol: &str) -> bool {
     matches!(protocol, "anthropic" | "anthropic_messages")
 }
 
@@ -148,6 +148,486 @@ fn normalize_messages(obj: &Map<String, Value>) -> Result<Vec<Value>, &'static s
     Err("messages (non-empty array) or prompt (non-empty string) is required")
 }
 
+pub(crate) fn is_responses_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_lowercase().as_str(),
+        "openai_responses" | "responses"
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct UpstreamChatOptions<'a> {
+    pub system_value: Option<&'a Value>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub max_completion_tokens: Option<u64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u64>,
+    pub stop: Option<&'a Value>,
+    pub seed: Option<i64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub tools: Option<&'a Value>,
+    pub tool_choice: Option<&'a Value>,
+    pub parallel_tool_calls: Option<bool>,
+    pub response_format: Option<&'a Value>,
+    pub reasoning_effort: Option<&'a str>,
+    pub reasoning: Option<&'a Value>,
+    pub thinking: Option<&'a Value>,
+    pub user: Option<&'a str>,
+    pub metadata: Option<&'a Value>,
+    pub service_tier: Option<&'a str>,
+    pub store: Option<bool>,
+    pub anthropic_beta: Option<&'a str>,
+    pub input_is_anthropic: bool,
+}
+
+fn flatten_text_blocks(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(obj) => obj
+                    .get("text")
+                    .or_else(|| obj.get("content"))
+                    .and_then(Value::as_str),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn openai_tool_to_anthropic(tool: &Value) -> Option<Value> {
+    let obj = tool.as_object()?;
+    if obj.contains_key("input_schema") && obj.get("name").and_then(Value::as_str).is_some() {
+        return Some(tool.clone());
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("function") {
+        let func = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        let name = func.get("name").and_then(Value::as_str)?;
+        let mut out = Map::new();
+        out.insert("name".into(), Value::String(name.to_owned()));
+        if let Some(desc) = func.get("description").and_then(Value::as_str) {
+            out.insert("description".into(), Value::String(desc.to_owned()));
+        }
+        let schema = func
+            .get("parameters")
+            .or_else(|| func.get("input_schema"))
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        out.insert("input_schema".into(), schema);
+        if let Some(cc) = obj
+            .get("cache_control")
+            .or_else(|| func.get("cache_control"))
+        {
+            out.insert("cache_control".into(), cc.clone());
+        }
+        return Some(Value::Object(out));
+    }
+    Some(tool.clone())
+}
+
+fn anthropic_tool_to_openai(tool: &Value) -> Option<Value> {
+    let obj = tool.as_object()?;
+    if obj.get("type").and_then(Value::as_str) == Some("function")
+        && obj.get("function").is_some_and(Value::is_object)
+    {
+        return Some(tool.clone());
+    }
+    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+        let mut func = Map::new();
+        func.insert("name".into(), Value::String(name.to_owned()));
+        if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+            func.insert("description".into(), Value::String(desc.to_owned()));
+        }
+        let params = obj
+            .get("input_schema")
+            .or_else(|| obj.get("parameters"))
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        func.insert("parameters".into(), params);
+        return Some(json!({ "type": "function", "function": Value::Object(func) }));
+    }
+    Some(tool.clone())
+}
+
+fn openai_tool_choice_to_anthropic(
+    choice: &Value,
+    parallel_tool_calls: Option<bool>,
+) -> Option<Value> {
+    let disable_parallel = parallel_tool_calls.map(|p| !p);
+    let mut out = match choice {
+        Value::String(s) => match s.as_str() {
+            "auto" => json!({"type": "auto"}),
+            "required" | "any" => json!({"type": "any"}),
+            "none" => json!({"type": "none"}),
+            _ => return None,
+        },
+        Value::Object(obj) => {
+            if let Some(t) = obj.get("type").and_then(Value::as_str) {
+                match t {
+                    "auto" | "any" | "none" | "tool" => choice.clone(),
+                    "function" => {
+                        let name = obj
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| obj.get("name"))
+                            .and_then(Value::as_str)?;
+                        json!({"type": "tool", "name": name})
+                    }
+                    _ => choice.clone(),
+                }
+            } else {
+                choice.clone()
+            }
+        }
+        _ => return None,
+    };
+    if let (Some(dp), Some(map)) = (disable_parallel, out.as_object_mut()) {
+        if map.get("type").and_then(Value::as_str) != Some("none") {
+            map.entry("disable_parallel_tool_use".to_owned())
+                .or_insert(Value::Bool(dp));
+        }
+    }
+    Some(out)
+}
+
+fn anthropic_tool_choice_to_openai(choice: &Value) -> Value {
+    let Some(obj) = choice.as_object() else {
+        return choice.clone();
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("auto") => Value::String("auto".into()),
+        Some("any") => Value::String("required".into()),
+        Some("none") => Value::String("none".into()),
+        Some("tool") => {
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                json!({"type": "function", "function": {"name": name}})
+            } else {
+                Value::String("required".into())
+            }
+        }
+        _ => choice.clone(),
+    }
+}
+
+fn convert_openai_content_part_to_anthropic(part: &Value) -> Option<Value> {
+    let obj = part.as_object()?;
+    match obj.get("type").and_then(Value::as_str) {
+        Some("text") => Some(part.clone()),
+        Some("image_url") => {
+            let url_str = obj
+                .get("image_url")
+                .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))?;
+            if let Some(rest) = url_str.strip_prefix("data:") {
+                if let Some((meta, data)) = rest.split_once(',') {
+                    let media_type = meta.split(';').next().unwrap_or("image/png");
+                    return Some(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data,
+                        }
+                    }));
+                }
+            }
+            Some(json!({
+                "type": "image",
+                "source": { "type": "url", "url": url_str }
+            }))
+        }
+        _ => Some(part.clone()),
+    }
+}
+
+fn convert_messages_to_anthropic(
+    messages: &[Value],
+    system_value: Option<&Value>,
+) -> (Option<Value>, Vec<Value>) {
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut system_was_array = false;
+    if let Some(sv) = system_value {
+        match sv {
+            Value::String(s) if !s.trim().is_empty() => {
+                system_blocks.push(json!({"type": "text", "text": s}));
+            }
+            Value::Array(arr) => {
+                system_was_array = true;
+                for item in arr {
+                    if item.is_object() {
+                        system_blocks.push(item.clone());
+                    } else if let Some(s) = item.as_str() {
+                        if !s.trim().is_empty() {
+                            system_blocks.push(json!({"type": "text", "text": s}));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut anth_msgs: Vec<Value> = Vec::new();
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        if matches!(role, "system" | "developer") {
+            match m.get("content") {
+                Some(Value::String(txt)) if !txt.trim().is_empty() => {
+                    system_blocks.push(json!({"type": "text", "text": txt}));
+                }
+                Some(Value::Array(blocks)) => {
+                    system_was_array = true;
+                    for b in blocks {
+                        if b.is_object() {
+                            system_blocks.push(b.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if role == "tool" {
+            let tool_use_id = m
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("tool_call")
+                .to_owned();
+            let content = m
+                .get("content")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()));
+            let block = json!({
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": content,
+            });
+            // Merge consecutive tool_result turns into a single Anthropic user message.
+            if let Some(last) = anth_msgs.last_mut() {
+                if last.get("role").and_then(Value::as_str) == Some("user") {
+                    if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                        if arr
+                            .first()
+                            .and_then(|b| b.get("type"))
+                            .and_then(Value::as_str)
+                            == Some("tool_result")
+                        {
+                            arr.push(block);
+                            continue;
+                        }
+                    }
+                }
+            }
+            anth_msgs.push(json!({"role": "user", "content": [block]}));
+            continue;
+        }
+        let mapped_role = if role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        if mapped_role == "assistant" {
+            if let Some(tool_calls) = m.get("tool_calls").and_then(Value::as_array) {
+                if !tool_calls.is_empty() {
+                    let mut blocks = Vec::new();
+                    if let Some(c) = m.get("content") {
+                        match c {
+                            Value::String(s) if !s.is_empty() => {
+                                blocks.push(json!({"type": "text", "text": s}));
+                            }
+                            Value::Array(arr) => blocks.extend(arr.iter().cloned()),
+                            _ => {}
+                        }
+                    }
+                    for tc in tool_calls {
+                        let id = tc.get("id").and_then(Value::as_str).unwrap_or("toolu_0");
+                        let func = tc.get("function").unwrap_or(tc);
+                        let name = func.get("name").and_then(Value::as_str).unwrap_or("");
+                        let input: Value = match func.get("arguments") {
+                            Some(Value::String(raw)) => {
+                                serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(other) if other.is_object() => other.clone(),
+                            _ => json!({}),
+                        };
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": input,
+                        }));
+                    }
+                    anth_msgs.push(json!({"role": "assistant", "content": blocks}));
+                    continue;
+                }
+            }
+        }
+        let content = match m.get("content") {
+            Some(Value::Array(parts)) => Value::Array(
+                parts
+                    .iter()
+                    .filter_map(convert_openai_content_part_to_anthropic)
+                    .collect(),
+            ),
+            Some(Value::Null) | None => Value::String(String::new()),
+            Some(other) => other.clone(),
+        };
+        anth_msgs.push(json!({ "role": mapped_role, "content": content }));
+    }
+    if anth_msgs.is_empty() {
+        anth_msgs.push(json!({"role": "user", "content": ""}));
+    }
+
+    let final_system = if system_blocks.is_empty() {
+        None
+    } else if system_was_array
+        || system_blocks
+            .iter()
+            .any(|b| b.get("cache_control").is_some())
+    {
+        Some(Value::Array(system_blocks))
+    } else if system_blocks.len() == 1 {
+        system_blocks[0]
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|s| Value::String(s.to_owned()))
+    } else {
+        let joined = system_blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Some(Value::String(joined))
+    };
+    (final_system, anth_msgs)
+}
+
+fn convert_messages_to_openai(
+    messages: &[Value],
+    system_value: Option<&Value>,
+    input_is_anthropic: bool,
+) -> Vec<Value> {
+    let mut final_msgs = Vec::with_capacity(messages.len() + 1);
+    if let Some(sv) = system_value {
+        let sp = flatten_text_blocks(sv);
+        let sp = sp.trim();
+        if !sp.is_empty() {
+            let already_has_system = messages
+                .first()
+                .and_then(|m| m.get("role"))
+                .and_then(Value::as_str)
+                .is_some_and(|r| matches!(r, "system" | "developer"));
+            if !already_has_system {
+                final_msgs.push(json!({"role": "system", "content": sp}));
+            }
+        }
+    }
+    if !input_is_anthropic {
+        final_msgs.extend(messages.iter().cloned());
+        return final_msgs;
+    }
+
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        let Some(blocks) = m.get("content").and_then(Value::as_array) else {
+            final_msgs.push(m.clone());
+            continue;
+        };
+        if role == "assistant" {
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+            for b in blocks {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            text_parts.push(t.to_owned());
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = b.get("id").and_then(Value::as_str).unwrap_or("call_0");
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                        let args = serde_json::to_string(
+                            b.get("input").unwrap_or(&Value::Object(Map::new())),
+                        )
+                        .unwrap_or_else(|_| "{}".to_owned());
+                        tool_calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": args }
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Map::new();
+            out.insert("role".into(), Value::String("assistant".into()));
+            if text_parts.is_empty() && !tool_calls.is_empty() {
+                out.insert("content".into(), Value::Null);
+            } else {
+                out.insert("content".into(), Value::String(text_parts.join("")));
+            }
+            if !tool_calls.is_empty() {
+                out.insert("tool_calls".into(), Value::Array(tool_calls));
+            }
+            final_msgs.push(Value::Object(out));
+        } else {
+            let mut other_parts = Vec::new();
+            for b in blocks {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("tool_result") => {
+                        let id = b
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("call_0");
+                        let content_text = match b.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(v) => flatten_text_blocks(v),
+                            None => String::new(),
+                        };
+                        final_msgs.push(json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": content_text,
+                        }));
+                    }
+                    Some("image") => {
+                        if let Some(src) = b.get("source").and_then(Value::as_object) {
+                            let url = if src.get("type").and_then(Value::as_str) == Some("base64") {
+                                let mt = src
+                                    .get("media_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("image/png");
+                                let data = src.get("data").and_then(Value::as_str).unwrap_or("");
+                                format!("data:{mt};base64,{data}")
+                            } else {
+                                src.get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned()
+                            };
+                            other_parts
+                                .push(json!({"type": "image_url", "image_url": {"url": url}}));
+                        }
+                    }
+                    _ => other_parts.push(b.clone()),
+                }
+            }
+            if !other_parts.is_empty() {
+                final_msgs.push(json!({ "role": role, "content": other_parts }));
+            }
+        }
+    }
+    final_msgs
+}
+
 pub(crate) fn build_upstream_chat_request(
     target: &ResolvedProviderTarget,
     messages: &[Value],
@@ -156,6 +636,23 @@ pub(crate) fn build_upstream_chat_request(
     temperature: Option<f64>,
     max_tokens: Option<u64>,
     tools: Option<&Value>,
+) -> (String, Vec<(String, String)>, Vec<u8>) {
+    let sys_val = system_prompt.map(|s| Value::String(s.to_owned()));
+    let opts = UpstreamChatOptions {
+        system_value: sys_val.as_ref(),
+        temperature,
+        max_tokens,
+        tools,
+        ..UpstreamChatOptions::default()
+    };
+    build_upstream_chat_request_with_options(target, messages, stream, &opts)
+}
+
+pub(crate) fn build_upstream_chat_request_with_options(
+    target: &ResolvedProviderTarget,
+    messages: &[Value],
+    stream: bool,
+    opts: &UpstreamChatOptions<'_>,
 ) -> (String, Vec<(String, String)>, Vec<u8>) {
     let mut hdrs = vec![
         ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -173,7 +670,11 @@ pub(crate) fn build_upstream_chat_request(
     }
 
     if is_anthropic_protocol(&target.protocol) {
-        if !target.api_key.is_empty() {
+        if !target.api_key.is_empty()
+            && !hdrs.iter().any(|(name, _)| {
+                name.eq_ignore_ascii_case("x-api-key") || name.eq_ignore_ascii_case("authorization")
+            })
+        {
             hdrs.push(("x-api-key".to_owned(), target.api_key.clone()));
         }
         if !hdrs
@@ -182,76 +683,214 @@ pub(crate) fn build_upstream_chat_request(
         {
             hdrs.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
         }
-        let mut sys_parts: Vec<String> = Vec::new();
-        if let Some(sp) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-            sys_parts.push(sp.to_owned());
-        }
-        let mut anth_msgs = Vec::new();
-        for m in messages {
-            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-            if role == "system" {
-                if let Some(txt) = m.get("content").and_then(Value::as_str) {
-                    if !txt.trim().is_empty() {
-                        sys_parts.push(txt.trim().to_owned());
-                    }
-                }
-            } else {
-                let mapped_role = if role == "assistant" {
-                    "assistant"
-                } else {
-                    "user"
-                };
-                anth_msgs.push(json!({
-                    "role": mapped_role,
-                    "content": m.get("content").cloned().unwrap_or_else(|| Value::String(String::new())),
-                }));
+        if let Some(beta) = opts.anthropic_beta.map(str::trim).filter(|s| !s.is_empty()) {
+            if !hdrs
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+            {
+                hdrs.push(("anthropic-beta".to_owned(), beta.to_owned()));
             }
         }
-        if anth_msgs.is_empty() {
-            anth_msgs.push(json!({"role": "user", "content": ""}));
-        }
+        let (system_val, anth_msgs) = convert_messages_to_anthropic(messages, opts.system_value);
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
         body.insert("messages".to_owned(), Value::Array(anth_msgs));
-        body.insert(
-            "max_tokens".to_owned(),
-            Value::from(max_tokens.unwrap_or(4096)),
-        );
+        let thinking_val = if let Some(th) = opts.thinking {
+            Some(th.clone())
+        } else if let Some(effort) = opts.reasoning_effort {
+            let budget: Option<u64> = match effort.trim().to_ascii_lowercase().as_str() {
+                "low" => Some(2048),
+                "medium" => Some(8192),
+                "high" | "xhigh" | "max" => Some(16384),
+                _ => None,
+            };
+            budget.map(|b| json!({"type": "enabled", "budget_tokens": b}))
+        } else {
+            None
+        };
+        let requested_max = opts.max_tokens.or(opts.max_completion_tokens);
+        let min_for_thinking = thinking_val
+            .as_ref()
+            .and_then(|t| t.get("budget_tokens"))
+            .and_then(Value::as_u64)
+            .map(|b| b.saturating_add(1024));
+        let effective_max = match (requested_max, min_for_thinking) {
+            (Some(m), _) => m,
+            (None, Some(min_t)) => min_t.max(4096),
+            (None, None) => 4096,
+        };
+        body.insert("max_tokens".to_owned(), Value::from(effective_max));
         body.insert("stream".to_owned(), Value::Bool(stream));
-        if !sys_parts.is_empty() {
-            body.insert("system".to_owned(), Value::String(sys_parts.join("\n\n")));
+        if let Some(sys) = system_val {
+            body.insert("system".to_owned(), sys);
         }
-        if let Some(t) = temperature {
+        if let Some(t) = opts.temperature {
             body.insert("temperature".to_owned(), Value::from(t));
+        }
+        if let Some(tp) = opts.top_p {
+            body.insert("top_p".to_owned(), Value::from(tp));
+        }
+        if let Some(tk) = opts.top_k {
+            body.insert("top_k".to_owned(), Value::from(tk));
+        }
+        if let Some(stop) = opts.stop {
+            match stop {
+                Value::String(s) if !s.is_empty() => {
+                    body.insert("stop_sequences".to_owned(), json!([s]));
+                }
+                Value::Array(arr) if !arr.is_empty() => {
+                    body.insert("stop_sequences".to_owned(), Value::Array(arr.clone()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(tl) = opts.tools.and_then(Value::as_array) {
+            if !tl.is_empty() {
+                let converted: Vec<Value> =
+                    tl.iter().filter_map(openai_tool_to_anthropic).collect();
+                if !converted.is_empty() {
+                    body.insert("tools".to_owned(), Value::Array(converted));
+                }
+            }
+        }
+        if let Some(tc) = opts.tool_choice {
+            if let Some(mapped) = openai_tool_choice_to_anthropic(tc, opts.parallel_tool_calls) {
+                body.insert("tool_choice".to_owned(), mapped);
+            }
+        } else if opts.parallel_tool_calls == Some(false) && body.contains_key("tools") {
+            body.insert(
+                "tool_choice".to_owned(),
+                json!({"type": "auto", "disable_parallel_tool_use": true}),
+            );
+        }
+        if let Some(th) = thinking_val {
+            body.insert("thinking".to_owned(), th);
+        }
+        if let Some(meta) = opts.metadata {
+            body.insert("metadata".to_owned(), meta.clone());
+        }
+        if let Some(tier) = opts.service_tier {
+            body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
         }
         let url = if target.base_url.ends_with("/messages") {
             target.base_url.clone()
         } else {
-            format!("{}/messages", target.base_url)
+            format!("{}/messages", target.base_url.trim_end_matches('/'))
         };
         let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
         return (url, hdrs, bytes);
     }
 
-    if !target.api_key.is_empty() {
+    if !target.api_key.is_empty()
+        && !hdrs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
         hdrs.push((
             "Authorization".to_owned(),
             format!("Bearer {}", target.api_key),
         ));
     }
-    let mut final_msgs = Vec::with_capacity(messages.len() + 1);
-    if let Some(sp) = system_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        let already_has_system = messages
-            .first()
-            .and_then(|m| m.get("role"))
-            .and_then(Value::as_str)
-            == Some("system");
-        if !already_has_system {
-            final_msgs.push(json!({"role": "system", "content": sp}));
-        }
-    }
-    final_msgs.extend(messages.iter().cloned());
 
+    if is_responses_protocol(&target.protocol) {
+        let openai_msgs =
+            convert_messages_to_openai(messages, opts.system_value, opts.input_is_anthropic);
+        let mut instructions_parts = Vec::new();
+        let mut non_sys = Vec::new();
+        for m in &openai_msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+            if matches!(role, "system" | "developer") {
+                if let Some(content) = m.get("content") {
+                    let txt = flatten_text_blocks(content);
+                    if !txt.trim().is_empty() {
+                        instructions_parts.push(txt);
+                    }
+                }
+            } else {
+                non_sys.push(m.clone());
+            }
+        }
+        let mut reverse = Map::new();
+        let wire_ids = Map::new();
+        let empty_set = std::collections::HashSet::new();
+        let input_items = crate::llm_wire::responses_outbound::responses_out_messages_to_input(
+            &non_sys,
+            &mut reverse,
+            &wire_ids,
+            false,
+            false,
+            &empty_set,
+            false,
+            "auto",
+        )
+        .ok()
+        .and_then(|v| v.get("items").cloned())
+        .unwrap_or_else(|| Value::Array(non_sys));
+        let mut body = Map::new();
+        body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
+        body.insert("input".to_owned(), input_items);
+        body.insert("stream".to_owned(), Value::Bool(stream));
+        if !instructions_parts.is_empty() {
+            body.insert(
+                "instructions".to_owned(),
+                Value::String(instructions_parts.join("\n\n")),
+            );
+        }
+        if let Some(t) = opts.temperature {
+            body.insert("temperature".to_owned(), Value::from(t));
+        }
+        if let Some(tp) = opts.top_p {
+            body.insert("top_p".to_owned(), Value::from(tp));
+        }
+        if let Some(mt) = opts.max_completion_tokens.or(opts.max_tokens) {
+            body.insert("max_output_tokens".to_owned(), Value::from(mt));
+        }
+        if let Some(tl) = opts.tools.and_then(Value::as_array) {
+            let openai_tools: Vec<Value> = tl.iter().filter_map(anthropic_tool_to_openai).collect();
+            if let Ok(converted) =
+                crate::llm_wire::responses_outbound::convert_tools(&openai_tools, &mut reverse)
+            {
+                if !converted.is_empty() {
+                    body.insert("tools".to_owned(), Value::Array(converted));
+                }
+            }
+        }
+        if let Some(tc) = opts.tool_choice {
+            let normalized_tc = anthropic_tool_choice_to_openai(tc);
+            if let Ok(converted) = crate::llm_wire::responses_outbound::convert_tool_choice(
+                &normalized_tc,
+                &mut reverse,
+                false,
+            ) {
+                body.insert("tool_choice".to_owned(), converted);
+            }
+        }
+        if let Some(ptc) = opts.parallel_tool_calls {
+            body.insert("parallel_tool_calls".to_owned(), Value::Bool(ptc));
+        }
+        if let Some(rf) = opts.response_format {
+            if let Ok(Some(fmt)) = crate::llm_wire::responses_outbound::responses_text_format(rf) {
+                body.insert("text".to_owned(), json!({"format": fmt}));
+            }
+        }
+        if let Some(r) = opts.reasoning {
+            body.insert("reasoning".to_owned(), r.clone());
+        } else if let Some(effort) = opts.reasoning_effort {
+            body.insert("reasoning".to_owned(), json!({"effort": effort}));
+        }
+        if let Some(store) = opts.store {
+            body.insert("store".to_owned(), Value::Bool(store));
+        }
+        if let Some(meta) = opts.metadata {
+            body.insert("metadata".to_owned(), meta.clone());
+        }
+        let url = crate::llm_wire::responses_inbound::responses_url(&target.base_url);
+        let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
+        return (url, hdrs, bytes);
+    }
+
+    let final_msgs =
+        convert_messages_to_openai(messages, opts.system_value, opts.input_is_anthropic);
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(target.wire_model.clone()));
     body.insert("messages".to_owned(), Value::Array(final_msgs));
@@ -259,16 +898,82 @@ pub(crate) fn build_upstream_chat_request(
     if stream {
         body.insert("stream_options".to_owned(), json!({"include_usage": true}));
     }
-    if let Some(t) = temperature {
+    if let Some(t) = opts.temperature {
         body.insert("temperature".to_owned(), Value::from(t));
     }
-    if let Some(mt) = max_tokens {
+    if let Some(tp) = opts.top_p {
+        body.insert("top_p".to_owned(), Value::from(tp));
+    }
+    if let Some(mct) = opts.max_completion_tokens {
+        body.insert("max_completion_tokens".to_owned(), Value::from(mct));
+    } else if let Some(mt) = opts.max_tokens {
         body.insert("max_tokens".to_owned(), Value::from(mt));
     }
-    if let Some(tl) = tools {
-        if tl.as_array().is_some_and(|a| !a.is_empty()) {
-            body.insert("tools".to_owned(), tl.clone());
+    if let Some(stop) = opts.stop {
+        body.insert("stop".to_owned(), stop.clone());
+    }
+    if let Some(seed) = opts.seed {
+        body.insert("seed".to_owned(), Value::from(seed));
+    }
+    if let Some(pp) = opts.presence_penalty {
+        body.insert("presence_penalty".to_owned(), Value::from(pp));
+    }
+    if let Some(fp) = opts.frequency_penalty {
+        body.insert("frequency_penalty".to_owned(), Value::from(fp));
+    }
+    if let Some(rf) = opts.response_format {
+        body.insert("response_format".to_owned(), rf.clone());
+    }
+    if let Some(tl) = opts.tools.and_then(Value::as_array) {
+        if !tl.is_empty() {
+            let converted: Vec<Value> = tl.iter().filter_map(anthropic_tool_to_openai).collect();
+            if !converted.is_empty() {
+                body.insert("tools".to_owned(), Value::Array(converted));
+            }
         }
+    }
+    if let Some(tc) = opts.tool_choice {
+        body.insert(
+            "tool_choice".to_owned(),
+            anthropic_tool_choice_to_openai(tc),
+        );
+    }
+    if let Some(ptc) = opts.parallel_tool_calls {
+        body.insert("parallel_tool_calls".to_owned(), Value::Bool(ptc));
+    }
+    if let Some(effort) = opts.reasoning_effort {
+        body.insert(
+            "reasoning_effort".to_owned(),
+            Value::String(effort.to_owned()),
+        );
+    } else if let Some(th) = opts.thinking.and_then(Value::as_object) {
+        if th.get("type").and_then(Value::as_str) == Some("enabled") {
+            let effort = match th
+                .get("budget_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(8192)
+            {
+                0..=3000 => "low",
+                3001..=10000 => "medium",
+                _ => "high",
+            };
+            body.insert("reasoning_effort".to_owned(), Value::String(effort.into()));
+        }
+    }
+    if let Some(r) = opts.reasoning {
+        body.insert("reasoning".to_owned(), r.clone());
+    }
+    if let Some(u) = opts.user {
+        body.insert("user".to_owned(), Value::String(u.to_owned()));
+    }
+    if let Some(meta) = opts.metadata {
+        body.insert("metadata".to_owned(), meta.clone());
+    }
+    if let Some(tier) = opts.service_tier {
+        body.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
+    }
+    if let Some(store) = opts.store {
+        body.insert("store".to_owned(), Value::Bool(store));
     }
     let url = tofu_core_utils::provider_endpoint::openai_chat(&target.base_url);
     let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
@@ -290,6 +995,8 @@ pub(super) fn parse_blocking_completion(
     };
     let terminal = if is_anthropic_protocol(protocol) {
         raw["content"].is_array() && has_finish_reason(&raw["stop_reason"])
+    } else if is_responses_protocol(protocol) {
+        raw["output"].is_array() || raw["object"].as_str() == Some("response")
     } else {
         let choice = &raw["choices"][0];
         choice["message"].is_object() && has_finish_reason(&choice["finish_reason"])

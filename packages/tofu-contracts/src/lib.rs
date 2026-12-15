@@ -45,6 +45,7 @@ pub mod paper_build_viewer;
 pub mod paper_library;
 pub mod password_session;
 pub mod pending_guidance;
+pub mod plugin_manifest;
 pub mod project_dispatch;
 pub mod project_dispatch_cutover;
 pub mod project_file_completion;

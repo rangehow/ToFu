@@ -181,7 +181,7 @@ impl PushHubEventSink {
 
 impl EventSink for PushHubEventSink {
     fn publish(&self, event: &Value) {
-        if self.hub.client_count() == 0 {
+        if self.hub.client_count() == 0 && !self.hub.has_observers() {
             return;
         }
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {

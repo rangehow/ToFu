@@ -18,8 +18,19 @@ use crate::push::client::{PushClient, Stream};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::mpsc;
 
 pub type SocketId = u64;
+
+/// Structured event delivered to non-WebSocket hub observers (such as the
+/// outbound signed webhook dispatcher).
+#[derive(Clone, Debug)]
+pub struct PushEventEnvelope {
+    pub channel: String,
+    pub task_id: String,
+    pub owner_user_id: String,
+    pub payload: Arc<str>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirrorChange {
@@ -76,8 +87,10 @@ struct HubMeta {
 pub struct PushHub {
     draining: AtomicBool,
     generation: AtomicU64,
+    has_observers: AtomicBool,
     meta: Mutex<HubMeta>,
     owners: RwLock<HashMap<String, Arc<Mutex<OwnerPushState>>>>,
+    observers: Mutex<Vec<mpsc::UnboundedSender<PushEventEnvelope>>>,
 }
 
 enum DeliveryTargets {
@@ -89,6 +102,47 @@ enum DeliveryTargets {
 impl PushHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Register an observer channel that receives every non-draining published
+    /// frame even when zero WebSocket clients are currently attached.
+    pub fn register_observer(&self, tx: mpsc::UnboundedSender<PushEventEnvelope>) {
+        let mut observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        observers.push(tx);
+        self.has_observers.store(true, Ordering::Release);
+    }
+
+    /// Whether at least one live observer (e.g. outbound webhook dispatcher)
+    /// is listening on this hub.
+    pub fn has_observers(&self) -> bool {
+        self.has_observers.load(Ordering::Acquire)
+    }
+
+    fn notify_observers(&self, channel: &str, task_id: &str, owner: &str, text: &Arc<str>) {
+        if !self.has_observers.load(Ordering::Acquire) {
+            return;
+        }
+        let mut observers = self
+            .observers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if observers.is_empty() {
+            self.has_observers.store(false, Ordering::Release);
+            return;
+        }
+        let env = PushEventEnvelope {
+            channel: channel.to_owned(),
+            task_id: task_id.to_owned(),
+            owner_user_id: owner.to_owned(),
+            payload: Arc::clone(text),
+        };
+        observers.retain(|tx| tx.send(env.clone()).is_ok());
+        if observers.is_empty() {
+            self.has_observers.store(false, Ordering::Release);
+        }
     }
 
     fn meta(&self) -> std::sync::MutexGuard<'_, HubMeta> {
@@ -315,6 +369,7 @@ impl PushHub {
         if self.draining.load(Ordering::Acquire) {
             return 0;
         }
+        self.notify_observers(channel, task_id, owner, &text);
         let Some(shard) = self.owner_shard(owner) else {
             return 0;
         };

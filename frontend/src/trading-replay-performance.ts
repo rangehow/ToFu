@@ -1,9 +1,9 @@
 /** Terminal equity and risk statistics for the selected replay. */
 
-import type { PluginApiHostV1 } from './plugins/ports';
+import type { TradingPluginApiHostV1 } from './trading-plugin-host';
 import { mountTerminalReplayReport, renderReplayReportRows } from './trading-replay-report';
 
-export function mountTradingReplayPerformance(root: HTMLElement, host: PluginApiHostV1) {
+export function mountTradingReplayPerformance(root: HTMLElement, host: TradingPluginApiHostV1) {
   const panel = root.querySelector<HTMLDetailsElement>('#tradingReplayPerformance');
   return mountTerminalReplayReport(panel, host.api.trading.replayPerformance, (result, data) => {
     const risk = result.querySelector<HTMLElement>('#tradingReplayRisk');

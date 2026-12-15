@@ -60,11 +60,13 @@ instruction-file metadata probes for an unchanged 128-package listing (three to
 one per package), with exact result equality. This is a filesystem-operation
 reduction, not an end-to-end latency claim.
 
-Project discovery reads `.tofu/skills`, `.agents/skills`, `.codex/skills`, then
-`bundles/meituan/skills`, in the order declared by `packages/tofu-front-rs/host/src/routes/skills.rs`.
+Project discovery reads `.tofu/skills`, `.agents/skills`, `.codex/skills`, plus
+any relative `[skills].paths` declared by valid `tofu-plugin.toml` manifests under
+`plugins/` or `.tofu/plugins/`, in the order declared by
+`packages/tofu-front-rs/host/src/routes/skills.rs`.
 Owner-global packages live outside any project, under the server data root's
-`skills/users/<owner>` store. Internal-only source packages under `bundles/`
-reach internal/personal source exports, never the opensource mirror. Their
+`skills/users/<owner>` store (cross-platform ZIP installation via
+`POST /api/v4/skills/install`). Their
 content manifest records reviewed file hashes; it is not an upstream signature,
 a credential store, or live-platform acceptance. Installed packages may keep
 owner-specific overrides. Skills are owner-global (owner decision

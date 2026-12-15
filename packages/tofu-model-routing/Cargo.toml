@@ -13,6 +13,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 tofu-bytes-util = { path = "../tofu-bytes-util" }
+tofu-contracts = { path = "../tofu-contracts", default-features = false }
 ipnet = "2"
 percent-encoding = "2"
 regex.workspace = true

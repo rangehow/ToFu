@@ -71,6 +71,7 @@ pub mod mcp;
 pub mod mcp_media_ext;
 pub mod media;
 mod media_document_upload;
+pub mod media_generations;
 pub mod memory;
 pub mod meta;
 pub mod mobile;
@@ -423,6 +424,7 @@ pub struct NativeRoutes {
     /// fast path; the JSON carries the recovery timestamp and last cause.
     storage_health: Mutex<Value>,
     storage_ready: AtomicBool,
+    media_generation_runtime: media_generations::MediaGenerationRuntime,
 }
 
 impl NativeRoutes {
@@ -504,6 +506,7 @@ impl NativeRoutes {
                 "host": Value::Null,
             })),
             storage_ready: AtomicBool::new(true),
+            media_generation_runtime: media_generations::MediaGenerationRuntime::default(),
         })
     }
 
@@ -1022,6 +1025,10 @@ impl NativeRoutes {
 
     pub(crate) fn push_hub(&self) -> Option<&Arc<PushHub>> {
         self.push_hub.as_ref()
+    }
+
+    pub(crate) fn media_generation_runtime(&self) -> &media_generations::MediaGenerationRuntime {
+        &self.media_generation_runtime
     }
 
     pub(crate) fn browser_bridge(&self) -> Option<&Arc<dyn tofu_browser::bridge::BridgePort>> {

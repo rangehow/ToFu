@@ -76,32 +76,69 @@ pub fn infer_non_chat_capability(model_id: &str) -> Option<&'static str> {
         "imagen",
         "nano-banana",
         "qwen-image",
+        "seedream",
+        "doubao-seedream",
+        "wanx",
+        "image-01",
+        "minimax-image",
+        "kolors",
+        "kling-image",
         "flux-",
         "midjourney",
         "stable-diffusion",
+        "-image-preview",
+        "-image",
     ]
     .iter()
     .any(|p| tail.contains(p))
-        || (tail.starts_with("wan") && tail.contains("image"))
+        || (tail.starts_with("wan") && (tail.contains("image") || tail.contains("t2i")))
     {
         return Some("image_gen");
     }
     if [
-        "sora", "veo", "kling", "genie-", "seedance", "hailuo", "pixverse", "vidu",
+        "sora",
+        "veo",
+        "kling",
+        "genie-",
+        "seedance",
+        "hailuo",
+        "minimax-h3",
+        "pixverse",
+        "vidu",
+        "grok-imagine-video",
+        "gen4",
     ]
     .iter()
     .any(|p| tail.contains(p))
         || tail.ends_with("-video")
         || tail.contains("-video-")
+        || (tail.starts_with("wan")
+            && (tail.contains("t2v") || tail.contains("i2v") || tail.contains("kf2v")))
     {
         return Some("video_gen");
     }
-    if ["lyria", "suno", "udio"].iter().any(|p| tail.contains(p)) || tail.starts_with("music-") {
-        return Some("audio_gen");
-    }
-    if ["-tts", "tts-", "text-to-speech", "cosyvoice", "fish-speech"]
+    if ["lyria", "suno", "udio", "chirp-v"]
         .iter()
         .any(|p| tail.contains(p))
+        || tail.starts_with("music-")
+        || tail.contains("-music")
+    {
+        return Some("audio_gen");
+    }
+    if [
+        "-tts",
+        "tts-",
+        "text-to-speech",
+        "cosyvoice",
+        "fish-speech",
+        "qwen-tts",
+        "speech-01",
+        "speech-02",
+        "speech-2.",
+        "minimax-speech",
+    ]
+    .iter()
+    .any(|p| tail.contains(p))
         || tail == "tts"
     {
         return Some("tts");

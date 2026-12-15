@@ -51,6 +51,7 @@ pub(super) fn max_mutation_body_bytes(method: &Method, path: &str) -> usize {
             path,
             "/api/v4/media/attachments"
                 | "/api/v4/media/attachments/archive"
+                | "/api/v4/media/generations"
                 | "/api/v4/knowledge/documents"
                 | "/api/v4/skills/install"
                 | "/api/v4/slides/import-template"
@@ -146,7 +147,9 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
                 mcp::claims_mutation(method, path) || mcp_media_ext::claims_mutation(method, path)
             }
             "media" => {
-                media::claims_mutation(method, path) || mcp_media_ext::claims_mutation(method, path)
+                media_generations::claims_mutation(method, path)
+                    || media::claims_mutation(method, path)
+                    || mcp_media_ext::claims_mutation(method, path)
             }
             "memory" => memory::claims_mutation(method, path),
             "mobile" => mobile::claims_mutation(method, path),
@@ -414,6 +417,9 @@ fn dispatch_v4<'a>(
             mcp_media_ext::handle(routes, m, p, h, b, auth, rid).await
         })),
         "media" => Some(Box::pin(async move {
+            if let Some(resp) = media_generations::handle(routes, m, p, q, h, b, auth, rid).await {
+                return Some(resp);
+            }
             if let Some(resp) = media::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
             }

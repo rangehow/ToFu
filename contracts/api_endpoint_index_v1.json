@@ -7729,6 +7729,26 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/media/assets/<asset_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Stream or download an owner-scoped generated media asset",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "get_media_asset_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/media/attachments",
       "transport": "http",
@@ -7827,6 +7847,101 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/media.rs",
         "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/capabilities",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped multimodal generation capabilities unlocked by bound subscriptions and credentials",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "media_capabilities_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/generations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped multimodal generation jobs and persisted assets",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "list_media_generations_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/media/generations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create a unified multimodal generation job (image, video, music, or speech)",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "create_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/generations/<generation_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Get a persisted multimodal generation job and its assets",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "get_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/media/generations/<generation_id>/cancel",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Cancel an active multimodal generation job",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "cancel_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
       ]
     },
     {

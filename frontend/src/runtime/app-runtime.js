@@ -10739,7 +10739,7 @@ function newChat() {
     prevConv.imageGenEnabled = !!imageGenEnabled;
     prevConv.imageGenMode = !!imageGenMode;
     if (imageGenMode) {
-      prevConv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      prevConv.imageGenModel = _igSelectedModel || '';
       prevConv.imageGenProviderId = _igSelectedProviderId || '';
       prevConv.imageGenCount = _igSelectedCount || 1;
       prevConv.imageGenAspect = _igSelectedAspect || '1:1';
@@ -10856,7 +10856,7 @@ function loadConversation(id, options = {}) {
       disabledTools: typeof _normalizeDisabledToolRules === 'function' ? _normalizeDisabledToolRules(disabledTools) : [],
     };
     if (imageGenMode) {
-      outgoingSettings.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+      outgoingSettings.imageGenModel = _igSelectedModel || '';
       outgoingSettings.imageGenProviderId = _igSelectedProviderId || '';
       outgoingSettings.imageGenCount = _igSelectedCount || 1;
       outgoingSettings.imageGenAspect = _igSelectedAspect || '1:1';
@@ -15788,7 +15788,7 @@ function captureActiveConversationSettings() {
    * conversations accurately record which model was actually used, without
    * polluting the chat model field (which _applyModelUI reads on restore). */
   if (imageGenMode) {
-    conv.imageGenModel = _igSelectedModel || 'gemini-3.1-flash-image-preview';
+    conv.imageGenModel = _igSelectedModel || '';
     conv.imageGenProviderId = _igSelectedProviderId || '';
     conv.imageGenCount = _igSelectedCount || 1;
     conv.imageGenAspect = _igSelectedAspect || '1:1';

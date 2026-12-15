@@ -348,6 +348,14 @@
     }
    ],
    "runtimeExports": [
+    "enterImageGenMode",
+    "exitImageGenMode",
+    "generateImageDirect",
+    "selectIgAspect",
+    "selectIgCount",
+    "selectIgModel",
+    "selectIgResolution",
+    "toggleIgModelDropdown",
     "_igCancelGeneration",
     "_igRetryGenerationTurn",
     "_igUpdateGenButton",

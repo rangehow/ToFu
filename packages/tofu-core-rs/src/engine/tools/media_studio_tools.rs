@@ -1607,7 +1607,7 @@ pub fn run_paid_media_generation_with_context(
     let spend_kind = match tool_name {
         "generate_image" => MediaSpendKind::Image,
         "generate_video" => MediaSpendKind::Video,
-        "generate_audio_stem" => MediaSpendKind::Audio,
+        "generate_music" | "generate_audio_stem" => MediaSpendKind::Audio,
         "generate_speech" => MediaSpendKind::Speech,
         other => return Err(format!("unknown media generation tool '{other}'")),
     };

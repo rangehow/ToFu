@@ -12386,6 +12386,124 @@
           "required": false
         }
       ]
+    },
+    {
+      "type": "media_generation.updated",
+      "channel": "media_generation",
+      "task": "generation-id",
+      "purpose": "Live state and progress update emitted whenever a unified multimodal generation job advances through queued/submitting/rendering/downloading (routes/media_generations.rs).",
+      "since": 1,
+      "fields": {
+        "generationId": "Durable multimodal generation job identifier.",
+        "modality": "Generation modality ('image', 'video', 'music', or 'speech').",
+        "status": "Current persistent state-machine status.",
+        "progressPercent": "Optional completion percentage in [0, 100].",
+        "stageMessage": "Optional human-readable stage detail.",
+        "providerId": "Selected provider identifier.",
+        "modelId": "Selected model identifier.",
+        "updatedAtMs": "Monotonic server update timestamp in milliseconds."
+      },
+      "schema": [
+        {
+          "name": "generationId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "modality",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "progressPercent",
+          "kind": "int",
+          "required": false
+        },
+        {
+          "name": "stageMessage",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "providerId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "modelId",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "updatedAtMs",
+          "kind": "int",
+          "required": true
+        }
+      ]
+    },
+    {
+      "type": "media_generation.settled",
+      "channel": "media_generation",
+      "task": "generation-id",
+      "purpose": "Terminal completion frame emitted when a unified multimodal generation job reaches ready, failed, or cancelled (routes/media_generations.rs).",
+      "since": 1,
+      "fields": {
+        "generationId": "Durable multimodal generation job identifier.",
+        "modality": "Generation modality ('image', 'video', 'music', or 'speech').",
+        "status": "Terminal status ('ready', 'failed', or 'cancelled').",
+        "assets": "Optional list of persisted MediaAsset summaries when status is 'ready'.",
+        "actualCostUsd": "Optional settled cost in USD.",
+        "error": "Optional failure diagnostic message when status is 'failed'.",
+        "errorCode": "Optional machine-readable failure code.",
+        "finishedAtMs": "Terminal timestamp in milliseconds."
+      },
+      "schema": [
+        {
+          "name": "generationId",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "modality",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "status",
+          "kind": "str",
+          "required": true
+        },
+        {
+          "name": "assets",
+          "kind": "list",
+          "required": false
+        },
+        {
+          "name": "actualCostUsd",
+          "kind": "int | number",
+          "required": false
+        },
+        {
+          "name": "error",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "errorCode",
+          "kind": "str",
+          "required": false
+        },
+        {
+          "name": "finishedAtMs",
+          "kind": "int",
+          "required": true
+        }
+      ]
     }
   ]
 }

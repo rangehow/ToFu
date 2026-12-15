@@ -4451,3 +4451,136 @@ fn swarm_registry_manage_agents_stop_land_and_cleanup_lifecycle() {
     assert_eq!(clean_forced["results"][0]["cleaned"], json!(true));
     assert!(!wt_dirty.exists(), "forced cleanup must remove worktree");
 }
+
+#[test]
+fn reconcile_orphaned_delegated_workers_settles_dead_running_assignments_and_restart_handoff_updates_task_id(
+) {
+    use super::coordination_runtime::{
+        find_assignment, reconcile_orphaned_delegated_workers,
+        record_delegated_worker_restart_handoff,
+    };
+
+    let owner = 1u64;
+    let db = IsolatedTofuDb::start("reconcile-orphans", owner);
+    let client = db.client();
+    let root = temp_dir("reconcile-orphans-data");
+    let proj = root.join("repo-reconcile");
+    init_git_repo(&proj);
+    let proj_str = normalize_project_path(&proj.to_string_lossy());
+    create_conv(
+        &client,
+        owner,
+        "coord-reconcile",
+        &proj_str,
+        "project_coordinator_l1",
+    );
+    bind_project(&client, owner, &proj_str, "coord-reconcile");
+
+    let coord_port = make_port(
+        Arc::clone(&client),
+        owner,
+        proj.clone(),
+        root.clone(),
+        "coord-reconcile",
+        SessionRole::ProjectCoordinatorL1,
+    );
+
+    // 1. Delegate a worker assignment (creates a durable running record + attempt).
+    let (del_err, del_out) = call_tool(
+        &coord_port,
+        "delegate_project_work",
+        json!({
+            "objective": "Audit reconciliation invariant",
+            "title": "Orphan audit",
+            "project_path": proj_str,
+            "idempotency_key": "orphan-reconcile-1",
+        }),
+    );
+    assert!(!del_err, "delegate_project_work failed: {del_out}");
+    let aid = del_out["assignment_id"].as_str().unwrap().to_owned();
+    let old_att = del_out["attempt_id"].as_str().unwrap().to_owned();
+    let worker_conv = del_out["worker_conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Planned restart handoff must update BOTH `attempt_id` and `task_id` + `updated_at_ms`.
+    let scope = json!({
+        "assignmentId": aid,
+        "parentConversationId": "coord-reconcile",
+        "projectPath": proj_str,
+        "workspace": proj_str,
+        "title": "Orphan audit",
+    });
+    record_delegated_worker_restart_handoff(&client, owner, &scope, &old_att, "att-successor-99");
+    let (_, handed_doc, _) = find_assignment(&client, owner, &aid).unwrap().unwrap();
+    assert_eq!(handed_doc["attempt_id"], json!("att-successor-99"));
+    assert_eq!(
+        handed_doc["task_id"],
+        json!("conversation-attempt:att-successor-99")
+    );
+    assert!(handed_doc["updated_at_ms"].as_i64().unwrap_or(0) > 0);
+
+    // 2b. While the delegated worker's job is still live in `worker_job.active.list`,
+    //     reconciliation MUST NOT touch it.
+    assert_eq!(
+        reconcile_orphaned_delegated_workers(&client, owner, &root, None),
+        0,
+        "live queued worker must not be reconciled as orphaned"
+    );
+
+    // 3. Seed an orphaned `"running"` assignment whose worker conversation has ZERO
+    //    live jobs in `worker_job.active.list` (exact post-crash / post-restart /
+    //    post-quota-exhaustion state observed on live project boards).
+    let orphan_aid = "asgn-orphaned-dead-1";
+    let orphan_conv = "worker-orphaned-dead-1";
+    create_conv(&client, owner, orphan_conv, &proj_str, "task_worker_l2");
+    let orphan_key = format!("{owner}:{orphan_aid}");
+    client
+        .command(
+            "record.put",
+            json!({
+                "namespace": "project.worker.assignment.v1",
+                "key": orphan_key,
+                "value": {
+                    "owner": owner,
+                    "assignment_id": orphan_aid,
+                    "parent_conversation_id": "coord-reconcile",
+                    "worker_conversation_id": orphan_conv,
+                    "project_path": proj_str,
+                    "workspace": proj_str,
+                    "title": "Dead orphaned worker",
+                    "status": "running",
+                    "attempt_id": "att-dead-missing-1",
+                    "task_id": "conversation-attempt:att-dead-missing-1",
+                },
+            })
+            .as_object(),
+            Some("seed-orphan-assignment"),
+            None,
+        )
+        .unwrap();
+
+    let reconciled = reconcile_orphaned_delegated_workers(&client, owner, &root, None);
+    assert_eq!(
+        reconciled, 1,
+        "expected 1 orphaned running assignment settled"
+    );
+    let (_, settled_doc, _) = find_assignment(&client, owner, orphan_aid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_doc["status"], json!("failed"));
+    assert_eq!(
+        settled_doc["error_detail"],
+        json!("orphaned_no_live_worker")
+    );
+    assert_eq!(settled_doc["parent_notified_status"], json!("failed"));
+    // The genuinely live assignment from step 1 MUST still be running!
+    let (_, still_live, _) = find_assignment(&client, owner, &aid).unwrap().unwrap();
+    assert_eq!(still_live["status"], json!("running"));
+
+    // Running reconcile again is idempotent (0 additional settlements / wakes).
+    let second = reconcile_orphaned_delegated_workers(&client, owner, &root, None);
+    assert_eq!(second, 0, "reconciliation must be idempotent");
+    let _ = worker_conv;
+}

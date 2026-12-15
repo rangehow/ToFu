@@ -17,7 +17,7 @@ import type { Blend } from './tween';
 
 export type OfficeFacility = 'owner-desk' | 'payroll' | 'coffee-bar' | 'printer' | 'lounge';
 export type OpenTarget =
-  | { kind: 'person'; id: string; mode?: 'brief' | 'chat' }
+  | { kind: 'person'; id: string; mode?: 'brief' | 'chat' | 'board' }
   | { kind: 'document'; id: string }
   | { kind: 'facility'; facility: OfficeFacility };
 export interface WalkPlan { person: string; document: DeskDocument; leaves: boolean }
@@ -46,6 +46,7 @@ export interface WorldSceneText {
   loungeDetail?: (swarms: number, commands: number) => string;
   personWageDetail?: (wage: string, saved: string) => string;
   personHarnessDetail?: (swarms: number, commands: number) => string;
+  roomBoardLabel?: (team: string, done: number, total: number) => string;
 }
 
 export interface WorldScenePorts {
@@ -56,6 +57,9 @@ export interface WorldScenePorts {
   fontFamily: string;
   text: WorldSceneText;
   art: WorldArt;
+  onViewChange?(zoom: number): void;
+  onMarqueeChange?(ids: string[], commit: boolean): void;
+  shortcut?(key: string): boolean;
 }
 
 /** A floor-plan transition, the art fading in, a tooltip appearing and a document landing (presentation). */
@@ -98,12 +102,15 @@ export const SETTLED_ROOM = { alpha: 1, clip: null };
 /** Where a tag goes (its centre); `above`: over the head, so marks go above it. */
 export interface TagAnchor { x: number; y: number; above: boolean }
 
-/** A full-view layer in device pixels: `key` names what it holds, `pending` the key the previous frame wanted;
+/** A world-space cached layer: `key` names its full resolution/content key, `contentKey` its resolution-independent
+ * content key (for instant mip-fallback blits while zooming), `pending` the key the previous frame wanted;
  * the counts say how often frames blitted it, rebuilt it or drew the content directly. */
 export interface CachedLayer {
   canvas: HTMLCanvasElement | null;
   key: string;
+  contentKey: string;
   pending: string;
+  scale: number;
   hits: number;
   builds: number;
   direct: number;
@@ -123,6 +130,7 @@ export function boxOf(pose: Pose): Rect {
 export function statusOf(actor: Actor): Status {
   if (actor.person.emphasis) return actor.person.emphasis;
   if (actor.errand && actor.errand.phase !== 'return') return 'delivering';
+  if (actor.person.state === 'waiting' && actor.person.assignment?.status === 'blocked') return 'blocked';
   return actor.person.state;
 }
 
@@ -156,8 +164,8 @@ export function createSceneLayerStore() {
   let zoneCacheLayout: OfficeLayout | null = null;
   let zoneByKey = new Map<string, ZoneLayout>();
   let lightsCache: { key: string; lights: Light[] } = { key: '', lights: [] };
-  const floorLayer: CachedLayer = { canvas: null, key: '', pending: '', hits: 0, builds: 0, direct: 0 };
-  const lightLayer: CachedLayer = { canvas: null, key: '', pending: '', hits: 0, builds: 0, direct: 0 };
+  const floorLayer: CachedLayer = { canvas: null, key: '', contentKey: '', pending: '', scale: 0, hits: 0, builds: 0, direct: 0 };
+  const lightLayer: CachedLayer = { canvas: null, key: '', contentKey: '', pending: '', scale: 0, hits: 0, builds: 0, direct: 0 };
 
   function zonesMap(layout: OfficeLayout): ReadonlyMap<string, ZoneLayout> {
     if (zoneCacheLayout !== layout) {
@@ -207,63 +215,119 @@ export function createSceneLayerStore() {
     return pattern;
   }
 
-  /** Draws a full-view layer from its cache when `key` (camera transform and content) is unchanged; rebuilds the
-   * cache once a key has held for a frame, so a moving camera or a floor that is still fading or blending draws
-   * directly instead of rebuilding every frame. An empty key always draws directly. */
-  function drawCached(ctx: CanvasRenderingContext2D, slot: CachedLayer, key: string, paint: (target: CanvasRenderingContext2D) => void) {
-    if (key && slot.key !== key && slot.pending === key) {
-      const canvas = slot.canvas ?? document.createElement('canvas');
-      slot.canvas = canvas;
-      if (canvas.width !== ctx.canvas.width || canvas.height !== ctx.canvas.height) {
-        canvas.width = ctx.canvas.width;
-        canvas.height = ctx.canvas.height;
-      }
-      const target = canvas.getContext('2d');
-      if (target) {
-        target.setTransform(1, 0, 0, 1, 0, 0);
-        target.clearRect(0, 0, canvas.width, canvas.height);
-        target.setTransform(ctx.getTransform());
-        target.imageSmoothingEnabled = true;
-        target.imageSmoothingQuality = 'high';
-        paint(target);
-        slot.key = key;
-        slot.builds += 1;
-      }
-    }
-    slot.pending = key;
-    if (!key || slot.key !== key || !slot.canvas) { slot.direct += 1; paint(ctx); return; }
-    slot.hits += 1;
-    const transform = ctx.getTransform();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  /** Blits a world-space offscreen canvas onto `ctx`. When `layerScale` matches the current transform scale
+   * (1:1 device pixels, true throughout steady state and panning up to ART_SCALE), copies only the visible
+   * viewport sub-rectangle under identity transform at integer pixel offsets — zero resampling and zero
+   * bicubic overhead. When zoomed past ART_SCALE or mid-zoom, blits with fast bilinear smoothing. */
+  function blitWorldLayer(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, layout: OfficeLayout, layerScale: number) {
+    const m = ctx.getTransform();
     ctx.globalAlpha = 1;
-    ctx.drawImage(slot.canvas, 0, 0);
-    ctx.setTransform(transform);
+    if (Math.abs(m.a - layerScale) < 1e-3 && Math.abs(m.d - layerScale) < 1e-3 && m.b === 0 && m.c === 0) {
+      const dx = Math.max(0, Math.round(m.e));
+      const dy = Math.max(0, Math.round(m.f));
+      const sx = Math.max(0, Math.round(-m.e));
+      const sy = Math.max(0, Math.round(-m.f));
+      const cw = Math.min(canvas.width - sx, ctx.canvas.width - dx);
+      const ch = Math.min(canvas.height - sy, ctx.canvas.height - dy);
+      if (cw > 0 && ch > 0) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        if (dx > 0 || dy > 0 || dx + cw < ctx.canvas.width || dy + ch < ctx.canvas.height) {
+          ctx.fillStyle = '#1c140e';
+          ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+        }
+        ctx.drawImage(canvas, sx, sy, cw, ch, dx, dy, cw, ch);
+        ctx.setTransform(m);
+      }
+      return;
+    }
+    const prevQuality = ctx.imageSmoothingQuality;
+    ctx.imageSmoothingQuality = 'low';
+    ctx.drawImage(canvas, 0, 0, layout.width, layout.height);
+    ctx.imageSmoothingQuality = prevQuality;
   }
 
-  /** The grade is always drawn into its own layer, rebuilt when `key` changes and every frame while it is empty
-   * (floor moving), so a settled frame blits it. */
-  function drawGradeLayer(ctx: CanvasRenderingContext2D, key: string, paint: (target: CanvasRenderingContext2D) => void) {
+  /** Draws the static floor into a world-space offscreen layer rasterized at exact viewport density
+   * (`Math.min(devicePerUnit, ART_SCALE)`), making it BOTH 100% pan-invariant AND a 1:1 zero-resample pixel copy
+   * on steady and panned frames. While zooming across scales, immediately blits the cached mip with fast bilinear
+   * filtering and upgrades once the zoom settles for one frame. Empty `contentKey` draws directly. */
+  function drawFloorCached(
+    ctx: CanvasRenderingContext2D,
+    layout: OfficeLayout,
+    contentKey: string,
+    devicePerUnit: number,
+    paint: (target: CanvasRenderingContext2D) => void,
+  ) {
+    const slot = floorLayer;
+    if (!contentKey) {
+      slot.pending = '';
+      slot.direct += 1;
+      paint(ctx);
+      return;
+    }
+    const rasterScale = Math.min(devicePerUnit, ART_SCALE);
+    const scaleTag = rasterScale.toFixed(4);
+    const fullKey = `${contentKey}|${scaleTag}`;
+    if (slot.canvas && slot.key === fullKey) {
+      slot.pending = fullKey;
+      slot.hits += 1;
+      blitWorldLayer(ctx, slot.canvas, layout, slot.scale);
+      return;
+    }
+    // Same floor content while actively zooming: reuse existing cached layer for one frame (zero zoom stutter).
+    if (slot.canvas && slot.contentKey === contentKey && slot.pending !== fullKey) {
+      slot.pending = fullKey;
+      slot.hits += 1;
+      blitWorldLayer(ctx, slot.canvas, layout, slot.scale);
+      return;
+    }
+    const width = Math.max(1, Math.ceil(layout.width * rasterScale));
+    const height = Math.max(1, Math.ceil(layout.height * rasterScale));
+    const canvas = slot.canvas ?? document.createElement('canvas');
+    slot.canvas = canvas;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const target = canvas.getContext('2d');
+    if (!target) {
+      slot.direct += 1;
+      paint(ctx);
+      return;
+    }
+    target.setTransform(1, 0, 0, 1, 0, 0);
+    target.clearRect(0, 0, width, height);
+    target.setTransform(rasterScale, 0, 0, rasterScale, 0, 0);
+    target.imageSmoothingEnabled = true;
+    target.imageSmoothingQuality = 'high';
+    paint(target);
+    slot.key = fullKey;
+    slot.contentKey = contentKey;
+    slot.pending = fullKey;
+    slot.scale = rasterScale;
+    slot.builds += 1;
+    blitWorldLayer(ctx, canvas, layout, rasterScale);
+  }
+
+  /** Draws the time-of-day atmospheric grade directly using cached gradients & pre-baked lamp glow sprites
+   * (zero 23 MB full-canvas offscreen buffer and zero transparent-pixel overdraw), tracking gradient cache reuse
+   * in `lightLayer` metrics. */
+  function drawGradeLayer(
+    ctx: CanvasRenderingContext2D,
+    _layout: OfficeLayout,
+    key: string,
+    paint: (target: CanvasRenderingContext2D) => void,
+  ) {
     const slot = lightLayer;
-    if (!key || slot.key !== key || !slot.canvas) {
-      const canvas = slot.canvas ?? document.createElement('canvas');
-      slot.canvas = canvas;
-      if (canvas.width !== ctx.canvas.width || canvas.height !== ctx.canvas.height) {
-        canvas.width = ctx.canvas.width;
-        canvas.height = ctx.canvas.height;
-      }
-      const target = canvas.getContext('2d');
-      if (!target) return;
-      target.setTransform(1, 0, 0, 1, 0, 0);
-      target.clearRect(0, 0, canvas.width, canvas.height);
-      target.setTransform(ctx.getTransform());
-      paint(target);
+    if (!key) {
+      slot.direct += 1;
+    } else if (slot.key !== key) {
       slot.key = key;
-      if (key) slot.builds += 1; else slot.direct += 1;
-    } else slot.hits += 1;
-    const transform = ctx.getTransform();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(slot.canvas, 0, 0);
-    ctx.setTransform(transform);
+      slot.contentKey = key;
+      slot.builds += 1;
+    } else {
+      slot.hits += 1;
+    }
+    paint(ctx);
   }
 
   function podLayer(atlas: Atlas, atlasTheme: string, zoneKey: string, index: number, level: number, layout: OfficeLayout): HTMLCanvasElement | null {
@@ -402,8 +466,14 @@ export function createSceneLayerStore() {
   return {
     zonesMap,
     cachedLights,
-    drawFloorLayer(ctx: CanvasRenderingContext2D, key: string, paint: (target: CanvasRenderingContext2D) => void) {
-      drawCached(ctx, floorLayer, key, paint);
+    drawFloorLayer(
+      ctx: CanvasRenderingContext2D,
+      layout: OfficeLayout,
+      contentKey: string,
+      devicePerUnit: number,
+      paint: (target: CanvasRenderingContext2D) => void,
+    ) {
+      drawFloorCached(ctx, layout, contentKey, devicePerUnit, paint);
     },
     drawGradeLayer,
     sheetLayer,
@@ -422,6 +492,10 @@ export function createSceneLayerStore() {
       zoneCacheLayout = null;
       lightsCache = { key: '', lights: [] };
       floorLayer.canvas = lightLayer.canvas = null;
+      floorLayer.key = floorLayer.contentKey = floorLayer.pending = '';
+      floorLayer.scale = 0;
+      lightLayer.key = lightLayer.contentKey = lightLayer.pending = '';
+      lightLayer.scale = 0;
     },
   };
 }

@@ -183,6 +183,35 @@ pub fn record_supply_failure(
     }
 }
 
+/// Persist an upstream-declared quota exhaustion with its exact reset timestamp
+/// (`exact_reset_at_ms`) into the owner's durable `SupplyHealthLedger`.
+pub fn record_supply_quota_exhausted(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    supply_id: &str,
+    detail: &str,
+    exact_reset_at_ms: Option<i64>,
+    now_ms: i64,
+) {
+    if owner_user_id == 0 || supply_id.is_empty() {
+        return;
+    }
+    let mut ledger = load_supply_health(client, owner_user_id);
+    ledger.record_quota_exhausted_until(supply_id, detail, exact_reset_at_ms, now_ms);
+    if let Ok(val) = serde_json::to_value(&ledger) {
+        let key = SupplyHealthLedger::storage_key(owner_user_id);
+        let cmd = format!("supply-health-quota:{owner_user_id}:{supply_id}:{now_ms}");
+        record_put_best_effort(
+            client,
+            owner_user_id,
+            SUPPLY_HEALTH_NAMESPACE,
+            &key,
+            val,
+            &cmd,
+        );
+    }
+}
+
 pub fn record_supply_success(
     client: &StorageV2Client,
     owner_user_id: u64,

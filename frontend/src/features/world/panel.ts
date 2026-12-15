@@ -806,6 +806,7 @@ export function createPanel(ports: PanelPorts) {
       wideBtn.setAttribute('aria-pressed', String(wide));
       wideBtn.dataset.active = String(wide);
     },
+    expandTasks() { tasksOpen = true; },
     person: () => personId,
     isOpen: () => !head.hidden,
     hide() {

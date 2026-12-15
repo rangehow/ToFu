@@ -305,15 +305,71 @@ pub(crate) async fn handle(
             }),
             request_id,
         )),
-        "/api/v4/dispatch/model-health" => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({
-                "providers": {},
-                "ts": now_seconds(),
-            }),
-            request_id,
-        )),
+        "/api/v4/dispatch/model-health" => {
+            let now_ms = (now_seconds() * 1000.0) as i64;
+            let owner_u64 = u64::try_from(owner_user_id).unwrap_or(0);
+            let ledger_key =
+                tofu_resource_fabric::supply::SupplyHealthLedger::storage_key(owner_u64);
+            let ledger = routes
+                .query(
+                    "record.get",
+                    Map::from_iter([
+                        (
+                            "namespace".to_owned(),
+                            Value::String(
+                                tofu_resource_fabric::supply::SUPPLY_HEALTH_NAMESPACE.to_owned(),
+                            ),
+                        ),
+                        ("key".to_owned(), Value::String(ledger_key)),
+                        ("user_id".to_owned(), Value::from(owner_user_id)),
+                    ]),
+                )
+                .await
+                .ok()
+                .filter(|row| !row.is_null())
+                .and_then(|row| {
+                    serde_json::from_value::<tofu_resource_fabric::supply::SupplyHealthLedger>(
+                        row["value"].clone(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            let mut providers = Map::new();
+            for (supply_id, rec) in &ledger.entries {
+                let provider_key = if let Some(rest) = supply_id.strip_prefix("cred:") {
+                    rest.split(':').next().unwrap_or(supply_id).to_owned()
+                } else {
+                    supply_id.split(':').next().unwrap_or(supply_id).to_owned()
+                };
+                let bucket = providers
+                    .entry(provider_key)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(bucket_map) = bucket.as_object_mut() {
+                    bucket_map.insert(
+                        supply_id.clone(),
+                        json!({
+                            "status": rec.status,
+                            "admissible": rec.is_admissible(now_ms),
+                            "activeIncident": rec.is_active_incident(now_ms),
+                            "failureClass": rec.failure_class,
+                            "consecutiveFailures": rec.consecutive_failures,
+                            "cooledUntilMs": rec.cooled_until_ms,
+                            "detail": rec.detail,
+                            "updatedAtMs": rec.updated_at_ms,
+                        }),
+                    );
+                }
+            }
+            Some(v4_conditional_read_response(
+                method,
+                headers,
+                &json!({
+                    "providers": Value::Object(providers),
+                    "ts": now_seconds(),
+                }),
+                request_id,
+            ))
+        }
         "/api/v4/dispatch/key-stats" => {
             let namespace = format!("owner:{owner_user_id}:");
             let today = today_iso_local();

@@ -913,6 +913,95 @@ pub fn compile_fallbacks(
     Ok(all_candidates)
 }
 
+/// Compile cross-provider healthy alternative models ranked deterministically by
+/// quality, supply channel tier, observed latency, and effective price — never
+/// biasing toward the failed/exhausted provider. Returns deduplicated
+/// `CompiledCandidate`s ordered best-first for automatic failover.
+pub fn compile_cost_optimal_fallbacks(
+    authority: &CompiledAuthority,
+    failed_selection: &NativeModelSelection,
+    opts: &CompileOptions,
+    mut health: Option<&mut HealthTable>,
+    excluded_models: &[ModelRef],
+    prefer_cheap_fast: bool,
+) -> Result<Vec<CompiledCandidate>, RoutingError> {
+    let mut excluded: BTreeSet<ModelRef> = excluded_models.iter().cloned().collect();
+    if let Some(ref mref) = failed_selection.model {
+        let resolved = authority
+            .resolve_model_ref(mref)
+            .unwrap_or_else(|| mref.clone());
+        excluded.insert(resolved);
+    }
+
+    let mut all_candidates = Vec::new();
+    for (mref, model) in &authority.models {
+        if excluded.contains(mref) {
+            continue;
+        }
+        let m_caps = model.get("capabilities");
+        if opts
+            .required_capabilities
+            .iter()
+            .any(|cap| !contains_str(m_caps, cap))
+        {
+            continue;
+        }
+        let m_ctx = model
+            .get("context_window")
+            .and_then(as_exact_i64)
+            .unwrap_or(0);
+        if opts.required_context > m_ctx {
+            continue;
+        }
+        let sel = NativeModelSelection {
+            model: Some(mref.clone()),
+            provider_offering: None,
+            preferred_provider_id: String::new(),
+        };
+        let sub = traverse_candidates(authority, &sel, opts, health.as_deref_mut())?;
+        all_candidates.extend(sub.candidates);
+    }
+
+    all_candidates.sort_by(|a, b| {
+        let a_qual = a
+            .model
+            .as_ref()
+            .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
+            .unwrap_or(0.0);
+        let b_qual = b
+            .model
+            .as_ref()
+            .and_then(|m| py_float_or_zero(m.get("quality_rank")).ok())
+            .unwrap_or(0.0);
+        if prefer_cheap_fast {
+            // For fast/low-cost workloads (e.g. watchdog / inspection / cheap
+            // primary model): prefer lower channel tier (free/subscription),
+            // lower price, faster latency, then higher quality_rank.
+            a.score
+                .channel_tier
+                .cmp(&b.score.channel_tier)
+                .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
+                .then_with(|| a.score.latency.total_cmp(&b.score.latency))
+                .then_with(|| (-a_qual).total_cmp(&(-b_qual)))
+                .then_with(|| a.score.cmp_score(&b.score))
+        } else {
+            // For flagship / general autonomous workloads: prefer highest
+            // quality_rank first, then cheapest/fastest healthy supply tier.
+            (-a_qual)
+                .total_cmp(&(-b_qual))
+                .then_with(|| a.score.channel_tier.cmp(&b.score.channel_tier))
+                .then_with(|| a.score.latency.total_cmp(&b.score.latency))
+                .then_with(|| a.score.price_score.total_cmp(&b.score.price_score))
+                .then_with(|| a.score.cmp_score(&b.score))
+        }
+    });
+
+    if let Some(limit) = opts.max_candidates {
+        all_candidates.truncate(limit);
+    }
+    Ok(all_candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,6 +1496,60 @@ mod tests {
         assert_eq!(
             scoped.candidates[0].offering["offering_id"],
             "off-or-claude"
+        );
+    }
+
+    #[test]
+    fn cost_optimal_fallbacks_skip_multi_day_exhausted_credential_and_rank_healthy_supply() {
+        let auth = traversal_authority();
+        let now_s = 1_797_316_800.0_f64; // 2026-12-15T06:40:00Z
+        let nine_days_later_s = 1_798_128_000.0_f64; // 2026-12-24T16:00:00Z
+        let mut health = HealthTable::new(1024, 3600.0);
+        // Circuit-break OpenAI credential for 9 full days (must NOT be capped at 24h ttl_seconds).
+        health.record_unavailable_until(
+            HealthTarget::new("credential", "k-oa-1", ""),
+            "insufficient_quota",
+            nine_days_later_s,
+            now_s,
+        );
+        // 5 days later: OpenAI credential must STILL be unavailable!
+        let five_days_later_s = now_s + 5.0 * 86_400.0;
+        let opts = CompileOptions {
+            required_capabilities: vec!["chat".into()],
+            required_context: 100_000,
+            now: five_days_later_s,
+            ..Default::default()
+        };
+        let sel = NativeModelSelection {
+            model: Some(ModelRef {
+                creator_id: "openai".into(),
+                model_id: "gpt-5".into(),
+            }),
+            provider_offering: None,
+            preferred_provider_id: "openai".into(),
+        };
+        let fallbacks =
+            compile_cost_optimal_fallbacks(&auth, &sel, &opts, Some(&mut health), &[], false)
+                .unwrap();
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0].score.provider_id, "openrouter");
+        assert_eq!(fallbacks[0].model.as_ref().unwrap()["model_id"], "claude-4");
+
+        // After exact reset time passes, credential recovers automatically.
+        let after_reset_opts = CompileOptions {
+            required_capabilities: vec!["chat".into()],
+            required_context: 100_000,
+            now: nine_days_later_s + 1.0,
+            ..Default::default()
+        };
+        let same_model =
+            compile_candidates(&auth, &sel, &after_reset_opts, Some(&mut health)).unwrap();
+        assert!(
+            same_model
+                .candidates
+                .iter()
+                .any(|c| c.score.credential_id == "k-oa-1"),
+            "credential should be admissible once exact upstream reset passes"
         );
     }
 }

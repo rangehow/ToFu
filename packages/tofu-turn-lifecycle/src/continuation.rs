@@ -38,7 +38,8 @@ const LEGACY_HEADINGS: &[&str] = &[
 
 const DEAD_WORKER_PHASES: &[&str] = &["ended", "interrupted", "settled", "cancelled"];
 const OPEN_STATUSES: &[&str] = &["pending", "in_progress"];
-const STALLED_IN_PROGRESS_PHASES: &[&str] = &["ready_to_dispatch", "ended", "delivered"];
+const STALLED_IN_PROGRESS_PHASES: &[&str] =
+    &["ready_to_dispatch", "ended", "delivered", "orphaned"];
 const SUMMARY_REFUSALS: &[&str] = &["summary_dispatch_failed", "summary_route_unavailable"];
 
 const NON_ACTION_WORDS: &[&str] = &[
@@ -1148,6 +1149,21 @@ pub fn owned_assignment(
         && g.get("bindingRevision") == scope.get("bindingRevision")
 }
 
+pub fn progress_orphaned(rows: &[Value]) -> Vec<String> {
+    let mut orphaned = Vec::new();
+    for ev in rows {
+        if ev.get("status").and_then(Value::as_str) != Some("in_progress") {
+            continue;
+        }
+        if ev.get("phase").and_then(Value::as_str) == Some("orphaned") {
+            if let Some(key) = ev.get("taskKey").and_then(Value::as_str) {
+                orphaned.push(key.to_owned());
+            }
+        }
+    }
+    orphaned
+}
+
 pub fn progress_stalled_and_unverified(rows: &[Value]) -> (Vec<String>, Vec<String>) {
     let mut stalled = Vec::new();
     let mut unverified = Vec::new();
@@ -1568,12 +1584,15 @@ mod tests {
         assert!(!owned_assignment(&row, 8, "/p", &scope, &json!("t1")));
         assert!(!owned_assignment(&row, 7, "/other", &scope, &json!("t1")));
 
-        let (stalled, unverified) = progress_stalled_and_unverified(&[
+        let rows = [
             json!({"status": "in_progress", "phase": "ended", "taskKey": "k1"}),
             json!({"status": "in_progress", "phase": "unverified", "taskKey": "k2"}),
             json!({"status": "pending", "phase": "ended", "taskKey": "k3"}),
-        ]);
-        assert_eq!(stalled, vec!["k1".to_owned()]);
+            json!({"status": "in_progress", "phase": "orphaned", "taskKey": "k4"}),
+        ];
+        let (stalled, unverified) = progress_stalled_and_unverified(&rows);
+        assert_eq!(stalled, vec!["k1".to_owned(), "k4".to_owned()]);
         assert_eq!(unverified, vec!["k2".to_owned()]);
+        assert_eq!(progress_orphaned(&rows), vec!["k4".to_owned()]);
     }
 }

@@ -68,9 +68,22 @@ export function worldToScreen(camera:Camera,point:Vec):Vec {
   const scale=cameraScale(camera),{cx,cy}=frame(camera);
   return {x:(point.x-camera.x)*scale+cx,y:(point.y-camera.y)*scale+cy};
 }
+/** Allocation-free world→screen projection into an existing Vec. */
+export function worldToScreenInto(camera:Camera,x:number,y:number,out:Vec):Vec {
+  const scale=cameraScale(camera),{cx,cy}=frame(camera);
+  out.x=(x-camera.x)*scale+cx;out.y=(y-camera.y)*scale+cy;
+  return out;
+}
 export function screenToWorld(camera:Camera,point:Vec):Vec {
   const scale=cameraScale(camera),{cx,cy}=frame(camera);
   return {x:(point.x-cx)/scale+camera.x,y:(point.y-cy)/scale+camera.y};
+}
+/** Project a screen-space rectangle into world units (normalized non-negative width/height). */
+export function screenRectToWorld(camera:Camera,rect:{x:number;y:number;width:number;height:number}){
+  const a=screenToWorld(camera,{x:rect.x,y:rect.y});
+  const b=screenToWorld(camera,{x:rect.x+rect.width,y:rect.y+rect.height});
+  const x=Math.min(a.x,b.x),y=Math.min(a.y,b.y);
+  return {x,y,width:Math.abs(b.x-a.x),height:Math.abs(b.y-a.y)};
 }
 /** Multiply the zoom, keeping the world point under `screen` fixed when possible. */
 export function zoomAt(camera:Camera,factor:number,screen:Vec):Camera {

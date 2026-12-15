@@ -275,16 +275,43 @@ impl EventSink for PushHubEventSink {
             "tool_complete" => {
                 // Detect native `spawn_agents` tool completions and emit the
                 // contracted `swarm_started` wake hint on the `"swarm"` channel.
-                let is_spawn_agents = event
+                let tool_name = event
                     .get("name")
                     .or_else(|| event.get("tool"))
                     .and_then(Value::as_str)
-                    == Some("spawn_agents");
+                    .unwrap_or("");
+                let is_spawn_agents = tool_name == "spawn_agents";
+                let is_board_or_worker_tool = matches!(
+                    tool_name,
+                    "update_task_progress"
+                        | "delegate_project_work"
+                        | "cancel_project_work"
+                        | "review_project_work"
+                        | "dispatch_project_assignment"
+                );
                 let is_error = event
                     .get("isError")
                     .or_else(|| event.get("is_error"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if is_board_or_worker_tool && !is_error {
+                    if let Some(conv) = conv_id.as_deref() {
+                        let frame = json!({
+                            "channel": "project",
+                            "type": "project_brain_changed",
+                            "kind": "coordinator_progress",
+                            "conversationId": conv,
+                            "tool": tool_name,
+                        });
+                        self.hub.deliver(
+                            "project",
+                            conv,
+                            &owner.to_string(),
+                            None,
+                            Arc::from(frame.to_string()),
+                        );
+                    }
+                }
                 if is_spawn_agents && !is_error {
                     if let Some(conv) = conv_id.as_deref() {
                         let parsed = event

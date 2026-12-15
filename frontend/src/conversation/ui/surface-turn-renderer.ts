@@ -55,6 +55,14 @@ export function createSurfaceTurnRenderer(
   const removeRenderedNode = (node: HTMLElement): void => {
     finishSurfaceCleanup([
       () => {
+        for (const wellBody of node.querySelectorAll<HTMLElement>('[data-narration-well-body]')) {
+          endAnchoredScroller(wellBody, wellBody).dispose();
+        }
+        if (node.hasAttribute('data-narration-well-body')) {
+          endAnchoredScroller(node, node).dispose();
+        }
+      },
+      () => {
         if (!options.disposeBlock) return;
         const blocks = [...node.querySelectorAll<HTMLElement>('[data-block-id]')];
         if (node.hasAttribute('data-block-id')) blocks.unshift(node);

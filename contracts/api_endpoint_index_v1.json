@@ -3047,6 +3047,116 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/channels/feishu",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the 飞书 bot account: status, owner, pairing code or login code",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "account_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/feishu",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Enable/disable the 飞书 bot account, set its app ID and secret, pair its owner or start a login",
+      "tags": [
+        "channels"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_account_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/channels/feishu/inbound",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Ingest a Feishu event callback payload into the canonical channel pipeline",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "feishu_inbound_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/feishu/threads",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List 飞书 threads with their ingress mode and reply policy",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "threads_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/feishu/threads/<thread_key>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set a 飞书 thread's ingress mode or reply policy (null restores the default)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_thread_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/channels/github",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -3231,6 +3341,27 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/channels/outbox/<item_id>/retry",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Explicitly retry a held unknown or failed outbox item (owner decision)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "retry_channel_outbox_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/channels/qq",
       "transport": "http",
@@ -3320,6 +3451,225 @@
         "packages/tofu-front-rs/host/src/routes/channels.rs",
         "packages/tofu-front-rs/host/src/routes/channels/wechat.rs",
         "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/registry",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List registered channels and their rendering/protocol capabilities",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "channels_registry_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/telegram",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the Telegram bot account: status, owner, pairing code or login code",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "account_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/telegram",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Enable/disable the Telegram bot account, set its app ID and secret, pair its owner or start a login",
+      "tags": [
+        "channels"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_account_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/telegram/threads",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List Telegram threads with their ingress mode and reply policy",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "threads_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/telegram/threads/<thread_key>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set a Telegram thread's ingress mode or reply policy (null restores the default)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_thread_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/webhook",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the Webhook bot account: status, owner, pairing code or login code",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "account_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/webhook",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Enable/disable the Webhook bot account, set its app ID and secret, pair its owner or start a login",
+      "tags": [
+        "channels"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_account_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/channels/webhook/inbound",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Ingest a signed generic Webhook inbound event into the canonical channel pipeline",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "webhook_inbound_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/webhook/threads",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List Webhook threads with their ingress mode and reply policy",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "threads_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/webhook/threads/<thread_key>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set a Webhook thread's ingress mode or reply policy (null restores the default)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_thread_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
       ]
     },
     {

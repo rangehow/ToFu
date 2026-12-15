@@ -68,6 +68,30 @@ fn channel_outbox_reads_stay_in_the_configured_owner_and_index() {
         ),
         Some(false)
     );
+    for ch in ["feishu", "telegram", "webhook"] {
+        assert_eq!(
+            scope(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": 7,
+                    "key": format!("u7/account/{ch}"),
+                })
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scope(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": 7,
+                    "key": format!("u8/account/{ch}"),
+                })
+            ),
+            Some(false)
+        );
+    }
 }
 
 #[test]

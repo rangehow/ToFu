@@ -1,0 +1,757 @@
+//! End-to-end tests for Single Reporting Policy (`ReportEnvelope`),
+//! cross-platform aesthetic rendering, semantic chunking, registry-driven
+//! channels (Feishu/Telegram/Webhook), and the Rust `channel_protocol_v1`
+//! bidirectional Stdio JSON-RPC 2.0 & Webhook host.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Map, Value};
+use tofu_channels_router::channels::delivery::{draft_notice_envelope, notice_command_chat_select};
+use tofu_channels_router::channels::outbox::{
+    semantic_chunk_ends, semantic_chunk_slices, transition_retry_unknown,
+};
+use tofu_channels_router::channels::platforms::{
+    feishu_classify_api_error, feishu_normalize_event, telegram_classify_api_error,
+    telegram_normalize_update, webhook_normalize_inbound, webhook_validate_target_url,
+    wecom_classify_send_frame,
+};
+use tofu_channels_router::channels::protocol_host::{
+    sign_webhook_payload, verify_webhook_signature, EventAckItem, EventBatch, EventBatchAck,
+    Health, LookupQuery, OutboundIntent, OutboundPart, ProtocolCallbacks, ReceiptStatus,
+    StdioAdapterConfig, StdioAdapterHost, ThreadRef,
+};
+use tofu_channels_router::channels::registry::{
+    active_channels, is_bot_channel, is_known_channel, lookup, render_format_for_channel,
+    RenderFormat,
+};
+use tofu_channels_router::channels::render::{
+    format_outbox_text_for_channel, render_markdown_for_channel, render_report,
+    render_report_for_channel,
+};
+use tofu_channels_router::channels::reporting::{
+    is_idle_heartbeat_or_noise, sanitize_owner_copy, CostOverview, ReportDeduplicator,
+    ReportEnvelope, ReportEvidence, ReportMetric,
+};
+use tofu_channels_router::router::decision_gate::{
+    DecisionLifecycleState, DecisionOption, MemoStatus, OptimisticDecisionMemo, PresenterSurface,
+    RedlineCategory, StoredRedlineDecision, TimeoutFallbackAction,
+};
+use tofu_channels_router::router::digest::{
+    build_progress_digest_envelope, render_digest_for_channel,
+};
+use tofu_channels_router::router::relay_forwarding::owner_question_envelope;
+use tofu_channels_router::router::watchdog::signal_to_incident_envelope;
+use tofu_channels_router::RpcError;
+
+#[test]
+fn registry_promotes_feishu_telegram_webhook_and_marks_dx_retired() {
+    assert!(is_known_channel("feishu"));
+    assert!(is_known_channel("telegram"));
+    assert!(is_known_channel("webhook"));
+    assert!(is_bot_channel("feishu"));
+    assert!(is_bot_channel("telegram"));
+    assert!(is_bot_channel("webhook"));
+    assert!(lookup("dx").expect("dx spec").retired);
+
+    let active_names: Vec<String> = active_channels().into_iter().map(|s| s.channel).collect();
+    assert!(!active_names.contains(&"dx".to_string()));
+    assert!(active_names.contains(&"feishu".to_string()));
+    assert!(active_names.contains(&"wecom".to_string()));
+    assert!(active_names.contains(&"qq".to_string()));
+    assert!(active_names.contains(&"wechat".to_string()));
+    assert!(active_names.contains(&"telegram".to_string()));
+    assert!(active_names.contains(&"webhook".to_string()));
+    assert!(active_names.contains(&"github".to_string()));
+
+    assert_eq!(
+        render_format_for_channel("wecom"),
+        RenderFormat::WecomMarkdown
+    );
+    assert_eq!(
+        render_format_for_channel("feishu"),
+        RenderFormat::FeishuCard
+    );
+    assert_eq!(
+        render_format_for_channel("wechat"),
+        RenderFormat::PlainStructured
+    );
+    assert_eq!(
+        render_format_for_channel("qq"),
+        RenderFormat::PlainStructured
+    );
+    assert_eq!(render_format_for_channel("github"), RenderFormat::Gfm);
+    assert_eq!(
+        render_format_for_channel("telegram"),
+        RenderFormat::TelegramHtml
+    );
+    assert_eq!(
+        render_format_for_channel("webhook"),
+        RenderFormat::WebhookJson
+    );
+
+    // Command-chat selection falls back across active channels, never stalling on dx.
+    let accounts = json!({
+        "feishu": {
+            "enabled": true,
+            "identity": { "uid": "ou_123" },
+            "commandChat": "feishu:uid:mfrggzdf"
+        }
+    });
+    assert_eq!(
+        notice_command_chat_select("github", &accounts),
+        "feishu:uid:mfrggzdf"
+    );
+}
+
+#[test]
+fn all_four_report_scenarios_render_natively_across_all_platforms() {
+    let milestone = ReportEnvelope::milestone_delivery(
+        "zh",
+        "ToFu",
+        "IM 渠道体系升级完成",
+        "4 大核心目标已全部落地，跨平台渲染与断线自愈验证通过。",
+        vec![
+            ReportMetric {
+                label: "通过测试".into(),
+                value: "128/128".into(),
+                delta: Some("+36".into()),
+            },
+            ReportMetric {
+                label: "新增一等通道".into(),
+                value: "飞书 / Telegram / Webhook".into(),
+                delta: None,
+            },
+        ],
+        vec![ReportEvidence {
+            label: "verify-live".into(),
+            detail: "SIGTERM 重启恢复 & 探针全绿".into(),
+            url: Some("https://ci.example.test/runs/42".into()),
+        }],
+        vec!["合入 main 分支".into(), "开启飞书卡片推送".into()],
+    );
+
+    // 1. WeChat & QQ: zero raw `**`, `###`, ``` or `[label](url)` syntax.
+    for ch in ["wechat", "qq"] {
+        let rendered = render_report_for_channel(&milestone, ch);
+        assert_eq!(rendered.format, RenderFormat::PlainStructured);
+        assert!(rendered.text.contains("IM 渠道体系升级完成"));
+        assert!(rendered.text.contains("──────────"));
+        assert!(
+            !rendered.text.contains("**"),
+            "{ch} leaked raw **: {}",
+            rendered.text
+        );
+        assert!(
+            !rendered.text.contains("###"),
+            "{ch} leaked raw ###: {}",
+            rendered.text
+        );
+        assert!(
+            !rendered.text.contains("```"),
+            "{ch} leaked raw ```: {}",
+            rendered.text
+        );
+        assert!(
+            !rendered.text.contains("[verify-live]("),
+            "{ch} leaked raw markdown link: {}",
+            rendered.text
+        );
+    }
+
+    // 2. WeCom: native <font color> + template_card JSON.
+    let wecom = render_report_for_channel(&milestone, "wecom");
+    assert_eq!(wecom.format, RenderFormat::WecomMarkdown);
+    assert!(wecom.text.contains("<font color=\"info\">"));
+    let card = wecom.card_json.expect("wecom template card");
+    assert_eq!(card["card_type"], json!("text_notice"));
+
+    // 3. Feishu: Interactive Card Schema 2.0 JSON.
+    let feishu = render_report_for_channel(&milestone, "feishu");
+    assert_eq!(feishu.format, RenderFormat::FeishuCard);
+    let fcard = feishu.card_json.expect("feishu card 2.0");
+    assert_eq!(fcard["schema"], json!("2.0"));
+    assert_eq!(fcard["header"]["template"], json!("green"));
+    assert!(fcard["body"]["elements"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    // 4. Telegram: strict HTML escaping and <b> tags.
+    let xss_incident = ReportEnvelope::incident_alert(
+        "zh",
+        "Watchdog",
+        "Gateway <script>&alert</script>",
+        "HTTP 502 from upstream attemptId=att-99999999 {\"error\":{\"message\":\"Bad Gateway\"}}",
+        vec!["已自动重连网关".into()],
+        false,
+        None,
+        Some("Telegram".into()),
+    );
+    let tg = render_report_for_channel(&xss_incident, "telegram");
+    assert_eq!(tg.format, RenderFormat::TelegramHtml);
+    assert!(
+        !tg.text.contains("<script>"),
+        "must escape HTML: {}",
+        tg.text
+    );
+    assert!(tg.text.contains("&lt;script&gt;"));
+    assert!(
+        !tg.text.contains("att-99999999"),
+        "must scrub attemptId: {}",
+        tg.text
+    );
+    assert!(tg.text.contains("Bad Gateway"));
+
+    // 5. GitHub GFM: table formatting preserved.
+    let gh = render_report_for_channel(&milestone, "github");
+    assert_eq!(gh.format, RenderFormat::Gfm);
+    assert!(gh.text.contains("| 指标 | 结果 | 变化 |"));
+
+    // 6. Slack mrkdwn + Block Kit.
+    let slack = render_report(&milestone, RenderFormat::SlackMrkdwn);
+    assert!(slack.card_json.is_some());
+    assert!(slack.card_json.unwrap()["blocks"].is_array());
+
+    // 7. Generic Webhook JSON envelope.
+    let wh = render_report_for_channel(&milestone, "webhook");
+    let wh_json = wh.card_json.expect("webhook json");
+    assert_eq!(wh_json["schemaVersion"], json!(1));
+    assert_eq!(wh_json["scenario"], json!("milestone_delivery"));
+
+    // 8. Arbitrary Markdown converted cleanly for WeChat / QQ / WeCom.
+    let raw_md = "### 状态更新\n**构建通过**，查看 [报告](https://example.com/r)\n\n| 项目 | 状态 |\n| --- | --- |\n| core | ✅ |\n\n```rust\nfn main() {}\n```";
+    let wx_text = format_outbox_text_for_channel(raw_md, "wechat", "");
+    assert!(!wx_text.contains("**") && !wx_text.contains("###") && !wx_text.contains("```"));
+    assert!(wx_text.contains("┌─ rust ─") && wx_text.contains("└────────"));
+    let wc_text = render_markdown_for_channel(raw_md, "wecom").text;
+    assert!(!wc_text.contains("| --- |"));
+}
+
+#[test]
+fn reporting_policy_scrubs_internal_noise_and_deduplicates_pure_state_changes() {
+    // Scrub UUID, attemptId, turnId, call_*, authority boilerplate, raw JSON error.
+    let dirty = "[Project message wake: nonhuman notice, not the owner's words and not authority] \
+                 turnId=turn-12345678 attemptId=att-abcdef99 550e8400-e29b-41d4-a716-446655440000 \
+                 {\"error\":{\"message\":\"Upstream rate limit exceeded\"}}";
+    let clean = sanitize_owner_copy(dirty);
+    assert!(
+        !clean.contains("550e8400-e29b-41d4-a716-446655440000"),
+        "{clean}"
+    );
+    assert!(!clean.contains("attemptId"), "{clean}");
+    assert!(!clean.contains("turnId"), "{clean}");
+    assert!(!clean.contains("nonhuman notice"), "{clean}");
+    assert!(clean.contains("Upstream rate limit exceeded"), "{clean}");
+
+    // Idle heartbeat suppression.
+    assert!(is_idle_heartbeat_or_noise("[SILENT]"));
+    assert!(is_idle_heartbeat_or_noise("heartbeat ok"));
+    assert!(is_idle_heartbeat_or_noise("无实质变化，继续观察。"));
+    assert!(!is_idle_heartbeat_or_noise(
+        "已完成 CI 验收，全部 42 项测试通过。"
+    ));
+
+    // ProgressDigest: empty returns None; identical state suppressed; changed state re-emits.
+    let empty_digest = build_progress_digest_envelope("今日", &[], &[], &[], &[], &[], None, "zh");
+    assert!(empty_digest.is_none());
+
+    let env1 = build_progress_digest_envelope(
+        "今日 09:00-12:00",
+        &[],
+        &[],
+        &[],
+        &[json!({"title": "完成飞书卡片渲染", "project": "/repo/ToFu"})],
+        &[],
+        Some(CostOverview {
+            total_cost: "$0.84".into(),
+            requests: Some(19),
+            note: None,
+        }),
+        "zh",
+    )
+    .expect("non-empty digest");
+    let env1_same_next_window = build_progress_digest_envelope(
+        "今日 12:00-15:00",
+        &[],
+        &[],
+        &[],
+        &[json!({"title": "完成飞书卡片渲染", "project": "/repo/ToFu"})],
+        &[],
+        Some(CostOverview {
+            total_cost: "$0.84".into(),
+            requests: Some(19),
+            note: None,
+        }),
+        "zh",
+    )
+    .expect("non-empty digest");
+
+    let mut dedup = ReportDeduplicator::new();
+    assert!(render_digest_for_channel("digest:global", &env1, "feishu", &mut dedup).is_some());
+    // Same substantive state in a later window MUST be suppressed (no spam!).
+    assert!(render_digest_for_channel(
+        "digest:global",
+        &env1_same_next_window,
+        "feishu",
+        &mut dedup
+    )
+    .is_none());
+
+    // Once new real progress happens, emit again.
+    let env2 = build_progress_digest_envelope(
+        "今日 12:00-15:00",
+        &[],
+        &[],
+        &[],
+        &[
+            json!({"title": "完成飞书卡片渲染", "project": "/repo/ToFu"}),
+            json!({"title": "完成 Telegram 适配器", "project": "/repo/ToFu"}),
+        ],
+        &[],
+        None,
+        "zh",
+    )
+    .expect("updated digest");
+    assert!(render_digest_for_channel("digest:global", &env2, "feishu", &mut dedup).is_some());
+
+    // Decision gate, watchdog, relay question, and draft notice all project cleanly into ReportEnvelope.
+    let redline = StoredRedlineDecision {
+        decision_id: "dec:1".into(),
+        owner_id: 1,
+        project_path: "/repo/ToFu".into(),
+        coordinator_conv_id: "conv-1".into(),
+        task_node_id: "node-1".into(),
+        category: RedlineCategory::PublicReleaseOrPush,
+        redline_evidence: "准备推送 release v2.0 至远端".into(),
+        question_title: "是否发布 v2.0".into(),
+        options: vec![
+            DecisionOption {
+                option_id: "A".into(),
+                label: "立即发布".into(),
+                impact_summary: "对外生效".into(),
+            },
+            DecisionOption {
+                option_id: "B".into(),
+                label: "暂缓至明天".into(),
+                impact_summary: "零风险".into(),
+            },
+        ],
+        timeout_fallback: TimeoutFallbackAction::ApplyConservativeOption {
+            option_id: "B".into(),
+        },
+        expected_dag_revision: 1,
+        context_sha256: "abc".into(),
+        created_at_ms: 1000,
+        state: DecisionLifecycleState::PendingOwner {
+            expires_at_ms: 500_000,
+            presenter_surface: PresenterSurface::StudioUnifiedInbox,
+        },
+    };
+    let rd_rendered = render_report_for_channel(&redline.to_report_envelope("zh"), "qq");
+    assert!(rd_rendered.text.contains("暂缓至明天") && !rd_rendered.text.contains("**"));
+
+    let memo = OptimisticDecisionMemo {
+        memo_id: "memo:1".into(),
+        owner_id: 1,
+        project_path: "/repo/ToFu".into(),
+        dag_revision: 2,
+        task_node_id: "node-2".into(),
+        title: "默认使用暗色卡片主题".into(),
+        applied_default_option: "暗色主题".into(),
+        alternative_options: vec![DecisionOption {
+            option_id: "light".into(),
+            label: "浅色主题".into(),
+            impact_summary: "白底黑字".into(),
+        }],
+        rework_objective_template: "Switch to {option_label}".into(),
+        created_at_ms: 1000,
+        status: MemoStatus::ActiveDefaultApplied,
+    };
+    assert!(
+        render_report_for_channel(&memo.to_report_envelope("zh"), "wecom")
+            .text
+            .contains("暗色主题")
+    );
+
+    let wd_sig = json!({
+        "signalId": "sig-42",
+        "subject": { "channel": "wecom", "attemptId": "att-12345" },
+        "error": { "kind": "channel_disconnected", "detail": "WebSocket ping timeout attemptId=att-12345" }
+    });
+    let wd_env = signal_to_incident_envelope(
+        &wd_sig,
+        vec!["已自动重建 WebSocket 长连接".into()],
+        false,
+        None,
+        "zh",
+    );
+    let wd_rendered = render_report_for_channel(&wd_env, "wechat");
+    assert!(wd_rendered.text.contains("已自动重建 WebSocket 长连接"));
+    assert!(!wd_rendered.text.contains("att-12345"));
+
+    let q_env = owner_question_envelope(
+        &json!({
+            "projectPath": "/repo/ToFu",
+            "guidanceId": "hg_123456",
+            "blocking": true,
+            "question": "是否合并 PR #99？",
+            "options": [{"label": "合并", "description": "CI 全绿"}, {"label": "暂缓", "description": "明日再审"}]
+        }),
+        "zh",
+    );
+    assert!(render_report_for_channel(&q_env, "feishu")
+        .card_json
+        .is_some());
+
+    let draft_env = draft_notice_envelope(
+        &json!({"id": "obabcdef123456", "thread": "wecom:uid:abc", "text": "您好，已修复。"}),
+        "产品群",
+        "zh",
+    );
+    assert!(render_report_for_channel(&draft_env, "wechat")
+        .text
+        .contains("ABCDEF"));
+}
+
+#[test]
+fn semantic_chunking_preserves_code_blocks_lists_and_header_conclusion() {
+    let doc = "# 里程碑完成\n核心结论：4 大目标全部验收通过。\n\n## 详情\n- 第一条较长列表说明\n  包含缩进补充说明内容\n- 第二条列表说明\n\n```rust\nfn verify() {\n    assert_eq!(2 + 2, 4);\n}\n```\n\n尾声总结完成。";
+
+    let limit = 110;
+    let slices = semantic_chunk_slices(doc, limit).expect("semantic slices");
+    assert!(slices.len() >= 2, "expected multiple chunks: {slices:?}");
+
+    // Concatenation is byte-exact and every chunk respects the UTF-8 byte cap.
+    assert_eq!(slices.concat(), doc);
+    for (idx, piece) in slices.iter().enumerate() {
+        assert!(
+            piece.len() <= limit,
+            "chunk {idx} exceeded {limit} bytes ({}): {piece:?}",
+            piece.len()
+        );
+    }
+
+    // Chunk 0 keeps header + core conclusion together!
+    assert!(
+        slices[0].contains("# 里程碑完成")
+            && slices[0].contains("核心结论：4 大目标全部验收通过。"),
+        "chunk 0 split header from conclusion: {:?}",
+        slices[0]
+    );
+
+    // The fenced code block fits within `limit` (54 bytes) and MUST stay whole in one chunk!
+    let code_block = "```rust\nfn verify() {\n    assert_eq!(2 + 2, 4);\n}\n```";
+    assert!(
+        slices.iter().any(|s| s.contains(code_block)),
+        "code block was split across chunks: {slices:?}"
+    );
+
+    // The first list item + its indented continuation MUST stay whole in one chunk!
+    let list_item = "- 第一条较长列表说明\n  包含缩进补充说明内容";
+    assert!(
+        slices.iter().any(|s| s.contains(list_item)),
+        "list item was split from its continuation: {slices:?}"
+    );
+
+    // Also verify semantic_chunk_ends agrees with slices.
+    let ends = semantic_chunk_ends(doc, limit).expect("ends");
+    assert_eq!(ends.len(), slices.len());
+    assert_eq!(*ends.last().unwrap(), doc.chars().count());
+}
+
+#[test]
+fn platform_normalizers_and_retry_unknown_transition_work_cleanly() {
+    // WeCom auth errcode classification.
+    let auth_frame = wecom_classify_send_frame(Some(
+        &json!({"errcode": 40014, "errmsg": "invalid access_token"}),
+    ));
+    assert_eq!(auth_frame["error"]["code"], json!("auth_failed"));
+
+    // Feishu event normalization + error classification.
+    let feishu_ev = feishu_normalize_event(&json!({
+        "event": {
+            "sender": { "sender_type": "user", "sender_id": { "open_id": "ou_owner1" } },
+            "message": {
+                "message_id": "om_123",
+                "chat_id": "oc_chat1",
+                "chat_type": "p2p",
+                "message_type": "text",
+                "content": "{\"text\":\"hello feishu\"}",
+                "create_time": "1734000000000"
+            }
+        }
+    }));
+    assert_eq!(feishu_ev["kind"], json!("uid"));
+    assert_eq!(feishu_ev["peer"], json!("ou_owner1"));
+    assert_eq!(feishu_ev["text"], json!("hello feishu"));
+    assert_eq!(
+        feishu_classify_api_error(200, 99991663, "token expired").0,
+        "auth_failed"
+    );
+    assert_eq!(
+        feishu_classify_api_error(429, 99991400, "too fast").0,
+        "rate_limited"
+    );
+
+    // Telegram update normalization + error classification.
+    let tg_ev = telegram_normalize_update(&json!({
+        "update_id": 1001,
+        "message": {
+            "message_id": 42,
+            "date": 1734000001,
+            "chat": { "id": 987654, "type": "private" },
+            "from": { "id": 987654, "is_bot": false, "first_name": "Range" },
+            "text": "hi telegram"
+        }
+    }));
+    assert_eq!(tg_ev["kind"], json!("uid"));
+    assert_eq!(tg_ev["peer"], json!("987654"));
+    assert_eq!(tg_ev["text"], json!("hi telegram"));
+    assert_eq!(
+        telegram_classify_api_error(429, "Too Many Requests").0,
+        "rate_limited"
+    );
+    assert_eq!(
+        telegram_classify_api_error(401, "Unauthorized").0,
+        "auth_failed"
+    );
+
+    // Webhook URL validation, signing, and inbound normalization.
+    assert!(webhook_validate_target_url("https://hooks.example.com/tofu", false).is_ok());
+    assert!(webhook_validate_target_url("http://evil.example.com/hook", false).is_err());
+    assert!(webhook_validate_target_url("http://127.0.0.1:8080/hook", true).is_ok());
+    let sig = sign_webhook_payload("topsecret", b"{\"ok\":true}");
+    assert!(verify_webhook_signature(
+        "topsecret",
+        b"{\"ok\":true}",
+        &sig
+    ));
+    assert!(!verify_webhook_signature("wrong", b"{\"ok\":true}", &sig));
+
+    let wh_ev = webhook_normalize_inbound(&json!({
+        "senderId": "usr_1",
+        "messageId": "wh_1",
+        "text": "PAIR123",
+        "sentAtS": 1734000002
+    }));
+    assert_eq!(wh_ev["peer"], json!("usr_1"));
+    assert_eq!(wh_ev["text"], json!("PAIR123"));
+
+    // P4 explicit owner retry transition for `unknown` outbox items.
+    let unknown_item = json!({
+        "id": "ob001",
+        "state": "unknown",
+        "error": "unknown",
+        "errorDetail": "socket closed before ack"
+    });
+    let retried = transition_retry_unknown(&unknown_item, 1734000005000, "owner_settings")
+        .expect("retry unknown")
+        .expect("changed");
+    assert_eq!(retried["state"], json!("queued"));
+    assert_eq!(retried["error"], Value::Null);
+    assert_eq!(retried["decision"]["kind"], json!("retried"));
+}
+
+struct RecordingHandler {
+    batches: Arc<Mutex<Vec<EventBatch>>>,
+    healths: Arc<Mutex<Vec<Health>>>,
+}
+
+impl ProtocolCallbacks for RecordingHandler {
+    fn on_events(&self, batch: EventBatch) -> Result<EventBatchAck, RpcError> {
+        let results: Vec<EventAckItem> = batch
+            .events
+            .iter()
+            .map(|e| EventAckItem {
+                event_id: e.event_id.clone(),
+                outcome: "stored".to_string(),
+            })
+            .collect();
+        self.batches.lock().unwrap().push(batch);
+        Ok(EventBatchAck { results })
+    }
+
+    fn on_health(&self, health: Health) {
+        self.healths.lock().unwrap().push(health);
+    }
+}
+
+#[test]
+fn stdio_adapter_host_roundtrips_jsonrpc_events_send_lookup_and_fail_closed_crash() {
+    // Minimal real JSON-RPC 2.0 channel_protocol_v1 reference adapter running in a child Node process.
+    let script = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+function write(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+const sent = new Map();
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    if (msg.params.account && msg.params.account.secret) {
+      write({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'secret leaked into account' } });
+      return;
+    }
+    write({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        adapter: { name: 'mock-stdio', version: '0.1.0' },
+        capabilities: {
+          channel: msg.params.channel,
+          threadKinds: ['uid', 'gid'],
+          commandChat: true,
+          inbound: { mode: 'push', senderKinds: ['user'], mentions: true, quotes: true, edits: false, recalls: false, attachments: [], echoes: false },
+          history: { read: true, threads: false, byMessageId: true },
+          outbound: { lookup: true, idempotentResend: 'server', requiresInboundFirst: false, replyWindows: null },
+          identities: {
+            bot: { notifiesOwner: true, formats: ['markdown', 'card'], maxTextBytes: 4096, quoteReply: true, markers: false, attachments: {}, rateLimits: [] }
+          }
+        }
+      }
+    });
+  } else if (msg.method === 'start') {
+    write({ jsonrpc: '2.0', method: 'health', params: { state: 'connected', code: 'ok', detail: 'ready', atMs: 1734000000000 } });
+    write({
+      jsonrpc: '2.0',
+      id: 'ev-1',
+      method: 'events',
+      params: {
+        checkpoint: { cursor: 'cur-1' },
+        events: [{
+          type: 'message',
+          eventId: 'ev-msg-1',
+          thread: { kind: 'uid', id: 'u42', title: 'Owner' },
+          message: { id: 'm-1', seq: '1001', timeMs: 1734000000000 },
+          sender: { id: 'u42', name: 'Owner', kind: 'user' },
+          parts: [{ type: 'text', text: 'ping from stdio adapter' }],
+          source: 'live'
+        }]
+      }
+    });
+    write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+  } else if (msg.method === 'send') {
+    const intent = msg.params;
+    if (intent.part && intent.part.text === 'CRASH_MID_SEND') {
+      process.exit(1);
+    }
+    const receipt = {
+      intentId: intent.intentId,
+      status: 'sent',
+      identity: intent.identity,
+      platformMessageId: 'ext-' + intent.intentId
+    };
+    sent.set(intent.intentId, receipt);
+    write({ jsonrpc: '2.0', id: msg.id, result: receipt });
+  } else if (msg.method === 'lookup') {
+    const r = sent.get(msg.params.intentId);
+    write({ jsonrpc: '2.0', id: msg.id, result: r ? { found: true, platformMessageId: r.platformMessageId } : { found: false } });
+  } else if (msg.method === 'stop') {
+    write({ jsonrpc: '2.0', id: msg.id, result: { ok: true } });
+    process.exit(0);
+  }
+});
+"#;
+
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let healths = Arc::new(Mutex::new(Vec::new()));
+    let handler = Arc::new(RecordingHandler {
+        batches: Arc::clone(&batches),
+        healths: Arc::clone(&healths),
+    });
+
+    let mut env = HashMap::new();
+    env.insert(
+        "TOFU_ADAPTER_SECRET".to_string(),
+        "env-only-secret".to_string(),
+    );
+    let mut account = Map::new();
+    account.insert("appId".to_string(), json!("demo-bot"));
+
+    let host = StdioAdapterHost::spawn(
+        StdioAdapterConfig {
+            channel: "feishu".to_string(),
+            program: "node".to_string(),
+            args: vec!["-e".to_string(), script.to_string()],
+            secret_env: env,
+            account_config: account,
+        },
+        handler,
+    )
+    .expect("spawn stdio adapter");
+
+    assert_eq!(host.protocol_version(), 1);
+    assert!(host.capabilities().outbound.lookup);
+
+    host.start(None).expect("start adapter");
+
+    // Send & verify receipt + lookup reconciliation.
+    let receipt = host.send(&OutboundIntent {
+        intent_id: "ob-stdio-1".into(),
+        idempotency_key: "ob-stdio-1".into(),
+        thread: ThreadRef {
+            kind: "uid".into(),
+            id: "u42".into(),
+            title: None,
+        },
+        identity: "bot".into(),
+        part: OutboundPart::Text {
+            format: "markdown".into(),
+            text: "hello over protocol v1".into(),
+        },
+        reply_to: None,
+    });
+    assert_eq!(receipt.status, ReceiptStatus::Sent);
+    assert_eq!(
+        receipt.platform_message_id.as_deref(),
+        Some("ext-ob-stdio-1")
+    );
+
+    let looked_up = host
+        .lookup(&LookupQuery {
+            intent_id: "ob-stdio-1".into(),
+            idempotency_key: "ob-stdio-1".into(),
+            thread: ThreadRef {
+                kind: "uid".into(),
+                id: "u42".into(),
+                title: None,
+            },
+            identity: "bot".into(),
+            attempted_at_ms: 1734000000000,
+            client_id: None,
+        })
+        .expect("lookup receipt");
+    assert!(looked_up.found);
+    assert_eq!(
+        looked_up.platform_message_id.as_deref(),
+        Some("ext-ob-stdio-1")
+    );
+
+    // Inbound event & health callbacks were delivered asynchronously by the child adapter.
+    assert!(!healths.lock().unwrap().is_empty());
+    assert_eq!(healths.lock().unwrap()[0].state, "connected");
+    assert_eq!(batches.lock().unwrap().len(), 1);
+    assert_eq!(
+        batches.lock().unwrap()[0].events[0].parts[0]["text"],
+        json!("ping from stdio adapter")
+    );
+
+    // Mid-send child crash MUST fail closed as ReceiptStatus::Unknown (never hang, never falsely fail).
+    let crashed = host.send(&OutboundIntent {
+        intent_id: "ob-stdio-crash".into(),
+        idempotency_key: "ob-stdio-crash".into(),
+        thread: ThreadRef {
+            kind: "uid".into(),
+            id: "u42".into(),
+            title: None,
+        },
+        identity: "bot".into(),
+        part: OutboundPart::Text {
+            format: "markdown".into(),
+            text: "CRASH_MID_SEND".into(),
+        },
+        reply_to: None,
+    });
+    assert_eq!(crashed.status, ReceiptStatus::Unknown);
+    assert_eq!(crashed.intent_id, "ob-stdio-crash");
+}

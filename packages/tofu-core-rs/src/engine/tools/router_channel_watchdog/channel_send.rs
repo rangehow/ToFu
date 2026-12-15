@@ -138,23 +138,20 @@ pub(in crate::engine::tools) fn tool_channel_send(
     let thread_val_opt = thread_row.get("value").filter(|v| v.is_object()).cloned();
 
     // Enforce C7/C11 admission policies via the single shared `tofu-channels-router` authority.
-    let prepared = match tofu_channels_router::channels::outbox::dispatch(
-        "channels.outbox.prepare_enqueue",
-        &json!({
-            "thread": canonical,
-            "text": text,
-            "idempotency_key": idempotency_key,
-            "account": account_val,
-            "thread_record": thread_val_opt,
-            "authority": authority,
-            "review": review,
-            "reply_to": reply_to,
-            "needs_approval": needs_approval,
-            "attachments": attachments,
-            "require_command_chat": require_command_chat,
-        }),
+    let prepared = match tofu_channels_router::channels::outbox::prepare_enqueue(
+        authority,
+        &canonical,
+        text,
+        &idempotency_key,
+        Some(&account_val),
+        thread_val_opt.as_ref(),
+        &attachments,
+        reply_to,
+        require_command_chat,
+        &review,
+        needs_approval,
     ) {
-        Ok(v) => v,
+        Ok(plan) => plan,
         Err(err) => {
             return ToolRun::Finished {
                 output: json!({"ok": false, "error": err.code(), "detail": err.message})
@@ -164,12 +161,12 @@ pub(in crate::engine::tools) fn tool_channel_send(
         }
     };
 
-    let command = prepared["command"].as_bool().unwrap_or(false);
-    let state = prepared["state"].as_str().unwrap_or("draft");
-    let decided_by = prepared["decided_by"].as_str().unwrap_or("");
+    let command = prepared.command;
+    let state = prepared.state.as_str();
+    let decided_by = prepared.decided_by.as_str();
     let reply_external = prepared
-        .get("reply_external")
-        .cloned()
+        .reply_external
+        .map(Value::String)
         .unwrap_or(Value::Null);
 
     // Deterministic `ob<24 hex>` id so `approval_code(&item_id)` is canonical 6-char hex
@@ -185,14 +182,11 @@ pub(in crate::engine::tools) fn tool_channel_send(
     {
         if existing_row.get("value").is_some_and(Value::is_object) {
             let stored = &existing_row["value"];
-            if let Err(err) = tofu_channels_router::channels::outbox::dispatch(
-                "channels.outbox.check_idempotency",
-                &json!({
-                    "stored": stored,
-                    "text": text,
-                    "reply_to": reply_to,
-                    "attachments": attachments,
-                }),
+            if let Err(err) = tofu_channels_router::channels::outbox::check_idempotency(
+                stored,
+                text,
+                reply_to,
+                &attachments,
             ) {
                 return ToolRun::Finished {
                     output: json!({"ok": false, "error": err.code(), "detail": err.message})
@@ -250,27 +244,27 @@ pub(in crate::engine::tools) fn tool_channel_send(
         "taskId": cc.storage.task_id,
         "role": cc.role.as_str(),
     });
-    let built = match tofu_channels_router::channels::outbox::dispatch(
-        "channels.outbox.build_enqueue_record",
-        &json!({
-            "item_id": item_id,
-            "thread": canonical,
-            "text": text,
-            "idempotency_key": idempotency_key,
-            "state": state,
-            "decided_by": decided_by,
-            "command": command,
-            "origin": origin,
-            "created_at_ms": now_ms,
-            "queue_seq": queue_seq,
-            "reply_to": reply_to,
-            "reply_external": reply_external,
-            "authority": authority,
-            "attachments": attachments,
-            "account": account_val,
-        }),
+    let built = match tofu_channels_router::channels::outbox::build_enqueue_record(
+        tofu_channels_router::channels::outbox::EnqueueRecordParams {
+            item_id: &item_id,
+            thread: &canonical,
+            text,
+            idempotency_key: &idempotency_key,
+            state,
+            decided_by,
+            command,
+            origin,
+            created_at_ms: i64::try_from(now_ms).unwrap_or(0),
+            queue_seq: i64::try_from(queue_seq).unwrap_or(0),
+            reply_to,
+            reply_external,
+            authority,
+            attachments: attachments.clone(),
+            account: Some(&account_val),
+            required_binding: None,
+        },
     ) {
-        Ok(v) => v,
+        Ok(rec) => json!({ "record": Value::Object(rec) }),
         Err(err) => {
             return ToolRun::Finished {
                 output: json!({"ok": false, "error": err.code(), "detail": err.message})

@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use tokio::sync::oneshot;
 
-use tofu_channels_router::channels::{platforms, runtime};
+use tofu_channels_router::channels::{model, platforms, render, runtime};
 
 use crate::routes::{guess_mime_type, NativeRoutes, RouteStore};
 
@@ -129,7 +129,8 @@ pub async fn run_session(
         return;
     };
 
-    let base = resolved_api_base(&account, api_base_override.as_deref());
+    let mut base = resolved_api_base(&account, api_base_override.as_deref());
+    let configured_default = configured_base();
     let config_dir = routes.config_dir();
     let mut cursor = account
         .get("cursor")
@@ -306,6 +307,18 @@ pub async fn run_session(
         {
             hold_ms = next_hold;
         }
+        if api_base_override.is_none() {
+            if let Some(redirect) = parsed
+                .get("baseurl")
+                .or_else(|| parsed.get("redirect_host"))
+                .and_then(Value::as_str)
+                .and_then(|raw| platforms::wechat_trusted_base(raw, &configured_default))
+            {
+                if redirect != base {
+                    base = redirect;
+                }
+            }
+        }
 
         let raw_msgs = parsed
             .get("msgs")
@@ -442,6 +455,9 @@ pub async fn send_outbox_text(
     };
     let base = resolved_api_base(account, api_base_override);
     let url = format!("{base}/ilink/bot/sendmessage");
+    // Render into clean plain-structured layout (zero raw `**` / `###` / ``` syntax).
+    let formatted_text =
+        render::format_outbox_text_for_channel(text, "wechat", model::disclosure_label());
     let body = json!({
         "msg": {
             "from_user_id": "",
@@ -450,7 +466,7 @@ pub async fn send_outbox_text(
             "message_type": 2,
             "message_state": 2,
             "context_token": context,
-            "item_list": [{"type": 1, "text_item": {"text": text}}],
+            "item_list": [{"type": 1, "text_item": {"text": formatted_text}}],
         },
         "base_info": {
             "channel_version": channel_version(),
@@ -533,6 +549,301 @@ pub async fn send_outbox_text(
             Value::String(s) => Some(s.clone()),
             Value::Number(n) => Some(n.to_string()),
             _ => None,
+        })
+        .unwrap_or_default();
+    SendOutcome::Sent {
+        external_id,
+        updated_reply: None,
+    }
+}
+
+/// Fault-tolerant multimedia attachment upload & send helper for WeChat iLink.
+/// Verifies file readability and SHA-256 integrity before touching the network,
+/// validates upload URLs against trusted iLink origins, and maps transport/auth/
+/// refusal states truthfully so failed media never corrupts outbox state.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_outbox_attachment(
+    routes: &NativeRoutes,
+    owner: i64,
+    account: &Map<String, Value>,
+    thread_key: &str,
+    kind: &str,
+    peer: &str,
+    file_path: &std::path::Path,
+    expected_sha256: &str,
+    file_name: &str,
+    is_image: bool,
+    client_id: &str,
+    api_base_override: Option<&str>,
+) -> SendOutcome {
+    if kind != "uid" {
+        return SendOutcome::Failed {
+            code: "unsupported_target".to_owned(),
+            detail: "微信 file sends are supported only in private chats".to_owned(),
+        };
+    }
+    let bytes = match tokio::fs::read(file_path).await {
+        Ok(b) => b,
+        Err(err) => {
+            return SendOutcome::Failed {
+                code: "attachment_unavailable".to_owned(),
+                detail: format!("Cannot read attachment '{file_name}': {err}"),
+            };
+        }
+    };
+    if !expected_sha256.is_empty() {
+        let actual = crate::routes::sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return SendOutcome::Failed {
+                code: "attachment_changed".to_owned(),
+                detail: format!("Attachment '{file_name}' changed on disk after queuing"),
+            };
+        }
+    }
+    let Some(context) = resolve_context_token(routes, owner, account, thread_key, peer).await
+    else {
+        return SendOutcome::Failed {
+            code: "unsupported_target".to_owned(),
+            detail: "微信 replies only to a chat that wrote to the bot".to_owned(),
+        };
+    };
+    let Some(cred_name) = account_credential_name(account) else {
+        return SendOutcome::AuthFailed {
+            detail: "微信 bot token unavailable".to_owned(),
+        };
+    };
+    let Some(token) = read_vault_secret(routes, &cred_name).await else {
+        return SendOutcome::AuthFailed {
+            detail: format!("The credential vault entry {cred_name} is missing"),
+        };
+    };
+
+    let base = resolved_api_base(account, api_base_override);
+    let prep_url = format!("{base}/ilink/bot/getuploadurl");
+    let media_type = if is_image { 1 } else { 3 };
+    let prep_body = json!({
+        "filekey": client_id,
+        "media_type": media_type,
+        "to_user_id": peer,
+        "rawsize": bytes.len(),
+        "rawfilemd5": crate::routes::sha256_hex(&bytes)[..32].to_owned(),
+        "filesize": bytes.len(),
+        "no_need_thumb": true,
+        "base_info": {
+            "channel_version": channel_version(),
+            "bot_agent": "Tofu/1.0",
+        }
+    });
+    let Ok(prep_bytes) = serde_json::to_vec(&prep_body) else {
+        return SendOutcome::Failed {
+            code: "invalid_input".to_owned(),
+            detail: "Failed encoding iLink getuploadurl payload".to_owned(),
+        };
+    };
+    let config_dir = routes.config_dir();
+    let prep_resp = match egress_http_request(
+        "POST",
+        &prep_url,
+        &post_headers(&token),
+        Some(&prep_bytes),
+        Duration::from_secs(long_poll_secs()),
+        MAX_RESPONSE_BYTES,
+        Some(&config_dir),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(EgressError::ConnectFailed(detail)) => {
+            return SendOutcome::Deferred {
+                code: "not_connected".to_owned(),
+                retry_after_ms: None,
+                detail,
+            };
+        }
+        Err(err) => {
+            return SendOutcome::Unknown {
+                detail: err.detail().to_owned(),
+            };
+        }
+    };
+    if matches!(prep_resp.status, 401 | 403) {
+        return SendOutcome::AuthFailed {
+            detail: format!("iLink getuploadurl answered HTTP {}", prep_resp.status),
+        };
+    }
+    let prep_val: Value = serde_json::from_slice(&prep_resp.body).unwrap_or(Value::Null);
+    if let Some((code, detail)) = platforms::wechat_send_refusal(
+        prep_val.get("ret").or_else(|| prep_val.get("errcode")),
+        prep_val.get("errmsg").or_else(|| prep_val.get("message")),
+    ) {
+        return if code == "auth_failed" {
+            SendOutcome::AuthFailed { detail }
+        } else {
+            SendOutcome::Failed {
+                code: "attachment_rejected".to_owned(),
+                detail,
+            }
+        };
+    }
+    let upload_param = prep_val
+        .get("upload_param")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let upload_url = match platforms::wechat_cdn_url(
+        prep_val.get("upload_full_url"),
+        "upload",
+        &[("encrypted_query_param".to_owned(), upload_param.to_owned())],
+    ) {
+        Ok(u) => u,
+        Err(err) => {
+            return SendOutcome::Failed {
+                code: "attachment_rejected".to_owned(),
+                detail: format!("Untrusted 微信 upload URL: {}", err.message),
+            };
+        }
+    };
+    let upload_headers = vec![(
+        "Content-Type".to_owned(),
+        "application/octet-stream".to_owned(),
+    )];
+    let upload_resp = match egress_http_request(
+        "POST",
+        &upload_url,
+        &upload_headers,
+        Some(&bytes),
+        Duration::from_secs(long_poll_secs()),
+        MAX_RESPONSE_BYTES,
+        Some(&config_dir),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(EgressError::ConnectFailed(detail)) => {
+            return SendOutcome::Deferred {
+                code: "not_connected".to_owned(),
+                retry_after_ms: None,
+                detail,
+            };
+        }
+        Err(err) => {
+            return SendOutcome::Unknown {
+                detail: format!("微信 CDN upload interrupted: {}", err.detail()),
+            };
+        }
+    };
+    if !matches!(upload_resp.status, 200..=204) {
+        return SendOutcome::Failed {
+            code: "attachment_rejected".to_owned(),
+            detail: format!("微信 CDN upload answered HTTP {}", upload_resp.status),
+        };
+    }
+    let encrypted_param = upload_resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-encrypted-param"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| upload_param.to_owned());
+
+    let item_entry = if is_image {
+        json!({
+            "type": 2,
+            "image_item": {
+                "media": {
+                    "encrypt_query_param": encrypted_param,
+                    "encrypt_type": 1,
+                }
+            }
+        })
+    } else {
+        json!({
+            "type": 4,
+            "file_item": {
+                "file_name": file_name,
+                "len": bytes.len().to_string(),
+                "media": {
+                    "encrypt_query_param": encrypted_param,
+                    "encrypt_type": 1,
+                }
+            }
+        })
+    };
+    let send_url = format!("{base}/ilink/bot/sendmessage");
+    let send_body = json!({
+        "msg": {
+            "from_user_id": "",
+            "to_user_id": peer,
+            "client_id": client_id,
+            "message_type": 2,
+            "message_state": 2,
+            "context_token": context,
+            "item_list": [item_entry],
+        },
+        "base_info": {
+            "channel_version": channel_version(),
+            "bot_agent": "Tofu/1.0",
+        }
+    });
+    let Ok(encoded) = serde_json::to_vec(&send_body) else {
+        return SendOutcome::Failed {
+            code: "invalid_input".to_owned(),
+            detail: "Failed encoding iLink attachment message".to_owned(),
+        };
+    };
+    let resp = match egress_http_request(
+        "POST",
+        &send_url,
+        &post_headers(&token),
+        Some(&encoded),
+        Duration::from_secs(long_poll_secs()),
+        MAX_RESPONSE_BYTES,
+        Some(&config_dir),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(EgressError::ConnectFailed(detail)) => {
+            return SendOutcome::Deferred {
+                code: "not_connected".to_owned(),
+                retry_after_ms: None,
+                detail,
+            };
+        }
+        Err(err) => {
+            return SendOutcome::Unknown {
+                detail: err.detail().to_owned(),
+            };
+        }
+    };
+    let value: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    if matches!(resp.status, 401 | 403) {
+        return SendOutcome::AuthFailed {
+            detail: format!("HTTP {}", resp.status),
+        };
+    }
+    if resp.status != 200 {
+        return SendOutcome::Unknown {
+            detail: format!("HTTP {}", resp.status),
+        };
+    }
+    if let Some((code, detail)) = platforms::wechat_send_refusal(
+        value.get("ret").or_else(|| value.get("errcode")),
+        value.get("errmsg").or_else(|| value.get("message")),
+    ) {
+        return if code == "auth_failed" {
+            SendOutcome::AuthFailed { detail }
+        } else {
+            SendOutcome::Failed {
+                code: "attachment_rejected".to_owned(),
+                detail,
+            }
+        };
+    }
+    let external_id = value
+        .get("message_id")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
         })
         .unwrap_or_default();
     SendOutcome::Sent {

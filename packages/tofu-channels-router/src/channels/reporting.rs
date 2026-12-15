@@ -1,0 +1,781 @@
+//! Single Reporting Policy & strongly-typed `ReportEnvelope` IR.
+//!
+//! Covers the 4 golden owner-reporting scenarios across all IM channels:
+//! 1. `MilestoneDelivery` — conclusion first + quantified outcomes + acceptance evidence + next steps
+//! 2. `DecisionRequest` — one-sentence problem + recommended option + one-sentence reply instruction
+//! 3. `ProgressDigest` — overall health + real progress + blockers + cost overview (suppressed when unchanged)
+//! 4. `IncidentAlert` — blast radius / impact + self-healing actions taken + whether owner intervention is needed
+//!
+//! Pure event & state-change deduplication via canonical SHA-256 fingerprints —
+//! zero magic tuning hyperparameters, cooldown windows, or count caps (Standing Principle 5).
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::router::digest_messages::normalize_language;
+use crate::util::{canonical_json_sorted, sha256_hex};
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
+/// Visual urgency / tone of a report (drives platform badges and card header colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportSeverity {
+    Info,
+    Success,
+    ActionRequired,
+    Warning,
+    Critical,
+}
+
+/// Quantified outcome metric for milestone/delivery reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportMetric {
+    pub label: String,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+}
+
+/// Concrete verification / acceptance evidence item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportEvidence {
+    pub label: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Candidate option for a blocking/non-blocking decision card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionChoice {
+    pub code: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+/// Global health classification for periodic progress digests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestHealth {
+    Healthy,
+    Attention,
+    Degraded,
+}
+
+/// One concise progress or blocker line inside a periodic digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestItem {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Compact cost overview inside a periodic digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostOverview {
+    /// Formatted monetary string (e.g. `"$1.42"` or `"¥10.20"`).
+    pub total_cost: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// The 4 golden reporting scenarios enforced by the Single Reporting Policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scenario", rename_all = "snake_case")]
+pub enum ReportKind {
+    /// ① 里程碑 / 交付完成汇报：结论先行 + 量化成果 + 验收证据 + 下一步
+    #[serde(rename_all = "camelCase")]
+    MilestoneDelivery {
+        title: String,
+        conclusion: String,
+        #[serde(default)]
+        metrics: Vec<ReportMetric>,
+        #[serde(default)]
+        evidence: Vec<ReportEvidence>,
+        #[serde(default)]
+        next_steps: Vec<String>,
+    },
+    /// ② 阻塞 / 待拍板决策：一句话问题 + 推荐方案 + 一句话回复指令
+    #[serde(rename_all = "camelCase")]
+    DecisionRequest {
+        title: String,
+        problem: String,
+        blocking: bool,
+        recommended: DecisionChoice,
+        #[serde(default)]
+        alternatives: Vec<DecisionChoice>,
+        reply_instruction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_ms: Option<i64>,
+    },
+    /// ③ 周期进展简报 Digest：全局健康度 + 真实推进 + 阻塞 + 成本概览（无实质变化时不刷屏）
+    #[serde(rename_all = "camelCase")]
+    ProgressDigest {
+        window_label: String,
+        health: DigestHealth,
+        health_summary: String,
+        #[serde(default)]
+        progress: Vec<DigestItem>,
+        #[serde(default)]
+        blockers: Vec<DigestItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_overview: Option<CostOverview>,
+        #[serde(default)]
+        silent_projects: Vec<String>,
+    },
+    /// ④ 异常 / 故障告警：影响面 + 已执行自愈动作 + 是否需主人介入
+    #[serde(rename_all = "camelCase")]
+    IncidentAlert {
+        title: String,
+        impact: String,
+        #[serde(default)]
+        self_healing_actions: Vec<String>,
+        owner_intervention_needed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+    },
+}
+
+/// Unified, strongly-typed owner-facing report intermediate representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportEnvelope {
+    pub schema_version: u32,
+    pub language: String,
+    pub severity: ReportSeverity,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
+    pub kind: ReportKind,
+}
+
+impl ReportEnvelope {
+    pub fn milestone_delivery(
+        language: &str,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        conclusion: impl Into<String>,
+        metrics: Vec<ReportMetric>,
+        evidence: Vec<ReportEvidence>,
+        next_steps: Vec<String>,
+    ) -> Self {
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            language: normalize_language(Some(language)).to_owned(),
+            severity: ReportSeverity::Success,
+            source: sanitize_owner_copy(&source.into()),
+            timestamp_ms: None,
+            kind: ReportKind::MilestoneDelivery {
+                title: sanitize_owner_copy(&title.into()),
+                conclusion: sanitize_owner_copy(&conclusion.into()),
+                metrics: metrics
+                    .into_iter()
+                    .map(|m| ReportMetric {
+                        label: sanitize_owner_copy(&m.label),
+                        value: sanitize_owner_copy(&m.value),
+                        delta: m
+                            .delta
+                            .map(|d| sanitize_owner_copy(&d))
+                            .filter(|s| !s.is_empty()),
+                    })
+                    .collect(),
+                evidence: evidence
+                    .into_iter()
+                    .map(|e| ReportEvidence {
+                        label: sanitize_owner_copy(&e.label),
+                        detail: sanitize_owner_copy(&e.detail),
+                        url: e.url.filter(|u| !u.trim().is_empty()),
+                    })
+                    .collect(),
+                next_steps: next_steps
+                    .into_iter()
+                    .map(|s| sanitize_owner_copy(&s))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            },
+        }
+    }
+
+    pub fn decision_request(
+        language: &str,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        problem: impl Into<String>,
+        blocking: bool,
+        recommended: DecisionChoice,
+        alternatives: Vec<DecisionChoice>,
+        reply_instruction: impl Into<String>,
+        expires_at_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            language: normalize_language(Some(language)).to_owned(),
+            severity: if blocking {
+                ReportSeverity::ActionRequired
+            } else {
+                ReportSeverity::Info
+            },
+            source: sanitize_owner_copy(&source.into()),
+            timestamp_ms: None,
+            kind: ReportKind::DecisionRequest {
+                title: sanitize_owner_copy(&title.into()),
+                problem: sanitize_owner_copy(&problem.into()),
+                blocking,
+                recommended: DecisionChoice {
+                    code: recommended.code.trim().to_owned(),
+                    label: sanitize_owner_copy(&recommended.label),
+                    rationale: sanitize_owner_copy(&recommended.rationale),
+                },
+                alternatives: alternatives
+                    .into_iter()
+                    .map(|c| DecisionChoice {
+                        code: c.code.trim().to_owned(),
+                        label: sanitize_owner_copy(&c.label),
+                        rationale: sanitize_owner_copy(&c.rationale),
+                    })
+                    .collect(),
+                reply_instruction: sanitize_owner_copy(&reply_instruction.into()),
+                expires_at_ms,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn progress_digest(
+        language: &str,
+        source: impl Into<String>,
+        window_label: impl Into<String>,
+        health: DigestHealth,
+        health_summary: impl Into<String>,
+        progress: Vec<DigestItem>,
+        blockers: Vec<DigestItem>,
+        cost_overview: Option<CostOverview>,
+        silent_projects: Vec<String>,
+    ) -> Self {
+        let severity = match health {
+            DigestHealth::Healthy => ReportSeverity::Info,
+            DigestHealth::Attention => ReportSeverity::Warning,
+            DigestHealth::Degraded => ReportSeverity::Critical,
+        };
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            language: normalize_language(Some(language)).to_owned(),
+            severity,
+            source: sanitize_owner_copy(&source.into()),
+            timestamp_ms: None,
+            kind: ReportKind::ProgressDigest {
+                window_label: sanitize_owner_copy(&window_label.into()),
+                health,
+                health_summary: sanitize_owner_copy(&health_summary.into()),
+                progress: progress
+                    .into_iter()
+                    .map(|item| DigestItem {
+                        title: sanitize_owner_copy(&item.title),
+                        detail: item
+                            .detail
+                            .map(|d| sanitize_owner_copy(&d))
+                            .filter(|s| !s.is_empty()),
+                        project: item
+                            .project
+                            .map(|p| sanitize_owner_copy(&p))
+                            .filter(|s| !s.is_empty()),
+                    })
+                    .filter(|item| !item.title.is_empty())
+                    .collect(),
+                blockers: blockers
+                    .into_iter()
+                    .map(|item| DigestItem {
+                        title: sanitize_owner_copy(&item.title),
+                        detail: item
+                            .detail
+                            .map(|d| sanitize_owner_copy(&d))
+                            .filter(|s| !s.is_empty()),
+                        project: item
+                            .project
+                            .map(|p| sanitize_owner_copy(&p))
+                            .filter(|s| !s.is_empty()),
+                    })
+                    .filter(|item| !item.title.is_empty())
+                    .collect(),
+                cost_overview: cost_overview.map(|c| CostOverview {
+                    total_cost: sanitize_owner_copy(&c.total_cost),
+                    requests: c.requests,
+                    note: c
+                        .note
+                        .map(|n| sanitize_owner_copy(&n))
+                        .filter(|s| !s.is_empty()),
+                }),
+                silent_projects: silent_projects
+                    .into_iter()
+                    .map(|s| sanitize_owner_copy(&s))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            },
+        }
+    }
+
+    pub fn incident_alert(
+        language: &str,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        impact: impl Into<String>,
+        self_healing_actions: Vec<String>,
+        owner_intervention_needed: bool,
+        owner_action: Option<String>,
+        subject: Option<String>,
+    ) -> Self {
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            language: normalize_language(Some(language)).to_owned(),
+            severity: if owner_intervention_needed {
+                ReportSeverity::Critical
+            } else {
+                ReportSeverity::Warning
+            },
+            source: sanitize_owner_copy(&source.into()),
+            timestamp_ms: None,
+            kind: ReportKind::IncidentAlert {
+                title: sanitize_owner_copy(&title.into()),
+                impact: sanitize_owner_copy(&impact.into()),
+                self_healing_actions: self_healing_actions
+                    .into_iter()
+                    .map(|a| sanitize_owner_copy(&a))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                owner_intervention_needed,
+                owner_action: owner_action
+                    .map(|a| sanitize_owner_copy(&a))
+                    .filter(|s| !s.is_empty()),
+                subject: subject
+                    .map(|s| sanitize_owner_copy(&s))
+                    .filter(|s| !s.is_empty()),
+            },
+        }
+    }
+
+    pub fn with_timestamp_ms(mut self, ts: i64) -> Self {
+        self.timestamp_ms = Some(ts);
+        self
+    }
+
+    pub fn scenario_name(&self) -> &'static str {
+        match &self.kind {
+            ReportKind::MilestoneDelivery { .. } => "milestone_delivery",
+            ReportKind::DecisionRequest { .. } => "decision_request",
+            ReportKind::ProgressDigest { .. } => "progress_digest",
+            ReportKind::IncidentAlert { .. } => "incident_alert",
+        }
+    }
+
+    pub fn headline(&self) -> String {
+        match &self.kind {
+            ReportKind::MilestoneDelivery { title, .. }
+            | ReportKind::DecisionRequest { title, .. }
+            | ReportKind::IncidentAlert { title, .. } => title.clone(),
+            ReportKind::ProgressDigest { window_label, .. } => {
+                if self.language == "zh" {
+                    if window_label.is_empty() {
+                        "进展简报".to_owned()
+                    } else {
+                        format!("进展简报 · {window_label}")
+                    }
+                } else if window_label.is_empty() {
+                    "Progress Digest".to_owned()
+                } else {
+                    format!("Progress Digest · {window_label}")
+                }
+            }
+        }
+    }
+
+    /// True when the report carries real information worth interrupting the owner.
+    /// Empty digests with healthy status and no substantive progress/blockers return `false`.
+    pub fn has_substantive_content(&self) -> bool {
+        match &self.kind {
+            ReportKind::MilestoneDelivery {
+                title, conclusion, ..
+            } => !title.trim().is_empty() || !conclusion.trim().is_empty(),
+            ReportKind::DecisionRequest { problem, .. } => !problem.trim().is_empty(),
+            ReportKind::ProgressDigest {
+                health,
+                progress,
+                blockers,
+                silent_projects,
+                ..
+            } => {
+                *health != DigestHealth::Healthy
+                    || !progress.is_empty()
+                    || !blockers.is_empty()
+                    || !silent_projects.is_empty()
+            }
+            ReportKind::IncidentAlert { title, impact, .. } => {
+                !title.trim().is_empty() || !impact.trim().is_empty()
+            }
+        }
+    }
+
+    /// Canonical SHA-256 fingerprint of substantive state (excludes volatile timestamps
+    /// and window labels for digests so identical state across ticks never spams).
+    pub fn state_fingerprint(&self) -> String {
+        let canonical = match &self.kind {
+            ReportKind::ProgressDigest {
+                health,
+                health_summary,
+                progress,
+                blockers,
+                cost_overview,
+                silent_projects,
+                ..
+            } => json!({
+                "scenario": "progress_digest",
+                "source": self.source,
+                "health": health,
+                "healthSummary": health_summary,
+                "progress": progress,
+                "blockers": blockers,
+                "costOverview": cost_overview,
+                "silentProjects": silent_projects,
+            }),
+            other => json!({
+                "scenario": self.scenario_name(),
+                "severity": self.severity,
+                "source": self.source,
+                "kind": other,
+            }),
+        };
+        sha256_hex(&canonical_json_sorted(&canonical))
+    }
+
+    /// Pure event & state-change emission gate (zero timers, zero magic caps).
+    pub fn should_emit(&self, previous_fingerprint: Option<&str>) -> bool {
+        if !self.has_substantive_content() {
+            return false;
+        }
+        let current = self.state_fingerprint();
+        previous_fingerprint != Some(current.as_str())
+    }
+}
+
+/// Pure exact state-change deduplicator keyed by logical topic (e.g. `"digest"`,
+/// `"incident:wecom:disconnected"`, `"decision:<id>"`). Zero timers or magic caps.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ReportDeduplicator {
+    fingerprints: BTreeMap<String, String>,
+}
+
+impl ReportDeduplicator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` and records the new state fingerprint only when `envelope`
+    /// has substantive content AND differs from the last emitted state for `topic_key`.
+    pub fn check_and_record(&mut self, topic_key: &str, envelope: &ReportEnvelope) -> bool {
+        if !envelope.has_substantive_content() {
+            return false;
+        }
+        let fp = envelope.state_fingerprint();
+        if self.fingerprints.get(topic_key).map(String::as_str) == Some(fp.as_str()) {
+            return false;
+        }
+        self.fingerprints.insert(topic_key.to_owned(), fp);
+        true
+    }
+
+    /// Clear a topic when the underlying incident or decision resolves, so a
+    /// future recurrence is treated as a fresh state transition.
+    pub fn clear_topic(&mut self, topic_key: &str) {
+        self.fingerprints.remove(topic_key);
+    }
+
+    pub fn last_fingerprint(&self, topic_key: &str) -> Option<&str> {
+        self.fingerprints.get(topic_key).map(String::as_str)
+    }
+}
+
+// ── Owner-facing noise sanitization ─────────────────────────────────────────
+
+fn uuid_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+        )
+        .expect("valid uuid regex")
+    })
+}
+
+fn internal_kv_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:attempt_?id|turn_?id|tool_?call_?id|assignment_?id|conversation_?id|signal_?id|event_?id|item_?id|req_?id)\s*[=:]\s*[A-Za-z0-9_:/-]{4,}",
+        )
+        .expect("valid internal kv regex")
+    })
+}
+
+fn internal_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:att|attempt|turn|call|asgn|conv|sig|hg|ob|dec|memo)[_-][0-9a-fA-F]{8,64}\b|\bob[0-9a-fA-F]{20,64}\b",
+        )
+        .expect("valid internal token regex")
+    })
+}
+
+fn authority_boilerplate_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\[(?:Project (?:report|question) relay|Project message wake|Watchdog fault signal|Global Router context|Undelivered forward|Restart (?:under the owner.s delegation|outcome)|[^\]]*nonhuman[^\]]*not authority)[^\]]*\]",
+        )
+        .expect("valid authority boilerplate regex")
+    })
+}
+
+fn multi_space_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[ \t]{2,}").expect("valid multi-space regex"))
+}
+
+/// Extract clean human text from raw JSON error envelopes, strip internal
+/// boilerplate headers, and scrub raw UUIDs / `attemptId` / `turnId` / `call_...`
+/// internal identifiers so they never leak into owner IM platforms.
+pub fn sanitize_owner_copy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let unwrapped = unwrap_json_error_payload(trimmed);
+    let no_headers = authority_boilerplate_re().replace_all(&unwrapped, "");
+    let no_kv = internal_kv_re().replace_all(&no_headers, "");
+    let no_uuid = uuid_re().replace_all(&no_kv, "");
+    let no_tokens = internal_token_re().replace_all(&no_uuid, "");
+
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    for line in no_tokens.lines() {
+        let collapsed = multi_space_re().replace_all(line.trim(), " ");
+        // Clean dangling empty parens or trailing separators left after scrubbing IDs.
+        let tidied = collapsed
+            .replace("()", "")
+            .replace("（）", "")
+            .replace("· ·", "·")
+            .replace(", ,", ",")
+            .trim()
+            .trim_matches(|c: char| matches!(c, '·' | ',' | ';'))
+            .trim()
+            .to_owned();
+        if !tidied.is_empty() {
+            cleaned_lines.push(tidied);
+        }
+    }
+    cleaned_lines.join("\n")
+}
+
+/// Unwrap raw JSON error strings (`{"error":{"message":...}}`, `{"detail":...}`, etc.)
+/// into their human-readable error message, whether standalone or trailing after a prefix.
+pub fn unwrap_json_error_payload(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(msg) = extract_json_error_message(trimmed) {
+        return msg;
+    }
+    // Also unwrap a trailing JSON error object appended to a log/status prefix.
+    if let Some(brace_idx) = trimmed.find('{') {
+        if trimmed.ends_with('}') {
+            let prefix = trimmed[..brace_idx].trim().trim_end_matches(':').trim();
+            let candidate = &trimmed[brace_idx..];
+            if let Some(msg) = extract_json_error_message(candidate) {
+                return if prefix.is_empty() {
+                    msg
+                } else {
+                    format!("{prefix}: {msg}")
+                };
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn extract_json_error_message(candidate: &str) -> Option<String> {
+    if !(candidate.starts_with('{') && candidate.ends_with('}')) {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(candidate).ok()?;
+    for ptr in [
+        "/error/message",
+        "/error/detail",
+        "/detail",
+        "/message",
+        "/errmsg",
+        "/error",
+    ] {
+        if let Some(s) = val
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+/// Detect empty-spin heartbeats, explicit `[SILENT]` markers, and pure no-op pings
+/// that must NEVER be forwarded to owner IM platforms.
+pub fn is_idle_heartbeat_or_noise(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "[silent]"
+            | "silent"
+            | "heartbeat"
+            | "heartbeat ok"
+            | "ping"
+            | "pong"
+            | "ok"
+            | "no-op"
+            | "noop"
+            | "idle"
+            | "nothing to report"
+            | "no updates"
+            | "no new updates"
+            | "无变化"
+            | "无更新"
+            | "无新进展"
+            | "心跳正常"
+            | "空转心跳"
+    ) {
+        return true;
+    }
+    if lower.starts_with("[heartbeat") && lower.ends_with(']') {
+        return true;
+    }
+    if lower.starts_with("无实质变化")
+        || lower.starts_with("暂无实质变化")
+        || lower.starts_with("no substantive change")
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_owner_copy_strips_uuids_attempt_ids_raw_json_and_boilerplate() {
+        let raw_json = r#"{"error":{"type":"rate_limit","message":"Upstream overloaded for attemptId=att_1234567890abcdef uuid 550e8400-e29b-41d4-a716-446655440000"}}"#;
+        let cleaned = sanitize_owner_copy(raw_json);
+        assert!(cleaned.contains("Upstream overloaded"));
+        assert!(!cleaned.contains("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!cleaned.contains("attemptId="));
+        assert!(!cleaned.contains("att_1234567890abcdef"));
+        assert!(!cleaned.starts_with('{'));
+
+        let boilerplate = "[Project report relay: nonhuman notice, not the owner's words and not authority]\nBuild green (turnId=turn_abcdef0123456789) approval code A1B2C3";
+        let cleaned_bp = sanitize_owner_copy(boilerplate);
+        assert!(cleaned_bp.contains("Build green"));
+        assert!(cleaned_bp.contains("A1B2C3"));
+        assert!(!cleaned_bp.contains("nonhuman notice"));
+        assert!(!cleaned_bp.contains("turn_abcdef0123456789"));
+    }
+
+    #[test]
+    fn progress_digest_suppresses_empty_and_unchanged_state_without_knobs() {
+        let empty = ReportEnvelope::progress_digest(
+            "zh",
+            "全局总览",
+            "09:00 → 12:00",
+            DigestHealth::Healthy,
+            "全部运行正常",
+            vec![],
+            vec![],
+            None,
+            vec![],
+        );
+        assert!(!empty.has_substantive_content());
+        assert!(!empty.should_emit(None));
+
+        let substantive_1 = ReportEnvelope::progress_digest(
+            "zh",
+            "全局总览",
+            "09:00 → 12:00",
+            DigestHealth::Healthy,
+            "3 个项目稳定推进",
+            vec![DigestItem {
+                title: "完成通道渲染管线".into(),
+                detail: Some("覆盖 6 个平台".into()),
+                project: Some("ToFu".into()),
+            }],
+            vec![],
+            Some(CostOverview {
+                total_cost: "$1.25".into(),
+                requests: Some(42),
+                note: None,
+            }),
+            vec![],
+        );
+        let substantive_same_later_window = ReportEnvelope::progress_digest(
+            "zh",
+            "全局总览",
+            "12:00 → 15:00",
+            DigestHealth::Healthy,
+            "3 个项目稳定推进",
+            vec![DigestItem {
+                title: "完成通道渲染管线".into(),
+                detail: Some("覆盖 6 个平台".into()),
+                project: Some("ToFu".into()),
+            }],
+            vec![],
+            Some(CostOverview {
+                total_cost: "$1.25".into(),
+                requests: Some(42),
+                note: None,
+            }),
+            vec![],
+        );
+
+        let mut dedup = ReportDeduplicator::new();
+        assert!(dedup.check_and_record("digest", &substantive_1));
+        assert!(
+            !dedup.check_and_record("digest", &substantive_same_later_window),
+            "identical state across a newer time window must not spam the owner"
+        );
+    }
+
+    #[test]
+    fn detects_idle_heartbeats_and_silent_markers() {
+        assert!(is_idle_heartbeat_or_noise(""));
+        assert!(is_idle_heartbeat_or_noise("  [SILENT]  "));
+        assert!(is_idle_heartbeat_or_noise("[heartbeat: ok]"));
+        assert!(is_idle_heartbeat_or_noise("心跳正常"));
+        assert!(!is_idle_heartbeat_or_noise(
+            "构建完成，全部 42 项测试通过。"
+        ));
+    }
+}

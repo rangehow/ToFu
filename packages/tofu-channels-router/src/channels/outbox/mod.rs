@@ -18,12 +18,23 @@ use part_planning::*;
 use parts_and_chunks::merge_translated_text;
 use reconcile::*;
 
-pub use admission::{admission_decide, require_bridge_check};
+pub use admission::{
+    admission_decide, build_enqueue_record, check_idempotency, prepare_enqueue,
+    require_bridge_check, EnqueuePlan, EnqueueRecordParams,
+};
+pub use delivery_notices::{delivery_text_check, DeliveryTextCheck};
+pub use lifecycle::{
+    transition_approve, transition_claim, transition_defer, transition_discard,
+    transition_retry_unknown, transition_settle_send,
+};
+pub use part_planning::plan_execute_pass;
 pub use parts_and_chunks::{
     attachment_binding, attachment_binding_matches, attachment_failure_text, chunk_ends,
     chunk_marker, chunk_text_slice, deferral_of, item_blocks, item_outcome, part_marker,
-    resolve_sent_message, split_marker, DEFERRED_SEND_CODES, ROBOT_ECHO, TEXT_INDEX,
+    resolve_sent_message, semantic_chunk_ends, semantic_chunk_slices, split_marker,
+    DEFERRED_SEND_CODES, ROBOT_ECHO, TEXT_INDEX,
 };
+pub use reconcile::reconcile_text;
 
 #[allow(clippy::too_many_lines)]
 pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {

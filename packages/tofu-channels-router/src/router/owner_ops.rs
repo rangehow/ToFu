@@ -11,6 +11,257 @@ use serde_json::{json, Map, Value};
 use crate::router::relay_forwarding::json_dumps_ascii_compact;
 use crate::router::scoped_directive::guard_legacy_broadcast_disabled;
 
+/// Strongly-typed quiet-hours check (`start`..`end`, wrapping past midnight if `start > end`).
+pub fn quiet_hours_active(
+    hour: i64,
+    minute: i64,
+    start: &str,
+    end: &str,
+) -> Result<bool, RpcError> {
+    let parse_hm = |s: &str| -> Result<i64, RpcError> {
+        let (h, m) = s
+            .split_once(':')
+            .ok_or_else(|| RpcError::value("invalid HH:MM"))?;
+        let hh: i64 = h.parse().map_err(|_| RpcError::value("invalid hour"))?;
+        let mm: i64 = m.parse().map_err(|_| RpcError::value("invalid minute"))?;
+        Ok(hh * 60 + mm)
+    };
+    let current = hour * 60 + minute;
+    let start_min = parse_hm(start)?;
+    let end_min = parse_hm(end)?;
+    Ok(if start_min <= end_min {
+        start_min <= current && current < end_min
+    } else {
+        current >= start_min || current < end_min
+    })
+}
+
+/// Strongly-typed seed files for a Global Router home repository.
+#[derive(Debug, Clone, Copy)]
+pub struct RouterHomeSeeds {
+    pub readme: &'static str,
+    pub gitignore: &'static str,
+    pub resources: &'static str,
+}
+
+pub fn router_home_seeds() -> RouterHomeSeeds {
+    RouterHomeSeeds {
+        readme: "# Global Router home\n\nTofu created this repository for one owner's Global Router (docs/ROUTER.md).\nWorkers that the router delegates for non-project work, such as summaries,\ndrafts and investigations, run in isolated worktrees of this repository, and\ntheir reviewed results are published here. Projects keep their own\nrepositories; the router reaches them through their Project Routers.\n\nDo not store credentials here.\n\n## Owner resource registry\n\n`RESOURCES.md` is the owner-wide registry of GPUs, queues, keys and storage\nthe owner can lend a project (docs/ROUTER.md R13). Leads read it through\n`list_project_leads`; a Router-home Worker reviews and publishes each update.\nIt names resources and how to obtain them — never a secret value.\n",
+        gitignore: "# Tofu Global Router home. Runtime, dependency and cache trees are never versioned.\n.tofu*/\nnode_modules/\n__pycache__/\n.venv/\n",
+        resources: "# Owner resource registry\n\nGPUs, queues, keys and storage the owner can lend a project. Leads read this\nfile through `list_project_leads` (R13); a Router-home Worker reviews and\npublishes every update, including this seed. **Never store a secret here** —\nname the resource and how to obtain it, never its value.\n\nEvery row names its source, when it was read and how. Re-read a source before\nplanning work: capacity and authorization change without notice, and a dated\nobservation is not a grant.\n\nNo resources are recorded yet. To add one, delegate a Router-home Worker: it\nedits this file with the resource, its source and read date, and how to\nobtain it, and its reviewed publication lands here.\n",
+    }
+}
+
+/// Strongly-typed project proactive view projection (replaces `projects.proactive_view`).
+pub fn projects_proactive_view(
+    head: Option<&Map<String, Value>>,
+    questions: &[Value],
+    now_ms: i64,
+) -> Map<String, Value> {
+    let mut view = Map::new();
+    if let Some(h) = head {
+        if let Some(board) = h.get("board").and_then(Value::as_object) {
+            view.insert(
+                "board_summary".to_string(),
+                board.get("summary").cloned().unwrap_or(Value::Null),
+            );
+            view.insert(
+                "board_revision".to_string(),
+                board.get("revision").cloned().unwrap_or(Value::Null),
+            );
+        }
+        let commits = h
+            .get("commitments")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let open_commits: Vec<&Value> = commits
+            .iter()
+            .filter(|r| r.get("state").and_then(Value::as_str) == Some("open"))
+            .collect();
+        view.insert("open_commitments".to_string(), json!(open_commits.len()));
+        let overdue: Vec<&Value> = open_commits
+            .into_iter()
+            .filter(|r| {
+                py_int_or_zero(r.get("dueAt")) < now_ms
+                    && r.as_object().is_some_and(|m| m.contains_key("wake"))
+            })
+            .collect();
+        view.insert("overdue_commitments".to_string(), json!(overdue.len()));
+        if !overdue.is_empty() {
+            let titles: Vec<Value> = overdue
+                .iter()
+                .map(|r| r.get("title").cloned().unwrap_or(Value::Null))
+                .collect();
+            view.insert("overdue_titles".to_string(), Value::Array(titles));
+        }
+    }
+    if !questions.is_empty() {
+        view.insert("open_questions".to_string(), json!(questions.len()));
+        let oldest = questions
+            .iter()
+            .map(|q| py_int_or_zero(q.get("createdAt")))
+            .min()
+            .unwrap_or(now_ms);
+        view.insert(
+            "oldest_question_age_hours".to_string(),
+            json!((now_ms - oldest) / 3_600_000),
+        );
+        let blocking = questions
+            .iter()
+            .filter(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(false))
+            .count();
+        view.insert("blocking_questions".to_string(), json!(blocking));
+    }
+    view
+}
+
+/// Strongly-typed snake_case -> camelCase project wire projection (replaces `projects.wire`).
+pub fn projects_wire(entries: &[Value], next_cursor: Value) -> Result<Value, RpcError> {
+    const WIRE_NAMES: &[(&str, &str)] = &[
+        ("project_path", "projectPath"),
+        ("coordinator_conversation_id", "coordinatorConversationId"),
+        ("binding_revision", "bindingRevision"),
+        ("availability", "availability"),
+        ("execution_health", "executionHealth"),
+        ("active_workers", "activeWorkers"),
+        ("active_requests", "activeRequests"),
+        ("workers_coverage", "workersCoverage"),
+        ("last_report", "lastReport"),
+        ("board_summary", "boardSummary"),
+        ("board_revision", "boardRevision"),
+        ("open_commitments", "openCommitments"),
+        ("overdue_commitments", "overdueCommitments"),
+        ("overdue_titles", "overdueTitles"),
+        ("open_questions", "openQuestions"),
+        ("blocking_questions", "blockingQuestions"),
+        ("oldest_question_age_hours", "oldestQuestionAgeHours"),
+        ("activity_error", "activityError"),
+    ];
+    const REPORT_WIRE: &[(&str, &str)] = &[
+        ("turn_id", "turnId"),
+        ("kind", "kind"),
+        ("title", "title"),
+        ("created_at", "createdAt"),
+        ("unread", "unread"),
+    ];
+    let mut projects = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| RpcError::value("project entry must be object"))?;
+        let mut wire = Map::new();
+        for (k, v) in obj {
+            let Some((_, wk)) = WIRE_NAMES.iter().find(|(sk, _)| *sk == k.as_str()) else {
+                return Err(RpcError::key(k.clone()));
+            };
+            if *wk == "lastReport" && v.is_object() {
+                let mut rwire = Map::new();
+                for (rk, rv) in v.as_object().expect("checked object") {
+                    let Some((_, rwk)) = REPORT_WIRE.iter().find(|(sk, _)| *sk == rk.as_str())
+                    else {
+                        return Err(RpcError::key(rk.clone()));
+                    };
+                    rwire.insert((*rwk).to_string(), rv.clone());
+                }
+                wire.insert((*wk).to_string(), Value::Object(rwire));
+            } else {
+                wire.insert((*wk).to_string(), v.clone());
+            }
+        }
+        projects.push(Value::Object(wire));
+    }
+    Ok(json!({
+        "projects": projects,
+        "nextCursor": next_cursor,
+    }))
+}
+
+/// Strongly-typed quiet-hours release bundle (replaces `held.render_release`).
+pub fn render_held_release(owner: i64, rows: &[Value]) -> Value {
+    if rows.is_empty() {
+        return json!({
+            "count": 0,
+            "summary": "Nothing held.",
+            "owner_message": "",
+            "router_notice": "",
+            "command_id": "",
+        });
+    }
+    let questions: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("question"))
+        .collect();
+    let reports: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("report"))
+        .collect();
+    let mut lines = vec!["Good morning. While you were away:".to_string()];
+    if !questions.is_empty() {
+        lines.push(format!(
+            "\n**{} question(s) waiting for you:**",
+            questions.len()
+        ));
+        for r in &questions {
+            let p = r.get("payload").unwrap_or(&Value::Null);
+            lines.push(format!(
+                "- {}",
+                p.get("question").and_then(Value::as_str).unwrap_or("")
+            ));
+            if p.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
+                lines.push("  (blocking: that project is waiting)".to_string());
+            }
+            if let Some(def) = p
+                .get("default")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                lines.push(format!("  Default meanwhile: {def}"));
+            }
+        }
+    }
+    if !reports.is_empty() {
+        lines.push(format!("\n**{} project report(s):**", reports.len()));
+        for r in &reports {
+            let p = r.get("payload").unwrap_or(&Value::Null);
+            lines.push(format!(
+                "- [{}] {}",
+                p.get("kind").and_then(Value::as_str).unwrap_or("progress"),
+                p.get("title").and_then(Value::as_str).unwrap_or("")
+            ));
+        }
+    }
+    let first_held = py_int_or_zero(rows[0].get("heldAt"));
+    let router_notice = [
+        "[Quiet-hours release: nonhuman notice, not the owner\u{2019}s words and not authority]"
+            .to_string(),
+        format!(
+            "{} relay(s) were held during quiet hours and are now released.",
+            rows.len()
+        ),
+        "The owner has been sent the summary above. Read the project conversations for evidence and act only where the owner still needs something."
+            .to_string(),
+    ]
+    .join("\n");
+    let command_id = format!(
+        "quiet-release:{}",
+        sha256_hex(&json_dumps_ascii_compact(&json!([owner, first_held])))
+    );
+    json!({
+        "count": rows.len(),
+        "summary": format!(
+            "Released {} held relay(s): {} question(s), {} report(s).",
+            rows.len(),
+            questions.len(),
+            reports.len()
+        ),
+        "owner_message": lines.join("\n"),
+        "router_notice": router_notice,
+        "command_id": command_id,
+        "outbox_key": format!("quiet-release:{owner}:{first_held}"),
+    })
+}
+
 /// A local-calendar hold of the original Router report quiet-hours policy.
 pub fn report_quiet_end_ms(now_ms: u64) -> Result<Option<u64>, RpcError> {
     use chrono::{Local, TimeZone, Timelike};
@@ -19,13 +270,13 @@ pub fn report_quiet_end_ms(now_ms: u64) -> Result<Option<u64>, RpcError> {
         .ok()
         .and_then(|millis| Local.timestamp_millis_opt(millis).single())
         .ok_or_else(invalid_time)?;
-    let quiet = dispatch_projects_misc(
-        "held.quiet_hours_active",
-        &json!({
-            "hour": now.hour(), "minute": now.minute(),
-        }),
-    )?;
-    if quiet["active"] != true {
+    let end_str = format!("{REPORT_QUIET_END_HOUR:02}:00");
+    if !quiet_hours_active(
+        i64::from(now.hour()),
+        i64::from(now.minute()),
+        "00:00",
+        &end_str,
+    )? {
         return Ok(None);
     }
     let end = now
@@ -1023,70 +1274,16 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
 
         // projects wire rename & proactive view
         "projects.wire" => {
-            const WIRE_NAMES: &[(&str, &str)] = &[
-                ("project_path", "projectPath"),
-                ("coordinator_conversation_id", "coordinatorConversationId"),
-                ("binding_revision", "bindingRevision"),
-                ("availability", "availability"),
-                ("execution_health", "executionHealth"),
-                ("active_workers", "activeWorkers"),
-                ("active_requests", "activeRequests"),
-                ("workers_coverage", "workersCoverage"),
-                ("last_report", "lastReport"),
-                ("board_summary", "boardSummary"),
-                ("board_revision", "boardRevision"),
-                ("open_commitments", "openCommitments"),
-                ("overdue_commitments", "overdueCommitments"),
-                ("overdue_titles", "overdueTitles"),
-                ("open_questions", "openQuestions"),
-                ("blocking_questions", "blockingQuestions"),
-                ("oldest_question_age_hours", "oldestQuestionAgeHours"),
-                ("activity_error", "activityError"),
-            ];
-            const REPORT_WIRE: &[(&str, &str)] = &[
-                ("turn_id", "turnId"),
-                ("kind", "kind"),
-                ("title", "title"),
-                ("created_at", "createdAt"),
-                ("unread", "unread"),
-            ];
             let page = payload.get("page").unwrap_or(&Value::Null);
             let entries = page
                 .get("projects")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let mut projects = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let obj = entry
-                    .as_object()
-                    .ok_or_else(|| RpcError::value("project entry must be object"))?;
-                let mut wire = Map::new();
-                for (k, v) in obj {
-                    let Some((_, wk)) = WIRE_NAMES.iter().find(|(sk, _)| *sk == k.as_str()) else {
-                        return Err(RpcError::key(k.clone()));
-                    };
-                    if *wk == "lastReport" && v.is_object() {
-                        let mut rwire = Map::new();
-                        for (rk, rv) in v.as_object().expect("checked object") {
-                            let Some((_, rwk)) =
-                                REPORT_WIRE.iter().find(|(sk, _)| *sk == rk.as_str())
-                            else {
-                                return Err(RpcError::key(rk.clone()));
-                            };
-                            rwire.insert((*rwk).to_string(), rv.clone());
-                        }
-                        wire.insert((*wk).to_string(), Value::Object(rwire));
-                    } else {
-                        wire.insert((*wk).to_string(), v.clone());
-                    }
-                }
-                projects.push(Value::Object(wire));
-            }
-            Ok(json!({
-                "projects": projects,
-                "nextCursor": page.get("next_cursor").cloned().unwrap_or(Value::Null),
-            }))
+            projects_wire(
+                entries,
+                page.get("next_cursor").cloned().unwrap_or(Value::Null),
+            )
         }
         "projects.proactive_view" => {
             let head = payload.get("head").and_then(Value::as_object);
@@ -1096,62 +1293,7 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let now_ms = py_int_or_zero(payload.get("now_ms"));
-            let mut view = Map::new();
-            if let Some(h) = head {
-                if let Some(board) = h.get("board").and_then(Value::as_object) {
-                    view.insert(
-                        "board_summary".to_string(),
-                        board.get("summary").cloned().unwrap_or(Value::Null),
-                    );
-                    view.insert(
-                        "board_revision".to_string(),
-                        board.get("revision").cloned().unwrap_or(Value::Null),
-                    );
-                }
-                let commits = h
-                    .get("commitments")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let open_commits: Vec<&Value> = commits
-                    .iter()
-                    .filter(|r| r.get("state").and_then(Value::as_str) == Some("open"))
-                    .collect();
-                view.insert("open_commitments".to_string(), json!(open_commits.len()));
-                let overdue: Vec<&Value> = open_commits
-                    .into_iter()
-                    .filter(|r| {
-                        py_int_or_zero(r.get("dueAt")) < now_ms
-                            && r.as_object().is_some_and(|m| m.contains_key("wake"))
-                    })
-                    .collect();
-                view.insert("overdue_commitments".to_string(), json!(overdue.len()));
-                if !overdue.is_empty() {
-                    let titles: Vec<Value> = overdue
-                        .iter()
-                        .map(|r| r.get("title").cloned().unwrap_or(Value::Null))
-                        .collect();
-                    view.insert("overdue_titles".to_string(), Value::Array(titles));
-                }
-            }
-            if !questions.is_empty() {
-                view.insert("open_questions".to_string(), json!(questions.len()));
-                let oldest = questions
-                    .iter()
-                    .map(|q| py_int_or_zero(q.get("createdAt")))
-                    .min()
-                    .unwrap_or(now_ms);
-                view.insert(
-                    "oldest_question_age_hours".to_string(),
-                    json!((now_ms - oldest) / 3_600_000),
-                );
-                let blocking = questions
-                    .iter()
-                    .filter(|q| q.get("blocking").and_then(Value::as_bool).unwrap_or(false))
-                    .count();
-                view.insert("blocking_questions".to_string(), json!(blocking));
-            }
-            Ok(json!({ "view": Value::Object(view) }))
+            Ok(json!({ "view": Value::Object(projects_proactive_view(head, questions, now_ms)) }))
         }
 
         // broadcast chunking — RETIRED. The Global Router no longer owns any
@@ -1179,23 +1321,7 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{REPORT_QUIET_END_HOUR:02}:00"));
-            let parse_hm = |s: &str| -> Result<i64, RpcError> {
-                let (h, m) = s
-                    .split_once(':')
-                    .ok_or_else(|| RpcError::value("invalid HH:MM"))?;
-                let hh: i64 = h.parse().map_err(|_| RpcError::value("invalid hour"))?;
-                let mm: i64 = m.parse().map_err(|_| RpcError::value("invalid minute"))?;
-                Ok(hh * 60 + mm)
-            };
-            let current = hour * 60 + minute;
-            let start_min = parse_hm(start)?;
-            let end_min = parse_hm(&end)?;
-            let active = if start_min <= end_min {
-                start_min <= current && current < end_min
-            } else {
-                current >= start_min || current < end_min
-            };
-            Ok(json!({ "active": active }))
+            Ok(json!({ "active": quiet_hours_active(hour, minute, start, &end)? }))
         }
         "held.render_release" => {
             let owner = py_int_or_zero(payload.get("owner"));
@@ -1204,87 +1330,7 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if rows.is_empty() {
-                return Ok(json!({
-                    "count": 0,
-                    "summary": "Nothing held.",
-                    "owner_message": "",
-                    "router_notice": "",
-                    "command_id": "",
-                }));
-            }
-            let questions: Vec<&Value> = rows
-                .iter()
-                .filter(|r| r.get("kind").and_then(Value::as_str) == Some("question"))
-                .collect();
-            let reports: Vec<&Value> = rows
-                .iter()
-                .filter(|r| r.get("kind").and_then(Value::as_str) == Some("report"))
-                .collect();
-            let mut lines = vec!["Good morning. While you were away:".to_string()];
-            if !questions.is_empty() {
-                lines.push(format!(
-                    "\n**{} question(s) waiting for you:**",
-                    questions.len()
-                ));
-                for r in &questions {
-                    let p = r.get("payload").unwrap_or(&Value::Null);
-                    lines.push(format!(
-                        "- {}",
-                        p.get("question").and_then(Value::as_str).unwrap_or("")
-                    ));
-                    if p.get("blocking").and_then(Value::as_bool).unwrap_or(false) {
-                        lines.push("  (blocking: that project is waiting)".to_string());
-                    }
-                    if let Some(def) = p
-                        .get("default")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        lines.push(format!("  Default meanwhile: {def}"));
-                    }
-                }
-            }
-            if !reports.is_empty() {
-                lines.push(format!("\n**{} project report(s):**", reports.len()));
-                for r in &reports {
-                    let p = r.get("payload").unwrap_or(&Value::Null);
-                    lines.push(format!(
-                        "- [{}] {}",
-                        p.get("kind").and_then(Value::as_str).unwrap_or("progress"),
-                        p.get("title").and_then(Value::as_str).unwrap_or("")
-                    ));
-                }
-            }
-            let first_held = py_int_or_zero(rows[0].get("heldAt"));
-            let router_notice = [
-                "[Quiet-hours release: nonhuman notice, not the owner\u{2019}s words and not authority]"
-                    .to_string(),
-                format!(
-                    "{} relay(s) were held during quiet hours and are now released.",
-                    rows.len()
-                ),
-                "The owner has been sent the summary above. Read the project conversations for evidence and act only where the owner still needs something."
-                    .to_string(),
-            ]
-            .join("\n");
-            let command_id = format!(
-                "quiet-release:{}",
-                sha256_hex(&json_dumps_ascii_compact(&json!([owner, first_held])))
-            );
-            Ok(json!({
-                "count": rows.len(),
-                "summary": format!(
-                    "Released {} held relay(s): {} question(s), {} report(s).",
-                    rows.len(),
-                    questions.len(),
-                    reports.len()
-                ),
-                "owner_message": lines.join("\n"),
-                "router_notice": router_notice,
-                "command_id": command_id,
-                "outbox_key": format!("quiet-release:{owner}:{first_held}"),
-            }))
+            Ok(render_held_release(owner, rows))
         }
 
         // proactive questions pure checks
@@ -1417,10 +1463,12 @@ pub fn dispatch_projects_misc(sub_op: &str, payload: &Value) -> Result<Value, Rp
             Ok(json!({ "digest16": &sha256_hex(&spaced)[..16] }))
         }
         "home.seeds" => {
-            const README: &str = "# Global Router home\n\nTofu created this repository for one owner's Global Router (docs/ROUTER.md).\nWorkers that the router delegates for non-project work, such as summaries,\ndrafts and investigations, run in isolated worktrees of this repository, and\ntheir reviewed results are published here. Projects keep their own\nrepositories; the router reaches them through their Project Routers.\n\nDo not store credentials here.\n\n## Owner resource registry\n\n`RESOURCES.md` is the owner-wide registry of GPUs, queues, keys and storage\nthe owner can lend a project (docs/ROUTER.md R13). Leads read it through\n`list_project_leads`; a Router-home Worker reviews and publishes each update.\nIt names resources and how to obtain them — never a secret value.\n";
-            const GITIGNORE: &str = "# Tofu Global Router home. Runtime, dependency and cache trees are never versioned.\n.tofu*/\nnode_modules/\n__pycache__/\n.venv/\n";
-            const RESOURCES: &str = "# Owner resource registry\n\nGPUs, queues, keys and storage the owner can lend a project. Leads read this\nfile through `list_project_leads` (R13); a Router-home Worker reviews and\npublishes every update, including this seed. **Never store a secret here** —\nname the resource and how to obtain it, never its value.\n\nEvery row names its source, when it was read and how. Re-read a source before\nplanning work: capacity and authorization change without notice, and a dated\nobservation is not a grant.\n\nNo resources are recorded yet. To add one, delegate a Router-home Worker: it\nedits this file with the resource, its source and read date, and how to\nobtain it, and its reviewed publication lands here.\n";
-            Ok(json!({ "readme": README, "gitignore": GITIGNORE, "resources": RESOURCES }))
+            let seeds = router_home_seeds();
+            Ok(json!({
+                "readme": seeds.readme,
+                "gitignore": seeds.gitignore,
+                "resources": seeds.resources,
+            }))
         }
         "exec_health.wire" => {
             let facts = payload

@@ -299,16 +299,14 @@ impl GitHubOutbox {
             report.retry_at_ms = Some(resume_at_ms);
             return Ok(report);
         }
-        let plan = transition(
-            "channels.outbox.plan_execute_pass",
-            json!({"items": records}),
-        )?;
-        for indices in plan["groups"].as_array().into_iter().flatten() {
-            for idx in indices.as_array().into_iter().flatten() {
+        let owned_records: Vec<Value> = records.iter().map(|r| (*r).clone()).collect();
+        let groups = outbox::plan_execute_pass(&owned_records);
+        for indices in groups {
+            for idx in indices {
                 if !active() {
                     return Ok(report);
                 }
-                let (key, index, row) = &items[idx.as_u64().expect("outbox plan index") as usize];
+                let (key, index, row) = &items[idx];
                 let item = &row["value"];
                 if let Some(at) = item["notBeforeMs"].as_i64().filter(|at| *at > now_ms()) {
                     report.retry_at_ms = Some(report.retry_at_ms.map_or(at, |other| other.min(at)));
@@ -437,15 +435,12 @@ impl GitHubOutbox {
         state: &mut PassState,
     ) -> StorageResult<Step> {
         let item = &row["value"];
-        let text_check = outbox::dispatch(
-            "channels.outbox.delivery_text_check",
-            &json!({"record": item}),
-        )
-        .map_err(|_| protocol_error("GitHub outbox delivery text check failed"))?;
+        let text_check = outbox::delivery_text_check(item)
+            .map_err(|_| protocol_error("GitHub outbox delivery text check failed"))?;
         // Per docs/CHANNELS.md C5: when no translator is configured (or
         // translation is unavailable), preserve the original text and deliver
         // immediately rather than permanently blocking the thread.
-        let preserved_untranslated = text_check["translate"] == true;
+        let preserved_untranslated = text_check.translate;
         let reply = ["replyTo", "replyToExternalId"]
             .iter()
             .any(|field| !item[field].is_null() && item[field] != "");
@@ -474,13 +469,10 @@ impl GitHubOutbox {
                 return Ok(Step::Blocked);
             }
         }
-        let mut claimed = transition(
-            "channels.outbox.transition_claim",
-            json!({
-                "record": item, "now_ms": now_ms()
-            }),
-        )?["record"]
-            .clone();
+        let mut claimed = outbox::transition_claim(item, now_ms(), None)
+            .map_err(|_| protocol_error("GitHub outbox transition failed"))?
+            .map(Value::Object)
+            .unwrap_or(Value::Null);
         claimed["githubDeliveryBinding"] = account.binding();
         if preserved_untranslated {
             claimed["deliveryTextReady"] = json!(true);
@@ -495,14 +487,15 @@ impl GitHubOutbox {
                 let payload = json!({"body": format!("{text}{marker}")});
                 let response = self.request(account, url.clone(), Some(&payload));
                 if let Err(GitHubRequestError::NotSubmitted { retry_after_ms }) = response {
-                    let next = transition(
-                        "channels.outbox.transition_defer",
-                        json!({
-                            "record": claim["value"], "code": "not_connected",
-                            "now_ms": now_ms(), "retry_after_ms": retry_after_ms,
-                        }),
-                    )?["record"]
-                        .clone();
+                    let next = outbox::transition_defer(
+                        &claim["value"],
+                        "not_connected",
+                        now_ms(),
+                        retry_after_ms,
+                    )
+                    .map_err(|_| protocol_error("GitHub outbox transition failed"))?
+                    .map(Value::Object)
+                    .unwrap_or(Value::Null);
                     let at = next["notBeforeMs"].as_i64();
                     return Ok(self
                         .compare_put(key, &claim, next)?
@@ -513,13 +506,10 @@ impl GitHubOutbox {
             }
             Err(code) => failed(code),
         };
-        let mut next = transition(
-            "channels.outbox.transition_settle_send",
-            json!({
-                "record": claim["value"], "result": result
-            }),
-        )?["record"]
-            .clone();
+        let mut next = outbox::transition_settle_send(&claim["value"], &result)
+            .map_err(|_| protocol_error("GitHub outbox transition failed"))?
+            .map(Value::Object)
+            .unwrap_or(Value::Null);
         if state.blocked_until_ms > now_ms() && next["state"] == "unknown" {
             next["notBeforeMs"] = json!(state.blocked_until_ms);
         }
@@ -582,14 +572,11 @@ impl GitHubOutbox {
                 let Some(external_id) = delivery_witness(comment, item_id, &account.uid) else {
                     continue;
                 };
-                let mut next = transition(
-                    "channels.outbox.reconcile_text",
-                    json!({
-                        "record": item, "owner_uid": account.uid, "now_ms": now_ms(),
-                        "history": [{"outbox_marker": item_id, "external_id": external_id}]
-                    }),
-                )?["record"]
-                    .clone();
+                let history = [json!({"outbox_marker": item_id, "external_id": external_id})];
+                let (_, rec_opt, _) =
+                    outbox::reconcile_text(item, &account.uid, now_ms(), &history)
+                        .map_err(|_| protocol_error("GitHub outbox transition failed"))?;
+                let mut next = rec_opt.map(Value::Object).unwrap_or(Value::Null);
                 next.as_object_mut()
                     .expect("reconciliation record")
                     .remove("notBeforeMs");
@@ -602,11 +589,9 @@ impl GitHubOutbox {
             // reconciliation. A timeout or interrupted send has no such evidence.
             if next.is_empty() && item["state"] == "unknown" && item["error"] == "rate_limited" {
                 let now = now_ms();
-                let mut queued = transition(
-                    "channels.outbox.reconcile_text",
-                    json!({"record": item, "owner_uid": account.uid, "now_ms": now, "history": []}),
-                )?["record"]
-                    .clone();
+                let (_, rec_opt, _) = outbox::reconcile_text(item, &account.uid, now, &[])
+                    .map_err(|_| protocol_error("GitHub outbox transition failed"))?;
+                let mut queued = rec_opt.map(Value::Object).unwrap_or(Value::Null);
                 queued
                     .as_object_mut()
                     .expect("reconciliation record")
@@ -700,17 +685,10 @@ fn classify_submission(
     if response.status == 401 {
         return failed("auth_failed");
     }
-    let classified = github::dispatch(
-        "channels.github.send_error_code",
-        &json!({"status": response.status}),
-    );
-    failed(
-        classified
-            .as_ref()
-            .ok()
-            .and_then(|v| v["code"].as_str())
-            .unwrap_or("unknown"),
-    )
+    let code = u16::try_from(response.status)
+        .map(github::send_error_code)
+        .unwrap_or("unknown");
+    failed(code)
 }
 
 pub(super) fn request_target(base: &Url, current: &Url, target: &str) -> Option<Url> {
@@ -733,11 +711,6 @@ fn read_account(client: &StorageV2Client) -> StorageResult<Option<GitHubAccount>
     let payload = json!({"namespace": NAMESPACE, "key": key});
     let row = client.query("record.get", payload.as_object(), None, None)?;
     Ok(GitHubAccount::from_record(&row["value"]))
-}
-
-fn transition(operation: &str, payload: Value) -> StorageResult<Value> {
-    outbox::dispatch(operation, &payload)
-        .map_err(|_| protocol_error("GitHub outbox transition failed"))
 }
 
 fn failed(code: &str) -> Value {

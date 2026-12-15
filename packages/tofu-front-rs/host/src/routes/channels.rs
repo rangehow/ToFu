@@ -40,10 +40,13 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use tofu_channels_router::channels::{model as channel_model, outbox, platforms, registry};
 
 pub mod egress;
+pub mod feishu_bridge;
 pub mod inbound_delivery;
 mod outbox_approval;
+pub mod protocol_bridge;
 pub mod qq_bridge;
 #[cfg(unix)]
 mod registered_workspace;
@@ -51,6 +54,8 @@ pub mod supervisor;
 #[cfg(test)]
 #[path = "channels/tests.rs"]
 mod supervisor_tests;
+pub mod telegram_bridge;
+pub mod webhook_bridge;
 pub mod wechat;
 pub mod wechat_bridge;
 pub mod wecom_bridge;
@@ -64,35 +69,50 @@ const OWNER_NOTE_MAX_CHARS: usize = 2000;
 const APPROVAL_CODE_LEN: usize = 6;
 const DEFAULT_REPLY_POLICY: &str = "notify";
 
-const ALL_CHANNELS: [&str; 5] = ["dx", "github", "wecom", "qq", "wechat"];
-const BOT_CHANNELS: [&str; 3] = ["wecom", "qq", "wechat"];
 const CONFIGURABLE_MODES: [&str; 3] = ["watch", "mentions", "ignore"];
 const REPLY_POLICIES: [&str; 4] = ["auto", "draft", "notify", "never"];
 
 #[derive(Debug)]
 enum ChannelRoute {
+    Registry,
     DxAccount,
     DxCommandChat,
     GitHubAccount,
-    BotAccount(&'static str),
-    Threads(&'static str),
-    UpdateThread(&'static str, String),
+    BotAccount(String),
+    FeishuInbound,
+    WebhookInbound,
+    Threads(String),
+    UpdateThread(String, String),
     Outbox,
     OutboxApprove(String),
     OutboxDiscard(String),
+    OutboxRetry(String),
     OutboxAttachment(String, usize),
     Audit,
 }
 
-fn match_channel_name(raw: &str) -> Option<&'static str> {
-    ALL_CHANNELS.iter().copied().find(|ch| *ch == raw)
+fn match_channel_name(raw: &str) -> Option<String> {
+    registry::lookup(raw).map(|spec| spec.channel)
 }
 
-fn match_bot_channel(raw: &str) -> Option<&'static str> {
-    BOT_CHANNELS.iter().copied().find(|ch| *ch == raw)
+fn match_bot_channel(raw: &str) -> Option<String> {
+    registry::lookup(raw)
+        .filter(|spec| spec.bot_channel && !spec.retired)
+        .map(|spec| spec.channel)
+}
+
+fn known_channels_error_text() -> String {
+    let names: Vec<String> = registry::all_channels()
+        .into_iter()
+        .map(|spec| format!("'{}'", spec.channel))
+        .collect();
+    format!("channel must be one of [{}]", names.join(", "))
 }
 
 fn match_route(path: &str) -> Option<ChannelRoute> {
+    if path == "/api/v4/channels/registry" {
+        return Some(ChannelRoute::Registry);
+    }
     if path == "/api/v4/channels/outbox" {
         return Some(ChannelRoute::Outbox);
     }
@@ -107,6 +127,13 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
         if let Some(raw_item_id) = rest.strip_suffix("/discard") {
             if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
                 return Some(ChannelRoute::OutboxDiscard(percent_decode_segment(
+                    raw_item_id,
+                )?));
+            }
+        }
+        if let Some(raw_item_id) = rest.strip_suffix("/retry") {
+            if !raw_item_id.is_empty() && !raw_item_id.contains('/') {
+                return Some(ChannelRoute::OutboxRetry(percent_decode_segment(
                     raw_item_id,
                 )?));
             }
@@ -139,6 +166,12 @@ fn match_route(path: &str) -> Option<ChannelRoute> {
     if rest == "dx/command-chat" {
         return Some(ChannelRoute::DxCommandChat);
     }
+    if rest == "feishu/inbound" {
+        return Some(ChannelRoute::FeishuInbound);
+    }
+    if rest == "webhook/inbound" {
+        return Some(ChannelRoute::WebhookInbound);
+    }
     if rest == "github" {
         return Some(ChannelRoute::GitHubAccount);
     }
@@ -170,11 +203,15 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
         Some(
             ChannelRoute::DxAccount | ChannelRoute::GitHubAccount | ChannelRoute::BotAccount(_),
         ) => *method == Method::PUT,
-        Some(ChannelRoute::DxCommandChat) => *method == Method::POST,
+        Some(
+            ChannelRoute::DxCommandChat
+            | ChannelRoute::FeishuInbound
+            | ChannelRoute::WebhookInbound
+            | ChannelRoute::OutboxApprove(_)
+            | ChannelRoute::OutboxDiscard(_)
+            | ChannelRoute::OutboxRetry(_),
+        ) => *method == Method::POST,
         Some(ChannelRoute::UpdateThread(_, _)) => *method == Method::PUT,
-        Some(ChannelRoute::OutboxApprove(_) | ChannelRoute::OutboxDiscard(_)) => {
-            *method == Method::POST
-        }
         _ => false,
     }
 }
@@ -190,6 +227,30 @@ pub(crate) async fn handle(
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     match match_route(path)? {
+        ChannelRoute::Registry => {
+            if !matches!(method, &Method::GET | &Method::HEAD) {
+                return None;
+            }
+            let Some(ctx) = principal else {
+                return Some(v4_unauthorized(method, path, request_id));
+            };
+            if require_owner_id(principal).is_none() {
+                return Some(v4_unauthorized(method, path, request_id));
+            }
+            if !ctx.has_scope("conversations") {
+                return Some(v4_forbidden(
+                    method,
+                    "Missing required scope: conversations",
+                    path,
+                    request_id,
+                ));
+            }
+            let include_retired = query_param(query, "include_retired").as_deref() == Some("true");
+            let data = registry::registry_view_json(include_retired);
+            Some(v4_conditional_read_response(
+                method, headers, &data, request_id,
+            ))
+        }
         ChannelRoute::DxAccount => match *method {
             Method::GET | Method::HEAD => {
                 let Some(ctx) = principal else {
@@ -295,25 +356,40 @@ pub(crate) async fn handle(
         ChannelRoute::BotAccount(channel) => match *method {
             Method::GET | Method::HEAD => {
                 handle_bot_account(
-                    routes, channel, method, path, headers, principal, request_id,
+                    routes, &channel, method, path, headers, principal, request_id,
                 )
                 .await
             }
             Method::PUT => {
                 handle_bot_account_update(
-                    routes, channel, method, path, headers, body, principal, request_id,
+                    routes, &channel, method, path, headers, body, principal, request_id,
                 )
                 .await
             }
             _ => None,
         },
+        ChannelRoute::FeishuInbound => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_feishu_inbound(routes, method, path, body, principal, request_id).await)
+        }
+        ChannelRoute::WebhookInbound => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(
+                handle_webhook_inbound(routes, method, path, headers, body, principal, request_id)
+                    .await,
+            )
+        }
         ChannelRoute::Threads(channel) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
             Some(
                 handle_thread_page(
-                    routes, channel, method, path, query, headers, principal, request_id,
+                    routes, &channel, method, path, query, headers, principal, request_id,
                 )
                 .await,
             )
@@ -325,7 +401,7 @@ pub(crate) async fn handle(
             Some(
                 handle_update_thread(
                     routes,
-                    channel,
+                    &channel,
                     &thread_key,
                     method,
                     path,
@@ -360,6 +436,12 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(handle_discard_outbox(routes, &item_id, method, path, principal, request_id).await)
+        }
+        ChannelRoute::OutboxRetry(item_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            Some(handle_retry_outbox(routes, &item_id, method, path, principal, request_id).await)
         }
         ChannelRoute::OutboxAttachment(item_id, index) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -431,6 +513,8 @@ fn channel_error(
             | "rate_limited"
             | "qq_unavailable"
             | "wechat_unavailable"
+            | "feishu_unavailable"
+            | "telegram_unavailable"
     ) {
         return v4_problem_with_headers(
             method,
@@ -450,104 +534,22 @@ fn channel_error(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ThreadKey {
-    channel: &'static str,
-    kind: &'static str,
+    channel: String,
+    kind: String,
     canonical: String,
 }
 
 const INVALID_THREAD_KEY_DETAIL: &str =
-    "Thread key must look like dx:gid:<digits> or github:<owner>/<repo>#<number>";
+    "Thread key must look like wecom:uid:<id>, feishu:uid:<id>, or github:<owner>/<repo>#<number>";
 
 fn parse_thread_key(raw: &str) -> Result<ThreadKey, &'static str> {
-    let trimmed = raw.trim();
-    // Fold `github:` prefix case-insensitively to lowercase (mirrors ThreadKey.parse).
-    let normalized = if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("github:"))
-    {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_owned()
-    };
-
-    if let Some(rest) = normalized.strip_prefix("dx:") {
-        let (kind_raw, id) = rest.split_once(':').ok_or(INVALID_THREAD_KEY_DETAIL)?;
-        let kind = match kind_raw {
-            "gid" => "gid",
-            "uid" => "uid",
-            "pid" => "pid",
-            _ => return Err(INVALID_THREAD_KEY_DETAIL),
-        };
-        if (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(ThreadKey {
-                channel: "dx",
-                kind,
-                canonical: format!("dx:{kind}:{id}"),
-            });
-        }
-        return Err(INVALID_THREAD_KEY_DETAIL);
-    }
-
-    if let Some(rest) = normalized.strip_prefix("github:") {
-        let (owner_repo, num) = rest.split_once('#').ok_or(INVALID_THREAD_KEY_DETAIL)?;
-        let (owner, repo) = owner_repo
-            .split_once('/')
-            .ok_or(INVALID_THREAD_KEY_DETAIL)?;
-        let valid_owner = (1..=39).contains(&owner.len())
-            && owner
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            && owner
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        let valid_repo = (1..=100).contains(&repo.len())
-            && repo != "."
-            && repo != ".."
-            && repo.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-            });
-        let valid_num = (1..=10).contains(&num.len())
-            && num
-                .as_bytes()
-                .first()
-                .is_some_and(|b| (b'1'..=b'9').contains(b))
-            && num.bytes().all(|b| b.is_ascii_digit());
-        if valid_owner && valid_repo && valid_num {
-            return Ok(ThreadKey {
-                channel: "github",
-                kind: "issue",
-                canonical: format!("github:{owner}/{repo}#{num}"),
-            });
-        }
-        return Err(INVALID_THREAD_KEY_DETAIL);
-    }
-
-    for bot in BOT_CHANNELS {
-        let prefix = format!("{bot}:");
-        if let Some(rest) = normalized.strip_prefix(&prefix) {
-            let (kind_raw, id) = rest.split_once(':').ok_or(INVALID_THREAD_KEY_DETAIL)?;
-            let kind = match kind_raw {
-                "uid" => "uid",
-                "gid" => "gid",
-                _ => return Err(INVALID_THREAD_KEY_DETAIL),
-            };
-            let valid_id = (1..=128).contains(&id.len())
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b));
-            if valid_id {
-                return Ok(ThreadKey {
-                    channel: bot,
-                    kind,
-                    canonical: format!("{bot}:{kind}:{id}"),
-                });
-            }
-            return Err(INVALID_THREAD_KEY_DETAIL);
-        }
-    }
-
-    Err(INVALID_THREAD_KEY_DETAIL)
+    let parsed = channel_model::ThreadKey::parse(raw).map_err(|_| INVALID_THREAD_KEY_DETAIL)?;
+    let canonical = parsed.as_str_repr();
+    Ok(ThreadKey {
+        channel: parsed.channel,
+        kind: parsed.kind,
+        canonical,
+    })
 }
 
 fn default_mode_for_kind(kind: &str) -> &'static str {
@@ -579,7 +581,7 @@ fn effective_mode(
     {
         return override_mode.to_owned();
     }
-    default_mode_for_kind(thread.kind).to_owned()
+    default_mode_for_kind(&thread.kind).to_owned()
 }
 
 fn effective_reply_policy(record: Option<&Map<String, Value>>) -> String {
@@ -659,6 +661,14 @@ async fn store_get_with(
         Value::String(CHANNELS_NAMESPACE.to_owned()),
     );
     payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    if let Some(uid) = key
+        .strip_prefix('u')
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(raw_uid, _)| raw_uid.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+    {
+        payload.insert("user_id".to_owned(), Value::from(uid));
+    }
     let row = store.query("record.get", payload).await?;
     let Some(obj) = row.as_object() else {
         return Ok((None, 0));
@@ -947,7 +957,7 @@ fn channel_runtime_unavailable(method: &Method, path: &str, request_id: &str) ->
 
 async fn handle_bot_account(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1075,7 +1085,7 @@ async fn handle_bot_account(
 
 async fn handle_thread_page(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -1154,7 +1164,7 @@ async fn handle_thread_page(
 
 async fn handle_update_thread(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     raw_thread_key: &str,
     method: &Method,
     path: &str,
@@ -1583,7 +1593,7 @@ async fn handle_outbox(
                 return channel_error(
                     method,
                     "invalid_channel",
-                    "channel must be one of ['dx', 'github', 'wecom', 'qq', 'wechat']",
+                    &known_channels_error_text(),
                     path,
                     request_id,
                 );
@@ -1762,6 +1772,183 @@ async fn handle_discard_outbox(
     match outbox_item_view(&updated_item, title) {
         Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
         Err(msg) => channel_error(method, "invalid_outbox_item", msg, path, request_id),
+    }
+}
+
+/// P4 explicit owner-confirmed retry of an `unknown` or `failed` outbox item
+/// (`POST /api/v4/channels/outbox/{item_id}/retry`).
+async fn handle_retry_outbox(
+    routes: &NativeRoutes,
+    item_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !ctx.has_scope("conversations") {
+        return v4_forbidden(
+            method,
+            "Missing required scope: conversations",
+            path,
+            request_id,
+        );
+    }
+    let outbox_key = format!("u{owner_id}/outbox/{item_id}");
+    let updated_item = loop {
+        let (item_opt, version) = match store_get(routes, &outbox_key).await {
+            Ok(pair) => pair,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        let Some(item) = item_opt else {
+            return channel_error(
+                method,
+                "not_found",
+                "Outbox item not found",
+                path,
+                request_id,
+            );
+        };
+        let now = now_millis();
+        match outbox::transition_retry_unknown(&Value::Object(item.clone()), now, "owner_settings")
+        {
+            Ok(None) => break item,
+            Ok(Some(next)) => match store_put(routes, &outbox_key, next.clone(), version).await {
+                Ok(_) => break next,
+                Err(error) if error.code == "database_conflict" => continue,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            },
+            Err(err) => {
+                let code = if err.code.is_empty() {
+                    "invalid_state"
+                } else {
+                    err.code.as_str()
+                };
+                return channel_error(method, code, &err.message, path, request_id);
+            }
+        }
+    };
+
+    // Ensure the active index entry exists so the supervisor picks it up immediately.
+    if let Some(thread) = updated_item.get("thread").and_then(Value::as_str) {
+        let seq = updated_item
+            .get("queueSeq")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let active_key = format!("u{owner_id}/outbox-active/{thread}/{seq:020}-{item_id}");
+        let mut idx = Map::new();
+        idx.insert("itemId".to_owned(), Value::String(item_id.to_owned()));
+        let _ = store_put(routes, &active_key, idx, 0).await;
+    }
+    routes.channel_outbox_wake().notify_one();
+
+    let titles =
+        match hydrate_thread_titles(routes, owner_id, std::slice::from_ref(&updated_item)).await {
+            Ok(t) => t,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+    let thread_str = updated_item
+        .get("thread")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let title = titles.get(thread_str).map(String::as_str).unwrap_or("");
+    match outbox_item_view(&updated_item, title) {
+        Ok(view) => v4_json_response(method, StatusCode::OK, &view, request_id),
+        Err(msg) => channel_error(method, "invalid_outbox_item", msg, path, request_id),
+    }
+}
+
+async fn handle_feishu_inbound(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !ctx.has_scope("conversations") {
+        return v4_forbidden(
+            method,
+            "Missing required scope: conversations",
+            path,
+            request_id,
+        );
+    }
+    let payload: Value = match serde_json::from_slice::<Value>(body) {
+        Ok(val) if val.is_object() => val,
+        _ => {
+            return v4_bad_request(
+                method,
+                "Feishu inbound payload must be a JSON object",
+                path,
+                request_id,
+            );
+        }
+    };
+    match feishu_bridge::handle_inbound_event(routes, owner_id, &payload).await {
+        Ok(Some(challenge)) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"challenge": challenge}),
+            request_id,
+        ),
+        Ok(None) => v4_json_response(method, StatusCode::OK, &json!({"ok": true}), request_id),
+        Err(msg) => v4_internal_error(method, &msg, path, request_id),
+    }
+}
+
+async fn handle_webhook_inbound(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(ctx) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !ctx.has_scope("conversations") {
+        return v4_forbidden(
+            method,
+            "Missing required scope: conversations",
+            path,
+            request_id,
+        );
+    }
+    match webhook_bridge::handle_inbound_event(routes, owner_id, headers, body).await {
+        Ok(ingested) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"ok": true, "ingested": ingested}),
+            request_id,
+        ),
+        Err((400, msg)) => v4_bad_request(method, &msg, path, request_id),
+        Err((401, msg)) => v4_problem_with_code(
+            method,
+            StatusCode::UNAUTHORIZED,
+            "auth_failed",
+            &msg,
+            path,
+            request_id,
+        ),
+        Err((409, msg)) => channel_error(method, "channel_unavailable", &msg, path, request_id),
+        Err((_, msg)) => v4_internal_error(method, &msg, path, request_id),
     }
 }
 
@@ -2142,7 +2329,7 @@ async fn handle_audit(
         return channel_error(
             method,
             "invalid_channel",
-            "channel must be one of ['dx', 'github', 'wecom', 'qq', 'wechat']",
+            &known_channels_error_text(),
             path,
             request_id,
         );
@@ -2218,13 +2405,10 @@ async fn handle_audit(
 
 // ── Wave 6 Channel Account Writes & Outbox Approve ────────────────────
 
-fn channel_label(channel: &str) -> &'static str {
-    match channel {
-        "wecom" => "企业微信",
-        "qq" => "QQ",
-        "wechat" => "微信",
-        _ => "",
-    }
+fn channel_label(channel: &str) -> String {
+    registry::lookup(channel)
+        .map(|spec| spec.label)
+        .unwrap_or_else(|| channel.to_owned())
 }
 
 fn bot_vault_entry_name(owner_id: i64, channel: &str) -> String {
@@ -2524,7 +2708,7 @@ async fn handle_approve_outbox(
 
 async fn handle_bot_account_update(
     routes: &NativeRoutes,
-    channel: &'static str,
+    channel: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -2637,8 +2821,24 @@ async fn handle_bot_account_update(
                 request_id,
             ));
         }
-        match validate_channel_text_field(&parsed, "appId", 128) {
-            Ok(v) => app_id = Some(v),
+        let app_id_limit = if channel == "webhook" { 512 } else { 128 };
+        match validate_channel_text_field(&parsed, "appId", app_id_limit) {
+            Ok(v) => {
+                if channel == "webhook" {
+                    let allow_loopback =
+                        v.starts_with("http://127.0.0.1:") || v.starts_with("http://localhost:");
+                    if let Err(err) = platforms::webhook_validate_target_url(&v, allow_loopback) {
+                        return Some(channel_error(
+                            method,
+                            "invalid_update",
+                            &err.message,
+                            path,
+                            request_id,
+                        ));
+                    }
+                }
+                app_id = Some(v);
+            }
             Err(msg) => {
                 return Some(channel_error(
                     method,
@@ -2736,7 +2936,7 @@ async fn handle_bot_account_update(
         Some(opt) => opt.is_some(),
     };
     if enabled_opt == Some(true) && login_opt != Some(true) {
-        if channel != "wechat" && app_id.is_none() {
+        if !matches!(channel, "wechat" | "telegram") && app_id.is_none() {
             return Some(channel_error(
                 method,
                 "invalid_update",
@@ -2745,7 +2945,7 @@ async fn handle_bot_account_update(
                 request_id,
             ));
         }
-        if !has_credential {
+        if channel != "webhook" && !has_credential {
             return Some(channel_error(
                 method,
                 "credential_missing",
@@ -2765,7 +2965,7 @@ async fn handle_bot_account_update(
         }
     }
 
-    // Verify QQ credentials with one live token request before persisting to
+    // Verify platform credentials with one live probe before persisting to
     // the vault or account record (C12/C14).
     let config_dir = routes.config_dir();
     if channel == "qq" {
@@ -2779,6 +2979,46 @@ async fn handle_bot_account_update(
                     qq_bridge::QQProbeError::Unavailable(detail) => ("qq_unavailable", detail),
                 };
                 return Some(channel_error(method, code, &detail, path, request_id));
+            }
+        }
+    } else if channel == "feishu" {
+        if let (Some(sec), Some(aid)) = (resolved_secret.as_deref(), app_id.as_deref()) {
+            let endpoints = routes.feishu_endpoints_override();
+            if let Err(err) =
+                feishu_bridge::probe_credentials(aid, sec, Some(&config_dir), endpoints.as_ref())
+                    .await
+            {
+                let (code, detail) = match err {
+                    feishu_bridge::FeishuProbeError::AuthFailed(detail) => ("auth_failed", detail),
+                    feishu_bridge::FeishuProbeError::Unavailable(detail) => {
+                        ("feishu_unavailable", detail)
+                    }
+                };
+                return Some(channel_error(method, code, &detail, path, request_id));
+            }
+        }
+    } else if channel == "telegram" {
+        if let Some(sec) = resolved_secret.as_deref() {
+            let endpoints = routes.telegram_endpoints_override();
+            match telegram_bridge::probe_credentials(sec, Some(&config_dir), endpoints.as_ref())
+                .await
+            {
+                Ok(handle) => {
+                    if app_id.is_none() {
+                        app_id = Some(handle);
+                    }
+                }
+                Err(err) => {
+                    let (code, detail) = match err {
+                        telegram_bridge::TelegramProbeError::AuthFailed(detail) => {
+                            ("auth_failed", detail)
+                        }
+                        telegram_bridge::TelegramProbeError::Unavailable(detail) => {
+                            ("telegram_unavailable", detail)
+                        }
+                    };
+                    return Some(channel_error(method, code, &detail, path, request_id));
+                }
             }
         }
     }

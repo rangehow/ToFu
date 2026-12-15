@@ -1377,13 +1377,12 @@ pub(super) fn tool_conversation_create(cc: &CoordinationContext<'_>, args: &Valu
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
             });
-    let mut settings = Map::new();
-    if let Some(ref p) = project_path {
-        settings.insert("projectPath".into(), json!(p));
-    }
-    if let Some(ref m) = model {
-        settings.insert("model".into(), json!(m));
-    }
+    let mut settings =
+        tofu_contracts::conversation_supervision::normalize_headless_conversation_settings(
+            args.as_object().unwrap_or(&Map::new()),
+            project_path.as_deref(),
+            model.as_deref(),
+        );
     if !cc.storage.conversation_id.is_empty() {
         settings.insert(
             "parentConversationId".into(),
@@ -1405,9 +1404,19 @@ pub(super) fn tool_conversation_create(cc: &CoordinationContext<'_>, args: &Valu
         .unwrap_or_else(|| cc.storage.cmd_id(&format!("sup-create:{conv_id}")));
 
     let receipt = if let Some(initial) = initial_message {
-        let mut cfg = settings.clone();
-        if let Some(ref p) = project_path {
-            cfg.insert("workspace".into(), json!(p));
+        let mut cfg = Map::new();
+        cfg.insert("model".into(), json!(model.as_deref().unwrap_or("default")));
+        tofu_contracts::conversation_supervision::apply_persisted_turn_settings(
+            &mut cfg, &settings, None,
+        );
+        if let Some(parent) = settings.get("parentConversationId") {
+            cfg.insert("parentConversationId".into(), parent.clone());
+        }
+        if let Some(coord) = settings.get("_coordinatorSource") {
+            cfg.insert("_coordinatorSource".into(), coord.clone());
+        }
+        if let Some(fid) = settings.get("folderId") {
+            cfg.insert("folderId".into(), fid.clone());
         }
         let defaults = json!({
             "allowCreate": true,
@@ -1605,39 +1614,30 @@ fn build_target_turn_config(
     let mut cfg = Map::new();
     cfg.insert("model".into(), json!(model));
     if let Some(settings) = settings {
-        if let Some(proj) = settings
-            .get("projectPath")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.insert("projectPath".into(), json!(proj));
-            cfg.insert("workspace".into(), json!(proj));
-        }
-        if let Some(role) = settings
-            .get("sessionRole")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.insert("sessionRole".into(), json!(role));
-        } else if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
-            cfg.insert("sessionRole".into(), json!("global_router_l0"));
-        } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
-            cfg.insert("sessionRole".into(), json!("watchdog"));
-        } else if settings
-            .get("_coordinatorProvision")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
-        } else if let (Some(root), Some(proj)) = (
-            data_root,
-            settings.get("projectPath").and_then(Value::as_str),
-        ) {
-            let norm = normalize_project_path(proj);
-            if norm == super::coordination_runtime::router_home_path(root, owner) {
+        tofu_contracts::conversation_supervision::apply_persisted_turn_settings(
+            &mut cfg, settings, None,
+        );
+        if !cfg.contains_key("sessionRole") {
+            if settings.get("_globalRouter") == Some(&Value::Bool(true)) {
                 cfg.insert("sessionRole".into(), json!("global_router_l0"));
-            } else if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
+            } else if settings.get("_routerWatchdog") == Some(&Value::Bool(true)) {
                 cfg.insert("sessionRole".into(), json!("watchdog"));
+            } else if settings
+                .get("_coordinatorProvision")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                cfg.insert("sessionRole".into(), json!("project_coordinator_l1"));
+            } else if let (Some(root), Some(proj)) = (
+                data_root,
+                settings.get("projectPath").and_then(Value::as_str),
+            ) {
+                let norm = normalize_project_path(proj);
+                if norm == super::coordination_runtime::router_home_path(root, owner) {
+                    cfg.insert("sessionRole".into(), json!("global_router_l0"));
+                } else if norm == super::coordination_runtime::watchdog_home_path(root, owner) {
+                    cfg.insert("sessionRole".into(), json!("watchdog"));
+                }
             }
         }
     }

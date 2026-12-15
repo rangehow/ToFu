@@ -3122,3 +3122,327 @@ fn bootstrap_provider_waits_for_the_shared_server_configuration_writer() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid server configuration"));
     assert_eq!(fs::read(&config).unwrap(), corrupt);
 }
+
+#[test]
+fn tofu_run_and_chat_help_document_reasoning_effort_and_atif_v17() {
+    let run_help = Command::new(tofu_bin())
+        .args(["run", "--help"])
+        .output()
+        .expect("run tofu run --help");
+    assert!(run_help.status.success());
+    let run_stdout = String::from_utf8_lossy(&run_help.stdout);
+    assert!(
+        run_stdout.contains("--reasoning-effort"),
+        "tofu run --help must document --reasoning-effort:\n{run_stdout}"
+    );
+    assert!(
+        run_stdout.contains("off | none | minimal | low | medium | high | xhigh | max"),
+        "tofu run --help must list all reasoning effort levels:\n{run_stdout}"
+    );
+    assert!(
+        run_stdout.contains("ATIF-v1.7") && run_stdout.contains("SIGTERM"),
+        "tofu run --help must document ATIF-v1.7 SIGTERM flush:\n{run_stdout}"
+    );
+
+    let chat_help = Command::new(tofu_bin())
+        .args(["chat", "--help"])
+        .output()
+        .expect("run tofu chat --help");
+    assert!(chat_help.status.success());
+    let chat_stdout = String::from_utf8_lossy(&chat_help.stdout);
+    assert!(
+        chat_stdout.contains("--reasoning-effort") && chat_stdout.contains("/reasoning"),
+        "tofu chat --help must document --reasoning-effort and /reasoning:\n{chat_stdout}"
+    );
+
+    let bad_run = Command::new(tofu_bin())
+        .args(["run", "-p", "hi", "--reasoning-effort", "bogus"])
+        .output()
+        .expect("run invalid --reasoning-effort");
+    assert_eq!(bad_run.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_run.stderr).contains("--reasoning-effort"));
+
+    let bad_chat = Command::new(tofu_bin())
+        .args(["chat", "--reasoning-effort", "bogus"])
+        .output()
+        .expect("chat invalid --reasoning-effort");
+    assert_eq!(bad_chat.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_chat.stderr).contains("--reasoning-effort"));
+}
+
+#[test]
+fn tofu_run_flushes_valid_atif_v17_atomically_on_sigterm() {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let temp = TempDir::new("tofu-run-sigterm-atif");
+    let root = temp.path().canonicalize().unwrap();
+    let ws = root.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let atif_dir = root.join("artifacts");
+    let atif_path = atif_dir.join("trajectory.atif.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (r2_tx, r2_rx) = mpsc::channel::<()>();
+    let release_r2 = Arc::new(AtomicBool::new(false));
+    let release_r2_srv = Arc::clone(&release_r2);
+    let captured_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_reqs);
+
+    let server = std::thread::spawn(move || {
+        fn read_http_json(stream: &mut TcpStream) -> Value {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if raw.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = header_end.map_or(&[][..], |he| &raw[he..]);
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "mock OpenAI failed to parse request body ({e}): {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
+        }
+
+        // Round 1: return a write_file tool call + full usage (cached + reasoning tokens).
+        let (mut s1, _) = listener.accept().unwrap();
+        let req1 = read_http_json(&mut s1);
+        captured_srv.lock().unwrap().push(req1);
+        let r1_c1 = json!({
+            "id": "cmpl-sigterm-1",
+            "object": "chat.completion.chunk",
+            "model": "deepseek-v4.1-flash",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_sigterm_1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json!({"path":"step1.txt","content":"round1 done\n"}).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        let r1_c2 = json!({
+            "id": "cmpl-sigterm-1",
+            "object": "chat.completion.chunk",
+            "model": "deepseek-v4.1-flash",
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+            "usage": {
+                "prompt_tokens": 420,
+                "completion_tokens": 35,
+                "total_tokens": 455,
+                "prompt_tokens_details": { "cached_tokens": 128 },
+                "completion_tokens_details": { "reasoning_tokens": 19 }
+            }
+        });
+        let r1_body = format!("data: {r1_c1}\n\ndata: {r1_c2}\n\ndata: [DONE]\n\n");
+        let r1_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            r1_body.len(),
+            r1_body
+        );
+        s1.write_all(r1_resp.as_bytes()).unwrap();
+        drop(s1);
+
+        // Round 2: accept, signal test to fire SIGTERM, stream a partial chunk and hold open.
+        let (mut s2, _) = listener.accept().unwrap();
+        let req2 = read_http_json(&mut s2);
+        captured_srv.lock().unwrap().push(req2);
+        let _ = r2_tx.send(());
+        let partial = json!({
+            "id": "cmpl-sigterm-2",
+            "object": "chat.completion.chunk",
+            "model": "deepseek-v4.1-flash",
+            "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "working..." }, "finish_reason": null }]
+        });
+        let _ = write!(
+            s2,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {partial}\n\n"
+        );
+        let _ = s2.flush();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !release_r2_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let mut child = Command::new(tofu_bin())
+        .args([
+            "run",
+            "--cwd",
+            ws.to_str().unwrap(),
+            "--model",
+            "deepseek-v4.1-flash",
+            "--provider-url",
+            &format!("http://127.0.0.1:{}/v1", addr.port()),
+            "--protocol",
+            "openai",
+            "--profile",
+            "minimal",
+            "--reasoning-effort",
+            "low",
+            "--mode",
+            "json",
+            "--export-atif",
+            atif_path.to_str().unwrap(),
+            "-p",
+            "Write step1.txt then summarize.",
+        ])
+        .env("OPENAI_API_KEY", "sk-sigterm-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn real tofu run child");
+
+    r2_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("tofu run must finish Round 1 and reach Round 2 before SIGTERM");
+    assert_eq!(
+        fs::read_to_string(ws.join("step1.txt")).unwrap(),
+        "round1 done\n",
+        "Round 1 write_file must already be on disk before SIGTERM"
+    );
+
+    // Send real POSIX SIGTERM (exact signal Harbor sends on trial timeout).
+    // SAFETY: sending SIGTERM to our owned child process.
+    let kill_rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(kill_rc, 0, "libc::kill(SIGTERM) failed");
+
+    let wait_deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "tofu run did not exit promptly after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    release_r2.store(true, Ordering::Release);
+    server.join().unwrap();
+
+    let mut stderr = String::new();
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGTERM),
+        "tofu run must exit 143 (128+SIGTERM) after graceful ATIF flush; stderr:\n{stderr}"
+    );
+
+    // Verify wire invariants captured before SIGTERM.
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["reasoning_effort"], "low");
+    assert_eq!(reqs[1]["reasoning_effort"], "low");
+    assert!(
+        !reqs[0].to_string().contains("cache_control")
+            && !reqs[1].to_string().contains("cache_control"),
+        "OpenAI wire must never contain cache_control"
+    );
+    assert_eq!(
+        serde_json::to_vec(&reqs[0]["messages"][0]).unwrap(),
+        serde_json::to_vec(&reqs[1]["messages"][0]).unwrap(),
+        "Round 1 -> Round 2 system prefix must be 100% byte-identical"
+    );
+    assert_eq!(
+        serde_json::to_vec(&reqs[0]["messages"][1]).unwrap(),
+        serde_json::to_vec(&reqs[1]["messages"][1]).unwrap(),
+        "Round 1 -> Round 2 user prefix must be 100% byte-identical"
+    );
+
+    // Verify atomic ATIF-v1.7 flush on disk with zero leftover temp files.
+    assert!(
+        atif_path.is_file(),
+        "SIGTERM must atomically flush --export-atif to {}",
+        atif_path.display()
+    );
+    let leftovers: Vec<_> = fs::read_dir(&atif_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover atomic temp files: {leftovers:?}"
+    );
+
+    let atif: Value =
+        serde_json::from_str(&fs::read_to_string(&atif_path).unwrap()).expect("valid ATIF JSON");
+    assert_eq!(atif["schema_version"], "ATIF-v1.7");
+    assert!(atif["trajectory_id"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(atif["agent"]["name"], "tofu");
+    assert_eq!(atif["agent"]["extra"]["reasoning_effort"], "low");
+    assert_eq!(atif["extra"]["exit_reason"], "sigterm");
+    assert_eq!(atif["extra"]["terminal_kind"], "aborted");
+    assert_eq!(atif["extra"]["interrupted"], true);
+    assert_eq!(atif["final_metrics"]["extra"]["terminal_kind"], "aborted");
+    assert_eq!(atif["final_metrics"]["total_prompt_tokens"], 420);
+    assert_eq!(atif["final_metrics"]["total_completion_tokens"], 35);
+    assert_eq!(atif["final_metrics"]["total_cached_tokens"], 128);
+    assert_eq!(atif["final_metrics"]["extra"]["total_reasoning_tokens"], 19);
+    assert_eq!(atif["final_metrics"]["extra"]["exit_reason"], "sigterm");
+
+    let steps = atif["steps"].as_array().unwrap();
+    assert!(
+        steps.len() >= 3,
+        "expected system+user+round1 steps: {atif}"
+    );
+    let agent_step = steps
+        .iter()
+        .find(|s| s["source"] == "agent")
+        .expect("Round 1 agent step must be preserved on SIGTERM");
+    assert_eq!(agent_step["reasoning_effort"], "low");
+    assert_eq!(agent_step["llm_call_count"], 1);
+    assert_eq!(agent_step["tool_calls"][0]["function_name"], "write_file");
+    let obs = &agent_step["observation"]["results"][0];
+    assert!(
+        obs.get("is_error").is_none(),
+        "ObservationResult forbids top-level is_error"
+    );
+    assert_eq!(obs["extra"]["is_error"], false);
+    assert_eq!(agent_step["metrics"]["cached_tokens"], 128);
+    assert_eq!(agent_step["metrics"]["extra"]["reasoning_tokens"], 19);
+}

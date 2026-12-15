@@ -399,7 +399,23 @@ fn estimate_tokens_from_value(v: &Value) -> u64 {
     ((text as u64) / 4).max(1)
 }
 
-fn extract_routing_hints(obj: &Map<String, Value>) -> (Option<&str>, Option<&str>) {
+fn header_truthy(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("true")
+                || s == "1"
+                || s.eq_ignore_ascii_case("yes")
+                || s.eq_ignore_ascii_case("on")
+        })
+}
+
+fn extract_routing_hints<'a>(
+    obj: &'a Map<String, Value>,
+    headers: &HeaderMap,
+) -> (Option<&'a str>, Option<&'a str>, bool) {
     let tofu_obj = obj.get("tofu").and_then(Value::as_object);
     let creator_id = tofu_obj
         .and_then(|t| t.get("creator_id").and_then(Value::as_str))
@@ -412,7 +428,21 @@ fn extract_routing_hints(obj: &Map<String, Value>) -> (Option<&str>, Option<&str
         })
         .or_else(|| obj.get("preferred_provider_id").and_then(Value::as_str))
         .or_else(|| obj.get("provider_id").and_then(Value::as_str));
-    (creator_id, preferred_provider)
+    let allow_cross_model_fallback = tofu_obj
+        .and_then(|t| {
+            t.get("allow_cross_model_fallback")
+                .or_else(|| t.get("allow_model_fallback"))
+                .or_else(|| t.get("cross_model_fallback"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            obj.get("allow_cross_model_fallback")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false)
+        || header_truthy(headers, "x-tofu-allow-model-fallback")
+        || header_truthy(headers, "x-tofu-allow-cross-model-fallback");
+    (creator_id, preferred_provider, allow_cross_model_fallback)
 }
 
 fn extract_upstream_error_detail(status: u16, body: &[u8]) -> String {
@@ -1006,7 +1036,8 @@ pub(crate) async fn handle(
                 ));
             }
             let req_model = obj.get("model").and_then(Value::as_str);
-            let (creator_id, preferred_provider) = extract_routing_hints(&obj);
+            let (creator_id, preferred_provider, allow_cross_model_fallback) =
+                extract_routing_hints(&obj, headers);
             let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
             let candidates = match routing::resolve_compat_candidates(
                 routes,
@@ -1015,6 +1046,7 @@ pub(crate) async fn handle(
                 req_model,
                 creator_id,
                 preferred_provider,
+                allow_cross_model_fallback,
                 "chat",
             )
             .await
@@ -1265,7 +1297,8 @@ pub(crate) async fn handle(
                 ));
             }
             let req_model = obj.get("model").and_then(Value::as_str);
-            let (creator_id, preferred_provider) = extract_routing_hints(&obj);
+            let (creator_id, preferred_provider, allow_cross_model_fallback) =
+                extract_routing_hints(&obj, headers);
             let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
             let candidates = match routing::resolve_compat_candidates(
                 routes,
@@ -1274,6 +1307,7 @@ pub(crate) async fn handle(
                 req_model,
                 creator_id,
                 preferred_provider,
+                allow_cross_model_fallback,
                 "chat",
             )
             .await
@@ -1659,7 +1693,8 @@ pub(crate) async fn handle(
                 ));
             }
             let req_model = obj.get("model").and_then(Value::as_str);
-            let (creator_id, preferred_provider) = extract_routing_hints(&obj);
+            let (creator_id, preferred_provider, allow_cross_model_fallback) =
+                extract_routing_hints(&obj, headers);
             let candidates = match routing::resolve_compat_candidates(
                 routes,
                 ctx,
@@ -1667,6 +1702,7 @@ pub(crate) async fn handle(
                 req_model,
                 creator_id,
                 preferred_provider,
+                allow_cross_model_fallback,
                 "embedding",
             )
             .await
@@ -1897,7 +1933,8 @@ pub(crate) async fn handle(
                 ));
             }
             let req_model = obj.get("model").and_then(Value::as_str);
-            let (creator_id, preferred_provider) = extract_routing_hints(&obj);
+            let (creator_id, preferred_provider, allow_cross_model_fallback) =
+                extract_routing_hints(&obj, headers);
             let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
             let candidates = match routing::resolve_compat_candidates(
                 routes,
@@ -1906,6 +1943,7 @@ pub(crate) async fn handle(
                 req_model,
                 creator_id,
                 preferred_provider,
+                allow_cross_model_fallback,
                 "chat",
             )
             .await

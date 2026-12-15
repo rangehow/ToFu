@@ -1384,3 +1384,456 @@ async fn unified_openapi_offline_docs_and_opt_in_cors() {
         .get("access-control-allow-origin")
         .is_none());
 }
+
+#[tokio::test]
+async fn compat_v1_explicit_model_forbids_silent_cross_model_fallback_but_allows_same_model_failover_and_opt_in(
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let channel_b_rate_limited = Arc::new(AtomicBool::new(false));
+    let seen_calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let ch_b_rl_srv = Arc::clone(&channel_b_rate_limited);
+    let seen_srv = Arc::clone(&seen_calls);
+
+    // Mock upstream routes by path prefix:
+    // - /chan_a/v1/... -> deepseek-v4.1-flash primary channel (always 429)
+    // - /chan_b/v1/... -> deepseek-v4.1-flash backup channel (200 or 429 toggled by ch_b_rl_srv)
+    // - /gemini/v1/... -> gemini-3.5-flash-lite (always 200)
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = mock_listener.accept().await else {
+                break;
+            };
+            let rl_b = Arc::clone(&ch_b_rl_srv);
+            let seen = Arc::clone(&seen_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let rl_b = Arc::clone(&rl_b);
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                let path = req.uri().path().to_owned();
+                                let body_bytes =
+                                    req.into_body().collect().await.unwrap().to_bytes();
+                                let parsed: Value =
+                                    serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+                                let wire_model = parsed["model"]
+                                    .as_str()
+                                    .unwrap_or("unknown")
+                                    .to_owned();
+                                let is_stream =
+                                    parsed.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                                seen.lock().unwrap().push((path.clone(), wire_model.clone()));
+
+                                if path.starts_with("/chan_a/")
+                                    || (path.starts_with("/chan_b/")
+                                        && rl_b.load(Ordering::SeqCst))
+                                {
+                                    let err = json!({
+                                        "error": {
+                                            "message": "rate limited upstream",
+                                            "type": "rate_limit_error"
+                                        }
+                                    });
+                                    return Ok::<_, std::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(StatusCode::TOO_MANY_REQUESTS)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(err.to_string())))
+                                            .unwrap(),
+                                    );
+                                }
+
+                                if is_stream {
+                                    let chunk = json!({
+                                        "id": "chatcmpl-stream",
+                                        "object": "chat.completion.chunk",
+                                        "created": 1,
+                                        "model": wire_model,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": { "role": "assistant", "content": format!("from:{wire_model}") },
+                                            "finish_reason": "stop"
+                                        }],
+                                        "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+                                    });
+                                    let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                                    return Ok::<_, std::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                            .body(Full::new(Bytes::from(sse)))
+                                            .unwrap(),
+                                    );
+                                }
+
+                                let ok_body = json!({
+                                    "id": "chatcmpl-ok",
+                                    "object": "chat.completion",
+                                    "created": 1,
+                                    "model": wire_model,
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": { "role": "assistant", "content": format!("from:{wire_model}") },
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+                                });
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(ok_body.to_string())))
+                                        .unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let doc = json!({
+        "contract_version": "tofu.model-routing/v2",
+        "revision": 1,
+        "creators": [
+            { "creator_id": "deepseek", "name": "DeepSeek" },
+            { "creator_id": "google", "name": "Google" }
+        ],
+        "models": [
+            {
+                "creator_id": "deepseek",
+                "model_id": "deepseek-v4.1-flash",
+                "display_name": "DeepSeek V4.1 Flash",
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "quality_rank": 90,
+                "lifecycle": "stable"
+            },
+            {
+                "creator_id": "google",
+                "model_id": "gemini-3.5-flash-lite",
+                "display_name": "Gemini 3.5 Flash Lite",
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "quality_rank": 80,
+                "lifecycle": "stable"
+            }
+        ],
+        "providers": [
+            { "provider_id": "opencode_go", "name": "OpenCode Go", "scope": "owner" },
+            { "provider_id": "deepseek_direct", "name": "DeepSeek Direct", "scope": "owner" },
+            { "provider_id": "google_ai", "name": "Google AI", "scope": "owner" }
+        ],
+        "provider_accesses": [
+            { "provider_access_id": "pa-a", "provider_id": "opencode_go", "enabled": true, "quota_policy": {} },
+            { "provider_access_id": "pa-b", "provider_id": "deepseek_direct", "enabled": true, "quota_policy": {} },
+            { "provider_access_id": "pa-g", "provider_id": "google_ai", "enabled": true, "quota_policy": {} }
+        ],
+        "connections": [
+            {
+                "connection_id": "conn-a",
+                "provider_access_id": "pa-a",
+                "base_url": format!("http://{mock_addr}/chan_a/v1"),
+                "protocol": "openai",
+                "enabled": true,
+                "priority": 1,
+                "extra_headers": {}
+            },
+            {
+                "connection_id": "conn-b",
+                "provider_access_id": "pa-b",
+                "base_url": format!("http://{mock_addr}/chan_b/v1"),
+                "protocol": "openai",
+                "enabled": true,
+                "priority": 2,
+                "extra_headers": {}
+            },
+            {
+                "connection_id": "conn-g",
+                "provider_access_id": "pa-g",
+                "base_url": format!("http://{mock_addr}/gemini/v1"),
+                "protocol": "openai",
+                "enabled": true,
+                "priority": 3,
+                "extra_headers": {}
+            }
+        ],
+        "credentials": [
+            {
+                "credential_id": "cred-a",
+                "provider_access_id": "pa-a",
+                "kind": "local_identity",
+                "secret_reference": "",
+                "key_hint": "",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["conn-a"],
+                    "models": [{ "creator_id": "deepseek", "model_id": "deepseek-v4.1-flash" }]
+                },
+                "quota_policy": {}
+            },
+            {
+                "credential_id": "cred-b",
+                "provider_access_id": "pa-b",
+                "kind": "local_identity",
+                "secret_reference": "",
+                "key_hint": "",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["conn-b"],
+                    "models": [{ "creator_id": "deepseek", "model_id": "deepseek-v4.1-flash" }]
+                },
+                "quota_policy": {}
+            },
+            {
+                "credential_id": "cred-g",
+                "provider_access_id": "pa-g",
+                "kind": "local_identity",
+                "secret_reference": "",
+                "key_hint": "",
+                "enabled": true,
+                "authorization": {
+                    "connection_ids": ["conn-g"],
+                    "models": [{ "creator_id": "google", "model_id": "gemini-3.5-flash-lite" }]
+                },
+                "quota_policy": {}
+            }
+        ],
+        "offerings": [
+            {
+                "offering_id": "off-a",
+                "provider_access_id": "pa-a",
+                "identity_state": "confirmed",
+                "model": { "creator_id": "deepseek", "model_id": "deepseek-v4.1-flash" },
+                "enabled": true,
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "stale": false,
+                "priority": 1
+            },
+            {
+                "offering_id": "off-b",
+                "provider_access_id": "pa-b",
+                "identity_state": "confirmed",
+                "model": { "creator_id": "deepseek", "model_id": "deepseek-v4.1-flash" },
+                "enabled": true,
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "stale": false,
+                "priority": 2
+            },
+            {
+                "offering_id": "off-g",
+                "provider_access_id": "pa-g",
+                "identity_state": "confirmed",
+                "model": { "creator_id": "google", "model_id": "gemini-3.5-flash-lite" },
+                "enabled": true,
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "stale": false,
+                "priority": 3
+            }
+        ],
+        "deployments": [
+            {
+                "deployment_id": "dep-a",
+                "offering_id": "off-a",
+                "connection_id": "conn-a",
+                "wire_model_id": "deepseek-v4.1-flash",
+                "identity_confidence": "high",
+                "probe_status": "passed",
+                "priority": 1
+            },
+            {
+                "deployment_id": "dep-b",
+                "offering_id": "off-b",
+                "connection_id": "conn-b",
+                "wire_model_id": "deepseek-v4.1-flash",
+                "identity_confidence": "high",
+                "probe_status": "passed",
+                "priority": 2
+            },
+            {
+                "deployment_id": "dep-g",
+                "offering_id": "off-g",
+                "connection_id": "conn-g",
+                "wire_model_id": "gemini-3.5-flash-lite",
+                "identity_confidence": "high",
+                "probe_status": "passed",
+                "priority": 3
+            }
+        ]
+    });
+
+    let mut tokens = HashMap::new();
+    tokens.insert("tofu_live_fb".into(), make_ctx("k-fb", &["chat"], 0, 0));
+    let srv = start_test_host(doc, tokens, None).await;
+    let client = http_client();
+
+    // 1. Same-model multi-channel failover: chan_a returns 429 -> seamlessly fails over to chan_b (SAME model).
+    let r = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["model"], "deepseek-v4.1-flash");
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "from:deepseek-v4.1-flash"
+    );
+    assert!(
+        seen_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(p, _)| !p.starts_with("/gemini/")),
+        "same-model failover must never touch gemini: {:?}",
+        seen_calls.lock().unwrap()
+    );
+
+    // 2. Now ALL same-model channels return 429. Explicit model requests on
+    //    /v1/chat/completions (blocking + stream), /v1/responses, and /v1/messages
+    //    MUST return 429 and NEVER silently fall back to gemini-3.5-flash-lite!
+    channel_b_rate_limited.store(true, Ordering::SeqCst);
+    seen_calls.lock().unwrap().clear();
+
+    let r_chat = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_chat.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "blocking /v1/chat/completions must NOT silently cross-model fallback on 429"
+    );
+
+    let r_chat_stream = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_chat_stream.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "streaming /v1/chat/completions must NOT silently cross-model fallback on 429"
+    );
+
+    let r_resp = client
+        .post(format!("http://{}/v1/responses", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "input": "hi"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_resp.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "/v1/responses must NOT silently cross-model fallback on 429"
+    );
+
+    let r_msg = client
+        .post(format!("http://{}/v1/messages", srv.addr))
+        .header("x-api-key", "tofu_live_fb")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "max_tokens": 32,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_msg.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "/v1/messages must NOT silently cross-model fallback on 429"
+    );
+
+    assert!(
+        seen_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(p, m)| !p.starts_with("/gemini/") && m == "deepseek-v4.1-flash"),
+        "gemini must receive ZERO traffic on explicit deepseek-v4.1-flash requests: {:?}",
+        seen_calls.lock().unwrap()
+    );
+
+    // 3. Explicit opt-in header OR body flag OR abstract alias `auto` ALLOWS cross-model fallback.
+    let r_hdr = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .header("x-tofu-allow-model-fallback", "true")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_hdr.status(),
+        StatusCode::OK,
+        "explicit X-Tofu-Allow-Model-Fallback header must enable cross-model fallback"
+    );
+    let body_hdr: Value = r_hdr.json().await.unwrap();
+    assert_eq!(body_hdr["model"], "gemini-3.5-flash-lite");
+
+    let r_body_opt = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "tofu": { "allow_cross_model_fallback": true },
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_body_opt.status(), StatusCode::OK);
+    let body_opt: Value = r_body_opt.json().await.unwrap();
+    assert_eq!(body_opt["model"], "gemini-3.5-flash-lite");
+
+    let r_auto = client
+        .post(format!("http://{}/v1/chat/completions", srv.addr))
+        .bearer_auth("tofu_live_fb")
+        .json(&json!({
+            "model": "auto",
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_auto.status(), StatusCode::OK);
+    let body_auto: Value = r_auto.json().await.unwrap();
+    assert_eq!(body_auto["model"], "gemini-3.5-flash-lite");
+}

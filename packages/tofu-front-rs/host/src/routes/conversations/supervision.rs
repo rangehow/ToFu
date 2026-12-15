@@ -1773,6 +1773,7 @@ pub(super) async fn handle_create_conversation(
     let project_path = parsed
         .get("project_path")
         .or_else(|| parsed.get("projectPath"))
+        .or_else(|| parsed.get("workspace"))
         .and_then(Value::as_str)
         .map(normalize_project_path)
         .filter(|s| !s.is_empty());
@@ -1798,13 +1799,16 @@ pub(super) async fn handle_create_conversation(
         .unwrap_or("conversation_create")
         .to_owned();
 
-    let mut settings = Map::new();
-    if let Some(ref p) = project_path {
-        settings.insert("projectPath".into(), json!(p));
-    }
-    if let Some(ref m) = model {
-        settings.insert("model".into(), json!(m));
-    }
+    let settings =
+        tofu_contracts::conversation_supervision::normalize_headless_conversation_settings(
+            &parsed,
+            project_path.as_deref(),
+            model.as_deref(),
+        );
+    let effective_profile = settings
+        .get("toolProfile")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
     let cmd_id = idempotency_key
         .as_deref()
@@ -1820,10 +1824,11 @@ pub(super) async fn handle_create_conversation(
         });
 
     let mut receipt = if let Some(initial) = initial_message {
-        let mut cfg = settings.clone();
-        if let Some(ref p) = project_path {
-            cfg.insert("workspace".into(), json!(p));
-        }
+        let mut cfg = Map::new();
+        cfg.insert("model".into(), json!(model.as_deref().unwrap_or("default")));
+        tofu_contracts::conversation_supervision::apply_persisted_turn_settings(
+            &mut cfg, &settings, None,
+        );
         let mut payload = Map::new();
         payload.insert("conversation_id".into(), json!(conv_id));
         payload.insert("user_id".into(), json!(owner_id));
@@ -1866,6 +1871,7 @@ pub(super) async fn handle_create_conversation(
                 "title": title,
                 "project_path": project_path.unwrap_or_default(),
                 "model": model,
+                "profile": effective_profile,
                 "dispatched": true,
                 "turn_id": res["turn"]["turnId"].as_str(),
                 "attempt_id": res["attempt"]["attemptId"].as_str(),
@@ -1892,6 +1898,7 @@ pub(super) async fn handle_create_conversation(
             "title": title,
             "project_path": project_path.unwrap_or_default(),
             "model": model,
+            "profile": effective_profile,
             "dispatched": false,
             "turn_id": Value::Null,
             "attempt_id": Value::Null,
@@ -2043,7 +2050,11 @@ async fn enqueue_or_steer_http(
     }
 }
 
-fn build_http_turn_config(doc: &Value, explicit_model: Option<&str>) -> Map<String, Value> {
+fn build_http_turn_config(
+    doc: &Value,
+    explicit_model: Option<&str>,
+    overrides: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
     let settings = doc
         .get("settings")
         .or_else(|| doc["metadata"].get("settings"))
@@ -2060,23 +2071,12 @@ fn build_http_turn_config(doc: &Value, explicit_model: Option<&str>) -> Map<Stri
         })
         .unwrap_or("default");
     cfg.insert("model".into(), json!(model));
-    if let Some(settings) = settings {
-        if let Some(proj) = settings
-            .get("projectPath")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.insert("projectPath".into(), json!(proj));
-            cfg.insert("workspace".into(), json!(proj));
-        }
-        if let Some(role) = settings
-            .get("sessionRole")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            cfg.insert("sessionRole".into(), json!(role));
-        }
-    }
+    let empty_settings = Map::new();
+    tofu_contracts::conversation_supervision::apply_persisted_turn_settings(
+        &mut cfg,
+        settings.unwrap_or(&empty_settings),
+        overrides,
+    );
     cfg
 }
 
@@ -2108,6 +2108,22 @@ pub(super) async fn handle_intervene_conversation(
             "guidanceId",
             "reason",
             "model",
+            "profile",
+            "tool_profile",
+            "toolProfile",
+            "system_prompt",
+            "systemPrompt",
+            "system_prompt_mode",
+            "systemPromptMode",
+            "disabled_tools",
+            "disabledTools",
+            "reasoning_effort",
+            "reasoningEffort",
+            "thinking_depth",
+            "thinkingDepth",
+            "max_tokens",
+            "maxTokens",
+            "temperature",
             "caller_conv_id",
             "callerConvId",
             "idempotency_key",
@@ -2261,7 +2277,7 @@ pub(super) async fn handle_intervene_conversation(
                     request_id,
                 );
             };
-            let cfg = build_http_turn_config(&target_doc, explicit_model);
+            let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
             match enqueue_or_steer_http(
                 &store,
                 owner_id,
@@ -2315,7 +2331,7 @@ pub(super) async fn handle_intervene_conversation(
                     Some(format!("{cmd_id}:recover")),
                 )
                 .await;
-                let cfg = build_http_turn_config(&target_doc, explicit_model);
+                let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
                 let prompt = text_arg.unwrap_or_else(|| {
                     format!(
                         "[Supervisor Resume]\nReason: {reason}\nContinue from where this conversation left off and complete the remaining work."
@@ -2456,7 +2472,7 @@ pub(super) async fn handle_intervene_conversation(
                             return v4_storage_problem(method, &err, path, request_id, false);
                         }
                     }
-                    let cfg = build_http_turn_config(&target_doc, explicit_model);
+                    let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
                     let wake_text = format!(
                         "[Decision Answer for {}]\nQuestion: {}\nAnswer: {answer_text}\nReason: {reason}",
                         q.guidance_id, q.question
@@ -2543,7 +2559,8 @@ pub(super) async fn handle_intervene_conversation(
                             )
                             .await;
                         }
-                        let cfg = build_http_turn_config(&target_doc, explicit_model);
+                        let cfg =
+                            build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
                         let wake_text = format!(
                             "[Answer to pending question {}]\n{answer_text}",
                             q.guidance_id
@@ -2579,7 +2596,7 @@ pub(super) async fn handle_intervene_conversation(
                     }
                 }
             } else {
-                let cfg = build_http_turn_config(&target_doc, explicit_model);
+                let cfg = build_http_turn_config(&target_doc, explicit_model, Some(&parsed));
                 let delivery = match enqueue_or_steer_http(
                     &store,
                     owner_id,
@@ -3202,5 +3219,147 @@ mod tests {
         assert_eq!(total, Some(412));
         assert_eq!(store.page_calls.load(Ordering::SeqCst), 2);
         assert_eq!(store.turn_list_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn build_http_turn_config_preserves_persisted_headless_settings_for_intervene() {
+        let doc = json!({
+            "convId": "conv-headless-1",
+            "settings": {
+                "model": "deepseek-v4.1-flash",
+                "projectPath": "/tmp/ws",
+                "toolProfile": "minimal",
+                "presentationSurface": "headless",
+                "systemPrompt": "Strict benchmark instructions",
+                "systemPromptMode": "append",
+                "disabledTools": ["web_search", "browser_open"],
+                "reasoningEffort": "low",
+                "thinkingDepth": "low",
+                "maxTokens": 16384,
+                "temperature": 0.2,
+                "contextWindow": 131072,
+                "memoryEnabled": false,
+                "humanGuidanceEnabled": false
+            }
+        });
+        let cfg = build_http_turn_config(&doc, None, None);
+        assert_eq!(cfg.get("model"), Some(&json!("deepseek-v4.1-flash")));
+        assert_eq!(cfg.get("projectPath"), Some(&json!("/tmp/ws")));
+        assert_eq!(cfg.get("workspace"), Some(&json!("/tmp/ws")));
+        assert_eq!(cfg.get("toolProfile"), Some(&json!("minimal")));
+        assert_eq!(cfg.get("presentationSurface"), Some(&json!("headless")));
+        assert_eq!(
+            cfg.get("systemPrompt"),
+            Some(&json!("Strict benchmark instructions"))
+        );
+        assert_eq!(cfg.get("systemPromptMode"), Some(&json!("append")));
+        assert_eq!(
+            cfg.get("disabledTools"),
+            Some(&json!(["web_search", "browser_open"]))
+        );
+        assert_eq!(cfg.get("reasoningEffort"), Some(&json!("low")));
+        assert_eq!(cfg.get("thinkingDepth"), Some(&json!("low")));
+        assert_eq!(cfg.get("maxTokens"), Some(&json!(16384)));
+        assert_eq!(cfg.get("temperature"), Some(&json!(0.2)));
+        assert_eq!(cfg.get("contextWindow"), Some(&json!(131072)));
+        assert_eq!(cfg.get("memoryEnabled"), Some(&json!(false)));
+        assert_eq!(cfg.get("humanGuidanceEnabled"), Some(&json!(false)));
+    }
+
+    #[tokio::test]
+    async fn handle_create_conversation_unifies_headless_defaults_and_forwards_config() {
+        use std::sync::Mutex;
+
+        struct CaptureStore {
+            commands: Mutex<Vec<(String, Map<String, Value>)>>,
+        }
+        impl ApiStoragePort for CaptureStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                operation: &str,
+                payload: &Map<String, Value>,
+                _idempotency_key: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push((operation.to_owned(), payload.clone()));
+                Ok(json!({
+                    "turn": { "turnId": "turn-1" },
+                    "attempt": { "attemptId": "att-1" }
+                }))
+            }
+        }
+
+        let store = Arc::new(CaptureStore {
+            commands: Mutex::new(Vec::new()),
+        });
+        let routes = NativeRoutes::with_store(store.clone());
+        let principal = AuthContext {
+            key_id: "k-headless".into(),
+            name: "headless-test".into(),
+            scopes: ["conversations".to_owned()].into_iter().collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let body = serde_json::to_vec(&json!({
+            "title": "tb41-arm-b-unified",
+            "project_path": "/tmp/ws",
+            "model": "deepseek-v4.1-flash",
+            "reasoning_effort": "low",
+            "initial_message": "Fix the bug"
+        }))
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let resp = handle_create_conversation(
+            &routes,
+            &Method::POST,
+            "/api/v4/conversations",
+            &headers,
+            &body,
+            Some(&principal),
+            "req-headless-1",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let cmds = store.commands.lock().unwrap();
+        let (_, create_pair) = cmds
+            .iter()
+            .find(|(op, _)| op == "turn.create_pair")
+            .expect("must dispatch turn.create_pair");
+        let turn_cfg = create_pair["config"].as_object().expect("turn config");
+        assert_eq!(turn_cfg.get("model"), Some(&json!("deepseek-v4.1-flash")));
+        assert_eq!(turn_cfg.get("workspace"), Some(&json!("/tmp/ws")));
+        assert_eq!(turn_cfg.get("toolProfile"), Some(&json!("minimal")));
+        assert_eq!(
+            turn_cfg.get("presentationSurface"),
+            Some(&json!("headless"))
+        );
+        assert_eq!(turn_cfg.get("maxTokens"), Some(&json!(16384)));
+        assert_eq!(turn_cfg.get("reasoningEffort"), Some(&json!("low")));
+        assert_eq!(turn_cfg.get("humanGuidanceEnabled"), Some(&json!(false)));
+        assert_eq!(turn_cfg.get("memoryEnabled"), Some(&json!(false)));
+
+        let persisted = create_pair
+            .get("conversation_defaults")
+            .and_then(|d| d.get("settings"))
+            .and_then(Value::as_object)
+            .expect("persisted settings");
+        assert_eq!(persisted.get("toolProfile"), Some(&json!("minimal")));
+        assert_eq!(persisted.get("maxTokens"), Some(&json!(16384)));
+        assert_eq!(persisted.get("reasoningEffort"), Some(&json!("low")));
     }
 }

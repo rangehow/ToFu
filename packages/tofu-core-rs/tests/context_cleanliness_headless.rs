@@ -1025,9 +1025,9 @@ fn tofu_run_standalone_headless_json_session_and_atif_end_to_end() {
         branch.len()
     );
 
-    // 4. Verify ATIF-v1.2 trajectory export is complete & Harbor/Terminal-Bench ready.
+    // 4. Verify ATIF-v1.7 trajectory export is complete & Harbor/Terminal-Bench ready.
     let atif: Value = serde_json::from_str(&std::fs::read_to_string(&atif_path).unwrap()).unwrap();
-    assert_eq!(atif["schema_version"], "ATIF-v1.2");
+    assert_eq!(atif["schema_version"], "ATIF-v1.7");
     assert_eq!(atif["agent"]["name"], "tofu");
     assert_eq!(atif["agent"]["model_name"], "mock-coder");
     let steps = atif["steps"].as_array().expect("ATIF steps array");
@@ -1156,6 +1156,264 @@ fn measure_before_vs_after_turn1_budget_report() {
         min_tools_b + min_sys_b,
         (min_tools_b + min_sys_b) / 4
     );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn minimal_prompt_is_under_900_bytes_with_stop_rule_and_clear_edit_file_schema() {
+    use tofu_core_rs::engine::tools::surface::MINIMAL_HEADLESS_CODING_PROMPT;
+
+    assert!(
+        MINIMAL_HEADLESS_CODING_PROMPT.len() < 900,
+        "MINIMAL_HEADLESS_CODING_PROMPT must stay strictly < 900 B, got {} B",
+        MINIMAL_HEADLESS_CODING_PROMPT.len()
+    );
+    let lower = MINIMAL_HEADLESS_CODING_PROMPT.to_ascii_lowercase();
+    assert!(
+        lower.contains("stop immediately") && lower.contains("redundant"),
+        "MINIMAL_HEADLESS_CODING_PROMPT must contain concise stop-when-verified guidance: {MINIMAL_HEADLESS_CODING_PROMPT}"
+    );
+    assert!(
+        MINIMAL_HEADLESS_CODING_PROMPT.contains("target")
+            && MINIMAL_HEADLESS_CODING_PROMPT.contains("replacement"),
+        "MINIMAL_HEADLESS_CODING_PROMPT must clarify edit_file parameter names: {MINIMAL_HEADLESS_CODING_PROMPT}"
+    );
+
+    let ws = unique_temp_dir("edit-schema-check");
+    let runner = AgentRunner::new(StandaloneRunConfig::new(
+        ws.clone(),
+        "deepseek-v4.1-flash".into(),
+        "http://127.0.0.1:1/v1".into(),
+        "sk-none".into(),
+    ));
+    let (tools, _, _) = runner.build_surface_and_system_prompt();
+    assert_eq!(tools.len(), 4);
+    assert!(wire_bytes(&tools) <= 2_200);
+    let edit_spec = tools
+        .iter()
+        .find(|t| t["function"]["name"] == "edit_file")
+        .expect("edit_file tool schema");
+    let props = &edit_spec["function"]["parameters"]["properties"];
+    assert!(
+        props["path"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "edit_file.path must carry an explicit description: {edit_spec}"
+    );
+    assert!(
+        props["target"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "edit_file.target must carry an explicit description: {edit_spec}"
+    );
+    assert!(
+        props["replacement"]["description"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "edit_file.replacement must carry an explicit description: {edit_spec}"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn tofu_run_passes_reasoning_effort_to_upstream_wire_and_exports_strict_atif_v17() {
+    let ws = unique_temp_dir("tofu-run-reasoning-atif17");
+    let atif_path = ws.join("trajectory.atif.json");
+
+    let chunk_with_reasoning_usage = |text: &str| {
+        let c1 = json!({
+            "id": "chatcmpl-r1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "deepseek-v4.1-flash",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "reasoning_content": "checking workspace carefully",
+                    "content": text
+                },
+                "finish_reason": null
+            }]
+        });
+        let c2 = json!({
+            "id": "chatcmpl-r1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "deepseek-v4.1-flash",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 80,
+                "total_tokens": 580,
+                "prompt_tokens_details": { "cached_tokens": 256 },
+                "completion_tokens_details": { "reasoning_tokens": 42 }
+            }
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    };
+
+    // 1. Invalid --reasoning-effort exits 2 cleanly.
+    let bad_code = run_headless_cli_code(&[
+        "-p".into(),
+        "hi".into(),
+        "--reasoning-effort".into(),
+        "turbo-invalid".into(),
+    ]);
+    assert_eq!(bad_code, 2, "invalid --reasoning-effort must exit 2");
+
+    // 2. Valid --reasoning-effort low forwards reasoning_effort="low" on OpenAI wire
+    //    and exports Harbor 0.28.0 strict ATIF-v1.7 JSON.
+    let (base_url, captured, server) = spawn_mock_openai_server(vec![
+        openai_tool_call_sse(
+            "call_w",
+            "write_file",
+            &json!({"path": "ok.txt", "content": "verified\n"}),
+        ),
+        chunk_with_reasoning_usage("Done and verified."),
+    ]);
+    std::env::set_var("TOFU_TEST_REASONING_KEY", "sk-test-reasoning");
+    let code = run_headless_cli_code(&[
+        "-p".into(),
+        "Write ok.txt".into(),
+        "--cwd".into(),
+        ws.to_string_lossy().into_owned(),
+        "--model".into(),
+        "deepseek-v4.1-flash".into(),
+        "--provider-url".into(),
+        base_url,
+        "--api-key-env".into(),
+        "TOFU_TEST_REASONING_KEY".into(),
+        "--profile".into(),
+        "minimal".into(),
+        "--reasoning-effort".into(),
+        "low".into(),
+        "--mode".into(),
+        "json".into(),
+        "--export-atif".into(),
+        atif_path.to_string_lossy().into_owned(),
+    ]);
+    assert_eq!(code, 0);
+    server.join().unwrap();
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[0]["reasoning_effort"], "low",
+        "tofu run --reasoning-effort low must send reasoning_effort='low' on wire: {}",
+        reqs[0]
+    );
+    assert_eq!(reqs[1]["reasoning_effort"], "low");
+
+    // Strict Harbor 0.28.0 ATIF-v1.7 schema check (matching Pydantic extra="forbid").
+    let atif: Value = serde_json::from_str(&std::fs::read_to_string(&atif_path).unwrap()).unwrap();
+    assert_eq!(atif["schema_version"], "ATIF-v1.7");
+    assert!(atif["trajectory_id"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(atif["agent"]["extra"]["reasoning_effort"], "low");
+    assert_eq!(atif["extra"]["exit_reason"], "completed");
+    assert_eq!(atif["extra"]["interrupted"], false);
+
+    let steps = atif["steps"].as_array().unwrap();
+    assert!(!steps.is_empty());
+    for (idx, step) in steps.iter().enumerate() {
+        assert_eq!(step["step_id"].as_u64(), Some((idx + 1) as u64));
+        let obj = step.as_object().unwrap();
+        let allowed_step_keys = [
+            "step_id",
+            "timestamp",
+            "source",
+            "model_name",
+            "reasoning_effort",
+            "message",
+            "reasoning_content",
+            "tool_calls",
+            "observation",
+            "metrics",
+            "is_copied_context",
+            "llm_call_count",
+            "extra",
+        ];
+        for key in obj.keys() {
+            assert!(
+                allowed_step_keys.contains(&key.as_str()),
+                "forbidden extra Step field in ATIF-v1.7: {key}"
+            );
+        }
+        if step["source"] == "agent" {
+            assert_eq!(step["reasoning_effort"], "low");
+            assert_eq!(step["llm_call_count"], 1);
+            if let Some(obs_results) = step
+                .pointer("/observation/results")
+                .and_then(Value::as_array)
+            {
+                for res in obs_results {
+                    let ro = res.as_object().unwrap();
+                    assert!(
+                        !ro.contains_key("is_error"),
+                        "ATIF-v1.7 ObservationResult forbids top-level is_error (must live under extra): {res}"
+                    );
+                    for k in ro.keys() {
+                        assert!(
+                            [
+                                "source_call_id",
+                                "content",
+                                "subagent_trajectory_ref",
+                                "extra"
+                            ]
+                            .contains(&k.as_str()),
+                            "forbidden ObservationResult field: {k}"
+                        );
+                    }
+                    assert!(res
+                        .pointer("/extra/is_error")
+                        .and_then(Value::as_bool)
+                        .is_some());
+                }
+            }
+            if let Some(metrics) = step.get("metrics").and_then(Value::as_object) {
+                for k in metrics.keys() {
+                    assert!(
+                        [
+                            "prompt_tokens",
+                            "completion_tokens",
+                            "cached_tokens",
+                            "cost_usd",
+                            "prompt_token_ids",
+                            "completion_token_ids",
+                            "logprobs",
+                            "extra"
+                        ]
+                        .contains(&k.as_str()),
+                        "forbidden Metrics field: {k}"
+                    );
+                }
+            }
+        }
+    }
+    let fm = atif["final_metrics"].as_object().unwrap();
+    for k in fm.keys() {
+        assert!(
+            [
+                "total_prompt_tokens",
+                "total_completion_tokens",
+                "total_cached_tokens",
+                "total_cost_usd",
+                "total_steps",
+                "extra"
+            ]
+            .contains(&k.as_str()),
+            "forbidden FinalMetrics field: {k}"
+        );
+    }
+    assert_eq!(atif["final_metrics"]["extra"]["total_reasoning_tokens"], 42);
+    assert_eq!(atif["final_metrics"]["total_cached_tokens"], 256);
 
     let _ = std::fs::remove_dir_all(&ws);
 }

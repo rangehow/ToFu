@@ -2577,6 +2577,7 @@ async function runTofuRunTask(opts, proxyPort, arm, profile, task, ws, runDir) {
         "--provider-url", providerUrl,
         "--protocol", "openai",
         "--profile", profile,
+        ...(opts.reasoningEffort ? ["--reasoning-effort", opts.reasoningEffort] : []),
         "--mode", "json",
         "--max-tokens", String(Math.max(opts.maxTokens, 16384)),
         "--export-atif", atifPath,

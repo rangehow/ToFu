@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 /// Contract identifier matching `contracts/conversation_supervision_v1.schema.json`.
@@ -871,6 +871,212 @@ pub fn parse_watch_events(raw: Option<&[String]>) -> Result<Vec<WatchEvent>, Str
     Ok(out)
 }
 
+/// Unified default `max_tokens` ceiling shared by `AgentRunner` (`tofu run`),
+/// `/api/v4/agent/run`, and headless `/api/v4/conversations` turns (replaces
+/// the legacy 4096 fallback that truncated reasoning/coding replies).
+pub const DEFAULT_HEADLESS_MAX_TOKENS: u64 = 16_384;
+
+/// Default `ToolProfile` for headless workspace conversations created through
+/// `/api/v4/conversations` or `conversation_create` (converged with `AgentRunner`).
+pub const DEFAULT_HEADLESS_TOOL_PROFILE: &str = "minimal";
+
+fn first_non_empty_str<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn first_positive_u64(map: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_u64))
+        .filter(|&v| v > 0)
+}
+
+fn first_finite_f64(map: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_f64))
+        .filter(|v| v.is_finite())
+}
+
+fn first_bool(map: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_bool))
+}
+
+fn first_non_null<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter()
+        .find_map(|k| map.get(*k))
+        .filter(|v| !v.is_null())
+}
+
+fn copy_normalized_turn_fields(src: &Map<String, Value>, dst: &mut Map<String, Value>) {
+    if let Some(proj) = first_non_empty_str(src, &["projectPath", "project_path", "workspace"]) {
+        dst.insert("projectPath".into(), Value::String(proj.to_owned()));
+    }
+    if let Some(role) = first_non_empty_str(src, &["sessionRole", "session_role"]) {
+        dst.insert("sessionRole".into(), Value::String(role.to_owned()));
+    }
+    if let Some(profile) = first_non_empty_str(src, &["toolProfile", "tool_profile", "profile"]) {
+        dst.insert("toolProfile".into(), Value::String(profile.to_owned()));
+    }
+    if let Some(surface) = first_non_empty_str(
+        src,
+        &[
+            "presentationSurface",
+            "presentation_surface",
+            "surfaceProfile",
+            "surface_profile",
+        ],
+    ) {
+        dst.insert(
+            "presentationSurface".into(),
+            Value::String(surface.to_owned()),
+        );
+    }
+    if let Some(sys) = first_non_empty_str(src, &["systemPrompt", "system_prompt"]) {
+        dst.insert("systemPrompt".into(), Value::String(sys.to_owned()));
+    }
+    if let Some(mode) = first_non_empty_str(src, &["systemPromptMode", "system_prompt_mode"]) {
+        dst.insert("systemPromptMode".into(), Value::String(mode.to_owned()));
+    }
+    if let Some(disabled) = first_non_null(src, &["disabledTools", "disabled_tools"]) {
+        if disabled.is_array() {
+            dst.insert("disabledTools".into(), disabled.clone());
+        }
+    }
+    if let Some(effort) = first_non_empty_str(src, &["reasoningEffort", "reasoning_effort"]) {
+        dst.insert("reasoningEffort".into(), Value::String(effort.to_owned()));
+    }
+    if let Some(depth) = first_non_empty_str(src, &["thinkingDepth", "thinking_depth"]) {
+        dst.insert("thinkingDepth".into(), Value::String(depth.to_owned()));
+    }
+    if let Some(en) = first_bool(
+        src,
+        &[
+            "thinkingEnabled",
+            "thinking_enabled",
+            "reasoningEnabled",
+            "reasoning_enabled",
+        ],
+    ) {
+        dst.insert("thinkingEnabled".into(), Value::Bool(en));
+    }
+    if let Some(reasoning) = src.get("reasoning").filter(|v| v.is_object()) {
+        dst.insert("reasoning".into(), reasoning.clone());
+    }
+    if let Some(mt) = first_positive_u64(src, &["maxTokens", "max_tokens"]) {
+        dst.insert("maxTokens".into(), json!(mt));
+    }
+    if let Some(temp) = first_finite_f64(src, &["temperature"]) {
+        dst.insert("temperature".into(), json!(temp));
+    }
+    if let Some(cw) = first_positive_u64(src, &["contextWindow", "context_window"]) {
+        dst.insert("contextWindow".into(), json!(cw));
+    }
+    if let Some(mem) = first_bool(src, &["memoryEnabled", "memory_enabled"]) {
+        dst.insert("memoryEnabled".into(), Value::Bool(mem));
+    }
+    if let Some(hg) = first_bool(src, &["humanGuidanceEnabled", "human_guidance_enabled"]) {
+        dst.insert("humanGuidanceEnabled".into(), Value::Bool(hg));
+    }
+    if let Some(ce) = first_bool(src, &["codeExecEnabled", "code_exec_enabled"]) {
+        dst.insert("codeExecEnabled".into(), Value::Bool(ce));
+    }
+    if let Some(aa) = first_bool(src, &["autoApply", "auto_apply"]) {
+        dst.insert("autoApply".into(), Value::Bool(aa));
+    }
+}
+
+/// Normalize persisted conversation settings for a headless conversation
+/// created via `POST /api/v4/conversations` or `conversation_create`,
+/// converging default surface, `ToolProfile`, and `maxTokens` onto the single
+/// `AgentRunner` contract so headless API sessions never degrade to 0 B system
+/// prompts, 28 eager tools, or `max_tokens: 4096`.
+pub fn normalize_headless_conversation_settings(
+    raw: &Map<String, Value>,
+    project_path: Option<&str>,
+    model: Option<&str>,
+) -> Map<String, Value> {
+    let mut settings = Map::new();
+    if let Some(nested) = raw.get("settings").and_then(Value::as_object) {
+        copy_normalized_turn_fields(nested, &mut settings);
+    }
+    copy_normalized_turn_fields(raw, &mut settings);
+    if let Some(p) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.insert("projectPath".into(), Value::String(p.to_owned()));
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.insert("model".into(), Value::String(m.to_owned()));
+    }
+
+    let has_role = settings
+        .get("sessionRole")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_workspace = settings
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if !has_role {
+        settings
+            .entry("presentationSurface".to_owned())
+            .or_insert_with(|| Value::String("headless".to_owned()));
+        settings
+            .entry("maxTokens".to_owned())
+            .or_insert_with(|| json!(DEFAULT_HEADLESS_MAX_TOKENS));
+        if has_workspace {
+            settings
+                .entry("toolProfile".to_owned())
+                .or_insert_with(|| Value::String(DEFAULT_HEADLESS_TOOL_PROFILE.to_owned()));
+            settings
+                .entry("humanGuidanceEnabled".to_owned())
+                .or_insert(Value::Bool(false));
+            settings
+                .entry("memoryEnabled".to_owned())
+                .or_insert(Value::Bool(false));
+        }
+    }
+    settings
+}
+
+/// Apply all persisted conversation settings (and optional per-call overrides)
+/// into a Turn execution config map (`turn.create_pair` / `queue.enqueue`),
+/// preserving `toolProfile`, `presentationSurface`, `systemPrompt`,
+/// `disabledTools`, `reasoningEffort`, `thinkingDepth`, `maxTokens`,
+/// `temperature`, and `contextWindow` across follow-up / steer / resume /
+/// answer turns.
+pub fn apply_persisted_turn_settings(
+    cfg: &mut Map<String, Value>,
+    settings: &Map<String, Value>,
+    overrides: Option<&Map<String, Value>>,
+) {
+    copy_normalized_turn_fields(settings, cfg);
+    if let Some(ov) = overrides {
+        copy_normalized_turn_fields(ov, cfg);
+    }
+    if let Some(proj) = cfg
+        .get("projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    {
+        cfg.insert("workspace".into(), Value::String(proj));
+    }
+    let is_headless = cfg
+        .get("presentationSurface")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("headless"))
+        || cfg
+            .get("toolProfile")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "minimal" | "coding"));
+    if is_headless && !cfg.contains_key("maxTokens") {
+        cfg.insert("maxTokens".into(), json!(DEFAULT_HEADLESS_MAX_TOKENS));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,5 +1361,38 @@ mod tests {
             "settlement": {"outcome": "completed"},
             "projection": {"content": "Waiting.\n\n[END_TURN: awaiting_human]"}
         })));
+    }
+
+    #[test]
+    fn headless_conversation_settings_default_to_agent_runner_and_survive_intervene() {
+        let raw_create = json!({
+            "title": "tb41-arm-b",
+            "project_path": "/tmp/ws",
+            "model": "deepseek-v4.1-flash",
+            "reasoning_effort": "low"
+        });
+        let settings = normalize_headless_conversation_settings(
+            raw_create.as_object().unwrap(),
+            Some("/tmp/ws"),
+            Some("deepseek-v4.1-flash"),
+        );
+        assert_eq!(
+            settings.get("presentationSurface"),
+            Some(&json!("headless"))
+        );
+        assert_eq!(settings.get("toolProfile"), Some(&json!("minimal")));
+        assert_eq!(settings.get("maxTokens"), Some(&json!(16_384)));
+        assert_eq!(settings.get("reasoningEffort"), Some(&json!("low")));
+        assert_eq!(settings.get("humanGuidanceEnabled"), Some(&json!(false)));
+        assert_eq!(settings.get("memoryEnabled"), Some(&json!(false)));
+
+        let mut follow_cfg = Map::new();
+        follow_cfg.insert("model".into(), json!("deepseek-v4.1-flash"));
+        let overrides = json!({ "max_tokens": 32768 });
+        apply_persisted_turn_settings(&mut follow_cfg, &settings, overrides.as_object());
+        assert_eq!(follow_cfg.get("workspace"), Some(&json!("/tmp/ws")));
+        assert_eq!(follow_cfg.get("toolProfile"), Some(&json!("minimal")));
+        assert_eq!(follow_cfg.get("reasoningEffort"), Some(&json!("low")));
+        assert_eq!(follow_cfg.get("maxTokens"), Some(&json!(32768)));
     }
 }

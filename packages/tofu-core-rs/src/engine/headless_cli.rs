@@ -6,21 +6,130 @@
 //! forwarding to a live ToFu server's `/api/v4/agent/run`.
 
 use std::collections::HashSet;
-use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::agent_runner::{infer_protocol, AgentRunner, StandaloneRunConfig};
+use super::agent_runner::{
+    infer_protocol, parse_reasoning_effort, AgentRunner, StandaloneRunConfig,
+    VALID_REASONING_EFFORTS,
+};
 use super::cancel::CancelToken;
-use super::jsonl_session::{utc_rfc3339_now, JsonlTreeSession};
+use super::jsonl_session::{
+    export_atif_trajectory_with_options, utc_rfc3339_now, write_atif_atomic, AtifExportOptions,
+    JsonlTreeSession,
+};
 use super::ports::{ApprovalDecision, ApprovalGatePort, EventSink};
+use super::session::SessionOutcome;
+use super::settlement::TerminalKind;
 use super::tools::surface::ToolProfile;
 use super::types::{Message, Role, ToolCall};
+
+/// Process-wide exclusion flag ensuring concurrent in-process unit tests do not
+/// race on POSIX `sigaction` installation while real `tofu run` processes always
+/// install the audited `SIGTERM`/`SIGINT` self-pipe handler.
+static HEADLESS_SIGNAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct HeadlessSignalGuard {
+    #[cfg(any(unix, windows))]
+    _inner: Option<super::serve::signals::SignalGuard>,
+    owns_slot: bool,
+    received_sig: Arc<AtomicI32>,
+}
+
+impl HeadlessSignalGuard {
+    fn install(cancel: &CancelToken) -> Self {
+        let received_sig = Arc::new(AtomicI32::new(0));
+        #[cfg(any(unix, windows))]
+        {
+            if HEADLESS_SIGNAL_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Self {
+                    _inner: None,
+                    owns_slot: false,
+                    received_sig,
+                };
+            }
+            let cancel_cb = cancel.clone();
+            let sig_slot = Arc::clone(&received_sig);
+            let installed = super::serve::signals::SignalGuard::install(move || {
+                let sig = super::serve::signals::stop_signal().unwrap_or(libc::SIGTERM);
+                let _ = sig_slot.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
+                let reason = if sig == libc::SIGINT {
+                    "sigint"
+                } else {
+                    "sigterm"
+                };
+                cancel_cb.cancel(reason);
+            });
+            match installed {
+                Ok(guard) => Self {
+                    _inner: Some(guard),
+                    owns_slot: true,
+                    received_sig,
+                },
+                Err(_) => {
+                    HEADLESS_SIGNAL_ACTIVE.store(false, Ordering::Release);
+                    Self {
+                        _inner: None,
+                        owns_slot: false,
+                        received_sig,
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = cancel;
+            Self {
+                owns_slot: false,
+                received_sig,
+            }
+        }
+    }
+
+    fn received_signal(&self) -> Option<i32> {
+        let sig = self.received_sig.load(Ordering::SeqCst);
+        (sig > 0).then_some(sig)
+    }
+
+    fn signal_reason(&self) -> Option<&'static str> {
+        let sig = self.received_signal()?;
+        #[cfg(any(unix, windows))]
+        {
+            Some(if sig == libc::SIGINT {
+                "sigint"
+            } else {
+                "sigterm"
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = sig;
+            Some("sigterm")
+        }
+    }
+}
+
+impl Drop for HeadlessSignalGuard {
+    fn drop(&mut self) {
+        #[cfg(any(unix, windows))]
+        {
+            // Drop inner SignalGuard first so previous OS signal handlers are
+            // restored and the watcher thread joins before releasing the slot.
+            self._inner.take();
+        }
+        if self.owns_slot {
+            HEADLESS_SIGNAL_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputMode {
@@ -324,9 +433,10 @@ Options:
       --api-key-env <VAR>     Env var holding provider API key (default: OPENAI_API_KEY)
       --protocol <PROTO>      Wire protocol: openai | responses | anthropic | gemini (auto)
       --profile <PROFILE>     Tool profile: minimal | coding | full (default: minimal)
+      --reasoning-effort <L>  Reasoning effort: off | none | minimal | low | medium | high | xhigh | max
       --mode <MODE>           Output mode: text | json (default: text; json streams NDJSON)
       --session <FILE.jsonl>  Append-only JSONL tree session file (resume + append)
-      --export-atif <FILE>    Export ATIF-v1.2 trajectory JSON (Harbor / Terminal-Bench)
+      --export-atif <FILE>    Export ATIF-v1.7 trajectory JSON atomically (flushes on SIGTERM/SIGINT)
       --system <TEXT>         Additional custom system prompt text
       --max-tokens <N>        Max output tokens per round (default: 16384)
       --temperature <F>       Sampling temperature
@@ -348,6 +458,7 @@ Options:
       --cwd <DIR>             Workspace directory (default: current directory)
       --resume <ID|FILE>      Resume or create a named JSONL tree session
       --profile <PROFILE>     Tool profile: minimal | coding | full (default: coding)
+      --reasoning-effort <L>  Reasoning effort: off | none | minimal | low | medium | high | xhigh | max
       --provider-url <URL>    Provider base URL (default: $TOFU_PROVIDER_URL / $OPENAI_BASE_URL)
       --api-key-env <VAR>     Env var holding provider API key (default: OPENAI_API_KEY)
       --protocol <PROTO>      Wire protocol: openai | responses | anthropic | gemini (auto)
@@ -358,6 +469,7 @@ Options:
 Interactive commands:
   /model [MODEL]              Show or switch active model
   /profile [minimal|coding|full] Show or switch tool profile
+  /reasoning [LEVEL|clear]    Show, switch, or clear reasoning effort
   /session                    Show session ID, JSONL path, model, and message count
   /clear                      Start a clean branch in the session tree
   /tree [NODE_ID]             Display session tree (or switch active branch to NODE_ID)
@@ -367,18 +479,20 @@ Interactive commands:
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_remote_server_agent(
     server_url: &str,
     prompt: &str,
     cwd: &Path,
     model: &str,
     profile: ToolProfile,
+    reasoning_effort: Option<&str>,
     mode: OutputMode,
     export_atif: Option<&PathBuf>,
 ) -> i32 {
     let url = format!("{}/api/v4/agent/run", server_url.trim_end_matches('/'));
     let api_key = std::env::var("TOFU_API_KEY").unwrap_or_default();
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "workspace": cwd.to_string_lossy(),
@@ -386,6 +500,11 @@ fn run_remote_server_agent(
         "trajectory": if export_atif.is_some() { "atif" } else { "summary" },
         "stream": false,
     });
+    if let Some(eff) = reasoning_effort {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("reasoning_effort".into(), json!(eff));
+        }
+    }
     let mut req = ureq::post(&url).set("Content-Type", "application/json");
     if !api_key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {api_key}"));
@@ -419,15 +538,7 @@ fn run_remote_server_agent(
     let data = body.get("data").unwrap_or(&body);
     if let Some(atif_path) = export_atif {
         if let Some(traj) = data.get("trajectory") {
-            if let Some(parent) = atif_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
-                }
-            }
-            let _ = fs::write(
-                atif_path,
-                serde_json::to_string_pretty(traj).unwrap_or_default(),
-            );
+            let _ = write_atif_atomic(atif_path, traj);
         }
     }
     match mode {
@@ -460,6 +571,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let mut api_key_env: Option<String> = None;
     let mut protocol_arg: Option<String> = None;
     let mut profile = ToolProfile::MinimalCoding;
+    let mut reasoning_effort: Option<&'static str> = None;
     let mut mode = OutputMode::Text;
     let mut session_path: Option<PathBuf> = None;
     let mut export_atif_path: Option<PathBuf> = None;
@@ -536,6 +648,27 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                         eprintln!(
                             "tofu run: invalid --profile {:?} (expected minimal|coding|full)",
                             args[i]
+                        );
+                        return 2;
+                    }
+                }
+            }
+            "--reasoning-effort" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!(
+                        "tofu run: --reasoning-effort requires one of {}",
+                        VALID_REASONING_EFFORTS.join("|")
+                    );
+                    return 2;
+                }
+                match parse_reasoning_effort(&args[i]) {
+                    Some(eff) => reasoning_effort = Some(eff),
+                    None => {
+                        eprintln!(
+                            "tofu run: invalid --reasoning-effort {:?} (expected {})",
+                            args[i],
+                            VALID_REASONING_EFFORTS.join("|")
                         );
                         return 2;
                     }
@@ -670,6 +803,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             &workspace,
             &model,
             profile,
+            reasoning_effort,
             mode,
             export_atif_path.as_ref(),
         );
@@ -707,6 +841,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         StandaloneRunConfig::new(workspace.clone(), model.clone(), provider_url, api_key);
     run_cfg.protocol = protocol;
     run_cfg.profile = profile;
+    run_cfg.reasoning_effort = reasoning_effort.map(str::to_owned);
     run_cfg.system_prompt = system_prompt;
     run_cfg.max_tokens = max_tokens;
     run_cfg.temperature = temperature;
@@ -717,6 +852,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
 
     let runner = AgentRunner::new(run_cfg);
     let cancel = CancelToken::new();
+    let signal_guard = HeadlessSignalGuard::install(&cancel);
 
     let ndjson_sink = (mode == OutputMode::Json).then(NdjsonEventSink::new);
     let text_sink = (mode == OutputMode::Text).then(|| TerminalTextSink::new(false));
@@ -725,7 +861,7 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         let tool_bytes = serde_json::to_string(&wire_tools)
             .map(|s| s.len())
             .unwrap_or(0);
-        sink.emit_line(&json!({
+        let mut start_ev = json!({
             "type": "session_start",
             "timestamp": utc_rfc3339_now(),
             "session_id": runner.config().conversation_id,
@@ -735,7 +871,13 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             "wire_tools": wire_tools.len(),
             "tool_schema_bytes": tool_bytes,
             "system_prompt_bytes": sys.as_ref().map_or(0, String::len),
-        }));
+        });
+        if let Some(eff) = reasoning_effort {
+            if let Some(obj) = start_ev.as_object_mut() {
+                obj.insert("reasoning_effort".into(), json!(eff));
+            }
+        }
+        sink.emit_line(&start_ev);
         sink.emit_line(&json!({
             "type": "turn_start",
             "timestamp": utc_rfc3339_now(),
@@ -751,6 +893,52 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     let result = match runner.run_turn(&history, sink_ref, None, &cancel) {
         Ok(res) => res,
         Err(err) => {
+            if let Some(atif_path) = export_atif_path {
+                let sig_reason = signal_guard.signal_reason();
+                let fallback_outcome = SessionOutcome {
+                    kind: if sig_reason.is_some() {
+                        TerminalKind::Aborted
+                    } else {
+                        TerminalKind::Error
+                    },
+                    terminal_committed: false,
+                    settlement_error: None,
+                    pending_terminal: None,
+                    pending_steer_acks: Vec::new(),
+                    pending_steer_requeues: Vec::new(),
+                    control_errors: Vec::new(),
+                    finish_reason: Some(sig_reason.unwrap_or("error").to_owned()),
+                    content: String::new(),
+                    end_turn_reason: None,
+                    silent: false,
+                    error_kind: Some(sig_reason.unwrap_or("runner_error").to_owned()),
+                    error_detail: Some(err.clone()),
+                    request_count: 0,
+                    requests: Vec::new(),
+                    tools: Vec::new(),
+                    fallbacks: Vec::new(),
+                    billing_labels: Vec::new(),
+                    usage_rounds: Vec::new(),
+                    usage_totals: Default::default(),
+                    events: Vec::new(),
+                    messages: history.clone(),
+                };
+                let atif = export_atif_trajectory_with_options(
+                    &runner.config().conversation_id,
+                    &model,
+                    profile.as_str(),
+                    Some(&workspace),
+                    &fallback_outcome,
+                    &AtifExportOptions {
+                        reasoning_effort,
+                        exit_reason: Some(sig_reason.unwrap_or("error")),
+                        interrupted: sig_reason.is_some(),
+                        trajectory_id: Some(&runner.config().task_id),
+                        notes: Some(&err),
+                    },
+                );
+                let _ = write_atif_atomic(&atif_path, &atif);
+            }
             if let Some(sink) = &ndjson_sink {
                 sink.emit_line(&json!({
                     "type": "error",
@@ -760,7 +948,9 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
             } else {
                 eprintln!("tofu run: {err}");
             }
-            return 1;
+            let exit_code = signal_guard.received_signal().map_or(1, |sig| 128 + sig);
+            drop(signal_guard);
+            return exit_code;
         }
     };
 
@@ -778,24 +968,21 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
     }
 
     if let Some(atif_path) = export_atif_path {
-        if let Some(parent) = atif_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        if let Err(e) = fs::write(
-            &atif_path,
-            serde_json::to_string_pretty(&result.atif_trajectory).unwrap_or_default(),
-        ) {
+        if let Err(e) = write_atif_atomic(&atif_path, &result.atif_trajectory) {
             eprintln!(
                 "tofu run: failed to write ATIF trajectory {}: {e}",
                 atif_path.display()
             );
+            drop(signal_guard);
             return 1;
         }
     }
 
-    let failed = result.outcome.kind != super::settlement::TerminalKind::Done;
+    let sig_received = signal_guard.received_signal();
+    let failed = result.outcome.kind != TerminalKind::Done
+        || result.outcome.error_kind.is_some()
+        || result.outcome.finish_reason.as_deref() == Some("error")
+        || sig_received.is_some();
     match mode {
         OutputMode::Json => {
             if let Some(sink) = &ndjson_sink {
@@ -803,11 +990,13 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                     "type": "turn_end",
                     "timestamp": utc_rfc3339_now(),
                     "finish_reason": result.outcome.finish_reason,
+                    "exit_reason": result.atif_trajectory.pointer("/extra/exit_reason"),
                     "rounds": result.outcome.request_count,
                     "usage": {
                         "prompt_tokens": result.outcome.usage_totals.input_tokens,
                         "completion_tokens": result.outcome.usage_totals.output_tokens,
                         "cache_read_tokens": result.outcome.usage_totals.cache_read_tokens,
+                        "reasoning_tokens": result.outcome.usage_totals.thinking_tokens,
                         "cost_usd": result.outcome.usage_totals.estimated_cost_usd,
                     },
                 }));
@@ -815,7 +1004,11 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                     sink.emit_line(&json!({
                         "type": "error",
                         "timestamp": utc_rfc3339_now(),
-                        "error_kind": result.outcome.error_kind,
+                        "error_kind": result
+                            .outcome
+                            .error_kind
+                            .as_deref()
+                            .or_else(|| signal_guard.signal_reason()),
                         "detail": result.outcome.error_detail,
                         "output": result.output,
                     }));
@@ -851,11 +1044,15 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
         }
     }
 
-    if failed {
+    let exit_code = if let Some(sig) = sig_received {
+        128 + sig
+    } else if failed {
         1
     } else {
         0
-    }
+    };
+    drop(signal_guard);
+    exit_code
 }
 
 /// Entry point for `tofu chat` / `tofu-engine chat` returning an `ExitCode`.
@@ -869,6 +1066,7 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
     let mut model: Option<String> = None;
     let mut resume_id: Option<String> = None;
     let mut profile = ToolProfile::CodingWithSearch;
+    let mut reasoning_effort: Option<&'static str> = None;
     let mut provider_url: Option<String> = None;
     let mut api_key_env: Option<String> = None;
     let mut protocol_arg: Option<String> = None;
@@ -916,6 +1114,27 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                     Some(p) => profile = p,
                     None => {
                         eprintln!("tofu chat: invalid --profile {:?}", args[i]);
+                        return 2;
+                    }
+                }
+            }
+            "--reasoning-effort" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!(
+                        "tofu chat: --reasoning-effort requires one of {}",
+                        VALID_REASONING_EFFORTS.join("|")
+                    );
+                    return 2;
+                }
+                match parse_reasoning_effort(&args[i]) {
+                    Some(eff) => reasoning_effort = Some(eff),
+                    None => {
+                        eprintln!(
+                            "tofu chat: invalid --reasoning-effort {:?} (expected {})",
+                            args[i],
+                            VALID_REASONING_EFFORTS.join("|")
+                        );
                         return 2;
                     }
                 }
@@ -995,20 +1214,26 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
         StandaloneRunConfig::new(workspace.clone(), model.clone(), provider_url, api_key);
     run_cfg.protocol = protocol;
     run_cfg.profile = profile;
+    run_cfg.reasoning_effort = reasoning_effort.map(str::to_owned);
     run_cfg.conversation_id = session.session_id().to_owned();
     let mut runner = AgentRunner::new(run_cfg);
     let approval_gate = require_approval.then(TerminalApprovalGate::new);
 
     let mut history = session.active_branch_messages();
     eprintln!(
-        "ToFu chat | model={} | profile={} | cwd={} | session={} ({} msgs)",
+        "ToFu chat | model={} | profile={} | reasoning={} | cwd={} | session={} ({} msgs)",
         runner.config().model,
         runner.config().profile.as_str(),
+        runner
+            .config()
+            .reasoning_effort
+            .as_deref()
+            .unwrap_or("default"),
         workspace.display(),
         session.session_id(),
         history.len(),
     );
-    eprintln!("Type a message or /help (/model, /session, /clear, /tree, /compact, /exit).");
+    eprintln!("Type a message or /help (/model, /profile, /reasoning, /session, /clear, /tree, /compact, /exit).");
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -1041,7 +1266,7 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
             match cmd {
                 "/exit" | "/quit" => break,
                 "/help" => {
-                    eprintln!("Commands: /model [M], /profile [minimal|coding|full], /session, /clear, /tree [NODE], /compact, /exit");
+                    eprintln!("Commands: /model [M], /profile [minimal|coding|full], /reasoning [LEVEL|clear], /session, /clear, /tree [NODE], /compact, /exit");
                     continue;
                 }
                 "/model" => {
@@ -1068,13 +1293,45 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                     }
                     continue;
                 }
+                "/reasoning" => {
+                    if let Some(raw) = arg {
+                        if raw.eq_ignore_ascii_case("clear") || raw.eq_ignore_ascii_case("default")
+                        {
+                            runner.config_mut().reasoning_effort = None;
+                            eprintln!("Cleared explicit reasoning effort (provider default).");
+                        } else if let Some(eff) = parse_reasoning_effort(raw) {
+                            runner.config_mut().reasoning_effort = Some(eff.to_owned());
+                            eprintln!("Switched reasoning effort to {eff}");
+                        } else {
+                            eprintln!(
+                                "Invalid reasoning effort {raw:?} (expected {}|clear)",
+                                VALID_REASONING_EFFORTS.join("|")
+                            );
+                        }
+                    } else {
+                        eprintln!(
+                            "Current reasoning effort: {}",
+                            runner
+                                .config()
+                                .reasoning_effort
+                                .as_deref()
+                                .unwrap_or("default")
+                        );
+                    }
+                    continue;
+                }
                 "/session" => {
                     eprintln!(
-                        "session_id={} path={} model={} profile={} leaf={} active_messages={} entries={}",
+                        "session_id={} path={} model={} profile={} reasoning={} leaf={} active_messages={} entries={}",
                         session.session_id(),
                         session.path().display(),
                         runner.config().model,
                         runner.config().profile.as_str(),
+                        runner
+                            .config()
+                            .reasoning_effort
+                            .as_deref()
+                            .unwrap_or("default"),
                         session.leaf_id().unwrap_or("none"),
                         history.len(),
                         session.entry_count(),
@@ -1148,6 +1405,7 @@ pub fn run_chat_cli_code(args: &[String]) -> i32 {
                 &workspace,
                 &runner.config().model,
                 runner.config().profile,
+                runner.config().reasoning_effort.as_deref(),
                 OutputMode::Text,
                 None,
             );

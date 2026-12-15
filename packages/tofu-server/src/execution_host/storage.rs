@@ -574,7 +574,12 @@ impl NativeEnginePortsFactory {
             .or_else(|| provider.get("max_tokens"))
             .and_then(Value::as_u64)
             .filter(|value| *value > 0)
-            .unwrap_or(4096);
+            .unwrap_or_else(|| {
+                task.context
+                    .as_object()
+                    .map(tofu_core_rs::engine::agent_runner::default_turn_max_tokens)
+                    .unwrap_or(4096)
+            });
         let mut extra_headers = extra_headers;
         let mut wire_model = task.model.clone();
         if task.context.get("headlessCheckpoint").is_some() {
@@ -898,15 +903,17 @@ impl NativeEnginePortsFactory {
                         has_project_workspace,
                         mcp_tools: &[],
                     };
-                    deferred_deliverables.extend(
-                        tofu_core_rs::engine::tools::surface::deferred_role_tool_specs(
-                            &surface_opts,
-                        ),
-                    );
                     let surface_profile =
                         tofu_core_rs::engine::tools::SurfaceProfile::resolve(role, ctx_obj);
                     let tool_profile =
                         tofu_core_rs::engine::tools::surface::ToolProfile::from_config(ctx_obj);
+                    if !(tool_profile.is_lean_coding() && role == SessionRole::Unspecified) {
+                        deferred_deliverables.extend(
+                            tofu_core_rs::engine::tools::surface::deferred_role_tool_specs(
+                                &surface_opts,
+                            ),
+                        );
+                    }
                     if tofu_core_rs::engine::tools::surface::should_enable_deliverables(
                         role,
                         ctx_obj,
@@ -1163,7 +1170,12 @@ fn ledger_config(task: &StartRequest, role: SessionRole, frame_id: u64) -> Ledge
         .get("maxTokens")
         .or_else(|| task.context.get("max_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(4096);
+        .unwrap_or_else(|| {
+            task.context
+                .as_object()
+                .map(tofu_core_rs::engine::agent_runner::default_turn_max_tokens)
+                .unwrap_or(4096)
+        });
     let tool_tokens = tofu_core_rs::engine::context::estimate_tool_schemas_tokens(
         task.context
             .get("provider")

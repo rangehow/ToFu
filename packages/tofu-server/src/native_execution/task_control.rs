@@ -218,6 +218,7 @@ impl NativeExecution {
         run_cfg.profile = profile;
         run_cfg.system_prompt = request.system_prompt.clone();
         run_cfg.temperature = request.temperature;
+        run_cfg.reasoning_effort = request.reasoning_effort.clone();
         if let Some(mt) = request.max_tokens.filter(|&m| m > 0) {
             run_cfg.max_tokens = mt;
         }
@@ -293,7 +294,9 @@ impl NativeExecution {
         if let Some(detail) = result.outcome.error_detail.as_deref() {
             out.insert("error".into(), json!(detail));
         }
-        if let Some(traj) = build_trajectory_payload(
+        if request.trajectory_mode == "atif" {
+            out.insert("trajectory".into(), result.atif_trajectory);
+        } else if let Some(traj) = build_trajectory_payload(
             &request.trajectory_mode,
             &request.conversation_id,
             &request.model_id,

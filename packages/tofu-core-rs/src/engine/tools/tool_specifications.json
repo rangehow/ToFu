@@ -1350,18 +1350,21 @@
     "type": "function",
     "function": {
       "name": "edit_file",
-      "description": "Apply drift-tolerant target/replacement text edit(s) to existing workspace files (supports multi-edit atomic batches).",
+      "description": "Replace exact text in an existing workspace file using `path`, `target`, and `replacement` (or an atomic `edits` array of `{path?, target, replacement}` items).",
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
-            "type": "string"
+            "type": "string",
+            "description": "Workspace-relative file path to edit."
           },
           "target": {
-            "type": "string"
+            "type": "string",
+            "description": "Exact existing text to replace (non-empty)."
           },
           "replacement": {
-            "type": "string"
+            "type": "string",
+            "description": "Replacement text."
           },
           "replace_all": {
             "type": "boolean"
@@ -1373,6 +1376,10 @@
             "type": "array",
             "items": {
               "type": "object",
+              "required": [
+                "target",
+                "replacement"
+              ],
               "properties": {
                 "path": {
                   "type": "string"

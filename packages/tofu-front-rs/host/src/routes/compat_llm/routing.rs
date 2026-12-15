@@ -114,10 +114,40 @@ pub(super) fn extract_v1_models(row: &Map<String, Value>) -> Vec<Value> {
     models
 }
 
+/// Abstract auto-routing model aliases that explicitly delegate model choice
+/// to the routing authority (permitting cross-model fallback).
+pub(super) fn is_abstract_model_alias(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_lowercase().as_str(),
+        "auto" | "default"
+    )
+}
+
+/// Whether `/v1/*` routing may append cross-model fallback candidates via
+/// `compile_fallbacks`.
+///
+/// Explicit concrete model requests (e.g., `deepseek-v4.1-flash`) MUST stay
+/// strictly same-model (multi-channel / multi-account / multi-credential
+/// failover via `compile_candidates` only) unless the caller explicitly opts
+/// into cross-model fallback or selects an abstract alias / auto-routing.
+pub(super) fn should_compile_cross_model_fallbacks(
+    requested_model: Option<&str>,
+    explicit_allow_cross_model_fallback: bool,
+) -> bool {
+    if explicit_allow_cross_model_fallback {
+        return true;
+    }
+    match requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(m) => is_abstract_model_alias(m),
+    }
+}
+
 /// Resolve an ordered failover candidate list using `tofu-model-routing`
-/// (with HealthTable ranking, multi-subscription overflow, and fallback
+/// (with HealthTable ranking, multi-subscription overflow, and opt-in fallback
 /// compilation), gracefully falling back to legacy flat route resolution for
 /// non-v2 fixture documents.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_compat_candidates(
     routes: &NativeRoutes,
     ctx: &AuthContext,
@@ -125,6 +155,7 @@ pub(super) async fn resolve_compat_candidates(
     requested_model: Option<&str>,
     creator_id: Option<&str>,
     preferred_provider: Option<&str>,
+    allow_cross_model_fallback: bool,
     capability: &str,
 ) -> Result<Vec<CompatCandidate>, String> {
     let tenant = tenant_id_str(Some(ctx));
@@ -140,244 +171,290 @@ pub(super) async fn resolve_compat_candidates(
     let revision = row_val["revision"].as_i64().unwrap_or(0);
     let doc = row_val.get("document").cloned().unwrap_or(Value::Null);
     let is_v2 = doc.get("schema").and_then(Value::as_str) == Some("tofu.model-routing/v2")
+        || doc.get("contract_version").and_then(Value::as_str) == Some("tofu.model-routing/v2")
         || doc.get("provider_accesses").is_some();
 
     if is_v2 {
-        if let Ok(authority) = CompiledAuthority::from_normalized(doc.clone()) {
-            let protocols: Vec<String> = if capability == "embedding" {
-                vec!["openai".into(), "openai_chat".into(), "local".into()]
-            } else {
-                vec![
-                    "openai".into(),
-                    "openai_chat".into(),
-                    "openai_responses".into(),
-                    "anthropic".into(),
-                    "anthropic_messages".into(),
-                    "local".into(),
-                    "local_serve".into(),
-                ]
-            };
-            let cap = if capability == "embedding" {
-                "embedding"
-            } else {
-                "text"
-            };
-            let now = now_seconds();
-            let options = CompileOptions {
-                required_capabilities: vec![cap.into()],
-                required_protocols: protocols.clone(),
-                required_context: 1,
-                now,
-                health_now: Some(now),
-                ..CompileOptions::default()
-            };
-
-            let req_model_trimmed = requested_model.map(str::trim).filter(|s| !s.is_empty());
-            let creator_trimmed = creator_id.map(str::trim).unwrap_or("");
-            let pref_provider_trimmed = preferred_provider.map(str::trim).unwrap_or("");
-
-            let primary_selection = if let Some(m) = req_model_trimmed {
-                authority
-                    .resolve_compatible_model(m, creator_trimmed, pref_provider_trimmed)
-                    .ok()
-            } else {
-                capability_routes_for_authority(&authority, cap, &protocols, now)
-                    .ok()
-                    .and_then(|choices| {
-                        choices.into_iter().find_map(|choice| {
-                            let pid = choice["provider_id"].as_str()?;
-                            let oid = choice["offering_id"].as_str()?;
-                            Some(NativeModelSelection {
-                                model: None,
-                                provider_offering: Some(ProviderOfferingRef {
-                                    provider_id: pid.to_owned(),
-                                    offering_id: oid.to_owned(),
-                                }),
-                                preferred_provider_id: if !pref_provider_trimmed.is_empty() {
-                                    pref_provider_trimmed.to_owned()
-                                } else {
-                                    pid.to_owned()
-                                },
-                            })
-                        })
-                    })
-            };
-
-            if let Some(selection) = primary_selection {
-                let mut compiled_list = {
-                    let mut health = routes
-                        .route_health
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    let mut list =
-                        compile_candidates(&authority, &selection, &options, Some(&mut health))
-                            .map(|t| t.candidates)
-                            .unwrap_or_default();
-                    let orig_provider = list
-                        .first()
-                        .map(|c| c.score.provider_id.clone())
-                        .unwrap_or_else(|| pref_provider_trimmed.to_owned());
-                    if let Ok(fallbacks) = compile_fallbacks(
-                        &authority,
-                        &selection,
-                        &options,
-                        Some(&mut health),
-                        &orig_provider,
-                        &[],
-                    ) {
-                        for fb in fallbacks {
-                            if !list.iter().any(|existing| {
-                                existing.score.deployment_id == fb.score.deployment_id
-                                    && existing.score.credential_id == fb.score.credential_id
-                                    && existing.subscription_account_id
-                                        == fb.subscription_account_id
-                            }) {
-                                list.push(fb);
-                            }
-                        }
-                    }
-                    list
+        let has_v2_deployments = doc
+            .get("deployments")
+            .and_then(Value::as_array)
+            .is_some_and(|d| !d.is_empty());
+        if has_v2_deployments {
+            if let Ok(authority) = CompiledAuthority::from_normalized(doc.clone()) {
+                let protocols: Vec<String> = if capability == "embedding" {
+                    vec!["openai".into(), "openai_chat".into(), "local".into()]
+                } else {
+                    vec![
+                        "openai".into(),
+                        "openai_chat".into(),
+                        "openai_responses".into(),
+                        "anthropic".into(),
+                        "anthropic_messages".into(),
+                        "local".into(),
+                        "local_serve".into(),
+                    ]
+                };
+                let cap = if capability == "embedding" {
+                    "embedding"
+                } else {
+                    "text"
+                };
+                let now = now_seconds();
+                let options = CompileOptions {
+                    required_capabilities: vec![cap.into()],
+                    required_protocols: protocols.clone(),
+                    required_context: 1,
+                    now,
+                    health_now: Some(now),
+                    ..CompileOptions::default()
                 };
 
-                let mut resolved = Vec::new();
-                for cand in compiled_list.drain(..) {
-                    let cand_provider_id = cand.score.provider_id.clone();
-                    let cand_deployment_id = cand.score.deployment_id.clone();
-                    let cand_credential_id = cand.score.credential_id.clone();
-                    let cand_connection_id = cand
-                        .connection
-                        .get("connection_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let cand_model_id = cand
-                        .model
-                        .as_ref()
-                        .and_then(|m| m.get("model_id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let cand_wire_model = cand
-                        .deployment
-                        .get("wire_model_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&cand_model_id)
-                        .to_owned();
-                    let cand_json = cand.to_json();
-                    let Ok(prepared) = native_route_prepare(
-                        std::slice::from_ref(&cand_json),
-                        owner_id,
-                        &tenant,
-                        revision,
-                        true,
-                        None,
-                    ) else {
-                        continue;
+                let req_model_trimmed = requested_model.map(str::trim).filter(|s| !s.is_empty());
+                let creator_trimmed = creator_id.map(str::trim).unwrap_or("");
+                let pref_provider_trimmed = preferred_provider.map(str::trim).unwrap_or("");
+                let is_explicit_concrete_model =
+                    req_model_trimmed.is_some_and(|m| !is_abstract_model_alias(m));
+                let permit_cross_model = should_compile_cross_model_fallbacks(
+                    req_model_trimmed,
+                    allow_cross_model_fallback,
+                );
+
+                let primary_selection = if let Some(m) =
+                    req_model_trimmed.filter(|m| !is_abstract_model_alias(m))
+                {
+                    authority
+                        .resolve_compatible_model(m, creator_trimmed, pref_provider_trimmed)
+                        .ok()
+                } else {
+                    // Abstract alias (`auto` / `default`) or omitted model: try literal match
+                    // first (only if a custom offering literally named that exists), then
+                    // auto-route by capability.
+                    req_model_trimmed
+                        .and_then(|m| {
+                            authority
+                                .resolve_compatible_model(m, creator_trimmed, pref_provider_trimmed)
+                                .ok()
+                        })
+                        .or_else(|| {
+                            capability_routes_for_authority(&authority, cap, &protocols, now)
+                                .ok()
+                                .and_then(|choices| {
+                                    choices.into_iter().find_map(|choice| {
+                                        let pid = choice["provider_id"].as_str()?;
+                                        let oid = choice["offering_id"].as_str()?;
+                                        Some(NativeModelSelection {
+                                            model: None,
+                                            provider_offering: Some(ProviderOfferingRef {
+                                                provider_id: pid.to_owned(),
+                                                offering_id: oid.to_owned(),
+                                            }),
+                                            preferred_provider_id: if !pref_provider_trimmed
+                                                .is_empty()
+                                            {
+                                                pref_provider_trimmed.to_owned()
+                                            } else {
+                                                pid.to_owned()
+                                            },
+                                        })
+                                    })
+                                })
+                        })
+                };
+
+                if let Some(selection) = primary_selection {
+                    let mut compiled_list = {
+                        let mut health = routes
+                            .route_health
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        let mut list =
+                            compile_candidates(&authority, &selection, &options, Some(&mut health))
+                                .map(|t| t.candidates)
+                                .unwrap_or_default();
+                        if list.is_empty() && !permit_cross_model {
+                            // When every same-model route is in temporary health cooldown and
+                            // cross-model fallback is disallowed, still surface the same-model
+                            // candidates (rather than hard-failing with 503 for the entire
+                            // cooldown window) so upstream either succeeds on recovery or
+                            // returns the true upstream status (e.g., 429).
+                            list = compile_candidates(&authority, &selection, &options, None)
+                                .map(|t| t.candidates)
+                                .unwrap_or_default();
+                        }
+                        if permit_cross_model {
+                            let orig_provider = list
+                                .first()
+                                .map(|c| c.score.provider_id.clone())
+                                .unwrap_or_else(|| pref_provider_trimmed.to_owned());
+                            if let Ok(fallbacks) = compile_fallbacks(
+                                &authority,
+                                &selection,
+                                &options,
+                                Some(&mut health),
+                                &orig_provider,
+                                &[],
+                            ) {
+                                for fb in fallbacks {
+                                    if !list.iter().any(|existing| {
+                                        existing.score.deployment_id == fb.score.deployment_id
+                                            && existing.score.credential_id
+                                                == fb.score.credential_id
+                                            && existing.subscription_account_id
+                                                == fb.subscription_account_id
+                                    }) {
+                                        list.push(fb);
+                                    }
+                                }
+                            }
+                        }
+                        list
                     };
-                    let reference = prepared["secret_reference"].as_str().unwrap_or_default();
-                    let oauth_provider = cand_json["credential"]["oauth_provider"]
-                        .as_str()
-                        .or_else(|| prepared["metadata"]["oauth_provider"].as_str())
-                        .unwrap_or_default();
-                    let secret = if !reference.is_empty() {
-                        resolve_secret_plaintext(
-                            routes.route_store(),
-                            &routes.config_dir(),
+
+                    let mut resolved = Vec::new();
+                    for cand in compiled_list.drain(..) {
+                        let cand_provider_id = cand.score.provider_id.clone();
+                        let cand_deployment_id = cand.score.deployment_id.clone();
+                        let cand_credential_id = cand.score.credential_id.clone();
+                        let cand_connection_id = cand
+                            .connection
+                            .get("connection_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let cand_model_id = cand
+                            .model
+                            .as_ref()
+                            .and_then(|m| m.get("model_id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let cand_wire_model = cand
+                            .deployment
+                            .get("wire_model_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&cand_model_id)
+                            .to_owned();
+                        let cand_json = cand.to_json();
+                        let Ok(prepared) = native_route_prepare(
+                            std::slice::from_ref(&cand_json),
                             owner_id,
                             &tenant,
-                            reference,
-                        )
-                        .await
-                    } else if oauth_provider.eq_ignore_ascii_case("codex")
-                        || cand_provider_id.contains("codex")
-                    {
-                        resolve_codex_bearer(routes, owner_id, ctx, doc.as_object())
+                            revision,
+                            true,
+                            None,
+                        ) else {
+                            continue;
+                        };
+                        let reference = prepared["secret_reference"].as_str().unwrap_or_default();
+                        let oauth_provider = cand_json["credential"]["oauth_provider"]
+                            .as_str()
+                            .or_else(|| prepared["metadata"]["oauth_provider"].as_str())
+                            .unwrap_or_default();
+                        let secret = if !reference.is_empty() {
+                            resolve_secret_plaintext(
+                                routes.route_store(),
+                                &routes.config_dir(),
+                                owner_id,
+                                &tenant,
+                                reference,
+                            )
                             .await
-                            .map(|b| b.access_token)
-                    } else if oauth_provider.eq_ignore_ascii_case("claude")
-                        || cand_provider_id.contains("claude_oauth")
-                    {
-                        resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
-                            .await
-                            .map(|b| b.access_token)
-                    } else {
-                        None
-                    };
-                    if cand_json["credential"]["kind"].as_str() != Some("local_identity")
-                        && secret.as_deref().unwrap_or("").is_empty()
-                    {
-                        continue;
+                        } else if oauth_provider.eq_ignore_ascii_case("codex")
+                            || cand_provider_id.contains("codex")
+                        {
+                            resolve_codex_bearer(routes, owner_id, ctx, doc.as_object())
+                                .await
+                                .map(|b| b.access_token)
+                        } else if oauth_provider.eq_ignore_ascii_case("claude")
+                            || cand_provider_id.contains("claude_oauth")
+                        {
+                            resolve_claude_bearer(routes, owner_id, ctx, doc.as_object())
+                                .await
+                                .map(|b| b.access_token)
+                        } else {
+                            None
+                        };
+                        if cand_json["credential"]["kind"].as_str() != Some("local_identity")
+                            && secret.as_deref().unwrap_or("").is_empty()
+                        {
+                            continue;
+                        }
+                        let Some(config) = prepared["metadata"].as_object() else {
+                            continue;
+                        };
+                        let Some(headers) = prepared["headers"].as_object() else {
+                            continue;
+                        };
+                        let Ok(binding) = native_route_finalize(
+                            &cand_json,
+                            prepared["base_url"].as_str().unwrap_or_default(),
+                            headers,
+                            config,
+                            secret.as_deref(),
+                            owner_id,
+                            &tenant,
+                            revision,
+                            &[],
+                            false,
+                            None,
+                        ) else {
+                            continue;
+                        };
+                        let metadata = &binding["metadata"];
+                        let private = &binding["private"];
+                        let protocol = metadata["protocol"].as_str().unwrap_or("openai");
+                        let base_url = private["endpoint"]
+                            .as_str()
+                            .or_else(|| prepared["base_url"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        if base_url.is_empty() {
+                            continue;
+                        }
+                        let extra_headers = private["headers"]
+                            .as_object()
+                            .map(|m| {
+                                m.iter()
+                                    .filter(|(name, _)| {
+                                        !name.eq_ignore_ascii_case("content-type")
+                                            && !name.eq_ignore_ascii_case("accept")
+                                    })
+                                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        resolved.push(CompatCandidate {
+                            target: ResolvedProviderTarget {
+                                model_id: metadata["logical_model"]
+                                    .as_str()
+                                    .unwrap_or(&cand_model_id)
+                                    .to_owned(),
+                                wire_model: metadata["wire_model"]
+                                    .as_str()
+                                    .unwrap_or(&cand_wire_model)
+                                    .to_owned(),
+                                provider_id: cand_provider_id.clone(),
+                                base_url,
+                                protocol: protocol.to_owned(),
+                                api_key: String::new(),
+                                extra_headers,
+                                paid_chat: None,
+                            },
+                            provider_id: cand_provider_id,
+                            deployment_id: cand_deployment_id,
+                            connection_id: cand_connection_id,
+                            credential_id: cand_credential_id,
+                            subscription_account_id: cand.subscription_account_id,
+                        });
                     }
-                    let Some(config) = prepared["metadata"].as_object() else {
-                        continue;
-                    };
-                    let Some(headers) = prepared["headers"].as_object() else {
-                        continue;
-                    };
-                    let Ok(binding) = native_route_finalize(
-                        &cand_json,
-                        prepared["base_url"].as_str().unwrap_or_default(),
-                        headers,
-                        config,
-                        secret.as_deref(),
-                        owner_id,
-                        &tenant,
-                        revision,
-                        &[],
-                        false,
-                        None,
-                    ) else {
-                        continue;
-                    };
-                    let metadata = &binding["metadata"];
-                    let private = &binding["private"];
-                    let protocol = metadata["protocol"].as_str().unwrap_or("openai");
-                    let base_url = private["endpoint"]
-                        .as_str()
-                        .or_else(|| prepared["base_url"].as_str())
-                        .unwrap_or_default()
-                        .to_owned();
-                    if base_url.is_empty() {
-                        continue;
+                    if !resolved.is_empty() {
+                        return Ok(resolved);
                     }
-                    let extra_headers = private["headers"]
-                        .as_object()
-                        .map(|m| {
-                            m.iter()
-                                .filter(|(name, _)| {
-                                    !name.eq_ignore_ascii_case("content-type")
-                                        && !name.eq_ignore_ascii_case("accept")
-                                })
-                                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    resolved.push(CompatCandidate {
-                        target: ResolvedProviderTarget {
-                            model_id: metadata["logical_model"]
-                                .as_str()
-                                .unwrap_or(&cand_model_id)
-                                .to_owned(),
-                            wire_model: metadata["wire_model"]
-                                .as_str()
-                                .unwrap_or(&cand_wire_model)
-                                .to_owned(),
-                            provider_id: cand_provider_id.clone(),
-                            base_url,
-                            protocol: protocol.to_owned(),
-                            api_key: String::new(),
-                            extra_headers,
-                            paid_chat: None,
-                        },
-                        provider_id: cand_provider_id,
-                        deployment_id: cand_deployment_id,
-                        connection_id: cand_connection_id,
-                        credential_id: cand_credential_id,
-                        subscription_account_id: cand.subscription_account_id,
-                    });
                 }
-                if !resolved.is_empty() {
-                    return Ok(resolved);
+                if is_explicit_concrete_model && !permit_cross_model {
+                    if let Some(m) = req_model_trimmed {
+                        return Err(format!("No available route for requested model '{m}'"));
+                    }
                 }
             }
         }
@@ -508,4 +585,38 @@ pub(super) fn record_api_key_usage(
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_concrete_model_disables_cross_model_fallback_by_default() {
+        assert!(!should_compile_cross_model_fallbacks(
+            Some("deepseek-v4.1-flash"),
+            false
+        ));
+        assert!(!should_compile_cross_model_fallbacks(
+            Some("claude-opus-4-7"),
+            false
+        ));
+        assert!(!should_compile_cross_model_fallbacks(
+            Some("gpt-5.6"),
+            false
+        ));
+    }
+
+    #[test]
+    fn abstract_aliases_omitted_model_and_explicit_opt_in_allow_cross_model_fallback() {
+        assert!(should_compile_cross_model_fallbacks(None, false));
+        assert!(should_compile_cross_model_fallbacks(Some(""), false));
+        assert!(should_compile_cross_model_fallbacks(Some("auto"), false));
+        assert!(should_compile_cross_model_fallbacks(Some("AUTO"), false));
+        assert!(should_compile_cross_model_fallbacks(Some("default"), false));
+        assert!(should_compile_cross_model_fallbacks(
+            Some("deepseek-v4.1-flash"),
+            true
+        ));
+    }
 }

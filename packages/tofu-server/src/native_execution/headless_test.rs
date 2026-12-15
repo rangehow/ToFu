@@ -436,6 +436,7 @@ fn headless_agent_run_with_workspace_uses_agent_runner_and_exports_real_atif() {
         system_prompt: None,
         messages: vec![json!({"role":"user","content":"hi"})],
         temperature: None,
+        reasoning_effort: None,
         max_tokens: Some(1024),
         trajectory_mode: "atif".into(),
         allowed_tool_names: None,
@@ -446,7 +447,7 @@ fn headless_agent_run_with_workspace_uses_agent_runner_and_exports_real_atif() {
     assert_eq!(bad_err.status, StatusCode::BAD_REQUEST);
     assert_eq!(bad_err.code, "invalid_workspace");
 
-    // 2. Valid workspace runs the real built-in 4-tool AgentRunner loop and returns ATIF-v1.2.
+    // 2. Valid workspace runs the real built-in 4-tool AgentRunner loop and returns ATIF-v1.7.
     let req = HeadlessAgentRunRequest {
         task_id: "task-unified-1".into(),
         conversation_id: "conv-unified-1".into(),
@@ -462,6 +463,7 @@ fn headless_agent_run_with_workspace_uses_agent_runner_and_exports_real_atif() {
         system_prompt: None,
         messages: vec![json!({"role":"user","content":"Write note.txt"})],
         temperature: None,
+        reasoning_effort: Some("low".into()),
         max_tokens: Some(1024),
         trajectory_mode: "atif".into(),
         allowed_tool_names: None,
@@ -480,7 +482,11 @@ fn headless_agent_run_with_workspace_uses_agent_runner_and_exports_real_atif() {
         std::fs::read_to_string(ws.join("note.txt")).unwrap(),
         "unified runner ok\n"
     );
-    assert_eq!(out["trajectory"]["schema_version"], "ATIF-v1.2");
+    assert_eq!(out["trajectory"]["schema_version"], "ATIF-v1.7");
+    assert_eq!(
+        out["trajectory"]["agent"]["extra"]["reasoning_effort"],
+        "low"
+    );
     let steps = out["trajectory"]["steps"].as_array().unwrap();
     assert!(
         steps.iter().any(|s| s

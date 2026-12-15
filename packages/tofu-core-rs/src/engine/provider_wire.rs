@@ -310,11 +310,12 @@ pub fn prepare_with_extras(
         .messages
         .iter()
         .any(|message| message.cache_breakpoint);
-    let use_cache_markers = crate::route::honors_cache_markers(
-        &request.model,
-        options.route.inference_profile,
-        options.protocol.name(),
-    );
+    let use_cache_markers = options.protocol == Protocol::Anthropic
+        && crate::route::honors_cache_markers(
+            &request.model,
+            options.route.inference_profile,
+            options.protocol.name(),
+        );
     let stable_marker =
         if options.route.extended_cache_ttl && crate::route::is_claude(&request.model) {
             json!({"type": "ephemeral", "ttl": "1h"})
@@ -403,17 +404,7 @@ pub fn prepare_with_extras(
             } else {
                 stable_marker.clone()
             };
-            if options.protocol == Protocol::Anthropic || message.role != super::types::Role::Tool {
-                mark_compiler_breakpoint(&mut row, marker);
-            } else if let Some(prev) = messages.iter_mut().rev().find(|prev: &&mut Value| {
-                prev.get("role")
-                    .and_then(Value::as_str)
-                    .is_some_and(|role| role != "tool" && role != "system")
-            }) {
-                // OpenAI-compatible gateways reject `cache_control` on `role: "tool"`;
-                // hoist the breakpoint onto the nearest preceding non-tool message.
-                mark_compiler_breakpoint(prev, marker);
-            }
+            mark_compiler_breakpoint(&mut row, marker);
         }
         messages.push(row);
     }
@@ -447,9 +438,11 @@ pub fn prepare_with_extras(
             body.insert(k.clone(), v.clone());
         }
     }
-    if compiler_breakpoints {
-        // The four-layer compiler already placed the exact breakpoints; the
-        // automatic mid-anchor layout must not move or multiply them.
+    if compiler_breakpoints || options.protocol != Protocol::Anthropic {
+        // On Anthropic with four-layer compiler breakpoints, preserve those exact
+        // breakpoints; on non-Anthropic protocols (OpenAI Chat, Responses, Gemini,
+        // OpenCode Go), never inject or slide Anthropic-style `cache_control`
+        // markers so every previously sent message stays 100% byte-immutable.
         body.insert("_tofuCompilerBreakpoints".to_owned(), json!(true));
     }
     let omit_stream_options = body

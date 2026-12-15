@@ -167,15 +167,15 @@ impl ToolProfile {
     }
 }
 
-/// Ultra-lean (<1k token) coding agent system prompt inspired by `pi` for
+/// Ultra-lean (<900 B) coding agent system prompt inspired by `pi` for
 /// headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
 /// Strictly static and byte-immutable across every turn of a session.
 pub const MINIMAL_HEADLESS_CODING_PROMPT: &str = "\
 You are an expert software engineering agent operating directly in the workspace.
-- Inspect code before editing (`read_file` with ranges for large files); make minimal, exact edits (`edit_file` or `write_file`) and verify changes with targeted `run_command` builds/tests.
-- Keep tool calls focused and parallel when read-only; prefer direct commands (`rg`/`git grep`, `cargo test`, etc.) over broad directory dumps.
-- When command output is truncated to a scratch file, inspect the specific lines needed with `read_file`.
-- Never fabricate file contents, command outputs, or passing checks. Finish concisely with exact changed files and verification evidence.";
+- Inspect files first (`read_file` with ranges for large files); batch independent reads/edits (`edit_file` using `path`, `target`, `replacement`, or `edits`; or `write_file`) and verify with targeted `run_command` builds/tests.
+- Prefer direct commands (`rg`/`git grep`, targeted tests) over broad directory dumps; when output spills to a scratch file, inspect needed lines with `read_file`.
+- Keep any new tests concise and focused on the requested edge cases. Once required fixes and acceptance checks pass, stop immediately and summarize—do not re-read unchanged files, re-run passing checks, or add redundant tests/refactors.
+- Never fabricate file contents, outputs, or passing checks; finish concisely with changed files and verification evidence.";
 
 /// Whether `config` explicitly enables multi-node workspace placement
 /// (`workspace_candidates` parameter on `run_command`).

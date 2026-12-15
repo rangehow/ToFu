@@ -345,13 +345,427 @@ function literalsOnLine(codeLine) {
   return out;
 }
 
-// The position of a literal inside the file's own text, so the `#[cfg(test)]`
-// question can be answered for THAT occurrence instead of for the whole file.
-function insideTestModule(content, literal) {
-  const marker = content.indexOf("#[cfg(test)]");
-  if (marker === -1) return false;
-  const at = content.indexOf(literal);
-  return at !== -1 && at > marker;
+// 3-valued evaluation of Rust `#[cfg(...)]` predicates for a release build on
+// `hostPlatform` (`true` = active, `false` = provably inactive on this host,
+// `null` = unknown/feature-dependent). Only provably inactive regions are
+// excluded, so feature-gated host code stays verified.
+function evalCfgExpr(raw, hostPlatform) {
+  const platform = hostPlatform || process.platform;
+  const isWindows = platform === "win32";
+  const isUnix = !isWindows;
+  const hostOs =
+    platform === "linux"
+      ? "linux"
+      : platform === "darwin"
+        ? "macos"
+        : isWindows
+          ? "windows"
+          : platform;
+  const hostFamily = isWindows ? "windows" : "unix";
+
+  const tokens = [];
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "," || ch === "=") {
+      tokens.push({ type: ch, value: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      let s = "";
+      i += 1;
+      while (i < raw.length && raw[i] !== '"') {
+        if (raw[i] === "\\" && i + 1 < raw.length) {
+          s += raw[i + 1];
+          i += 2;
+        } else {
+          s += raw[i];
+          i += 1;
+        }
+      }
+      if (i < raw.length && raw[i] === '"') i += 1;
+      tokens.push({ type: "str", value: s });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let ident = "";
+      while (i < raw.length && /[A-Za-z0-9_]/.test(raw[i])) {
+        ident += raw[i];
+        i += 1;
+      }
+      tokens.push({ type: "ident", value: ident });
+      continue;
+    }
+    return null;
+  }
+
+  let pos = 0;
+  function parseExpr() {
+    const tok = tokens[pos];
+    if (!tok || tok.type !== "ident") return null;
+    pos += 1;
+    const name = tok.value;
+    if (tokens[pos] && tokens[pos].type === "(") {
+      pos += 1;
+      const args = [];
+      while (pos < tokens.length && tokens[pos].type !== ")") {
+        args.push(parseExpr());
+        if (tokens[pos] && tokens[pos].type === ",") pos += 1;
+      }
+      if (tokens[pos] && tokens[pos].type === ")") pos += 1;
+      if (name === "not") {
+        if (args.length !== 1) return null;
+        return args[0] === true ? false : args[0] === false ? true : null;
+      }
+      if (name === "all") {
+        if (args.some((v) => v === false)) return false;
+        if (args.every((v) => v === true)) return true;
+        return null;
+      }
+      if (name === "any") {
+        if (args.some((v) => v === true)) return true;
+        if (args.every((v) => v === false)) return false;
+        return null;
+      }
+      return null;
+    }
+    if (tokens[pos] && tokens[pos].type === "=") {
+      pos += 1;
+      const rhs = tokens[pos];
+      if (!rhs || rhs.type !== "str") return null;
+      pos += 1;
+      if (name === "target_os") return rhs.value === hostOs;
+      if (name === "target_family") return rhs.value === hostFamily;
+      return null;
+    }
+    if (name === "test" || name === "debug_assertions") return false;
+    if (name === "unix") return isUnix;
+    if (name === "windows") return isWindows;
+    return null;
+  }
+
+  try {
+    const result = parseExpr();
+    return pos === tokens.length ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+const CFG_DECL_KEYWORDS = new Set([
+  "pub",
+  "crate",
+  "async",
+  "const",
+  "unsafe",
+  "extern",
+  "fn",
+  "struct",
+  "enum",
+  "union",
+  "trait",
+  "impl",
+  "mod",
+  "type",
+  "static",
+  "use",
+  "macro_rules",
+]);
+
+function skipRustStringOrComment(src, i) {
+  const ch = src[i];
+  // Line comment
+  if (ch === "/" && src[i + 1] === "/") {
+    const nl = src.indexOf("\n", i + 2);
+    return nl === -1 ? src.length : nl + 1;
+  }
+  // Nested block comment
+  if (ch === "/" && src[i + 1] === "*") {
+    let depth = 1;
+    let j = i + 2;
+    while (j < src.length && depth > 0) {
+      if (src[j] === "/" && src[j + 1] === "*") {
+        depth += 1;
+        j += 2;
+      } else if (src[j] === "*" && src[j + 1] === "/") {
+        depth -= 1;
+        j += 2;
+      } else {
+        j += 1;
+      }
+    }
+    return j;
+  }
+  // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+  if (
+    (ch === "r" || ((ch === "b" || ch === "c") && src[i + 1] === "r")) &&
+    (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]))
+  ) {
+    let j = ch === "r" ? i + 1 : i + 2;
+    let hashes = 0;
+    while (j < src.length && src[j] === "#") {
+      hashes += 1;
+      j += 1;
+    }
+    if (src[j] === '"') {
+      j += 1;
+      const close = '"' + "#".repeat(hashes);
+      const end = src.indexOf(close, j);
+      return end === -1 ? src.length : end + close.length;
+    }
+  }
+  // Normal string literal
+  if (ch === '"') {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === "\\") {
+        j += 2;
+        continue;
+      }
+      if (src[j] === '"') return j + 1;
+      j += 1;
+    }
+    return src.length;
+  }
+  // Char literal (distinguished from lifetime `'a`)
+  if (ch === "'") {
+    if (src[i + 1] === "\\") {
+      let j = i + 2;
+      while (j < src.length && j < i + 14) {
+        if (src[j] === "'") return j + 1;
+        j += 1;
+      }
+    } else if (i + 2 < src.length && src[i + 1] !== "'" && src[i + 2] === "'") {
+      return i + 3;
+    }
+  }
+  return i;
+}
+
+// Compute byte-index ranges of Rust source regions excluded by `#[cfg(...)]` or
+// `#![cfg(...)]` on `hostPlatform` (including `#[cfg(test)]`, `#[cfg(windows)]`,
+// `#[cfg(not(unix))]`, etc.).
+function inactiveCfgRanges(content, hostPlatform) {
+  const ranges = [];
+  const scopes = [
+    {
+      inactive: false,
+      inactiveStart: -1,
+      pendingStart: -1,
+      pendingIsDecl: false,
+      parenDepth: 0,
+      bracketDepth: 0,
+    },
+  ];
+  const len = content.length;
+  let i = 0;
+
+  while (i < len) {
+    const skipped = skipRustStringOrComment(content, i);
+    if (skipped > i) {
+      i = skipped;
+      continue;
+    }
+    const scope = scopes[scopes.length - 1];
+    const ch = content[i];
+
+    // Attributes: `#[...]` or `#![...]`
+    if (ch === "#" && (content[i + 1] === "[" || (content[i + 1] === "!" && content[i + 2] === "["))) {
+      const attrStart = i;
+      const isInner = content[i + 1] === "!";
+      const bodyStart = isInner ? i + 3 : i + 2;
+      let j = bodyStart;
+      let depth = 1;
+      while (j < len && depth > 0) {
+        const innerSkip = skipRustStringOrComment(content, j);
+        if (innerSkip > j) {
+          j = innerSkip;
+          continue;
+        }
+        if (content[j] === "[") depth += 1;
+        else if (content[j] === "]") depth -= 1;
+        j += 1;
+      }
+      const attrBody = content.slice(bodyStart, Math.max(bodyStart, j - 1)).trim();
+      const cfgMatch = /^cfg\s*\(([\s\S]*)\)$/.exec(attrBody);
+      if (cfgMatch && evalCfgExpr(cfgMatch[1], hostPlatform) === false) {
+        if (isInner) {
+          if (!scope.inactive) {
+            scope.inactive = true;
+            scope.inactiveStart = attrStart;
+          }
+        } else if (scope.pendingStart === -1) {
+          scope.pendingStart = attrStart;
+          scope.pendingIsDecl = false;
+        }
+      }
+      i = j;
+      continue;
+    }
+
+    if (scope.pendingStart !== -1 && scope.parenDepth === 0 && scope.bracketDepth === 0 && /[A-Za-z_]/.test(ch)) {
+      let j = i;
+      while (j < len && /[A-Za-z0-9_]/.test(content[j])) j += 1;
+      const word = content.slice(i, j);
+      if (CFG_DECL_KEYWORDS.has(word)) scope.pendingIsDecl = true;
+      i = j;
+      continue;
+    }
+
+    if (ch === "(") {
+      scope.parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (scope.parenDepth > 0) {
+        scope.parenDepth -= 1;
+      } else if (scope.pendingStart !== -1) {
+        ranges.push([scope.pendingStart, i]);
+        scope.pendingStart = -1;
+        scope.pendingIsDecl = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      scope.bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "]") {
+      if (scope.bracketDepth > 0) {
+        scope.bracketDepth -= 1;
+      } else if (scope.pendingStart !== -1) {
+        ranges.push([scope.pendingStart, i]);
+        scope.pendingStart = -1;
+        scope.pendingIsDecl = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "{") {
+      if (scope.pendingStart !== -1 && scope.parenDepth === 0 && scope.bracketDepth === 0) {
+        const start = scope.pendingStart;
+        scope.pendingStart = -1;
+        scope.pendingIsDecl = false;
+        scopes.push({
+          inactive: true,
+          inactiveStart: start,
+          pendingStart: -1,
+          pendingIsDecl: false,
+          parenDepth: 0,
+          bracketDepth: 0,
+        });
+      } else {
+        scopes.push({
+          inactive: false,
+          inactiveStart: -1,
+          pendingStart: -1,
+          pendingIsDecl: false,
+          parenDepth: 0,
+          bracketDepth: 0,
+        });
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (scope.pendingStart !== -1) {
+        ranges.push([scope.pendingStart, i]);
+        scope.pendingStart = -1;
+        scope.pendingIsDecl = false;
+      }
+      if (scopes.length > 1) {
+        const closed = scopes.pop();
+        if (closed.inactive) {
+          ranges.push([closed.inactiveStart, i + 1]);
+          // Carry inactive status across chained `else` on `#[cfg(...)] if ... { ... } else { ... }`.
+          let k = i + 1;
+          while (k < len) {
+            if (/\s/.test(content[k])) {
+              k += 1;
+              continue;
+            }
+            const nextSkip = skipRustStringOrComment(content, k);
+            if (nextSkip > k) {
+              k = nextSkip;
+              continue;
+            }
+            break;
+          }
+          if (content.slice(k, k + 4) === "else" && !/[A-Za-z0-9_]/.test(content[k + 4] || "")) {
+            const parent = scopes[scopes.length - 1];
+            if (parent.pendingStart === -1) {
+              parent.pendingStart = k;
+              parent.pendingIsDecl = false;
+            }
+          }
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === ";" && scope.pendingStart !== -1 && scope.parenDepth === 0 && scope.bracketDepth === 0) {
+      ranges.push([scope.pendingStart, i + 1]);
+      scope.pendingStart = -1;
+      scope.pendingIsDecl = false;
+      i += 1;
+      continue;
+    }
+
+    if (
+      ch === "," &&
+      scope.pendingStart !== -1 &&
+      !scope.pendingIsDecl &&
+      scope.parenDepth === 0 &&
+      scope.bracketDepth === 0
+    ) {
+      ranges.push([scope.pendingStart, i + 1]);
+      scope.pendingStart = -1;
+      scope.pendingIsDecl = false;
+      i += 1;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  if (scopes[0].inactive) {
+    ranges.push([scopes[0].inactiveStart, len]);
+  } else if (scopes[0].pendingStart !== -1) {
+    ranges.push([scopes[0].pendingStart, len]);
+  }
+  return ranges;
+}
+
+// Returns true iff every quoted occurrence of `literal` in `content` falls
+// inside a `#[cfg(...)]` / `#![cfg(...)]` region that is provably inactive on
+// this host's release target (such as `#[cfg(test)]`, `#[cfg(windows)]`, or
+// `#[cfg(not(unix))]` on Linux).
+function insideInactiveCfg(content, literal, ranges) {
+  if (!ranges.length) return false;
+  const quoted = `"${literal}"`;
+  let found = 0;
+  let searchFrom = 0;
+  while (true) {
+    const at = content.indexOf(quoted, searchFrom);
+    if (at === -1) break;
+    found += 1;
+    const end = at + quoted.length;
+    const excluded = ranges.some(([start, stop]) => at >= start && end <= stop);
+    if (!excluded) return false;
+    searchFrom = at + 1;
+  }
+  return found > 0;
 }
 
 function deriveRoleLiterals(project, dirs, revision, target) {
@@ -379,6 +793,14 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       const text = git(project, ["cat-file", "-p", `${revisionSpec}:${file}`]);
       contentCache.set(key, text);
       return text;
+    };
+    const inactiveRangesCache = new Map();
+    const inactiveRangesFor = (revisionSpec, file, text) => {
+      const key = `${revisionSpec}\0${file}`;
+      if (inactiveRangesCache.has(key)) return inactiveRangesCache.get(key);
+      const ranges = inactiveCfgRanges(text);
+      inactiveRangesCache.set(key, ranges);
+      return ranges;
     };
     let file = null;
     // One literal per file per revision: three literals from three different
@@ -411,7 +833,7 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       for (const literal of literalsOnLine(codeLine)) {
         if (literals.some((chosen) => chosen.literal === literal)) continue;
         if (literals.some((chosen) => chosen.literal.includes(literal) || literal.includes(chosen.literal))) continue;
-        if (content !== null && insideTestModule(content, literal)) continue;
+        if (content !== null && insideInactiveCfg(content, literal, inactiveRangesFor(rev, file, content))) continue;
         const parent = contentAt(`${rev}^`, file);
         // Introduced, not moved: the parent revision of this file must not
         // already contain the literal. A moved line is not evidence of a tree.

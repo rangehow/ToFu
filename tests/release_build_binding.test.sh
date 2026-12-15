@@ -528,6 +528,90 @@ assert_equals "$BUILD_RC" "0" "case G: build after merge commit with quoted comm
 assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
     "case G: receipt is verified=true"
 
+# ════════════════════════════════════════════════════════════════════════════
+# case H: inactive #[cfg(...)] target/test blocks never supply release literals
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case H: inactive #[cfg(...)] platform/test blocks are excluded ==\n'
+CASE_H="$(new_fixture caseH)"
+cat > "$CASE_H/project/packages/alpha/src/win_inner_attr.rs" <<'RS'
+#![cfg(windows)]
+pub fn entire_file_is_windows_only() -> &'static str {
+    "inner attribute cfg windows file literal never ships on linux"
+}
+RS
+cat >> "$CASE_H/project/packages/alpha/src/main.rs" <<'RS'
+mod win_inner_attr;
+
+#[cfg(windows)]
+const WIN_CONST_ONLY: &str =
+    "windows constant literal never linked on linux host";
+
+#[cfg(not(unix))]
+pub fn non_unix_helper() -> &'static str {
+    "non unix platform helper literal never linked on unix"
+}
+
+#[cfg(windows)]
+mod win_only_imp {
+    pub fn assign_child() -> &'static str {
+        "windows module literal inside win_only_imp never linked"
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_only_helper() -> &'static str {
+    "macos target_os literal never linked on linux release"
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn exotic_os_helper() -> &'static str {
+    "exotic os compound cfg literal never linked on linux"
+}
+
+#[cfg(test)]
+mod inline_tests_before_release {
+    pub fn fixture_prose() -> &'static str {
+        "inline test module placed before release code never ships"
+    }
+}
+
+pub fn active_host_message() -> &'static str {
+    #[cfg(windows)]
+    {
+        return "windows inline block inside active function never ships";
+    }
+    #[cfg(unix)]
+    {
+        let msg = "active unix host literal compiled directly into release";
+        return msg;
+    }
+}
+RS
+commit_in "$CASE_H/project" "add platform-gated cfg blocks alongside active host literal"
+DERIVE_H="$(derive_json "$CASE_H")"
+assert_absent "$DERIVE_H" "inner attribute cfg windows file literal never ships on linux" \
+    "case H: inner #![cfg(windows)] file literal is excluded"
+assert_absent "$DERIVE_H" "windows constant literal never linked on linux host" \
+    "case H: #[cfg(windows)] const literal is excluded"
+assert_absent "$DERIVE_H" "non unix platform helper literal never linked on unix" \
+    "case H: #[cfg(not(unix))] fn literal is excluded"
+assert_absent "$DERIVE_H" "windows module literal inside win_only_imp never linked" \
+    "case H: #[cfg(windows)] mod literal is excluded"
+assert_absent "$DERIVE_H" "macos target_os literal never linked on linux release" \
+    "case H: #[cfg(target_os = macos)] fn literal is excluded"
+assert_absent "$DERIVE_H" "exotic os compound cfg literal never linked on linux" \
+    "case H: compound #[cfg(not(any(...)))] literal is excluded"
+assert_absent "$DERIVE_H" "inline test module placed before release code never ships" \
+    "case H: #[cfg(test)] mod before release code is excluded"
+assert_absent "$DERIVE_H" "windows inline block inside active function never ships" \
+    "case H: #[cfg(windows)] block inside fn is excluded"
+assert_contains "$DERIVE_H" "active unix host literal compiled directly into release" \
+    "case H: active #[cfg(unix)] literal after #[cfg(test)] IS derived"
+run_builder "$CASE_H"
+assert_equals "$BUILD_RC" "0" "case H: release build with platform cfg blocks succeeds"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
+    "case H: receipt is verified=true"
+
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

@@ -427,6 +427,8 @@
         "display_name": {"type": "string", "minLength": 1, "maxLength": 256},
         "capabilities": {"$ref": "#/$defs/capabilities"},
         "context_window": {"type": "integer", "minimum": 1},
+        "max_output_tokens": {"type": "integer", "minimum": 1},
+        "metadata_provenance": {"enum": ["official_catalog", "upstream_reported", "owner_override", "unverified"]},
         "quality_rank": {"type": "number"},
         "list_pricing": {"$ref": "#/$defs/pricing"},
         "official_pricing": {"$ref": "#/$defs/pricing"},
@@ -640,6 +642,9 @@
         },
         "capabilities": {"$ref": "#/$defs/capabilities"},
         "context_window": {"type": "integer", "minimum": 1},
+        "max_output_tokens": {"type": "integer", "minimum": 1},
+        "metadata_provenance": {"enum": ["official_catalog", "upstream_reported", "owner_override", "unverified"]},
+        "upstream_display_name": {"type": "string", "maxLength": 256},
         "actual_pricing": {"$ref": "#/$defs/pricing"},
         "catalog_context_window": {
           "description": "Last admitted managed Codex catalog window. Refresh updates context only while it matches this baseline; differing owner overrides and unmarked legacy limits are preserved.",

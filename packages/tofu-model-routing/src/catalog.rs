@@ -5,47 +5,137 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::creator_identity::strip_routing_decoration;
+use crate::catalog_overlay::active_catalog_overlay;
+use crate::creator_identity::{
+    strip_channel_tier_suffix, strip_effort_suffix, strip_routing_decoration,
+};
 use crate::domain::MANAGED_TIER_TAGS;
 use crate::error::RoutingError;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty};
 use crate::offering::{
     apply_inherited_model_fields_val, declared_context_window_val, inherited_model_fields_val,
+    UNKNOWN_CONTEXT_ADMISSION_BUDGET,
 };
 
-fn catalog_matches<'a>(
-    by_name: &'a BTreeMap<String, Vec<&'a Map<String, Value>>>,
-    model_id: Option<&str>,
-) -> &'a [&'a Map<String, Value>] {
-    let Some(mid) = model_id.filter(|s| !s.is_empty()) else {
-        return &[];
-    };
-    if let Some(exact) = by_name.get(mid) {
-        if !exact.is_empty() {
-            return exact.as_slice();
+struct ModelCatalogIndex<'a> {
+    by_name: BTreeMap<String, Vec<&'a Map<String, Value>>>,
+    by_lower: BTreeMap<String, Vec<&'a Map<String, Value>>>,
+    by_pair: BTreeMap<(String, String), &'a Map<String, Value>>,
+}
+
+impl<'a> ModelCatalogIndex<'a> {
+    fn build(models: &'a [Value]) -> Self {
+        let mut by_name: BTreeMap<String, Vec<&'a Map<String, Value>>> = BTreeMap::new();
+        let mut by_lower: BTreeMap<String, Vec<&'a Map<String, Value>>> = BTreeMap::new();
+        let mut by_pair: BTreeMap<(String, String), &'a Map<String, Value>> = BTreeMap::new();
+        for m in models {
+            if let Some(mobj) = as_plain_object(m) {
+                if let Some(mid) = mobj.get("model_id").and_then(Value::as_str) {
+                    by_name.entry(mid.to_owned()).or_default().push(mobj);
+                    by_lower
+                        .entry(mid.to_ascii_lowercase())
+                        .or_default()
+                        .push(mobj);
+                    if let Some(cid) = mobj.get("creator_id").and_then(Value::as_str) {
+                        by_pair.insert((cid.to_owned(), mid.to_owned()), mobj);
+                    }
+                }
+            }
+        }
+        Self {
+            by_name,
+            by_lower,
+            by_pair,
         }
     }
-    let normalized = strip_routing_decoration(mid);
-    if normalized != mid {
-        if let Some(found) = by_name.get(&normalized) {
-            return found.as_slice();
+
+    fn lookup_exact_or_lower(&self, candidate: &str) -> Vec<&'a Map<String, Value>> {
+        if let Some(exact) = self.by_name.get(candidate) {
+            if !exact.is_empty() {
+                return exact.clone();
+            }
         }
+        let lower = candidate.to_ascii_lowercase();
+        if let Some(found) = self.by_lower.get(&lower) {
+            if !found.is_empty() {
+                return found.clone();
+            }
+        }
+        Vec::new()
     }
-    &[]
+
+    /// Deterministic canonical identity lookup preserving `docs/MODEL_REGISTRATION.md`
+    /// boundaries: strips provider/gateway/resource prefixes, channel tier suffixes
+    /// (`:free`, `-free`, `-contributor`), and effort suffixes (only when the base
+    /// uniquely matches an existing official Model), plus consults explicit
+    /// `wire_mappings` / `deprecated_aliases` from any verified cloud catalog overlay.
+    /// Never collapses dated snapshots or previews into rolling models.
+    fn resolve(
+        &self,
+        model_id: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Vec<&'a Map<String, Value>> {
+        let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
+        };
+
+        // 1. Exact or case-insensitive exact match.
+        let direct = self.lookup_exact_or_lower(mid);
+        if !direct.is_empty() {
+            return direct;
+        }
+
+        // 2. Explicit cloud overlay wire_mappings / deprecated_aliases.
+        if let Some(overlay) = active_catalog_overlay() {
+            if let Some((cid, mapped_mid)) = overlay.resolve_mapped_identity(mid, provider_id) {
+                if let Some(found) = self.by_pair.get(&(cid, mapped_mid.clone())) {
+                    return vec![*found];
+                }
+                let by_mid = self.lookup_exact_or_lower(&mapped_mid);
+                if !by_mid.is_empty() {
+                    return by_mid;
+                }
+            }
+        }
+
+        // 3. Strip transport/gateway/resource decorations (openai/, models/, openrouter/,
+        //    codex/, opencode/, us.anthropic., -v1:0, @default, -maas, -contributor).
+        let decorated = strip_routing_decoration(mid);
+        if decorated != mid {
+            let found = self.lookup_exact_or_lower(&decorated);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+
+        // 4. Strip non-identity supply-channel suffixes (:free, -free, :beta, :thinking).
+        let tier_stripped = strip_channel_tier_suffix(&decorated);
+        if tier_stripped != decorated {
+            let found = self.lookup_exact_or_lower(tier_stripped);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+
+        // 5. Strip trailing CLI effort suffix (-low/-medium/-high/-xhigh/-max) ONLY when
+        //    the base uniquely matches an already registered Model (never turning `qwen3-max`
+        //    into `qwen3` because `qwen3-max` already matched in step 1 if registered).
+        if let Some((base, _effort)) = strip_effort_suffix(tier_stripped) {
+            let found = self.lookup_exact_or_lower(base);
+            if found.len() == 1 {
+                return found;
+            }
+        }
+
+        Vec::new()
+    }
 }
 
 pub fn inherit_discovered_metadata(
     rows: &[Value],
     models: &[Value],
 ) -> Result<Vec<Value>, RoutingError> {
-    let mut by_name: BTreeMap<String, Vec<&Map<String, Value>>> = BTreeMap::new();
-    for m in models {
-        if let Some(mobj) = as_plain_object(m) {
-            if let Some(mid) = mobj.get("model_id").and_then(Value::as_str) {
-                by_name.entry(mid.to_owned()).or_default().push(mobj);
-            }
-        }
-    }
+    let index = ModelCatalogIndex::build(models);
     let mut result = Vec::with_capacity(rows.len());
     for raw in rows {
         let Some(orig) = as_plain_object(raw) else {
@@ -67,7 +157,7 @@ pub fn inherit_discovered_metadata(
             Value::Array(inherit.into_iter().map(Value::String).collect()),
         );
         let mid = row.get("model_id").and_then(Value::as_str);
-        let matches = catalog_matches(&by_name, mid);
+        let matches = index.resolve(mid, None);
         if matches.len() == 1 {
             apply_inherited_model_fields_val(&mut row, Some(matches[0]))?;
         }
@@ -88,16 +178,26 @@ pub fn reconcile_catalog_identities(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut by_name: BTreeMap<String, Vec<&Map<String, Value>>> = BTreeMap::new();
-    for m in &models_snapshot {
-        if let Some(mobj) = as_plain_object(m) {
-            if let Some(mid) = mobj.get("model_id").and_then(Value::as_str) {
-                by_name.entry(mid.to_owned()).or_default().push(mobj);
-            }
-        }
-    }
+    let index = ModelCatalogIndex::build(&models_snapshot);
+
+    let access_provider_map: BTreeMap<String, String> = doc
+        .get("provider_accesses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(as_plain_object)
+                .map(|a| {
+                    (
+                        py_text_or_empty(a.get("provider_access_id")),
+                        py_text_or_empty(a.get("provider_id")),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut deps_by_offering_idx: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut wire_by_offering: BTreeMap<String, String> = BTreeMap::new();
     if let Some(deps) = doc.get("deployments").and_then(Value::as_array) {
         for (idx, dep) in deps.iter().enumerate() {
             if let Some(oid) = dep.get("offering_id").and_then(Value::as_str) {
@@ -105,6 +205,11 @@ pub fn reconcile_catalog_identities(
                     .entry(oid.to_owned())
                     .or_default()
                     .push(idx);
+                if let Some(wire) = dep.get("wire_model_id").and_then(Value::as_str) {
+                    wire_by_offering
+                        .entry(oid.to_owned())
+                        .or_insert_with(|| wire.to_owned());
+                }
             }
         }
     }
@@ -124,8 +229,15 @@ pub fn reconcile_catalog_identities(
             if access_id.is_some_and(|aid| aid != off_access) {
                 continue;
             }
+            let oid = py_text_or_empty(off_obj.get("offering_id"));
+            let prov_id = access_provider_map.get(&off_access).map(String::as_str);
             let pending_id = off_obj.get("pending_model_id").and_then(Value::as_str);
-            let matches = catalog_matches(&by_name, pending_id);
+            let mut matches = index.resolve(pending_id, prov_id);
+            if matches.is_empty() {
+                if let Some(wire) = wire_by_offering.get(&oid) {
+                    matches = index.resolve(Some(wire.as_str()), prov_id);
+                }
+            }
             if matches.len() != 1 {
                 continue;
             }
@@ -138,6 +250,12 @@ pub fn reconcile_catalog_identities(
             );
             off_obj.insert("identity_state".into(), Value::String("confirmed".into()));
             off_obj.shift_remove("pending_model_id");
+            if model.get("registration_state").and_then(Value::as_str) == Some("ready") {
+                off_obj.insert(
+                    "metadata_provenance".into(),
+                    Value::String("official_catalog".into()),
+                );
+            }
             apply_inherited_model_fields_val(off_obj, Some(model))?;
 
             let mut allowed_caps: BTreeSet<String> = model
@@ -152,7 +270,7 @@ pub fn reconcile_catalog_identities(
             for &tag in MANAGED_TIER_TAGS {
                 allowed_caps.insert(tag.to_owned());
             }
-            let off_caps: BTreeSet<String> = off_obj
+            let mut off_caps: BTreeSet<String> = off_obj
                 .get("capabilities")
                 .and_then(Value::as_array)
                 .map(|a| {
@@ -162,6 +280,19 @@ pub fn reconcile_catalog_identities(
                         .collect()
                 })
                 .unwrap_or_default();
+            // If the pending offering carried only the placeholder `["text"]` (or empty)
+            // while the confirmed official Model declares richer capabilities, inherit them.
+            if off_caps.is_empty() || (off_caps.len() == 1 && off_caps.contains("text")) {
+                if let Some(model_caps) = model.get("capabilities").and_then(Value::as_array) {
+                    let official_set: BTreeSet<String> = model_caps
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    if !official_set.is_empty() {
+                        off_caps = official_set;
+                    }
+                }
+            }
             off_obj.insert(
                 "capabilities".into(),
                 Value::Array(off_caps.into_iter().map(Value::String).collect()),
@@ -175,12 +306,13 @@ pub fn reconcile_catalog_identities(
                 .get("context_window")
                 .and_then(as_exact_i64)
                 .unwrap_or(off_ctx);
-            off_obj.insert(
-                "context_window".into(),
-                Value::Number(off_ctx.min(mod_ctx).into()),
-            );
+            let resolved_ctx = if off_ctx <= 0 || off_ctx == UNKNOWN_CONTEXT_ADMISSION_BUDGET {
+                mod_ctx
+            } else {
+                off_ctx.min(mod_ctx)
+            };
+            off_obj.insert("context_window".into(), Value::Number(resolved_ctx.into()));
 
-            let oid = py_text_or_empty(off_obj.get("offering_id"));
             if let Some(didxs) = deps_by_offering_idx.get(&oid) {
                 dep_indices_to_confirm.extend(didxs.iter().copied());
             }
@@ -790,5 +922,138 @@ mod tests {
         .unwrap_err();
         assert_eq!(bad.field, "models");
         assert_eq!(bad.message, "invalid catalog identity");
+    }
+
+    #[test]
+    fn reconcile_resolves_prefixed_free_effort_and_case_variants_without_collapsing_dated_snapshots(
+    ) {
+        let mut doc = json!({
+            "models": [
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-6.3-astra",
+                    "capabilities": ["text", "vision", "audio_chat", "video", "thinking"],
+                    "context_window": 1_050_000,
+                },
+                {
+                    "creator_id": "openai",
+                    "model_id": "gpt-5.4",
+                    "capabilities": ["text", "vision", "thinking"],
+                    "context_window": 1_050_000,
+                },
+                {
+                    "creator_id": "google",
+                    "model_id": "gemini-4-neon",
+                    "capabilities": ["text", "vision", "thinking"],
+                    "context_window": 1_048_576,
+                },
+                {
+                    "creator_id": "minimax",
+                    "model_id": "MiniMax-M4",
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1_000_000,
+                },
+                {
+                    "creator_id": "zhipu",
+                    "model_id": "glm-5.4",
+                    "capabilities": ["text", "thinking"],
+                    "context_window": 1_000_000,
+                },
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off-astra-prefixed",
+                    "provider_id": "openrouter",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "openai/gpt-6.3-astra",
+                    "wire_model_id": "openai/gpt-6.3-astra",
+                    "capabilities": ["text"],
+                    "context_window": 32_768,
+                    "enabled": false,
+                },
+                {
+                    "offering_id": "off-gemini-models-prefix",
+                    "provider_id": "antigravity",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "models/gemini-4-neon-high",
+                    "wire_model_id": "models/gemini-4-neon-high",
+                    "capabilities": ["text"],
+                    "context_window": 32_768,
+                    "enabled": true,
+                },
+                {
+                    "offering_id": "off-minimax-free-case",
+                    "provider_id": "opencode",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "opencode/minimax-m4-free",
+                    "wire_model_id": "opencode/minimax-m4-free",
+                    "capabilities": ["text"],
+                    "context_window": 32_768,
+                    "enabled": true,
+                },
+                {
+                    "offering_id": "off-zhipu-zai-org",
+                    "provider_id": "gateway",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "zai-org/GLM-5.4:free",
+                    "wire_model_id": "zai-org/GLM-5.4:free",
+                    "capabilities": ["text"],
+                    "context_window": 32_768,
+                    "enabled": true,
+                },
+                {
+                    "offering_id": "off-dated-snapshot",
+                    "provider_id": "openai",
+                    "identity_state": "pending_identity",
+                    "pending_model_id": "gpt-5.4-2026-03-05",
+                    "wire_model_id": "gpt-5.4-2026-03-05",
+                    "capabilities": ["text"],
+                    "context_window": 1_050_000,
+                    "enabled": true,
+                },
+            ],
+            "deployments": [],
+            "credentials": [],
+        });
+
+        reconcile_catalog_identities(&mut doc, None).unwrap();
+
+        // 1. Prefixed openai/gpt-6.3-astra confirms, upgrades 32k placeholder ctx & caps, keeps enabled=false!
+        assert_eq!(doc["offerings"][0]["identity_state"], "confirmed");
+        assert_eq!(
+            doc["offerings"][0]["model"],
+            json!({"creator_id": "openai", "model_id": "gpt-6.3-astra"})
+        );
+        assert_eq!(doc["offerings"][0]["context_window"], 1_050_000);
+        assert_eq!(doc["offerings"][0]["enabled"], false);
+        assert_eq!(
+            doc["offerings"][0]["capabilities"],
+            json!(["audio_chat", "text", "thinking", "video", "vision"])
+        );
+
+        // 2. models/gemini-4-neon-high confirms via models/ + effort suffix.
+        assert_eq!(doc["offerings"][1]["identity_state"], "confirmed");
+        assert_eq!(
+            doc["offerings"][1]["model"],
+            json!({"creator_id": "google", "model_id": "gemini-4-neon"})
+        );
+        assert_eq!(doc["offerings"][1]["context_window"], 1_048_576);
+
+        // 3. opencode/minimax-m4-free confirms via namespace + -free + case-insensitive lookup.
+        assert_eq!(doc["offerings"][2]["identity_state"], "confirmed");
+        assert_eq!(
+            doc["offerings"][2]["model"],
+            json!({"creator_id": "minimax", "model_id": "MiniMax-M4"})
+        );
+
+        // 4. zai-org/GLM-5.4:free confirms via namespace + :free + case-insensitive lookup.
+        assert_eq!(doc["offerings"][3]["identity_state"], "confirmed");
+        assert_eq!(
+            doc["offerings"][3]["model"],
+            json!({"creator_id": "zhipu", "model_id": "glm-5.4"})
+        );
+
+        // 5. Dated official snapshot MUST NOT collapse into rolling gpt-5.4 (MODEL_REGISTRATION.md rule).
+        assert_eq!(doc["offerings"][4]["identity_state"], "pending_identity");
     }
 }

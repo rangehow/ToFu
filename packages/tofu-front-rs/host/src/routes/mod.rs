@@ -74,6 +74,7 @@ mod media_document_upload;
 pub mod memory;
 pub mod meta;
 pub mod mobile;
+pub mod model_catalog_sync;
 pub mod model_intelligence;
 pub mod model_routing;
 pub mod motion;

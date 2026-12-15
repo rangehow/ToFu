@@ -329,6 +329,70 @@ fn build_official_pricing(row: Option<&Value>) -> Option<Value> {
     Some(Value::Object(pricing))
 }
 
+fn lookup_pricing_row_case_insensitive<'a>(
+    rows: &'a Map<String, Value>,
+    model_id: &str,
+) -> Option<&'a Value> {
+    if let Some(exact) = rows.get(model_id) {
+        return Some(exact);
+    }
+    let lower = model_id.to_ascii_lowercase();
+    for (k, v) in rows {
+        if k.to_ascii_lowercase() == lower {
+            return Some(v);
+        }
+    }
+    // Fold ISO `-YYYY-MM-DD`, `-YYYYMMDD`, or `-MMDD` dated snapshot suffix for pricing lookup.
+    let bytes = model_id.as_bytes();
+    let folded = if bytes.len() > 11
+        && bytes[bytes.len() - 11] == b'-'
+        && bytes[bytes.len() - 6] == b'-'
+        && bytes[bytes.len() - 3] == b'-'
+        && bytes[bytes.len() - 10..bytes.len() - 6]
+            .iter()
+            .all(u8::is_ascii_digit)
+        && bytes[bytes.len() - 5..bytes.len() - 3]
+            .iter()
+            .all(u8::is_ascii_digit)
+        && bytes[bytes.len() - 2..].iter().all(u8::is_ascii_digit)
+    {
+        &model_id[..bytes.len() - 11]
+    } else if let Some((prefix, suffix)) = model_id.rsplit_once('-') {
+        if (suffix.len() == 4 || suffix.len() == 8) && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            prefix
+        } else {
+            model_id
+        }
+    } else {
+        model_id
+    };
+    if folded != model_id {
+        if let Some(exact) = rows.get(folded) {
+            return Some(exact);
+        }
+        let lower_folded = folded.to_ascii_lowercase();
+        for (k, v) in rows {
+            if k.to_ascii_lowercase() == lower_folded {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn pricing_ids_contains_case_insensitive(
+    pricing_model_ids: &BTreeSet<String>,
+    model_id: &str,
+) -> bool {
+    if pricing_model_ids.contains(model_id) {
+        return true;
+    }
+    let lower = model_id.to_ascii_lowercase();
+    pricing_model_ids
+        .iter()
+        .any(|id| id.to_ascii_lowercase() == lower)
+}
+
 /// Apply read-boundary projections to an already-normalized document.
 pub fn project_normalized_document(
     mut projected: Value,
@@ -339,8 +403,10 @@ pub fn project_normalized_document(
     let Some(doc) = projected.as_object_mut() else {
         return projected;
     };
+    let overlay = crate::catalog_overlay::active_catalog_overlay();
     doc.remove("subscription_accounts");
     doc.remove("subscription_tiers");
+    let mut ready_model_keys: BTreeSet<(String, String)> = BTreeSet::new();
     if let Some(models) = doc.get_mut("models").and_then(Value::as_array_mut) {
         for model in models.iter_mut() {
             let Some(mobj) = model.as_object_mut() else {
@@ -355,21 +421,47 @@ pub fn project_normalized_document(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let date = reg_date.or_else(|| {
-                release_dates
-                    .get(&model_id)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
+            let date = reg_date
+                .or_else(|| {
+                    release_dates
+                        .get(&model_id)
+                        .or_else(|| release_dates.get(&model_id.to_ascii_lowercase()))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    overlay.as_ref().and_then(|ov| {
+                        ov.release_dates
+                            .get(&model_id)
+                            .or_else(|| ov.release_dates.get(&model_id.to_ascii_lowercase()))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                });
             if let Some(d) = date {
                 mobj.insert("release_date".into(), Value::String(d));
             }
             if !positive_list_pricing(mobj.get("list_pricing")) {
-                if let Some(official) = build_official_pricing(official_pricing_rows.get(&model_id))
-                {
+                if let Some(official) = build_official_pricing(lookup_pricing_row_case_insensitive(
+                    official_pricing_rows,
+                    &model_id,
+                )) {
                     mobj.insert("official_pricing".into(), official);
                 }
+            }
+            let is_ready = model_registration_ready(&Value::Object(mobj.clone()));
+            if is_ready {
+                ready_model_keys.insert((creator_id.clone(), model_id.clone()));
+            }
+            if !mobj.contains_key("metadata_provenance") {
+                let prov = if is_ready {
+                    "official_catalog"
+                } else {
+                    "unverified"
+                };
+                mobj.insert("metadata_provenance".into(), Value::String(prov.to_owned()));
             }
             let caps = caps_set(mobj.get("capabilities"));
             if !is_media_kind(model_kind_for_caps(&caps)) {
@@ -393,6 +485,55 @@ pub fn project_normalized_document(
                     mobj.insert("official_media_profile".into(), mp.clone());
                 }
             }
+        }
+    }
+    // Stamp honest read-only provenance on offerings that did not explicitly persist one.
+    if let Some(offerings) = doc.get_mut("offerings").and_then(Value::as_array_mut) {
+        for offering in offerings.iter_mut() {
+            let Some(oobj) = offering.as_object_mut() else {
+                continue;
+            };
+            if oobj.contains_key("metadata_provenance") {
+                continue;
+            }
+            let bound_ready = oobj.get("identity_state").and_then(Value::as_str)
+                == Some("confirmed")
+                && oobj
+                    .get("model")
+                    .and_then(as_plain_object)
+                    .is_some_and(|m| {
+                        ready_model_keys.contains(&(
+                            py_text_or_empty(m.get("creator_id")),
+                            py_text_or_empty(m.get("model_id")),
+                        ))
+                    });
+            let prov = if bound_ready {
+                "official_catalog"
+            } else {
+                let has_real_ctx = oobj
+                    .get("context_window")
+                    .and_then(crate::json_util::as_exact_i64)
+                    .is_some_and(|c| {
+                        c > 0 && c != crate::offering::UNKNOWN_CONTEXT_ADMISSION_BUDGET
+                    });
+                let has_pricing = oobj.get("actual_pricing").is_some_and(|v| !v.is_null());
+                let has_max_out = oobj
+                    .get("max_output_tokens")
+                    .and_then(crate::json_util::as_exact_i64)
+                    .is_some_and(|v| v > 0);
+                let has_reasoning = oobj
+                    .get("inference_profile")
+                    .and_then(as_plain_object)
+                    .and_then(|ip| ip.get("reasoning"))
+                    .and_then(as_plain_object)
+                    .is_some_and(|r| !r.is_empty());
+                if has_real_ctx || has_pricing || has_max_out || has_reasoning {
+                    "upstream_reported"
+                } else {
+                    "unverified"
+                }
+            };
+            oobj.insert("metadata_provenance".into(), Value::String(prov.to_owned()));
         }
     }
     projected
@@ -431,7 +572,7 @@ pub fn registration_missing_fields(
     let creator_id = py_text_or_empty(mobj.get("creator_id"));
     let model_id = py_text_or_empty(mobj.get("model_id"));
     let exact_knowledge = defaults.resolve(&creator_id, &model_id).is_some()
-        || pricing_model_ids.contains(&model_id)
+        || pricing_ids_contains_case_insensitive(pricing_model_ids, &model_id)
         || media_facts.contains_key(&(creator_id.clone(), model_id.clone()));
 
     if !py_truthy(mobj.get("release_date"))
@@ -455,7 +596,10 @@ pub fn registration_missing_fields(
         && py_truthy(media_price)
         && media_pricing_unit_issues(media_price, &caps).is_empty();
 
-    if !valid_price(price) && !pricing_model_ids.contains(&model_id) && !media_priced {
+    if !valid_price(price)
+        && !pricing_ids_contains_case_insensitive(pricing_model_ids, &model_id)
+        && !media_priced
+    {
         if media_units.is_empty() {
             missing.push("list_pricing.input/output/currency/unit".to_owned());
         } else {

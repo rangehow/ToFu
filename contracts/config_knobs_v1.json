@@ -907,6 +907,16 @@
       "owner": "packages/tofu-front-rs/host/src/routes/mobile.rs",
       "status": "documented"
     },
+    "TOFU_MODEL_CATALOG_PUBLIC_KEYS": {
+      "description": "Comma-separated Ed25519 public keys (64-hex or base64url) added to the built-in trust root (`contracts/release_signing_public_v1.json`) for signed cloud model catalog bundles (`tofu.model-catalog-bundle/v1`).",
+      "owner": "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
+      "status": "documented"
+    },
+    "TOFU_MODEL_CATALOG_URL": {
+      "description": "Explicit signed `model-catalog-bundle.json` feed URL (`https://`, `http://`, or `file://`) fetched with conditional ETag/If-None-Match for zero-restart model catalog hot-updates.",
+      "owner": "packages/tofu-front-rs/host/src/routes/model_catalog_sync.rs",
+      "status": "documented"
+    },
     "TOFU_MODEL_REPLAY_CACHE_MAX_MIB": {
       "description": "Cataloged process resource budget (MiB); personal and distributed launch defaults are owned by contracts/resource_policy_v1.json. Explicit overrides, probe fallback and finite consumer bounds resolve through runtime_guards.resolve_resource_budget. Changes require process restart.",
       "owner": "packages/tofu-manager/src/resource_policy.rs",

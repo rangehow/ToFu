@@ -30,7 +30,7 @@ make test-contracts
 ## Module ownership
 
 Every public module is named here; extraction is demand-driven:
-`artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`,
+`artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`,
 `experiments`, `git_checkpoint`, `json_store`, `key_stats`, `llm_sanitize`,
 `mcp_settings`, `network_auth`, `pricing`, `provider_endpoint`,
 `pycompat`, `runtime_layout`, `self_update`, `server_config`, `turn_contracts`,

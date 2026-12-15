@@ -94,6 +94,9 @@ pub(super) fn insert_document(
         }
     }
 
+    let mut hybrid_docs = Vec::with_capacity(document.chunks.len());
+    let created_at_ms = (document.updated_at.max(0.0) * 1000.0) as u64;
+    let doc_scoped = is_scoped(&document.scope);
     for (ordinal, chunk) in document.chunks.iter().enumerate() {
         let record = ChunkRecord {
             ordinal: ordinal as u64,
@@ -102,8 +105,27 @@ pub(super) fn insert_document(
             content: chunk.content.clone(),
             search_text: chunk.search_text.clone(),
             terms: chunk.terms.clone(),
+            embedding: chunk.embedding.clone(),
         };
         write_chunk_record(database, transaction, &document.id, &record, now_unix_ms)?;
+        let hybrid_text = format!(
+            "{}\n{}\n{}\n{}",
+            document.name, chunk.section, chunk.content, chunk.search_text
+        );
+        if !hybrid_text.trim().is_empty() {
+            hybrid_docs.push(tofu_harness_index::HybridDoc {
+                id: crate::hybrid_index::knowledge_chunk_doc_id(&document.id, ordinal as u64),
+                text: hybrid_text,
+                embedding: chunk.embedding.clone(),
+                namespace: document.scope.clone(),
+                metadata: serde_json::json!({
+                    "document_id": document.id,
+                    "ordinal": ordinal as u64,
+                    "scoped": doc_scoped,
+                }),
+                created_at_ms,
+            });
+        }
         for (reference_ordinal, reference) in chunk.refs.iter().enumerate() {
             let mut value = Vec::with_capacity(reference.id.len() + reference.relation.len() + 2);
             push_text(&mut value, &reference.id)?;
@@ -147,6 +169,13 @@ pub(super) fn insert_document(
             )?;
         }
     }
+
+    crate::hybrid_index::sync_knowledge_chunks_upsert(
+        database,
+        transaction,
+        transaction.owner_user_id(),
+        &hybrid_docs,
+    )?;
 
     digest_index_insert(
         database,
@@ -211,8 +240,10 @@ pub(super) fn cascade_delete_document(
         &chunk_prefix,
         MAX_KNOWLEDGE_CHUNKS_PER_DOCUMENT,
     )?;
+    let mut deleted_ordinals = Vec::with_capacity(chunk_rows.len());
     for (chunk_key, _) in chunk_rows {
         let (chunk_document_id, chunk_ordinal) = parse_chunk_key(chunk_key.key_bytes())?;
+        deleted_ordinals.push(chunk_ordinal);
         let Some(raw) = versioned_document::get_value_with_blob_owner_bounded(
             database,
             transaction,
@@ -248,6 +279,13 @@ pub(super) fn cascade_delete_document(
             None,
         )?;
     }
+    crate::hybrid_index::sync_knowledge_chunks_delete(
+        database,
+        transaction,
+        transaction.owner_user_id(),
+        &document.id,
+        &deleted_ordinals,
+    )?;
     // Forward links for the whole document.
     let link_rows = scan_prefix(
         database,

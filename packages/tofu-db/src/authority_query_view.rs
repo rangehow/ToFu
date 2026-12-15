@@ -185,6 +185,17 @@ impl PublishedQueryView {
         let result = self.entities.try_build_latest()?;
         Some(result.and_then(|entities| options.build(entities).into_rehearsal_replica(encoder)))
     }
+    /// Lock-free preparation replica over the newest published snapshot for
+    /// parallel-safe commands (`turn.event.record`, etc.), eliminating the
+    /// first global authority mutex acquisition per parallel command. Falls
+    /// back to `None` whenever options are contended, read-only, or the
+    /// published view is unhealthy/unavailable.
+    pub(crate) fn try_build_preparation(&self) -> Option<io::Result<AuthorityDatabase>> {
+        let options = self.options.try_read().ok()?;
+        let encoder = options.blob_encoder.clone()?;
+        let result = self.entities.try_build_latest()?;
+        Some(result.and_then(|entities| options.build(entities).into_preparation_replica(encoder)))
+    }
     pub(crate) fn observer(&self) -> PublishedQueryObserver {
         PublishedQueryObserver {
             entities: Arc::clone(&self.entities),

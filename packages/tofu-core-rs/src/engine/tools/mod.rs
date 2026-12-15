@@ -2689,7 +2689,12 @@ impl ProductionToolPort {
                     )
                 }),
                 "knowledge_search" | "search_knowledge" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_search_knowledge(ctx, args, cancel)
+                    storage_tools::tool_search_knowledge_with_roots(
+                        ctx,
+                        self.data_root.as_deref(),
+                        args,
+                        cancel,
+                    )
                 }),
                 "knowledge_get" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_knowledge_get(ctx, args, cancel)

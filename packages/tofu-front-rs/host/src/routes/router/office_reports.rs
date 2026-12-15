@@ -20,12 +20,20 @@ struct Baseline {
     stream: String,
     sequence: u64,
     projection: OfficeProjection,
+    /// Owner invalidation sequence captured BEFORE the `read_office_facts`
+    /// that produced `projection`. `Some(seq)` means this baseline is clean as
+    /// long as the commit watch stays live and the owner's invalidation counter
+    /// has not advanced past `seq`.
+    clean_seq: Option<u64>,
 }
 
 #[derive(Default)]
 struct Feed {
     owners: BTreeMap<i64, Arc<AsyncMutex<Option<Baseline>>>>,
     pending: BTreeSet<i64>,
+    /// Monotonic exact invalidation counter per owner (bumped on every
+    /// commit-watch scope notice and every Office-affecting native command).
+    owner_seq: BTreeMap<i64, u64>,
     /// Conversations observed in `scopes` for an owner whose latest
     /// `read_office_facts` proved they are NOT bound coordinator conversations.
     /// Avoids full-owner Office fan-out storms during unrelated chat streaming,
@@ -66,12 +74,39 @@ impl OfficeReports {
             .is_some_and(|hub| hub.has_subscriber(CHANNEL, TASK, &owner.to_string()))
     }
 
+    pub(in crate::routes) fn invalidate(&self, owner: Option<i64>) {
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        match owner {
+            Some(owner) => {
+                let seq = feed.owner_seq.entry(owner).or_insert(0);
+                *seq = seq.saturating_add(1);
+                feed.non_coordinator_convs.remove(&owner);
+            }
+            None => {
+                feed.non_coordinator_convs.clear();
+                let owners: Vec<i64> = feed.owners.keys().copied().collect();
+                for owner in owners {
+                    let seq = feed.owner_seq.entry(owner).or_insert(0);
+                    *seq = seq.saturating_add(1);
+                }
+            }
+        }
+    }
+
     fn schedule(&self, routes: &Arc<NativeRoutes>, scopes: Option<&[(i64, String)]>) {
         let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         match scopes {
             Some(scopes) => {
                 for (owner, conv_id) in scopes {
-                    if !feed.owners.contains_key(owner) || !Self::subscribed(routes, *owner) {
+                    if !feed.owners.contains_key(owner) {
+                        continue;
+                    }
+                    // Always bump the owner's snapshot invalidation sequence so
+                    // `snapshot()` never serves stale busy/report/board facts
+                    // after any committed conversation/turn change.
+                    let seq = feed.owner_seq.entry(*owner).or_insert(0);
+                    *seq = seq.saturating_add(1);
+                    if !Self::subscribed(routes, *owner) {
                         continue;
                     }
                     if !conv_id.is_empty()
@@ -97,6 +132,8 @@ impl OfficeReports {
                 feed.non_coordinator_convs.clear();
                 let owners: Vec<i64> = feed.owners.keys().copied().collect();
                 for owner in owners {
+                    let seq = feed.owner_seq.entry(owner).or_insert(0);
+                    *seq = seq.saturating_add(1);
                     if Self::subscribed(routes, owner) {
                         feed.pending.insert(owner);
                     }
@@ -111,7 +148,7 @@ impl OfficeReports {
         let routes = routes.clone();
         crate::spawn_task(async move {
             loop {
-                let (owner, entry, triggered_convs) = {
+                let (owner, entry, triggered_convs, captured_seq) = {
                     let mut feed = routes
                         .office_reports
                         .feed
@@ -125,13 +162,20 @@ impl OfficeReports {
                     let Some(entry) = feed.owners.get(&owner).cloned() else {
                         continue;
                     };
-                    (owner, entry, triggered_convs)
+                    let seq = feed.owner_seq.get(&owner).copied().unwrap_or(0);
+                    (owner, entry, triggered_convs, seq)
                 };
                 let mut baseline = entry.lock().await;
                 if let Some(baseline) = baseline
                     .as_mut()
                     .filter(|_| Self::subscribed(&routes, owner))
                 {
+                    let watch_live = routes
+                        .office_reports
+                        .watch
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|sse| sse.is_watch_connected());
                     if let Ok(projection) = read_office_facts(&routes, owner).await {
                         {
                             let mut feed = routes
@@ -151,6 +195,7 @@ impl OfficeReports {
                         }
                         if Self::subscribed(&routes, owner) {
                             baseline.commit(&routes, owner, projection);
+                            baseline.clean_seq = watch_live.then_some(captured_seq);
                         }
                     }
                 }
@@ -172,34 +217,56 @@ impl OfficeReports {
             .or_default()
             .clone();
         let mut baseline = entry.lock().await;
-        if let Some(sse) = self.watch.get().and_then(Weak::upgrade) {
+        let sse_opt = self.watch.get().and_then(Weak::upgrade);
+        if let Some(sse) = &sse_opt {
             sse.ensure_watch_started();
         }
-        let projection = read_office_facts(routes, owner).await?;
-        {
-            let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ignored) = feed.non_coordinator_convs.get_mut(&owner) {
-                for conv_id in &projection.coordinator_convs {
-                    ignored.remove(conv_id);
+        let watch_live = sse_opt.is_some_and(|sse| sse.is_watch_connected());
+        let (observed_seq, is_pending) = {
+            let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                feed.owner_seq.get(&owner).copied().unwrap_or(0),
+                feed.pending.contains(&owner),
+            )
+        };
+        // Fast path: reuse an already-built clean Baseline when the live commit
+        // watch is connected and no invalidation has arrived since it was built.
+        // Eliminates the redundant post-lock full scan on concurrent/push-warm reads.
+        let can_reuse = watch_live
+            && !is_pending
+            && baseline
+                .as_ref()
+                .is_some_and(|b| b.clean_seq == Some(observed_seq));
+        if !can_reuse {
+            let projection = read_office_facts(routes, owner).await?;
+            {
+                let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ignored) = feed.non_coordinator_convs.get_mut(&owner) {
+                    for conv_id in &projection.coordinator_convs {
+                        ignored.remove(conv_id);
+                    }
                 }
             }
-        }
-        if let Some(baseline) = baseline.as_mut() {
-            baseline.commit(routes, owner, projection);
-        } else {
-            *baseline = Some(Baseline {
-                stream: super::random_hex(16).map_err(|_| {
-                    super::RouteStorageError::new(
-                        "internal_error",
-                        "Cannot create an Office stream identifier",
-                        false,
-                        None,
-                        None,
-                    )
-                })?,
-                sequence: 0,
-                projection,
-            });
+            let clean_seq = watch_live.then_some(observed_seq);
+            if let Some(baseline) = baseline.as_mut() {
+                baseline.commit(routes, owner, projection);
+                baseline.clean_seq = clean_seq;
+            } else {
+                *baseline = Some(Baseline {
+                    stream: super::random_hex(16).map_err(|_| {
+                        super::RouteStorageError::new(
+                            "internal_error",
+                            "Cannot create an Office stream identifier",
+                            false,
+                            None,
+                            None,
+                        )
+                    })?,
+                    sequence: 0,
+                    projection,
+                    clean_seq,
+                });
+            }
         }
         let baseline = baseline.as_ref().expect("initialized Office baseline");
         let p = &baseline.projection;

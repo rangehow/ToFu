@@ -338,6 +338,15 @@ pub(super) fn execute_step<F: Fn() -> bool>(
             }
             ctx.slots[*slot] = Some(Some(delete_result));
         }
+        TransactionIrStep::HybridIndexSearch { request, slot } => {
+            let response = crate::hybrid_index::execute_search_rpc(
+                ctx.database,
+                ctx.transaction,
+                ctx.transaction.owner_user_id(),
+                request,
+            )?;
+            ctx.slots[*slot] = Some(Some(response));
+        }
         TransactionIrStep::StreamAppend {
             key,
             expected_next_sequence,

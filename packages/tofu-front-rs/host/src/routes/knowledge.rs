@@ -1218,12 +1218,24 @@ fn score_candidate(
     };
     let bm25_raw = row.get("bm25_score").and_then(Value::as_f64).unwrap_or(0.0);
     let bm25 = (-bm25_raw).max(0.0);
+    let vector_score = row
+        .get("vector_score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let rrf_score = row
+        .get("rrf_score")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
     let evidence_score = (bm25 * 1_000_000.0).ln_1p()
         + coverage * 4.0
         + phrase * 4.0
         + meta_hits * 0.9
         + sem_coverage * 1.8
-        + sem_meta_hits * 0.25;
+        + sem_meta_hits * 0.25
+        + vector_score * 5.0
+        + (rrf_score * 60.0);
     let has_assets = row
         .get("assets")
         .and_then(Value::as_array)
@@ -1368,13 +1380,21 @@ async fn handle_search(
         }
     }
 
+    let query_embedding =
+        crate::routes::memory::fetch_front_embedding_if_configured(&routes.data_dir(), &query)
+            .await;
+
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert("query".to_owned(), Value::String(query.clone()));
     payload.insert(
         "tokens".to_owned(),
         Value::Array(candidate_tokens.into_iter().map(Value::String).collect()),
     );
     payload.insert("limit".to_owned(), Value::from(KNOWLEDGE_CANDIDATE_LIMIT));
+    if let Some(emb) = query_embedding {
+        payload.insert("embedding".to_owned(), json!(emb));
+    }
 
     let raw = match routes.query("knowledge.search.candidates", payload).await {
         Ok(val) => val,

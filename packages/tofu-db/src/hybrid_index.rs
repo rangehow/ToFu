@@ -8,6 +8,7 @@
 //! cleanly if a transaction aborts.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -15,7 +16,7 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 use tofu_harness_index::{
     HybridDoc, HybridHit, HybridIndex, HybridQuery, HybridReadCache, IndexError, IndexScope,
-    KvEntry, KvRead, KvScanVisitor, KvWrite,
+    KvEntry, KvRead, KvScanVisitor, KvWrite, MemKv, TemporalBoost, DEFAULT_RRF_K,
 };
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
@@ -26,6 +27,9 @@ pub const HARNESS_INDEX_NAMESPACE: &str = "harness_index_v1";
 
 /// Logical versioned-document namespace for owner memories indexed atomically on write.
 pub const OWNER_MEMORY_NAMESPACE: &str = "owner_memory_v1";
+
+/// Logical hybrid-index namespace for knowledge document chunks indexed atomically on write.
+pub const KNOWLEDGE_CHUNKS_NAMESPACE: &str = "knowledge_chunks_v1";
 
 const SCAN_PAGE_SIZE: usize = crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS;
 
@@ -353,19 +357,38 @@ pub fn search_documents(
     )
 }
 
+fn strip_owner_prefix(owner_user_id: u64, logical_key: &str) -> &str {
+    let prefix = format!("{owner_user_id}:");
+    logical_key
+        .strip_prefix(&prefix)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(logical_key)
+}
+
+fn memory_record_is_inactive(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    if matches!(
+        obj.get("status").and_then(Value::as_str),
+        Some("superseded" | "disproved" | "archived" | "deleted" | "inactive")
+    ) {
+        return true;
+    }
+    obj.get("invalidated_at_ms")
+        .and_then(Value::as_u64)
+        .is_some()
+}
+
 fn extract_owner_memory_doc(
+    owner_user_id: u64,
     logical_key: &str,
     value_json: &[u8],
     updated_at_ms: u64,
 ) -> Option<Option<HybridDoc>> {
     let parsed: Value = serde_json::from_slice(value_json).ok()?;
     let obj = parsed.as_object()?;
-    if obj.get("status").and_then(Value::as_str) == Some("superseded")
-        || obj
-            .get("invalidated_at_ms")
-            .and_then(Value::as_u64)
-            .is_some()
-    {
+    if memory_record_is_inactive(obj) {
         return Some(None);
     }
     let mut parts: Vec<String> = Vec::new();
@@ -421,11 +444,12 @@ fn extract_owner_memory_doc(
         .and_then(Value::as_u64)
         .or_else(|| obj.get("created_at_ms").and_then(Value::as_u64))
         .unwrap_or(updated_at_ms);
+    let stripped_key = strip_owner_prefix(owner_user_id, logical_key);
     let doc_id = obj
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(logical_key)
+        .unwrap_or(stripped_key)
         .to_owned();
     let metadata = json!({
         "key": logical_key,
@@ -453,7 +477,9 @@ pub(crate) fn sync_owner_memory_put(
     value_json: &[u8],
     updated_at_ms: u64,
 ) -> io::Result<()> {
-    let Some(doc_opt) = extract_owner_memory_doc(logical_key, value_json, updated_at_ms) else {
+    let Some(doc_opt) =
+        extract_owner_memory_doc(owner_user_id, logical_key, value_json, updated_at_ms)
+    else {
         return Ok(());
     };
     match doc_opt {
@@ -473,8 +499,24 @@ pub(crate) fn sync_owner_memory_put(
             }
         }
         None => {
-            let _ = delete_document(db, tx, owner_user_id, OWNER_MEMORY_NAMESPACE, logical_key)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let parsed_id = serde_json::from_slice::<Value>(value_json)
+                .ok()
+                .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned));
+            let stripped = strip_owner_prefix(owner_user_id, logical_key);
+            let mut candidates = Vec::with_capacity(3);
+            if let Some(id) = parsed_id.filter(|s| !s.is_empty()) {
+                candidates.push(id);
+            }
+            if !candidates.iter().any(|c| c == stripped) {
+                candidates.push(stripped.to_owned());
+            }
+            if !candidates.iter().any(|c| c == logical_key) {
+                candidates.push(logical_key.to_owned());
+            }
+            for id in candidates {
+                let _ = delete_document(db, tx, owner_user_id, OWNER_MEMORY_NAMESPACE, &id)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+            }
         }
     }
     Ok(())
@@ -488,9 +530,429 @@ pub(crate) fn sync_owner_memory_delete(
     owner_user_id: u64,
     logical_key: &str,
 ) -> io::Result<()> {
-    let _ = delete_document(db, tx, owner_user_id, OWNER_MEMORY_NAMESPACE, logical_key)
+    let stripped = strip_owner_prefix(owner_user_id, logical_key);
+    let _ = delete_document(db, tx, owner_user_id, OWNER_MEMORY_NAMESPACE, stripped)
         .map_err(|e| io::Error::other(e.to_string()))?;
+    if stripped != logical_key {
+        let _ = delete_document(db, tx, owner_user_id, OWNER_MEMORY_NAMESPACE, logical_key)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
     Ok(())
+}
+
+/// Canonical persistent hybrid-index document ID for a knowledge chunk.
+pub(crate) fn knowledge_chunk_doc_id(document_id: &str, ordinal: u64) -> String {
+    format!("{document_id}:{ordinal}")
+}
+
+/// Atomically batch-upserts knowledge chunks into the persistent `knowledge_chunks_v1`
+/// BM25+HNSW index inside the owning knowledge transaction.
+pub(crate) fn sync_knowledge_chunks_upsert(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    docs: &[HybridDoc],
+) -> io::Result<()> {
+    if docs.is_empty() {
+        return Ok(());
+    }
+    match upsert_documents_batch(db, tx, owner_user_id, KNOWLEDGE_CHUNKS_NAMESPACE, docs) {
+        Ok(()) => Ok(()),
+        Err(IndexError::DimensionMismatch { .. } | IndexError::InvalidVector(_)) => {
+            for doc in docs {
+                if let Err(err) = upsert_document(
+                    db,
+                    tx,
+                    owner_user_id,
+                    KNOWLEDGE_CHUNKS_NAMESPACE,
+                    doc.clone(),
+                ) {
+                    match err {
+                        IndexError::DimensionMismatch { .. } | IndexError::InvalidVector(_) => {
+                            let mut bm25_only = doc.clone();
+                            bm25_only.embedding = None;
+                            upsert_document(
+                                db,
+                                tx,
+                                owner_user_id,
+                                KNOWLEDGE_CHUNKS_NAMESPACE,
+                                bm25_only,
+                            )
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        }
+                        IndexError::InvalidArgument(_) => {}
+                        other => return Err(io::Error::other(other.to_string())),
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(IndexError::InvalidArgument(_)) => Ok(()),
+        Err(other) => Err(io::Error::other(other.to_string())),
+    }
+}
+
+/// Atomically removes deleted knowledge chunks from the persistent `knowledge_chunks_v1`
+/// BM25+HNSW index inside the owning knowledge transaction.
+pub(crate) fn sync_knowledge_chunks_delete(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    document_id: &str,
+    ordinals: &[u64],
+) -> io::Result<()> {
+    for &ordinal in ordinals {
+        let doc_id = knowledge_chunk_doc_id(document_id, ordinal);
+        let _ = delete_document(db, tx, owner_user_id, KNOWLEDGE_CHUNKS_NAMESPACE, &doc_id)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Validated request for the `hybrid_index.search` storage.v2 query operation.
+#[derive(Clone, Debug)]
+pub struct HybridSearchRequest {
+    pub namespace: String,
+    pub query: Option<String>,
+    pub embedding: Option<Vec<f32>>,
+    pub scope: Option<String>,
+    pub metadata_eq: BTreeMap<String, Value>,
+    pub limit: usize,
+    pub rrf_k: f32,
+    pub temporal_boost: Option<TemporalBoost>,
+    pub include_records: bool,
+}
+
+impl HybridSearchRequest {
+    pub fn validate(&self) -> io::Result<usize> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if self.namespace.is_empty() || self.namespace.chars().count() > 128 {
+            return Err(invalid("invalid hybrid_index.search namespace"));
+        }
+        if self.limit == 0 || self.limit > crate::generated_tofudb_ir::MAX_ENTITY_RANGE_ROWS {
+            return Err(invalid("invalid hybrid_index.search limit"));
+        }
+        if !self.rrf_k.is_finite() || self.rrf_k <= 0.0 {
+            return Err(invalid("invalid hybrid_index.search rrf_k"));
+        }
+        let mut bytes = self.namespace.len();
+        if let Some(query) = &self.query {
+            if query.chars().count() > 4096 {
+                return Err(invalid("hybrid_index.search query exceeds character bound"));
+            }
+            bytes = bytes.saturating_add(query.len());
+        }
+        if let Some(embedding) = &self.embedding {
+            if embedding.is_empty()
+                || embedding.len() > 8192
+                || !embedding.iter().all(|v| v.is_finite())
+            {
+                return Err(invalid("invalid hybrid_index.search embedding"));
+            }
+            bytes = bytes.saturating_add(embedding.len().saturating_mul(4));
+        }
+        if let Some(scope) = &self.scope {
+            if scope.chars().count() > 256 {
+                return Err(invalid("hybrid_index.search scope exceeds character bound"));
+            }
+            bytes = bytes.saturating_add(scope.len());
+        }
+        if self.metadata_eq.len() > 16 {
+            return Err(invalid("hybrid_index.search metadata_eq exceeds bound"));
+        }
+        for (k, v) in &self.metadata_eq {
+            if k.is_empty() || k.chars().count() > 128 {
+                return Err(invalid("invalid hybrid_index.search metadata key"));
+            }
+            bytes = bytes
+                .saturating_add(k.len())
+                .saturating_add(v.to_string().len());
+        }
+        if let Some(tb) = self.temporal_boost {
+            if !tb.weight.is_finite() || tb.weight < 0.0 {
+                return Err(invalid("invalid hybrid_index.search temporal_boost"));
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+fn fallback_search_unindexed_owner_memories(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    query: &HybridQuery,
+) -> io::Result<(Vec<HybridHit>, bool)> {
+    let tenant_id = tx.tenant_id();
+    let gen_key = EntityKey::new(
+        tenant_id,
+        owner_user_id,
+        HARNESS_INDEX_NAMESPACE,
+        HYBRID_INDEX_GEN_KEY,
+    )?;
+    if db.entity_get(tx, &gen_key)?.is_some() {
+        return Ok((Vec::new(), query.embedding.is_some()));
+    }
+    let composite_prefix =
+        crate::versioned_document::record_composite_key(OWNER_MEMORY_NAMESPACE, "")?;
+    let (mut cursor, end) = EntityKey::prefix_range(
+        tenant_id,
+        owner_user_id,
+        crate::generated_tofudb_ir::RECORD_DOCUMENT_NAMESPACE,
+        &composite_prefix,
+    )?;
+    let mut docs = Vec::new();
+    loop {
+        let rows = db.entity_scan(tx, &cursor, &end, SCAN_PAGE_SIZE)?;
+        if rows.is_empty() {
+            break;
+        }
+        let page_len = rows.len();
+        let last_raw = rows.last().map(|(k, _)| k.key_bytes().to_vec());
+        for (_, stored) in rows {
+            let Ok(logical_key) = crate::versioned_document::stored_document_logical_key(
+                &stored,
+                OWNER_MEMORY_NAMESPACE,
+            ) else {
+                continue;
+            };
+            let updated_at_ms = crate::versioned_document::stored_document_version_and_updated_at(
+                &stored,
+                OWNER_MEMORY_NAMESPACE,
+                &logical_key,
+            )
+            .map(|(_, ts)| ts)
+            .unwrap_or(0);
+            let Ok((_, _, value_bytes)) =
+                crate::versioned_document::materialize_stored_document_value_and_bytes_bounded(
+                    db,
+                    tenant_id,
+                    owner_user_id,
+                    &stored,
+                    OWNER_MEMORY_NAMESPACE,
+                    crate::generated_tofudb_ir::MAX_LEGACY_DOCUMENT_BYTES,
+                )
+            else {
+                continue;
+            };
+            if let Some(Some(doc)) =
+                extract_owner_memory_doc(owner_user_id, &logical_key, &value_bytes, updated_at_ms)
+            {
+                docs.push(doc);
+            }
+        }
+        if page_len < SCAN_PAGE_SIZE {
+            break;
+        }
+        let Some(mut next_raw) = last_raw else {
+            break;
+        };
+        next_raw.push(0);
+        cursor = EntityKey::new(
+            tenant_id,
+            owner_user_id,
+            crate::generated_tofudb_ir::RECORD_DOCUMENT_NAMESPACE,
+            &next_raw,
+        )?;
+    }
+    if docs.is_empty() {
+        return Ok((Vec::new(), query.embedding.is_some()));
+    }
+    let index = owner_hybrid_index(tenant_id, owner_user_id, OWNER_MEMORY_NAMESPACE)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut mem_kv = MemKv::new();
+    for doc in &docs {
+        if let Err(err) = index.upsert(&mut mem_kv, doc.clone()) {
+            if matches!(
+                err,
+                IndexError::DimensionMismatch { .. } | IndexError::InvalidVector(_)
+            ) {
+                let mut bm25_only = doc.clone();
+                bm25_only.embedding = None;
+                let _ = index.upsert(&mut mem_kv, bm25_only);
+            }
+        }
+    }
+    match index.search(&mem_kv, query) {
+        Ok(hits) => Ok((hits, query.embedding.is_some())),
+        Err(IndexError::DimensionMismatch { .. } | IndexError::InvalidVector(_))
+            if query.text.is_some() =>
+        {
+            let mut text_only = query.clone();
+            text_only.embedding = None;
+            let hits = index
+                .search(&mem_kv, &text_only)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            Ok((hits, false))
+        }
+        Err(err) => Err(io::Error::other(err.to_string())),
+    }
+}
+
+/// Executes the `hybrid_index.search` storage.v2 query directly against TofuDB's
+/// transactional `harness_index_v1` BM25+HNSW index (accelerated by `HybridReadCache`).
+pub(crate) fn execute_search_rpc(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    req: &HybridSearchRequest,
+) -> io::Result<Vec<u8>> {
+    let text = req
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let has_text = text.is_some();
+    let has_embedding = req.embedding.as_ref().is_some_and(|e| !e.is_empty());
+    if !has_text && !has_embedding {
+        return serde_json::to_vec(&json!({
+            "mode": "empty",
+            "count": 0,
+            "hits": [],
+        }))
+        .map_err(|e| io::Error::other(e.to_string()));
+    }
+
+    let hybrid_query = HybridQuery {
+        text,
+        embedding: req.embedding.clone(),
+        namespace: req
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        metadata_eq: req.metadata_eq.clone(),
+        limit: req.limit,
+        rrf_k: if req.rrf_k.is_finite() && req.rrf_k > 0.0 {
+            req.rrf_k
+        } else {
+            DEFAULT_RRF_K
+        },
+        temporal_boost: req.temporal_boost,
+    };
+
+    let (mut hits, mut used_vector) =
+        match search_documents(db, tx, owner_user_id, &req.namespace, &hybrid_query) {
+            Ok(hits) => (hits, has_embedding),
+            Err(IndexError::DimensionMismatch { .. } | IndexError::InvalidVector(_))
+                if has_text =>
+            {
+                let mut text_only = hybrid_query.clone();
+                text_only.embedding = None;
+                let hits = search_documents(db, tx, owner_user_id, &req.namespace, &text_only)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                (hits, false)
+            }
+            Err(err) => return Err(io::Error::other(err.to_string())),
+        };
+
+    if hits.is_empty() && req.namespace == OWNER_MEMORY_NAMESPACE {
+        let (fallback_hits, fallback_vec) =
+            fallback_search_unindexed_owner_memories(db, tx, owner_user_id, &hybrid_query)?;
+        hits = fallback_hits;
+        used_vector = fallback_vec;
+    }
+
+    let mode = match (has_text, used_vector) {
+        (true, true) => "hybrid",
+        (false, true) => "vector",
+        (true, false) => "bm25",
+        (false, false) => "empty",
+    };
+
+    let tenant_id = tx.tenant_id();
+    let mut out_hits = Vec::with_capacity(hits.len());
+    for hit in hits {
+        let meta_key = hit
+            .metadata
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut entry = serde_json::Map::new();
+        entry.insert("doc_id".into(), Value::String(hit.doc_id.clone()));
+        entry.insert(
+            "key".into(),
+            Value::String(meta_key.clone().unwrap_or_else(|| hit.doc_id.clone())),
+        );
+        entry.insert("score".into(), json!(hit.score));
+        entry.insert("rrf_score".into(), json!(hit.rrf_score));
+        entry.insert("bm25_score".into(), json!(hit.bm25_score));
+        entry.insert("bm25_rank".into(), json!(hit.bm25_rank));
+        entry.insert("vector_score".into(), json!(hit.vector_score));
+        entry.insert("vector_distance".into(), json!(hit.vector_distance));
+        entry.insert("vector_rank".into(), json!(hit.vector_rank));
+        entry.insert("matched_terms".into(), json!(hit.matched_terms));
+        entry.insert("namespace".into(), Value::String(hit.namespace));
+        entry.insert("metadata".into(), hit.metadata);
+        entry.insert("created_at_ms".into(), json!(hit.created_at_ms));
+
+        if req.include_records {
+            let mut key_candidates = Vec::with_capacity(3);
+            if let Some(k) = meta_key {
+                key_candidates.push(k);
+            }
+            let prefixed = format!("{owner_user_id}:{}", hit.doc_id);
+            if !key_candidates.iter().any(|k| k == &prefixed) {
+                key_candidates.push(prefixed);
+            }
+            if !key_candidates.iter().any(|k| k == &hit.doc_id) {
+                key_candidates.push(hit.doc_id.clone());
+            }
+            let mut hydrated: Option<(String, Value)> = None;
+            for candidate_key in key_candidates {
+                let Ok(entity_key) = crate::versioned_document::record_key(
+                    tenant_id,
+                    owner_user_id,
+                    &req.namespace,
+                    &candidate_key,
+                ) else {
+                    continue;
+                };
+                if let Some(raw_env) = crate::versioned_document::get(
+                    db,
+                    tx,
+                    &entity_key,
+                    &req.namespace,
+                    &candidate_key,
+                )? {
+                    if let Ok(env_val) = serde_json::from_slice::<Value>(&raw_env) {
+                        hydrated = Some((candidate_key, env_val));
+                        break;
+                    }
+                }
+            }
+            let Some((resolved_key, env_val)) = hydrated else {
+                continue;
+            };
+            let record_val = env_val.get("value").cloned().unwrap_or(Value::Null);
+            if req.namespace == OWNER_MEMORY_NAMESPACE
+                && record_val
+                    .as_object()
+                    .is_some_and(memory_record_is_inactive)
+            {
+                continue;
+            }
+            entry.insert("key".into(), Value::String(resolved_key));
+            entry.insert("record".into(), record_val);
+            if let Some(version) = env_val.get("version").cloned() {
+                entry.insert("version".into(), version);
+            }
+            if let Some(updated_at_ms) = env_val.get("updated_at_ms").cloned() {
+                entry.insert("updated_at_ms".into(), updated_at_ms);
+            }
+        }
+        out_hits.push(Value::Object(entry));
+    }
+
+    serde_json::to_vec(&json!({
+        "mode": mode,
+        "count": out_hits.len(),
+        "hits": out_hits,
+    }))
+    .map_err(|e| io::Error::other(e.to_string()))
 }
 
 #[cfg(test)]
@@ -885,6 +1347,251 @@ mod tests {
             cache.misses(),
             2,
             "older snapshot and G1 replica must both hit the cached G1 entry with zero extra loads"
+        );
+    }
+
+    #[test]
+    fn hybrid_index_search_rpc_end_to_end_and_disabled_eviction() {
+        let dir = tempdir().unwrap();
+        let owner = 19u64;
+        let tenant = 7u64;
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+        let put_mem = |db: &mut AuthorityDatabase, key: &str, body: Value| {
+            let mut tx = db.begin(tenant, owner).unwrap();
+            let raw = serde_json::to_vec(&body).unwrap();
+            let ek =
+                crate::versioned_document::record_key(tenant, owner, OWNER_MEMORY_NAMESPACE, key)
+                    .unwrap();
+            crate::versioned_document::put(
+                db,
+                &mut tx,
+                crate::versioned_document::PutRequest {
+                    key: ek,
+                    namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+                    logical_key: key.to_owned(),
+                    value_json: raw.clone(),
+                    expected_version: None,
+                    updated_at_ms: 1_760_000_000_000,
+                },
+            )
+            .unwrap();
+            sync_owner_memory_put(db, &mut tx, owner, key, &raw, 1_760_000_000_000).unwrap();
+            db.commit(tx).unwrap();
+        };
+
+        put_mem(
+            &mut db,
+            "19:mem-vec",
+            json!({
+                "id": "mem-vec",
+                "owner_user_id": owner,
+                "name": "Semantic Architecture Lesson",
+                "body": "Always route outbound requests through OutboundRouteService",
+                "scope": "global",
+                "tags": ["network"],
+                "enabled": true,
+                "status": "active",
+                "embedding": [0.99, 0.01, 0.0, 0.0],
+                "updated_at_ms": 1_760_000_000_000_u64,
+            }),
+        );
+        put_mem(
+            &mut db,
+            "19:mem-other",
+            json!({
+                "id": "mem-other",
+                "owner_user_id": owner,
+                "name": "Unrelated Note",
+                "body": "Frontend CSS spacing guidelines",
+                "scope": "global",
+                "tags": ["ui"],
+                "enabled": true,
+                "status": "active",
+                "embedding": [0.0, 1.0, 0.0, 0.0],
+                "updated_at_ms": 1_760_000_000_000_u64,
+            }),
+        );
+
+        let req = HybridSearchRequest {
+            namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+            query: Some("OutboundRouteService".to_owned()),
+            embedding: Some(vec![0.98, 0.02, 0.0, 0.0]),
+            scope: Some("global".to_owned()),
+            metadata_eq: BTreeMap::new(),
+            limit: 5,
+            rrf_k: DEFAULT_RRF_K,
+            temporal_boost: None,
+            include_records: true,
+        };
+        let mut rtx = db.begin(tenant, owner).unwrap();
+        let bytes = execute_search_rpc(&db, &mut rtx, owner, &req).unwrap();
+        let resp: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(resp["mode"], "hybrid");
+        assert_eq!(resp["hits"][0]["doc_id"], "mem-vec");
+        assert_eq!(resp["hits"][0]["key"], "19:mem-vec");
+        assert_eq!(
+            resp["hits"][0]["record"]["name"],
+            "Semantic Architecture Lesson"
+        );
+        assert!(resp["hits"][0]["vector_score"].as_f64().unwrap() > 0.9);
+
+        // Disabling the memory must evict it atomically.
+        put_mem(
+            &mut db,
+            "19:mem-vec",
+            json!({
+                "id": "mem-vec",
+                "owner_user_id": owner,
+                "name": "Semantic Architecture Lesson",
+                "body": "Always route outbound requests through OutboundRouteService",
+                "scope": "global",
+                "enabled": false,
+                "status": "active",
+                "updated_at_ms": 1_760_000_005_000_u64,
+            }),
+        );
+        let mut rtx2 = db.begin(tenant, owner).unwrap();
+        let bytes2 = execute_search_rpc(&db, &mut rtx2, owner, &req).unwrap();
+        let resp2: Value = serde_json::from_slice(&bytes2).unwrap();
+        let hits2 = resp2["hits"].as_array().unwrap();
+        assert!(
+            hits2.iter().all(|h| h["doc_id"] != "mem-vec"),
+            "disabled memory must be evicted from persistent index: {resp2}"
+        );
+    }
+
+    #[test]
+    #[ignore = "explicit release benchmark: hybrid_index.search vs full record.list + client MemKv rebuild"]
+    fn bench_hybrid_index_search_vs_record_list_500_memories() {
+        let dir = tempdir().unwrap();
+        let owner = 55u64;
+        let tenant = 1u64;
+        let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+        let mut tx = db.begin(tenant, owner).unwrap();
+        let mut docs = Vec::with_capacity(500);
+        for i in 0..500usize {
+            let key = format!("{owner}:mem-{i:04}");
+            let mut emb = vec![0.0_f32; 64];
+            emb[i % 64] = 0.9;
+            emb[(i + 7) % 64] = 0.1;
+            let val = json!({
+                "id": format!("mem-{i:04}"),
+                "owner_user_id": owner,
+                "name": format!("Operational Lesson #{i}"),
+                "description": format!("Performance diagnosis topic {}", i % 25),
+                "body": format!("Detailed troubleshooting procedure for subsystem {} with token_{i} and COW B+Tree index validation.", i % 17),
+                "tags": [format!("tag-{}", i % 10), "ops"],
+                "scope": "global",
+                "enabled": true,
+                "status": "active",
+                "embedding": emb,
+                "updated_at_ms": 1_760_000_000_000_u64 + (i as u64) * 1000,
+            });
+            let raw = serde_json::to_vec(&val).unwrap();
+            let ek =
+                crate::versioned_document::record_key(tenant, owner, OWNER_MEMORY_NAMESPACE, &key)
+                    .unwrap();
+            crate::versioned_document::put(
+                &db,
+                &mut tx,
+                crate::versioned_document::PutRequest {
+                    key: ek,
+                    namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+                    logical_key: key.clone(),
+                    value_json: raw.clone(),
+                    expected_version: None,
+                    updated_at_ms: 1_760_000_000_000 + (i as u64) * 1000,
+                },
+            )
+            .unwrap();
+            if let Some(Some(doc)) =
+                extract_owner_memory_doc(owner, &key, &raw, 1_760_000_000_000 + (i as u64) * 1000)
+            {
+                docs.push(doc);
+            }
+        }
+        upsert_documents_batch(&db, &mut tx, owner, OWNER_MEMORY_NAMESPACE, &docs).unwrap();
+        db.commit(tx).unwrap();
+
+        let mut qemb = vec![0.0_f32; 64];
+        qemb[42] = 0.9;
+        qemb[49] = 0.1;
+        let req = HybridSearchRequest {
+            namespace: OWNER_MEMORY_NAMESPACE.to_owned(),
+            query: Some("token_42 COW validation".to_owned()),
+            embedding: Some(qemb.clone()),
+            scope: Some("global".to_owned()),
+            metadata_eq: BTreeMap::new(),
+            limit: 10,
+            rrf_k: DEFAULT_RRF_K,
+            temporal_boost: None,
+            include_records: true,
+        };
+
+        // 1. Old path: full record.list + client MemKv rebuild + search (10 iterations)
+        let prefix =
+            crate::versioned_document::record_composite_key(OWNER_MEMORY_NAMESPACE, "").unwrap();
+        let (start, end) = EntityKey::prefix_range(
+            tenant,
+            owner,
+            crate::generated_tofudb_ir::RECORD_DOCUMENT_NAMESPACE,
+            &prefix,
+        )
+        .unwrap();
+        let t_old = std::time::Instant::now();
+        for _ in 0..10 {
+            let mut rtx = db.begin(tenant, owner).unwrap();
+            let listed = crate::versioned_document::list(
+                &db,
+                &mut rtx,
+                &start,
+                &end,
+                OWNER_MEMORY_NAMESPACE,
+                1000,
+            )
+            .unwrap();
+            let rows: Vec<Value> = serde_json::from_slice(&listed).unwrap();
+            let mut mem_kv = MemKv::new();
+            let idx = owner_hybrid_index(tenant, owner, OWNER_MEMORY_NAMESPACE).unwrap();
+            let mut batch = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let key = row["key"].as_str().unwrap_or("");
+                let raw = serde_json::to_vec(&row["value"]).unwrap();
+                if let Some(Some(doc)) =
+                    extract_owner_memory_doc(owner, key, &raw, 1_760_000_000_000)
+                {
+                    batch.push(doc);
+                }
+            }
+            idx.upsert_batch(&mut mem_kv, &batch).unwrap();
+            let hq = HybridQuery::hybrid("token_42 COW validation", qemb.clone(), 10);
+            let hits = idx.search(&mem_kv, &hq).unwrap();
+            assert_eq!(hits[0].doc_id, "mem-0042");
+        }
+        let old_ms = t_old.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+        // 2. New path: persistent hybrid_index.search RPC (cold + warm 50 iterations)
+        let t_cold = std::time::Instant::now();
+        {
+            let mut rtx = db.begin(tenant, owner).unwrap();
+            let bytes = execute_search_rpc(&db, &mut rtx, owner, &req).unwrap();
+            let resp: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(resp["hits"][0]["doc_id"], "mem-0042");
+        }
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_warm = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut rtx = db.begin(tenant, owner).unwrap();
+            let bytes = execute_search_rpc(&db, &mut rtx, owner, &req).unwrap();
+            let resp: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(resp["hits"][0]["doc_id"], "mem-0042");
+        }
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0 / 50.0;
+        println!(
+            "BENCH_HYBRID_MEMORY_500 old_record_list_rebuild_ms={old_ms:.3} new_rpc_cold_ms={cold_ms:.3} new_rpc_warm_ms={warm_ms:.3} speedup_warm={:.1}x",
+            old_ms / warm_ms.max(0.001)
         );
     }
 }

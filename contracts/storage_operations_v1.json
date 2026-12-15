@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 393,
-  "operationsSha256": "c03855e9e1a2b45acd364d0eeabaec24629745fc6bc2f2d3a36cbb2d534046f6",
+  "operationCount": 394,
+  "operationsSha256": "4c74ab4baafdd8877100d1977dfafc919fc1f546f043999fc697288cace7ec35",
   "operations": [
     {
       "name": "artifact.create",
@@ -692,6 +692,14 @@
       "domain": "workflows",
       "kind": "command",
       "receiptRequired": true,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "hybrid_index.search",
+      "domain": "core",
+      "kind": "query",
+      "receiptRequired": false,
       "transactionTimeoutSeconds": null,
       "ownerScope": "handler-enforced"
     },

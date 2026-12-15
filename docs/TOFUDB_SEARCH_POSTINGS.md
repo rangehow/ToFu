@@ -100,3 +100,41 @@ own marks, pins, relink fences and capacity-bounded scratch. Alternatives
 rejected: a startup-only floor misses subsequent growth; stopping the database
 for an optional index broadens the outage; moving indexes implicitly changes
 operator intent; deleting files without reachability proof risks live results.
+
+## Persistent BM25+HNSW hybrid index (`harness_index_v1`, 2026-12-15)
+
+Conversation full-text search above remains owned by the gram-posting projection
+(`turn_search_projection.rs`). Alongside it, structured semantic retrieval for
+owner memories (`owner_memory_v1`) and knowledge chunks (`knowledge_chunks_v1`)
+uses `tofu-harness-index` persisted directly inside TofuDB's ACID entity B+Tree
+under `harness_index_v1` (`packages/tofu-db/src/hybrid_index.rs`).
+
+**Problem:** `hybrid_index.rs` transactionally indexed `owner_memory_v1` writes
+on commit, but exposed no `storage.v2` search operation; `tofu-core-rs` and
+`tofu-front-host` pulled every memory with `record.list` and rebuilt client-side
+`MemKv` indices, while `knowledge.search.candidates` scanned only exact lexical
+term postings with `"bm25_score": 0` and `tofu-core-rs` rebuilt a throwaway
+`MemKv` per knowledge tool call.
+
+**Decision:**
+- Expose `hybrid_index.search` through `contracts/storage_operations_v1.json`
+  and `contracts/tofudb_ir_v1.json` (implemented in both `packages/tofu-db` with
+  generation-witnessed `HybridReadCache` and `packages/tofu-sql-authority`).
+- Transactionally maintain `knowledge_chunks_v1` BM25+HNSW entries on knowledge
+  document create, replace, scope patch, enriched asset chunk update, and
+  cascade delete (`packages/tofu-db/src/knowledge/`), serving ranked candidates
+  with real negative-convention `bm25_score`, `vector_score`, `rrf_score`, and
+  `hybrid_score` (retaining seamless fallback to legacy `knowledge_terms`
+  postings for pre-upgrade documents).
+- Route `tofu-core-rs` turn-tail recall, `search_memories`, `knowledge_search`,
+  and `GET /api/v4/memory/search` directly to persistent authority search, and
+  route all outbound embedding requests through the shared network authorities
+  (`HttpStreamingTransport` + `OutboundRouteService` in `tofu-core-rs`;
+  `http_client::request_bytes` in `tofu-front-host`).
+
+**Alternatives considered:** duplicating a separate external vector daemon or
+maintaining client-side `MemKv` shadow indices — rejected because COW B+Tree
+storage inside `harness_index_v1` commits and rolls back atomically with user
+data, requires zero extra processes, and achieves **0.445 ms** warm search on
+500 embedded memories (**317.1× faster** than the 141.075 ms `record.list` +
+`MemKv` rebuild path).

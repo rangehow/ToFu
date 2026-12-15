@@ -164,26 +164,63 @@ pub(in super::super) fn compile_knowledge(
     };
     if name == "knowledge.search.candidates" {
         let raw_tokens = match payload.get("tokens") {
-            Some(Value::Array(tokens)) => tokens,
+            None | Some(Value::Null) => None,
+            Some(Value::Array(tokens)) => Some(tokens),
             _ => return Err(SemanticExecutionError::InvalidPayload),
         };
+        let query = match payload.get("query") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.chars().count() <= 4096 => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            _ => return Err(SemanticExecutionError::InvalidPayload),
+        };
+        let embedding = match payload.get("embedding") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) if arr.is_empty() => None,
+            Some(Value::Array(arr)) if arr.len() <= 8192 => {
+                let mut vec = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let v = item
+                        .as_f64()
+                        .ok_or(SemanticExecutionError::InvalidPayload)?
+                        as f32;
+                    if !v.is_finite() {
+                        return Err(SemanticExecutionError::InvalidPayload);
+                    }
+                    vec.push(v);
+                }
+                Some(vec)
+            }
+            _ => return Err(SemanticExecutionError::InvalidPayload),
+        };
+        if raw_tokens.is_none() && query.is_none() && embedding.is_none() {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
         let mut tokens = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for value in raw_tokens.iter().take(32) {
-            let Some(raw) = value
-                .as_str()
-                .filter(|raw| !raw.is_empty() && raw.chars().count() <= 128)
-            else {
-                return Err(SemanticExecutionError::InvalidPayload);
-            };
-            let folded = crate::artifact::python_casefold(raw);
-            // Folded terms longer than the index term bound can never match a
-            // posting, so legacy IN-matching treats them as absent.
-            if folded.chars().count() <= 128 && seen.insert(folded.clone()) {
-                tokens.push(folded);
+        if let Some(raw_tokens) = raw_tokens {
+            for value in raw_tokens.iter().take(32) {
+                let Some(raw) = value
+                    .as_str()
+                    .filter(|raw| !raw.is_empty() && raw.chars().count() <= 128)
+                else {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                };
+                let folded = crate::artifact::python_casefold(raw);
+                // Folded terms longer than the index term bound can never match a
+                // posting, so legacy IN-matching treats them as absent.
+                if folded.chars().count() <= 128 && seen.insert(folded.clone()) {
+                    tokens.push(folded);
+                }
             }
         }
-        if tokens.is_empty() {
+        if tokens.is_empty() && query.is_none() && embedding.is_none() {
             return Ok(TransactionIr {
                 tenant_id,
                 owner_user_id,
@@ -213,6 +250,8 @@ pub(in super::super) fn compile_knowledge(
                     tokens,
                     document_id: scoped_document,
                     limit,
+                    query,
+                    embedding,
                 },
                 slot: 0,
             }],

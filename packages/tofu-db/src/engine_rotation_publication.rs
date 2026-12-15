@@ -65,19 +65,27 @@ impl Engine {
                 ));
             }
             let outcome = outcome?;
-            // Copies, not moves: a publication abandoned at its WAL cover
-            // re-parks this exact pair for its retry.
-            let mut segments = snapshot.history_manifest_segments.clone();
-            segments.extend(outcome.new_references.iter().cloned());
-            let mut manifest = HistoryManifest {
-                manifest_page_ids: Vec::new(),
-                checkpoint_sequence: sealed.terminal_sequence,
-                checkpoint_hash: sealed.terminal_hash,
-                payload_index_root_id: outcome.payload_index_root_id,
-                segments,
-            };
-            let manifest_pages = manifest.encode_pages()?;
-            let manifest_id = BlockId::for_payload(manifest_pages.last().unwrap());
+            // Reuse off-mutex pre-encoded manifest pages when available so
+            // `rotation.install` skips segment-vec cloning and BLAKE3 page
+            // encoding while holding the global authority lock.
+            let (manifest, manifest_pages, manifest_id) =
+                if let Some(preencoded) = outcome.preencoded_manifest.as_deref() {
+                    let (manifest, manifest_pages, manifest_id) = preencoded;
+                    (manifest.clone(), manifest_pages.clone(), *manifest_id)
+                } else {
+                    let mut segments = snapshot.history_manifest_segments.clone();
+                    segments.extend(outcome.new_references.iter().cloned());
+                    let mut manifest = HistoryManifest {
+                        manifest_page_ids: Vec::new(),
+                        checkpoint_sequence: sealed.terminal_sequence,
+                        checkpoint_hash: sealed.terminal_hash,
+                        payload_index_root_id: outcome.payload_index_root_id,
+                        segments,
+                    };
+                    let manifest_pages = manifest.encode_pages()?;
+                    let manifest_id = BlockId::for_payload(manifest_pages.last().unwrap());
+                    (manifest, manifest_pages, manifest_id)
+                };
             let present_manifest_pages: BTreeSet<BlockId> = self
                 .history_manifest
                 .as_ref()

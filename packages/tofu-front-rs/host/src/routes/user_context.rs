@@ -1210,6 +1210,41 @@ async fn handle_create_context_item(
     }
 }
 
+/// Promotes a recurring experience memory into a durable My Context `work_rule`
+/// using the same locked single-authority writer as `POST /api/v4/context`.
+pub(crate) fn add_promoted_work_rule(
+    data_dir: &Path,
+    owner_id: i64,
+    condition: &str,
+    action: &str,
+) -> Result<Value, String> {
+    let _guard = context_scope_mutex()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let doc = load_context_doc(data_dir, owner_id);
+    let mut raw_obj = Map::new();
+    raw_obj.insert("type".to_owned(), Value::String("work_rule".to_owned()));
+    raw_obj.insert("source".to_owned(), Value::String("assistant".to_owned()));
+    raw_obj.insert("condition".to_owned(), Value::String(condition.to_owned()));
+    raw_obj.insert("action".to_owned(), Value::String(action.to_owned()));
+    let maybe_item = normalize_context_item(&Value::Object(raw_obj), "assistant", None, false)?;
+    let Some(item) = maybe_item else {
+        return Err("Promoted work_rule requires non-empty condition and action".to_owned());
+    };
+    let mut combined = doc
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    combined.push(Value::Object(item.clone()));
+    save_context_items_locked(data_dir, owner_id, &Value::Array(combined), "assistant").map_err(
+        |err| match err {
+            SaveContextErr::Validation(msg) | SaveContextErr::Io(msg) => msg,
+        },
+    )?;
+    Ok(Value::Object(item))
+}
+
 async fn handle_update_context_item(
     routes: &NativeRoutes,
     method: &Method,

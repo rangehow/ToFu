@@ -503,12 +503,22 @@ pub(super) async fn coordination_binding_page(
     owner: i64,
     after_key: &str,
 ) -> Result<Vec<Value>, RouteStorageError> {
+    coordination_binding_page_with_limit(routes, owner, after_key, PAGE_ROWS + 1).await
+}
+
+pub(super) async fn coordination_binding_page_with_limit(
+    routes: &NativeRoutes,
+    owner: i64,
+    after_key: &str,
+    limit: usize,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let limit = limit.clamp(1, super::RECORD_LIST_PROTOCOL_MAX_PAGE);
     let prefix = format!("{owner}:");
     let query = Map::from_iter([
         ("namespace".into(), json!(COORDINATION_BINDING_NAMESPACE)),
         ("prefix".into(), json!(prefix)),
         ("after_key".into(), json!(after_key)),
-        ("limit".into(), json!(PAGE_ROWS + 1)),
+        ("limit".into(), json!(limit)),
         ("user_id".into(), json!(owner)),
     ]);
     let records = routes.query("record.list", query).await?;
@@ -524,7 +534,7 @@ pub(super) async fn coordination_binding_page(
     let Value::Array(rows) = records else {
         return Err(invalid_page());
     };
-    if rows.len() > PAGE_ROWS + 1 {
+    if rows.len() > limit {
         return Err(invalid_page());
     }
     let mut previous = after_key;

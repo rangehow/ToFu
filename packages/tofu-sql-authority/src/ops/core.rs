@@ -32,6 +32,7 @@ pub fn register(registry: &mut Registry) {
     add(registry, "record.list", OperationSpec::query(records::record_list));
     add(registry, "record.put", OperationSpec::command(true, records::record_put));
     add(registry, "record.delete", OperationSpec::command(true, records::record_delete));
+    add(registry, "hybrid_index.search", OperationSpec::query(records::hybrid_index_search));
     add(registry, "project.recent.list", OperationSpec::query(project::project_recent_list));
     add(registry, "project.recent.touch", OperationSpec::command(true, project::project_recent_touch));
     add(registry, "project.recent.touch_many", OperationSpec::command(true, project::project_recent_touch_many));

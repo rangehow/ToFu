@@ -101,6 +101,8 @@ pub(super) struct ChunkRecord {
     pub(super) content: String,
     pub(super) search_text: String,
     pub(super) terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) embedding: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -130,6 +132,7 @@ pub(crate) struct ValidatedChunk {
     pub(crate) search_text: String,
     pub(crate) refs: Vec<ValidatedAssetRef>,
     pub(crate) terms: Vec<String>,
+    pub(crate) embedding: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug)]
@@ -452,6 +455,25 @@ pub(crate) fn validate_document(source: &Value) -> io::Result<ValidatedDocument>
             MAX_KNOWLEDGE_SEARCH_TEXT_CHARACTERS,
             None,
         )?;
+        let embedding = match raw_chunk.get("embedding") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) if arr.is_empty() => None,
+            Some(Value::Array(arr)) if arr.len() <= 8192 => {
+                let mut vec = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let v = item
+                        .as_f64()
+                        .ok_or_else(|| invalid_input("knowledge chunk embedding is invalid"))?
+                        as f32;
+                    if !v.is_finite() {
+                        return Err(invalid_input("knowledge chunk embedding is non-finite"));
+                    }
+                    vec.push(v);
+                }
+                Some(vec)
+            }
+            Some(_) => return Err(invalid_input("knowledge chunk embedding is invalid")),
+        };
         chunks.push(ValidatedChunk {
             section: nested_text(
                 raw_chunk,
@@ -474,6 +496,7 @@ pub(crate) fn validate_document(source: &Value) -> io::Result<ValidatedDocument>
             terms: search_terms(&search_text)?,
             search_text,
             refs: references,
+            embedding,
         });
     }
 

@@ -7936,6 +7936,26 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/memory/<memory_id>/promote",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Promote repeated experience memory to a Skill or Rule",
+      "tags": [
+        "memory"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/memory.rs",
+      "handler": "promote_memory_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/memory.rs",
+        "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/memory/<memory_id>/toggle",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -8016,6 +8036,26 @@
         "packages/tofu-front-rs/host/src/routes/memory.rs",
         "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs",
         "packages/tofu-front-rs/host/src/routes/memory/working_facts_handlers.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/memory/search",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Hybrid BM25+HNSW semantic memory search",
+      "tags": [
+        "memory"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/memory.rs",
+      "handler": "search_memories_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/memory.rs",
+        "packages/tofu-front-rs/host/src/routes/memory/flat_crud.rs"
       ]
     },
     {

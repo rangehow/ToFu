@@ -46,12 +46,14 @@ mod flat_crud;
 mod merge_and_projection;
 mod working_facts_handlers;
 
+pub(crate) use flat_crud::fetch_front_embedding_if_configured;
 #[cfg(test)]
 use flat_crud::{allocate_memory_id, persist_new_memory_file};
 use flat_crud::{
     handle_clear_memories, handle_create_memory, handle_delete_memory, handle_get_memory,
     handle_list_memories, handle_merge_memories, handle_preview_clear_memories,
-    handle_toggle_memory, handle_update_memory, make_memory_id,
+    handle_promote_memory, handle_search_memories, handle_toggle_memory, handle_update_memory,
+    make_memory_id,
 };
 pub(super) use merge_and_projection::memory_fs_mutex;
 use merge_and_projection::{
@@ -144,12 +146,14 @@ const UPDATABLE_KEYS: [&str; 12] = [
     "superseded_by",
 ];
 
-const RESERVED_MEMORY_SEGMENTS: [&str; 2] = ["merge", "actions"];
+const RESERVED_MEMORY_SEGMENTS: [&str; 3] = ["merge", "actions", "search"];
 
 enum MemoryRoute {
     List,
+    Search,
     Item(String),
     Toggle(String),
+    Promote(String),
     Merge,
     ActionsClear,
     WorkingFacts(String),
@@ -159,6 +163,9 @@ enum MemoryRoute {
 fn match_route(path: &str) -> Option<MemoryRoute> {
     if path == "/api/v4/memory" {
         return Some(MemoryRoute::List);
+    }
+    if path == "/api/v4/memory/search" {
+        return Some(MemoryRoute::Search);
     }
     if path == "/api/v4/memory/merge" {
         return Some(MemoryRoute::Merge);
@@ -172,6 +179,15 @@ fn match_route(path: &str) -> Option<MemoryRoute> {
                 let decoded = percent_decode_segment(raw_id)?;
                 if !RESERVED_MEMORY_SEGMENTS.contains(&decoded.as_str()) {
                     return Some(MemoryRoute::Toggle(decoded));
+                }
+            }
+            return None;
+        }
+        if let Some(raw_id) = rest.strip_suffix("/promote") {
+            if !raw_id.is_empty() && !raw_id.contains('/') {
+                let decoded = percent_decode_segment(raw_id)?;
+                if !RESERVED_MEMORY_SEGMENTS.contains(&decoded.as_str()) {
+                    return Some(MemoryRoute::Promote(decoded));
                 }
             }
             return None;
@@ -208,6 +224,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | (&Method::PUT, Some(MemoryRoute::Item(_)))
             | (&Method::DELETE, Some(MemoryRoute::Item(_)))
             | (&Method::POST, Some(MemoryRoute::Toggle(_)))
+            | (&Method::POST, Some(MemoryRoute::Promote(_)))
             | (&Method::POST, Some(MemoryRoute::Merge))
             | (&Method::POST, Some(MemoryRoute::ActionsClear))
             | (&Method::POST, Some(MemoryRoute::WorkingFacts(_)))
@@ -238,6 +255,13 @@ pub(crate) async fn handle(
             }
             _ => None,
         },
+        MemoryRoute::Search => match *method {
+            Method::GET | Method::HEAD => {
+                handle_search_memories(routes, method, path, query, headers, principal, request_id)
+                    .await
+            }
+            _ => None,
+        },
         MemoryRoute::Item(memory_id) => match *method {
             Method::GET | Method::HEAD => {
                 handle_get_memory(
@@ -265,6 +289,15 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_toggle_memory(
+                routes, method, path, &memory_id, query, headers, body, principal, request_id,
+            )
+            .await
+        }
+        MemoryRoute::Promote(memory_id) => {
+            if *method != Method::POST {
+                return None;
+            }
+            handle_promote_memory(
                 routes, method, path, &memory_id, query, headers, body, principal, request_id,
             )
             .await

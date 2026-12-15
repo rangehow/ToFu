@@ -1052,12 +1052,34 @@ impl NativeRoutes {
         result
     }
 
+    pub(crate) async fn query_many_results(
+        &self,
+        operation: &'static str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Vec<Result<Value, RouteStorageError>> {
+        let results = self.store.query_many_results(operation, payloads).await;
+        for result in &results {
+            self.note_storage_health(result);
+        }
+        results
+    }
+
+    /// Await any background durable Office Payroll day-projection writes so
+    /// graceful shutdown and restart tests observe committed projections cleanly.
+    pub async fn flush_office_payroll_persistence(&self) {
+        self.office_payroll_cache.flush_pending().await;
+    }
+
     pub(crate) async fn command(
         &self,
         operation: &'static str,
         payload: Map<String, Value>,
         command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
+        let command_owner = payload
+            .get("user_id")
+            .or_else(|| payload.get("owner_user_id"))
+            .and_then(Value::as_i64);
         let queue_owner = matches!(
             operation,
             "knowledge.settings.patch"
@@ -1066,16 +1088,21 @@ impl NativeRoutes {
                 | "knowledge.document.patch"
                 | "model_routing.commit"
         )
-        .then(|| {
-            payload
-                .get("user_id")
-                .or_else(|| payload.get("owner_user_id"))
-        })
-        .flatten()
-        .and_then(Value::as_i64);
+        .then_some(command_owner)
+        .flatten();
+        let invalidates_office = operation.starts_with("record.")
+            || operation.starts_with("project.dispatch.")
+            || operation.starts_with("worker_job.")
+            || operation.starts_with("coordinator.")
+            || operation.starts_with("turn.")
+            || operation.starts_with("conversation.")
+            || operation.starts_with("queue.");
         let result = self.store.command(operation, payload, command_id).await;
         self.note_storage_health(&result);
         let value = result?;
+        if invalidates_office {
+            self.office_reports.invalidate(command_owner);
+        }
         if let Some(wake) = queue_owner.and_then(|owner| self.knowledge_enrichment_wake(owner)) {
             wake.notify_one();
         }

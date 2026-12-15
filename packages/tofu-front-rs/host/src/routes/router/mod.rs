@@ -48,7 +48,7 @@ pub(super) use office_payroll::OfficePayrollCache;
 pub(super) use office_reports::OfficeReports;
 
 // Cross-module and sibling-submodule re-exports
-use bindings::coordination_binding_page;
+use bindings::coordination_binding_page_with_limit;
 pub(crate) use bindings::{
     coordinator_report_destination, global_router_conversation_id, is_ephemeral_probe_conv_id,
     router_home_location, watchdog_home_location, CoordinationBinding,
@@ -74,6 +74,8 @@ use watchdog_review::{
 };
 
 pub(super) const PAGE_ROWS: usize = 32;
+/// Native protocol upper bound of `storage.v2` `record.list` (`1..=1000`).
+pub(super) const RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
 
 pub(super) enum RouterRoute {
     State,

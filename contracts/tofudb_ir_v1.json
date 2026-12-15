@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 393
+    "maximumExecutableOperations": 394
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -4096,6 +4096,12 @@
       "kind": "command",
       "table": "orchestration_runs",
       "receiptRequired": true
+    },
+    {
+      "name": "hybrid_index.search",
+      "kind": "query",
+      "table": "storage_records",
+      "receiptRequired": false
     },
     {
       "name": "integration.event.record",

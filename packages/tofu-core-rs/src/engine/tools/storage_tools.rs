@@ -22,15 +22,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_harness_index::{
-    tokenize as index_tokenize, HybridDoc, HybridIndex, HybridQuery, IndexScope, MemKv,
-};
+use tofu_harness_index::tokenize as index_tokenize;
 use tofu_storage_client::{StorageError, StorageV2Client};
 
 use crate::engine::cancel::CancelToken;
 use crate::engine::memory_index::{
     consolidate_memory_write, fetch_embedding_if_configured, load_and_sync_owner_memories,
-    search_memories_hybrid_for_project, workspace_project_uid, MemoryWriteInput,
+    search_owner_memories_via_authority, MemoryWriteInput,
 };
 use crate::engine::types::ToolRun;
 
@@ -258,34 +256,31 @@ pub fn tool_search_memories_with_roots(
         .map(|n| (n as usize).clamp(1, 100))
         .unwrap_or(10);
 
-    let records =
-        match load_and_sync_owner_memories(ctx.client, data_root, workspace, ctx.owner_user_id) {
-            Ok(rows) => rows,
-            Err(detail) => {
-                return ToolRun::Finished {
-                    output: format!("Error (search_memories): {detail}"),
-                    is_error: true,
-                };
-            }
-        };
-
     let query_emb = if query.is_empty() {
         None
     } else {
         fetch_embedding_if_configured(data_root, query)
     };
-    let project_uid = workspace_project_uid(workspace);
-    let hits = search_memories_hybrid_for_project(
+    let hits = match search_owner_memories_via_authority(
+        ctx.client,
+        data_root,
+        workspace,
         ctx.owner_user_id,
-        project_uid.as_deref(),
-        &records,
         query,
         query_emb,
         scope_filter,
         tag_filter,
         top_k,
         now_unix_ms(),
-    );
+    ) {
+        Ok(hits) => hits,
+        Err(detail) => {
+            return ToolRun::Finished {
+                output: format!("Error (search_memories): {detail}"),
+                is_error: true,
+            };
+        }
+    };
     let has_vector = hits.iter().any(|h| h.vector_score.is_some());
     let matches: Vec<Value> = hits
         .into_iter()
@@ -537,6 +532,15 @@ pub fn tool_search_knowledge(
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
+    tool_search_knowledge_with_roots(ctx, None, args, cancel)
+}
+
+pub fn tool_search_knowledge_with_roots(
+    ctx: &StorageToolContext<'_>,
+    data_root: Option<&Path>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: false };
     }
@@ -573,28 +577,31 @@ pub fn tool_search_knowledge(
             }
         }
     }
-    if tokens.is_empty() {
+    let query_embedding = fetch_embedding_if_configured(data_root, query);
+    if tokens.is_empty() && query_embedding.is_none() {
         return ToolRun::Finished {
             output: json!({ "query": query, "count": 0, "results": [] }).to_string(),
             is_error: false,
         };
     }
 
-    let payload = json!({
-        "user_id": ctx.owner_user_id,
-        "tokens": tokens,
-        "limit": 120,
-    });
-    let raw = match ctx.client.query(
-        "knowledge.search.candidates",
-        payload.as_object(),
-        None,
-        None,
-    ) {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), json!(ctx.owner_user_id));
+    payload.insert("query".to_owned(), Value::String(query.to_owned()));
+    payload.insert("tokens".to_owned(), json!(tokens));
+    payload.insert("limit".to_owned(), json!(limit.max(20)));
+    if let Some(ref emb) = query_embedding {
+        payload.insert("embedding".to_owned(), json!(emb));
+    }
+
+    let raw = match ctx
+        .client
+        .query("knowledge.search.candidates", Some(&payload), None, None)
+    {
         Ok(v) => v,
         Err(err) => return storage_err_run("knowledge_search", err),
     };
-    let rows: Vec<Map<String, Value>> = raw
+    let mut rows: Vec<Map<String, Value>> = raw
         .as_array()
         .map(|arr| arr.iter().filter_map(Value::as_object).cloned().collect())
         .unwrap_or_default();
@@ -605,50 +612,31 @@ pub fn tool_search_knowledge(
         };
     }
 
-    let scope = IndexScope::for_owner("default", &ctx.owner_user_id.to_string(), "knowledge")
-        .unwrap_or_else(|_| IndexScope::from_prefix(b"knowledge").expect("static prefix"));
-    let index = HybridIndex::cosine(scope);
-    let mut kv = MemKv::new();
-    let mut by_id: std::collections::HashMap<String, Map<String, Value>> =
-        std::collections::HashMap::new();
-    for (idx, row) in rows.into_iter().enumerate() {
-        let key = format!("chunk-{idx}");
-        let name = row.get("name").and_then(Value::as_str).unwrap_or("");
-        let section = row.get("section").and_then(Value::as_str).unwrap_or("");
-        let text = row
-            .get("text")
-            .or_else(|| row.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let prev = row.get("prev_text").and_then(Value::as_str).unwrap_or("");
-        let next = row.get("next_text").and_then(Value::as_str).unwrap_or("");
-        let composite = format!("{name}\n{section}\n{prev}\n{text}\n{next}");
-        let _ = index.upsert(
-            &mut kv,
-            HybridDoc {
-                id: key.clone(),
-                text: composite,
-                embedding: None,
-                namespace: row
-                    .get("document_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("doc")
-                    .to_owned(),
-                metadata: Value::Null,
-                created_at_ms: 0,
-            },
-        );
-        by_id.insert(key, row);
-    }
+    // Consume persistent BM25+HNSW scores directly from `knowledge.search.candidates`
+    // without rebuilding any throwaway client-side `MemKv` index.
+    let row_rank_score = |row: &Map<String, Value>| -> f64 {
+        if let Some(h) = row.get("hybrid_score").and_then(Value::as_f64) {
+            return h;
+        }
+        if let Some(r) = row.get("rrf_score").and_then(Value::as_f64) {
+            return r;
+        }
+        let bm25 = row
+            .get("bm25_score")
+            .and_then(Value::as_f64)
+            .map(|s| (-s).max(0.0))
+            .unwrap_or(0.0);
+        let matched = row
+            .get("matched_terms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as f64;
+        bm25 + matched * 0.1
+    };
+    rows.sort_by(|a, b| row_rank_score(b).total_cmp(&row_rank_score(a)));
 
-    let hits = index
-        .search(&kv, &HybridQuery::text(query, limit))
-        .unwrap_or_default();
-    let mut results = Vec::new();
-    for hit in hits {
-        let Some(row) = by_id.remove(&hit.doc_id) else {
-            continue;
-        };
+    let mut results = Vec::with_capacity(limit.min(rows.len()));
+    for row in rows.into_iter().take(limit) {
+        let score = row_rank_score(&row);
         let excerpt = row
             .get("text")
             .or_else(|| row.get("content"))
@@ -656,15 +644,19 @@ pub fn tool_search_knowledge(
             .unwrap_or("")
             .trim();
         let trimmed: String = excerpt.chars().take(1_200).collect();
-        results.push(json!({
+        let mut item = json!({
             "document_id": row.get("document_id").cloned().unwrap_or(Value::Null),
             "name": row.get("name").cloned().unwrap_or(Value::Null),
             "section": row.get("section").cloned().unwrap_or(Value::Null),
             "ordinal": row.get("ordinal").cloned().unwrap_or(Value::Null),
-            "score": hit.score,
-            "matched_terms": hit.matched_terms,
+            "score": score,
+            "matched_terms": row.get("matched_terms").cloned().unwrap_or_else(|| json!(0)),
             "excerpt": trimmed,
-        }));
+        });
+        if let Some(vs) = row.get("vector_score").filter(|v| !v.is_null()) {
+            item["vector_score"] = vs.clone();
+        }
+        results.push(item);
     }
 
     ToolRun::Finished {

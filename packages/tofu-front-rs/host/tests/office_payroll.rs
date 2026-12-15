@@ -533,6 +533,9 @@ async fn office_payroll_durable_projection_survives_restart_handles_rev_zero_and
     let first_cost = first_body["data"]["company"]["costCny"].as_f64().unwrap();
     assert!(first_cost > 0.0);
 
+    // Flush background day-projection write before inspecting durable storage / simulating restart.
+    routes_a.flush_office_payroll_persistence().await;
+
     // Verify durable record persisted under explicit owner-scoped key.
     {
         let guard = store.records.lock().unwrap();
@@ -673,6 +676,7 @@ async fn daily_report_calendar_reuses_office_payroll_durable_projection_with_zer
     let payroll_body = read_body_json(payroll).await;
     let payroll_cny = payroll_body["data"]["company"]["costCny"].as_f64().unwrap();
     assert_eq!(store.reset_turn_usage_calls(), 3);
+    routes_a.flush_office_payroll_persistence().await;
 
     // Fresh NativeRoutes (cold RAM) requests Daily Report month calendar for 2026/06:
     // must reuse durable day projection for 2026-06-15 with ZERO conversation.turn_usage RPCs!

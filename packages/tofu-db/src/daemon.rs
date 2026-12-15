@@ -373,6 +373,21 @@ pub(crate) fn run_rotation_driver(
                         Err(_) => return,
                     };
                 drop(waiting_after_prestage);
+                // If foreground writers appended new WAL bytes while
+                // `prestage_rotation_handover` was creating the successor file,
+                // drop the authority lock and wait for that WAL fsync off-lock
+                // so `rotation.prepare` enters with an already-synced WAL.
+                if let Some((barrier, target_len)) = guard.rotation_handover_unsynced_wal() {
+                    drop(guard);
+                    let _ = barrier.wait_synced(
+                        target_len,
+                        std::time::Instant::now() + crate::wal::MAX_BARRIER_WAIT,
+                    );
+                    guard = match crate::authority_admission::lock_authority_notifying(&database) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
                 let _hold = crate::authority_watch::AuthorityHoldTimer::start("rotation.prepare");
                 let taken = guard.take_prepared_rotation_with_prestaged(prestaged);
                 let busy = guard.rotation_work_pending();
@@ -407,10 +422,18 @@ pub(crate) fn run_rotation_driver(
             }
         };
         let (prepared, outcome) = match work {
-            crate::engine::RotationWork::Fresh(prepared) => {
+            crate::engine::RotationWork::Fresh(mut prepared) => {
                 let _encode = crate::fsync_stats::StageTimer::diagnostic(
                     crate::fsync_stats::STAGE_ROTATION_PREFIX_ENCODE,
                 );
+                // Trim any preallocated zero-tail from the sealed predecessor
+                // WAL off-mutex (detached during `rotation.prepare`).
+                if let Err(error) = prepared.trim_sealed_predecessor_wal() {
+                    crate::engine_log::warn(
+                        "rotation_checkpoint",
+                        &format!("sealed predecessor WAL tail trim failed (non-fatal): {error}"),
+                    );
+                }
                 // Encode outside the authority mutex (the take-scope guard
                 // is already dropped): a parked `Deferred` pair skips this
                 // step entirely, which is the whole point of the slot. The

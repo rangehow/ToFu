@@ -141,6 +141,7 @@ struct PendingStreamAppend {
     key: StreamKey,
     expected_next_sequence: u64,
     events: Vec<StreamEvent>,
+    preencoded: Option<crate::stream::PreEncodedStreamAppend>,
 }
 
 #[path = "authority_preparation.rs"]
@@ -218,6 +219,22 @@ impl AuthorityTransaction {
 
     pub(crate) fn note_search_invalidation(&mut self) {
         self.search_invalidated = true;
+    }
+
+    /// Pre-validates, frames, and BLAKE3-hashes staged stream appends off the
+    /// global authority lock so `AuthorityDatabase::commit` skips CPU-heavy
+    /// stream segment encoding while holding the writer mutex.
+    pub(crate) fn preencode_off_lock(&mut self) -> io::Result<()> {
+        for append in &mut self.stream_appends {
+            if append.preencoded.is_none() {
+                append.preencoded = Some(crate::stream::preencode_stream_append(
+                    &append.key,
+                    append.expected_next_sequence,
+                    &append.events,
+                )?);
+            }
+        }
+        Ok(())
     }
 
     /// Coalesce content-free hints while their durable sync rows are staged.
@@ -981,6 +998,13 @@ impl AuthorityDatabase {
             .writer_engine()
             .ok()
             .and_then(|engine| engine.rotation_handover_prestage_plan())
+    }
+
+    pub(crate) fn rotation_handover_unsynced_wal(&self) -> Option<(crate::wal::WalBarrier, u64)> {
+        self.entities
+            .writer_engine()
+            .ok()
+            .and_then(|engine| engine.rotation_handover_unsynced_wal())
     }
 
     /// Hands a prepared rotation (if any) to the rotation driver.
@@ -2204,6 +2228,7 @@ impl AuthorityDatabase {
                     invalid_input("pending stream event count exceeds its u32 representation")
                 })?;
             pending.events.extend(events);
+            pending.preencoded = None;
             transaction.stream_bytes = next_stream_bytes;
             transaction.has_business_mutation = true;
             return Ok(());
@@ -2212,6 +2237,7 @@ impl AuthorityDatabase {
             key,
             expected_next_sequence,
             events,
+            preencoded: None,
         });
         transaction.stream_bytes = next_stream_bytes;
         transaction.has_business_mutation = true;
@@ -3486,13 +3512,21 @@ impl AuthorityDatabase {
         for append in stream_appends {
             let committed_event_count =
                 persisted_event_count(&self.entities, &mut entity, &append.key)?;
-            let prepared = prepare_persisted_append(
-                self.entities.writer_engine()?,
-                &append.key,
-                committed_event_count,
-                append.expected_next_sequence,
-                &append.events,
-            )?;
+            let prepared = if let Some(preencoded) = append.preencoded {
+                crate::stream::publish_preencoded_append(
+                    self.entities.writer_engine()?,
+                    committed_event_count,
+                    preencoded,
+                )?
+            } else {
+                prepare_persisted_append(
+                    self.entities.writer_engine()?,
+                    &append.key,
+                    committed_event_count,
+                    append.expected_next_sequence,
+                    &append.events,
+                )?
+            };
             prepared.stage_persisted_catalog(&self.entities, &mut entity)?;
             prepared_streams.push(prepared);
         }

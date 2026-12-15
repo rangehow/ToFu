@@ -3124,15 +3124,16 @@ fn execute_conversation_attempt(
                             .flatten()
                     });
                     let mem_h = scope.spawn(|| {
-                        (need_tail_ctx && memory_enabled).then(|| {
-                            super::super::memory_index::load_and_sync_owner_memories(
+                        if need_tail_ctx && memory_enabled {
+                            // One-time legacy `.md` import only (no full `record.list`);
+                            // per-turn retrieval runs directly against `hybrid_index.search`.
+                            super::super::memory_index::ensure_legacy_memories_imported(
                                 &ctx.client,
                                 Some(&ctx.data_root),
-                                workspace_opt,
                                 ctx.owner_user_id,
-                            )
-                            .unwrap_or_default()
-                        })
+                            );
+                        }
+                        Option::<Vec<(u64, Value)>>::None
                     });
                     let wd_h = scope.spawn(|| {
                         need_tail_ctx

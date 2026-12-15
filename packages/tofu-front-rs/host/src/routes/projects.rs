@@ -96,14 +96,14 @@ use coordination_read::{
     read_mailbox_tail, report_head_key, CoordinationBinding, MailboxHead,
 };
 pub(super) use coordination_read::{
-    coordinator_report_metadata, coordinator_report_summary, coordinator_turn_scope,
+    coordinator_report_metadata_batch, coordinator_report_summary, coordinator_turn_scope,
     project_compaction_protection,
 };
 use dispatch_dag::{
     claims_dispatch_dag_mutation, handle_dispatch_dag_endpoints, DAG_ADMISSION_PATH,
     DAG_VERIFICATION_PATH, LIFECYCLE_PATH,
 };
-pub(super) use history_and_continuity::{coordinator_progress_summary, read_progress_head};
+pub(super) use history_and_continuity::{coordinator_progress_summary, read_progress_heads_batch};
 use history_and_continuity::{
     dispatch_project_key, handle_coordination_assignments, handle_coordination_batches,
     handle_coordination_conversations, handle_coordination_deliverables,

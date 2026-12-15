@@ -107,6 +107,7 @@ pub(super) fn step_domain(step: &TransactionIrStep) -> StepDomain {
         | TransactionIrStep::EntityPut { .. }
         | TransactionIrStep::EntityDelete { .. }
         | TransactionIrStep::VersionedDocumentGet { .. }
+        | TransactionIrStep::HybridIndexSearch { .. }
         | TransactionIrStep::VersionedDocumentList { .. }
         | TransactionIrStep::VersionedDocumentPut { .. }
         | TransactionIrStep::VersionedDocumentRequireVersion { .. }

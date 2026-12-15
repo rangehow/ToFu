@@ -260,8 +260,13 @@ struct Epoch {
     suspects_next: Option<SpillMarkSet>,
     temp_candidate_next: Option<PathBuf>,
     /// Digest of each catalogued segment's nonempty dead set under this
-    /// epoch's mark (`dead_set_digest`); the next epoch confirms from it.
+    /// epoch's mark (`dead_set_digest`); kept for deterministic observation.
     segment_dead_next: BTreeMap<Uuid, [u8; 32]>,
+    /// Compact per-segment dead-position bitset (1 bit per segment index
+    /// entry, <= 8 KiB) recorded under this epoch's mark so the next epoch can
+    /// confirm `dead_prev ∩ dead_curr` monotonically even when additional
+    /// blocks die between epochs under continuous live writes.
+    segment_dead_bits_next: BTreeMap<Uuid, Vec<u8>>,
     /// Every block whose file this epoch's loose deletion hold removed, or
     /// may have removed.
     unlinked_loose: Vec<BlockId>,
@@ -294,8 +299,9 @@ struct Epoch {
     consolidations: u64,
     consolidated_victims: u64,
     consolidation: Option<ConsolidationPlan>,
-    /// Consolidation candidates: reference, retained and dead block counts.
-    pressure_candidates: Vec<(PayloadSegmentReference, usize, usize)>,
+    /// Consolidation candidates: `(reference, confirmed_retained_blocks,
+    /// confirmed_dead_blocks, confirmed_live_bytes)`.
+    pressure_candidates: Vec<(PayloadSegmentReference, usize, usize, u64)>,
 }
 
 /// What one completed mark walked and recorded; logged once per mark
@@ -333,11 +339,17 @@ struct ConsolidationPlan {
 
 /// One catalog segment under an epoch's mark (`retained_window`).
 struct WindowSegment {
-    retained_ids: Vec<BlockId>,
+    /// Blocks that must be retained when rewriting/consolidating this segment:
+    /// every block live in this mark PLUS any newly-dead block that was not
+    /// yet dead in the previous epoch's mark (`all \ (dead_prev ∩ dead_curr)`).
+    confirmed_retained_ids: Vec<BlockId>,
     digest: [u8; 32],
+    /// Current-epoch dead bitset (1 bit per segment index position).
+    dead_bits: Vec<u8>,
     dead_blocks: usize,
-    dead_bytes: u64,
-    live_bytes: u64,
+    confirmed_dead_blocks: usize,
+    confirmed_dead_bytes: u64,
+    confirmed_live_bytes: u64,
 }
 
 /// A consolidation with its victims' retained blocks, ready to build.
@@ -359,6 +371,7 @@ struct PreviousEpoch {
     /// observation; marks play no part in their confirmation.
     orphan_observation: BTreeMap<String, u64>,
     segment_dead: BTreeMap<Uuid, [u8; 32]>,
+    segment_dead_bits: BTreeMap<Uuid, Vec<u8>>,
 }
 
 /// One run of single-file deletion holds (docs/TOFUDB_ONLINE_GC.md, "One
@@ -640,6 +653,7 @@ impl OnlineGarbageCollector {
                 temp_candidate: None,
                 orphan_observation: BTreeMap::new(),
                 segment_dead: BTreeMap::new(),
+                segment_dead_bits: BTreeMap::new(),
             },
             suspects_parity: 0,
             next_epoch_not_before: Instant::now(),
@@ -998,6 +1012,7 @@ impl OnlineGarbageCollector {
             suspects_next: None,
             temp_candidate_next: None,
             segment_dead_next: BTreeMap::new(),
+            segment_dead_bits_next: BTreeMap::new(),
             unlinked_loose: Vec::new(),
             confirmed_temp: None,
             rewrite_victims: Vec::new(),
@@ -1084,8 +1099,14 @@ impl OnlineGarbageCollector {
         };
 
         // Phase 5: rotate epoch memory and publish metrics.
+        // Capture pending confirmation flags BEFORE `take` empties them so
+        // `found_work` keeps the minimum interval instead of backing off up to
+        // 1 hour while dead segments wait for their second mark.
+        let has_pending_temp = epoch.temp_candidate_next.is_some();
+        let has_pending_segment_dead = !epoch.segment_dead_next.is_empty();
         self.previous.temp_candidate = epoch.temp_candidate_next.take();
         self.previous.segment_dead = std::mem::take(&mut epoch.segment_dead_next);
+        self.previous.segment_dead_bits = std::mem::take(&mut epoch.segment_dead_bits_next);
         if let Some(marks) = epoch.marks.take() {
             let _ = marks.cleanup();
         }
@@ -1107,8 +1128,8 @@ impl OnlineGarbageCollector {
             || epoch.rewrite_planned
             || epoch.compaction_planned
             || epoch.tracked_suspects > 0
-            || !epoch.segment_dead_next.is_empty()
-            || epoch.temp_candidate_next.is_some();
+            || has_pending_segment_dead
+            || has_pending_temp;
         self.note_epoch_finished(epoch.started.elapsed(), &epoch, &segment_reclaim);
         Ok((OnlineGarbageCollectionOutcome::EpochComplete, found_work))
     }
@@ -1611,26 +1632,22 @@ impl OnlineGarbageCollector {
         let mut candidates: Vec<_> = epoch.pressure_candidates.clone();
         // Prefer fully-dead and lowest-retained-byte segments first so catalog
         // pressure frees maximum segment slots and disk space per consolidation.
-        candidates.sort_by_key(|(reference, retained, _)| {
-            let estimated_retained_bytes = if *retained == 0 {
-                0
-            } else {
-                reference.file_bytes.saturating_mul(*retained as u64)
-                    / u64::from(reference.block_count.max(1))
-            };
-            (estimated_retained_bytes, reference.file_bytes)
+        candidates.sort_by_key(|(reference, _retained, _dead, live_bytes)| {
+            (*live_bytes, reference.file_bytes)
         });
         let mut victims = Vec::new();
         let mut retained_bytes = 0_u64;
         let mut retained_blocks = 0_usize;
         // The replacement is one segment: its retained union must fit the
-        // segment format (blocks and payload bytes), not only the budget. A
-        // victim's file bytes bound its retained payload from above.
+        // segment format (blocks and payload bytes) and temporary budget. Use
+        // the exact measured `live_bytes` (plus segment index framing) instead
+        // of full `reference.file_bytes` so mostly-dead large segments can
+        // consolidate cleanly.
         let byte_limit = self
             .budget
             .maximum_temporary_bytes
             .min(MAX_SEGMENT_PAYLOAD_BYTES);
-        for (reference, retained, _) in candidates {
+        for (reference, retained, _, live_bytes) in candidates {
             if victims.len() >= PRESSURE_CONSOLIDATION_VICTIMS {
                 break;
             }
@@ -1638,7 +1655,7 @@ impl OnlineGarbageCollector {
             let next_bytes = if retained == 0 {
                 retained_bytes
             } else {
-                retained_bytes.saturating_add(reference.file_bytes)
+                retained_bytes.saturating_add(live_bytes)
             };
             let next_blocks = retained_blocks + retained;
             if retained != 0 && (next_bytes > byte_limit || next_blocks > MAX_SEGMENT_BLOCKS) {
@@ -1675,15 +1692,13 @@ impl OnlineGarbageCollector {
     ) -> io::Result<Vec<WindowSegment>> {
         let mut window = Vec::with_capacity(selected.len());
         let mut lengths = Vec::with_capacity(selected.len());
+        let store = blocks.payload_segment_store()?;
         for reference in selected {
             if stop.load(Ordering::Acquire) {
                 return Err(would_block("online GC epoch stopped"));
             }
-            blocks.verify_payload_segment(reference)?;
-            let segment = blocks
-                .payload_segment_store()?
-                .open_segment(reference.segment_id)?;
-            let (block_ids, segment_lengths): (Vec<_>, Vec<_>) = segment.index_entries().unzip();
+            let (block_ids, segment_lengths) =
+                store.verified_index_block_ids_and_lengths(reference)?;
             window.push(block_ids);
             lengths.push(segment_lengths);
         }
@@ -1692,11 +1707,10 @@ impl OnlineGarbageCollector {
         }
         let mut retained_window = window.clone();
         marks.retain_live_ids_per_segment(&mut retained_window)?;
-        Ok(window
-            .into_iter()
-            .zip(retained_window)
-            .zip(lengths)
-            .map(|((block_ids, mut retained_ids), lengths)| {
+        Ok(selected
+            .iter()
+            .zip(window.into_iter().zip(retained_window).zip(lengths))
+            .map(|(reference, ((block_ids, mut retained_ids), lengths))| {
                 if let Some(protected) = epoch
                     .capture
                     .snapshot
@@ -1708,21 +1722,51 @@ impl OnlineGarbageCollector {
                     }
                 }
                 let digest = dead_set_digest(&block_ids, &retained_ids);
-                let mut dead_bytes = 0;
-                let mut live_bytes = 0;
-                for (block_id, length) in block_ids.iter().zip(lengths) {
-                    if retained_ids.binary_search(block_id).is_ok() {
-                        live_bytes += u64::from(length);
+                let prev_bits = self.previous.segment_dead_bits.get(&reference.segment_id);
+                let mut dead_bits = vec![0_u8; block_ids.len().div_ceil(8)];
+                let mut confirmed_retained_ids = Vec::with_capacity(retained_ids.len());
+                let mut dead_blocks = 0_usize;
+                let mut confirmed_dead_blocks = 0_usize;
+                let mut confirmed_dead_bytes = 0_u64;
+                let mut confirmed_live_bytes = 0_u64;
+                // Both `block_ids` and `retained_ids` are strictly sorted, so
+                // one linear two-pointer pass replaces O(N log N) binary searches.
+                let mut ri = 0_usize;
+                for (pos, (block_id, length)) in block_ids.iter().zip(lengths).enumerate() {
+                    let is_live_now = if ri < retained_ids.len() && retained_ids[ri] == *block_id {
+                        ri += 1;
+                        true
                     } else {
-                        dead_bytes += u64::from(length);
+                        false
+                    };
+                    if is_live_now {
+                        confirmed_retained_ids.push(*block_id);
+                        confirmed_live_bytes += u64::from(length);
+                    } else {
+                        dead_blocks += 1;
+                        dead_bits[pos >> 3] |= 1_u8 << (pos & 7);
+                        let was_dead_prev = prev_bits
+                            .and_then(|bits| bits.get(pos >> 3))
+                            .is_some_and(|byte| (byte & (1_u8 << (pos & 7))) != 0);
+                        if was_dead_prev {
+                            confirmed_dead_blocks += 1;
+                            confirmed_dead_bytes += u64::from(length);
+                        } else {
+                            // First-mark dead only: retain safely until confirmed
+                            // dead by a second consecutive mark (rule S1).
+                            confirmed_retained_ids.push(*block_id);
+                            confirmed_live_bytes += u64::from(length);
+                        }
                     }
                 }
                 WindowSegment {
-                    dead_blocks: block_ids.len() - retained_ids.len(),
-                    retained_ids,
+                    confirmed_retained_ids,
                     digest,
-                    dead_bytes,
-                    live_bytes,
+                    dead_bits,
+                    dead_blocks,
+                    confirmed_dead_blocks,
+                    confirmed_dead_bytes,
+                    confirmed_live_bytes,
                 }
             })
             .collect())
@@ -1749,16 +1793,20 @@ impl OnlineGarbageCollector {
             let window = self.retained_window(epoch, blocks, marks, selected, stop)?;
             for (reference, segment) in selected.iter().zip(window) {
                 let WindowSegment {
-                    retained_ids,
+                    confirmed_retained_ids,
                     digest,
+                    dead_bits,
                     dead_blocks: dead,
-                    dead_bytes,
-                    live_bytes,
+                    confirmed_dead_blocks,
+                    confirmed_dead_bytes,
+                    confirmed_live_bytes,
                 } = segment;
-                let confirmed = dead != 0
-                    && self.previous.segment_dead.get(&reference.segment_id) == Some(&digest);
+                let confirmed = confirmed_dead_blocks > 0;
                 if dead != 0 {
                     epoch.segment_dead_next.insert(reference.segment_id, digest);
+                    epoch
+                        .segment_dead_bits_next
+                        .insert(reference.segment_id, dead_bits);
                 }
                 // Catalog-pressure consolidation candidates: any segment with
                 // two-mark-confirmed dead content, or a small fully-live file
@@ -1768,18 +1816,21 @@ impl OnlineGarbageCollector {
                         || (dead == 0
                             && reference.file_bytes <= self.budget.maximum_temporary_bytes / 4))
                 {
-                    epoch
-                        .pressure_candidates
-                        .push((*reference, retained_ids.len(), dead));
+                    epoch.pressure_candidates.push((
+                        *reference,
+                        confirmed_retained_ids.len(),
+                        confirmed_dead_blocks,
+                        confirmed_live_bytes,
+                    ));
                 }
-                // A rewrite copies the live bytes to free the dead ones, so
-                // it runs once a segment frees at least what it copies: the
-                // bytes rewriting copies never exceed the bytes it reclaims,
-                // and every segment it leaves is at least half live.
+                // A rewrite copies the retained live bytes to free the
+                // two-mark-confirmed dead ones, so it runs once a segment frees
+                // at least what it copies and the replacement payload fits the
+                // temporary disk budget.
                 if confirmed
-                    && (retained_ids.is_empty()
-                        || (dead_bytes >= live_bytes
-                            && reference.file_bytes <= self.budget.maximum_temporary_bytes))
+                    && (confirmed_retained_ids.is_empty()
+                        || (confirmed_dead_bytes >= confirmed_live_bytes
+                            && confirmed_live_bytes <= self.budget.maximum_temporary_bytes))
                 {
                     epoch.rewrite_planned = true;
                     epoch.rewrite_victims.push(*reference);
@@ -1855,7 +1906,7 @@ impl OnlineGarbageCollector {
             let retained_per_victim = self
                 .retained_window(epoch, blocks, marks, &plan.victims, stop)?
                 .into_iter()
-                .map(|segment| segment.retained_ids)
+                .map(|segment| segment.confirmed_retained_ids)
                 .collect::<Vec<_>>();
             let plan = ConsolidationPlanBuild {
                 victims: plan.victims,
@@ -1877,7 +1928,10 @@ impl OnlineGarbageCollector {
                     epoch.consolidated_victims += u64::from(metrics.victims);
                 }
                 Err(error) => {
-                    if error.kind() == io::ErrorKind::WouldBlock {
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+                    ) {
                         if let Some((segment, _)) = built {
                             self.discard_built_segment(blocks, &segment);
                         }
@@ -1893,24 +1947,25 @@ impl OnlineGarbageCollector {
             let window = self.retained_window(epoch, blocks, marks, selected, stop)?;
             for (reference, segment) in selected.iter().zip(window) {
                 let WindowSegment {
-                    retained_ids,
-                    digest,
+                    confirmed_retained_ids,
+                    confirmed_dead_blocks,
                     ..
                 } = segment;
-                if epoch.segment_dead_next.get(&reference.segment_id) != Some(&digest) {
+                if confirmed_dead_blocks == 0 {
                     continue;
                 }
                 // Segment rewrite: build off-mutex, publish under one hold.
                 if stop.load(Ordering::Acquire) {
                     return Err(would_block("online GC epoch stopped"));
                 }
-                let built = self.build_replacement_segment(blocks, reference, &retained_ids)?;
+                let built =
+                    self.build_replacement_segment(blocks, reference, &confirmed_retained_ids)?;
                 let built_reference = built.as_ref().map(|built| built.1);
                 let publish = publish_under_hold(database, blocks, stop, |database| {
                     database.online_gc_finish_segment_reclaim(
                         reference.segment_id,
                         reference,
-                        &retained_ids,
+                        &confirmed_retained_ids,
                         built_reference,
                     )
                 });
@@ -1924,14 +1979,15 @@ impl OnlineGarbageCollector {
                         }
                     }
                     Err(error) => {
-                        // WouldBlock always proves the publish never happened
-                        // (physical-lane busy, catalog moved, relink fence), so
-                        // the built file is still ours to discard and the
-                        // segment confirms again next epoch. Every other error
-                        // may follow a durable publish: the built segment is
-                        // then either catalog-referenced or an orphan a later
-                        // epoch sweeps — discarding it could destroy live data.
-                        if error.kind() == io::ErrorKind::WouldBlock {
+                        // WouldBlock or NotFound (victim concurrently merged or
+                        // replaced by pack adoption/history promotion) proves
+                        // our replacement was never published, so discard the
+                        // built segment and continue reclaiming the remaining
+                        // victims without aborting the epoch.
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::NotFound
+                        ) {
                             if let Some((segment, _)) = built {
                                 self.discard_built_segment(blocks, &segment);
                             }
@@ -2288,7 +2344,7 @@ pub struct OnlineGarbageCollectionDriver<D: OnlineGcDatabase = AuthorityDatabase
 
 /// The cache/write-path budget fields a refresh may re-apply, in
 /// `DaemonResourceBudget` order.
-type ResourceBudgetKey = (usize, usize, usize, u64, u64, usize);
+type ResourceBudgetKey = (usize, usize, usize, u64, u64, usize, usize);
 
 /// Epoch-end budget refresh: cache sizes derive from the launch probe,
 /// but host headroom at 03:00 need not match launch. Re-observe and
@@ -2314,6 +2370,7 @@ fn refresh_resource_budgets<D: OnlineGcDatabase>(
         budget.overlay_wal_watermark_bytes,
         budget.checkpoint_materialize_batch_bytes,
         budget.payload_segment_cache_bytes,
+        budget.resident_projections_max_bytes,
     );
     if *applied == Some(key) {
         return;
@@ -2324,6 +2381,7 @@ fn refresh_resource_budgets<D: OnlineGcDatabase>(
     let Ok(authority) = guard.gc_database_mut() else {
         return;
     };
+    authority.configure_resident_projections_budget(budget.resident_projections_max_bytes);
     if authority
         .configure_hot_data_caches(budget.block_cache_bytes, budget.entity_page_cache_bytes)
         .is_ok()

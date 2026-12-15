@@ -1050,10 +1050,13 @@ fn build_replica_until(
     if database.is_poisoned() {
         return Err(io::Error::other("storage.v2 authority mutex is poisoned"));
     }
-    if let Some(view) = published.filter(|_| matches!(purpose, ReplicaPurpose::Query)) {
+    if let Some(view) = published {
         let result = {
             let _probe = crate::request_profile::Probe::new(crate::request_profile::REPLICA_BUILD);
-            view.try_build()
+            match purpose {
+                ReplicaPurpose::Query => view.try_build(),
+                ReplicaPurpose::Preparation => view.try_build_preparation(),
+            }
         };
         match result {
             Some(Ok(replica)) => return Ok(ReplicaBuildOutcome::Built(replica)),
@@ -2465,7 +2468,7 @@ fn prepare_parallel_ir(
     // blob bytes; dropping the facade must not release either prematurely.
     drop(replica);
     drop(preparation_timer);
-    let prepared = match prepared {
+    let mut prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error)
             if error.kind() == io::ErrorKind::WouldBlock
@@ -2487,6 +2490,19 @@ fn prepare_parallel_ir(
             ))
         }
     };
+    // Pre-validate, frame, and BLAKE3-hash staged stream appends completely
+    // off-lock before acquiring the commit mutex.
+    if let Some(tx) = prepared.transaction.as_mut() {
+        if let Err(error) = tx.preencode_off_lock() {
+            return Ok(ParallelPreparationOutcome::Finished(
+                RequestDispatch::Responded(session.finish_admitted(
+                    admitted,
+                    Err(crate::semantic_executor::map_storage_error(error)),
+                    Vec::new(),
+                )),
+            ));
+        }
+    }
     Ok(ParallelPreparationOutcome::Prepared(prepared))
 }
 
@@ -3073,7 +3089,7 @@ mod snapshot_capture_deadline_tests {
                 },
                 &admission,
                 ReplicaPurpose::Preparation,
-                Some(&view),
+                None,
             )
             .unwrap();
             if connection_closes {
@@ -3082,6 +3098,19 @@ mod snapshot_capture_deadline_tests {
                 assert!(matches!(outcome, ReplicaBuildOutcome::DeadlineElapsed));
             }
             assert!(started.elapsed() < Duration::from_secs(1));
+            // With an active PublishedQueryView, Preparation captures lock-free even while
+            // the authority mutex is held, and releases its pin cleanly on drop.
+            let lock_free = build_replica_until(
+                &database,
+                20,
+                &mut || true,
+                &admission,
+                ReplicaPurpose::Preparation,
+                Some(&view),
+            )
+            .unwrap();
+            assert!(matches!(lock_free, ReplicaBuildOutcome::Built(_)));
+            drop(lock_free);
             drop(held);
             assert_eq!(
                 database

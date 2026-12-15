@@ -587,3 +587,159 @@ pub(in super::super) fn compile_record(
         command_effects,
     })
 }
+
+pub(in super::super) fn compile_hybrid_index_search(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<TransactionIr, SemanticExecutionError> {
+    let payload = payload_object(&admitted.request.payload)?;
+    let tenant_id = admitted
+        .request
+        .tenant_id
+        .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+    let owner_user_id = admitted.request.owner_id;
+    if let Some(uid_val) = payload.get("user_id") {
+        let uid = uid_val
+            .as_u64()
+            .filter(|id| *id > 0)
+            .ok_or(SemanticExecutionError::InvalidPayload)?;
+        if uid != owner_user_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
+    }
+    let namespace = match payload.get("namespace") {
+        None | Some(Value::Null) => crate::hybrid_index::OWNER_MEMORY_NAMESPACE.to_owned(),
+        Some(Value::String(ns)) if !ns.is_empty() && ns.chars().count() <= 128 => ns.clone(),
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let query = match payload.get("query").or_else(|| payload.get("text")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.chars().count() <= 4096 => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let embedding = match payload.get("embedding") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.is_empty() => None,
+        Some(Value::Array(arr)) if arr.len() <= 8192 => {
+            let mut vec = Vec::with_capacity(arr.len());
+            for item in arr {
+                let v = item
+                    .as_f64()
+                    .ok_or(SemanticExecutionError::InvalidPayload)? as f32;
+                if !v.is_finite() {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                vec.push(v);
+            }
+            Some(vec)
+        }
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let scope = match payload.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.chars().count() <= 256 => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let mut metadata_eq = std::collections::BTreeMap::new();
+    if let Some(meta_val) = payload.get("metadata_eq") {
+        match meta_val {
+            Value::Null => {}
+            Value::Object(map) if map.len() <= 16 => {
+                for (k, v) in map {
+                    if k.is_empty() || k.chars().count() > 128 {
+                        return Err(SemanticExecutionError::InvalidPayload);
+                    }
+                    metadata_eq.insert(k.clone(), v.clone());
+                }
+            }
+            _ => return Err(SemanticExecutionError::InvalidPayload),
+        }
+    }
+    let limit = match payload.get("limit") {
+        None | Some(Value::Null) => 20usize,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| (1..=1000).contains(v))
+            .ok_or(SemanticExecutionError::InvalidPayload)?,
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let rrf_k = match payload.get("rrf_k") {
+        None | Some(Value::Null) => tofu_harness_index::DEFAULT_RRF_K,
+        Some(Value::Number(n)) => {
+            let v = n.as_f64().ok_or(SemanticExecutionError::InvalidPayload)? as f32;
+            if !v.is_finite() || v <= 0.0 {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            v
+        }
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let temporal_boost = match payload.get("temporal_boost") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(tb)) => {
+            let reference_time_ms = match tb.get("reference_time_ms") {
+                None | Some(Value::Null) => now_unix_ms,
+                Some(v) => v.as_u64().ok_or(SemanticExecutionError::InvalidPayload)?,
+            };
+            let half_life_ms = tb
+                .get("half_life_ms")
+                .and_then(Value::as_u64)
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            let weight = tb
+                .get("weight")
+                .and_then(Value::as_f64)
+                .filter(|w| w.is_finite() && *w >= 0.0)
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            Some(tofu_harness_index::TemporalBoost {
+                reference_time_ms,
+                half_life_ms,
+                weight,
+            })
+        }
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let include_records = match payload.get("include_records") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        _ => return Err(SemanticExecutionError::InvalidPayload),
+    };
+    let request = crate::hybrid_index::HybridSearchRequest {
+        namespace,
+        query,
+        embedding,
+        scope,
+        metadata_eq,
+        limit,
+        rrf_k,
+        temporal_boost,
+        include_records,
+    };
+    request.validate().map_err(map_storage_error)?;
+    Ok(TransactionIr {
+        tenant_id,
+        owner_user_id,
+        operation: admitted.operation.name.to_owned(),
+        operation_kind: admitted.operation.kind,
+        steps: vec![TransactionIrStep::HybridIndexSearch { request, slot: 0 }],
+        result: TransactionIrResult::SlotOrLiteral {
+            slot: 0,
+            missing: br#"{"mode":"empty","count":0,"hits":[]}"#.to_vec(),
+        },
+        command_effects: None,
+    })
+}

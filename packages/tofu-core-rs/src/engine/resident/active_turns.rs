@@ -309,15 +309,6 @@ impl ActiveTurnRegistry {
         self.stop_cv.notify_all();
     }
 
-    /// Block until a drain or stop has recorded its attribution on this registry.
-    #[cfg(test)]
-    pub(crate) fn wait_until_stop_attribution(&self) {
-        let mut guard = self.stop.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
-            guard = self.stop_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
     /// The stop this process is serving, if it stamped `reason`.
     pub fn current_stop_attribution(
         &self,

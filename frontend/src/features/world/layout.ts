@@ -84,8 +84,9 @@ export const tagStep = (pixel: number) => TAG_LEAD_PILL * tagUnit(pixel) + 1.5;
  * someone with their back to the viewer. A head desk's tag keeps its first line. */
 export function deskTagY(seat: Seat, line: number, pixel: number): number {
   const outward = line * tagStep(pixel);
-  if (seat.facing === 'down') return seat.cut - CELL.h * SEATED_SHOWN - 5 - (seat.desk.w > DESK_W ? 0 : outward);
-  return seat.y + 21 + outward;
+  const half = ((seat.desk.w > DESK_W ? TAG_LEAD_PILL : TAG_PILL) * tagUnit(pixel)) / 2;
+  if (seat.facing === 'down') return seat.cut - CELL.h * SEATED_SHOWN - half - 2 - (seat.desk.w > DESK_W ? 0 : outward);
+  return seat.y + 16 + half + outward;
 }
 
 /** The floor a plan laid out at `scale` keeps round its pods for desk tags at the fit zoom, the farthest the camera

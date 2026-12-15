@@ -104,10 +104,15 @@ const basename = (path: string) => norm(path).split(/[/\\]/).pop() || path;
 export function deskStateOf(row: ProjectDispatchHistoryRow, live: LiveStatus): DeskState | null {
   if (live === 'running') return 'working';
   const status = assignmentStatus(row);
-  if (status === 'running') return 'working';
-  if (row.revoked) return null;
   const resultRevision = row.execution?.resultRevision;
   const reviewed = !!row.review && (resultRevision == null || row.review.resultRevision >= resultRevision);
+  if (status === 'running') {
+    // Live runtime terminal verdicts override stale durable `running` rows immediately.
+    if (live === 'cancelled') return null;
+    if (live === 'failed') return reviewed ? null : 'failed';
+    return 'working';
+  }
+  if (row.revoked) return null;
   switch (status) {
     case 'queued': case 'waiting': return 'queued';
     case 'blocked': return 'blocked';

@@ -795,6 +795,8 @@ mod tests {
             control_errors: Vec::new(),
             finish_reason: Some("stop".into()),
             content: "ok".into(),
+            end_turn_reason: None,
+            silent: false,
             error_kind: None,
             error_detail: None,
             request_count: 1,

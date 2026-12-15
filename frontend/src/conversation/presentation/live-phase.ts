@@ -115,6 +115,10 @@ export function presentConversationRateLimit(
 }
 
 import type { TransientTurnPresentation } from '../domain/transient-turn';
+import {
+  humanizeCoordinatorToolName,
+  humanizeCoordinatorToolsList,
+} from './lead-signal-classification';
 
 export type LivePhaseText = (
   key: string, fallback: string, args?: Readonly<Record<string, string | number>>,
@@ -133,13 +137,30 @@ export function presentLivePhaseLabel(value: TransientTurnPresentation, text: Li
     : phase === 'executor_queued'
       ? 'Queued for processing…'
       : phase === 'worker_starting' ? 'Preparing context…' : '';
+  const localizedDetailArgs = (() => {
+    const rawArgs = value.detailArgs;
+    if (!rawArgs) return rawArgs;
+    if (value.detailKey === 'stream.phase.runningTools' && typeof rawArgs.tools === 'string') {
+      const friendly = humanizeCoordinatorToolsList(rawArgs.tools, text);
+      if (friendly !== rawArgs.tools) return { ...rawArgs, tools: friendly };
+    }
+    if ((value.detailKey === 'stream.phase.preparingToolCall'
+        || value.detailKey === 'stream.phase.runningToolIntent')
+        && typeof rawArgs.tool === 'string') {
+      const friendly = humanizeCoordinatorToolName(rawArgs.tool, text);
+      if (friendly) return { ...rawArgs, tool: friendly };
+    }
+    return rawArgs;
+  })();
   const localizedDetail = value.detailKey
-    ? text(value.detailKey, value.detail || value.label || phaseFallback, value.detailArgs) : '';
+    ? text(value.detailKey, value.detail || value.label || phaseFallback, localizedDetailArgs) : '';
   let label = localizedDetail || value.detail || value.label;
-  if (phase === 'warming') label = text('autopilot.warming', 'Autopilot is starting…');
+  if (phase === 'warming') label = text('autopilot.warming', 'Autonomous mode is starting…');
   else if (phase === 'thinking_active') label = text('stream.thinking.active', 'Thinking…');
   else if (phase === 'llm_thinking' && !label) label = text('stream.phase.generatingResponse', 'Generating response…');
-  else if (phase === 'tool_exec' && value.tools?.length && !localizedDetail) label = value.detail || value.tools.join(', ');
+  else if (phase === 'tool_exec' && value.tools?.length && !localizedDetail) {
+    label = value.detail || value.tools.map((tool) => humanizeCoordinatorToolName(tool, text) ?? tool).join(', ');
+  }
   else if (phase === 'retrying' && !localizedDetail && !value.detail) label = text('stream.phase.retrying', 'Retrying…');
   else if (phase === 'waiting' && !localizedDetail && !value.detail) label = text('stream.phase.waitingWorkerStatus', 'Working on your request…');
   else if (phase === 'responding' && !value.detail) label = text('stream.phase.generatingResponse', 'Generating response…');

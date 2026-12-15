@@ -6,6 +6,11 @@ import { t } from '../../i18n';
 import { markdownImagePreviewSource } from '../../markdown/images';
 import type { ToolPanelEntry } from '../presentation/grouped-turn-layout';
 import { coordinatorReportKind } from '../presentation/view-model/report-placement';
+import {
+  classifyInternalWakeTurn,
+  isCoordinatorIdleWaitProse,
+  isSilentBackgroundTurn,
+} from '../presentation/lead-signal-classification';
 import { RoundOutline } from './round-outline';
 import { disclosureChevron } from './renderers/icons';
 import { setStableAttribute, setStableHidden } from './renderers/stable-dom';
@@ -131,10 +136,18 @@ export function createConversationSurfaceDesign(options: ConversationSurfaceOpti
     },
     decorate(node, part) { className(node, PART_CLASSES[part]); },
     turnShell(node, turn) {
-      className(node, `conversation-turn message${turn.actor === 'human' ? ' user-msg' : ''}${
+      const internalWake = classifyInternalWakeTurn(turn) !== null;
+      const silentActivity = isSilentBackgroundTurn(turn);
+      const idleWait = !silentActivity && turn.actor === 'assistant' && turn.status === 'completed'
+        && turn.blocks.some((block) => block.kind === 'text' && block.terminal
+          && isCoordinatorIdleWaitProse(block.markdown, turn));
+      className(node, `conversation-turn message${turn.actor === 'human' && !internalWake ? ' user-msg' : ''}${
         turn.actor !== 'human' && (turn.status === 'failed' || turn.status === 'interrupted')
           ? ' turn-failed' : ''}${
-        coordinatorReportKind(turn.kind) ? ' conversation-turn--coordinator-report' : ''}`);
+        coordinatorReportKind(turn.kind) ? ' conversation-turn--coordinator-report' : ''}${
+        internalWake ? ' conversation-turn--internal-wake' : ''}${
+        silentActivity ? ' conversation-turn--silent-activity' : ''}${
+        idleWait ? ' conversation-turn--idle-wait' : ''}`);
     },
     toolPanelHeader(node, panel) {
       // The panel is its own paper card, so its header leads with a glyph tile

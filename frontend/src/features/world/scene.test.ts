@@ -3,11 +3,13 @@
  * Workers' attempts end and restart every few seconds. The floor plan must not change, nobody may pop in or out,
  * and a floor plan that does change (a new pod) blends instead of jumping. Canvas painting is not exercised here
  * (frontend/src drives the real canvas). */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createCamera } from '../office-game/engine/camera';
 import type { WorldArt } from './art';
 import { projectOffice, type DeskDocument, type Office, type TeamInput } from './model';
 import { createWorldScene, type WorldScene } from './scene';
+import { statusOf } from './scene-layers';
+import { createActor } from './actors';
 
 const LABELS = { router: 'Router', watchdog: 'Watchdog', lead: (team: string) => `Lead of ${team}` };
 const STEP = 1000 / 60;
@@ -190,25 +192,33 @@ describe('office scene', () => {
     const activeWake = scene.scene.nextWake(10_000, false);
     expect(activeWake).toBeGreaterThan(0);
     expect(activeWake).toBeLessThanOrEqual(125);
-    // All idle -> slower ambient wake (<= 250ms, > 0).
-    scene.update(officeWith(0), false);
-    run(scene, 25_000);
-    const idleWake = scene.scene.nextWake(40_000, false);
-    expect(idleWake).toBeGreaterThan(0);
-    expect(idleWake).toBeLessThanOrEqual(250);
-    // Popping a real "+¥" wage particle requests smooth frames (0) until finished.
-    scene.popWage('lead-tofu', 3.5);
-    expect(scene.scene.nextWake(40_000, false)).toBe(0);
-    run(scene, 2500);
-    expect(scene.scene.nextWake(43_000, false)).toBeGreaterThan(0);
-    // Static exception/decision emphasis stays on beat-locked cadence (> 0, <= 125ms) rather than 60-144Hz spinning.
-    const alarmed = officeWith(0);
-    for (const person of alarmed.people.values()) person.emphasis = 'exception';
-    scene.update(alarmed, false);
-    run(scene, 2000);
-    const alarmWake = scene.scene.nextWake(46_000, false);
-    expect(alarmWake).toBeGreaterThan(0);
-    expect(alarmWake).toBeLessThanOrEqual(125);
+    // Truly all-idle office (no working/waiting people on any team) sleeps until the next wall-clock minute (0% idle CPU).
+    const originSpy = vi.spyOn(performance, 'timeOrigin', 'get').mockReturnValue(Date.UTC(2026, 0, 1, 10, 0, 0));
+    try {
+      const idleOffice = projectOffice(0, [
+        input('/router', 'router', 'router', [], []),
+        input('/tofu', 'project', 'lead-tofu', [], []),
+      ], LABELS);
+      scene.update(idleOffice, false);
+      run(scene, 25_000);
+      const idleWake = scene.scene.nextWake(40_000, false);
+      expect(idleWake).toBe(20_000);
+      // Popping a real "+¥" wage particle requests smooth frames (0) until finished.
+      scene.popWage('lead-tofu', 3.5);
+      expect(scene.scene.nextWake(40_000, false)).toBe(0);
+      run(scene, 2500);
+      expect(scene.scene.nextWake(43_000, false)).toBe(17_000);
+      // Static exception/decision emphasis stays on beat-locked cadence (> 0, <= 125ms) rather than 60-144Hz spinning.
+      const alarmed = officeWith(0);
+      for (const person of alarmed.people.values()) person.emphasis = 'exception';
+      scene.update(alarmed, false);
+      run(scene, 2000);
+      const alarmWake = scene.scene.nextWake(46_000, false);
+      expect(alarmWake).toBeGreaterThan(0);
+      expect(alarmWake).toBeLessThanOrEqual(125);
+    } finally {
+      originSpy.mockRestore();
+    }
   });
 
   it('exposes interactive office facilities and promotes double-tap on a person to live chat mode', () => {
@@ -239,5 +249,67 @@ describe('office scene', () => {
     scene.scene.activate('lead-tofu', 'pointer');
     expect(opened[1]).toEqual({ kind: 'person', id: 'lead-tofu' });
     expect(opened[2]).toEqual({ kind: 'person', id: 'lead-tofu', mode: 'chat' });
+  });
+
+  it('keeps accessible DOM targets stable during walking animations while live pointer hit-testing tracks walkers', () => {
+    const scene = mount();
+    scene.update(officeWith(5), false);
+    run(scene, 1000);
+    // Delegate a new worker so they walk IN from the entrance to their desk.
+    scene.update(officeWith(6), false);
+    const before = scene.scene.targets();
+    expect(before.some(t => t.id === 'worker-6')).toBe(true);
+    // Advance mid-walk: targets array reference stays unchanged (0 DOM target mutations per frame).
+    run(scene, 1200);
+    expect(scene.scene.targets()).toBe(before);
+    const walker = actor(scene, 'worker-6')!;
+    expect(walker.walking).toBe(true);
+    // Live pointer hit-testing still finds the walking worker at their real-time pose.
+    expect(scene.scene.hit({ x: walker.pose!.x, y: walker.pose!.y - 10 })).toBe('worker-6');
+    // Once the walk settles at the desk, targets refresh cleanly.
+    run(scene, 25_000);
+    expect(scene.scene.targets()).not.toBe(before);
+    expect(scene.scene.targets().some(t => t.id === 'worker-6')).toBe(true);
+  });
+
+  it('supports marquee box selection, clickable room mini-Kanban targets, and distinct blocked status', () => {
+    const opened: unknown[] = [];
+    const marqueeLog: Array<{ ids: string[]; commit: boolean }> = [];
+    const scene = createWorldScene({
+      open: target => opened.push(target),
+      wake() {},
+      camera: createCamera(1280, 720),
+      fontFamily: 'sans-serif',
+      text: TEXT,
+      art: ART,
+      onMarqueeChange: (ids, commit) => marqueeLog.push({ ids, commit }),
+    });
+    scene.setViewport(1920, 1000);
+    const base = officeWith(4);
+    const tofuTeam = base.teams.find(team => team.key === '/tofu')!;
+    tofuTeam.board = { done: 1, active: 1, total: 2, summary: 'Ship engine', tasks: [{ title: 'Perf', status: 'in_progress' }, { title: 'Audit', status: 'completed' }] };
+    scene.update(base, false);
+    run(scene, 1000);
+
+    // Room mini-Kanban board is an interactive target that opens the Lead's board expanded.
+    const boardTarget = scene.scene.targets().find(t => t.id === 'room-board:/tofu');
+    expect(boardTarget).toBeDefined();
+    scene.scene.activate('room-board:/tofu', 'pointer');
+    expect(opened[0]).toEqual({ kind: 'person', id: 'lead-tofu', mode: 'board' });
+
+    // Marquee selection over the whole floor captures every seated person; tapFloor clears it.
+    scene.scene.selectRect!({ x: 0, y: 0, width: 3000, height: 3000 }, true);
+    expect(scene.marqueeIds().length).toBeGreaterThanOrEqual(4);
+    expect(marqueeLog[marqueeLog.length - 1].commit).toBe(true);
+    scene.scene.tapFloor!({ x: 10, y: 10 });
+    expect(scene.marqueeIds()).toEqual([]);
+
+    // Blocked assignments project to distinct 'blocked' status vs queued 'waiting'.
+    const layout = scene.layout()!;
+    const blockedPerson = { ...tofuTeam.workers[0], state: 'waiting' as const, assignment: { assignmentId: 'a1', status: 'blocked' as const, resultRevision: null, turnId: null } };
+    const queuedPerson = { ...tofuTeam.workers[1], state: 'waiting' as const, assignment: { assignmentId: 'a2', status: 'queued' as const, resultRevision: null, turnId: null } };
+    const home = { kind: 'seat' as const, zone: '/tofu', slot: 0 };
+    expect(statusOf(createActor(blockedPerson, home, { kind: 'seat' }, layout, 'instant'))).toBe('blocked');
+    expect(statusOf(createActor(queuedPerson, home, { kind: 'seat' }, layout, 'instant'))).toBe('waiting');
   });
 });

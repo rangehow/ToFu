@@ -373,6 +373,16 @@ classification).
   authoritative liveness with zero magic thresholds); adding per-project fan-out caps (violates
   Standing Principle 3, `ResourceClass::Unlimited`).
 
+### Office facts & real-time sync consistency (2026-12-15)
+
+- **Problem:** Four state-projection bugs broke truth parity between live Workers and the Office game views:
+  (1) `packages/tofu-front-rs/host/src/routes/router/office_reports.rs` classified every non-coordinator conversation in `non_coordinator_convs`, permanently blacklisting delegated Worker scope notifications after their first event;
+  (2) `packages/tofu-front-rs/host/src/routes/router/office_facts.rs` projected every `worker_job.active.list` row (including `queued` and `suspended`) and inactive swarms/commands as `busy`, and lacked a `placements_by_conv` fallback before `execution.attemptId` was stamped;
+  (3) `frontend/src/features/world/live.ts` omitted `fact.projectPath` matching in `teamFor`, silently dropped unlisted `busy: set` facts, left stale running assignments unsettled when `busy: cleared` lacked `assignmentId`, and kept stale coalesced hint timers alive across push reconnects;
+  (4) `frontend/src/features/world/model.ts` seated revoked non-running assignments as `'waiting'` and `frontend/src/features/lead-office/projection.ts` (`deskStateOf`) let stale durable `running` rows override live terminal `cancelled`/`failed` verdicts.
+- **Decision:** Track all bound coordinators, Watchdog, assigned Workers, active busy runs, decisions, and alarms in `OfficeProjection::all_tracked_convs()` so `office_reports.rs` (`non_office_convs`) ignores only unrelated personal chats while delivering 100% of Worker lifecycle diffs; filter `worker_job.active.list`, `backgroundCommands`, and `swarms` to genuinely running states and attach `placements_by_conv` fallback in `office_facts.rs`; match `projectPath`, refresh unlisted busy teams, settle stale assignments on `busy: cleared`, and flush coalesced hint timers on reconnect in `world/live.ts`; drop revoked non-running desks in `world/model.ts` and honor live terminal verdicts in `lead-office/projection.ts`.
+- **Alternatives rejected:** Reintroducing fixed-interval frontend polling or disabling `non_office_convs` filtering globally (would re-trigger personal-chat fan-out storms; violates Standing Principle 5).
+
 ## Invariants
 
 - One Coordinator binding per project; one board; one dispatch authority.

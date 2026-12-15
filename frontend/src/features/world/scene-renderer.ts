@@ -7,15 +7,15 @@ import { spriteArt, type SpriteName } from './art';
 import { BOARD_GRID, ROOM_CLOCK, SEATS_PER_POD, shelfSlots, TAG_GAP, TROPHY_H, TROPHY_W, type OfficeLayout, type Rect } from './layout';
 import type { Office, Person, Team, Trophy } from './model';
 import { drawInside, PALETTE, rr, type Atlas } from './paint';
-import { drawGrade, gradeAt, wallClock } from './diorama';
+import { BACK_WALL, drawGrade, gradeAt, wallClock } from './diorama';
 import {
-  alarmRing, drawPayrollWallBoard, drawRoomBoard, drawSwarmOrbs, drawTerminalBadge, drawWageStack,
+  alarmRing, blockedBubble, drawPayrollWallBoard, drawRoomBoard, drawSwarmOrbs, drawTerminalBadge, drawWageStack,
   drawWatchdogMonitor, flicker, glow, nameTag, steam, tagBox, thinking, type createParticles, type Status,
 } from './life';
 import { formatWageCny, wageTier } from './payroll';
 import { fitLabel } from './label-fit';
 import { createRoomSigns, paintPlaceSign } from './signs';
-import { samePlace, seatAt } from './routes';
+import { LEAD_SLOT, samePlace, seatAt } from './routes';
 import { sheetFor } from './sprites';
 import { easeOutBack, type Blend } from './tween';
 import {
@@ -32,10 +32,12 @@ export interface SceneRenderState {
   still: boolean;
   theme: WorldTheme;
   shapeKey: string;
+  teamColorsKey: string;
   actorsVersion: number;
   reveal: number;
   furniture: number;
   selected: string;
+  marqueeSelected: ReadonlySet<string>;
   tip: { id: string; alpha: number };
   actors: ReadonlyMap<string, Actor>;
   teamsByKey: ReadonlyMap<string, Team>;
@@ -57,6 +59,10 @@ export function createSceneRenderer(
   const { art, text } = ports;
   const font = (size: number, weight = 600) => `${weight} ${size}px ${ports.fontFamily}`;
   const signs = createRoomSigns(ports.fontFamily);
+  let cachedMinute = -1;
+  let cachedDate = new Date();
+  let tipCache: { key: string; name: string; detail: string; width: number; height: number } | null = null;
+  const overlapsRect = (a: Rect, b: Rect) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
   /** A sprite at (x, y, w, h), only its part inside `room` when given. */
   function sprite(ctx: CanvasRenderingContext2D, name: SpriteName, x: number, y: number, w: number, h: number, room: Rect | null = null) {
@@ -108,15 +114,16 @@ export function createSceneRenderer(
     ctx.globalAlpha = alpha;
   }
 
-  /** Text remains in screen pixels, while the plaques move with their rooms. Keep the back-wall clocks clear. */
+  /** Text remains in screen pixels, while the plaques move with their rooms. Keep the back-wall clocks clear.
+   * Caller must already be in screen-space transform (`frame.screen()`). */
   function drawSigns(frame: SceneFrame, layout: OfficeLayout, teams: ReadonlyMap<string, Team>, blend: Blend, office: Office, reveal: number) {
     const { ctx, pixel } = frame;
     const scale = 1 / pixel;
+    const density = window.devicePixelRatio || 1;
     const place = (label: string, room: Rect, inset: number, fromBottom: number) => {
       const at = frame.project({ x: room.x + inset, y: room.y + room.h - fromBottom });
-      paintPlaceSign(ctx, ports.fontFamily, label, at.x, at.y, scale, (room.w - inset * 2) * scale);
+      paintPlaceSign(ctx, ports.fontFamily, label, at.x, at.y, scale, (room.w - inset * 2) * scale, density);
     };
-    frame.screen();
     ctx.globalAlpha = reveal;
     place(text.ownerPlate, layout.owner.room, 14, 20);
     if (layout.watchdog && office.teams.some(team => team.kind === 'watchdog')) {
@@ -130,9 +137,8 @@ export function createSceneRenderer(
       const at = frame.project(zone.banner);
       const edge = zone.x + zone.w - ROOM_CLOCK.fromRight - ROOM_CLOCK.radius;
       const routine = team.routine ? text.routine(team.routine, team.history) : '';
-      signs.draw(ctx, team, routine, at.x, at.y, scale, (edge - zone.banner.x) * scale - TAG_GAP, window.devicePixelRatio || 1);
+      signs.draw(ctx, team, routine, at.x, at.y, scale, (edge - zone.banner.x) * scale - TAG_GAP, density);
     }
-    frame.world();
   }
 
   function drawDocuments(ctx: CanvasRenderingContext2D, layout: OfficeLayout, office: Office, pending: ReadonlySet<string>, landed: ReadonlyMap<string, number>) {
@@ -214,22 +220,30 @@ export function createSceneRenderer(
     const edge = 4, pad = 10;
     const maxWidth = Math.min(300, viewWidth - insets.left - insets.right - 2 * (edge + pad));
     if (maxWidth <= 0) return;
+    const cacheKey = `${hit.id}|${hit.label}|${hit.detail}|${Math.round(maxWidth)}`;
+    let layout = tipCache?.key === cacheKey ? tipCache : null;
+    if (!layout) {
+      ctx.font = font(12, 500);
+      const detail = fitLabel(hit.detail, maxWidth, value => ctx.measureText(value).width);
+      const detailWidth = ctx.measureText(detail).width;
+      ctx.font = font(13, 700);
+      const name = fitLabel(hit.label.split(' · ', 1)[0], maxWidth, value => ctx.measureText(value).width);
+      const width = Math.max(ctx.measureText(name).width, detailWidth) + 2 * pad;
+      const height = detail ? 43 : 26;
+      layout = { key: cacheKey, name, detail, width, height };
+      tipCache = layout;
+    }
+    const { name, detail, width, height } = layout;
     const anchor = frame.project({ x: hit.x + hit.w / 2, y: hit.y });
     ctx.save();
     ctx.globalAlpha = alpha;
-    ctx.font = font(12, 500);
-    const detail = fitLabel(hit.detail, maxWidth, value => ctx.measureText(value).width);
-    const detailWidth = ctx.measureText(detail).width;
-    ctx.font = font(13, 700);
-    const name = fitLabel(hit.label.split(' · ', 1)[0], maxWidth, value => ctx.measureText(value).width);
-    const width = Math.max(ctx.measureText(name).width, detailWidth) + 2 * pad;
-    const height = detail ? 43 : 26;
     const left = Math.min(Math.max(anchor.x - width / 2, insets.left + edge), viewWidth - insets.right - width - edge);
     const top = Math.max(insets.top + edge, anchor.y - height - 8);
     rr(ctx, left + 1, top + 2, width, height, 7); ctx.fillStyle = 'rgba(10, 6, 3, 0.35)'; ctx.fill();
     rr(ctx, left, top, width, height, 7); ctx.fillStyle = '#281d15'; ctx.fill();
     ctx.strokeStyle = 'rgba(251, 241, 218, 0.24)'; ctx.lineWidth = 1; ctx.stroke();
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.font = font(13, 700);
     ctx.fillStyle = UI.cream; ctx.fillText(name, left + pad, top + 13.5);
     if (detail) { ctx.font = font(12, 500); ctx.fillStyle = '#deccb1'; ctx.fillText(detail, left + pad, top + 31); }
     ctx.restore();
@@ -253,7 +267,10 @@ export function createSceneRenderer(
       const team = teamsByKey.get(zone.key);
       if (!team) continue;
       ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key);
-      if (team.board?.tasks.length) drawRoomBoard(ctx, zone, team.board.tasks, palette.daylight);
+      if (team.board?.tasks.length) {
+        const boardId = `room-board:${zone.key}`;
+        drawRoomBoard(ctx, zone, team.board.tasks, palette.daylight, hoverId === boardId || focusId === boardId);
+      }
       const tier = wageTier(team.wageCny ?? 0);
       if (tier > 0) drawWageStack(ctx, zone.lead.desk.x + 8, zone.lead.desk.y + 8, tier, palette.daylight);
     }
@@ -289,7 +306,7 @@ export function createSceneRenderer(
 
   function draw(frame: SceneFrame, state: SceneRenderState) {
     const { ctx } = frame;
-    const { layout, office, blend, moving, still, theme, shapeKey, actorsVersion, reveal, furniture, selected, tip,
+    const { layout, office, blend, moving, still, theme, shapeKey, teamColorsKey, actorsVersion, reveal, furniture, selected, marqueeSelected, tip,
       actors, teamsByKey, pending, landed, drawnSheet, sheetFade, labelOf } = state;
     if (reveal <= 0) return;
     const devicePerUnit = (window.devicePixelRatio || 1) / frame.pixel;
@@ -298,7 +315,13 @@ export function createSceneRenderer(
     // The look follows the art actually shown, so a theme change reskins floor, furniture and people at once.
     const look = art.theme() ?? theme;
     const palette = PALETTE[look];
-    const date = new Date(performance.timeOrigin + frame.now);
+    const epochMs = performance.timeOrigin + frame.now;
+    const minuteBucket = Math.floor(epochMs / 60_000);
+    if (minuteBucket !== cachedMinute) {
+      cachedMinute = minuteBucket;
+      cachedDate = new Date(epochMs);
+    }
+    const date = cachedDate;
     const hour = date.getHours();
     const grade = gradeAt(hour);
     const atlas: Atlas | null = atlasSource && art.theme() ? { image: atlasSource, props: PROPS } : null;
@@ -308,12 +331,19 @@ export function createSceneRenderer(
 
     frame.world();
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    const m = ctx.getTransform();
-    const view = `${ctx.canvas.width}x${ctx.canvas.height}:${m.a}:${m.d}:${m.e}:${m.f}|${shapeKey}|${look}`;
+    // Pre-baked offscreen caches (floorLayer, podLayer, sheetLayer) already filter at 'high' quality once;
+    // keep per-frame live draws on fast bilinear ('low') to avoid 16-tap software bicubic stalls on every frame.
+    ctx.imageSmoothingQuality = 'low';
+    const wm = ctx.getTransform();
+    const viewMinX = wm.a ? -wm.e / wm.a : 0;
+    const viewMinY = wm.d ? -wm.f / wm.d : 0;
+    const viewMaxX = wm.a ? (ctx.canvas.width - wm.e) / wm.a : layout.width;
+    const viewMaxY = wm.d ? (ctx.canvas.height - wm.f) / wm.d : layout.height;
+    const inView = (x: number, y: number, w: number, h: number, margin = 0) =>
+      x + w + margin >= viewMinX && x - margin <= viewMaxX && y + h + margin >= viewMinY && y - margin <= viewMaxY;
     const settled = !moving && reveal >= 1 && (!atlas || furniture >= 1);
-    const colors = office.teams.map(team => team.color).join();
-    layers.drawFloorLayer(ctx, settled ? `${view}|${Boolean(atlas)}|${level}|${hour}|${colors}` : '',
+    const floorContentKey = settled ? `${shapeKey}|${look}|${Boolean(atlas)}|${hour}|${teamColorsKey}` : '';
+    layers.drawFloorLayer(ctx, layout, floorContentKey, devicePerUnit,
       target => layers.paintFloor(target, layout, blend, atlas, look, level, hour, teamsByKey, reveal, furniture));
     const hoverId = frame.hover, focusId = frame.focus;
     if (atlas) drawRoomOverlays(ctx, state, palette, hoverId, focusId);
@@ -336,6 +366,9 @@ export function createSceneRenderer(
     for (const actor of actors.values()) {
       const pose = actorPose(actor, layout, beat, sceneStill);
       if (!pose) continue;
+      // Frustum-cull actors completely outside the visible viewport (with room for tags, bubbles & emblems).
+      const pbox = boxOf(pose);
+      if (!inView(pbox.x, pbox.y, pbox.w, pbox.h, CELL.h + 24)) continue;
       // Someone with an exception jolts for a moment every two seconds.
       const jolt = (t + actor.phase * 250) % 2000;
       const shake = actor.person.emphasis === 'exception' && t && jolt < 360 ? Math.sin(jolt * 0.11) * 1.3 : 0;
@@ -358,11 +391,19 @@ export function createSceneRenderer(
         const seat = item.pose.kind === 'seated' ? seatAt(layout, item.actor.home) : null;
         alarmRing(ctx, item.pose.x, seat ? seat.y + 9 : item.pose.y - 1, t);
       }
-      if (item.actor.id === selected || item.actor.id === hoverId) {
+      const isSelected = item.actor.id === selected;
+      const isMarquee = marqueeSelected.has(item.actor.id);
+      if (isSelected || isMarquee || item.actor.id === hoverId) {
         const ring = boxOf(item.pose);
-        ctx.globalAlpha = reveal * item.pose.alpha * item.room.alpha * (item.actor.id === selected ? 1 : 0.55);
+        ctx.globalAlpha = reveal * item.pose.alpha * item.room.alpha * (isSelected || isMarquee ? 1 : 0.55);
         ctx.beginPath(); ctx.ellipse(ring.x + ring.w / 2, ring.y + ring.h + 1, ring.w * 0.7, 4.5, 0, 0, Math.PI * 2);
-        ctx.strokeStyle = item.actor.id === selected ? '#f3d488' : 'rgba(251, 241, 218, 0.9)'; ctx.lineWidth = 2; ctx.stroke();
+        ctx.strokeStyle = isSelected ? '#f3d488' : isMarquee ? '#f0cf7a' : 'rgba(251, 241, 218, 0.9)';
+        ctx.lineWidth = isSelected ? 2.2 : isMarquee ? 1.8 : 2;
+        ctx.stroke();
+        if (isMarquee && !isSelected) {
+          ctx.fillStyle = 'rgba(240, 207, 122, 0.16)';
+          ctx.fill();
+        }
       }
       ctx.globalAlpha = reveal * (atlas ? furniture : 0);
       drawPerson(ctx, item);
@@ -373,9 +414,13 @@ export function createSceneRenderer(
       ctx.globalAlpha = reveal * furniture * blend.watchdogAlpha;
       drawWatchdogMonitor(ctx, layout.watchdog.station, office.watchdogSignals ?? 0, t, ports.fontFamily);
     }
-    if (atlas) for (const zone of layout.zones) { ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key); wallClock(ctx, zone, date, palette.daylight); }
+    if (atlas) for (const zone of layout.zones) {
+      if (!inView(zone.x, zone.y, zone.w, zone.h, 16)) continue;
+      ctx.globalAlpha = reveal * furniture * zoneAlpha(zone.key);
+      wallClock(ctx, zone, date, palette.daylight);
+    }
     ctx.globalAlpha = 1;
-    layers.drawGradeLayer(ctx, settled ? `${view}|${hour}` : '', target => {
+    layers.drawGradeLayer(ctx, layout, settled ? `${shapeKey}|${look}|${hour}` : '', target => {
       target.globalAlpha = reveal;
       drawGrade(target, layout, palette, grade, layers.cachedLights(layout, shapeKey));
       target.globalAlpha = 1;
@@ -402,11 +447,10 @@ export function createSceneRenderer(
       ctx.globalAlpha = t ? 0.6 + 0.4 * Math.abs(Math.sin(t / 300)) : 1;
       sprite(ctx, 'alarm', layout.watchdog.station.x + sx - beacon.anchor[0], layout.watchdog.station.y + sy - beacon.anchor[1], beacon.size[0], beacon.size[1]);
     }
-    const tagsShown = new Map<string, { y: number; above: boolean }>();
+    const tagsShown = new Map<string, { y: number; above: boolean; rect: Rect }>();
+    const placedTagRects: Array<{ id: string; rect: Rect }> = [];
     const tagQueue: Array<{ item: Drawn; status: Status; anchor: TagAnchor }> = [];
     const lines = targets.tagLines(layout, frame.pixel, shapeKey, actorsVersion, actors, labelOf);
-    const leadTagH = tagBox(ports.fontFamily, '', true, 0, 0, frame.pixel).h;
-    const workerTagH = tagBox(ports.fontFamily, '', false, 0, 0, frame.pixel).h;
     for (const item of drawn) {
       if (!item.sheet) continue;
       const status = statusOf(item.actor);
@@ -428,9 +472,13 @@ export function createSceneRenderer(
       const anchor = targets.tagAnchor(item.actor, item.pose, layout, lines);
       if (!anchor) continue;
       tagQueue.push({ item, status, anchor });
-      const height = item.actor.person.role !== 'worker' ? leadTagH : workerTagH;
-      tagsShown.set(item.actor.id, { y: anchor.y - height / 2, above: anchor.above });
+      const tb = tagBox(ports.fontFamily, labelOf(item.actor.person), item.actor.person.role !== 'worker', anchor.x, anchor.y, frame.pixel);
+      const rect: Rect = { x: tb.x, y: tb.y, w: tb.w, h: tb.h };
+      tagsShown.set(item.actor.id, { y: tb.y, above: anchor.above, rect });
+      placedTagRects.push({ id: item.actor.id, rect });
     }
+    const collidesOtherTag = (actorId: string, candidate: Rect) =>
+      placedTagRects.some(entry => entry.id !== actorId && overlapsRect(candidate, entry.rect));
     for (const item of drawn) {
       if (!item.sheet) continue;
       const status = statusOf(item.actor);
@@ -438,22 +486,45 @@ export function createSceneRenderer(
       const tag = tagsShown.get(item.actor.id);
       const top = tag?.above ? tag.y - 1 : box.y - item.pose.lift;
       ctx.globalAlpha = reveal * item.pose.alpha * item.fade * item.room.alpha;
-      if (status === 'waiting' && item.pose.kind === 'seated') { thinking(ctx, box.x + box.w / 2 + 6, top + 2, t + item.actor.phase * 120); continue; }
+      if ((status === 'waiting' || status === 'blocked') && item.pose.kind === 'seated') {
+        let bx = box.x + box.w / 2 + 6;
+        const by = top + 2;
+        const bubbleRect: Rect = { x: bx - 6, y: by - 16, w: 20, h: 12 };
+        if (collidesOtherTag(item.actor.id, bubbleRect)) {
+          const leftAlt = box.x + box.w / 2 - 14;
+          if (!collidesOtherTag(item.actor.id, { x: leftAlt - 6, y: by - 16, w: 20, h: 12 })) bx = leftAlt;
+        }
+        if (status === 'blocked') blockedBubble(ctx, bx, by, t + item.actor.phase * 120);
+        else thinking(ctx, bx, by, t + item.actor.phase * 120);
+        continue;
+      }
       const emphasis = item.actor.person.emphasis;
       if (!emphasis) continue;
       const name: SpriteName = emphasis === 'exception' ? 'emblem-exception' : sceneStill ? 'emblem-decision-still' : 'emblem-decision';
       const mark = spriteArt(name);
       const bob = emphasis === 'decision' && t ? Math.sin(t / 380 + item.actor.phase) * 1.8 : 0;
-      sprite(ctx, name, box.x + box.w / 2 - mark.anchor[0] + item.shake, top - mark.size[1] + bob, mark.size[0], mark.size[1]);
+      let ex = box.x + box.w / 2 - mark.anchor[0] + item.shake;
+      let ey = top - mark.size[1] + bob;
+      // Keep lead emblems clear of the back-wall room plaque so '!' / '?' never clips behind room signs.
+      const home = item.actor.home;
+      if (item.pose.kind === 'seated' && home.kind === 'seat' && home.slot === LEAD_SLOT) {
+        const zone = zones.get(home.zone);
+        const wallClear = zone ? zone.y + BACK_WALL + 2 : -Infinity;
+        if (ey < wallClear) {
+          ex = box.x + box.w + 2 + item.shake;
+          ey = Math.max(wallClear, box.y + 4) + bob;
+        }
+      }
+      sprite(ctx, name, ex, ey, mark.size[0], mark.size[1]);
     }
     ctx.globalAlpha = 1;
     particles.draw(ctx, ports.fontFamily);
     // Subtle focus bracket on hovered facility or keyboard-focused target (world space).
-    const hoveredFacility = hoverId.startsWith('facility:') ? targets.hitById(hoverId) : undefined;
+    const hoveredFacility = hoverId.startsWith('facility:') ? targets.hitById(hoverId, actors, layout) : undefined;
     if (hoveredFacility && hoveredFacility.id !== 'facility:payroll') {
       frame.painter.hotspot(ctx, [hoveredFacility.x - 2, hoveredFacility.y - 2, hoveredFacility.w + 4, hoveredFacility.h + 4], frame.pixel, frame.now, 'hover');
     }
-    const focused = focusId ? targets.hitById(focusId) : undefined;
+    const focused = focusId ? targets.hitById(focusId, actors, layout) : undefined;
     if (focused) frame.painter.hotspot(ctx, [focused.x - 3, focused.y - 3, focused.w + 6, focused.h + 6], frame.pixel, frame.now, 'focus');
     state.onFocusObserved(focusId, focused);
     // Single batched screen-space pass for ALL name tags, room signs, and tooltip.
@@ -467,13 +538,12 @@ export function createSceneRenderer(
     }
     drawSigns(frame, layout, teamsByKey, blend, office, reveal);
     ctx.globalAlpha = 1;
-    const tipHit = targets.hitById(hoverId || focusId);
-    frame.screen();
+    const tipHit = targets.hitById(hoverId || focusId, actors, layout);
     if (tipHit && tip.id === tipHit.id && tip.alpha > 0) tooltip(ctx, frame, tipHit, tip.alpha);
   }
 
   return {
     draw,
-    clear() { signs.clear(); },
+    clear() { signs.clear(); tipCache = null; },
   };
 }

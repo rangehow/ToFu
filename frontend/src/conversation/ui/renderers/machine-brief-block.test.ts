@@ -64,4 +64,23 @@ describe('machine brief presentation', () => {
     expect(fold.open).toBe(true);
     expect(node.querySelector('details.conversation-machine-brief__fold')).toBe(fold);
   });
+
+  it('renders semantic badges and hides raw JSON for Watchdog and Watch Event wakes', () => {
+    const node = document.createElement('section');
+    document.body.append(node);
+    const wakeText = '[Conversation Watch Event]\nEvent: waiting_for_user\nSummary: Worker paused for confirmation\nDetails: {"watch_id":"w-99"}';
+    const wakeTurn = {
+      ...turn('virtual_user'),
+      source: { conversationId: 'coordinator-1', createdAt: 1, projection: { content: wakeText } },
+    } as unknown as ConversationTurnViewModel;
+    expect(isMachineBrief(wakeTurn)).toBe(true);
+    renderMachineBriefBlock(node, brief(wakeText), ports, wakeTurn);
+    expect(node.dataset.wakeKind).toBe('watch_event');
+    expect(node.dataset.wakeTone).toBe('info');
+    expect(node.querySelector('.conversation-machine-brief__label')?.textContent).toBe('Session update');
+    expect(node.querySelector('.conversation-machine-brief__preview')?.textContent)
+      .toBe('waiting_for_user · Worker paused for confirmation');
+    expect(node.querySelector('.conversation-machine-brief__preview')?.textContent).not.toContain('watch_id');
+    expect(node.querySelector('.conversation-machine-brief__details-hint')?.textContent).toBe('Technical details');
+  });
 });

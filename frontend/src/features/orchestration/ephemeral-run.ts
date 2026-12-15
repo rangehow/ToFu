@@ -79,6 +79,8 @@ export function createOrchestrationEphemeralRunController(
   const poller = createOrchestrationCursorPoller<
     EphemeralAbortPollContext, TaskReplayPage
   >({
+    pushChannel: 'orchestration',
+    pushTaskId: (context) => String(context?.taskId ?? ''),
     request: (context, cursor) => requests.poll(context?.taskId, cursor),
     accept: (context) => runSession.acceptsPoll(context),
     interval: options.pollDelay == null ? 700 : options.pollDelay,

@@ -1,138 +1,39 @@
-/** Paper task replay and observation lifetimes; domain projections remain injected. */
-import { featureRegistry } from '../../feature-registry';
-export interface PaperPushEvent extends Record<string, unknown> {
-  seq?: number;
-  type?: string;
-}
+/**
+ * Paper Studio task transport facade delegating to the single canonical
+ * push-first task transport in `core/task-event-transport.ts`.
+ */
+import {
+  attachTaskPush,
+  detachTaskPush,
+  ingestTaskEvent,
+  ingestTaskReplayPage,
+  isTaskPushConnected,
+  isTaskTerminalEvent,
+  observePushFirstTask,
+  type PushFirstTaskObserverOptions,
+  type TaskPushOptions,
+  type TaskPushState,
+  type TaskReplayIngestResult,
+  type TaskReplayPageInput,
+  type TaskWireEvent,
+} from '../../core/task-event-transport';
 
-type PaperPushHandler = (event: PaperPushEvent) => void;
-
-export interface PaperPushState {
-  _seqSeen?: number;
-  _pushTaskId?: string;
-  _pushHandler?: PaperPushHandler;
-  _pushChannel?: PaperPushChannel;
-  _replayCursor?: number;
-}
-
+export type PaperPushEvent = TaskWireEvent;
+export type PaperPushState = TaskPushState;
 export type PaperPushChannel = string;
+export type PaperPushOptions = TaskPushOptions;
+export type TaskReplayPage = TaskReplayPageInput;
+export type { TaskReplayIngestResult };
 
-export interface PaperPushOptions {
-  channel?: PaperPushChannel;
-  isCurrent?: () => boolean;
-  onEvent: PaperPushHandler;
-  isTerminal?: (event: PaperPushEvent) => boolean;
-}
-
-type PushWindow = Window & {
-  pushSubscribe?: (
-    channel: string,
-    taskId: string,
-    handler: PaperPushHandler,
-  ) => void;
-  pushUnsubscribe?: (
-    channel: string,
-    taskId: string,
-    handler?: PaperPushHandler,
-  ) => void;
-};
-
-export interface TaskReplayPage {
-  events?: unknown;
-  next_cursor?: unknown;
-  cursor?: unknown;
-  cursorInfo?: unknown;
-  status?: unknown;
-  done?: unknown;
-}
-
-export interface TaskReplayIngestResult {
-  nextCursor: number;
-  status: string;
-  done: boolean;
-  cursorReset: boolean;
-  accepted: number;
-  changed: boolean;
-}
-
-function pushWindow(): PushWindow {
-  return featureRegistry as unknown as PushWindow;
-}
-
-/** Ordered, exactly-once ingest gate shared by push and polling. */
-export function paperIngestEvent<TState extends PaperPushState, TResult>(
-  state: TState | null | undefined,
-  event: PaperPushEvent | null | undefined,
-  apply: ((state: TState, event: PaperPushEvent) => TResult) | null | undefined,
-): TResult | false {
-  if (!state || !event || typeof apply !== 'function') return false;
-  if (typeof event.seq === 'number') {
-    if (state._seqSeen == null) state._seqSeen = -1;
-    if (event.seq <= state._seqSeen) return false;
-    state._seqSeen = event.seq;
-  }
-  return apply(state, event);
-}
-
-function replayNumber(value: unknown, fallback: number): number {
-  const number = Number(value);
-  return Number.isFinite(number) && number >= 0 ? Math.floor(number) : fallback;
-}
-
-/** Fold one producer-owned tofu.task-replay/v1 page through the seq gate. */
-export function taskReplayIngestPage<TState extends PaperPushState>(
-  state: TState,
-  page: TaskReplayPage | null | undefined,
-  apply: (state: TState, event: PaperPushEvent) => unknown,
-  requestedCursor = state._replayCursor ?? 0,
-): TaskReplayIngestResult {
-  const events = Array.isArray(page?.events)
-    ? page.events.filter((event): event is PaperPushEvent => Boolean(
-      event && typeof event === 'object'))
-    : [];
-  const cursorObject = page?.cursor && typeof page.cursor === 'object'
-    ? page.cursor as Record<string, unknown>
-    : page?.cursorInfo && typeof page.cursorInfo === 'object'
-      ? page.cursorInfo as Record<string, unknown>
-      : null;
-  const fallbackNext = typeof page?.cursor === 'number'
-    ? page.cursor
-    : requestedCursor;
-  const nextCursor = replayNumber(
-    cursorObject?.next ?? page?.next_cursor,
-    replayNumber(fallbackNext, requestedCursor),
-  );
-  const cursorReset = cursorObject?.reset === true;
-  if (cursorReset) {
-    const firstSequence = events.find(event => typeof event.seq === 'number')?.seq;
-    state._seqSeen = Math.max(-1, (firstSequence ?? nextCursor) - 1);
-  }
-
-  let accepted = 0;
-  let changed = false;
-  for (const event of events) {
-    const before = state._seqSeen;
-    const result = paperIngestEvent(state, event, apply);
-    if (typeof event.seq !== 'number' || state._seqSeen !== before) accepted += 1;
-    if (result) changed = true;
-  }
-  state._replayCursor = nextCursor;
-  const status = typeof page?.status === 'string' ? page.status : '';
-  return {
-    nextCursor,
-    status,
-    done: page?.done === true || defaultTerminal({ type: status }),
-    cursorReset,
-    accepted,
-    changed,
-  };
-}
-
-function defaultTerminal(event: PaperPushEvent): boolean {
-  return event.type === 'done'
-    || event.type === 'error'
-    || event.type === 'aborted';
-}
+export const paperIngestEvent = ingestTaskEvent;
+export const taskReplayIngestPage = ingestTaskReplayPage;
+export const paperAttachPush = attachTaskPush;
+export const paperDetachPush = detachTaskPush;
+export const observePaperTask: typeof observePushFirstTask = observePushFirstTask;
+export type ObservePaperTaskOptions<
+  TState extends PaperPushState,
+  TPage extends Record<string, unknown>,
+> = PushFirstTaskObserverOptions<TState, TPage>;
 
 export interface PaperTaskSnapshot extends TaskReplayPage {
   ok?: boolean;
@@ -158,15 +59,15 @@ interface PaperTaskObserverPorts {
 }
 
 // Existing Paper media observation contract: five failed reads expose `lost`;
-// the visible activity clock advances each second independently of polling.
+// the visible activity clock advances each second independently of transport.
 const MEDIA_POLL_FAILURE_LIMIT = 5;
 const MEDIA_ACTIVITY_TICK_MS = 1000;
 
 /**
- * One media task observation lifetime, shared by Podcast and Video.
- * Owns the cursor, sequence gate, subscription, read exclusion and timers.
- * Domain callbacks retain snapshot/terminal projection and error copy; stopping
- * observation never aborts the durable server task. No resources start on import.
+ * One push-first media task observation lifetime, shared by Podcast and Video.
+ * When PushHub is connected, relies on push frames + single reconnect replay
+ * without arming a periodic polling loop; falls back to bounded replay reads
+ * only while the push socket is disconnected.
  */
 export function createPaperTaskObserver(ports: PaperTaskObserverPorts) {
   const replay: PaperPushState = {};
@@ -209,24 +110,34 @@ export function createPaperTaskObserver(ports: PaperTaskObserverPorts) {
     paperAttachPush(replay, taskId, {
       channel: ports.channel,
       isCurrent: () => attachedGeneration === generation && ports.taskId() === taskId,
+      onReconnect: () => { void poll(); },
       onEvent: (event) => {
         ports.state().lastEventAt = Date.now();
         paint(paperIngestEvent(replay, event, (_state, row) => ports.consume(row)));
-        if (defaultTerminal(event)) void poll();
+        if (isTaskTerminalEvent(event)) void poll();
       },
     });
   };
   const schedule = (): void => {
     stopPoll();
     attach();
-    pollTimer = window.setTimeout(() => void poll(), ports.pollIntervalMs);
+    // Push-first: when PushHub is open, live frames and onReconnect drive the
+    // task with zero periodic polling timer. Keep bounded replay fallback when
+    // the push socket is offline or unavailable.
+    if (!isTaskPushConnected()) {
+      pollTimer = window.setTimeout(() => void poll(), ports.pollIntervalMs);
+    }
   };
   const fail = (): void => {
     failures += 1;
     if (failures >= MEDIA_POLL_FAILURE_LIMIT) {
       stop();
       ports.lost();
-    } else schedule();
+    } else {
+      stopPoll();
+      attach();
+      pollTimer = window.setTimeout(() => void poll(), ports.pollIntervalMs);
+    }
   };
   const poll = async (): Promise<void> => {
     const taskId = ports.taskId();
@@ -237,7 +148,6 @@ export function createPaperTaskObserver(ports: PaperTaskObserverPorts) {
     const current = () => request.generation === generation && ports.taskId() === taskId;
     try {
       const transport = await ports.read(taskId, cursor);
-      // The API transport owns v4 envelope decoding on Response.json().
       const response: PaperTaskSnapshot | null = transport?.ok ? await transport.json() : null;
       if (!current()) return;
       if (!response?.ok) { fail(); return; }
@@ -260,67 +170,8 @@ export function createPaperTaskObserver(ports: PaperTaskObserverPorts) {
       ports.warn(error);
       if (current()) fail();
     } finally {
-      // A detached read cannot release the exclusion owned by its replacement.
       if (busy === request) busy = null;
     }
   };
   return { reset, schedule, poll, startActivity, stop };
-}
-
-/** Bind the paper push channel idempotently for one state/task pair. */
-export function paperAttachPush(
-  state: PaperPushState | null | undefined,
-  taskId: string,
-  options: PaperPushOptions | null | undefined,
-): void {
-  if (!state || !taskId || !options || typeof options.onEvent !== 'function') {
-    return;
-  }
-  const transport = pushWindow();
-  if (typeof transport.pushSubscribe !== 'function') return;
-  if (state._pushTaskId === taskId) return;
-  paperDetachPush(state);
-
-  const isCurrent = options.isCurrent ?? (() => true);
-  const isTerminal = options.isTerminal ?? defaultTerminal;
-  const channel = options.channel ?? 'paper';
-  const handler: PaperPushHandler = (event) => {
-    if (!isCurrent() || !event?.type) return;
-    try {
-      options.onEvent(event);
-    } catch (error: unknown) {
-      console.debug('[Paper:Push] handler failed:', error);
-    }
-    if (isTerminal(event)) paperDetachPush(state);
-  };
-
-  try {
-    transport.pushSubscribe(channel, taskId, handler);
-    state._pushTaskId = taskId;
-    state._pushHandler = handler;
-    state._pushChannel = channel;
-  } catch (error: unknown) {
-    console.debug('[Paper:Push] subscribe failed:', error);
-  }
-}
-
-/** Release only the subscription owned by this state. */
-export function paperDetachPush(
-  state: PaperPushState | null | undefined,
-): void {
-  if (!state?._pushTaskId) return;
-  const taskId = state._pushTaskId;
-  const handler = state._pushHandler;
-  const channel = state._pushChannel ?? 'paper';
-  try {
-    const transport = pushWindow();
-    if (typeof transport.pushUnsubscribe === 'function') {
-      transport.pushUnsubscribe(channel, taskId, handler);
-    }
-  } catch (error: unknown) {
-    console.debug('[Paper:Push] unsubscribe failed:', error);
-  }
-  state._pushTaskId = '';
-  state._pushHandler = undefined;
-  state._pushChannel = undefined;
 }

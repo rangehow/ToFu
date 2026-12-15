@@ -16,7 +16,7 @@
 //! missing `job.json` or `state == "running"`, returns `None` so Python's live
 //! `_motion_runtime` answers authoritatively.
 
-mod cinema_api;
+pub(crate) mod cinema_api;
 mod finished_poll;
 pub mod media_providers;
 mod replacement_media;

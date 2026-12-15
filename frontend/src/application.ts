@@ -28,6 +28,7 @@ import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFrom
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import type { TurnRuntime } from './core/turn-runtime';
+import './conversation/application/turn-intent';
 import { startBootSplash } from './boot-splash';
 
 type DomainModule = {
@@ -52,8 +53,7 @@ const skillsEntries = new Set([
 const paperEntries = new Set(['togglePaperMode']);
 const paperPreviewEntries = new Set(['_paperPreviewReceipts', '_paperPreviewDiscover', '_paperPreviewOpen']);
 const imageEntries = new Set([
-  'enterImageGenMode', 'exitImageGenMode', 'generateImageDirect', 'selectIgAspect',
-  'selectIgCount', 'selectIgModel', 'selectIgResolution', 'toggleIgModelDropdown',
+  'enterImageGenMode', 'exitImageGenMode', 'generateImageDirect',
   '_igCancelGeneration', '_igRetryGenerationTurn',
 ]);
 const projectBrainEntries = new Set([

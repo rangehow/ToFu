@@ -627,6 +627,7 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
+                routes,
                 false,
                 "Task not found",
                 method,
@@ -635,6 +636,7 @@ pub(crate) async fn handle(
                 principal,
                 request_id,
             )
+            .await
         }
         PaperRoute::PodcastLookup => {
             if *method != Method::POST {
@@ -644,6 +646,7 @@ pub(crate) async fn handle(
         }
         PaperRoute::PodcastAbort(task_id) => {
             handle_paper_task_stop(
+                routes,
                 crate::routes::paper_pipeline::CancellablePaperKind::Podcast,
                 &task_id,
                 method,
@@ -670,6 +673,7 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
+                routes,
                 true,
                 "task not found (expired?)",
                 method,
@@ -678,6 +682,7 @@ pub(crate) async fn handle(
                 principal,
                 request_id,
             )
+            .await
         }
         PaperRoute::TranslateLookup => {
             if *method != Method::POST {
@@ -689,7 +694,7 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(method, path, principal, request_id)
+            handle_paper_abort_idle(routes, method, path, principal, request_id).await
         }
         PaperRoute::TranslateCache => {
             if *method != Method::POST {
@@ -705,6 +710,7 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
+                routes,
                 true,
                 "task not found (may have expired)",
                 method,
@@ -713,6 +719,7 @@ pub(crate) async fn handle(
                 principal,
                 request_id,
             )
+            .await
         }
         PaperRoute::ReportLookup => {
             if *method != Method::POST {
@@ -722,6 +729,7 @@ pub(crate) async fn handle(
         }
         PaperRoute::ReportAbort(task_id) => {
             handle_paper_task_stop(
+                routes,
                 crate::routes::paper_pipeline::CancellablePaperKind::Report,
                 &task_id,
                 method,
@@ -748,6 +756,7 @@ pub(crate) async fn handle(
                 return None;
             }
             handle_paper_poll_idle(
+                routes,
                 true,
                 "task not found (may have expired)",
                 method,
@@ -756,18 +765,20 @@ pub(crate) async fn handle(
                 principal,
                 request_id,
             )
+            .await
         }
         PaperRoute::QaAbort => {
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(method, path, principal, request_id)
+            handle_paper_abort_idle(routes, method, path, principal, request_id).await
         }
         PaperRoute::RecommendPoll => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
             handle_paper_poll_idle(
+                routes,
                 true,
                 "task not found (may have expired)",
                 method,
@@ -776,12 +787,13 @@ pub(crate) async fn handle(
                 principal,
                 request_id,
             )
+            .await
         }
         PaperRoute::RecommendAbort => {
             if *method != Method::POST {
                 return None;
             }
-            handle_recommend_abort(routes, method, path, headers, body, principal, request_id)
+            handle_recommend_abort(routes, method, path, headers, body, principal, request_id).await
         }
         PaperRoute::DeepenPoll => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -790,12 +802,24 @@ pub(crate) async fn handle(
             let Some(owner_id) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
             };
-            if let Some(tid) = query_param(query, "task_id") {
+            let tid = query_param(query, "task_id")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    path.strip_prefix("/api/v4/paper/deepen/poll/")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.contains('/'))
+                        .map(str::to_owned)
+                });
+            if let Some(tid) = tid {
                 if let Some(task) = crate::routes::paper_pipeline::get_paper_task(
+                    routes,
                     owner_id,
                     &crate::routes::tenant_id_str(principal),
-                    tid.trim(),
-                ) {
+                    &tid,
+                )
+                .await
+                {
                     return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
                 }
             }
@@ -805,7 +829,7 @@ pub(crate) async fn handle(
             if *method != Method::POST {
                 return None;
             }
-            handle_paper_abort_idle(method, path, principal, request_id)
+            handle_paper_abort_idle(routes, method, path, principal, request_id).await
         }
         PaperRoute::BuildLocation {
             document_id,

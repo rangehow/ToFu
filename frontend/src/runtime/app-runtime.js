@@ -4288,8 +4288,7 @@ const _FEATURE_ENTRY_POINTS = [
   'openOrchestration', 'togglePaperMode',
   '_paperPreviewReceipts', '_paperPreviewDiscover', '_paperPreviewOpen',
   'enterImageGenMode', 'exitImageGenMode', 'generateImageDirect',
-  'selectIgAspect', 'selectIgCount', 'selectIgModel', 'selectIgResolution',
-  'toggleIgModelDropdown', '_igCancelGeneration', '_igRetryGenerationTurn',
+  '_igCancelGeneration', '_igRetryGenerationTurn',
   'openProjectBrain', 'toggleProjectBrain',
   '_wireConvSyncPush',
   'openDailyReport', 'closeDailyReport',
@@ -6238,9 +6237,11 @@ function renderWaitingOnBlock(waitingOn, context) {
   const key = String(waitingOn.swarmKey);
   return `<details class="wait-block" data-wait-swarm-key="${escapeHtml(key)}" data-wait-conv-id="${escapeHtml(context?.conversationId || '')}"><summary><span class="wait-block-icon">${Icon('hourglass', 14)}</span><span class="wait-block-title">${escapeHtml(_waitText('waitBlock.title', 'Waiting on background work'))}</span><span class="wait-block-note">${escapeHtml(note)}</span><span class="wait-block-snapshot">${_waitingAgentChips(waitingOn.agents)}</span></summary><div class="wait-block-body"><div class="wait-block-live">${escapeHtml(_waitText('waitBlock.viewStatus', 'View live status'))}</div></div></details>`;
 }
-function _stopWaitingBlockPoll(details) {
-  const timer = _waitingBlockPolls.get(details);
-  if (timer != null) clearInterval(timer);
+function _stopWaitingBlockObservation(details) {
+  const cleanup = _waitingBlockPolls.get(details);
+  if (typeof cleanup === 'function') {
+    try { cleanup(); } catch (_ignored) {}
+  }
   _waitingBlockPolls.delete(details);
 }
 function _renderWaitingBlockStatus(details, status) {
@@ -6249,30 +6250,101 @@ function _renderWaitingBlockStatus(details, status) {
   const rows = (Array.isArray(status?.agents) ? status.agents : []).map((agent) => `<div class="wait-block-agent-row"><code>${escapeHtml(String(agent?.id || '?'))}</code><span>${escapeHtml(String(agent?.role || '?'))}</span><span>${escapeHtml(String(agent?.status || '?'))}${agent?.rounds != null ? ` · ${escapeHtml(String(agent.rounds))} rounds` : ''}</span></div>`).join('');
   body.innerHTML = rows || `<div class="wait-block-live">${escapeHtml(_waitText('waitBlock.agentStatus', 'No live agent status yet.'))}</div>`;
 }
-async function _pollWaitingBlock(details) {
-  if (!details.isConnected || !details.open) {
-    _stopWaitingBlockPoll(details);
-    return;
+function _readHydratedWaitBlockSnapshot(details) {
+  const convId = details.getAttribute('data-wait-conv-id') || '';
+  const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
+  if (!convId || !swarmKey || typeof runtimeScope === 'undefined') return null;
+  const state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId);
+  if (!state || !state.turnsById) return null;
+  const turns = Object.values(state.turnsById)
+    .filter(Boolean)
+    .sort((a, b) => Number(a.ordinal || 0) - Number(b.ordinal || 0));
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i];
+    const rounds = Array.isArray(turn?.projection?.toolRounds) ? turn.projection.toolRounds : [];
+    for (let r = rounds.length - 1; r >= 0; r -= 1) {
+      const snap = rounds[r]?._swarmSnapshot;
+      if (!snap || !Array.isArray(snap.agents) || !snap.agents.length) continue;
+      if (snap.swarm_key === swarmKey || snap.swarm_id === swarmKey || rounds[r]?.taskId === swarmKey) {
+        return { agents: snap.agents, active: snap.settled !== true, known: true, terminated: snap.settled === true };
+      }
+    }
   }
-  /* Visibility-gated like the Swarm reconciliation scheduler: a hidden tab
-   * does not poll, and the interval self-prunes on the next tick. */
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-  if (typeof Api === 'undefined' || !Api.swarm?.status) return;
+  return null;
+}
+async function _refreshWaitingBlockOnce(details) {
+  if (!details.isConnected || !details.open) {
+    _stopWaitingBlockObservation(details);
+    return false;
+  }
+  if (typeof Api === 'undefined' || !Api.swarm?.status) return false;
   try {
     const status = await Api.swarm.status(details.getAttribute('data-wait-swarm-key'));
-    if (!details.isConnected || !details.open) return;
+    if (!details.isConnected || !details.open) return false;
     _renderWaitingBlockStatus(details, status);
     if (status?.terminated || (status?.known === true && status?.active === false)) {
       const body = details.querySelector('.wait-block-body');
-      if (body) body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
-      _stopWaitingBlockPoll(details);
+      if (body && !body.querySelector('.wait-block-resolved')) {
+        body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
+      }
+      _stopWaitingBlockObservation(details);
+      return true;
     }
   } catch (_ignored) {}
+  return false;
 }
-function _startWaitingBlockPoll(details) {
-  _stopWaitingBlockPoll(details);
-  _pollWaitingBlock(details);
-  _waitingBlockPolls.set(details, setInterval(() => _pollWaitingBlock(details), 3000));
+function _startWaitingBlockObservation(details) {
+  _stopWaitingBlockObservation(details);
+  const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
+  const convId = details.getAttribute('data-wait-conv-id') || '';
+  const hydrated = _readHydratedWaitBlockSnapshot(details);
+  if (hydrated) {
+    _renderWaitingBlockStatus(details, hydrated);
+    if (hydrated.terminated) {
+      const body = details.querySelector('.wait-block-body');
+      if (body && !body.querySelector('.wait-block-resolved')) {
+        body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
+      }
+      return;
+    }
+  }
+  // Event-driven observation over PushHub `swarm` channel (zero setInterval).
+  const cleanups = [];
+  const onSwarmFrame = (frame) => {
+    if (!details.isConnected || !details.open) {
+      _stopWaitingBlockObservation(details);
+      return;
+    }
+    const frameKey = String(frame?.swarm_key || frame?.taskId || frame?.swarm_id || '');
+    const frameConv = String(frame?.conv_id || frame?.convId || '');
+    if (swarmKey && frameKey && frameKey !== swarmKey && (!convId || frameConv !== convId)) return;
+    if (Array.isArray(frame?.agents)) {
+      _renderWaitingBlockStatus(details, frame);
+      if (frame.settled === true || frame.active === false || frame.type === 'swarm_done') {
+        const body = details.querySelector('.wait-block-body');
+        if (body && !body.querySelector('.wait-block-resolved')) {
+          body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
+        }
+        _stopWaitingBlockObservation(details);
+      }
+    } else {
+      void _refreshWaitingBlockOnce(details);
+    }
+  };
+  if (typeof pushSubscribe === 'function' && swarmKey) {
+    pushSubscribe('swarm', swarmKey, onSwarmFrame);
+    cleanups.push(() => {
+      if (typeof pushUnsubscribe === 'function') pushUnsubscribe('swarm', swarmKey, onSwarmFrame);
+    });
+  }
+  if (typeof pushOnReconnect === 'function') {
+    const unsubReconnect = pushOnReconnect(() => { void _refreshWaitingBlockOnce(details); });
+    if (typeof unsubReconnect === 'function') cleanups.push(unsubReconnect);
+  }
+  _waitingBlockPolls.set(details, () => {
+    for (const fn of cleanups) { try { fn(); } catch (_ignored) {} }
+  });
+  void _refreshWaitingBlockOnce(details);
 }
 /* Feature-detect, not existence-detect (the push.js pattern): bare-node
  * harnesses stub `document = {}` without addEventListener, and an existence
@@ -6280,8 +6352,8 @@ function _startWaitingBlockPoll(details) {
 if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('toggle', (event) => {
   const details = event.target;
   if (!details?.classList?.contains('wait-block')) return;
-  if (details.open) _startWaitingBlockPoll(details);
-  else _stopWaitingBlockPoll(details);
+  if (details.open) _startWaitingBlockObservation(details);
+  else _stopWaitingBlockObservation(details);
 }, true);
 
 function _isSubscriptionRouteProvider(providerId, subProvider) {
@@ -11910,8 +11982,9 @@ async function _submitComposerDraft() {
   const input = document.getElementById('userInput');
   if (!input) return;
   const initialText = input.value.trim();
-  if (!initialText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  const hasPendingIntent = Boolean(runtimeScope.peekPendingComposerIntent?.());
+  if (!initialText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
@@ -11960,8 +12033,8 @@ async function _submitComposerDraft() {
   }
   if (activeConvId !== selectionBeforePreparation) return;
   const finalText = input.value.trim();
-  if (!finalText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  if (!finalText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
@@ -12061,11 +12134,15 @@ async function _submitComposerDraft() {
   const readyLegacyVideos = draft.videos.filter(
     (video) => video && !video.attachmentId && !video._status,
   );
+  const capturedTurnIntent = typeof runtimeScope.consumePendingComposerIntent === 'function'
+    ? runtimeScope.consumePendingComposerIntent() : null;
+  const visibleText = finalText || capturedTurnIntent?.displayLabel || '';
   const msgPayload = {
-    text: finalText,
+    text: visibleText,
     images: [...draft.images],
     timestamp: Date.now(),
     _msgId: draft.commandId,
+    ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
   };
   const mediaAttachments = [
     ...referencedDocuments.map((documentAttachment) =>
@@ -12091,7 +12168,7 @@ async function _submitComposerDraft() {
 
   const draftProjection = {
     role: 'user',
-    content: finalText,
+    content: visibleText,
     images: msgPayload.images,
     timestamp: msgPayload.timestamp,
     _msgId: msgPayload._msgId,
@@ -12256,13 +12333,16 @@ async function _submitComposerDraft() {
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
             conv, (ownedImagePayload || msgPayload),
-            sendConfig, buildTurnSubmissionExtra({
-              commandId: draft.commandId,
-              settings: sendSettings,
-              config: sendConfig,
-              signal,
-              injectMode: selectedInjectMode,
-            })),
+            sendConfig, {
+              ...buildTurnSubmissionExtra({
+                commandId: draft.commandId,
+                settings: sendSettings,
+                config: sendConfig,
+                signal,
+                injectMode: selectedInjectMode,
+              }),
+              ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
+            }),
           onRetry: announceAutomaticRetry,
         });
         break;
@@ -15634,19 +15714,24 @@ const _cinemaDirectorController = (() => {
   const ports = {
     getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
     getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    submitIntent: (intentPayload) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, intentPayload);
+    },
     sendPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      if (typeof sendMessage === 'function') sendMessage();
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, {
+        intent: 'cinema.action',
+        params: { action: 'custom', detail: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 500),
+      });
     },
     fillPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
+      runtimeScope.attachPendingComposerIntent?.({
+        intent: 'deliverables.start',
+        params: { topic: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 200),
+      });
     },
     showToast: (msg, type) => {
       if (typeof showToast === 'function') showToast(msg, type);
@@ -15851,28 +15936,12 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _updateAutoApplyUI();
   // Project attachment is independent from everyday capabilities and Flow.
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  /* Restore the image gen model + batch count + aspect + resolution from conv settings */
+  /* Restore the image gen model + parameters from conv settings */
   if (conv.imageGenModel) _igSelectedModel = conv.imageGenModel;
   _igSelectedProviderId = conv.imageGenProviderId || '';
-  if (conv.imageGenCount) {
-    _igSelectedCount = conv.imageGenCount;
-    document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', parseInt(b.dataset.count) === _igSelectedCount));
-    const genText = document.querySelector('.ig-gen-text');
-    if (genText) genText.textContent = _igSelectedCount > 1 ? t('main.igBatchGo', { n: _igSelectedCount }) : t('main.igGenerate');
-  }
-  /* Restore aspect ratio selection */
-  if (conv.imageGenAspect) {
-    _igSelectedAspect = conv.imageGenAspect;
-    document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.ar === _igSelectedAspect));
-  }
-  /* Restore resolution selection */
-  if (conv.imageGenResolution) {
-    _igSelectedResolution = conv.imageGenResolution;
-    document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.res === _igSelectedResolution));
-  }
+  if (conv.imageGenCount) _igSelectedCount = conv.imageGenCount;
+  if (conv.imageGenAspect) _igSelectedAspect = conv.imageGenAspect;
+  if (conv.imageGenResolution) _igSelectedResolution = conv.imageGenResolution;
   /* Auto-translate toggle: restore the per-conv frozen value, BUT never pull
    *   a live global-ON down to a conv that was frozen OFF — otherwise opening
    *   an old conversation silently turns the user's global "auto-translate on"
@@ -15933,14 +16002,6 @@ function _resetToolsToDefaults() {
   _igSelectedResolution = '1K';
   _igSelectedCount = 1;
   _igSelectedProviderId = '';
-  document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.ar === '1:1'));
-  document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.res === '1K'));
-  document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', parseInt(b.dataset.count) === 1));
-  const genText = document.querySelector('.ig-gen-text');
-  if (genText) genText.textContent = t('toolbar.generate');
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   /* Reflow toolbar after resetting tools (toolbar width may differ). */
   _scheduleReflow();

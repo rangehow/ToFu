@@ -6,7 +6,7 @@ import { scheduleAnimationFrame } from '../../conversation/ui/animation-frame-sc
 import { reconcileRichCardHtml } from '../../conversation/ui/rich-card-reconciliation';
 import { createButton, createDisclosureSummary } from '../../ui';
 import {
-  paperAttachPush,
+  observePaperTask,
   paperDetachPush,
   paperIngestEvent,
   taskReplayIngestPage,
@@ -221,34 +221,27 @@ const RECOMMEND_POLL_MS = 600;
 
 export async function pollRecommendTask(stream: RecommendStream): Promise<void> {
   if (!stream.taskId) return;
-  paperAttachPush(stream, stream.taskId, {
+  await observePaperTask<RecommendStream, Record<string, unknown>>({
     channel: 'paper',
+    taskId: stream.taskId,
+    state: stream,
+    fallbackIntervalMs: RECOMMEND_POLL_MS,
     isCurrent: () => state()._recStream === stream && !stream.aborted,
-    onEvent(event) {
+    readPage: (id, cursor) => api().recommendPoll(id, cursor),
+    onPushEvent(event) {
       const dirty = paperIngestEvent(stream, event, applyRecommendEvent);
       if (dirty) paintRecommendFromState();
     },
-    isTerminal: () => false,
-  });
-
-  try {
-    while (state()._recStream === stream && !stream.aborted) {
-      const response = await api().recommendPoll(stream.taskId, stream.cursor);
-      if (state()._recStream !== stream || stream.aborted) break;
-      if (!response?.ok) {
-        if (response?.status === 404) {
-          stream.status = 'error';
-          paintRecommendFromState();
-          break;
-        }
-        throw new Error(`HTTP ${response?.status ?? '?'}`);
-      }
-      const page = await response.json();
+    onNotFound() {
+      stream.status = 'error';
+      paintRecommendFromState();
+    },
+    onPage(page, cursor) {
       if (page.ok !== true) {
         throw new Error(errorMessage(page.error, 'Poll failed'));
       }
       const replay = taskReplayIngestPage(
-        stream, page, applyRecommendEvent, stream.cursor,
+        stream, page, applyRecommendEvent, cursor,
       );
       stream.cursor = replay.nextCursor;
 
@@ -260,9 +253,6 @@ export async function pollRecommendTask(stream: RecommendStream): Promise<void> 
             row && typeof row === 'object'));
           state()._paperRecommendResults = stream.results;
         }
-        // The terminal snapshot is authoritative even if retention or a
-        // reconnect gap omitted the earlier interpret_done event. Never hide
-        // final cards behind an unfulfilled skeleton-phase flag.
         stream.interpreted = true;
         stream.candidateCount = Math.max(stream.candidateCount, stream.results.length);
         if (page.correction && typeof page.correction === 'object') {
@@ -272,21 +262,19 @@ export async function pollRecommendTask(stream: RecommendStream): Promise<void> 
         stream.results.forEach(persist);
         persist(stream.correction?.paper);
         paintRecommendFromState();
-        break;
+        return { nextCursor: replay.nextCursor, settled: true };
       }
       if (page.status === 'error') {
         stream.status = 'error';
         stream.toolRounds.forEach(finishPaperBatchProgress);
         stream.llmError = Boolean(page.llmError);
         renderRecommendError();
-        break;
+        return { nextCursor: replay.nextCursor, settled: true };
       }
       paintRecommendFromState();
-      await new Promise<void>((resolve) => window.setTimeout(resolve, RECOMMEND_POLL_MS));
-    }
-  } finally {
-    paperDetachPush(stream);
-  }
+      return { nextCursor: replay.nextCursor, settled: false };
+    },
+  });
 }
 
 export function applyRecommendEvent(

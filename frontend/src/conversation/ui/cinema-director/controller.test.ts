@@ -106,9 +106,11 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
       }),
     };
 
+    const sentIntents: Array<{ intent: string; params?: Record<string, unknown>; displayLabel?: string }> = [];
     const ctrl = createCinemaDirectorController({
       getConvId: () => 'conv-1',
       getApi: () => api,
+      submitIntent: (intent) => { sentIntents.push(intent); },
       sendPrompt: (txt) => sentPrompts.push(txt),
       fillPrompt: () => {},
       showToast: () => {},
@@ -176,11 +178,14 @@ describe('cinema-director controller, categorized drawer, Video Theater & Intera
       theme_preset: 'executive_navy',
     });
 
-    // Convert PPT notes to narrated video handoff (fallback prompt when cinemaSlidesToVideo is absent)
+    // Convert PPT notes to narrated video handoff (typed TurnIntent when cinemaSlidesToVideo is absent)
     modal.querySelector<HTMLButtonElement>('[data-studio-action="to-narrated-video"]')?.click();
     expect(document.getElementById('cinemaSlideStudioModal')).toBeNull();
-    expect(sentPrompts[0]).toContain('slides/q4.pptx');
-    expect(sentPrompts[0]).toContain('slides_to_video');
+    expect(sentIntents[0]).toMatchObject({
+      intent: 'slides.to_video',
+      params: { deckPath: 'slides/q4.pptx' },
+    });
+    expect(sentPrompts).toHaveLength(0);
   });
 
   it('supports flicker-free page switching, miniature rail previews, chart/table/bounds/add-element editing, page ops, undo/redo, direct slides_to_video, and Video Theater subtitle redub', async () => {

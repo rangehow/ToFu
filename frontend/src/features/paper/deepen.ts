@@ -6,7 +6,7 @@ import type { I18nKey } from '../../i18n';
 import { createButton, createIconButton, createSpinner } from '../../ui';
 import { syncReportFinishTag } from './report-article/metadata';
 import {
-  paperAttachPush,
+  observePaperTask,
   paperDetachPush,
   paperIngestEvent,
   taskReplayIngestPage,
@@ -47,7 +47,7 @@ interface DeepenJob extends PaperPushState {
   stopped: boolean;
   current?: () => boolean;
   sourceCurrent?: () => boolean;
-  wait?: { timer: number; resolve: () => void };
+  wake?: () => void;
 }
 
 type PaperWindow = Window & {
@@ -283,34 +283,47 @@ export function deepenApplyEvent(
 }
 
 async function poll(job: DeepenJob, view: ReportView | null): Promise<void> {
-  let cursor = job._replayCursor ?? 0;
-  while (!job.stopped && job.status === 'running') {
-    const response = await api().deepenPoll(job.taskId, cursor);
-    if (job.current?.() === false) return;
-    if (!response?.ok) throw new Error('poll failed');
-    const data = await response.json();
-    if (job.current?.() === false) return;
-    if (data.ok === false) throw new Error(errorMessage(data.error, 'poll failed'));
-    const replay = taskReplayIngestPage(
-      job,
-      data,
-      (_state, event) => deepenApplyEvent(job, event, view),
-      cursor,
-    );
-    cursor = replay.nextCursor;
-    if (replay.done) {
-      paperDetachPush(job);
-      if ((job.status as DeepenStatus) !== 'done') {
-        if (replay.status === 'error') paintError(job.drawer, errorMessage(data.error, 'deepen failed'));
-        else if (replay.status === 'aborted') paintError(job.drawer, translate('paper.reportStopped'));
-        else paintContent(job.drawer, job.content, null, false);
+  await observePaperTask<DeepenJob, JsonObject>({
+    channel: 'paper',
+    taskId: job.taskId,
+    state: job,
+    fallbackIntervalMs: 800,
+    isCurrent: () => !job.stopped && job.status === 'running' && job.current?.() !== false,
+    registerWake: (wake) => {
+      job.wake = wake;
+    },
+    readPage: (id, cursor) => api().deepenPoll(id, cursor),
+    onPushEvent(event) {
+      paperIngestEvent(
+        job,
+        event,
+        (_current, accepted) => deepenApplyEvent(job, accepted, view),
+      );
+    },
+    onPage(data, cursor) {
+      if (data.ok === false) throw new Error(errorMessage(data.error, 'poll failed'));
+      const replay = taskReplayIngestPage(
+        job,
+        data,
+        (_state, event) => deepenApplyEvent(job, event, view),
+        cursor,
+      );
+      if (replay.done) {
+        if ((job.status as DeepenStatus) !== 'done') {
+          if (replay.status === 'error') paintError(job.drawer, errorMessage(data.error, 'deepen failed'));
+          else if (replay.status === 'aborted') paintError(job.drawer, translate('paper.reportStopped'));
+          else paintContent(job.drawer, job.content, null, false);
+        }
+        if (replay.status === 'done' || replay.status === 'error'
+            || replay.status === 'aborted') job.status = replay.status;
+        return { nextCursor: replay.nextCursor, settled: true };
       }
-      if (replay.status === 'done' || replay.status === 'error'
-          || replay.status === 'aborted') job.status = replay.status;
-      return;
-    }
-    await new Promise<void>((resolve) => { job.wait = { resolve, timer: window.setTimeout(() => { job.wait = undefined; resolve(); }, 800) }; });
-  }
+      return { nextCursor: replay.nextCursor, settled: false };
+    },
+    onStop() {
+      job.wake = undefined;
+    },
+  });
 }
 
 function requestAbort(job: DeepenJob, taskId: string): void {
@@ -330,7 +343,7 @@ function abortJob(key: string, job: DeepenJob, removeDrawer = true): void {
   job.stopped = true;
   job.status = 'aborted';
   paperDetachPush(job);
-  if (job.wait) { window.clearTimeout(job.wait.timer); job.wait.resolve(); job.wait = undefined; }
+  if (job.wake) { job.wake(); job.wake = undefined; }
   if (wasRunning && job.taskId) requestAbort(job, job.taskId);
   if (removeDrawer) job.drawer.remove();
   delete jobs[key];
@@ -395,17 +408,6 @@ async function start(button: HTMLElement): Promise<void> {
     }
     job.taskId = stringValue(data.task_id);
     if (!job.taskId) throw new Error('deepen start did not return task_id');
-    paperAttachPush(job, job.taskId, {
-      channel: 'paper',
-      isCurrent: () => job.current?.() === true,
-      onEvent(event) {
-        paperIngestEvent(
-          job,
-          event,
-          (_current, accepted) => deepenApplyEvent(job, accepted, view),
-        );
-      },
-    });
     await poll(job, view);
   } catch (error: unknown) {
     if (!job.current()) return;

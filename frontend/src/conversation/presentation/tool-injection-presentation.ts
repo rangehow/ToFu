@@ -109,7 +109,7 @@ export function injectionReceiptDisplaysFullPayload(value: unknown, lane: 'inbox
   return previews.every(preview => {
     const text = field(preview, 'text');
     if (field(preview, 'textTruncated') || typeof text !== 'string' || !text) return false;
-    if (lane === 'inbox') return text.length <= RAW_TEXT_UNITS && !parseSwarmUpdateXml(text);
+    if (lane === 'inbox') return text.length <= RAW_TEXT_UNITS && !field(preview, 'injectionPayload');
     return text === text.trim() && text.length <= MARKDOWN_UNITS;
   });
 }
@@ -149,56 +149,28 @@ function boundedArray(value: readonly unknown[]): readonly unknown[] {
   return retained;
 }
 
-function unescapeMinimalXml(value: string): string {
-  return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
-}
-
-function parseSwarmUpdateXml(value: unknown): ParsedSwarmUpdate | null {
-  const source = safeText(value);
-  const raw = source.slice(0, XML_INPUT_UNITS);
-  if (!/<swarm-update>|<task-notification>/.test(raw)) return null;
-
-  function pick(tag: string, limit: number): BoundedText {
-    const match = raw.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
-    return boundedText(
-      match ? unescapeMinimalXml(match[1]).trim() : '',
-      limit,
-    );
-  }
-
-  // A large report can extend past the bounded XML scan. Preserve its
-  // visible prefix without requiring a closing tag outside that scan.
-  function report(tag: string): BoundedText {
-    const complete = pick(tag, MARKDOWN_UNITS);
-    if (raw.includes(`</${tag}>`) || source.length <= XML_INPUT_UNITS) return complete;
-    const start = raw.indexOf(`<${tag}>`);
-    if (start < 0) return complete;
-    const prefix = boundedText(
-      unescapeMinimalXml(raw.slice(start + tag.length + 2)).trim(),
-      MARKDOWN_UNITS,
-    );
-    return { ...prefix, truncated: true };
-  }
-
-  const remaining = raw.match(
-    /<remaining\s+running="(\d+)"\s+pending="(\d+)"\s*\/>/,
-  );
+function readStructuredInjectionPayload(previewValue: unknown): ParsedSwarmUpdate | null {
+  const payload = field(previewValue, 'injectionPayload');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const fallbackAgentId = boundedText(field(previewValue, 'agentId'), IDENTIFIER_UNITS);
+  const agentId = boundedText(field(payload, 'agentId'), IDENTIFIER_UNITS);
+  const previewText = boundedText(field(payload, 'preview'), MARKDOWN_UNITS);
+  const previewTruncated = previewText.truncated || field(payload, 'previewTruncated') === true;
+  const runningRaw = field(payload, 'running');
+  const pendingRaw = field(payload, 'pending');
   return {
-    agentId: pick('agent-id', IDENTIFIER_UNITS),
-    role: pick('role', ROLE_UNITS),
-    status: pick('status', STATUS_UNITS),
-    elapsed: pick('elapsed-seconds', META_UNITS),
-    tokens: pick('tokens', META_UNITS),
-    outputFile: pick('output-file', OUTPUT_PATH_UNITS),
-    error: pick('error', ERROR_UNITS),
-    preview: report(TOOL_RESULT_SURFACES.notifications.swarm.reportTags
-      .find(tag => raw.includes(`<${tag}>`))
-      ?? TOOL_RESULT_SURFACES.notifications.swarm.reportTags[0]),
-    running: remaining ? safeCount(Number(remaining[1]), 0) : null,
-    pending: remaining ? safeCount(Number(remaining[2]), 0) : null,
+    agentId: agentId.value ? agentId : fallbackAgentId,
+    role: boundedText(field(payload, 'role'), ROLE_UNITS),
+    status: boundedText(field(payload, 'status'), STATUS_UNITS),
+    elapsed: boundedText(field(payload, 'elapsed'), META_UNITS),
+    tokens: boundedText(field(payload, 'tokens'), META_UNITS),
+    outputFile: boundedText(field(payload, 'outputFile'), OUTPUT_PATH_UNITS),
+    error: boundedText(field(payload, 'error'), ERROR_UNITS),
+    preview: { value: previewText.value, truncated: previewTruncated },
+    running: typeof runningRaw === 'number' && Number.isFinite(runningRaw)
+      ? safeCount(runningRaw, 0) : null,
+    pending: typeof pendingRaw === 'number' && Number.isFinite(pendingRaw)
+      ? safeCount(pendingRaw, 0) : null,
   };
 }
 
@@ -437,17 +409,9 @@ export function createToolInjectionPresentation(
       : translatedHtml('swarmCard.updateMany');
     let bodyHtml = '';
     for (const previewValue of previews) {
-      const parsed = parseSwarmUpdateXml(field(previewValue, 'text'));
+      const parsed = readStructuredInjectionPayload(previewValue);
       if (parsed) {
-        const fallbackAgentId = boundedText(
-          field(previewValue, 'agentId'),
-          IDENTIFIER_UNITS,
-        );
-        bodyHtml += renderSwarmUpdateCard(
-          parsed.agentId.value
-            ? parsed
-            : { ...parsed, agentId: fallbackAgentId },
-        );
+        bodyHtml += renderSwarmUpdateCard(parsed);
         continue;
       }
       const agentId = boundedText(

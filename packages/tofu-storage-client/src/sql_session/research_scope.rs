@@ -36,6 +36,58 @@ pub(super) fn paper_build_task_kind(
     }
 }
 
+pub(super) fn front_task_record_kind(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    if payload
+        .get("user_id")
+        .is_some_and(|id| id.as_u64() != Some(owner))
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+    {
+        return None;
+    }
+    let is_usage_ns = payload.get("namespace").and_then(Value::as_str)
+        == Some(crate::contract::TRANSLATION_USAGE_RECORD_NAMESPACE);
+    let prefix = if is_usage_ns {
+        format!("u{owner}:")
+    } else {
+        format!("{owner}:")
+    };
+    match operation {
+        "record.get" => {
+            let key = payload.get("key")?.as_str()?;
+            key.strip_prefix(&prefix)
+                .is_some_and(|suffix| !suffix.is_empty())
+                .then_some("query")
+        }
+        "record.list" => {
+            let list_prefix = payload.get("prefix")?.as_str()?;
+            let cursors_scoped = ["after_key", "before_key"].into_iter().all(|cursor| {
+                payload.get(cursor).is_none_or(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(|key| key.is_empty() || key.starts_with(&prefix))
+                })
+            });
+            (list_prefix.starts_with(&prefix) && cursors_scoped).then_some("query")
+        }
+        "record.put" => {
+            let key = payload.get("key")?.as_str()?;
+            let suffix = key.strip_prefix(&prefix)?;
+            (!suffix.is_empty() && payload.get("value").is_some()).then_some("command")
+        }
+        "record.delete" => {
+            let key = payload.get("key")?.as_str()?;
+            key.strip_prefix(&prefix)
+                .is_some_and(|suffix| !suffix.is_empty())
+                .then_some("command")
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn research_task_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 160
@@ -185,6 +237,38 @@ impl SqlSession {
             None
         };
         Ok(paper_build_task)
+    }
+
+    pub(super) fn evaluate_front_task_record(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Option<&'static str>, WireResponse> {
+        let is_front_task_ns = matches!(
+            payload.get("namespace").and_then(Value::as_str),
+            Some(
+                crate::contract::PAPER_PIPELINE_TASK_NAMESPACE
+                    | crate::contract::TRANSLATE_TASK_NAMESPACE
+                    | crate::contract::TRANSLATION_USAGE_RECORD_NAMESPACE
+                    | crate::contract::DAILY_REPORT_JOB_NAMESPACE
+                    | crate::contract::PAPER_VLM_TASK_NAMESPACE
+            )
+        );
+        if matches!(
+            operation,
+            "record.get" | "record.put" | "record.list" | "record.delete"
+        ) && is_front_task_ns
+        {
+            let Some(kind) = front_task_record_kind(self.owner, operation, payload) else {
+                return Err(refusal(
+                    "database_forbidden",
+                    "Front task record escaped the configured owner or record operation",
+                ));
+            };
+            Ok(Some(kind))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn validate_research_direction_and_workspace(

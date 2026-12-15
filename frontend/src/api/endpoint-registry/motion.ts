@@ -40,23 +40,23 @@ export function createMotionEndpoints(ports: EndpointPorts) {
       post('/api/v4/motion/cinema/approve-quote', body),
     cinemaSubmitTaste: (body: JsonObject) =>
       post('/api/v4/motion/cinema/taste', body),
-    // Live Interactive Slide Deck Studio endpoints (workspace-confined + strict CSP).
+    // Live Interactive Slide Deck Studio endpoints (unified `/api/v4/slides/*` contract).
     cinemaSlidesManifest: (convId: string, filePath: string) =>
-      request('/api/v4/motion/cinema/slides/manifest', {
+      request('/api/v4/slides/manifest', {
         method: 'GET',
         query: { conv_id: convId, path: filePath },
         onError: 'null',
       }),
     cinemaSlidesPageHtmlUrl: (convId: string, filePath: string, page: number, rev?: number) =>
       _resolve(
-        `/api/v4/motion/cinema/slides/page-html?conv_id=${encodeURIComponent(convId)}`
+        `/api/v4/slides/page-html?conv_id=${encodeURIComponent(convId)}`
         + `&path=${encodeURIComponent(filePath)}&page=${encodeURIComponent(String(page))}`
         + (rev ? `&v=${encodeURIComponent(String(rev))}` : ''),
       ),
     cinemaSlidesPatch: (body: JsonObject) =>
-      post('/api/v4/motion/cinema/slides/patch', body),
+      post('/api/v4/slides/patch', body),
     cinemaSlidesToVideo: (body: JsonObject) =>
-      post('/api/v4/motion/cinema/slides/to-video', body, { timeout: 0 }),
+      post('/api/v4/slides/to-video', body, { timeout: 0 }),
     cinemaVideoSubtitles: (convId: string, filePath: string) =>
       request('/api/v4/motion/cinema/video/subtitles', {
         method: 'GET',

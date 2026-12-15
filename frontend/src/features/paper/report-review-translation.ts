@@ -3,6 +3,12 @@
  * and generation-fenced polling/abort control.
  */
 import {
+  observePaperTask,
+  taskReplayIngestPage,
+  type PaperPushEvent,
+  type PaperPushState,
+} from './push-transport';
+import {
   activePaperHash,
   activeReviewLanguage,
   errorText,
@@ -166,46 +172,69 @@ export async function setReviewLanguage(lang: string): Promise<void> {
     }
     reviewTranslationTaskId = taskId;
 
-    let cursor = 0;
+    const taskState: PaperPushState = {};
     const parts: string[] = [];
-    while (true) {
-      if (!reviewTranslationIsCurrent(generation, paperId)) {
-        try { await api.translateAbort(taskId); }
-        catch (error: unknown) {
-          console.debug('[Paper:Review] stale translation abort failed:', error);
-        }
-        return;
+    let settledText: string | null = null;
+    const applyTranslateEvent = (event: PaperPushEvent): boolean => {
+      if (event.type === 'chunk') {
+        parts.push(typeof event.text === 'string' ? event.text : '');
+        return true;
       }
-      const response = await api.translatePoll(taskId, cursor);
-      if (!response?.ok) throw new Error(`poll HTTP ${response?.status ?? 'none'}`);
-      const data = await response.json() as LooseObject;
-      if (!data.ok) throw new Error(errorText(data.error, 'poll failed'));
-      const nextCursor = Number(data.next_cursor);
-      if (Number.isFinite(nextCursor) && nextCursor >= cursor) cursor = nextCursor;
-      const events = Array.isArray(data.events) ? data.events as LooseObject[] : [];
-      for (const event of events) {
-        if (event.type === 'chunk') {
-          parts.push(typeof event.text === 'string' ? event.text : '');
-        } else if (event.type === 'done') {
-          renderReviewTranslation(
-            event.text || parts.join('\n\n'), generation, paperId, container, view,
-          );
-          return;
-        } else if (event.type === 'error') {
-          throw new Error(errorText(event.error, 'translation failed'));
-        }
+      if (event.type === 'done') {
+        const resultObj = event.result && typeof event.result === 'object'
+          ? event.result as LooseObject : null;
+        settledText = String(event.text || resultObj?.text || resultObj?.content || parts.join('\n\n'));
+        return true;
       }
-      if (data.status === 'error') {
-        throw new Error(errorText(data.error, 'translation failed'));
+      if (event.type === 'error') {
+        throw new Error(errorText(event.error, 'translation failed'));
       }
-      if (data.status === 'aborted') throw new Error('translation aborted');
-      if (data.status === 'done') {
-        renderReviewTranslation(
-          data.text || parts.join('\n\n'), generation, paperId, container, view,
+      return false;
+    };
+
+    await observePaperTask<PaperPushState, LooseObject>({
+      channel: 'paper',
+      taskId,
+      state: taskState,
+      fallbackIntervalMs: 700,
+      isCurrent: () => reviewTranslationIsCurrent(generation, paperId),
+      readPage: (id, cursor) => api.translatePoll(id, cursor),
+      onPage(data, cursor) {
+        if (!data.ok) throw new Error(errorText(data.error, 'poll failed'));
+        const replay = taskReplayIngestPage(
+          taskState,
+          data,
+          (_s, ev) => applyTranslateEvent(ev),
+          cursor,
         );
-        return;
+        if (settledText !== null) {
+          renderReviewTranslation(settledText, generation, paperId, container, view);
+          return { nextCursor: replay.nextCursor, settled: true };
+        }
+        if (data.status === 'error') {
+          throw new Error(errorText(data.error, 'translation failed'));
+        }
+        if (data.status === 'aborted') throw new Error('translation aborted');
+        if (data.status === 'done') {
+          const resultObj = data.result && typeof data.result === 'object'
+            ? data.result as LooseObject : null;
+          renderReviewTranslation(
+            String(data.text || resultObj?.text || resultObj?.content || parts.join('\n\n')),
+            generation,
+            paperId,
+            container,
+            view,
+          );
+          return { nextCursor: replay.nextCursor, settled: true };
+        }
+        return { nextCursor: replay.nextCursor, settled: false };
+      },
+    });
+    if (!reviewTranslationIsCurrent(generation, paperId)) {
+      try { await api.translateAbort(taskId); }
+      catch (error: unknown) {
+        console.debug('[Paper:Review] stale translation abort failed:', error);
       }
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 700));
     }
   } catch (error: unknown) {
     if (!reviewTranslationIsCurrent(generation, paperId)) return;

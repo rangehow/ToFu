@@ -373,11 +373,6 @@
       "featureEntry": "frontend/src/features/world.ts"
     },
     {
-      "path": "09-slide-editor.css",
-      "responsibility": "Lazy slide editor overlay",
-      "featureEntry": "frontend/src/features/slides.ts"
-    },
-    {
       "path": "08-app-dialogs.css",
       "responsibility": "Demand-loaded application dialogs and choices",
       "featureEntry": "frontend/src/dialog-controller.ts"

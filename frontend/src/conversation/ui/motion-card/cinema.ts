@@ -97,13 +97,27 @@ export function baseName(filePath: string): string {
   return parts[parts.length - 1] || filePath;
 }
 
-export function renderQuickActions(actions: { label: string; prompt: string; primary?: boolean }[]): string {
+export interface QuickActionSpec {
+  label: string;
+  intent: string;
+  params?: Record<string, unknown>;
+  displayLabel?: string;
+  primary?: boolean;
+}
+
+export function renderQuickActions(actions: QuickActionSpec[]): string {
   if (!actions.length) return "";
   const btns = actions
     .map((a) => {
       const cls = a.primary ? "cinema-btn cinema-btn-primary" : "cinema-btn cinema-btn-secondary";
-      return `<button type="button" class="${cls}" data-cinema-action="quick-prompt"`
-        + ` data-cinema-prompt="${escapeValue(a.prompt)}">${escapeValue(a.label)}</button>`;
+      const paramsAttr = a.params
+        ? ` data-cinema-params="${escapeValue(JSON.stringify(a.params))}"`
+        : "";
+      const labelAttr = a.displayLabel
+        ? ` data-cinema-label="${escapeValue(a.displayLabel)}"`
+        : ` data-cinema-label="${escapeValue(a.label)}"`;
+      return `<button type="button" class="${cls}" data-cinema-action="submit-intent"`
+        + ` data-cinema-intent="${escapeValue(a.intent)}"${paramsAttr}${labelAttr}>${escapeValue(a.label)}</button>`;
     })
     .join("");
   return `<div class="cinema-quick-actions">${btns}</div>`;
@@ -374,13 +388,18 @@ export function renderCinemaReceipt(
     if (raw.output_dir) rows.push(detailRow("Frames dir", raw.output_dir, true));
     if (cad.recommendation) rows.push(detailRow("Action", cad.recommendation));
     const sheet = renderMediaPreview(ports, raw.contact_sheet || raw.sheet_path, "Clip Cadence Sheet", "image");
-    const actions: { label: string; prompt: string; primary?: boolean }[] = [];
+    const actions: QuickActionSpec[] = [];
     if (toolName === "cinema_check_clip" && (cad.status === "drop_frame_judder" || cad.status === "speed_drift")) {
       const clipPath = strVal(raw.clip_path || raw.path);
       const mode = cad.status === "drop_frame_judder" ? "drop_frame" : "even_speed";
       actions.push({
         label: "⚡ 一键光流重定时修复卡顿",
-        prompt: `请立即使用 cinema_retime_clip（mode="${mode}"${cad.jump_frame_mod4 != null ? `, jump_frame_mod4=${cad.jump_frame_mod4}` : ""}）修复刚才检测到节奏问题的片段${clipPath ? `（${clipPath}）` : ""}，并复检确认帧率均匀。`,
+        intent: "cinema.retime_clip",
+        params: {
+          mode,
+          ...(clipPath ? { clipPath } : {}),
+          ...(cad.jump_frame_mod4 != null ? { jumpFrameMod4: cad.jump_frame_mod4 } : {}),
+        },
         primary: true,
       });
     }
@@ -440,12 +459,13 @@ export function renderCinemaReceipt(
     );
     const sheet = renderMediaPreview(ports, raw.sheet_path, "Cut Contact Sheet", "image");
     const qaStrip = renderAvQaStrip(raw);
-    const actions: { label: string; prompt: string; primary?: boolean }[] = [];
+    const actions: QuickActionSpec[] = [];
     const outMp4 = strVal(raw.output_path);
     if (avQa.has_audio === false && outMp4) {
       actions.push({
         label: "🎙️ 添加旁白配音与闪避配乐",
-        prompt: `视频 ${outMp4} 当前没有音轨。请先通过 cinema_cost_quote 报一次 TTS 旁白配音 + 背景音乐预算（等我批准），批准后用 generate_speech 生成分段旁白与字幕，再用 cinema_mux_av 合成为带音轨和字幕的成片。`,
+        intent: "cinema.action",
+        params: { action: "add_voiceover", targetPath: outMp4 },
         primary: true,
       });
     }
@@ -454,14 +474,16 @@ export function renderCinemaReceipt(
       if (Number.isFinite(ver) && ver >= 2) {
         actions.push({
           label: `🔀 生成 v${ver - 1} vs v${ver} A/B 对比视频`,
-          prompt: `请调用 cinema_compare_versions 将上一版 v${ver - 1} 与当前 v${ver} 合成为上下分屏的 A/B 对比视频，并总结两版画质与节奏改进点。`,
+          intent: "cinema.action",
+          params: { action: "compare_versions", targetPath: outMp4, detail: `v${ver - 1}:v${ver}` },
           primary: avQa.has_audio !== false,
         });
       }
       if (avQa.has_audio !== false) {
         actions.push({
           label: "🎵 精调配乐与闪避比例",
-          prompt: `请使用 cinema_mux_av 微调 ${outMp4 || "当前剪辑"} 的背景音乐音量与人声闪避深度，并复检音画同步。`,
+          intent: "cinema.mux_av",
+          params: { videoPath: outMp4 },
         });
       }
     }
@@ -560,12 +582,14 @@ export function renderCinemaReceipt(
     const actions = renderQuickActions([
       {
         label: "🎬 按旁白时间轴合成带字幕视频",
-        prompt: `请基于刚生成的旁白 ${narrPath}${subPath ? ` 与字幕 ${subPath}` : ""}（严格对齐 timeline_cues 帧数），调用 cinema_render_cutlist 或 cinema_mux_av 合成带音频与字幕的成片 MP4，并检查 av_qa 与 inspect_video。`,
+        intent: "cinema.action",
+        params: { action: "narrate_cutlist", targetPath: narrPath, detail: subPath },
         primary: true,
       },
       {
         label: "🎵 混入背景音乐（自动闪避）",
-        prompt: `请为旁白 ${narrPath} 搭配轻柔背景音乐，并在 cinema_score_render / cinema_mux_av 中启用人声侧链闪避（duck_bgm_db=-10）使人声清晰突出。`,
+        intent: "cinema.action",
+        params: { action: "mix_bgm", targetPath: narrPath },
       },
     ]);
     return speechCard + qaStrip + cuesHtml + rows.join("") + dlBar + actions;
@@ -612,16 +636,18 @@ export function renderCinemaReceipt(
         }],
       } satisfies UnifiedMediaCardModel)
     : "";
-  const actions: { label: string; prompt: string }[] = [];
+  const actions: QuickActionSpec[] = [];
   if (toolName === "generate_video" && strVal(raw.output_path)) {
     actions.push({
       label: "🔍 检测帧率与卡顿",
-      prompt: `请对刚生成的视频片段 ${strVal(raw.output_path)} 运行 cinema_check_clip 检查是否存在掉帧卡顿或锚点漂移。`,
+      intent: "cinema.action",
+      params: { action: "check_clip", targetPath: strVal(raw.output_path) },
     });
     if (raw.generate_audio !== true) {
       actions.push({
         label: "🎙️ 添加旁白配音与配乐",
-        prompt: `请为视频片段 ${strVal(raw.output_path)} 规划旁白配音与背景音乐，先 cinema_cost_quote 报价，批准后通过 generate_speech 与 cinema_mux_av 合成有声成片。`,
+        intent: "cinema.action",
+        params: { action: "add_voiceover", targetPath: strVal(raw.output_path) },
       });
     }
   }

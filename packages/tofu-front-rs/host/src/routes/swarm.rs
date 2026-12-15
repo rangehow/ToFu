@@ -861,3 +861,315 @@ async fn handle_status(
         method, headers, &data, request_id,
     ))
 }
+
+fn swarm_round_lookup_keys(round: &Map<String, Value>) -> Option<(String, String, Vec<String>)> {
+    let tool_name = round.get("toolName").and_then(Value::as_str)?;
+    if !matches!(tool_name, "spawn_agents" | "wait_agents") {
+        return None;
+    }
+    let result_obj = round.get("result").and_then(Value::as_object);
+    let content_obj = result_obj
+        .and_then(|r| r.get("content"))
+        .and_then(Value::as_object)
+        .or_else(|| round.get("toolContent").and_then(Value::as_object));
+    let parsed_content: Option<Value>;
+    let content_obj = match content_obj {
+        Some(obj) => Some(obj),
+        None => {
+            let raw = result_obj
+                .and_then(|r| r.get("content"))
+                .and_then(Value::as_str)
+                .or_else(|| round.get("toolContent").and_then(Value::as_str))?;
+            if raw.trim_start().starts_with('{') {
+                parsed_content = serde_json::from_str::<Value>(raw).ok();
+                parsed_content.as_ref().and_then(Value::as_object)
+            } else {
+                None
+            }
+        }
+    };
+    let task_id = round
+        .get("taskId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            content_obj
+                .and_then(|c| c.get("swarm_key").or_else(|| c.get("task_id")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })?
+        .to_owned();
+    let swarm_run_id = content_obj
+        .and_then(|c| c.get("swarm_run_id").or_else(|| c.get("run_id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let mut agent_ids: Vec<String> = Vec::new();
+    if let Some(arr) = content_obj
+        .and_then(|c| c.get("agents").or_else(|| c.get("agent_ids")))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| {
+                    item.as_object()
+                        .and_then(|o| o.get("id").or_else(|| o.get("agent_id")))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !agent_ids.iter().any(|existing| existing == id) {
+                    agent_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    Some((task_id, swarm_run_id, agent_ids))
+}
+
+async fn resolve_swarm_snapshot(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+    task_id: &str,
+    swarm_run_id: &str,
+    agent_ids: &[String],
+) -> Option<Value> {
+    if let (Some(execution), Some(principal)) = (routes.task_execution().cloned(), principal) {
+        let p = principal.clone();
+        let tid = task_id.to_owned();
+        if let Ok(Ok(Some(live))) =
+            crate::spawn_blocking(move || execution.swarm_status(&p, &tid)).await
+        {
+            if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id {
+                let mut proj = project_live_status(task_id, &live);
+                if let Some(obj) = proj.as_object_mut() {
+                    let is_active = obj.get("active").and_then(Value::as_bool) == Some(true);
+                    obj.insert("settled".to_owned(), Value::Bool(!is_active));
+                }
+                return Some(proj);
+            }
+        }
+    }
+    if let Some(row) = load_session(routes, task_id, owner).await {
+        let row_run_id = row
+            .get("task_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if swarm_run_id.is_empty() || row_run_id == swarm_run_id {
+            let mut agents = Vec::new();
+            if let Some(raw_agents) = row.get("agents").and_then(Value::as_array) {
+                for a in raw_agents {
+                    let Some(a_obj) = a.as_object() else {
+                        continue;
+                    };
+                    let error = a_obj
+                        .get("result")
+                        .and_then(Value::as_object)
+                        .and_then(|r| r.get("error_message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut st = a_obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("pending")
+                        .to_owned();
+                    if st == "completed" && !error.is_empty() {
+                        st = "failed".to_owned();
+                    }
+                    let objective: String = a_obj
+                        .get("objective")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    agents.push(json!({
+                        "id": a_obj.get("agent_id").cloned().unwrap_or(Value::Null),
+                        "role": a_obj.get("role").and_then(Value::as_str).unwrap_or(""),
+                        "objective": objective,
+                        "status": st,
+                        "error": error,
+                    }));
+                }
+            }
+            let row_status = row.get("status").and_then(Value::as_str).unwrap_or("");
+            let created_at = row.get("created_at").cloned().unwrap_or_else(|| json!(0));
+            if row_status == "running"
+                && restart_source_attempt_interrupted(routes, &row, owner).await
+            {
+                for agent in &mut agents {
+                    if let Some(obj) = agent.as_object_mut() {
+                        if matches!(
+                            obj.get("status").and_then(Value::as_str),
+                            Some("pending" | "running" | "retrying")
+                        ) {
+                            obj.insert(
+                                "status".to_owned(),
+                                Value::String("interrupted".to_owned()),
+                            );
+                        }
+                    }
+                }
+                let (running, pending, completed) = agent_status_counts(&agents);
+                return Some(json!({
+                    "active": false,
+                    "known": true,
+                    "settled": true,
+                    "terminated": false,
+                    "awaitingContinue": true,
+                    "recoveryReason": "server_restart",
+                    "source": "persisted",
+                    "task_id": task_id,
+                    "swarm_key": task_id,
+                    "swarm_run_id": row_run_id,
+                    "agents": agents,
+                    "agent_count": agents.len(),
+                    "created_at": created_at,
+                    "running": running,
+                    "pending": pending,
+                    "completed": completed,
+                }));
+            }
+            if TERMINAL_SESSION_STATUSES.contains(&row_status) || !agents.is_empty() {
+                let (running, pending, completed) = agent_status_counts(&agents);
+                return Some(json!({
+                    "active": row_status == "running",
+                    "known": true,
+                    "settled": row_status != "running",
+                    "terminated": TERMINAL_SESSION_STATUSES.contains(&row_status),
+                    "source": "persisted",
+                    "task_id": task_id,
+                    "swarm_key": task_id,
+                    "swarm_run_id": row_run_id,
+                    "agents": agents,
+                    "agent_count": agents.len(),
+                    "created_at": created_at,
+                    "running": running,
+                    "pending": pending,
+                    "completed": completed,
+                }));
+            }
+        }
+    }
+    if !swarm_run_id.is_empty() && !agent_ids.is_empty() {
+        if let Ok(Some(mut recorded)) =
+            recorded_run_status(routes, task_id, swarm_run_id, agent_ids, owner).await
+        {
+            if let Some(obj) = recorded.as_object_mut() {
+                let is_active = obj.get("active").and_then(Value::as_bool) == Some(true);
+                obj.insert("settled".to_owned(), Value::Bool(!is_active));
+            }
+            return Some(recorded);
+        }
+    }
+    None
+}
+
+/// Hydrate authoritative server-persisted or live `_swarmSnapshot` onto
+/// `spawn_agents` / `wait_agents` rounds in a Turn projection (mirroring onto
+/// `segments[]._round`) so the frontend renders settled swarm state directly
+/// without cross-round stitching or stuck-swarm self-rescue polling.
+pub(crate) async fn hydrate_turn_swarm_snapshots(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    owner: i64,
+    turn: &mut Value,
+) {
+    let mut lookups: Vec<(usize, String, String, String, Vec<String>)> = Vec::new();
+    if let Some(rounds) = turn
+        .get("projection")
+        .and_then(|p| p.get("toolRounds"))
+        .and_then(Value::as_array)
+    {
+        for (idx, round) in rounds.iter().enumerate() {
+            let Some(round_obj) = round.as_object() else {
+                continue;
+            };
+            let already_settled = round_obj
+                .get("_swarmSnapshot")
+                .and_then(Value::as_object)
+                .is_some_and(|snap| {
+                    snap.get("known").and_then(Value::as_bool) == Some(true)
+                        && snap.get("active").and_then(Value::as_bool) == Some(false)
+                });
+            if already_settled {
+                continue;
+            }
+            if let Some((task_id, swarm_run_id, agent_ids)) = swarm_round_lookup_keys(round_obj) {
+                let call_id = round_obj
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                lookups.push((idx, call_id, task_id, swarm_run_id, agent_ids));
+            }
+        }
+    }
+    if lookups.is_empty() {
+        return;
+    }
+
+    let mut hydrated_by_call: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    let mut hydrated_by_idx: Vec<(usize, Value)> = Vec::new();
+    for (idx, call_id, task_id, swarm_run_id, agent_ids) in lookups {
+        if let Some(snapshot) = resolve_swarm_snapshot(
+            routes,
+            principal,
+            owner,
+            &task_id,
+            &swarm_run_id,
+            &agent_ids,
+        )
+        .await
+        {
+            if !call_id.is_empty() {
+                hydrated_by_call.insert(call_id, snapshot.clone());
+            }
+            hydrated_by_idx.push((idx, snapshot));
+        }
+    }
+    if hydrated_by_idx.is_empty() {
+        return;
+    }
+    let Some(projection) = turn.get_mut("projection").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(Value::Array(rounds)) = projection.get_mut("toolRounds") {
+        for (idx, snapshot) in hydrated_by_idx {
+            if let Some(round_obj) = rounds.get_mut(idx).and_then(Value::as_object_mut) {
+                round_obj.insert("_swarmSnapshot".to_owned(), snapshot);
+            }
+        }
+    }
+    if !hydrated_by_call.is_empty() {
+        if let Some(Value::Array(segments)) = projection.get_mut("segments") {
+            for seg in segments.iter_mut() {
+                let Some(seg_obj) = seg.as_object_mut() else {
+                    continue;
+                };
+                if seg_obj.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let call_id = seg_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(snapshot) = hydrated_by_call.get(&call_id) {
+                    if let Some(round_obj) =
+                        seg_obj.get_mut("_round").and_then(Value::as_object_mut)
+                    {
+                        round_obj.insert("_swarmSnapshot".to_owned(), snapshot.clone());
+                    }
+                }
+            }
+        }
+    }
+}

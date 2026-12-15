@@ -22,7 +22,7 @@ import { BuildReader } from './build-reader';
 import { ReadingFocus } from './reading-focus';
 import type { PdfJsModule } from './pdf-loader';
 import { PREVIEW_CHAT_PERCENT, clampPreviewSplit, persistPreviewSplit, readPreviewSplit } from './preview-layout';
-import { prefillAndSendChatMessage } from './chat-composer';
+import { prefillAndSendChatMessage, submitPaperChatIntent } from './chat-composer';
 import { nudgePreviewRebuild, registerPreviewRebuild } from './preview-rebuild';
 
 const AI_SPARKLE_SVG = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.7L19.6 10.6l-5.7 1.9L12 18.2l-1.9-5.7-5.7-1.9 5.7-1.9z"/><path d="M19 15l.9 2.6 2.6.9-2.6.9L19 22l-.9-2.6-2.6-.9 2.6-.9z"/></svg>';
@@ -527,11 +527,20 @@ export class PaperPreviewPanel {
   }
   private sendErrorAssist(row: { severity: string; code: string; message: string; file: string; line: number | null }): void {
     const detail = row.code ? `${row.message} [${row.code}]` : row.message;
-    prefillAndSendChatMessage(this.tr('paperEdit.errorAssistMessage', {
-      message: detail,
-      file: row.file || '?',
-      line: String(row.line ?? '?'),
-    }));
+    submitPaperChatIntent({
+      intent: 'paper.source.action',
+      params: {
+        projectId: this.result?.receipt?.document_id || '',
+        file: row.file || '',
+        action: 'fix_diagnostic',
+        instruction: `${detail} (line ${row.line ?? '?'})`,
+      },
+      displayLabel: this.tr('paperEdit.errorAssistMessage', {
+        message: detail,
+        file: row.file || '?',
+        line: String(row.line ?? '?'),
+      }),
+    });
   }
   private showProblems(content: HTMLElement): void {
     const rows = this.result?.receipt?.diagnostics ?? [];

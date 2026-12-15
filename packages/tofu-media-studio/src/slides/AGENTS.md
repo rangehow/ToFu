@@ -13,7 +13,7 @@ slide-motion export, and OOXML `.pptx` import/export (`docs/SLIDE_MOTION.md`,
 - **Owns**: PPTD schema & contracts, semantic layout compilers, theme presets,
   richtext/components expansion, layout legibility QA, OOXML `.pptx` read/write,
   contact-sheet QA manifests, and slide-to-motion handoff.
-- **Does not own**: browser slide editor UI (`frontend/src/features/slides/`),
+- **Does not own**: browser Slide Studio UI (`frontend/src/conversation/ui/cinema-director/slide-studio.ts`),
   HTTP routes (`packages/tofu-front-rs/host/src/routes/slides.rs`), or hardened
   LaTeX/PDF builds (`packages/tofu-paper/`).
 

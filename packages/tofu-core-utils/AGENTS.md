@@ -34,7 +34,7 @@ Every public module is named here; extraction is demand-driven:
 `experiments`, `git_checkpoint`, `json_store`, `key_stats`, `llm_sanitize`,
 `mcp_settings`, `network_auth`, `pricing`, `provider_endpoint`,
 `pycompat`, `runtime_layout`, `self_update`, `server_config`, `turn_contracts`,
-`turn_projection`, `untrusted_fence`.
+`turn_intent`, `turn_projection`, `untrusted_fence`.
 
 Antigravity CLI account checks moved to `packages/tofu-oauth/src/antigravity.rs`;
 their consumers already depend on `tofu-oauth`. A shared utility with

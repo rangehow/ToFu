@@ -58,8 +58,9 @@ the composed-sheet size budgets.
   intent/attribution/evidence. `08-tool-search-*` own search evidence and motion.
 - Tool presentation styles: the ordered `09-*` owners separate command status,
   controls/output, approvals/diffs, memory/results/progress, project/conversation
-  receipts, guidance, failures/activity and WorkUnits. `09-slide-editor.css`
-  belongs to the lazy Slides entry; it never rides the conversation sheet.
+  receipts, guidance, failures/activity and WorkUnits. Unified Slide Studio
+  styles belong to Cinema Director (`35-cinema-director.css`); the legacy
+  parallel `09-slide-editor.css` overlay has been retired.
 - `03-pdf-reader.css` is imported by the shared PDF core; `24-paper-preview-*`
   separates shared reader chrome from preview sources/editors/proposals. The
   manifest names each direct component importer, covering Paper, chat preview

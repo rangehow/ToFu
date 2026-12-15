@@ -830,19 +830,24 @@ const _cinemaDirectorController = (() => {
   const ports = {
     getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
     getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    submitIntent: (intentPayload) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, intentPayload);
+    },
     sendPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      if (typeof sendMessage === 'function') sendMessage();
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, {
+        intent: 'cinema.action',
+        params: { action: 'custom', detail: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 500),
+      });
     },
     fillPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
+      runtimeScope.attachPendingComposerIntent?.({
+        intent: 'deliverables.start',
+        params: { topic: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 200),
+      });
     },
     showToast: (msg, type) => {
       if (typeof showToast === 'function') showToast(msg, type);
@@ -1047,28 +1052,12 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _updateAutoApplyUI();
   // Project attachment is independent from everyday capabilities and Flow.
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  /* Restore the image gen model + batch count + aspect + resolution from conv settings */
+  /* Restore the image gen model + parameters from conv settings */
   if (conv.imageGenModel) _igSelectedModel = conv.imageGenModel;
   _igSelectedProviderId = conv.imageGenProviderId || '';
-  if (conv.imageGenCount) {
-    _igSelectedCount = conv.imageGenCount;
-    document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', parseInt(b.dataset.count) === _igSelectedCount));
-    const genText = document.querySelector('.ig-gen-text');
-    if (genText) genText.textContent = _igSelectedCount > 1 ? t('main.igBatchGo', { n: _igSelectedCount }) : t('main.igGenerate');
-  }
-  /* Restore aspect ratio selection */
-  if (conv.imageGenAspect) {
-    _igSelectedAspect = conv.imageGenAspect;
-    document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.ar === _igSelectedAspect));
-  }
-  /* Restore resolution selection */
-  if (conv.imageGenResolution) {
-    _igSelectedResolution = conv.imageGenResolution;
-    document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.res === _igSelectedResolution));
-  }
+  if (conv.imageGenCount) _igSelectedCount = conv.imageGenCount;
+  if (conv.imageGenAspect) _igSelectedAspect = conv.imageGenAspect;
+  if (conv.imageGenResolution) _igSelectedResolution = conv.imageGenResolution;
   /* Auto-translate toggle: restore the per-conv frozen value, BUT never pull
    *   a live global-ON down to a conv that was frozen OFF — otherwise opening
    *   an old conversation silently turns the user's global "auto-translate on"
@@ -1129,14 +1118,6 @@ function _resetToolsToDefaults() {
   _igSelectedResolution = '1K';
   _igSelectedCount = 1;
   _igSelectedProviderId = '';
-  document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.ar === '1:1'));
-  document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.res === '1K'));
-  document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', parseInt(b.dataset.count) === 1));
-  const genText = document.querySelector('.ig-gen-text');
-  if (genText) genText.textContent = t('toolbar.generate');
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   /* Reflow toolbar after resetting tools (toolbar width may differ). */
   _scheduleReflow();

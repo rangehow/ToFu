@@ -50,6 +50,10 @@ pub type PatchPage = dyn Fn(PagePatch) -> std::io::Result<Value> + Send + Sync;
 
 enum SlidesRoute {
     ImportTemplate,
+    WorkspaceManifest,
+    WorkspacePageHtml,
+    WorkspacePatch,
+    WorkspaceToVideo,
     DeckFile { task_id: String },
     PagePng { task_id: String, page: u32 },
     PageHtml { task_id: String, page: u32 },
@@ -58,8 +62,13 @@ enum SlidesRoute {
 }
 
 fn match_route(path: &str) -> Option<SlidesRoute> {
-    if path == "/api/v4/slides/import-template" {
-        return Some(SlidesRoute::ImportTemplate);
+    match path {
+        "/api/v4/slides/import-template" => return Some(SlidesRoute::ImportTemplate),
+        "/api/v4/slides/manifest" => return Some(SlidesRoute::WorkspaceManifest),
+        "/api/v4/slides/page-html" => return Some(SlidesRoute::WorkspacePageHtml),
+        "/api/v4/slides/patch" => return Some(SlidesRoute::WorkspacePatch),
+        "/api/v4/slides/to-video" => return Some(SlidesRoute::WorkspaceToVideo),
+        _ => {}
     }
     let rest = path.strip_prefix("/api/v4/slides/")?;
     let (raw_task, tail) = rest.split_once('/')?;
@@ -101,7 +110,12 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST
         && matches!(
             match_route(path),
-            Some(SlidesRoute::ImportTemplate | SlidesRoute::PagePatch { .. })
+            Some(
+                SlidesRoute::ImportTemplate
+                    | SlidesRoute::WorkspacePatch
+                    | SlidesRoute::WorkspaceToVideo
+                    | SlidesRoute::PagePatch { .. }
+            )
         )
 }
 
@@ -151,6 +165,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     body: &[u8],
     principal: Option<&AuthContext>,
@@ -158,7 +173,9 @@ pub(crate) async fn handle(
 ) -> Option<Response<BoxBody>> {
     let route = match_route(path)?;
     match route {
-        SlidesRoute::DeckFile { .. }
+        SlidesRoute::WorkspaceManifest
+        | SlidesRoute::WorkspacePageHtml
+        | SlidesRoute::DeckFile { .. }
         | SlidesRoute::PagePng { .. }
         | SlidesRoute::PageHtml { .. }
         | SlidesRoute::PageElements { .. } => {
@@ -166,7 +183,10 @@ pub(crate) async fn handle(
                 return None;
             }
         }
-        SlidesRoute::ImportTemplate | SlidesRoute::PagePatch { .. } => {
+        SlidesRoute::ImportTemplate
+        | SlidesRoute::WorkspacePatch
+        | SlidesRoute::WorkspaceToVideo
+        | SlidesRoute::PagePatch { .. } => {
             if *method != Method::POST {
                 return None;
             }
@@ -177,6 +197,30 @@ pub(crate) async fn handle(
     };
 
     match route {
+        SlidesRoute::WorkspaceManifest => Some(
+            crate::routes::motion::cinema_api::handle_slides_manifest(
+                routes, owner_id, method, path, query, headers, request_id,
+            )
+            .await,
+        ),
+        SlidesRoute::WorkspacePageHtml => Some(
+            crate::routes::motion::cinema_api::handle_slides_page_html(
+                routes, owner_id, method, path, query, request_id,
+            )
+            .await,
+        ),
+        SlidesRoute::WorkspacePatch => Some(
+            crate::routes::motion::cinema_api::handle_slides_patch(
+                routes, owner_id, method, path, headers, body, request_id,
+            )
+            .await,
+        ),
+        SlidesRoute::WorkspaceToVideo => Some(
+            crate::routes::motion::cinema_api::handle_slides_to_video(
+                routes, owner_id, method, path, headers, body, request_id,
+            )
+            .await,
+        ),
         SlidesRoute::ImportTemplate => {
             if multipart_boundary(headers).is_none() {
                 return Some(v4_bad_request(method, "No file provided", path, request_id));

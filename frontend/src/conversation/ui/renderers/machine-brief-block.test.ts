@@ -71,7 +71,20 @@ describe('machine brief presentation', () => {
     const wakeText = '[Conversation Watch Event]\nEvent: waiting_for_user\nSummary: Worker paused for confirmation\nDetails: {"watch_id":"w-99"}';
     const wakeTurn = {
       ...turn('virtual_user'),
-      source: { conversationId: 'coordinator-1', createdAt: 1, projection: { content: wakeText } },
+      source: {
+        conversationId: 'coordinator-1',
+        createdAt: 1,
+        projection: {
+          content: wakeText,
+          wakeEvent: {
+            kind: 'watch_event',
+            tone: 'info',
+            labelKey: 'conversation.wake.watchEvent',
+            labelFallback: 'Session update',
+            summary: 'waiting_for_user · Worker paused for confirmation',
+          },
+        },
+      },
     } as unknown as ConversationTurnViewModel;
     expect(isMachineBrief(wakeTurn)).toBe(true);
     renderMachineBriefBlock(node, brief(wakeText), ports, wakeTurn);

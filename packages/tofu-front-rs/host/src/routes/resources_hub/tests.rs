@@ -42,6 +42,13 @@ fn route_matcher_claims_exact_hub_paths() {
         match_route(&Method::POST, "/api/v4/resources/hub/items/baidu-1/files/write"),
         Some(HubRoute::FilesWrite(id)) if id == "baidu-1"
     ));
+    assert!(matches!(
+        match_route(
+            &Method::POST,
+            "/api/v4/resources/hub/items/baidu-1/files/import-knowledge"
+        ),
+        Some(HubRoute::FilesImportKnowledge(id)) if id == "baidu-1"
+    ));
     assert!(claims_mutation(
         &Method::POST,
         "/api/v4/resources/hub/probe-all"
@@ -53,6 +60,10 @@ fn route_matcher_claims_exact_hub_paths() {
     assert!(claims_mutation(
         &Method::POST,
         "/api/v4/resources/hub/items/x/files/write"
+    ));
+    assert!(claims_mutation(
+        &Method::POST,
+        "/api/v4/resources/hub/items/x/files/import-knowledge"
     ));
     assert!(!claims_mutation(
         &Method::GET,

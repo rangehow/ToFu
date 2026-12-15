@@ -181,6 +181,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
             "research" => research_ext::claims_mutation(method, path),
             "resources" => {
                 resources_hub::claims_mutation(method, path)
+                    || public_pages::claims_mutation(method, path)
                     || colab::claims_mutation(method, path)
                     || gdrive::claims_mutation(method, path)
                     || remote_access::claims_mutation(method, path)
@@ -199,6 +200,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
                     || trading_cash::claims_mutation(method, path)
                     || trading_holdings_clear::claims_mutation(method, path)
                     || trading_holdings_write::claims_mutation(method, path)
+                    || trading_reconcile::claims_mutation(method, path)
             }
             "translate" => translate_agents_ext::claims_mutation(method, path),
             "update" => {
@@ -488,6 +490,9 @@ fn dispatch_v4<'a>(
             if let Some(resp) = resources_hub::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
             }
+            if let Some(resp) = public_pages::handle_api(routes, m, p, h, b, auth, rid).await {
+                return Some(resp);
+            }
             if let Some(resp) = colab::handle(routes, m, p, q, h, b, auth, rid).await {
                 return Some(resp);
             }
@@ -560,6 +565,9 @@ async fn dispatch_v4_trading(
     let auth = req.principal;
     let rid = req.request_id;
 
+    if let Some(resp) = trading_reconcile::handle(routes, m, p, h, b, auth, rid).await {
+        return Some(resp);
+    }
     if let Some(resp) = trading_cash::handle(routes, m, p, h, b, auth, rid).await {
         return Some(resp);
     }
@@ -656,6 +664,9 @@ fn dispatch_non_api<'a>(routes: &'a NativeRoutes, req: &'a RouteRequest<'a>) -> 
 
     if p.starts_with("/v1/") {
         return Box::pin(compat_llm::handle(routes, m, p, h, b, auth, rid));
+    }
+    if p.starts_with("/public/pages/") {
+        return Box::pin(public_pages::handle_public(routes, m, p));
     }
     if p == "/metrics" || p.starts_with("/health/") {
         return Box::pin(non_v4::handle(routes, m, p, q, h, b, auth, rid));

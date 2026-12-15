@@ -72,7 +72,7 @@ pub(super) fn normalize_project_path(raw: &str) -> String {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon.to_string_lossy().into_owned();
     }
-    trimmed.trim_end_matches('/').to_owned()
+    tofu_bytes_util::normalize_project_path(trimmed)
 }
 
 pub(super) fn binding_key(owner: u64, project_path: &str) -> String {

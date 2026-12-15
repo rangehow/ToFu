@@ -46,14 +46,14 @@ const TERMINAL_TOOL_STATUSES: &[&str] = &[
 pub fn validate_owner_id(user_id: &Value) -> Result<i64, RpcError> {
     match strict_i64(user_id) {
         Some(n) if n >= 1 => Ok(n),
-        _ => Err(RpcError::value("user_id must be a positive integer")),
+        _ => Err(crate::error::value("user_id must be a positive integer")),
     }
 }
 
 pub fn validate_conversation_id(conversation_id: &Value) -> Result<String, RpcError> {
     match conversation_id.as_str() {
         Some(s) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
-        _ => Err(RpcError::value("conversation_id is required")),
+        _ => Err(crate::error::value("conversation_id is required")),
     }
 }
 
@@ -69,13 +69,13 @@ pub fn diagnostic_payload(
     source_token: &Value,
 ) -> Result<Value, RpcError> {
     if !matches!(kind, "header" | "turn" | "chunk") {
-        return Err(RpcError::bad_request(
+        return Err(crate::error::bad_request(
             "kind must be header, turn or chunk",
             Some("kind".to_owned()),
         ));
     }
     let Some(conv_str) = conversation_id.as_str().filter(|s| !s.trim().is_empty()) else {
-        return Err(RpcError::bad_request(
+        return Err(crate::error::bad_request(
             "conversation_id is required",
             Some("conversation_id".to_owned()),
         ));
@@ -105,7 +105,7 @@ pub fn diagnostic_payload(
         }
         let n = strict_i64(val);
         if !allowed.contains(&name) || n.is_none_or(|v| v < 0) {
-            return Err(RpcError::bad_request(
+            return Err(crate::error::bad_request(
                 format!("invalid {name} for {kind} diagnostic read"),
                 Some(name.to_owned()),
             ));
@@ -117,7 +117,7 @@ pub fn diagnostic_payload(
             s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         });
         if kind != "chunk" || !valid_hex64 {
-            return Err(RpcError::bad_request(
+            return Err(crate::error::bad_request(
                 "invalid source_token for diagnostic read",
                 Some("source_token".to_owned()),
             ));
@@ -125,21 +125,21 @@ pub fn diagnostic_payload(
         result.insert("source_token".to_owned(), source_token.clone());
     }
     if kind != "header" && (revision.is_null() || index.is_null()) {
-        return Err(RpcError::bad_request(
+        return Err(crate::error::bad_request(
             "revision and index are required for turn/chunk reads",
             None,
         ));
     }
     if kind == "chunk" {
         if offset.is_null() || source_token.is_null() {
-            return Err(RpcError::bad_request(
+            return Err(crate::error::bad_request(
                 "offset and source_token are required for chunk reads",
                 None,
             ));
         }
         if let Some(lim) = strict_i64(limit) {
             if !(1..=CHUNK_BYTES).contains(&lim) {
-                return Err(RpcError::bad_request(
+                return Err(crate::error::bad_request(
                     format!("limit must be between 1 and {CHUNK_BYTES}"),
                     Some("limit".to_owned()),
                 ));
@@ -206,21 +206,27 @@ pub fn validate_message_page_start(
     before_sequence: Option<i64>,
 ) -> Result<i64, RpcError> {
     let Some(page) = document.get("message_page").and_then(Value::as_object) else {
-        return Err(RpcError::runtime("conversation message page is malformed"));
+        return Err(crate::error::runtime(
+            "conversation message page is malformed",
+        ));
     };
     let (Some(start), Some(end), Some(total)) = (
         page.get("start").and_then(strict_i64),
         page.get("end").and_then(strict_i64),
         page.get("total_count").and_then(strict_i64),
     ) else {
-        return Err(RpcError::runtime("conversation message page is malformed"));
+        return Err(crate::error::runtime(
+            "conversation message page is malformed",
+        ));
     };
     if !(0 <= start && start <= end && end <= total) || end - start != message_count {
-        return Err(RpcError::runtime("conversation message page is malformed"));
+        return Err(crate::error::runtime(
+            "conversation message page is malformed",
+        ));
     }
     let expected_end = before_sequence.unwrap_or(total);
     if end != expected_end {
-        return Err(RpcError::runtime(
+        return Err(crate::error::runtime(
             "conversation transcript changed during a windowed read",
         ));
     }
@@ -240,13 +246,15 @@ pub fn validate_turn_usage_payload(
         strict_i64(timestamp_lt),
         strict_i64(title_fallback_characters),
     ) else {
-        return Err(RpcError::value("turn usage bounds must be integers"));
+        return Err(crate::error::value("turn usage bounds must be integers"));
     };
     if gte >= lt {
-        return Err(RpcError::value("timestamp_gte must precede timestamp_lt"));
+        return Err(crate::error::value(
+            "timestamp_gte must precede timestamp_lt",
+        ));
     }
     if !(0..=256).contains(&tfc) {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "title_fallback_characters must be between 0 and 256",
         ));
     }
@@ -261,7 +269,7 @@ pub fn validate_turn_usage_payload(
 
 /// Validate `repository::_turn_usage_projection`.
 pub fn validate_turn_usage_projection(result: &Value) -> Result<(), RpcError> {
-    let bad = || RpcError::runtime("conversation turn usage projection is malformed");
+    let bad = || crate::error::runtime("conversation turn usage projection is malformed");
     let obj = result.as_object().ok_or_else(bad)?;
     let meta = obj
         .get("metadata")
@@ -307,9 +315,9 @@ pub fn build_list_payload(
     include_messages: bool,
     settings_keys: &Value,
 ) -> Result<Value, RpcError> {
-    let lim = strict_i64(limit).ok_or_else(|| RpcError::value("limit must be an integer"))?;
+    let lim = strict_i64(limit).ok_or_else(|| crate::error::value("limit must be an integer"))?;
     if !(0..=10_000).contains(&lim) {
-        return Err(RpcError::value("limit must be between 0 and 10000"));
+        return Err(crate::error::value("limit must be between 0 and 10000"));
     }
     let mut payload = Map::new();
     payload.insert(
@@ -323,7 +331,7 @@ pub fn build_list_payload(
     if !ids.is_null() {
         let arr = ids
             .as_array()
-            .ok_or_else(|| RpcError::value("ids must be a list"))?;
+            .ok_or_else(|| crate::error::value("ids must be a list"))?;
         let mut clean_ids = Vec::with_capacity(arr.len());
         for id in arr {
             clean_ids.push(Value::String(validate_conversation_id(id)?));
@@ -332,12 +340,12 @@ pub fn build_list_payload(
     }
     if !project_path.is_null() {
         let Some(p) = project_path.as_str() else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "project_path must be a non-empty bounded string",
             ));
         };
         if p.is_empty() || p.chars().count() > 4096 {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "project_path must be a non-empty bounded string",
             ));
         }
@@ -345,12 +353,12 @@ pub fn build_list_payload(
     }
     if !title_contains.is_null() {
         let Some(t) = title_contains.as_str() else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "title_contains must be non-empty bounded text",
             ));
         };
         if t.trim().is_empty() || t.chars().count() > 512 {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "title_contains must be non-empty bounded text",
             ));
         }
@@ -362,11 +370,11 @@ pub fn build_list_payload(
     if !settings_keys.is_null() {
         let arr = settings_keys
             .as_array()
-            .ok_or_else(|| RpcError::value("settings_keys must contain non-empty strings"))?;
+            .ok_or_else(|| crate::error::value("settings_keys must contain non-empty strings"))?;
         let mut keys = Vec::with_capacity(arr.len());
         for k in arr {
             let Some(ks) = k.as_str().filter(|s| !s.trim().is_empty()) else {
-                return Err(RpcError::value(
+                return Err(crate::error::value(
                     "settings_keys must contain non-empty strings",
                 ));
             };
@@ -382,7 +390,7 @@ pub fn build_list_payload(
         if !val.is_null() {
             let n = strict_i64(val)
                 .or_else(|| val.as_f64().map(|f| f as i64))
-                .ok_or_else(|| RpcError::value(format!("{name} must be an integer")))?;
+                .ok_or_else(|| crate::error::value(format!("{name} must be an integer")))?;
             payload.insert(name.to_owned(), Value::from(n));
         }
     }
@@ -401,17 +409,17 @@ pub fn validate_catalog_page_args(
     let owner = validate_owner_id(user_id)?;
     let lim = strict_i64(limit)
         .filter(|&n| (1..=1000).contains(&n))
-        .ok_or_else(|| RpcError::value("limit must be between 1 and 1000"))?;
+        .ok_or_else(|| crate::error::value("limit must be between 1 and 1000"))?;
     let normalized_folder_id = if folder_id.is_null() {
         Value::Null
     } else {
         let Some(f) = folder_id.as_str() else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "folder_id must be a non-empty bounded string",
             ));
         };
         if f.trim().is_empty() || f.chars().count() > 512 {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "folder_id must be a non-empty bounded string",
             ));
         }
@@ -421,31 +429,31 @@ pub fn validate_catalog_page_args(
         Value::Null
     } else {
         let Some(ts) = strict_i64(before_updated_at).filter(|&n| n >= 0) else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "before_updated_at must be a non-negative integer",
             ));
         };
         Value::from(ts)
     };
     let Some(bid) = before_id.as_str() else {
-        return Err(RpcError::value("before_id must be a bounded string"));
+        return Err(crate::error::value("before_id must be a bounded string"));
     };
     if bid.chars().count() > 256 {
-        return Err(RpcError::value("before_id must be a bounded string"));
+        return Err(crate::error::value("before_id must be a bounded string"));
     }
     if before_ts.is_null() && !bid.is_empty() {
-        return Err(RpcError::value("before_id requires before_updated_at"));
+        return Err(crate::error::value("before_id requires before_updated_at"));
     }
     let norm_keys = if settings_keys.is_null() {
         Value::Null
     } else {
         let arr = settings_keys
             .as_array()
-            .ok_or_else(|| RpcError::value("settings_keys must contain non-empty strings"))?;
+            .ok_or_else(|| crate::error::value("settings_keys must contain non-empty strings"))?;
         let mut keys = Vec::with_capacity(arr.len());
         for k in arr {
             let Some(ks) = k.as_str().filter(|s| !s.trim().is_empty()) else {
-                return Err(RpcError::value(
+                return Err(crate::error::value(
                     "settings_keys must contain non-empty strings",
                 ));
             };
@@ -473,20 +481,20 @@ pub fn validate_catalog_query_key(
     let owner = validate_owner_id(user_id)?;
     let lim = strict_i64(limit)
         .filter(|&n| (0..=10_000).contains(&n))
-        .ok_or_else(|| RpcError::value("limit must be between 0 and 10000"))?;
+        .ok_or_else(|| crate::error::value("limit must be between 0 and 10000"))?;
     let Some(ob) = order_by.as_str().filter(|s| !s.trim().is_empty()) else {
-        return Err(RpcError::value("order_by is required"));
+        return Err(crate::error::value("order_by is required"));
     };
     let norm_keys = if settings_keys.is_null() {
         Value::Null
     } else {
         let arr = settings_keys
             .as_array()
-            .ok_or_else(|| RpcError::value("settings_keys must contain non-empty strings"))?;
+            .ok_or_else(|| crate::error::value("settings_keys must contain non-empty strings"))?;
         let mut keys = Vec::with_capacity(arr.len());
         for k in arr {
             let Some(ks) = k.as_str().filter(|s| !s.trim().is_empty()) else {
-                return Err(RpcError::value(
+                return Err(crate::error::value(
                     "settings_keys must contain non-empty strings",
                 ));
             };
@@ -520,28 +528,28 @@ pub fn project_conv_decode_cursor(
         return Ok((None, String::new()));
     }
     if c.chars().count() > 1024 {
-        return Err(RpcError::value("Invalid project conversation cursor"));
+        return Err(crate::error::value("Invalid project conversation cursor"));
     }
     // Reject padding or invalid base64url chars strictly matching Python's b64decode(..., altchars=b'-_', validate=True).
     let raw = URL_SAFE_NO_PAD
         .decode(c.trim_end_matches('='))
-        .map_err(|_| RpcError::value("Invalid project conversation cursor"))?;
+        .map_err(|_| crate::error::value("Invalid project conversation cursor"))?;
     let val: Value = serde_json::from_slice(&raw)
-        .map_err(|_| RpcError::value("Invalid project conversation cursor"))?;
+        .map_err(|_| crate::error::value("Invalid project conversation cursor"))?;
     let Some(arr) = val.as_array() else {
-        return Err(RpcError::value("Invalid project conversation cursor"));
+        return Err(crate::error::value("Invalid project conversation cursor"));
     };
     if arr.len() != 4 || arr[0].as_str() != Some(scope) || strict_i64(&arr[1]) != Some(1) {
-        return Err(RpcError::value("Invalid project conversation cursor"));
+        return Err(crate::error::value("Invalid project conversation cursor"));
     }
     let Some(ts) = strict_i64(&arr[2]).filter(|&n| n >= 0) else {
-        return Err(RpcError::value("Invalid project conversation cursor"));
+        return Err(crate::error::value("Invalid project conversation cursor"));
     };
     let Some(id) = arr[3].as_str().filter(|s| {
         let len = s.chars().count();
         (1..=256).contains(&len)
     }) else {
-        return Err(RpcError::value("Invalid project conversation cursor"));
+        return Err(crate::error::value("Invalid project conversation cursor"));
     };
     Ok((Some(ts), id.to_owned()))
 }
@@ -646,18 +654,17 @@ pub fn project_conv_build_page(
     }
     let next_cursor = if has_more {
         let Some(last) = items.last() else {
-            return Err(RpcError::runtime(
+            return Err(crate::error::runtime(
                 "Conversation catalog returned a nonadvancing page",
             ));
         };
-        let last_ts = last
-            .get("updated_at")
-            .and_then(strict_i64)
-            .ok_or_else(|| RpcError::runtime("Conversation catalog returned invalid updated_at"))?;
+        let last_ts = last.get("updated_at").and_then(strict_i64).ok_or_else(|| {
+            crate::error::runtime("Conversation catalog returned invalid updated_at")
+        })?;
         let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(prev_ts) = timestamp {
             if (last_ts, last_id) >= (prev_ts, identity) {
-                return Err(RpcError::runtime(
+                return Err(crate::error::runtime(
                     "Conversation catalog returned a nonadvancing cursor",
                 ));
             }
@@ -695,16 +702,16 @@ pub fn validate_scheduled_compaction_row(
     }
     let obj = row
         .as_object()
-        .ok_or_else(|| RpcError::storage_integrity("Invalid scheduled compaction marker"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid scheduled compaction marker"))?;
     let val = obj
         .get("value")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid scheduled compaction marker"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid scheduled compaction marker"))?;
     let ver = obj
         .get("version")
         .and_then(strict_i64)
         .filter(|&v| v >= 1)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid scheduled compaction marker"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid scheduled compaction marker"))?;
     if val.get("owner").and_then(strict_i64) != Some(user_id)
         || val.get("conversationId").and_then(Value::as_str) != Some(conv_id)
         || !val
@@ -712,7 +719,7 @@ pub fn validate_scheduled_compaction_row(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.is_empty())
     {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Invalid scheduled compaction marker",
         ));
     }
@@ -806,7 +813,7 @@ mod tests {
                 &Value::Null,
                 &Value::Null
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 "kind must be header, turn or chunk",
                 Some("kind".to_owned())
             ))
@@ -822,7 +829,7 @@ mod tests {
                 &Value::Null,
                 &Value::Null
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 "conversation_id is required",
                 Some("conversation_id".to_owned())
             ))
@@ -838,7 +845,7 @@ mod tests {
                 &Value::Null,
                 &Value::Null
             ),
-            Err(RpcError::value("user_id must be a positive integer"))
+            Err(crate::error::value("user_id must be a positive integer"))
         );
         assert_eq!(
             diagnostic_payload(
@@ -851,7 +858,7 @@ mod tests {
                 &Value::Null,
                 &Value::Null
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 "invalid revision for header diagnostic read",
                 Some("revision".to_owned())
             ))
@@ -867,7 +874,7 @@ mod tests {
                 &Value::Null,
                 &Value::Null
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 "revision and index are required for turn/chunk reads",
                 None
             ))
@@ -883,7 +890,7 @@ mod tests {
                 &Value::Null,
                 &json!("short")
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 "invalid source_token for diagnostic read",
                 Some("source_token".to_owned())
             ))
@@ -899,7 +906,7 @@ mod tests {
                 &Value::Null,
                 &json!(tok)
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 "offset and source_token are required for chunk reads",
                 None
             ))
@@ -915,7 +922,7 @@ mod tests {
                 &json!(CHUNK_BYTES + 1),
                 &json!(tok)
             ),
-            Err(RpcError::bad_request(
+            Err(crate::error::bad_request(
                 format!("limit must be between 1 and {CHUNK_BYTES}"),
                 Some("limit".to_owned())
             ))
@@ -929,13 +936,15 @@ mod tests {
         assert_eq!(validate_message_page_start(&doc, 5, Some(10)), Ok(5));
         assert_eq!(
             validate_message_page_start(&doc, 5, Some(9)),
-            Err(RpcError::runtime(
+            Err(crate::error::runtime(
                 "conversation transcript changed during a windowed read"
             ))
         );
         assert_eq!(
             validate_message_page_start(&doc, 4, None),
-            Err(RpcError::runtime("conversation message page is malformed"))
+            Err(crate::error::runtime(
+                "conversation message page is malformed"
+            ))
         );
 
         let usage_req = validate_turn_usage_payload(
@@ -955,7 +964,9 @@ mod tests {
                 &json!(20),
                 &json!(64)
             ),
-            Err(RpcError::value("timestamp_gte must precede timestamp_lt"))
+            Err(crate::error::value(
+                "timestamp_gte must precede timestamp_lt"
+            ))
         );
         assert_eq!(
             validate_turn_usage_payload(
@@ -965,7 +976,7 @@ mod tests {
                 &json!(20),
                 &json!(300)
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "title_fallback_characters must be between 0 and 256"
             ))
         );
@@ -981,7 +992,7 @@ mod tests {
         bad_idx["turns"][0]["index"] = json!(2);
         assert_eq!(
             validate_turn_usage_projection(&bad_idx),
-            Err(RpcError::runtime(
+            Err(crate::error::runtime(
                 "conversation turn usage projection is malformed"
             ))
         );
@@ -1017,7 +1028,7 @@ mod tests {
                 false,
                 &Value::Null
             ),
-            Err(RpcError::value("limit must be between 0 and 10000"))
+            Err(crate::error::value("limit must be between 0 and 10000"))
         );
 
         let page_args = validate_catalog_page_args(
@@ -1039,7 +1050,7 @@ mod tests {
                 &json!("c9"),
                 &Value::Null
             ),
-            Err(RpcError::value("before_id requires before_updated_at"))
+            Err(crate::error::value("before_id requires before_updated_at"))
         );
 
         let qk =
@@ -1048,7 +1059,7 @@ mod tests {
         assert_eq!(qk["order_by"], "updated_at");
         assert_eq!(
             validate_catalog_query_key(&json!(1), &json!(10), &json!("  "), &Value::Null),
-            Err(RpcError::value("order_by is required"))
+            Err(crate::error::value("order_by is required"))
         );
     }
 
@@ -1066,11 +1077,11 @@ mod tests {
         );
         assert_eq!(
             project_conv_decode_cursor(Some(&cur), "wrong-scope"),
-            Err(RpcError::value("Invalid project conversation cursor"))
+            Err(crate::error::value("Invalid project conversation cursor"))
         );
         assert_eq!(
             project_conv_decode_cursor(Some("%%%invalid%%%"), &scope),
-            Err(RpcError::value("Invalid project conversation cursor"))
+            Err(crate::error::value("Invalid project conversation cursor"))
         );
 
         let items = vec![
@@ -1113,7 +1124,7 @@ mod tests {
                 None,
                 &[]
             ),
-            Err(RpcError::runtime(
+            Err(crate::error::runtime(
                 "Conversation catalog returned a nonadvancing cursor"
             ))
         );
@@ -1139,7 +1150,7 @@ mod tests {
         });
         assert_eq!(
             validate_scheduled_compaction_row(&wrong_owner, "conv-1", 7),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid scheduled compaction marker"
             ))
         );

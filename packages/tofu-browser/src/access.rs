@@ -52,6 +52,8 @@ const DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS: &[&str] = &[
 ];
 
 pub fn user_key(user_id: &str) -> String {
+    // TODO(enterprise): single-user local fallback when requests arrive without an authenticated
+    // user identity; multi-tenant deployments must always supply a positive tenant/user key.
     if user_id.is_empty() {
         "_local".to_owned()
     } else {
@@ -166,6 +168,39 @@ pub fn has_write_grant_against(
         .unwrap_or(false)
 }
 
+fn ensure_object_mut(val: &mut Value) -> &mut Map<String, Value> {
+    if !val.is_object() {
+        *val = Value::Object(Map::new());
+    }
+    match val {
+        Value::Object(map) => map,
+        _ => unreachable!("value was just initialized to Value::Object"),
+    }
+}
+
+fn ensure_user_row_mut<'a>(doc: &'a mut Value, user_id: &str) -> &'a mut Map<String, Value> {
+    let root = ensure_object_mut(doc);
+    let users = ensure_object_mut(root.entry("users").or_insert_with(|| json!({})));
+    let row = users
+        .entry(user_key(user_id))
+        .or_insert_with(empty_user_obj);
+    if !row.is_object() {
+        *row = empty_user_obj();
+    }
+    ensure_object_mut(row)
+}
+
+fn ensure_array_field_mut<'a>(row: &'a mut Map<String, Value>, field: &str) -> &'a mut Vec<Value> {
+    let entry = row.entry(field.to_owned()).or_insert_with(|| json!([]));
+    if !entry.is_array() {
+        *entry = Value::Array(Vec::new());
+    }
+    match entry {
+        Value::Array(arr) => arr,
+        _ => unreachable!("entry was just initialized to Value::Array"),
+    }
+}
+
 pub fn mutate_touch_write_grant(
     store_data: &Value,
     user_id: &str,
@@ -179,29 +214,12 @@ pub fn mutate_touch_write_grant(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let key = user_key(user_id);
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(key)
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    let grants = row
-        .as_object_mut()
-        .unwrap()
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    if let Some(arr) = row
         .entry("write_grants")
-        .or_insert_with(|| json!([]));
-    if let Some(arr) = grants.as_array_mut() {
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
         for g in arr.iter_mut() {
             if grant_matches(g, host, client_id, profile) {
                 if let Some(m) = g.as_object_mut() {
@@ -231,23 +249,8 @@ pub fn mutate_replace_read_denials(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    row.as_object_mut().unwrap().insert(
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    row.insert(
         "read_denied_domains".into(),
         Value::Array(normalized.into_iter().map(Value::String).collect()),
     );
@@ -281,31 +284,8 @@ pub fn mutate_grant_write(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    let grants = row
-        .as_object_mut()
-        .unwrap()
-        .entry("write_grants")
-        .or_insert_with(|| json!([]));
-    if !grants.is_array() {
-        *grants = json!([]);
-    }
-    let arr = grants.as_array_mut().unwrap();
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    let arr = ensure_array_field_mut(row, "write_grants");
     arr.retain(|g| !grant_matches(g, &host, client_id, profile));
     let gb = if granted_by.is_empty() {
         user_id
@@ -336,28 +316,12 @@ pub fn mutate_revoke_write(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    let grants = row
-        .as_object_mut()
-        .unwrap()
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    if let Some(arr) = row
         .entry("write_grants")
-        .or_insert_with(|| json!([]));
-    if let Some(arr) = grants.as_array_mut() {
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+    {
         arr.retain(|g| {
             let Some(m) = g.as_object() else { return true };
             let matches = m.get("domain").and_then(Value::as_str) == Some(host.as_str())
@@ -428,25 +392,8 @@ pub fn mutate_replace_write_grants(
     } else {
         json!({})
     };
-    let users = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("users")
-        .or_insert_with(|| json!({}));
-    if !users.is_object() {
-        *users = json!({});
-    }
-    let row = users
-        .as_object_mut()
-        .unwrap()
-        .entry(user_key(user_id))
-        .or_insert_with(empty_user_obj);
-    if !row.is_object() {
-        *row = empty_user_obj();
-    }
-    row.as_object_mut()
-        .unwrap()
-        .insert("write_grants".into(), Value::Array(normalized));
+    let row = ensure_user_row_mut(&mut doc, user_id);
+    row.insert("write_grants".into(), Value::Array(normalized));
     Ok((doc, count))
 }
 

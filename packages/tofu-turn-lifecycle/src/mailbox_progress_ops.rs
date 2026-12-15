@@ -44,13 +44,13 @@ pub fn validate_mailbox_scope_settings(p: &Value) -> Result<String, RpcError> {
         .and_then(Value::as_str)
         .is_some_and(|s| (1..=256).contains(&s.chars().count()));
     if !valid_id {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "A bounded conversation ID is required",
         ));
     }
     let settings = p.get("settings").and_then(Value::as_object);
     let Some(s) = settings else {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "Conversation is unavailable for project communication",
         ));
     };
@@ -61,7 +61,7 @@ pub fn validate_mailbox_scope_settings(p: &Value) -> Result<String, RpcError> {
         _ => true,
     };
     if truthy("archived") || truthy("readOnly") {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "Conversation is unavailable for project communication",
         ));
     }
@@ -69,7 +69,7 @@ pub fn validate_mailbox_scope_settings(p: &Value) -> Result<String, RpcError> {
     let project = text::normalize_project_path(raw_proj);
     let expected = req_str(p, "expected_project");
     if project.is_empty() || (!expected.is_empty() && project != expected) {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "Conversation is not in the authorized project",
         ));
     }
@@ -81,7 +81,7 @@ pub fn validate_task_identity(p: &Value) -> Result<Value, RpcError> {
     let has_parent = opt_bool(p, "has_parent", false);
     let has_conv = opt_bool(p, "has_conv", false);
     if is_child || has_parent || !has_conv {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "Only a project conversation parent may communicate; children must relay through their parent",
         ));
     }
@@ -89,14 +89,14 @@ pub fn validate_task_identity(p: &Value) -> Result<Value, RpcError> {
         || opt_bool(p, "transient", false)
         || opt_bool(p, "storage_free", false)
     {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "A current durable, non-stopped conversation is required",
         ));
     }
     if p.get("project").and_then(Value::as_str).is_some() {
         let configured = text::normalize_project_path(req_str(p, "configured_path"));
         if configured != req_str(p, "project") {
-            return Err(RpcError::project_message(
+            return Err(crate::error::project_message(
                 "The running task project no longer matches its conversation",
             ));
         }
@@ -151,7 +151,7 @@ pub fn validate_sender_pointer(p: &Value) -> Result<Value, RpcError> {
                 .all(|k| obj.get(*k).and_then(non_bool_i64).is_some())
     });
     if !valid {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Invalid project mailbox sender pointer",
         ));
     }
@@ -162,7 +162,7 @@ pub fn plan_seal_segment(p: &Value) -> Result<Value, RpcError> {
     let head = p
         .get("head")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid project mailbox head"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid project mailbox head"))?;
     let binding = p.get("binding").cloned().unwrap_or(Value::Null);
     let revision = p.get("revision").and_then(Value::as_i64).unwrap_or(0);
     let size = p.get("size").and_then(Value::as_u64).unwrap_or(1) as usize;
@@ -212,7 +212,7 @@ pub fn plan_seal_segment(p: &Value) -> Result<Value, RpcError> {
                         "previous": po.get("previous").cloned().unwrap_or(Value::Null),
                     })
                 } else {
-                    return Err(RpcError::storage_conflict(
+                    return Err(crate::error::storage_conflict(
                         "database_conflict",
                         "Project mailbox segment was already sealed",
                     ));
@@ -230,9 +230,9 @@ pub fn plan_seal_segment(p: &Value) -> Result<Value, RpcError> {
             .as_object()
             .and_then(|o| o.get("sourceRevision"))
             .and_then(non_bool_i64)
-            .ok_or_else(|| RpcError::storage_integrity("Invalid project mailbox segment"))?;
+            .ok_or_else(|| crate::error::storage_integrity("Invalid project mailbox segment"))?;
         if src_rev > revision {
-            return Err(RpcError::storage_conflict(
+            return Err(crate::error::storage_conflict(
                 "database_conflict",
                 "A newer head revision is sealing this segment",
             ));
@@ -274,14 +274,14 @@ pub fn validate_claim_page(p: &Value) -> Result<Value, RpcError> {
         .get("page")
         .and_then(Value::as_array)
         .filter(|arr| arr.len() <= limit)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid project mailbox claim page"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid project mailbox claim page"))?;
     let mut ticket_claims = Vec::new();
     for row in page {
         let key = row
             .get("key")
             .and_then(Value::as_str)
             .filter(|k| k.starts_with(prefix) && k.as_bytes() > after.as_bytes())
-            .ok_or_else(|| RpcError::storage_integrity("Invalid project mailbox claim page"))?;
+            .ok_or_else(|| crate::error::storage_integrity("Invalid project mailbox claim page"))?;
         after = key.to_owned();
         let (claimed, ticket) =
             project_domain::claim_locator(row.get("value").unwrap_or(&Value::Null))?;
@@ -391,14 +391,14 @@ pub fn validate_submit_same(p: &Value) -> Result<Value, RpcError> {
     let old = p.get("old").unwrap_or(&Value::Null);
     let message_id = req_str(p, "message_id");
     if old.get("id").and_then(Value::as_str) != Some(message_id) {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Project mailbox ticket holds another original",
         ));
     }
     if let Some(body) = p.get("body").and_then(Value::as_object) {
         for (k, v) in body {
             if old.get(k).unwrap_or(&Value::Null) != v {
-                return Err(RpcError::project_message(
+                return Err(crate::error::project_message(
                     "Idempotency key reused with changed message",
                 ));
             }
@@ -591,7 +591,7 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
                             None | Some(Value::Null) => "None".to_owned(),
                             Some(other) => other.to_string(),
                         };
-                        return Err(RpcError::value(format!(
+                        return Err(crate::error::value(format!(
                             "task {title_repr}: blocker {problem}"
                         )));
                     }
@@ -601,17 +601,17 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
     }
     if phase == "post_schema" || phase.is_empty() {
         if args.contains_key("read") && args.len() != 1 {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "read does not accept summary or expected_revision",
             ));
         }
         if args.contains_key("tasks") && !args.contains_key("summary") {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "summary is required for a complete replacement; use changes for a partial update",
             ));
         }
         if args.contains_key("remove_titles") && !args.contains_key("tasks") {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "remove_titles is only for a complete replacement using tasks",
             ));
         }
@@ -621,7 +621,7 @@ pub fn validate_board_call_rules(p: &Value) -> Result<Value, RpcError> {
             .is_some_and(Vec::is_empty)
             && !args.contains_key("summary")
         {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "send at least one change or supply a summary",
             ));
         }
@@ -660,14 +660,14 @@ pub fn plan_check_blockers(p: &Value) -> Result<Value, RpcError> {
         let title_repr = py_repr_str(title);
         let Some(blocker) = tobj.get("blocker") else {
             if status == "pending" && require_pending {
-                return Err(RpcError::value(format!(
+                return Err(crate::error::value(format!(
                     "task {title_repr} is pending without a typed blocker: {pending_help}"
                 )));
             }
             continue;
         };
         if let Some(problem) = progress::blocker_problem(blocker, &payloads) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "task {title_repr}: blocker {problem}"
             )));
         }
@@ -692,40 +692,40 @@ pub fn validate_progress_head_integrity(p: &Value) -> Result<Value, RpcError> {
     let row = p
         .get("row")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator task board record"))?;
     let owner = p.get("owner").and_then(Value::as_i64).unwrap_or(-1);
     let project = req_str(p, "project");
     let value = row
         .get("value")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator task board record"))?;
     let scope = value
         .get("scope")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator task board record"))?;
     if scope.get("owner").and_then(Value::as_i64) != Some(owner)
         || scope.get("projectPath").and_then(Value::as_str) != Some(project)
     {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Invalid Coordinator task board record",
         ));
     }
     let board = value
         .get("board")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator task board record"))?;
     let tasks_len = board
         .get("tasks")
         .and_then(Value::as_array)
         .map(Vec::len)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator task board record"))?;
     let board_rev = board
         .get("revision")
         .and_then(Value::as_i64)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator task board record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator task board record"))?;
     if let Some(keys) = value.get("taskKeys") {
         if !keys.is_null() && keys.as_array().map(Vec::len) != Some(tasks_len) {
-            return Err(RpcError::storage_integrity(
+            return Err(crate::error::storage_integrity(
                 "Invalid Coordinator task board record",
             ));
         }
@@ -734,24 +734,24 @@ pub fn validate_progress_head_integrity(p: &Value) -> Result<Value, RpcError> {
         let mut seen = HashSet::new();
         for item in delta {
             let Some(io) = item.as_object() else {
-                return Err(RpcError::storage_integrity(
+                return Err(crate::error::storage_integrity(
                     "Invalid Coordinator task board record",
                 ));
             };
             let k = io.get("key").and_then(Value::as_str).ok_or_else(|| {
-                RpcError::storage_integrity("Invalid Coordinator task board record")
+                crate::error::storage_integrity("Invalid Coordinator task board record")
             })?;
             let ch_rev = io
                 .get("changedRevision")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| {
-                    RpcError::storage_integrity("Invalid Coordinator task board record")
+                    crate::error::storage_integrity("Invalid Coordinator task board record")
                 })?;
             if !seen.insert(k.to_owned())
                 || io.get("scope").and_then(Value::as_object) != Some(scope)
                 || ch_rev > board_rev
             {
-                return Err(RpcError::storage_integrity(
+                return Err(crate::error::storage_integrity(
                     "Invalid Coordinator task board record",
                 ));
             }
@@ -762,7 +762,7 @@ pub fn validate_progress_head_integrity(p: &Value) -> Result<Value, RpcError> {
         .and_then(non_bool_i64)
         .filter(|&v| v >= 1);
     if ver.is_none() {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Invalid Coordinator task board record",
         ));
     }
@@ -1175,13 +1175,13 @@ mod tests {
             validate_mailbox_scope_settings(
                 &json!({"conversation_id": "", "settings": {"projectPath": "/p"}})
             ),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "A bounded conversation ID is required"
             ))
         );
         assert_eq!(
             validate_mailbox_scope_settings(&json!({"conversation_id": "c1", "settings": null})),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "Conversation is unavailable for project communication"
             ))
         );
@@ -1190,7 +1190,7 @@ mod tests {
                 "conversation_id": "c1",
                 "settings": {"projectPath": "/tmp/foo", "archived": true},
             })),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "Conversation is unavailable for project communication"
             ))
         );
@@ -1200,7 +1200,7 @@ mod tests {
                 "settings": {"projectPath": "/tmp/other"},
                 "expected_project": "/tmp/foo",
             })),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "Conversation is not in the authorized project"
             ))
         );
@@ -1214,13 +1214,13 @@ mod tests {
         );
         assert_eq!(
             validate_task_identity(&json!({"has_conv": true, "is_child": true})),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "Only a project conversation parent may communicate; children must relay through their parent"
             ))
         );
         assert_eq!(
             validate_task_identity(&json!({"has_conv": true, "aborted": true})),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "A current durable, non-stopped conversation is required"
             ))
         );
@@ -1228,7 +1228,7 @@ mod tests {
             validate_task_identity(
                 &json!({"has_conv": true, "project": "/p", "configured_path": "/q"})
             ),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "The running task project no longer matches its conversation"
             ))
         );
@@ -1287,7 +1287,7 @@ mod tests {
             validate_sender_pointer(
                 &json!({"sender": "s1", "pointer": {"sender": "s2", "segment": 0, "count": 2, "cumulative": 2, "previous": -1}})
             ),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid project mailbox sender pointer"
             ))
         );
@@ -1334,7 +1334,7 @@ mod tests {
                 "size": 2,
                 "current_segment": {"sourceRevision": 6}
             })),
-            Err(RpcError::storage_conflict(
+            Err(crate::error::storage_conflict(
                 "database_conflict",
                 "A newer head revision is sealing this segment"
             ))
@@ -1358,7 +1358,7 @@ mod tests {
             validate_claim_page(
                 &json!({"prefix": "cl:", "after": "cl:z", "page": [{"key": "cl:a", "value": {"ticket": 1}}]})
             ),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid project mailbox claim page"
             ))
         );
@@ -1408,13 +1408,13 @@ mod tests {
             validate_submit_same(
                 &json!({"message_id": "m1", "old": {"id": "m1", "content": "hi"}, "body": {"content": "changed"}})
             ),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "Idempotency key reused with changed message"
             ))
         );
         assert_eq!(
             validate_submit_same(&json!({"message_id": "m1", "old": {"id": "m2"}, "body": {}})),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Project mailbox ticket holds another original"
             ))
         );
@@ -1471,7 +1471,7 @@ mod tests {
             validate_board_call_rules(
                 &json!({"arguments": {"read": {}, "summary": "x"}, "blocker_payloads": payloads})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "read does not accept summary or expected_revision"
             ))
         );
@@ -1479,7 +1479,7 @@ mod tests {
             validate_board_call_rules(
                 &json!({"arguments": {"tasks": []}, "blocker_payloads": payloads})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "summary is required for a complete replacement; use changes for a partial update"
             ))
         );
@@ -1487,7 +1487,7 @@ mod tests {
             validate_board_call_rules(
                 &json!({"arguments": {"remove_titles": ["A"], "changes": []}, "blocker_payloads": payloads})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "remove_titles is only for a complete replacement using tasks"
             ))
         );
@@ -1495,14 +1495,14 @@ mod tests {
             validate_board_call_rules(
                 &json!({"arguments": {"changes": []}, "blocker_payloads": payloads})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "send at least one change or supply a summary"
             ))
         );
         assert_eq!(
             validate_board_call_rules(&json!({"arguments": {"changes": [{"title": "T", "blocker": {"kind": "active_dispatch"}}]}, "blocker_payloads": payloads}))
                 .unwrap_err()
-                .kind,
+                .error_type,
             "value_error"
         );
 
@@ -1526,7 +1526,7 @@ mod tests {
                 "blocker_payloads": payloads,
                 "pending_help": "add blocker"
             })),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "task 'Bare' is pending without a typed blocker: add blocker"
             ))
         );
@@ -1562,7 +1562,7 @@ mod tests {
                     }
                 }
             })),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid Coordinator task board record"
             ))
         );

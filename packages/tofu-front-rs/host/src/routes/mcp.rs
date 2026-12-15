@@ -1198,7 +1198,7 @@ pub async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let Some(config) = load_config(routes, owner) else {
+        let Some(config) = load_config_async(routes, owner).await else {
             return Some(settings_unavailable(method, path, request_id));
         };
         let Some(settings) = settings_snapshot(routes, principal, &config).await else {
@@ -1258,7 +1258,7 @@ pub async fn handle(
             return Some(v4_unauthorized(method, path, request_id));
         };
         let inventory = match (
-            load_config(routes, owner),
+            load_config_async(routes, owner).await,
             principal,
             routes.task_execution(),
         ) {
@@ -1309,7 +1309,7 @@ pub async fn handle(
         let Some(owner) = require_owner_id(principal) else {
             return Some(v4_unauthorized(method, path, request_id));
         };
-        let Some(config) = load_config(routes, owner) else {
+        let Some(config) = load_config_async(routes, owner).await else {
             return Some(settings_unavailable(method, path, request_id));
         };
         let Some(settings) = settings_snapshot(routes, principal, &config).await else {
@@ -1586,7 +1586,7 @@ pub async fn handle(
                         Err(_) => settings_unavailable(method, path, request_id),
                     });
                 }
-                let Some(config) = load_config(routes, owner) else {
+                let Some(config) = load_config_async(routes, owner).await else {
                     return Some(settings_unavailable(method, path, request_id));
                 };
                 if let Some(existing) = config.get(&name).and_then(Value::as_object) {
@@ -1608,23 +1608,27 @@ pub async fn handle(
                 }
                 let cpath = config_path(routes, owner);
                 let name_clone = name.clone();
-                match update_json_file_atomic(
-                    &cpath,
-                    Value::Object(Map::new()),
-                    true,
-                    move |current| -> Result<(Option<Value>, ()), String> {
-                        let mut map = match current {
-                            Value::Object(m) => m,
-                            _ => return Err("MCP config is not a JSON object".to_owned()),
-                        };
-                        if map.remove(&name_clone).is_some() {
-                            Ok((Some(Value::Object(map)), ()))
-                        } else {
-                            Ok((None, ()))
-                        }
-                    },
-                ) {
-                    Ok(()) => {
+                let update_res = crate::spawn_blocking(move || {
+                    update_json_file_atomic(
+                        &cpath,
+                        Value::Object(Map::new()),
+                        true,
+                        move |current| -> Result<(Option<Value>, ()), String> {
+                            let mut map = match current {
+                                Value::Object(m) => m,
+                                _ => return Err("MCP config is not a JSON object".to_owned()),
+                            };
+                            if map.remove(&name_clone).is_some() {
+                                Ok((Some(Value::Object(map)), ()))
+                            } else {
+                                Ok((None, ()))
+                            }
+                        },
+                    )
+                })
+                .await;
+                match update_res {
+                    Ok(Ok(())) => {
                         return Some(v4_json_response(
                             method,
                             StatusCode::OK,
@@ -1635,7 +1639,7 @@ pub async fn handle(
                             request_id,
                         ));
                     }
-                    Err(_) => {
+                    Ok(Err(_)) | Err(_) => {
                         return Some(v4_internal_error(
                             method,
                             "Failed to remove MCP server configuration",
@@ -1724,7 +1728,7 @@ pub async fn handle(
                             Err(_) => settings_unavailable(method, path, request_id),
                         });
                     }
-                    let Some(config) = load_config(routes, owner) else {
+                    let Some(config) = load_config_async(routes, owner).await else {
                         return Some(settings_unavailable(method, path, request_id));
                     };
                     let Some(existing) = config.get(&name).and_then(Value::as_object) else {

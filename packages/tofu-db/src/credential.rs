@@ -351,7 +351,13 @@ fn write_count(
     boundary: &Boundary,
     count: usize,
 ) -> io::Result<()> {
-    database.entity_put(transaction,count_key(transaction,boundary)?,serde_json::to_vec(&json!({"owner_user_id":boundary.owner_user_id,"tenant_id":boundary.tenant_label,"count":count})).unwrap())
+    let encoded = serde_json::to_vec(&json!({
+        "owner_user_id": boundary.owner_user_id,
+        "tenant_id": boundary.tenant_label,
+        "count": count
+    }))
+    .map_err(|_| invalid_data("credential count cannot be encoded"))?;
+    database.entity_put(transaction, count_key(transaction, boundary)?, encoded)
 }
 
 fn account_active(
@@ -461,11 +467,9 @@ pub(crate) fn create(
         disabled: false,
         revoked_at: None,
     };
-    database.entity_put(
-        transaction,
-        core_key(transaction, &core.id)?,
-        serde_json::to_vec(&core).unwrap(),
-    )?;
+    let core_bytes =
+        serde_json::to_vec(&core).map_err(|_| invalid_data("credential core cannot be encoded"))?;
+    database.entity_put(transaction, core_key(transaction, &core.id)?, core_bytes)?;
     write_settings(
         database,
         transaction,
@@ -473,11 +477,13 @@ pub(crate) fn create(
         request.physical_updated_at_ms,
     )?;
     write_state(database, transaction, &state)?;
+    let secret_bytes =
+        serde_json::to_vec(&json!({"secret_hash": core.secret_hash, "credential_id": core.id}))
+            .map_err(|_| invalid_data("credential secret index cannot be encoded"))?;
     database.entity_put(
         transaction,
         secret_key(transaction, &core.secret_hash)?,
-        serde_json::to_vec(&json!({"secret_hash":core.secret_hash,"credential_id":core.id}))
-            .unwrap(),
+        secret_bytes,
     )?;
     database.entity_put(
         transaction,
@@ -549,7 +555,10 @@ pub(crate) fn list(
         if page_count == 0 {
             break;
         }
-        let successor = rows.last().unwrap().0.clone().exact_range()?.1;
+        let Some((last_key, _)) = rows.last() else {
+            break;
+        };
+        let successor = last_key.clone().exact_range()?.1;
         values.try_reserve(page_count).map_err(|_| {
             crate::resource_exhaustion::reservation_failure("credential list allocation failed")
         })?;

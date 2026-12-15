@@ -8,19 +8,20 @@ pub(super) use extension_package::download_extension;
 use crate::auth::AuthContext;
 use crate::auth_mode::is_loopback_ip;
 use crate::routes::{
-    now_seconds, parse_json_body, query_param, require_owner_id, site_packs,
-    update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized, JsonFileError,
-    NativeRoutes,
+    now_seconds, parse_json_body, query_param, raw_json_response_with_headers, require_owner_id,
+    site_packs, update_json_file_atomic, v4_bad_request, v4_conditional_read_response,
+    v4_forbidden, v4_internal_error, v4_json_response, v4_not_found, v4_unauthorized,
+    JsonFileError, NativeRoutes,
 };
-use crate::{full_body, BoxBody};
+use crate::BoxBody;
+use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tofu_browser::protocol::PROTOCOL_VERSION;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -206,49 +207,47 @@ fn detect_local_browser_cached() -> Option<LocalBrowserInfo> {
     probed
 }
 
+type ExtVersionStamp = Option<(SystemTime, u64)>;
+type ExtVersionCache = Mutex<HashMap<PathBuf, (ExtVersionStamp, String)>>;
+
 fn served_ext_version_cached(repo_root: &Path) -> String {
-    static CACHE: OnceLock<Mutex<Option<(Instant, PathBuf, String)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some((at, ref cached_root, ref cached)) = *guard {
-        if cached_root == repo_root && now.duration_since(at) < PROBE_CACHE_TTL {
-            return cached.clone();
+    static CACHE: OnceLock<ExtVersionCache> = OnceLock::new();
+    let manifest_path = repo_root.join("browser_extension").join("manifest.json");
+    let stamp = std::fs::metadata(&manifest_path)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = lock.lock() {
+        if let Some((cached_stamp, cached_ver)) = guard.get(&manifest_path) {
+            if *cached_stamp == stamp {
+                return cached_ver.clone();
+            }
         }
     }
-    let manifest_path = repo_root.join("browser_extension").join("manifest.json");
     let ver = std::fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default();
-    *guard = Some((now, repo_root.to_path_buf(), ver.clone()));
+    if let Ok(mut guard) = lock.lock() {
+        guard.insert(manifest_path, (stamp, ver.clone()));
+    }
     ver
 }
 
-fn raw_json_response(
+/// Emit a documented browser extension / bridge domain JSON response via the
+/// shared envelope helper with `x-request-id` preserved.
+fn browser_domain_json_response(
     method: &Method,
     status: StatusCode,
     payload: &Value,
     request_id: &str,
 ) -> Response<BoxBody> {
-    use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
-    let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let body = if *method == Method::HEAD {
-        full_body(bytes::Bytes::new())
-    } else {
-        full_body(bytes::Bytes::from(bytes))
-    };
-    let mut resp = Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-        .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-        .body(body)
-        .unwrap_or_else(|_| Response::new(full_body(bytes::Bytes::new())));
+    let mut extra = Vec::with_capacity(1);
     if let Ok(val) = HeaderValue::from_str(request_id) {
-        resp.headers_mut().insert("x-request-id", val);
+        extra.push((HeaderName::from_static("x-request-id"), val));
     }
-    resp
+    raw_json_response_with_headers(method, status, payload, Some("no-store"), &extra)
 }
 
 use tofu_browser::bridge::PollError;
@@ -321,6 +320,7 @@ fn value_to_f64(v: Option<&Value>) -> f64 {
 }
 
 fn user_key(user_id: &str) -> &str {
+    // TODO(enterprise): single-user `_local` policy bucket when no authenticated account is bound.
     if user_id.is_empty() {
         "_local"
     } else {
@@ -434,7 +434,7 @@ fn bridge_error(method: &Method, error: PollError, request_id: &str) -> Response
             "The browser bridge owner is unavailable.",
         ),
     };
-    raw_json_response(
+    browser_domain_json_response(
         method,
         status,
         &json!({
@@ -458,7 +458,7 @@ pub(crate) async fn handle(
 ) -> Option<Response<BoxBody>> {
     if *method == Method::POST && path == POLL_PATH {
         let Some(owner) = require_owner_id(principal).and_then(|id| u64::try_from(id).ok()) else {
-            return Some(raw_json_response(
+            return Some(browser_domain_json_response(
                 method,
                 StatusCode::UNAUTHORIZED,
                 &json!({"ok":false,"error":"bridge_auth_required"}),
@@ -476,7 +476,7 @@ pub(crate) async fn handle(
                     record_locked_out_client(owner, cid, "bridge_auth_required");
                 }
             }
-            return Some(raw_json_response(
+            return Some(browser_domain_json_response(
                 method,
                 StatusCode::UNAUTHORIZED,
                 &json!({"ok":false,"error":"bridge_auth_required"}),
@@ -509,7 +509,7 @@ pub(crate) async fn handle(
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len) as u64;
                 record_poll_success(owner, cid, dispatched);
-                raw_json_response(method, StatusCode::OK, &value, request_id)
+                browser_domain_json_response(method, StatusCode::OK, &value, request_id)
             }
             Err(error) => {
                 if error == PollError::Upgrade {
@@ -915,7 +915,9 @@ pub(crate) async fn handle(
                 "error":"Extension not connected","request_id":request_id}),
             ),
         };
-        return Some(raw_json_response(method, code, &body, request_id));
+        return Some(browser_domain_json_response(
+            method, code, &body, request_id,
+        ));
     }
     if path == "/api/v4/browser/credit-hub-quota" {
         if !matches!(method, &Method::GET | &Method::HEAD) {

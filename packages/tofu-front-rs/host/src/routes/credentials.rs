@@ -15,7 +15,8 @@
 
 use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES, PERSONAL_USER_ID};
 use crate::routes::fernet::{
-    vault_delete_entry, vault_get_entry, vault_normalize_name, vault_set_entry, VaultError,
+    vault_delete_entry_async, vault_get_entry_async, vault_normalize_name, vault_set_entry_async,
+    VaultError,
 };
 use crate::routes::{
     now_seconds, optional_bool, optional_int, optional_list_str, optional_str, parse_json_body,
@@ -330,19 +331,15 @@ async fn handle_set_vault_credential(
         );
     }
     let config_dir = routes.config_dir();
-    let res =
-        crate::spawn_blocking(move || vault_set_entry(&config_dir, &name, &value, note.as_deref()))
-            .await;
-    match res {
-        Ok(Ok(meta)) => v4_json_response(
+    match vault_set_entry_async(config_dir, name, value, note).await {
+        Ok(meta) => v4_json_response(
             method,
             StatusCode::OK,
             &json!({ "credential": meta }),
             request_id,
         ),
-        Ok(Err(VaultError::BadInput(msg))) => v4_bad_request(method, &msg, instance, request_id),
-        Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, instance, request_id),
-        Err(err) => v4_internal_error(method, &err.to_string(), instance, request_id),
+        Err(VaultError::BadInput(msg)) => v4_bad_request(method, &msg, instance, request_id),
+        Err(VaultError::Internal(msg)) => v4_internal_error(method, &msg, instance, request_id),
     }
 }
 
@@ -361,21 +358,16 @@ async fn handle_delete_vault_credential(
         return v4_not_found(method, "Unknown credential", path, request_id);
     }
     let config_dir = routes.config_dir();
-    let owned_name = name.to_owned();
-    let res = crate::spawn_blocking(move || vault_delete_entry(&config_dir, &owned_name)).await;
-    match res {
-        Ok(Ok(true)) => {
-            v4_json_response(method, StatusCode::OK, &json!({ "name": name }), request_id)
-        }
-        Ok(Ok(false)) => v4_not_found(
+    match vault_delete_entry_async(config_dir, name.to_owned()).await {
+        Ok(true) => v4_json_response(method, StatusCode::OK, &json!({ "name": name }), request_id),
+        Ok(false) => v4_not_found(
             method,
             &format!("Unknown credential: {name}"),
             path,
             request_id,
         ),
-        Ok(Err(VaultError::BadInput(msg))) => v4_bad_request(method, &msg, path, request_id),
-        Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, path, request_id),
-        Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
+        Err(VaultError::BadInput(msg)) => v4_bad_request(method, &msg, path, request_id),
+        Err(VaultError::Internal(msg)) => v4_internal_error(method, &msg, path, request_id),
     }
 }
 
@@ -398,24 +390,21 @@ async fn handle_reveal_vault_credential(
         return v4_not_found(method, "Unknown credential", path, request_id);
     }
     let config_dir = routes.config_dir();
-    let lookup_name = normalized.clone();
-    let res = crate::spawn_blocking(move || vault_get_entry(&config_dir, &lookup_name)).await;
-    match res {
-        Ok(Ok(Some(value))) => v4_json_response(
+    match vault_get_entry_async(config_dir, normalized.clone()).await {
+        Ok(Some(value)) => v4_json_response(
             method,
             StatusCode::OK,
             &json!({ "name": normalized, "value": value }),
             request_id,
         ),
-        Ok(Ok(None)) => v4_not_found(
+        Ok(None) => v4_not_found(
             method,
             &format!("Unknown credential: {normalized}"),
             path,
             request_id,
         ),
-        Ok(Err(VaultError::BadInput(msg))) => v4_bad_request(method, &msg, path, request_id),
-        Ok(Err(VaultError::Internal(msg))) => v4_internal_error(method, &msg, path, request_id),
-        Err(err) => v4_internal_error(method, &err.to_string(), path, request_id),
+        Err(VaultError::BadInput(msg)) => v4_bad_request(method, &msg, path, request_id),
+        Err(VaultError::Internal(msg)) => v4_internal_error(method, &msg, path, request_id),
     }
 }
 

@@ -104,6 +104,26 @@ export function syncRemoteAccessTopbar(snapshot: DevicesSnapshot, doc: Document 
   btn.setAttribute('aria-label', title);
 }
 
+/** Keep the topbar Authenticated Browser indicator synced with live DevicesStore state. */
+export function syncBrowserTopbar(snapshot: DevicesSnapshot, doc: Document = document): void {
+  const btn = doc.getElementById('browserStatusTopbarBtn');
+  if (!btn) return;
+  const browsers = snapshot.sources?.browsers?.state === 'ok' ? snapshot.sources.browsers.value : [];
+  const connected = browsers.length > 0;
+  btn.dataset.connected = connected ? 'true' : 'false';
+  const label = btn.querySelector<HTMLElement>('[data-browser-topbar-label]');
+  if (label) {
+    label.textContent = connected
+      ? t('browserHub.topbarConnected')
+      : t('browserHub.topbarDisconnected');
+  }
+  const title = connected
+    ? `${t('browserHub.topbarTitle')} · ${t('browserHub.topbarConnected')}`
+    : t('browserHub.topbarTitle');
+  btn.title = title;
+  btn.setAttribute('aria-label', title);
+}
+
 let mounted = false;
 
 export function mountDevicesPill(): void {
@@ -235,6 +255,7 @@ export function mountDevicesPill(): void {
     if (status) status.textContent = text;
     anchor.setAttribute('aria-label', `${t('devicesPage.pill.label')} · ${text}`);
     syncRemoteAccessTopbar(snapshot);
+    syncBrowserTopbar(snapshot);
     if (peekOpen) renderPeek(snapshot);
     ctaVisible = welcomeInstallVisible(snapshot);
     syncWelcomeInstall();

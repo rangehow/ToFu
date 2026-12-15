@@ -958,29 +958,29 @@ pub fn validate_history_query(
 ) -> Result<Value, RpcError> {
     if let Some(g) = group {
         if !groups.iter().any(|x| x == g) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "group must be one of {}",
                 groups.join(", ")
             )));
         }
     }
     let Some(q_str) = query.as_str() else {
-        return Err(RpcError::value("q must be text"));
+        return Err(crate::error::value("q must be text"));
     };
     let needle = collapse_ws(q_str).to_lowercase();
     let after = if is_truthy(cursor) {
         let Some(cur_str) = cursor.as_str() else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "cursor does not belong to this history query",
             ));
         };
         let Some(caps) = re_history_cursor().captures(cur_str) else {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "cursor does not belong to this history query",
             ));
         };
         if caps[4] != history_fingerprint(group, &needle) {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "cursor does not belong to this history query",
             ));
         }
@@ -1466,11 +1466,13 @@ mod tests {
         let groups = vec!["in_progress".to_owned(), "dropped".to_owned()];
         assert_eq!(
             validate_history_query(&groups, Some("bogus"), &json!(""), &Value::Null),
-            Err(RpcError::value("group must be one of in_progress, dropped"))
+            Err(crate::error::value(
+                "group must be one of in_progress, dropped"
+            ))
         );
         assert_eq!(
             validate_history_query(&groups, None, &json!(123), &Value::Null),
-            Err(RpcError::value("q must be text"))
+            Err(crate::error::value("q must be text"))
         );
 
         let page1 = build_history_page(
@@ -1515,7 +1517,7 @@ mod tests {
         // Cursor for a different query needle is rejected.
         assert_eq!(
             validate_history_query(&groups, None, &json!("beta"), &json!(cur)),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "cursor does not belong to this history query"
             ))
         );

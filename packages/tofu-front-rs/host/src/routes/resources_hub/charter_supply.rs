@@ -47,8 +47,8 @@ pub(super) async fn load_charter(
     let now = now_millis();
     let owner_u64 = u64::try_from(owner).unwrap_or(0);
     if let Some(raw) = project_path.map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical = std::path::Path::new(raw)
-            .canonicalize()
+        let canonical = tokio::fs::canonicalize(raw)
+            .await
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_else(|| raw.to_owned());
@@ -119,11 +119,38 @@ pub(super) async fn load_supply_health_ledger(
         .unwrap_or_default()
 }
 
-pub(super) fn read_opencode_free_catalog(data_dir: &std::path::Path, owner: i64) -> Vec<String> {
+type OpencodeCatalogStamp = Option<(std::time::SystemTime, u64)>;
+type OpencodeCatalogCache = std::sync::Mutex<
+    std::collections::HashMap<std::path::PathBuf, (OpencodeCatalogStamp, Vec<String>)>,
+>;
+
+fn opencode_free_catalog_cache() -> &'static OpencodeCatalogCache {
+    static CACHE: std::sync::OnceLock<OpencodeCatalogCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(super) async fn read_opencode_free_catalog(
+    data_dir: &std::path::Path,
+    owner: i64,
+) -> Vec<String> {
     let path = data_dir
         .join("runtime-catalog-cache")
         .join(format!("opencode_u{owner}.json"));
-    let Ok(bytes) = std::fs::read(path) else {
+    let stamp = tokio::fs::metadata(&path)
+        .await
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    if let Ok(guard) = opencode_free_catalog_cache().lock() {
+        if let Some((cached_stamp, cached)) = guard.get(&path) {
+            if *cached_stamp == stamp {
+                return cached.clone();
+            }
+        }
+    }
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        if let Ok(mut guard) = opencode_free_catalog_cache().lock() {
+            guard.insert(path, (stamp, Vec::new()));
+        }
         return Vec::new();
     };
     let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
@@ -140,6 +167,9 @@ pub(super) fn read_opencode_free_catalog(data_dir: &std::path::Path, owner: i64)
                 }
             }
         }
+    }
+    if let Ok(mut guard) = opencode_free_catalog_cache().lock() {
+        guard.insert(path, (stamp, out.clone()));
     }
     out
 }
@@ -198,8 +228,8 @@ pub(super) async fn handle_put_charter(
     let owner_u64 = u64::try_from(owner).unwrap_or(0);
     let key = match project_path.as_deref() {
         Some(raw) => {
-            let canonical = std::path::Path::new(raw)
-                .canonicalize()
+            let canonical = tokio::fs::canonicalize(raw)
+                .await
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned))
                 .unwrap_or_else(|| raw.to_owned());

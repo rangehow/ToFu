@@ -1248,7 +1248,8 @@ pub(crate) fn execute(
                 }
             };
             Ok(Some(
-                serde_json::to_vec(&json!({"outcome":outcome})).unwrap(),
+                serde_json::to_vec(&json!({"outcome":outcome}))
+                    .map_err(|_| invalid_data("timer admit outcome cannot be encoded"))?,
             ))
         }
         Request::ModelTransport {
@@ -1277,27 +1278,26 @@ pub(crate) fn execute(
                 literal_result, workspace_file_condition, workspace_file_result,
             };
             let response = |outcome: &str| {
-                Ok(Some(
-                    serde_json::to_vec(&json!({"outcome":outcome})).unwrap(),
-                ))
+                serde_json::to_vec(&json!({"outcome":outcome}))
+                    .map(Some)
+                    .map_err(|_| invalid_data("timer literal check outcome cannot be encoded"))
             };
-            let Some(timer) = read_document(database, tx, timer_id)? else {
+            let Some(timer_map) = read_document(database, tx, timer_id)? else {
                 return response("missing");
             };
-            let timer = Value::Object(timer);
+            let timer = Value::Object(timer_map.clone());
             if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
                 return Ok(Some(
                     serde_json::to_vec(&json!({
                         "outcome":outcome,"poll_count":timer["poll_count"],
                     }))
-                    .unwrap(),
+                    .map_err(|_| invalid_data("timer refusal outcome cannot be encoded"))?,
                 ));
             }
             let (ready, (decision, reason)) = if let Some(proof) = workspace {
                 if workspace_file_condition(&timer).is_none()
                     || timer["condition_command"] != proof.condition_command
-                    || current_creator_evidence(database, tx, timer_id, timer.as_object().unwrap())?
-                        .as_ref()
+                    || current_creator_evidence(database, tx, timer_id, &timer_map)?.as_ref()
                         != Some(&proof.creator_evidence)
                 {
                     return response("unsupported");
@@ -1325,11 +1325,17 @@ pub(crate) fn execute(
             } else {
                 request.now.clone()
             };
-            let payload = json!({
-                "poll_time":poll_time, "poll_id":evaluation_poll_id(timer_id, request.poll_count),
-                "decision":decision, "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
-            });
-            let poll = crate::semantic_executor::timer_poll_document(payload.as_object().unwrap())
+            let mut payload_map = Map::new();
+            payload_map.insert("poll_time".into(), json!(poll_time));
+            payload_map.insert(
+                "poll_id".into(),
+                json!(evaluation_poll_id(timer_id, request.poll_count)),
+            );
+            payload_map.insert("decision".into(), json!(decision));
+            payload_map.insert("reason".into(), json!(reason));
+            payload_map.insert("tier".into(), json!("code"));
+            payload_map.insert("predicate_matched".into(), json!(i64::from(ready)));
+            let poll = crate::semantic_executor::timer_poll_document(&payload_map)
                 .map_err(|_| invalid_input("Invalid literal timer poll"))?;
             execute(
                 database,
@@ -1346,7 +1352,7 @@ pub(crate) fn execute(
                 serde_json::to_vec(&json!({
                     "outcome":decision,"reason":reason,"poll_count":request.poll_count + 1,
                 }))
-                .unwrap(),
+                .map_err(|_| invalid_data("timer literal result cannot be encoded"))?,
             ))
         }
         Request::List { limit } => {
@@ -1374,10 +1380,11 @@ pub(crate) fn execute(
         }
         Request::History => Ok(Some(
             serde_json::to_vec(&(read_count(database, tx, TIMER_TOTAL_COUNT_NAMESPACE)? > 0))
-                .unwrap(),
+                .map_err(|_| invalid_data("timer history flag cannot be encoded"))?,
         )),
         Request::ActiveCount => Ok(Some(
-            serde_json::to_vec(&read_count(database, tx, TIMER_ACTIVE_COUNT_NAMESPACE)?).unwrap(),
+            serde_json::to_vec(&read_count(database, tx, TIMER_ACTIVE_COUNT_NAMESPACE)?)
+                .map_err(|_| invalid_data("timer active count cannot be encoded"))?,
         )),
         Request::ActiveListAll { limit } => {
             let (start, end) =
@@ -1473,7 +1480,9 @@ pub(crate) fn execute(
                     ))
                 }
             };
-            Ok(Some(serde_json::to_vec(&response).unwrap()))
+            Ok(Some(serde_json::to_vec(&response).map_err(|_| {
+                invalid_data("timer poll response cannot be encoded")
+            })?))
         }
         Request::PollCommit {
             timer_id,
@@ -1555,7 +1564,9 @@ pub(crate) fn execute(
                     )?;
                 }
             }
-            Ok(Some(serde_json::to_vec(&response).unwrap()))
+            Ok(Some(serde_json::to_vec(&response).map_err(|_| {
+                invalid_data("timer poll response cannot be encoded")
+            })?))
         }
         Request::Progress {
             timer_id,
@@ -1572,7 +1583,7 @@ pub(crate) fn execute(
             updated_at_ms: *updated_at_ms,
         })?}),
             )
-            .unwrap(),
+            .map_err(|_| invalid_data("timer progress response cannot be encoded"))?,
         )),
         Request::PollLog { timer_id, limit } => {
             let Some(timer) = read_document(database, tx, timer_id)? else {

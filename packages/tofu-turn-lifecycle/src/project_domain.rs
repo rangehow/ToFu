@@ -532,17 +532,17 @@ pub fn validate_checker_definition(definition: &Value) -> Result<Value, RpcError
         .and_then(strict_i64)
         .unwrap_or(0);
     if checker_id.is_empty() || version < 1 || label.is_empty() {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "checkerId, positive version, and label are required",
         ));
     }
     if checker_id.chars().count() > 128 || label.chars().count() > 256 {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "checkerId and label exceed their size limits",
         ));
     }
     let Some(argv) = definition.get("argv").and_then(Value::as_array) else {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "argv must contain 1-32 strings of at most 4096 chars",
         ));
     };
@@ -553,12 +553,12 @@ pub fn validate_checker_definition(definition: &Value) -> Result<Value, RpcError
                 .is_some_and(|s| !s.is_empty() && s.chars().count() <= 4096)
         })
     {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "argv must contain 1-32 strings of at most 4096 chars",
         ));
     }
     let Some(globs) = definition.get("pathGlobs").and_then(Value::as_array) else {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "pathGlobs must contain 1-64 strings of at most 4096 chars",
         ));
     };
@@ -569,15 +569,17 @@ pub fn validate_checker_definition(definition: &Value) -> Result<Value, RpcError
                 .is_some_and(|s| !s.is_empty() && s.chars().count() <= 4096)
         })
     {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "pathGlobs must contain 1-64 strings of at most 4096 chars",
         ));
     }
     if cwd.chars().count() > 4096 {
-        return Err(RpcError::value("cwd must contain at most 4096 chars"));
+        return Err(crate::error::value("cwd must contain at most 4096 chars"));
     }
     if !(100..=3_600_000).contains(&timeout_ms) {
-        return Err(RpcError::value("timeoutMs must be between 100 and 3600000"));
+        return Err(crate::error::value(
+            "timeoutMs must be between 100 and 3600000",
+        ));
     }
     let enabled = definition.get("enabled").map(is_truthy).unwrap_or(true);
     Ok(json!({
@@ -722,7 +724,7 @@ pub fn claim_locator(locator: &Value) -> Result<(String, i64), RpcError> {
             }
         }
     }
-    Err(RpcError::storage_integrity(
+    Err(crate::error::storage_integrity(
         "Invalid project message locator",
     ))
 }
@@ -843,7 +845,7 @@ pub fn normalize_and_validate_head(
         sealed * segment_size + msg_len == ticket_base + tickets - voided_nums.len() as i64
     })();
     if !valid {
-        return Err(RpcError::storage_integrity("Invalid project mailbox"));
+        return Err(crate::error::storage_integrity("Invalid project mailbox"));
     }
     Ok(head)
 }
@@ -955,7 +957,7 @@ pub fn prepare_submit_message(
         (1..=256).contains(&l)
     }) && MESSAGE_KINDS.contains(&kind);
     if !valid {
-        return Err(RpcError::project_message(
+        return Err(crate::error::project_message(
             "Invalid message content, kind or idempotency identity",
         ));
     }
@@ -1030,14 +1032,14 @@ pub fn report_intent_key(scope: &Value, idempotency_key: &str) -> String {
 
 pub fn coordination_identity(user_id: i64, path: &Value) -> Result<(String, String), RpcError> {
     let Some(raw) = path.as_str() else {
-        return Err(RpcError::value("path must contain 1–4096 characters"));
+        return Err(crate::error::value("path must contain 1–4096 characters"));
     };
     if raw.trim().is_empty() || raw.chars().count() > 4096 {
-        return Err(RpcError::value("path must contain 1–4096 characters"));
+        return Err(crate::error::value("path must contain 1–4096 characters"));
     }
     let norm = normalize_project_path(raw.trim());
     if norm.is_empty() {
-        return Err(RpcError::value("path is required"));
+        return Err(crate::error::value("path is required"));
     }
     let key = format!("{user_id}:{}", sha256_hex(norm.as_bytes()));
     Ok((norm, key))
@@ -1143,7 +1145,7 @@ mod tests {
                 &decisions,
                 4000
             ),
-            Err(RpcError::storage_integrity("Invalid project mailbox"))
+            Err(crate::error::storage_integrity("Invalid project mailbox"))
         );
         assert_eq!(
             normalize_and_validate_head(
@@ -1154,7 +1156,7 @@ mod tests {
                 &decisions,
                 4000
             ),
-            Err(RpcError::storage_integrity("Invalid project mailbox"))
+            Err(crate::error::storage_integrity("Invalid project mailbox"))
         );
 
         // claim_locator boundaries.
@@ -1168,19 +1170,19 @@ mod tests {
         );
         assert_eq!(
             claim_locator(&json!({"ticket": 0})),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid project message locator"
             ))
         );
         assert_eq!(
             claim_locator(&json!({"segment": -1})),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid project message locator"
             ))
         );
         assert_eq!(
             claim_locator(&json!({"ticket": 1, "segment": 0})),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid project message locator"
             ))
         );
@@ -1225,7 +1227,7 @@ mod tests {
                 100,
                 100
             ),
-            Err(RpcError::project_message(
+            Err(crate::error::project_message(
                 "Invalid message content, kind or idempotency identity"
             ))
         );
@@ -1362,7 +1364,7 @@ mod tests {
             validate_checker_definition(
                 &json!({"checkerId": "", "version": 1, "label": "x", "argv": ["a"], "pathGlobs": ["*"], "timeoutMs": 100})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "checkerId, positive version, and label are required"
             ))
         );
@@ -1370,7 +1372,9 @@ mod tests {
             validate_checker_definition(
                 &json!({"checkerId": "c", "version": 1, "label": "x", "argv": ["a"], "pathGlobs": ["*"], "timeoutMs": 50})
             ),
-            Err(RpcError::value("timeoutMs must be between 100 and 3600000"))
+            Err(crate::error::value(
+                "timeoutMs must be between 100 and 3600000"
+            ))
         );
 
         let (norm_p, cid_key) = coordination_identity(7, &json!("/repo/sub/")).unwrap();
@@ -1378,7 +1382,7 @@ mod tests {
         assert!(cid_key.starts_with("7:"));
         assert_eq!(
             coordination_identity(7, &json!("   ")),
-            Err(RpcError::value("path must contain 1–4096 characters"))
+            Err(crate::error::value("path must contain 1–4096 characters"))
         );
 
         let r_intent = report_intent_key(&json!({"owner": 1, "projectPath": "/p"}), "k1");

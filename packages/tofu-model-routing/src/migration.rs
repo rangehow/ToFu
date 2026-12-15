@@ -117,7 +117,7 @@ fn parse_list_pricing(value: Option<&Value>) -> Option<Value> {
 
 fn dated_pin_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"-(?:\d{8}|\d{4})$").unwrap())
+    RE.get_or_init(|| Regex::new(r"-(?:\d{8}|\d{4})$").expect("static dated pin regex"))
 }
 
 fn positive_list_pricing(pricing: Option<&Value>) -> bool {
@@ -143,12 +143,15 @@ fn fold_dated_pin_list_pricing(document: &mut Value) {
     };
     let mut priced: BTreeMap<(String, String), Value> = BTreeMap::new();
     for row in models.iter() {
-        if positive_list_pricing(row.get("list_pricing")) {
+        if let Some(lp) = row
+            .get("list_pricing")
+            .filter(|v| positive_list_pricing(Some(v)))
+        {
             let key = (
                 py_text_or_empty(row.get("creator_id")),
                 py_text_or_empty(row.get("model_id")),
             );
-            priced.insert(key, row.get("list_pricing").unwrap().clone());
+            priced.insert(key, lp.clone());
         }
     }
     for row in models.iter_mut() {
@@ -446,19 +449,28 @@ fn identity_match(
         );
     }
     if decorated && unique_decorated.len() == 1 {
-        let (_, row_ref) = unique_decorated.into_iter().next().unwrap();
-        let row = row_ref.clone();
-        let r = ModelRef {
-            creator_id: py_text_or_empty(row.get("creator_id")),
-            model_id: py_text_or_empty(row.get("model_id")),
-        };
+        if let Some((_, row_ref)) = unique_decorated.into_iter().next() {
+            let row = row_ref.clone();
+            let r = ModelRef {
+                creator_id: py_text_or_empty(row.get("creator_id")),
+                model_id: py_text_or_empty(row.get("model_id")),
+            };
+            return IdentityMatch {
+                state: "confirmed",
+                model_ref: Some(r),
+                model: Some(row),
+                confidence: "high",
+                candidates: Vec::new(),
+                official: true,
+            };
+        }
         return IdentityMatch {
-            state: "confirmed",
-            model_ref: Some(r),
-            model: Some(row),
-            confidence: "high",
+            state: "pending_identity",
+            model_ref: None,
+            model: None,
+            confidence: "pending",
             candidates: Vec::new(),
-            official: true,
+            official: false,
         };
     }
     let candidates: Vec<Value> = unique_decorated
@@ -634,6 +646,23 @@ fn make_issue(
     Value::Object(obj)
 }
 
+fn doc_array<'a>(document: &'a Value, field: &str) -> Result<&'a Vec<Value>, RoutingError> {
+    document
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| RoutingError::routing(format!("migration document missing array '{field}'")))
+}
+
+fn doc_array_mut<'a>(
+    document: &'a mut Value,
+    field: &str,
+) -> Result<&'a mut Vec<Value>, RoutingError> {
+    document
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| RoutingError::routing(format!("migration document missing array '{field}'")))
+}
+
 pub fn plan_legacy_migration(
     server_config: &Value,
     byo_providers: &[Value],
@@ -755,10 +784,7 @@ pub fn plan_legacy_migration(
                 Value::String(py_text_or_empty(legacy.get("brand"))),
             );
         }
-        document["providers"]
-            .as_array_mut()
-            .unwrap()
-            .push(Value::Object(prov_row));
+        doc_array_mut(&mut document, "providers")?.push(Value::Object(prov_row));
 
         let mut quota_policy = Map::new();
         if let Some(rpm) = legacy.get("rpm").and_then(as_exact_i64) {
@@ -785,16 +811,13 @@ pub fn plan_legacy_migration(
                 .get("enabled")
                 .map(|v| py_truthy(Some(v)))
                 .unwrap_or(true);
-        document["provider_accesses"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({
-                "provider_access_id": access_id,
-                "provider_id": provider_id,
-                "display_name": name,
-                "enabled": access_enabled,
-                "quota_policy": Value::Object(quota_policy),
-            }));
+        doc_array_mut(&mut document, "provider_accesses")?.push(json!({
+            "provider_access_id": access_id,
+            "provider_id": provider_id,
+            "display_name": name,
+            "enabled": access_enabled,
+            "quota_policy": Value::Object(quota_policy),
+        }));
 
         let mut connection_by_face: Vec<(String, String)> = Vec::new();
         let mut connection_specs: Vec<(String, Map<String, Value>)> = Vec::new();
@@ -934,9 +957,10 @@ pub fn plan_legacy_migration(
                 conn_row.insert("inference_profile".into(), Value::Object(conn_prof));
             }
             for key in ["thinking_format", "responses_profile"] {
-                let v = spec.get(key).or_else(|| legacy.get(key));
-                if py_truthy(v) {
-                    conn_row.insert(key.to_owned(), v.unwrap().clone());
+                if let Some(val) = spec.get(key).or_else(|| legacy.get(key)) {
+                    if py_truthy(Some(val)) {
+                        conn_row.insert(key.to_owned(), val.clone());
+                    }
                 }
             }
             let adapter = spec
@@ -955,10 +979,7 @@ pub fn plan_legacy_migration(
             if face_name != "default" {
                 conn_row.insert("gateway_namespace".into(), Value::String(face_name));
             }
-            document["connections"]
-                .as_array_mut()
-                .unwrap()
-                .push(Value::Object(conn_row));
+            doc_array_mut(&mut document, "connections")?.push(Value::Object(conn_row));
         }
 
         let mut raw_keys: Vec<String> = Vec::new();
@@ -1030,7 +1051,7 @@ pub fn plan_legacy_migration(
                 },
                 "quota_policy": Value::Object(cred_qp),
             });
-            let creds_arr = document["credentials"].as_array_mut().unwrap();
+            let creds_arr = doc_array_mut(&mut document, "credentials")?;
             let pos = creds_arr.len();
             creds_arr.push(cred_row);
             cred_indices.push(pos);
@@ -1135,7 +1156,12 @@ pub fn plan_legacy_migration(
 
                     if let Some(&mpos) = models_by_ref.get(&r) {
                         if !canonical {
-                            let mrow = document["models"][mpos].as_object_mut().unwrap();
+                            let mrow = doc_array_mut(&mut document, "models")?
+                                .get_mut(mpos)
+                                .and_then(Value::as_object_mut)
+                                .ok_or_else(|| {
+                                    RoutingError::routing("migration model row missing")
+                                })?;
                             let mut caps_set: BTreeSet<String> = mrow
                                 .get("capabilities")
                                 .and_then(Value::as_array)
@@ -1160,7 +1186,12 @@ pub fn plan_legacy_migration(
                             );
                         }
                     } else {
-                        let mut mrow = id_model.as_object().unwrap().clone();
+                        let mut mrow = id_model
+                            .as_object()
+                            .ok_or_else(|| {
+                                RoutingError::routing("matched model must be an object")
+                            })?
+                            .clone();
                         if !canonical {
                             let mut caps_set: BTreeSet<String> = mrow
                                 .get("capabilities")
@@ -1186,12 +1217,10 @@ pub fn plan_legacy_migration(
                             );
                         }
                         if creator_ids.insert(r.creator_id.clone()) {
-                            document["creators"]
-                                .as_array_mut()
-                                .unwrap()
+                            doc_array_mut(&mut document, "creators")?
                                 .push(creator_row(&r.creator_id));
                         }
-                        let marr = document["models"].as_array_mut().unwrap();
+                        let marr = doc_array_mut(&mut document, "models")?;
                         let pos = marr.len();
                         marr.push(Value::Object(mrow));
                         models_by_ref.insert(r.clone(), pos);
@@ -1220,9 +1249,7 @@ pub fn plan_legacy_migration(
                 None => format!("pending:{}", pending_model_id.as_deref().unwrap_or("")),
             };
             let offering_id = stable_id("off", &[&access_id, &offering_identity]);
-            if document["offerings"]
-                .as_array()
-                .unwrap()
+            if doc_array(&document, "offerings")?
                 .iter()
                 .any(|r| r.get("offering_id").and_then(Value::as_str) == Some(offering_id.as_str()))
             {
@@ -1296,10 +1323,7 @@ pub fn plan_legacy_migration(
             if let Some(ap) = parse_pricing(seed.get("pricing")) {
                 offering.insert("actual_pricing".into(), ap);
             }
-            document["offerings"]
-                .as_array_mut()
-                .unwrap()
-                .push(Value::Object(offering));
+            doc_array_mut(&mut document, "offerings")?.push(Value::Object(offering));
 
             let key_access = seed.get("key_access").and_then(as_plain_object);
             for (key_idx, &cred_pos) in cred_indices.iter().enumerate() {
@@ -1312,10 +1336,15 @@ pub fn plan_legacy_migration(
                 };
                 if authorized {
                     if let Some(ref om) = offering_model {
-                        document["credentials"][cred_pos]["authorization"]["models"]
-                            .as_array_mut()
-                            .unwrap()
-                            .push(om.clone());
+                        let auth_models = doc_array_mut(&mut document, "credentials")?
+                            .get_mut(cred_pos)
+                            .and_then(|c| c.get_mut("authorization"))
+                            .and_then(|a| a.get_mut("models"))
+                            .and_then(Value::as_array_mut)
+                            .ok_or_else(|| {
+                                RoutingError::routing("credential authorization.models missing")
+                            })?;
+                        auth_models.push(om.clone());
                     }
                 }
             }
@@ -1424,36 +1453,31 @@ pub fn plan_legacy_migration(
                 );
                 dep.insert("probe_status".into(), Value::String("unprobed".into()));
                 dep.insert("priority".into(), Value::Number(dep_prio.into()));
-                document["deployments"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(Value::Object(dep));
+                doc_array_mut(&mut document, "deployments")?.push(Value::Object(dep));
             }
         }
     }
 
-    let deployed_offerings: BTreeSet<String> = document["deployments"]
-        .as_array()
-        .unwrap()
+    let deployed_offerings: BTreeSet<String> = doc_array(&document, "deployments")?
         .iter()
         .map(|r| py_text_or_empty(r.get("offering_id")))
         .collect();
     let mut connection_by_access: BTreeMap<String, String> = BTreeMap::new();
-    for conn in document["connections"].as_array().unwrap() {
+    for conn in doc_array(&document, "connections")? {
         connection_by_access.insert(
             py_text_or_empty(conn.get("provider_access_id")),
             py_text_or_empty(conn.get("connection_id")),
         );
     }
     let mut blocked_deps: Vec<Value> = Vec::new();
-    for offering in document["offerings"].as_array_mut().unwrap() {
+    for offering in doc_array_mut(&mut document, "offerings")? {
         let oid = py_text_or_empty(offering.get("offering_id"));
         if deployed_offerings.contains(&oid) {
             continue;
         }
         offering
             .as_object_mut()
-            .unwrap()
+            .ok_or_else(|| RoutingError::routing("offering row must be an object"))?
             .insert("enabled".into(), Value::Bool(false));
         let fallback_wire = {
             let p = py_text_or_empty(offering.get("pending_model_id"));
@@ -1478,13 +1502,14 @@ pub fn plan_legacy_migration(
             "priority": 1_000_000,
         }));
     }
-    document["deployments"]
-        .as_array_mut()
-        .unwrap()
-        .extend(blocked_deps);
+    doc_array_mut(&mut document, "deployments")?.extend(blocked_deps);
 
-    for cred in document["credentials"].as_array_mut().unwrap() {
-        let models_arr = cred["authorization"]["models"].as_array().unwrap();
+    for cred in doc_array_mut(&mut document, "credentials")? {
+        let models_arr = cred
+            .get("authorization")
+            .and_then(|a| a.get("models"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| RoutingError::routing("credential authorization.models missing"))?;
         let mut unique: BTreeMap<(String, String), Value> = BTreeMap::new();
         for row in models_arr {
             unique.insert(
@@ -1495,7 +1520,12 @@ pub fn plan_legacy_migration(
                 row.clone(),
             );
         }
-        cred["authorization"]["models"] = Value::Array(unique.into_values().collect());
+        if let Some(auth) = cred.get_mut("authorization").and_then(Value::as_object_mut) {
+            auth.insert(
+                "models".into(),
+                Value::Array(unique.into_values().collect()),
+            );
+        }
     }
 
     fold_dated_pin_list_pricing(&mut document);
@@ -1565,7 +1595,7 @@ pub fn validate_migration_plan(
 
     let compiled = CompiledAuthority::from_normalized(norm.clone())?;
     let mut provider_by_access: BTreeMap<String, String> = BTreeMap::new();
-    for access in norm["provider_accesses"].as_array().unwrap() {
+    for access in doc_array(&norm, "provider_accesses")? {
         provider_by_access.insert(
             py_text_or_empty(access.get("provider_access_id")),
             py_text_or_empty(access.get("provider_id")),
@@ -1582,7 +1612,7 @@ pub fn validate_migration_plan(
     let mut candidate_count = 0usize;
     let mut confirmed_offerings = 0usize;
     let mut pending_identities = 0usize;
-    for offering in norm["offerings"].as_array().unwrap() {
+    for offering in doc_array(&norm, "offerings")? {
         let state = offering
             .get("identity_state")
             .and_then(Value::as_str)

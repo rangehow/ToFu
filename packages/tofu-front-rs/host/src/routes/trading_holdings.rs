@@ -62,7 +62,7 @@ pub(crate) async fn handle(
     })
 }
 
-async fn read_holdings(
+pub(super) async fn read_holdings(
     routes: &NativeRoutes,
     owner: u64,
 ) -> Result<Vec<TradingHolding>, ReadError> {

@@ -366,16 +366,16 @@ pub fn idle_evidence_inputs(
 pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, RpcError> {
     let args = arguments
         .as_object()
-        .ok_or_else(|| RpcError::value("arguments must be an object"))?;
+        .ok_or_else(|| crate::error::value("arguments must be an object"))?;
     if let Some(tasks) = args.get("tasks") {
         let summary = args
             .get("summary")
             .cloned()
-            .ok_or_else(|| RpcError::value("summary is required"))?;
+            .ok_or_else(|| crate::error::value("summary is required"))?;
         return Ok(json!({"summary": summary, "tasks": tasks}));
     }
     if previous.is_null() && !args.contains_key("summary") {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "summary is required to create the first task board",
         ));
     }
@@ -403,18 +403,18 @@ pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, R
     let changes = args
         .get("changes")
         .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::value("changes must be an array"))?;
+        .ok_or_else(|| crate::error::value("changes must be an array"))?;
     let mut seen: HashSet<String> = HashSet::new();
     for change in changes {
         let ch = change
             .as_object()
-            .ok_or_else(|| RpcError::value("change must be an object"))?;
+            .ok_or_else(|| crate::error::value("change must be an object"))?;
         let title = ch
             .get("title")
             .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::value("change title is required"))?;
+            .ok_or_else(|| crate::error::value("change title is required"))?;
         if !seen.insert(title.to_owned()) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "specify one change per title: {}",
                 py_repr_str(title)
             )));
@@ -422,7 +422,7 @@ pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, R
         match positions.get(title) {
             None => {
                 if !ch.contains_key("status") {
-                    return Err(RpcError::value(format!(
+                    return Err(crate::error::value(format!(
                         "new task {} needs status; to edit a task, use its exact title",
                         py_repr_str(title)
                     )));
@@ -436,7 +436,7 @@ pub fn board_from_update(previous: &Value, arguments: &Value) -> Result<Value, R
                 tasks.push(Value::Object(new_task));
             }
             Some(None) => {
-                return Err(RpcError::value(format!(
+                return Err(crate::error::value(format!(
                     "title {} is ambiguous; use a complete replacement to distinguish the tasks",
                     py_repr_str(title)
                 )));
@@ -599,12 +599,12 @@ pub fn board_from_plan(
         let title = item.get("content").and_then(Value::as_str).unwrap_or("");
         let status = item.get("status").and_then(Value::as_str).unwrap_or("");
         if !PLAN_STATUSES.contains(&status) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "item {number} is {status}, which no task-board status shows: keep it pending and name what it waits for in reason with update_task_progress"
             )));
         }
         if title.contains('\n') || title.contains('\r') {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "item {number} spans several lines; a task-board task is one line"
             )));
         }
@@ -653,7 +653,7 @@ pub fn check_task_reasons(tasks: &[Value]) -> Result<(), RpcError> {
                 let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
                 if !REASON_STATUSES.contains(&status) {
                     let title = obj.get("title").and_then(Value::as_str).unwrap_or("");
-                    return Err(RpcError::value(format!(
+                    return Err(crate::error::value(format!(
                         "task {}: reason is only for pending (a note beside its blocker) or cancelled (why it stopped)",
                         py_repr_str(title)
                     )));
@@ -806,7 +806,7 @@ pub fn check_replacement_removals(snapshot: &Value, request: &Value) -> Result<(
         }
     }
     if removed != named {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "For a complete replacement, explicitly list every omitted task title in remove_titles (repeat duplicate titles), or keep those tasks on the board.",
         ));
     }
@@ -836,7 +836,7 @@ pub fn check_checklist_removals(snapshot: &Value, todos: &[Value]) -> Result<(),
     }
     for (t, count) in active {
         if count > retained.get(t).copied().unwrap_or(0) {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "The checklist would remove board tasks. Keep them, or explicitly remove them with update_task_progress after reading the complete board.",
             ));
         }
@@ -855,7 +855,7 @@ fn find_unique_task<'a>(board: &'a Value, title: &str) -> Result<Option<&'a Valu
         })
         .unwrap_or_default();
     if matches.len() > 1 {
-        return Err(RpcError::task_board_changed("TaskBoardChanged"));
+        return Err(crate::error::task_board_changed("TaskBoardChanged"));
     }
     Ok(matches.first().copied())
 }
@@ -886,7 +886,7 @@ pub fn check_board_patch_conflict(
 ) -> Result<(), RpcError> {
     if let Some(summary) = request.get("summary") {
         if field_changed(before, current, "summary", Desired::Value(summary)) {
-            return Err(RpcError::task_board_changed("TaskBoardChanged"));
+            return Err(crate::error::task_board_changed("TaskBoardChanged"));
         }
     }
     if let Some(changes) = request.get("changes").and_then(Value::as_array) {
@@ -898,7 +898,7 @@ pub fn check_board_patch_conflict(
             let old = find_unique_task(before, title)?;
             let new = find_unique_task(current, title)?;
             if old.is_none() != new.is_none() {
-                return Err(RpcError::task_board_changed("TaskBoardChanged"));
+                return Err(crate::error::task_board_changed("TaskBoardChanged"));
             }
             let (Some(old_t), Some(new_t)) = (old, new) else {
                 continue;
@@ -920,7 +920,7 @@ pub fn check_board_patch_conflict(
                     Some(v) => Desired::Value(v),
                 };
                 if field_changed(old_t, new_t, field, desired) {
-                    return Err(RpcError::task_board_changed("TaskBoardChanged"));
+                    return Err(crate::error::task_board_changed("TaskBoardChanged"));
                 }
             }
         }
@@ -1091,7 +1091,7 @@ mod tests {
         // Validation errors on first board without summary, duplicate change title, new task without status, ambiguous title.
         assert_eq!(
             board_from_update(&Value::Null, &json!({"changes": []})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "summary is required to create the first task board"
             ))
         );
@@ -1100,11 +1100,11 @@ mod tests {
                 &prev,
                 &json!({"changes": [{"title": "T1", "status": "in_progress"}, {"title": "T1", "status": "completed"}]})
             ),
-            Err(RpcError::value("specify one change per title: 'T1'"))
+            Err(crate::error::value("specify one change per title: 'T1'"))
         );
         assert_eq!(
             board_from_update(&prev, &json!({"changes": [{"title": "BrandNew"}]})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "new task 'BrandNew' needs status; to edit a task, use its exact title"
             ))
         );
@@ -1114,7 +1114,7 @@ mod tests {
                 &dup_prev,
                 &json!({"changes": [{"title": "Dup", "status": "completed"}]})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "title 'Dup' is ambiguous; use a complete replacement to distinguish the tasks"
             ))
         );
@@ -1145,7 +1145,7 @@ mod tests {
         assert_eq!(board_from_plan(&Value::Null, &[], "").unwrap(), None);
         assert_eq!(
             board_from_plan(&Value::Null, &[json!({"content": "X", "status": "cancelled"})], ""),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "item 1 is cancelled, which no task-board status shows: keep it pending and name what it waits for in reason with update_task_progress"
             ))
         );
@@ -1155,7 +1155,7 @@ mod tests {
                 &[json!({"content": "line1\nline2", "status": "pending"})],
                 ""
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "item 1 spans several lines; a task-board task is one line"
             ))
         );
@@ -1163,7 +1163,7 @@ mod tests {
         // check_task_reasons refuses reason on in_progress/completed.
         assert_eq!(
             check_task_reasons(&[json!({"title": "A", "status": "completed", "reason": "done"})]),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "task 'A': reason is only for pending (a note beside its blocker) or cancelled (why it stopped)"
             ))
         );
@@ -1216,7 +1216,7 @@ mod tests {
         let req_missing = json!({"tasks": [{"title": "A"}], "remove_titles": ["B"]});
         assert_eq!(
             check_replacement_removals(&snap, &req_missing),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "For a complete replacement, explicitly list every omitted task title in remove_titles (repeat duplicate titles), or keep those tasks on the board."
             ))
         );
@@ -1234,7 +1234,7 @@ mod tests {
         );
         assert_eq!(
             check_checklist_removals(&snap_cl, &[]),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "The checklist would remove board tasks. Keep them, or explicitly remove them with update_task_progress after reading the complete board."
             ))
         );
@@ -1257,7 +1257,7 @@ mod tests {
                 &current_conflict,
                 &json!({"summary": "S1", "changes": [{"title": "T1", "status": "completed"}]})
             ),
-            Err(RpcError::task_board_changed("TaskBoardChanged"))
+            Err(crate::error::task_board_changed("TaskBoardChanged"))
         );
         let current_deleted = json!({"summary": "S0", "tasks": []});
         assert_eq!(
@@ -1266,7 +1266,7 @@ mod tests {
                 &current_deleted,
                 &json!({"changes": [{"title": "T1", "status": "completed"}]})
             ),
-            Err(RpcError::task_board_changed("TaskBoardChanged"))
+            Err(crate::error::task_board_changed("TaskBoardChanged"))
         );
     }
 }

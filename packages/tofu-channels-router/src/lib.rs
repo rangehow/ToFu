@@ -82,13 +82,13 @@ mod tests {
         assert_eq!(RpcError::runtime("boom").error_type, "RuntimeError");
         let deleg = RpcError::delegation_refused("not_authorized", "owner required");
         assert_eq!(deleg.error_type, "DelegationRefused");
-        assert_eq!(deleg.code, "not_authorized");
+        assert_eq!(deleg.code(), Some("not_authorized"));
         let fwd = RpcError::forward_refused("must quote owner");
         assert_eq!(fwd.error_type, "ForwardRefused");
-        assert_eq!(fwd.code, "owner_message_required");
+        assert_eq!(fwd.code(), Some("owner_message_required"));
         let store = RpcError::storage("cas_mismatch", "stale version");
         assert_eq!(store.error_type, "StorageError");
-        assert_eq!(store.code, "cas_mismatch");
+        assert_eq!(store.code(), Some("cas_mismatch"));
     }
 
     #[test]
@@ -124,7 +124,7 @@ mod tests {
         )
         .expect_err("override must not leak after call completes");
         assert_eq!(after_err.error_type, "ChannelError");
-        assert_eq!(after_err.code, "invalid_thread");
+        assert_eq!(after_err.code(), Some("invalid_thread"));
         assert_eq!(after_err.message, "Invalid channel thread key");
     }
 }

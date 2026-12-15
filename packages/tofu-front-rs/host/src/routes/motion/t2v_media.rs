@@ -8,44 +8,7 @@ const MAX_TASK_RESPONSE_BYTES: i64 = 2 * 1024 * 1024;
 const TERMINAL_FAILURES: &[&str] = &["failed", "fail", "error", "cancelled", "canceled"];
 const TERMINAL_SUCCESS: &[&str] = &["success", "succeeded", "completed", "done", "finished"];
 
-fn py_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                false
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
-
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        Value::Array(_) | Value::Object(_) => serde_json::to_string(v).unwrap_or_default(),
-    }
-}
-
-fn py_str_or_empty(v: Option<&Value>) -> String {
-    match v {
-        Some(val) if py_truthy(val) => py_str(val),
-        _ => String::new(),
-    }
-}
+use tofu_contracts::py_compat::{py_str_or_empty, py_truthy};
 
 fn py_int(v: Option<&Value>, default: i64) -> i64 {
     match v {

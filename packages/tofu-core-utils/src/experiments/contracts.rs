@@ -258,26 +258,7 @@ pub fn document_digest(value: &Value) -> CoreUtilsResult<String> {
     Ok(hex::encode(Sha256::digest(encoded.as_bytes())))
 }
 
-pub(crate) fn py_truthy(val: Option<&Value>) -> bool {
-    match val {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                false
-            }
-        }
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-    }
-}
+pub(crate) use tofu_contracts::py_compat::py_truthy_opt as py_truthy;
 
 fn py_str_or_default(val: Option<&Value>, default: &str) -> String {
     if !py_truthy(val) {

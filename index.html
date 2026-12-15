@@ -384,6 +384,11 @@
         </div>
       </span>
       <!-- One-click Public Tunnel & Mobile QR Connect launcher with live tunnel status dot. -->
+      <button type="button" class="topbar-tool-btn browser-status-topbar-btn" id="browserStatusTopbarBtn" data-tofu-action="toggleBrowserSitePacksHub(event)" data-connected="false" aria-haspopup="dialog" aria-expanded="false" data-i18n-title="browserHub.topbarTitle" data-i18n-aria-label="browserHub.topbarTitle" title="已登录浏览器直读与精选 Site Packs" aria-label="已登录浏览器直读与精选 Site Packs">
+        <span class="browser-status-topbar-dot" aria-hidden="true"></span>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <span class="topbar-tool-label" data-browser-topbar-label data-i18n="browserHub.topbarDisconnected">浏览器</span>
+      </button>
       <button type="button" class="topbar-tool-btn remote-access-topbar-btn" id="remoteAccessTopbarBtn" data-tofu-action="openRemoteAccess()" data-active="false" data-i18n-title="devicesPage.remote.title" data-i18n-aria-label="devicesPage.remote.title" title="公网穿透与手机扫码连接" aria-label="公网穿透与手机扫码连接">
         <span class="remote-access-topbar-dot" aria-hidden="true"></span>
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
@@ -611,6 +616,9 @@
                  full-width field and every control lives in one toolbar row. -->
             <button class="attach-btn" id="attachBtn" data-tofu-action="document.getElementById('fileInput').click()" data-i18n-title="toolbar.attachFiles" title="Attach files (images, PDF, docs)">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.234 20.252 21 12.3"/><path d="m16 6-8.414 8.586a2 2 0 0 0 0 2.828 2 2 0 0 0 2.828 0l8.414-8.586a4 4 0 0 0 0-5.656 4 4 0 0 0-5.656 0l-8.415 8.585a6 6 0 1 0 8.486 8.486l7.766-7.952"/></svg>
+            </button>
+            <button type="button" class="attach-btn resource-mount-btn" id="resourceMountBtn" data-tofu-action="toggleResourceMountPicker(event)" aria-haspopup="dialog" aria-expanded="false" data-i18n-title="resourceMount.triggerTooltip" title="挂载网盘文件 (@drive://) / Colab GPU / 跨节点资源 (tofu://)">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
             </button>
             <div class="input-actions-scroll">
             <!-- ── Primary: Model & Depth ── -->

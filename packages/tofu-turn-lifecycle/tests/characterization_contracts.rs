@@ -499,7 +499,7 @@ fn diagnostic_cursor_codec_validation_and_compaction_integrity() {
         assert_eq!(
             diagnostic::validate_scheduled_compaction_row(&corrupt, "c1", 7)
                 .unwrap_err()
-                .kind,
+                .error_type,
             "storage_integrity"
         );
     }

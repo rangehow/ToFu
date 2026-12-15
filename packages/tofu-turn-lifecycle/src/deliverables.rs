@@ -544,21 +544,21 @@ pub fn validate_deliverables_query(
             .as_str()
             .is_some_and(|s| s == OTHER_TASKS || re_task_key().is_match(s));
         if !ok {
-            return Err(RpcError::value("Invalid deliverables task filter"));
+            return Err(crate::error::value("Invalid deliverables task filter"));
         }
     }
     if cursor.is_null() {
         return Ok(None);
     }
     let Some(c) = cursor.as_str() else {
-        return Err(RpcError::value("Invalid deliverables cursor"));
+        return Err(crate::error::value("Invalid deliverables cursor"));
     };
     let Some(caps) = re_cursor().captures(c) else {
-        return Err(RpcError::value("Invalid deliverables cursor"));
+        return Err(crate::error::value("Invalid deliverables cursor"));
     };
     let ts: i64 = caps[1]
         .parse()
-        .map_err(|_| RpcError::value("Invalid deliverables cursor"))?;
+        .map_err(|_| crate::error::value("Invalid deliverables cursor"))?;
     Ok(Some((-ts, caps[2].to_owned())))
 }
 
@@ -874,15 +874,15 @@ mod tests {
         );
         assert_eq!(
             validate_deliverables_query(&json!("bad-key"), &Value::Null),
-            Err(RpcError::value("Invalid deliverables task filter"))
+            Err(crate::error::value("Invalid deliverables task filter"))
         );
         assert_eq!(
             validate_deliverables_query(&json!(TASK_KEY_A), &json!("not-a-cursor")),
-            Err(RpcError::value("Invalid deliverables cursor"))
+            Err(crate::error::value("Invalid deliverables cursor"))
         );
         assert_eq!(
             validate_deliverables_query(&json!(TASK_KEY_A), &json!(123)),
-            Err(RpcError::value("Invalid deliverables cursor"))
+            Err(crate::error::value("Invalid deliverables cursor"))
         );
 
         let report = report_item(

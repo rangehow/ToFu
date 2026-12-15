@@ -1463,16 +1463,16 @@ async fn handle_unlink(
 
 // ── GET /api/v4/myday/requests ──────────────────────────────────────────
 
-fn normalize_project_path(raw: &str) -> String {
+fn normalize_myday_project_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let without_trailing = trimmed.trim_end_matches('/');
+    let without_trailing = crate::routes::normalize_project_path(trimmed);
     if without_trailing.is_empty() {
         "/".to_owned()
     } else {
-        without_trailing.to_owned()
+        without_trailing
     }
 }
 
@@ -1718,7 +1718,7 @@ async fn handle_linkable_requests(
             let Some(project) = val.get("projectPath").and_then(Value::as_str) else {
                 continue;
             };
-            let proj_norm = normalize_project_path(project);
+            let proj_norm = normalize_myday_project_path(project);
             if proj_norm == home_norm || proj_norm == watchdog_norm {
                 continue;
             }

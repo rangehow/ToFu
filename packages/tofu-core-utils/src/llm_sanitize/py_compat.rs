@@ -79,24 +79,7 @@ pub fn py_char_slice(text: &str, start: usize, end: usize) -> Option<&str> {
 }
 
 /// Exact Python truthiness for JSON values.
-pub fn py_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(num)) => {
-            if let Some(i) = num.as_i64() {
-                i != 0
-            } else if let Some(u) = num.as_u64() {
-                u != 0
-            } else {
-                num.as_f64().is_some_and(|f| f != 0.0)
-            }
-        }
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(map)) => !map.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy_opt as py_truthy;
 
 /// Python `str(value)` conversion for JSON scalar/container values.
 pub fn py_str(value: &Value) -> String {

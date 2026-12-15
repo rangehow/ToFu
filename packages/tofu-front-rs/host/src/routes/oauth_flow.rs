@@ -1120,7 +1120,7 @@ async fn seal_and_put_secret_with_store(
         )
         .await
         .map_err(|err| err.message)?;
-    super::fernet::mark_model_routing_secrets_changed(config_dir, owner);
+    super::fernet::mark_model_routing_secrets_changed_async(config_dir, owner).await;
     Ok(())
 }
 
@@ -1159,7 +1159,7 @@ pub(crate) async fn delete_legacy_oauth_secret(
             Some(format!("oauth.token.delete:{owner}:{provider}:{suffix}")),
         )
         .await;
-    super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner);
+    super::fernet::mark_model_routing_secrets_changed_async(&routes.config_dir(), owner).await;
 }
 
 /// Ensure `oauth_<provider>` has an enabled provider, connection, credential with

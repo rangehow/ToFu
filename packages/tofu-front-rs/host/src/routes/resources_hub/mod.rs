@@ -67,6 +67,7 @@ pub(super) enum HubRoute {
     FilesList(String),
     FilesRead(String),
     FilesWrite(String),
+    FilesImportKnowledge(String),
     GetCharter,
     PutCharter,
     ResetSupplyHealth,
@@ -121,6 +122,13 @@ pub(super) fn match_route(method: &Method, path: &str) -> Option<HubRoute> {
             }
             return None;
         }
+        if let Some(id_seg) = rest.strip_suffix("/files/import-knowledge") {
+            if !id_seg.is_empty() && !id_seg.contains('/') && *method == Method::POST {
+                let item_id = percent_decode_segment(id_seg)?;
+                return Some(HubRoute::FilesImportKnowledge(item_id));
+            }
+            return None;
+        }
         if let Some(id_seg) = rest.strip_suffix("/files") {
             if !id_seg.is_empty()
                 && !id_seg.contains('/')
@@ -155,6 +163,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
                 | HubRoute::ProbeAll
                 | HubRoute::FilesRead(_)
                 | HubRoute::FilesWrite(_)
+                | HubRoute::FilesImportKnowledge(_)
                 | HubRoute::PutCharter
                 | HubRoute::ResetSupplyHealth
         )
@@ -219,6 +228,12 @@ pub(crate) async fn handle(
         ),
         HubRoute::FilesWrite(item_id) => Some(
             cloud_ops::handle_files_write(
+                routes, method, path, &item_id, headers, body, principal, request_id,
+            )
+            .await,
+        ),
+        HubRoute::FilesImportKnowledge(item_id) => Some(
+            cloud_ops::handle_files_import_knowledge(
                 routes, method, path, &item_id, headers, body, principal, request_id,
             )
             .await,

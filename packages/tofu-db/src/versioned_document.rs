@@ -188,14 +188,30 @@ impl<'a> Document<'a> {
             return Err(invalid_data("versioned document magic mismatch"));
         }
         let mut offset = 8;
-        let format_version = u32::from_le_bytes(take(input, &mut offset, 4)?.try_into().unwrap());
-        let version = u64::from_le_bytes(take(input, &mut offset, 8)?.try_into().unwrap());
-        let updated_at_ms = u64::from_le_bytes(take(input, &mut offset, 8)?.try_into().unwrap());
+        let format_version = u32::from_le_bytes(
+            take(input, &mut offset, 4)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document format version is truncated"))?,
+        );
+        let version = u64::from_le_bytes(
+            take(input, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document version is truncated"))?,
+        );
+        let updated_at_ms = u64::from_le_bytes(
+            take(input, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document timestamp is truncated"))?,
+        );
         let namespace_bytes = read_u16(input, &mut offset)?;
         let key_bytes = read_u16(input, &mut offset)?;
         let storage = take(input, &mut offset, 1)?[0];
         let reserved = take(input, &mut offset, 3)?;
-        let logical_bytes = u64::from_le_bytes(take(input, &mut offset, 8)?.try_into().unwrap());
+        let logical_bytes = u64::from_le_bytes(
+            take(input, &mut offset, 8)?
+                .try_into()
+                .map_err(|_| invalid_data("versioned document length is truncated"))?,
+        );
         if format_version != VERSION || version == 0 || updated_at_ms == 0 || reserved != [0; 3] {
             return Err(invalid_data("invalid versioned document header"));
         }
@@ -212,8 +228,15 @@ impl<'a> Document<'a> {
                 DocumentValue::Inline(take(input, &mut offset, length)?.into())
             }
             BLOB if logical_bytes <= MAX_PHYSICAL_LOGICAL_BYTES => {
-                let blob_id = BlobId(take(input, &mut offset, 32)?.try_into().unwrap());
-                let manifest_block_id = BlockId(take(input, &mut offset, 32)?.try_into().unwrap());
+                let blob_id = BlobId(
+                    take(input, &mut offset, 32)?
+                        .try_into()
+                        .map_err(|_| invalid_data("versioned document blob id is truncated"))?,
+                );
+                let manifest_block_id =
+                    BlockId(take(input, &mut offset, 32)?.try_into().map_err(|_| {
+                        invalid_data("versioned document manifest id is truncated")
+                    })?);
                 DocumentValue::Blob(BlobReference {
                     blob_id,
                     manifest_block_id,

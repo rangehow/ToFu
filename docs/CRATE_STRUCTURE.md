@@ -7,11 +7,11 @@
 
 ## Shape
 
-- **40 first-party crates in ONE unified root Cargo workspace** (`Cargo.toml` +
-  single root `Cargo.lock`, **0 standalone lockfiles**): **39 crates under
+- **41 first-party crates in ONE unified root Cargo workspace** (`Cargo.toml` +
+  single root `Cargo.lock`, **0 standalone lockfiles**): **40 crates under
   `packages/`** (mapped in [`PACKAGE_MAP.md`](PACKAGE_MAP.md)) plus the optional
   plugin crate `plugins/tofu-trading`.
-- **100% owner-guide coverage**: all 39 crates under `packages/` (and
+- **100% owner-guide coverage**: all 40 crates under `packages/` (and
   `plugins/tofu-trading`) ship an `AGENTS.md` or `README.md` owner guide.
   `docs/crate_guides_baseline.json` is empty.
 - **Automated structural gates**:
@@ -33,7 +33,7 @@
 | Kind | Crates | Rule |
 |---|---|---|
 | **Process / runtime owner** | `tofu-server`, `tofu-front-host`, `tofu-core-rs`, `tofu-db`, `tofu-sql-authority`, `tofu-manager`, `tofu-cli`, `tofu-node`, `tofu-mcp`, `tofu-overleaf-mcp` | One process or transport boundary, explicit ports, dedicated `AGENTS.md`; callers never reimplement its policy. |
-| **Focused domain library** | `tofu-tasks`, `tofu-runtime`, `tofu-contracts`, `tofu-storage-client`, `tofu-harness-index`, `tofu-model-routing`, `tofu-oauth`, `tofu-compaction`, `tofu-turn-lifecycle`, `tofu-conversation-sync`, `tofu-project`, `tofu-channels-router`, `tofu-browser`, `tofu-paper`, `tofu-research`, `tofu-media-studio`, `tofu-knowledge-studio`, `tofu-memory`, `tofu-search-native`, `tofu-scheduler`, `tofu-orchestration`, `tofu-resource-fabric`, `tofu-agent-runtime`, `tofu-process-identity`, `tofu-runtime-ops`, `tofu-xtask`, `tofu-trading` | Narrow domain authority; durable or process effects stay behind declared ports. |
+| **Focused domain library** | `tofu-tasks`, `tofu-runtime`, `tofu-contracts`, `tofu-api-contracts`, `tofu-bytes-util`, `tofu-storage-client`, `tofu-harness-index`, `tofu-model-routing`, `tofu-oauth`, `tofu-compaction`, `tofu-turn-lifecycle`, `tofu-conversation-sync`, `tofu-project`, `tofu-channels-router`, `tofu-browser`, `tofu-paper`, `tofu-research`, `tofu-media-studio`, `tofu-knowledge-studio`, `tofu-memory`, `tofu-search-native`, `tofu-scheduler`, `tofu-orchestration`, `tofu-resource-fabric`, `tofu-agent-runtime`, `tofu-process-identity`, `tofu-runtime-ops`, `tofu-xtask`, `tofu-trading` | Narrow domain authority; durable or process effects stay behind declared ports. |
 | **Mixed compatibility tail** | `tofu-business-domains`, `tofu-core-utils` | Legacy groupings retained only as indexed build units. New code goes to a narrower owner; extraction is demand-driven. |
 
 Only **2 mixed-tail crates** remain (`tofu-business-domains`,

@@ -224,7 +224,7 @@ pub(in crate::engine::tools) fn tool_channel_read(
             Ok(parsed) => Some(parsed.as_str_repr()),
             Err(err) => {
                 return ToolRun::Finished {
-                    output: json!({"error": err.code, "detail": err.message}).to_string(),
+                    output: json!({"error": err.code(), "detail": err.message}).to_string(),
                     is_error: true,
                 };
             }

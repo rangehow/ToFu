@@ -119,12 +119,7 @@ pub fn bounded_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 /// Strip trailing `/` and `\` separators exactly as the browser project key does.
-pub fn normalize_project_path(project_path: &str) -> String {
-    if project_path.is_empty() {
-        return String::new();
-    }
-    project_path.trim_end_matches(['/', '\\']).to_owned()
-}
+pub use tofu_bytes_util::normalize_project_path;
 
 /// Return the path-free 16-character SHA-1 routing key for project push.
 pub fn project_channel_key(project_path: &str) -> String {

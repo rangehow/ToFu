@@ -1,13 +1,13 @@
 //! Static ELF and NDK `llvm-readelf` checks for Android `libproot.so` and
 //! `libproot-loader.so`, invoked by `android/native/build-proot.sh`.
 
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use tofu_bytes_util::sha256_hex;
 
 const PAGE_SIZE_16K: u64 = 0x4000;
 const INTERPRETER: &str = "/system/bin/linker64";
@@ -390,10 +390,6 @@ fn format_py_bytes_repr(bytes: &[u8]) -> String {
     }
     out.push('\'');
     out
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn proot_problems(

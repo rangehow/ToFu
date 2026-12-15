@@ -421,6 +421,43 @@ const openRemoteAccessAction = (): void => {
 setRuntimeService('openRemoteAccess', openRemoteAccessAction);
 registerAction('openRemoteAccess', openRemoteAccessAction);
 
+const loadResourceMountPicker = lazySingleton(() => import('./features/resource-mount-picker'));
+const toggleResourceMountPickerAction = (...args: unknown[]): void => {
+  const event = args[0] instanceof Event ? args[0] : undefined;
+  event?.stopPropagation?.();
+  const trigger = (event?.currentTarget instanceof HTMLElement ? event.currentTarget : null)
+    ?? document.getElementById('resourceMountBtn');
+  void loadResourceMountPicker()
+    .then((m) => { m.toggleResourceMountPicker(trigger); })
+    .catch((error: unknown) => console.warn('[resource-mount] load failed', error));
+};
+setRuntimeService('toggleResourceMountPicker', toggleResourceMountPickerAction);
+registerAction('toggleResourceMountPicker', toggleResourceMountPickerAction);
+
+const loadBrowserSitePacksHub = lazySingleton(() => import('./features/browser-site-packs-hub'));
+const toggleBrowserSitePacksHubAction = (...args: unknown[]): void => {
+  const event = args[0] instanceof Event ? args[0] : undefined;
+  event?.stopPropagation?.();
+  const trigger = (event?.currentTarget instanceof HTMLElement ? event.currentTarget : null)
+    ?? document.getElementById('browserStatusTopbarBtn');
+  void loadBrowserSitePacksHub()
+    .then((m) => { m.toggleBrowserSitePacksHub(trigger); })
+    .catch((error: unknown) => console.warn('[browser-hub] load failed', error));
+};
+setRuntimeService('toggleBrowserSitePacksHub', toggleBrowserSitePacksHubAction);
+registerAction('toggleBrowserSitePacksHub', toggleBrowserSitePacksHubAction);
+
+const loadDeliverablePublicShare = lazySingleton(() => import('./features/deliverable-public-share'));
+const publishDeliverablePublicPageAction = (...args: unknown[]): void => {
+  const payload = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : undefined;
+  if (!payload) return;
+  void loadDeliverablePublicShare()
+    .then((m) => m.publishDeliverablePublicPage(payload as Parameters<typeof m.publishDeliverablePublicPage>[0]))
+    .catch((error: unknown) => console.warn('[public-share] load failed', error));
+};
+setRuntimeService('publishDeliverablePublicPage', publishDeliverablePublicPageAction);
+registerAction('publishDeliverablePublicPage', publishDeliverablePublicPageAction);
+
 /* Unified Command Palette (⌘K) & Keyboard Shortcuts Help (⌘/): lazy lit-html surfaces (zero startup bytes). */
 const dispatchAppAction = (name: string, ...args: unknown[]): void => {
   const fn = resolveRegisteredAction(name) ?? resolveRuntimeAction(name) ?? getRuntimeService(name);

@@ -184,8 +184,12 @@ pub(super) async fn collect_model_supply(
 
             // 6b. OpenCode Free CLI Pool (zero-cost coding & general models with auto-failover)
             {
-                let opencode_cli_installed = tofu_oauth::opencode::find_cli().is_some();
-                let opencode_free_models = read_opencode_free_catalog(&routes.data_dir(), owner);
+                let data_dir = routes.data_dir();
+                let (opencode_cli_res, opencode_free_models) = tokio::join!(
+                    crate::spawn_blocking(|| tofu_oauth::opencode::find_cli().is_some()),
+                    read_opencode_free_catalog(&data_dir, owner),
+                );
+                let opencode_cli_installed = opencode_cli_res.unwrap_or(false);
                 let mut healthy_free = 0usize;
                 let mut cooled_free = 0usize;
                 for mid in &opencode_free_models {

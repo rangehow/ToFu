@@ -799,13 +799,98 @@ pub(crate) fn v4_status_title(status: StatusCode) -> &'static str {
     }
 }
 
+/// Build a raw (non-v4-enveloped) JSON response.
+///
+/// Restricted to non-v4 wire protocols (health/liveness, OpenAI/Anthropic
+/// compat, browser extension poll) and explicitly documented domain envelopes.
+/// Generic `/api/v4/*` routes must use `v4_json_response`,
+/// `v4_conditional_read_response`, or `v4_problem*` instead.
 pub(crate) fn raw_json_response(
     method: &Method,
     status: StatusCode,
     value: &Value,
 ) -> Response<BoxBody> {
+    raw_json_response_with_headers(method, status, value, Some("no-store"), &[])
+}
+
+/// Build a raw JSON response with explicit `Cache-Control` and extra headers
+/// (e.g. `x-request-id` for the browser extension wire protocol).
+pub(crate) fn raw_json_response_with_headers(
+    method: &Method,
+    status: StatusCode,
+    value: &Value,
+    cache_control: Option<&str>,
+    extra_headers: &[(HeaderName, HeaderValue)],
+) -> Response<BoxBody> {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    json_bytes_response(method, status, bytes, Some("no-store"), &[])
+    json_bytes_response(method, status, bytes, cache_control, extra_headers)
+}
+
+/// Build a raw JSON response with deterministically sorted object keys and a
+/// trailing newline (used by documented orchestration mutation envelopes).
+pub(crate) fn raw_json_response_sorted_nl(
+    method: &Method,
+    status: StatusCode,
+    value: &Value,
+) -> Response<BoxBody> {
+    let sorted = sort_json_value(value);
+    let mut bytes = serde_json::to_vec(&sorted).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    json_bytes_response(method, status, bytes, None, &[])
+}
+
+/// Emit an RFC 7807 `application/problem+json` response carrying domain-specific
+/// extension members alongside the standard problem fields.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn v4_problem_with_extensions(
+    method: &Method,
+    status: StatusCode,
+    code: &str,
+    title: &str,
+    detail: &str,
+    instance: &str,
+    request_id: &str,
+    extensions: &Map<String, Value>,
+) -> Response<BoxBody> {
+    let mut obj = Map::with_capacity(7 + extensions.len());
+    obj.insert(
+        "type".to_owned(),
+        Value::String(format!("urn:tofu:problem:{code}")),
+    );
+    obj.insert("title".to_owned(), Value::String(title.to_owned()));
+    obj.insert("status".to_owned(), Value::from(status.as_u16()));
+    obj.insert("detail".to_owned(), Value::String(detail.to_owned()));
+    obj.insert("instance".to_owned(), Value::String(instance.to_owned()));
+    obj.insert("code".to_owned(), Value::String(code.to_owned()));
+    obj.insert("requestId".to_owned(), Value::String(request_id.to_owned()));
+    for (k, v) in extensions {
+        obj.insert(k.clone(), v.clone());
+    }
+    let bytes = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+    let len = bytes.len();
+    let body = if method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(val) = HeaderValue::from_str(request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-request-id"), val);
+    }
+    response
 }
 
 pub(crate) fn v4_status_problem(

@@ -691,12 +691,14 @@ async fn handle_post_server_config(
             let Some(secret) = secret.as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if let Err(error) = crate::routes::fernet::vault_set_entry(
-                &routes.config_dir(),
-                &format!("proxy_{id}_auth"),
-                secret,
-                Some("proxy pool credential"),
-            ) {
+            if let Err(error) = crate::routes::fernet::vault_set_entry_async(
+                routes.config_dir(),
+                format!("proxy_{id}_auth"),
+                secret.to_owned(),
+                Some("proxy pool credential".to_owned()),
+            )
+            .await
+            {
                 let detail = match error {
                     crate::routes::fernet::VaultError::BadInput(detail) => detail,
                     crate::routes::fernet::VaultError::Internal(detail) => detail,
@@ -754,12 +756,14 @@ async fn handle_post_server_config(
                     .and_then(Value::as_str)
                     .map(|id| format!("search_gateway_{id}_key"))
                     .unwrap_or_else(|| "search_gateway_key".to_owned());
-                if let Err(error) = crate::routes::fernet::vault_set_entry(
-                    &routes.config_dir(),
-                    &name,
-                    &api_key,
-                    Some("search gateway api key"),
-                ) {
+                if let Err(error) = crate::routes::fernet::vault_set_entry_async(
+                    routes.config_dir(),
+                    name,
+                    api_key,
+                    Some("search gateway api key".to_owned()),
+                )
+                .await
+                {
                     let detail = match error {
                         crate::routes::fernet::VaultError::BadInput(detail) => detail,
                         crate::routes::fernet::VaultError::Internal(detail) => detail,

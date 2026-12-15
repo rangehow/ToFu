@@ -61,15 +61,7 @@ pub(crate) fn py_repr_value(value: Option<&Value>) -> String {
 }
 
 /// Python `str()` of a JSON param.
-pub(super) fn py_str(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        other => other.to_string(),
-    }
-}
+pub(super) use tofu_contracts::py_compat::py_str_scalar as py_str;
 
 /// Python `int(value)` for a JSON param.
 pub(super) fn py_int(value: &Value) -> Result<i64, String> {

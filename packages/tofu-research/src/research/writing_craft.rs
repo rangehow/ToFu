@@ -105,12 +105,14 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         }
     }
 
-    // 2. Empirically near-zero-in-CCF-A AI-slop clichés (0.00–0.34 / 100k words in 1.16M-word corpus).
+    // 2. Empirically near-zero-in-CCF-A AI-slop clichés & template boilerplate
+    // (0.00–0.34 / 100k words in 1.16M-word human CCF-A corpus).
     const AI_SLOP_PHRASES: &[&str] = &[
         "delve into",
         "delves into",
         "delving into",
         "rich tapestry",
+        "tapestry of",
         "ever-evolving",
         "in the rapidly evolving",
         "in today's era",
@@ -135,6 +137,17 @@ pub fn lint_academic_prose(section_id: &str, latex: &str) -> Vec<String> {
         "holistic framework",
         "a comprehensive exploration",
         "sheds light on",
+        "garnered significant attention",
+        "attracted widespread attention",
+        "formidable challenge",
+        "embark on",
+        "cutting-edge solution",
+        "serves as a catalyst",
+        "intricate interplay",
+        "in the realm of",
+        "it is imperative to",
+        "in light of the aforementioned",
+        "meticulously designed",
     ];
     for phrase in AI_SLOP_PHRASES {
         if lower.contains(phrase) {
@@ -423,9 +436,20 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
              - \\subsection{Ablation Studies and Analysis}: Explicitly discuss EVERY generated figure and table (`Figure~\\ref{...}`, `Table~\\ref{...}`), isolate each component via distinguishing ablations, and explain *why* sensitivity, scaling, and qualitative regimes behave as observed."
         }
         "limitations" | "limitation" => {
-            "Limitations (target length: 180–320 words; Best Paper median: 293w with Conclusion) — honest, concrete, valued highly by CCF-A PCs:\n\
-             - Name specific technical regimes, theoretical assumptions, or compute/data boundaries where gains shrink or fail.\n\
-             - Distinguish verified empirical boundaries from open extensions without apologetic filler."
+            if crate::research::venue::venue_is_acl_family(venue) {
+                "Limitations (ACL/ARR mandatory unnumbered \\section*{Limitations}, placed AFTER Conclusion and BEFORE References, exempt from the 8-page long / 4-page short content limit; target 180–320 words):\n\
+                 - Name specific linguistic/domain/scale regimes, theoretical assumptions, evaluation datasets, or compute boundaries where gains shrink or fail.\n\
+                 - NEVER smuggle extra experimental tables, figures, or main results into Limitations (ACL desk-reject policy).\n\
+                 - Distinguish verified empirical boundaries from open extensions cleanly without apologetic filler."
+            } else {
+                "Limitations (target length: 180–320 words; Best Paper median: 293w with Conclusion) — honest, concrete, valued highly by CCF-A PCs:\n\
+                 - Name specific technical regimes, theoretical assumptions, or compute/data boundaries where gains shrink or fail.\n\
+                 - Distinguish verified empirical boundaries from open extensions without apologetic filler."
+            }
+        }
+        "ethics" | "ethics_statement" | "ethical_considerations" => {
+            "Ethics Statement / Ethical Considerations (unnumbered \\section*{Ethics Statement} placed after Limitations and before References; exempt from ACL/ARR page limit; target 100–220 words):\n\
+             - Address data licensing/privacy, potential dual-use or misuse risks, demographic/language coverage biases, and annotator/compute transparency concretely (aligning with the ARR Responsible NLP Checklist)."
         }
         "conclusion" => {
             "Conclusion (target length: 160–260 words in 1–2 tight paragraphs):\n\
@@ -436,7 +460,12 @@ pub fn section_writing_blueprint(section_id: &str, venue_label: &str) -> String 
             "Write clear, direct, publication-grade LaTeX prose using \\paragraph{...} signposting, active agency ('we show/find/observe'), causal reasoning ('because/due to/arises from'), consistent notation, concrete sourced evidence, and calibrated scientific claims."
         }
     };
-    format!("Target venue: {venue}.\n{body}")
+    let acl_note = if crate::research::venue::venue_is_acl_family(venue) {
+        "\nACL/ARR discipline: two-column 11pt A4 layout (wrap wide equations in \\begin{aligned}); use \\citet{...} when authors are grammatical subjects and \\citep{...} for parenthetical citations; keep main body (Intro through Conclusion) strictly within the page limit; document hyperparameters, seeds, and hardware for ARR Reproducibility."
+    } else {
+        ""
+    };
+    format!("Target venue: {venue}.\n{body}{acl_note}")
 }
 
 /// Eight substantive CCF-A review criteria used in the critique stage.
@@ -636,5 +665,33 @@ mod tests {
         assert_eq!(audit["passed"], false);
         assert_eq!(audit["unreferenced_labels"], json!(["fig:overview"]));
         assert_eq!(audit["method_display_equations"], 0);
+    }
+
+    #[test]
+    fn lint_catches_expanded_ai_boilerplate_while_preserving_calibrated_hedging() {
+        let bad =
+            "This domain has garnered significant attention and poses a formidable challenge. \
+            Our meticulous analysis reveals an intricate interplay in the realm of NLP.";
+        let issues = lint_academic_prose("introduction", bad);
+        assert!(
+            issues
+                .iter()
+                .any(|s| s.contains("garnered significant attention")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|s| s.contains("formidable challenge")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|s| s.contains("intricate interplay")),
+            "{issues:?}"
+        );
+
+        let acl_bp = section_writing_blueprint("limitations", "ACL 2027");
+        assert!(
+            acl_bp.contains("\\section*{Limitations}") && acl_bp.contains("Conclusion"),
+            "ACL blueprint must encode mandatory unnumbered Limitations placement: {acl_bp}"
+        );
     }
 }

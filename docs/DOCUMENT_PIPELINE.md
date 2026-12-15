@@ -1,18 +1,27 @@
 # Document writing pipeline
 
-> **Status (2026-12-13): full pure-Rust CCF-A Paper Studio & weak-model-bulletproof
+> **Status (2026-12-15): ACL main-conference publication-grade pure-Rust Paper Studio,
+> 12-archetype pure-vector visual engine, quantitative PDF/PNG visual self-audit, and
 > autonomous document pipeline; historical Python paths below remain retired.**
 > The Python implementation was removed in the Rust cutover (2026-12-04). What runs live
 > in Rust today:
-> - **Interactive Modeless CCF-A Paper Studio** (`packages/tofu-core-rs/src/engine/tools/paper_studio.rs`,
+> - **Interactive Modeless ACL/CCF-A Paper Studio** (`packages/tofu-core-rs/src/engine/tools/paper_studio.rs`,
 >   registered in `surface.rs`, `registry.rs`, `mod.rs` with auto-disclosed `PAPER_WORKFLOW_GUIDE`):
 >   six pure-Rust workspace tools (`paper_frame`, `paper_figure`, `paper_table`, `paper_algorithm`,
->   `paper_compile`, `paper_audit`) enabling any model (including fast/lightweight thinking models)
->   to scaffold venue-matched CCF-A projects, generate all **12 pure-vector TikZ/pgfplots archetypes**
->   with standalone `pdflatex` + 200-DPI PNG auto-attached to vision, render zero-overhang `booktabs` +
->   shrink-only `adjustbox` ranked tables, emit balanced pseudocode & takeaway callouts, auto-sanitize
->   and compile locally with labeled multi-page PDF contact sheets (`pages_sheet.jpg`) auto-attached to
->   vision, and run the complete CCF-A submission readiness audit.
+>   `paper_compile`, `paper_audit`) enabling any model to scaffold authentic ACL/ARR/CCF-A projects
+>   (A4 11pt two-column 16.0cm x 24.7cm ACL geometry, float-hygiene preamble preventing orphan float pages,
+>   Conclusion before unnumbered exempt `\section*{Limitations}` and `\section*{Ethics Statement}` placed after
+>   `\FloatBarrier\label{tofu-pipeline-body-end}`, plus `venue::audit_venue_conformance`), generate all
+>   **12 pure-vector TikZ/pgfplots archetypes** with 4 WCAG-verified colorblind-safe palettes
+>   (`editorial`, `okabe_ito`, `nature`, `acl`), unified `\sffamily` typography, 2D collision-free
+>   annotations, scoped multipanel legends (`2..6` panels), and compact harmonized `composite` teasers
+>   with standalone `pdflatex` + `pdftotext -bbox-layout` text-overlap/font-floor geometry audit +
+>   PNG pixel edge-clipping audit + 200-DPI PNG auto-attached to vision; render slit-free `booktabs` +
+>   shrink-only `adjustbox` ranked tables (with optional ACL `caption_below`/`footnote` and `booktabs_table_quality_audit`);
+>   emit balanced pseudocode & clipped-accent takeaway callouts (optional standalone preview); auto-sanitize
+>   and compile locally with per-page visual geometry & whitespace/column-balance audits and labeled multi-page
+>   PDF contact sheets (`pages_sheet.jpg`) auto-attached to vision; and run the complete submission readiness audit
+>   with strict `.bib`-year-only numeric provenance (`extract_bib_years_corpus`, blocking `.bib` volume/pages leaks).
 > - **Field-mastery literature discovery & breakthrough ideation** in
 >   [RESEARCH_CYCLE.md](RESEARCH_CYCLE.md) (`research_discovery_search.rs`,
 >   `research_survey_map.rs`, `research_ideate.rs`, `tofu-paper::novelty_engine`,

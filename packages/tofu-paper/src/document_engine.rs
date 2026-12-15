@@ -640,10 +640,18 @@ pub fn promise_table_ablation_audit(
 // ── 3. TikZ/pgfplots Figure Quality Audit ────────────────────────────────
 
 /// Deterministic publication-quality audit over generated TikZ/pgfplots/composite `.tex`
-/// sources, calibrated against our empirical CCF-A LaTeX corpus standards (all 12 archetypes).
+/// sources, calibrated against our empirical CCF-A/ACL LaTeX corpus standards (all 12 archetypes).
 pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
+    static LEGEND_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    static TINY_SCALE_RE: OnceLock<Regex> = OnceLock::new();
+    let leg_name_re = LEGEND_NAME_RE
+        .get_or_init(|| Regex::new(r"legend\s+to\s+name\s*=\s*([A-Za-z0-9_:-]+)").unwrap());
+    let tiny_scale_re = TINY_SCALE_RE
+        .get_or_init(|| Regex::new(r"(?:scale\s*=|\\scalebox\{)\s*0\.[0-5]\d*").unwrap());
+
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut legend_name_owners: HashMap<String, Vec<String>> = HashMap::new();
 
     for (name, tex) in figures {
         let has_vector_env = tex.contains("\\begin{axis}")
@@ -658,13 +666,25 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
         }
         if tex.contains("\\tiny") {
             warnings.push(format!(
-                "figure {name:?}: uses \\tiny font which hurts readability in two-column CCF-A PDFs"
+                "figure {name:?}: uses \\tiny font which hurts readability in two-column CCF-A/ACL PDFs"
+            ));
+        }
+        if tiny_scale_re.is_match(tex) {
+            warnings.push(format!(
+                "figure {name:?}: aggressive scale<=0.59 shrinks embedded typography below publication legibility"
             ));
         }
         if tex.contains("\\resizebox{\\linewidth}{!}") {
             warnings.push(format!(
                 "figure {name:?}: uses \\resizebox{{\\linewidth}}{{!}} which scales up small figures; prefer shrink-only \\begin{{adjustbox}}{{max width=\\linewidth}}"
             ));
+        }
+        for cap in leg_name_re.captures_iter(tex) {
+            let leg_id = cap[1].to_string();
+            let owners = legend_name_owners.entry(leg_id).or_default();
+            if !owners.contains(name) {
+                owners.push(name.clone());
+            }
         }
         if tex.contains("\\begin{axis}") {
             let is_horizontal = tex.contains("xbar");
@@ -695,6 +715,11 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
                     ));
                 }
             }
+            if tex.contains("legend pos=") && !tex.contains("legend pos=outer") {
+                warnings.push(format!(
+                    "figure {name:?}: inside-plot `legend pos=` risks occluding curves or markers; prefer a borderless top legend outside the data area"
+                ));
+            }
             if tex.contains("nodes near coords")
                 && !tex.contains("enlarge y limits")
                 && !is_horizontal
@@ -705,7 +730,7 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
             }
             if !tex.contains("axis lines") && !tex.contains("axis x line") {
                 warnings.push(format!(
-                    "figure {name:?}: boxed 4-spine axis; CCF-A top papers prefer clean open spines (axis lines*=left)"
+                    "figure {name:?}: boxed 4-spine axis; CCF-A/ACL top papers prefer clean open spines (axis x line*=bottom, axis y line*=left)"
                 ));
             }
             if !tex.contains("definecolor") && !tex.contains("tofu") && !tex.contains("oiBlue") {
@@ -716,11 +741,443 @@ pub fn pgfplots_figure_quality_audit(figures: &[(String, String)]) -> Value {
         }
     }
 
+    for (leg_id, owners) in legend_name_owners {
+        if owners.len() > 1 {
+            errors.push(format!(
+                "duplicate legend to name={leg_id:?} shared across figures {owners:?} causes pgfplots legend clobbering"
+            ));
+        }
+    }
+
     json!({
         "passed": errors.is_empty(),
         "errors": errors,
         "warnings": warnings,
         "checked_figures": figures.len(),
+    })
+}
+
+/// Deterministic ACL/CCF-A publication quality audit over LaTeX tables.
+/// Checks: zero vertical rules (`|`), `booktabs` (`\toprule`/`\bottomrule`, no `\hline`),
+/// shrink-only `adjustbox` on wide tables (`>= 5` columns), `\label`, and caption terminal punctuation.
+pub fn booktabs_table_quality_audit(tables: &[(String, String)]) -> Value {
+    static TABULAR_SPEC_RE: OnceLock<Regex> = OnceLock::new();
+    static CAPTION_RE: OnceLock<Regex> = OnceLock::new();
+    let tab_re = TABULAR_SPEC_RE
+        .get_or_init(|| Regex::new(r"\\begin\{tabular\*?\}(?:\{[^}]*\})?\{([^}]*)\}").unwrap());
+    let cap_re = CAPTION_RE.get_or_init(|| Regex::new(r"\\caption\{([^{}]*)\}").unwrap());
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for (name, tex) in tables {
+        if !tex.contains("\\begin{tabular") {
+            continue;
+        }
+        let mut max_cols = 0usize;
+        for cap in tab_re.captures_iter(tex) {
+            let spec = &cap[1];
+            if spec.contains('|') {
+                errors.push(format!(
+                    "table {name:?}: tabular spec {spec:?} contains vertical rules (|); ACL/CCF-A publication tables require booktabs horizontal rules only"
+                ));
+            }
+            let cols = spec
+                .chars()
+                .filter(|c| matches!(c, 'l' | 'c' | 'r' | 'p' | 'm' | 'b' | 'X' | 'S'))
+                .count();
+            max_cols = max_cols.max(cols);
+        }
+        if tex.contains("\\hline") || !tex.contains("\\toprule") || !tex.contains("\\bottomrule") {
+            errors.push(format!(
+                "table {name:?}: missing booktabs rules (\\toprule/\\bottomrule) or uses raw \\hline"
+            ));
+        }
+        if max_cols >= 5
+            && !tex.contains("adjustbox")
+            && !tex.contains("\\resizebox")
+            && !tex.contains("tabularx")
+        {
+            warnings.push(format!(
+                "table {name:?}: {max_cols}-column tabular lacks shrink-only adjustbox{{max width=\\linewidth}} overflow protection"
+            ));
+        }
+        if tex.contains("\\resizebox{\\linewidth}{!}") {
+            warnings.push(format!(
+                "table {name:?}: uses \\resizebox{{\\linewidth}}{{!}} which scales up narrow tables; prefer \\begin{{adjustbox}}{{max width=\\linewidth}}"
+            ));
+        }
+        if !tex.contains("\\label{") {
+            warnings.push(format!("table {name:?}: missing \\label{{tab:...}}"));
+        }
+        if let Some(cap) = cap_re.captures(tex) {
+            let ctxt = cap[1].trim();
+            if !ctxt.is_empty() && !ctxt.ends_with(['.', '?', '!']) {
+                warnings.push(format!(
+                    "table {name:?}: caption should end with terminal punctuation"
+                ));
+            }
+        }
+    }
+
+    json!({
+        "passed": errors.is_empty(),
+        "errors": errors,
+        "warnings": warnings,
+        "checked_tables": tables.len(),
+    })
+}
+
+// ── 3b. Quantitative PDF Visual Geometry Auditor (`pdftotext -bbox-layout`) ─
+
+/// Word bounding box parsed from `pdftotext -bbox-layout` XML (in PDF points, 72 pt = 1 in).
+#[derive(Debug, Clone)]
+pub struct PdfWordBox {
+    pub text: String,
+    pub x_min: f64,
+    pub y_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+    pub line_id: usize,
+}
+
+impl PdfWordBox {
+    pub fn width(&self) -> f64 {
+        (self.x_max - self.x_min).max(0.0)
+    }
+
+    pub fn height(&self) -> f64 {
+        (self.y_max - self.y_min).max(0.0)
+    }
+}
+
+/// Parsed page geometry from `pdftotext -bbox-layout`.
+#[derive(Debug, Clone)]
+pub struct PdfPageBoxes {
+    pub page: usize,
+    pub width_pt: f64,
+    pub height_pt: f64,
+    pub words: Vec<PdfWordBox>,
+}
+
+/// Audit target geometry mode (exact TeX/venue physical dimensions; zero magic knobs).
+#[derive(Debug, Clone, Copy)]
+pub enum PdfVisualMode {
+    /// Standalone cropped vector figure PDF that will be inserted via `adjustbox{max width=\linewidth}`.
+    StandaloneFigure { target_width_cm: f64 },
+    /// Full compiled manuscript PDF with known venue page margins and column layout.
+    ManuscriptPage {
+        two_column: bool,
+        margin_left_pt: f64,
+        margin_right_pt: f64,
+        is_acl_review: bool,
+    },
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+/// Parse Poppler's `pdftotext -bbox-layout` XHTML/XML output into per-page word boxes.
+pub fn parse_pdftotext_bbox_xml(xml: &str) -> Vec<PdfPageBoxes> {
+    static PAGE_RE: OnceLock<Regex> = OnceLock::new();
+    static WORD_RE: OnceLock<Regex> = OnceLock::new();
+    let page_re = PAGE_RE
+        .get_or_init(|| Regex::new(r#"<page\s+width="([0-9.]+)"\s+height="([0-9.]+)">"#).unwrap());
+    let word_re = WORD_RE.get_or_init(|| {
+        Regex::new(r#"<word\s+xMin="([0-9.eE+-]+)"\s+yMin="([0-9.eE+-]+)"\s+xMax="([0-9.eE+-]+)"\s+yMax="([0-9.eE+-]+)">([^<]*)</word>"#).unwrap()
+    });
+
+    let mut pages = Vec::new();
+    let mut current: Option<PdfPageBoxes> = None;
+    let mut line_id = 0usize;
+
+    for raw_line in xml.lines() {
+        let line = raw_line.trim();
+        if let Some(cap) = page_re.captures(line) {
+            if let Some(prev) = current.take() {
+                pages.push(prev);
+            }
+            let width_pt = cap[1].parse::<f64>().unwrap_or(0.0);
+            let height_pt = cap[2].parse::<f64>().unwrap_or(0.0);
+            current = Some(PdfPageBoxes {
+                page: pages.len() + 1,
+                width_pt,
+                height_pt,
+                words: Vec::new(),
+            });
+            continue;
+        }
+        if line.contains("<line ") || line == "<line>" {
+            line_id += 1;
+        }
+        if line.contains("</page>") {
+            if let Some(prev) = current.take() {
+                pages.push(prev);
+            }
+            continue;
+        }
+        if let Some(page) = current.as_mut() {
+            for cap in word_re.captures_iter(line) {
+                let text = xml_unescape(cap[5].trim());
+                if text.is_empty() {
+                    continue;
+                }
+                let x_min = cap[1].parse::<f64>().unwrap_or(0.0);
+                let y_min = cap[2].parse::<f64>().unwrap_or(0.0);
+                let x_max = cap[3].parse::<f64>().unwrap_or(0.0);
+                let y_max = cap[4].parse::<f64>().unwrap_or(0.0);
+                page.words.push(PdfWordBox {
+                    text,
+                    x_min,
+                    y_min,
+                    x_max,
+                    y_max,
+                    line_id,
+                });
+            }
+        }
+    }
+    if let Some(prev) = current.take() {
+        pages.push(prev);
+    }
+    pages
+}
+
+fn looks_like_math_script(small: &PdfWordBox, big: &PdfWordBox) -> bool {
+    let small_chars = small.text.chars().count();
+    if small_chars > 3 {
+        return false;
+    }
+    let h_ratio = small.height() / big.height().max(1e-6);
+    if h_ratio > 0.78 {
+        return false;
+    }
+    // Superscript sits near the top edge of `big`; subscript sits near the bottom edge.
+    let small_cy = 0.5 * (small.y_min + small.y_max);
+    let big_span = big.height().max(1e-6);
+    let rel_y = (small_cy - big.y_min) / big_span;
+    rel_y < 0.35 || rel_y > 0.65
+}
+
+/// Deterministic quantitative visual geometry audit over Poppler `pdftotext -bbox-layout` XML.
+/// Detects exact colliding word bounding boxes, sub-`\tiny` rendered typography (`< 4.5pt`
+/// effective height after `adjustbox` scaling), margin intrusions, severe figure downscaling,
+/// and sparse/unbalanced pages.
+pub fn audit_pdf_visual_geometry(xml: &str, mode: PdfVisualMode) -> Value {
+    const PT_PER_CM: f64 = 28.3465;
+    // TeX 10pt/11pt `\tiny` is 5pt/6pt; anything below 4.5pt is strictly sub-`\tiny` and illegible.
+    const MIN_LEGIBLE_FONT_PT: f64 = 4.5;
+
+    let pages = parse_pdftotext_bbox_xml(xml);
+    let mut text_overlaps: Vec<Value> = Vec::new();
+    let mut tiny_font_words: Vec<Value> = Vec::new();
+    let mut margin_overflows: Vec<Value> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut page_metrics: Vec<Value> = Vec::new();
+
+    let total_pages = pages.len();
+    for pg in &pages {
+        let effective_scale = match mode {
+            PdfVisualMode::StandaloneFigure { target_width_cm } => {
+                let w_cm = pg.width_pt / PT_PER_CM;
+                if w_cm > 0.1 {
+                    (target_width_cm / w_cm).min(1.0)
+                } else {
+                    1.0
+                }
+            }
+            PdfVisualMode::ManuscriptPage { .. } => 1.0,
+        };
+
+        if let PdfVisualMode::StandaloneFigure { target_width_cm } = mode {
+            let w_cm = pg.width_pt / PT_PER_CM;
+            let h_cm = pg.height_pt / PT_PER_CM;
+            if effective_scale < 0.65 {
+                warnings.push(format!(
+                    "figure natural width {w_cm:.2}cm exceeds target {target_width_cm:.2}cm (adjustbox shrink factor {effective_scale:.2}x risks mismatched tiny typography)"
+                ));
+            }
+            if h_cm > 0.1 && w_cm / h_cm > 5.0 {
+                warnings.push(format!(
+                    "figure aspect ratio {w_cm:.2}cm x {h_cm:.2}cm is unusually flat ({:.1}:1)",
+                    w_cm / h_cm
+                ));
+            }
+        }
+
+        // 1. Pairwise word bounding-box overlap detection.
+        let n = pg.words.len();
+        let mut page_overlaps = 0usize;
+        for i in 0..n {
+            let a = &pg.words[i];
+            if a.width() < 0.5 || a.height() < 0.5 {
+                continue;
+            }
+            for b in pg.words.iter().skip(i + 1) {
+                if b.width() < 0.5 || b.height() < 0.5 {
+                    continue;
+                }
+                let ix = (a.x_max.min(b.x_max) - a.x_min.max(b.x_min)).max(0.0);
+                if ix <= 1.2 {
+                    continue;
+                }
+                let iy = (a.y_max.min(b.y_max) - a.y_min.max(b.y_min)).max(0.0);
+                if iy <= 1.2 {
+                    continue;
+                }
+                // Filter genuine inline math sub/superscripts and adjacent kerning on the same line.
+                if a.line_id == b.line_id {
+                    let min_w = a.width().min(b.width());
+                    let min_h = a.height().min(b.height());
+                    if ix < 0.40 * min_w || iy < 0.40 * min_h {
+                        continue;
+                    }
+                }
+                if looks_like_math_script(a, b) || looks_like_math_script(b, a) {
+                    continue;
+                }
+                let area_min = (a.width() * a.height())
+                    .min(b.width() * b.height())
+                    .max(1e-6);
+                let ratio = (ix * iy) / area_min;
+                if ratio >= 0.12 {
+                    page_overlaps += 1;
+                    if text_overlaps.len() < 24 {
+                        text_overlaps.push(json!({
+                            "page": pg.page,
+                            "word_a": a.text,
+                            "word_b": b.text,
+                            "overlap_ratio": (ratio * 100.0).round() / 100.0,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // 2. Rendered font-size floor + margin intrusion + vertical fill / column balance.
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut left_words = 0usize;
+        let mut right_words = 0usize;
+
+        for w in &pg.words {
+            min_y = min_y.min(w.y_min);
+            max_y = max_y.max(w.y_max);
+            let eff_h = w.height() * effective_scale;
+            if w.text.chars().count() >= 3
+                && w.text.chars().any(|c| c.is_ascii_alphabetic())
+                && eff_h > 0.2
+                && eff_h < MIN_LEGIBLE_FONT_PT
+                && tiny_font_words.len() < 16
+            {
+                tiny_font_words.push(json!({
+                    "page": pg.page,
+                    "word": w.text,
+                    "effective_height_pt": (eff_h * 100.0).round() / 100.0,
+                }));
+            }
+
+            if let PdfVisualMode::ManuscriptPage {
+                two_column,
+                margin_left_pt,
+                margin_right_pt,
+                is_acl_review,
+            } = mode
+            {
+                let in_header_footer = pg.height_pt > 100.0
+                    && (w.y_max < pg.height_pt * 0.06 || w.y_min > pg.height_pt * 0.94);
+                if !in_header_footer {
+                    if two_column {
+                        let mid = pg.width_pt * 0.5;
+                        let cx = 0.5 * (w.x_min + w.x_max);
+                        if cx < mid {
+                            left_words += 1;
+                        } else {
+                            right_words += 1;
+                        }
+                    }
+                    let is_review_lineno = is_acl_review
+                        && w.x_max <= margin_left_pt + 2.0
+                        && w.text.chars().all(|c| c.is_ascii_digit());
+                    if !is_review_lineno {
+                        if w.x_max > pg.width_pt - margin_right_pt + 4.0 {
+                            if margin_overflows.len() < 16 {
+                                margin_overflows.push(json!({
+                                    "page": pg.page,
+                                    "side": "right",
+                                    "word": w.text,
+                                    "overflow_pt": ((w.x_max - (pg.width_pt - margin_right_pt)) * 10.0).round() / 10.0,
+                                }));
+                            }
+                        } else if w.x_min < margin_left_pt - 4.0 && margin_overflows.len() < 16 {
+                            margin_overflows.push(json!({
+                                "page": pg.page,
+                                "side": "left",
+                                "word": w.text,
+                                "overflow_pt": ((margin_left_pt - w.x_min) * 10.0).round() / 10.0,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let vertical_fill = if pg.height_pt > 1.0 && min_y.is_finite() && max_y >= min_y {
+            ((max_y - min_y) / pg.height_pt).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let PdfVisualMode::ManuscriptPage { two_column, .. } = mode {
+            if pg.page < total_pages && pg.words.len() < 20 && vertical_fill < 0.35 {
+                warnings.push(format!(
+                    "page {} appears sparsely populated ({} words, {:.0}% height) — check for orphan float pages",
+                    pg.page,
+                    pg.words.len(),
+                    vertical_fill * 100.0
+                ));
+            }
+            page_metrics.push(json!({
+                "page": pg.page,
+                "width_pt": (pg.width_pt * 10.0).round() / 10.0,
+                "height_pt": (pg.height_pt * 10.0).round() / 10.0,
+                "word_count": pg.words.len(),
+                "vertical_fill": (vertical_fill * 1000.0).round() / 1000.0,
+                "overlaps": page_overlaps,
+                "two_column": two_column,
+                "left_col_words": left_words,
+                "right_col_words": right_words,
+            }));
+        } else {
+            page_metrics.push(json!({
+                "page": pg.page,
+                "width_cm": ((pg.width_pt / PT_PER_CM) * 100.0).round() / 100.0,
+                "height_cm": ((pg.height_pt / PT_PER_CM) * 100.0).round() / 100.0,
+                "effective_scale": (effective_scale * 1000.0).round() / 1000.0,
+                "word_count": pg.words.len(),
+                "overlaps": page_overlaps,
+            }));
+        }
+    }
+
+    let total_text_overlaps = text_overlaps.len();
+    let passed =
+        total_text_overlaps == 0 && margin_overflows.is_empty() && tiny_font_words.is_empty();
+
+    json!({
+        "passed": passed,
+        "pages_checked": total_pages,
+        "total_text_overlaps": total_text_overlaps,
+        "text_overlaps": text_overlaps,
+        "tiny_font_words": tiny_font_words,
+        "margin_overflows": margin_overflows,
+        "warnings": warnings,
+        "pages": page_metrics,
     })
 }
 
@@ -1016,5 +1473,100 @@ Ours & Stable & 91.2 \\
         assert_eq!(stalled["strictly_improved"], false);
         assert_eq!(stalled["accepted"], false);
         assert_eq!(stalled["round"], 2);
+    }
+
+    #[test]
+    fn pdf_visual_geometry_audit_detects_text_overlaps_tiny_fonts_and_margin_overflow() {
+        // Synthetic pdftotext -bbox-layout XML containing two colliding words ("75" and "QA")
+        // plus a tiny over-shrunk word (height 3.8pt) and a right-margin overflow word!
+        let xml = r#"<!DOCTYPE html><html><body><doc>
+  <page width="595.28" height="841.89">
+    <flow>
+      <block xMin="100.0" yMin="100.0" xMax="140.0" yMax="110.0">
+        <line xMin="100.0" yMin="100.0" xMax="140.0" yMax="110.0">
+          <word xMin="100.0" yMin="100.0" xMax="125.0" yMax="110.0">SpecFold</word>
+        </line>
+      </block>
+      <block xMin="110.0" yMin="102.0" xMax="135.0" yMax="112.0">
+        <line xMin="110.0" yMin="102.0" xMax="135.0" yMax="112.0">
+          <word xMin="110.0" yMin="102.0" xMax="135.0" yMax="112.0">64K</word>
+        </line>
+      </block>
+      <block xMin="120.0" yMin="200.0" xMax="150.0" yMax="203.8">
+        <line xMin="120.0" yMin="200.0" xMax="150.0" yMax="203.8">
+          <word xMin="120.0" yMin="200.0" xMax="150.0" yMax="203.8">tinyLabel</word>
+        </line>
+      </block>
+      <block xMin="540.0" yMin="300.0" xMax="585.0" yMax="310.0">
+        <line xMin="540.0" yMin="300.0" xMax="585.0" yMax="310.0">
+          <word xMin="540.0" yMin="300.0" xMax="585.0" yMax="310.0">OverflowCell</word>
+        </line>
+      </block>
+    </flow>
+  </page>
+</doc></body></html>"#;
+        let report = audit_pdf_visual_geometry(
+            xml,
+            PdfVisualMode::ManuscriptPage {
+                two_column: true,
+                margin_left_pt: 65.0,
+                margin_right_pt: 65.0,
+                is_acl_review: false,
+            },
+        );
+        assert_eq!(report["passed"], false, "{report}");
+        assert!(
+            report["total_text_overlaps"].as_u64().unwrap_or(0) >= 1,
+            "must detect colliding SpecFold/64K boxes: {report}"
+        );
+        assert!(
+            report["margin_overflows"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "must detect OverflowCell in right margin: {report}"
+        );
+        assert!(
+            report["tiny_font_words"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "must detect tiny 3.8pt rendered word: {report}"
+        );
+    }
+
+    #[test]
+    fn booktabs_table_and_figure_audits_flag_vertical_rules_inside_legends_and_dup_legend_names() {
+        let bad_tab = r"\begin{table}[t]
+\begin{tabular}{|l|c|c|c|c|c|}
+\hline
+A & B & C & D & E & F \\
+\hline
+\end{tabular}
+\caption{Missing period}
+\end{table}";
+        let tab_audit = booktabs_table_quality_audit(&[("tab_bad.tex".into(), bad_tab.into())]);
+        assert_eq!(tab_audit["passed"], false, "{tab_audit}");
+        let tab_all = format!("{tab_audit}");
+        assert!(
+            tab_all.contains("vertical")
+                && tab_all.contains("booktabs")
+                && tab_all.contains("adjustbox"),
+            "{tab_audit}"
+        );
+
+        let fig_a = "\\begin{tikzpicture}\n\\begin{axis}[xlabel={X}, ylabel={Y}, axis x line*=bottom, legend pos=north east, legend to name=sharedLeg]\n\\addplot[tofuPrimary] coordinates {(0,1)};\n\\end{axis}\n\\end{tikzpicture}";
+        let fig_b = "\\begin{tikzpicture}\n\\begin{axis}[xlabel={X}, ylabel={Y}, axis x line*=bottom, legend to name=sharedLeg]\n\\addplot[tofuPrimary] coordinates {(0,1)};\n\\end{axis}\n\\end{tikzpicture}";
+        let fig_audit = pgfplots_figure_quality_audit(&[
+            ("fig_a.tex".into(), fig_a.into()),
+            ("fig_b.tex".into(), fig_b.into()),
+        ]);
+        let fig_str = format!("{fig_audit}");
+        assert!(
+            fig_str.contains("legend pos") || fig_str.contains("occlud"),
+            "{fig_audit}"
+        );
+        assert!(
+            fig_str.contains("duplicate") && fig_str.contains("sharedLeg"),
+            "{fig_audit}"
+        );
     }
 }

@@ -560,7 +560,9 @@ pub async fn tunnel_http_connect(
 
 /// Discover a live local Mihomo/Clash controller (checking `mihomo_healer`
 /// defaults plus loopback `127.0.0.1:19090` used on this host) and run
-/// `heal_origin` synchronously.
+/// read-only-selector `tofu-egress` healing synchronously (never mutating
+/// host-wide Mihomo `Selector` groups or reloading Mihomo when `tofu-egress`
+/// is already listening).
 fn heal_origin_blocking(http_url: &str) -> HealOutcome {
     let origin = origin_key(http_url);
     {
@@ -590,7 +592,7 @@ fn heal_origin_blocking(http_url: &str) -> HealOutcome {
         };
     };
     let client = LoopbackControllerClient::new(endpoint);
-    let outcome = mihomo_healer::heal_origin(&client, http_url, |_| true);
+    let outcome = mihomo_healer::heal_origin_readonly_selector(&client, http_url);
     if let HealOutcome::EgressBypassInjected {
         ref listener_url, ..
     } = outcome

@@ -24,8 +24,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const DELAY_TEST_TIMEOUT_MS: u64 = 2500;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ROTATION_CANDIDATES: usize = 6;
-const DEFAULT_EGRESS_PORT: u64 = 17895;
+const DEFAULT_EGRESS_PORT: u16 = 17895;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectorMutationPolicy {
+    /// Automatic background healing default: NEVER mutate host-wide Mihomo
+    /// `Selector` groups (`PUT /proxies/{group}`). Only idempotently ensure
+    /// ToFu's scoped loopback `tofu-egress` listener for misrouted `DIRECT`
+    /// rules without disturbing other applications on the host.
+    ReadOnlySelector,
+    /// Explicit controller-bound rotation (probes current node first, excludes
+    /// download-only/free/info nodes, verifies via caller predicate, rolls back
+    /// on failure).
+    AllowSelectorRotation,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerEndpoint {
@@ -34,6 +46,7 @@ pub struct ControllerEndpoint {
     pub port: u16,
     pub secret: Option<String>,
     pub config_path: Option<String>,
+    pub egress_port: u16,
 }
 
 impl ControllerEndpoint {
@@ -58,12 +71,18 @@ impl ControllerEndpoint {
             port,
             secret: secret.filter(|s| !s.trim().is_empty()),
             config_path: None,
+            egress_port: DEFAULT_EGRESS_PORT,
         })
     }
 
     pub fn with_config_path(mut self, path: impl Into<String>) -> Self {
         let path = path.into();
         self.config_path = (!path.trim().is_empty()).then_some(path);
+        self
+    }
+
+    pub fn with_egress_port(mut self, port: u16) -> Self {
+        self.egress_port = port;
         self
     }
 }
@@ -785,11 +804,64 @@ enum ReloadPayload {
     Json { config: Value, listener_url: String },
 }
 
+fn build_egress_listener_url(
+    endpoint: &ControllerEndpoint,
+    runtime_cfg: &Value,
+    group: &str,
+) -> String {
+    let mut auth = endpoint
+        .config_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|raw| parse_authentication_from_yaml_text(&raw))
+        .unwrap_or_default();
+    if auth.is_empty() {
+        if let Some(arr) = runtime_cfg.get("authentication").and_then(Value::as_array) {
+            auth = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    let egress_port = u64::from(endpoint.egress_port);
+    let fallback = format!("http://127.0.0.1:{egress_port}");
+    proxy_control::egress_transform_config(&json!({
+        "config": { "authentication": auth },
+        "group": group,
+        "listener_name": "tofu-egress",
+        "listen_address": "127.0.0.1",
+        "listener_port": egress_port,
+        "default_listener_url": fallback,
+    }))
+    .ok()
+    .and_then(|v| v["listener_url"].as_str().map(str::to_owned))
+    .unwrap_or(fallback)
+}
+
+fn is_egress_listener_active(egress_port: u16, runtime_cfg: &Value) -> bool {
+    if let Some(listeners) = runtime_cfg.get("listeners").and_then(Value::as_array) {
+        if listeners.iter().any(|entry| {
+            entry.get("name").and_then(Value::as_str) == Some("tofu-egress")
+                && entry.get("port").and_then(Value::as_u64) == Some(u64::from(egress_port))
+        }) {
+            return true;
+        }
+    }
+    if egress_port == 0 {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], egress_port));
+    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok()
+}
+
 fn build_egress_reload_payload(
     endpoint: &ControllerEndpoint,
     runtime_cfg: &Value,
     group: &str,
 ) -> Result<ReloadPayload, String> {
+    let egress_port = u64::from(endpoint.egress_port);
+    let default_url = format!("http://127.0.0.1:{egress_port}");
     if let Some(ref config_path) = endpoint.config_path {
         let raw_yaml = std::fs::read_to_string(config_path)
             .map_err(|e| format!("failed reading mihomo config {config_path}: {e}"))?;
@@ -808,17 +880,18 @@ fn build_egress_reload_payload(
             "group": group,
             "listener_name": "tofu-egress",
             "listen_address": "127.0.0.1",
-            "listener_port": DEFAULT_EGRESS_PORT,
+            "listener_port": egress_port,
+            "default_listener_url": default_url,
         }))?;
         let listener_url = url_meta["listener_url"]
             .as_str()
-            .unwrap_or("http://127.0.0.1:17895")
+            .unwrap_or(&default_url)
             .to_owned();
         let yaml = inject_listener_into_yaml_text(
             &raw_yaml,
             "tofu-egress",
             "127.0.0.1",
-            DEFAULT_EGRESS_PORT,
+            egress_port,
             group,
         );
         return Ok(ReloadPayload::Yaml { yaml, listener_url });
@@ -829,11 +902,12 @@ fn build_egress_reload_payload(
             "group": group,
             "listener_name": "tofu-egress",
             "listen_address": "127.0.0.1",
-            "listener_port": DEFAULT_EGRESS_PORT,
+            "listener_port": egress_port,
+            "default_listener_url": default_url,
         }))?;
         let listener_url = transformed["listener_url"]
             .as_str()
-            .unwrap_or("http://127.0.0.1:17895")
+            .unwrap_or(&default_url)
             .to_owned();
         return Ok(ReloadPayload::Json {
             config: transformed["updated_config"].clone(),
@@ -843,16 +917,48 @@ fn build_egress_reload_payload(
     Err("mihomo config_path unavailable; refusing partial runtime config reload".to_owned())
 }
 
+/// Safe background auto-healer that NEVER mutates host-wide Mihomo `Selector`
+/// groups (`PUT /proxies/{group}`). It only idempotently ensures ToFu's scoped
+/// loopback `tofu-egress` listener for misrouted `DIRECT` rules, reusing an
+/// already-listening `tofu-egress` without reloading Mihomo.
+pub fn heal_origin_readonly_selector(
+    client: &LoopbackControllerClient,
+    target_url: &str,
+) -> HealOutcome {
+    heal_origin_inner(
+        client,
+        target_url,
+        false,
+        SelectorMutationPolicy::ReadOnlySelector,
+        |_| true,
+    )
+}
+
 /// Self-heal a failing external origin using a loopback Mihomo/Clash/sing-box
-/// controller:
-/// 1. If the target matches a `Selector` group with a dead/blackholed active
-///    node, measure leaf delays, switch to the fastest alive node, verify via
-///    `verify_target`, and roll back cleanly if verification fails.
+/// controller with explicit policy control.
+pub fn heal_origin_with_policy<F>(
+    client: &LoopbackControllerClient,
+    target_url: &str,
+    policy: SelectorMutationPolicy,
+    verify_target: F,
+) -> HealOutcome
+where
+    F: FnMut(&str) -> bool,
+{
+    heal_origin_inner(client, target_url, false, policy, verify_target)
+}
+
+/// Explicit controller-bound self-heal for a failing external origin:
+/// 1. If the target matches a `Selector` group, probes the current active node
+///    first (never moving a healthy node), filters out download-only/free/info
+///    nodes, concurrently measures candidate delays, switches to the fastest
+///    alive node, verifies via `verify_target`, and rolls back cleanly on
+///    verification failure.
 /// 2. If the target matches a misrouted `DIRECT` rule (either directly or
-///    transitively through a selector such as `🇨🇳 国内网站 -> DIRECT`), inject an
-///    in-memory `tofu-egress` loopback mixed listener from the full YAML config
-///    pointing at the healthiest non-DIRECT proxy group (zero disk mutation!)
-///    and restore every `Selector` selection and runtime mode.
+///    transitively through a selector such as `🇨🇳 国内网站 -> DIRECT`), reuses an
+///    already-listening `tofu-egress` loopback mixed listener or injects it once
+///    in memory from the full YAML config (zero disk mutation) and restores
+///    every `Selector` selection and runtime mode.
 pub fn heal_origin<F>(
     client: &LoopbackControllerClient,
     target_url: &str,
@@ -861,14 +967,20 @@ pub fn heal_origin<F>(
 where
     F: FnMut(&str) -> bool,
 {
-    heal_origin_inner(client, target_url, false, verify_target)
+    heal_origin_inner(
+        client,
+        target_url,
+        false,
+        SelectorMutationPolicy::AllowSelectorRotation,
+        verify_target,
+    )
 }
 
-/// Rotate away from a geo-blocked proxy node (e.g. Google Gemini API returning
-/// `400 FAILED_PRECONDITION: User location is not supported for the API use.`
-/// or OpenAI returning `403 unsupported_country_region_territory` from a Hong
-/// Kong exit node), filtering out commonly geo-blocked region labels before
-/// ranking candidates by delay.
+/// Explicit controller-bound rotation away from a geo-blocked proxy node (e.g.
+/// Google Gemini API returning `400 FAILED_PRECONDITION: User location is not
+/// supported for the API use.` or OpenAI returning `403
+/// unsupported_country_region_territory` from a Hong Kong exit node), excluding
+/// geo-blocked regions and special-purpose/download/free/info nodes.
 pub fn heal_geo_blocked_origin<F>(
     client: &LoopbackControllerClient,
     target_url: &str,
@@ -877,7 +989,39 @@ pub fn heal_geo_blocked_origin<F>(
 where
     F: FnMut(&str) -> bool,
 {
-    heal_origin_inner(client, target_url, true, verify_target)
+    heal_origin_inner(
+        client,
+        target_url,
+        true,
+        SelectorMutationPolicy::AllowSelectorRotation,
+        verify_target,
+    )
+}
+
+fn is_unsuitable_rotation_node_label(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.contains("下载专用")
+        || name.contains("下载")
+        || name.contains("免费")
+        || name.contains("剩余流量")
+        || name.contains("套餐到期")
+        || name.contains("距离下次重置")
+        || name.contains("到期")
+        || name.contains("官网")
+        || name.contains("网址")
+        || name.contains("群组")
+        || name.contains("公告")
+        || name.contains("重置")
+        || name.contains("倍率")
+        || lower.contains("download")
+        || lower.contains("x0.01")
+        || lower.contains("0.01x")
+        || lower.contains("x0.1")
+        || lower.contains("0.1x")
+        || lower.contains("traffic")
+        || lower.contains("expire")
+        || lower.contains("notice")
+        || lower.contains("subscription")
 }
 
 fn is_commonly_geo_blocked_node_label(name: &str) -> bool {
@@ -910,6 +1054,7 @@ fn heal_origin_inner<F>(
     client: &LoopbackControllerClient,
     target_url: &str,
     avoid_geo_blocked_regions: bool,
+    policy: SelectorMutationPolicy,
     mut verify_target: F,
 ) -> HealOutcome
 where
@@ -991,8 +1136,9 @@ where
         || resolves_to_direct_or_reject(&proxies, &matched_proxy);
 
     // Case A: Misrouted DIRECT/REJECT rule (directly or via a selector chain
-    // such as `🇨🇳 国内网站 -> DIRECT`) -> inject an in-memory `tofu-egress`
-    // listener from the full YAML config without touching config.yaml on disk.
+    // such as `🇨🇳 国内网站 -> DIRECT`) -> reuse an already-listening `tofu-egress`
+    // loopback listener without reloading Mihomo, or inject it once in memory
+    // from the full YAML config without touching config.yaml on disk.
     if routed_direct {
         let Some(group) = select_best_egress_group(client, &proxies, &fallback_group, target_url)
         else {
@@ -1008,6 +1154,13 @@ where
                 };
             }
         };
+        if is_egress_listener_active(client.endpoint().egress_port, &runtime_cfg) {
+            let listener_url = build_egress_listener_url(client.endpoint(), &runtime_cfg, &group);
+            return HealOutcome::EgressBypassInjected {
+                group,
+                listener_url,
+            };
+        }
         let reload_payload =
             match build_egress_reload_payload(client.endpoint(), &runtime_cfg, &group) {
                 Ok(p) => p,
@@ -1057,9 +1210,19 @@ where
         };
     }
 
-    // Case B: Active proxy group is a Selector -> rotate dead leaf with
-    // verification and automatic rollback. If the matched Selector delegates to
-    // a nested Selector that owns the leaf nodes, follow the chain to it.
+    // Case B: Active proxy group is a Selector. Background hooks default to
+    // `ReadOnlySelector` so Tofu never mutates the user's host-wide proxy
+    // choice behind their back (per docs/NETWORK.md).
+    if policy == SelectorMutationPolicy::ReadOnlySelector {
+        return HealOutcome::NoAction {
+            reason: format!(
+                "selector '{matched_proxy}' rotation disabled under read-only selector policy"
+            ),
+        };
+    }
+
+    // Explicit Selector rotation: follow nested Selectors to the group that
+    // owns the leaf nodes.
     let mut target_group = matched_proxy.clone();
     let chain = resolve_proxy_chain(&proxies, &matched_proxy);
     for candidate_group in &chain {
@@ -1110,6 +1273,20 @@ where
     }
 
     let previous = group_info["now"].as_str().unwrap_or("").to_owned();
+    // Per docs/NETWORK.md: probe the current selection first on dead-node
+    // failover so a healthy node is never moved away on a transient error.
+    if !avoid_geo_blocked_regions && !previous.is_empty() {
+        if let Some(current_delay) =
+            client.probe_proxy_delay(&previous, target_url, DELAY_TEST_TIMEOUT_MS)
+        {
+            return HealOutcome::NoAction {
+                reason: format!(
+                    "current node '{previous}' in selector '{target_group}' is healthy ({current_delay}ms)"
+                ),
+            };
+        }
+    }
+
     let candidates_val = proxy_control::dispatch(
         "http_transport.filter_leaf_candidates",
         &json!({
@@ -1131,6 +1308,7 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    leaf_names.retain(|name| !is_unsuitable_rotation_node_label(name));
     if avoid_geo_blocked_regions {
         leaf_names.retain(|name| !is_commonly_geo_blocked_node_label(name));
     }
@@ -1140,19 +1318,28 @@ where
         };
     }
 
-    // Measure delay for candidates and rank alive nodes fastest-first.
-    let mut measured: Vec<(String, u64)> = leaf_names
-        .drain(..)
-        .take(MAX_ROTATION_CANDIDATES * 2)
-        .filter_map(|name| {
-            let delay = client.probe_proxy_delay(&name, target_url, DELAY_TEST_TIMEOUT_MS)?;
-            Some((name, delay))
-        })
-        .collect();
+    // Measure delay concurrently for ALL eligible candidates (no arbitrary
+    // prefix truncation cap) and rank alive nodes fastest-first.
+    let mut measured: Vec<(String, u64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = leaf_names
+            .into_iter()
+            .map(|name| {
+                scope.spawn(move || {
+                    let delay =
+                        client.probe_proxy_delay(&name, target_url, DELAY_TEST_TIMEOUT_MS)?;
+                    Some((name, delay))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
     measured.sort_by_key(|(_, delay)| *delay);
 
     let mut tried = 0usize;
-    for (candidate, delay_ms) in measured.into_iter().take(MAX_ROTATION_CANDIDATES) {
+    for (candidate, delay_ms) in measured {
         tried += 1;
         if client.select_proxy(&target_group, &candidate).is_err() {
             continue;
@@ -1175,23 +1362,22 @@ where
                     // this controller's authenticated `tofu-egress` listener URL so
                     // the caller immediately routes through the newly rotated node.
                     if mixed_port == 0 && http_port == 0 && socks_port == 0 {
+                        if is_egress_listener_active(client.endpoint().egress_port, &runtime_cfg) {
+                            let existing_listener_url = build_egress_listener_url(
+                                client.endpoint(),
+                                &runtime_cfg,
+                                &target_group,
+                            );
+                            return HealOutcome::EgressBypassInjected {
+                                group: target_group,
+                                listener_url: existing_listener_url,
+                            };
+                        }
                         if let Ok(reload_payload) = build_egress_reload_payload(
                             client.endpoint(),
                             &runtime_cfg,
                             &target_group,
                         ) {
-                            let egress_addr =
-                                SocketAddr::from(([127, 0, 0, 1], DEFAULT_EGRESS_PORT as u16));
-                            let existing_listener_url = match &reload_payload {
-                                ReloadPayload::Yaml { listener_url, .. }
-                                | ReloadPayload::Json { listener_url, .. } => listener_url.clone(),
-                            };
-                            if TcpStream::connect_timeout(&egress_addr, CONNECT_TIMEOUT).is_ok() {
-                                return HealOutcome::EgressBypassInjected {
-                                    group: target_group,
-                                    listener_url: existing_listener_url,
-                                };
-                            }
                             let restore_plan = proxy_control::dispatch(
                                 "http_transport.egress_extract_runtime_restore",
                                 &json!({ "proxies": proxies, "runtime": runtime_cfg }),
@@ -1312,7 +1498,7 @@ fn select_best_egress_group(
     // Probe candidate groups via controller delay check so we prefer a verified
     // working proxy group (falling back to priority order if the controller does
     // not support delay probing for groups).
-    for candidate in candidates.iter().take(MAX_ROTATION_CANDIDATES) {
+    for candidate in &candidates {
         if client
             .probe_proxy_delay(candidate, target_url, DELAY_TEST_TIMEOUT_MS)
             .is_some()
@@ -1325,6 +1511,10 @@ fn select_best_egress_group(
 
 /// Best-effort synchronous auto-heal helper suitable for registering as
 /// `OutboundRouteService::set_exhaustion_hook`.
+///
+/// Strictly enforces `SelectorMutationPolicy::ReadOnlySelector`: it idempotently
+/// ensures ToFu's scoped `tofu-egress` listener for misrouted `DIRECT` rules,
+/// and NEVER mutates the host user's Mihomo `Selector` groups behind their back.
 pub fn heal_discovered_controller_for_url(target_url: &str) -> HealOutcome {
     let Some(endpoint) = discover_controller() else {
         return HealOutcome::NoAction {
@@ -1332,13 +1522,13 @@ pub fn heal_discovered_controller_for_url(target_url: &str) -> HealOutcome {
         };
     };
     let client = LoopbackControllerClient::new(endpoint);
-    // Trust delay-verified nodes when no external HTTP probe closure is supplied.
-    heal_origin(&client, target_url, |_| true)
+    heal_origin_readonly_selector(&client, target_url)
 }
 
-/// Best-effort synchronous geo-block auto-heal helper rotating a Mihomo
-/// Selector away from a geo-blocked node (e.g. HK/CN/MO/RU) onto a fast
-/// supported-region node verified via controller delay probe.
+/// Best-effort synchronous geo-block auto-heal helper.
+///
+/// Strictly enforces `SelectorMutationPolicy::ReadOnlySelector`: background
+/// provider calls never hijack host-wide Mihomo `Selector` groups.
 pub fn heal_geo_blocked_controller_for_url(target_url: &str) -> HealOutcome {
     let Some(endpoint) = discover_controller() else {
         return HealOutcome::NoAction {
@@ -1346,7 +1536,7 @@ pub fn heal_geo_blocked_controller_for_url(target_url: &str) -> HealOutcome {
         };
     };
     let client = LoopbackControllerClient::new(endpoint);
-    heal_geo_blocked_origin(&client, target_url, |_| true)
+    heal_origin_readonly_selector(&client, target_url)
 }
 
 #[cfg(test)]
@@ -1479,6 +1669,13 @@ mod tests {
         (ep, handle)
     }
 
+    fn unused_loopback_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
     fn write_temp_yaml(tag: &str, content: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "tofu-mihomo-healer-test-{}-{}-{}",
@@ -1596,6 +1793,7 @@ mod tests {
             delays: std::collections::HashMap::new(),
         }));
         let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
+        let ep = ep.with_egress_port(unused_loopback_port());
         let client = LoopbackControllerClient::new(ep);
 
         let outcome = heal_origin(&client, "https://chatgpt.com/backend-api", |_| true);
@@ -1636,7 +1834,10 @@ rules:
             delays: std::collections::HashMap::new(),
         }));
         let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
-        let ep = ep.with_config_path(cfg_path.to_string_lossy().into_owned());
+        let egress_port = unused_loopback_port();
+        let ep = ep
+            .with_config_path(cfg_path.to_string_lossy().into_owned())
+            .with_egress_port(egress_port);
         let client = LoopbackControllerClient::new(ep);
 
         let outcome = heal_origin(&client, "https://chatgpt.com/backend-api", |_| true);
@@ -1644,14 +1845,14 @@ rules:
             outcome,
             HealOutcome::EgressBypassInjected {
                 group: "PROXY".into(),
-                listener_url: "http://127.0.0.1:17895".into(),
+                listener_url: format!("http://127.0.0.1:{egress_port}"),
             }
         );
         let st = state.lock().unwrap();
         assert_eq!(st.configs_put.len(), 1);
         let payload_str = st.configs_put[0]["payload"].as_str().unwrap();
         assert!(payload_str.contains("tofu-egress"));
-        assert!(payload_str.contains("17895"));
+        assert!(payload_str.contains(&egress_port.to_string()));
         assert!(payload_str.contains("proxies:"));
         assert!(payload_str.contains("rules:"));
         // Verify user Selector selection and runtime mode were restored after in-memory reload.
@@ -1751,7 +1952,10 @@ rules:
             delays,
         }));
         let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
-        let ep = ep.with_config_path(cfg_path.to_string_lossy().into_owned());
+        let egress_port = unused_loopback_port();
+        let ep = ep
+            .with_config_path(cfg_path.to_string_lossy().into_owned())
+            .with_egress_port(egress_port);
         let client = LoopbackControllerClient::new(ep);
 
         let outcome = heal_origin(&client, "https://openws.work.weixin.qq.com/", |_| true);
@@ -1759,7 +1963,7 @@ rules:
             outcome,
             HealOutcome::EgressBypassInjected {
                 group: "🐟 漏网之鱼".into(),
-                listener_url: "http://tofu:p%40ss%3Aword@127.0.0.1:17895".into(),
+                listener_url: format!("http://tofu:p%40ss%3Aword@127.0.0.1:{egress_port}"),
             }
         );
 
@@ -1771,7 +1975,7 @@ rules:
         assert!(payload_str.contains("listeners:"));
         assert!(payload_str.contains("name: \"tofu-egress\""));
         assert!(payload_str.contains("listen: \"127.0.0.1\""));
-        assert!(payload_str.contains("port: 17895"));
+        assert!(payload_str.contains(&format!("port: {egress_port}")));
         assert!(payload_str.contains("proxy: \"🐟 漏网之鱼\""));
         // Verify zero-indent authentication list was also preserved & parsed cleanly.
         let zero_indent_auth =
@@ -1844,5 +2048,272 @@ rules:
                 delay_ms: Some(85),
             }
         );
+    }
+
+    #[test]
+    fn explicit_rotation_probes_current_node_first_and_keeps_healthy_node() {
+        let mut delays = std::collections::HashMap::new();
+        delays.insert("🇺🇲 美国Z01 | IEPL | x1.5".into(), Some(140));
+        delays.insert("🇸🇬 新加坡Z01 | IEPL | x2".into(), Some(70));
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "🇺🇲 美国Z01 | IEPL | x1.5".into(),
+            proxies_override: Some(json!({
+                "🔰 选择节点": {
+                    "type": "Selector",
+                    "now": "🇺🇲 美国Z01 | IEPL | x1.5",
+                    "all": ["🇺🇲 美国Z01 | IEPL | x1.5", "🇸🇬 新加坡Z01 | IEPL | x2"]
+                },
+                "🇺🇲 美国Z01 | IEPL | x1.5": {"type": "Vmess"},
+                "🇸🇬 新加坡Z01 | IEPL | x2": {"type": "Vmess"}
+            })),
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "chatgpt.com", "proxy": "🔰 选择节点"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (endpoint, _srv) = spawn_mock_mihomo(Arc::clone(&state));
+        let client = LoopbackControllerClient::new(endpoint);
+        let outcome = heal_origin(
+            &client,
+            "https://chatgpt.com/backend-api/wham/usage",
+            |_| true,
+        );
+        assert!(
+            matches!(outcome, HealOutcome::NoAction { .. }),
+            "working current node must never be rotated, got {outcome:?}"
+        );
+        let st = state.lock().unwrap();
+        assert_eq!(st.selected, "🇺🇲 美国Z01 | IEPL | x1.5");
+        assert!(st.selections_log.is_empty());
+    }
+
+    #[test]
+    fn explicit_rotation_excludes_download_free_and_info_nodes_beyond_first_twelve() {
+        let mut delays = std::collections::HashMap::new();
+        // Download-only, free, and subscription-info nodes respond fastest to /delay,
+        // yet must NEVER be selected; real healthy node sits past index 12.
+        delays.insert("🇯🇵 日本Z05 | 下载专用 | x0.01".into(), Some(80));
+        delays.insert("🇯🇵 日本Z06 | 下载专用 | x0.01".into(), Some(85));
+        delays.insert("🇯🇵 免费-日本5-Ver.9".into(), Some(90));
+        delays.insert("剩余流量：120 GB".into(), Some(50));
+        delays.insert("🇸🇬 新加坡Z01 | IEPL | x2".into(), Some(150));
+
+        let all_nodes = vec![
+            "🇭🇰 香港Z01",
+            "🇯🇵 日本Z01 | IEPL",
+            "🇭🇰 香港Z02 | IEPL",
+            "🇯🇵 日本Z02 | IEPL",
+            "🇭🇰 香港Z03 | IEPL",
+            "🇯🇵 日本Z03 | IEPL",
+            "🇭🇰 香港Z04 | IEPL",
+            "🇯🇵 日本Z04 | IEPL",
+            "🇭🇰 香港Z05 | IEPL",
+            "🇯🇵 日本Z05 | 下载专用 | x0.01",
+            "🇭🇰 香港Z06 | x0.8",
+            "🇯🇵 日本Z06 | 下载专用 | x0.01",
+            "🇯🇵 免费-日本5-Ver.9",
+            "剩余流量：120 GB",
+            "🇸🇬 新加坡Z01 | IEPL | x2",
+        ];
+        let mut proxies_map = serde_json::Map::new();
+        proxies_map.insert(
+            "🔰 选择节点".into(),
+            json!({
+                "type": "Selector",
+                "now": "🇭🇰 香港Z01",
+                "all": all_nodes,
+            }),
+        );
+        for node in &all_nodes {
+            proxies_map.insert((*node).into(), json!({"type": "Vmess"}));
+        }
+
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "🇭🇰 香港Z01".into(),
+            proxies_override: Some(Value::Object(proxies_map)),
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "openai.com", "proxy": "🔰 选择节点"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (endpoint, _srv) = spawn_mock_mihomo(Arc::clone(&state));
+        let client = LoopbackControllerClient::new(endpoint);
+        let outcome = heal_origin(&client, "https://api.openai.com/v1/responses", |_| true);
+        assert_eq!(
+            outcome,
+            HealOutcome::NodeRotated {
+                group: "🔰 选择节点".into(),
+                previous: "🇭🇰 香港Z01".into(),
+                selected: "🇸🇬 新加坡Z01 | IEPL | x2".into(),
+                delay_ms: Some(150),
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_geo_block_rotation_excludes_download_and_free_nodes() {
+        let mut delays = std::collections::HashMap::new();
+        delays.insert("🇯🇵 日本Z05 | 下载专用 | x0.01".into(), Some(50));
+        delays.insert("🇯🇵 免费-日本5-Ver.9".into(), Some(60));
+        delays.insert("🇸🇬 新加坡Z01 | IEPL | x2".into(), Some(110));
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "🇭🇰 香港Z01".into(),
+            proxies_override: Some(json!({
+                "🔰 选择节点": {
+                    "type": "Selector",
+                    "now": "🇭🇰 香港Z01",
+                    "all": [
+                        "🇭🇰 香港Z01",
+                        "🇯🇵 日本Z05 | 下载专用 | x0.01",
+                        "🇯🇵 免费-日本5-Ver.9",
+                        "🇸🇬 新加坡Z01 | IEPL | x2"
+                    ]
+                },
+                "🇭🇰 香港Z01": {"type": "Vmess"},
+                "🇯🇵 日本Z05 | 下载专用 | x0.01": {"type": "Vmess"},
+                "🇯🇵 免费-日本5-Ver.9": {"type": "Vmess"},
+                "🇸🇬 新加坡Z01 | IEPL | x2": {"type": "Vmess"}
+            })),
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "googleapis.com", "proxy": "🔰 选择节点"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (endpoint, _srv) = spawn_mock_mihomo(Arc::clone(&state));
+        let client = LoopbackControllerClient::new(endpoint);
+        let outcome = heal_geo_blocked_origin(
+            &client,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            |_| true,
+        );
+        assert_eq!(
+            outcome,
+            HealOutcome::NodeRotated {
+                group: "🔰 选择节点".into(),
+                previous: "🇭🇰 香港Z01".into(),
+                selected: "🇸🇬 新加坡Z01 | IEPL | x2".into(),
+                delay_ms: Some(110),
+            }
+        );
+    }
+
+    #[test]
+    fn readonly_selector_policy_never_mutates_host_selector_group() {
+        let mut delays = std::collections::HashMap::new();
+        delays.insert("🇯🇵 日本Z05 | 下载专用 | x0.01".into(), Some(80));
+        delays.insert("🇸🇬 新加坡Z01 | IEPL | x2".into(), Some(120));
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "🇺🇲 美国Z01 | IEPL | x1.5".into(),
+            proxies_override: Some(json!({
+                "🔰 选择节点": {
+                    "type": "Selector",
+                    "now": "🇺🇲 美国Z01 | IEPL | x1.5",
+                    "all": [
+                        "🇺🇲 美国Z01 | IEPL | x1.5",
+                        "🇯🇵 日本Z05 | 下载专用 | x0.01",
+                        "🇸🇬 新加坡Z01 | IEPL | x2"
+                    ]
+                },
+                "🇺🇲 美国Z01 | IEPL | x1.5": {"type": "Vmess"},
+                "🇯🇵 日本Z05 | 下载专用 | x0.01": {"type": "Vmess"},
+                "🇸🇬 新加坡Z01 | IEPL | x2": {"type": "Vmess"}
+            })),
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "chatgpt.com", "proxy": "🔰 选择节点"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (endpoint, _srv) = spawn_mock_mihomo(Arc::clone(&state));
+        let client = LoopbackControllerClient::new(endpoint);
+        let outcome =
+            heal_origin_readonly_selector(&client, "https://chatgpt.com/backend-api/wham/usage");
+        assert!(
+            matches!(outcome, HealOutcome::NoAction { .. }),
+            "read-only selector policy must not rotate host selector, got {outcome:?}"
+        );
+        let st = state.lock().unwrap();
+        assert_eq!(st.selected, "🇺🇲 美国Z01 | IEPL | x1.5");
+        assert!(st.selections_log.is_empty());
+        assert!(st.configs_put.is_empty());
+    }
+
+    #[test]
+    fn tofu_egress_bypass_is_idempotent_when_listener_already_active() {
+        // Bind a real loopback listener simulating an already-running tofu-egress.
+        let active_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let active_port = active_listener.local_addr().unwrap().port();
+        let yaml = "\
+mixed-port: 17890
+authentication:
+  - 'tofu:p@ss:word'
+mode: rule
+";
+        let cfg_path = write_temp_yaml("idempotent-egress", yaml);
+        let mut delays = std::collections::HashMap::new();
+        delays.insert("🐟 漏网之鱼".into(), Some(120));
+        let state = Arc::new(Mutex::new(MockMihomoState {
+            selected: "DIRECT".to_owned(),
+            proxies_override: Some(json!({
+                "🇨🇳 国内网站": {
+                    "type": "Selector",
+                    "now": "DIRECT",
+                    "all": ["DIRECT", "🔰 选择节点"]
+                },
+                "🐟 漏网之鱼": {
+                    "type": "Selector",
+                    "now": "🔰 选择节点",
+                    "all": ["🔰 选择节点", "DIRECT"]
+                },
+                "🔰 选择节点": {
+                    "type": "Selector",
+                    "now": "🇺🇲 美国Z01 | IEPL | x1.5",
+                    "all": ["🇺🇲 美国Z01 | IEPL | x1.5"]
+                },
+                "🇺🇲 美国Z01 | IEPL | x1.5": {"type": "Vmess"},
+                "DIRECT": {"type": "Direct"}
+            })),
+            rules: json!([
+                {"type": "DomainSuffix", "payload": "qq.com", "proxy": "🇨🇳 国内网站"},
+                {"type": "Match", "payload": "", "proxy": "🐟 漏网之鱼"}
+            ]),
+            configs_put: Vec::new(),
+            configs_patch: Vec::new(),
+            selections_log: Vec::new(),
+            delays,
+        }));
+        let (ep, _handle) = spawn_mock_mihomo(Arc::clone(&state));
+        let ep = ep
+            .with_config_path(cfg_path.to_string_lossy().into_owned())
+            .with_egress_port(active_port);
+        let client = LoopbackControllerClient::new(ep);
+
+        let outcome = heal_origin_readonly_selector(&client, "https://openws.work.weixin.qq.com/");
+        assert_eq!(
+            outcome,
+            HealOutcome::EgressBypassInjected {
+                group: "🐟 漏网之鱼".into(),
+                listener_url: format!("http://tofu:p%40ss%3Aword@127.0.0.1:{active_port}"),
+            }
+        );
+        let st = state.lock().unwrap();
+        assert!(
+            st.configs_put.is_empty(),
+            "must NOT send PUT /configs?force=true when tofu-egress is already listening"
+        );
+        assert!(st.selections_log.is_empty());
+        drop(active_listener);
+        std::fs::remove_dir_all(cfg_path.parent().unwrap()).unwrap();
     }
 }

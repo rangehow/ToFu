@@ -4,6 +4,7 @@ use crate::reload_request::{ReloadRecord, ReloadRequester};
 use crate::slog;
 use crate::timing::now;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -16,12 +17,22 @@ pub(super) struct PendingReload {
     /// Who asked for this re-exec, what it will exec and what it replaces.
     /// Journaled before the exec, so the image this reload creates can name it.
     pub(super) record: ReloadRecord,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) image: std::fs::File,
+    #[cfg(not(unix))]
+    pub(super) path: PathBuf,
 }
 
 impl PendingReload {
     pub(super) fn executable(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.image.as_raw_fd()))
+        #[cfg(unix)]
+        {
+            PathBuf::from(format!("/proc/self/fd/{}", self.image.as_raw_fd()))
+        }
+        #[cfg(not(unix))]
+        {
+            self.path.clone()
+        }
     }
 }
 
@@ -201,8 +212,7 @@ impl Server {
                 json!({"ok": false, "message": "Could not open the installed lifecycle manager executable."}),
             );
         };
-        let pinned = PathBuf::from(format!("/proc/self/fd/{}", image.as_raw_fd()));
-        let Ok(candidate_sha256) = crate::certification::sha256_file(&pinned) else {
+        let Ok(candidate_sha256) = crate::certification::sha256_descriptor(&image) else {
             return (
                 409,
                 json!({"ok": false, "message": "Could not read the installed lifecycle manager executable."}),
@@ -263,7 +273,9 @@ impl Server {
             .ok()
             .as_deref()
             != Some(candidate_sha256.as_str())
-            || crate::certification::sha256_file(&pinned).ok().as_deref()
+            || crate::certification::sha256_descriptor(&image)
+                .ok()
+                .as_deref()
                 != Some(candidate_sha256.as_str())
         {
             return (
@@ -362,6 +374,8 @@ impl Server {
             request: request.as_object().unwrap().clone(),
             record,
             image,
+            #[cfg(not(unix))]
+            path: candidate_path,
         });
         drop(pending);
         // The accept loop exits after this response flushes; main re-execs.
@@ -385,6 +399,7 @@ impl Server {
 /// function that decides, and it never returns a `target/debug` image to a
 /// serving release host.
 pub fn manager_reload_candidates(source_root: &Path) -> Vec<PathBuf> {
+    let bin = crate::win32::exe_name("tofu-manager");
     let mut candidates = Vec::new();
     let mut push_unique = |path: PathBuf| {
         if crate::server_binary::is_executable_file(&path) && !candidates.contains(&path) {
@@ -397,9 +412,9 @@ pub fn manager_reload_candidates(source_root: &Path) -> Vec<PathBuf> {
             push_unique(PathBuf::from(trimmed));
         }
     }
-    push_unique(source_root.join("data/releases/manager-current/tofu-manager"));
-    push_unique(source_root.join("target/release/tofu-manager"));
-    push_unique(source_root.join("target/debug/tofu-manager"));
+    push_unique(source_root.join("data/releases/manager-current").join(&bin));
+    push_unique(source_root.join("target/release").join(&bin));
+    push_unique(source_root.join("target/debug").join(&bin));
     candidates
 }
 

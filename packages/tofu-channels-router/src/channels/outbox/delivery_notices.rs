@@ -62,10 +62,19 @@ pub(super) fn op_robot_echo_match(payload: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "matched": matched }))
 }
 
-pub(super) fn op_delivery_text_check(payload: &Value) -> Result<Value, RpcError> {
-    let rec = payload
-        .get("record")
-        .and_then(Value::as_object)
+/// Strongly-typed result of [`delivery_text_check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryTextCheck {
+    pub translate: bool,
+    pub authored: String,
+    pub conversation_id: String,
+}
+
+/// Strongly-typed check whether a router-originated outbox item still needs
+/// delivery-time translation before being sent.
+pub fn delivery_text_check(record: &Value) -> Result<DeliveryTextCheck, RpcError> {
+    let rec = record
+        .as_object()
         .ok_or_else(|| RpcError::value("record required"))?;
     let kind = rec
         .get("origin")
@@ -91,11 +100,24 @@ pub(super) fn op_delivery_text_check(payload: &Value) -> Result<Value, RpcError>
         .get("origin")
         .and_then(|o| o.get("conversationId"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
+    Ok(DeliveryTextCheck {
+        translate,
+        authored,
+        conversation_id: conv_id,
+    })
+}
+
+pub(super) fn op_delivery_text_check(payload: &Value) -> Result<Value, RpcError> {
+    let record = payload
+        .get("record")
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let checked = delivery_text_check(record)?;
     Ok(json!({
-        "translate": translate,
-        "authored": authored,
-        "conversation_id": conv_id,
+        "translate": checked.translate,
+        "authored": checked.authored,
+        "conversation_id": checked.conversation_id,
     }))
 }
 

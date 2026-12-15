@@ -1,26 +1,22 @@
-/* Elevated studio shortcut tiles sit beneath the welcome composer. */
+/* Elevated studio intent cards sit beneath the welcome composer. */
 .welcome-studio-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
 }
 .welcome-studio-card {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: flex-start;
   gap: var(--space-3);
-  min-block-size: var(--control-h-lg);
-  padding: var(--space-2) var(--space-3);
+  min-block-size: 64px;
+  padding: var(--space-3) var(--space-3-5);
   border: var(--control-edge-inset) solid var(--border);
   border-radius: var(--radius-md);
-  background: linear-gradient(
-    180deg,
-    var(--surface-elevated),
-    color-mix(in srgb, var(--surface-control) 86%, transparent)
-  );
+  background: var(--surface-elevated);
   box-shadow: var(--shadow-card);
   color: var(--text-primary);
-  font: var(--weight-semibold) var(--font-size-md) / var(--leading-tight) var(--font-ui);
+  font-family: var(--font-ui);
   text-align: start;
   cursor: pointer;
   transition:
@@ -31,9 +27,9 @@
 }
 .welcome-studio-card:hover {
   transform: translateY(calc(-1 * var(--control-edge-inset)));
-  border-color: color-mix(in srgb, var(--accent) 72%, var(--border));
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
   background: var(--surface-control-hover);
-  box-shadow: var(--shadow-card), 0 0 0 var(--control-edge-inset) var(--accent-subtle);
+  box-shadow: var(--shadow-popover);
 }
 .welcome-studio-card:active {
   transform: translateY(0);
@@ -42,17 +38,36 @@
   outline: none;
   box-shadow: var(--focus-ring);
 }
-.welcome-studio-card > span:last-child {
+.welcome-studio-card__copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
   min-width: 0;
-  overflow-wrap: anywhere;
+  flex: 1;
+}
+.welcome-studio-card__title {
+  color: var(--text-primary);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.welcome-studio-card__desc {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-regular);
+  line-height: var(--leading-title);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .welcome-studio-card__icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  width: var(--control-h-sm);
-  height: var(--control-h-sm);
+  width: var(--control-h-md);
+  height: var(--control-h-md);
   border-radius: var(--radius-sm);
   background: var(--accent-subtle);
   color: var(--accent);
@@ -61,7 +76,7 @@
 }
 .welcome-studio-card:hover .welcome-studio-card__icon {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  transform: scale(1.06);
+  transform: scale(1.05);
 }
 @media (prefers-reduced-motion: reduce) {
   .welcome-studio-card,
@@ -73,9 +88,9 @@
     transform: none;
   }
 }
-@media (max-width: 768px) {
+@media (max-width: 640px) {
   .welcome-studio-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: 1fr;
     gap: var(--space-2);
   }
 }

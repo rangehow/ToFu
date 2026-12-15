@@ -1028,6 +1028,65 @@ pub fn validate_media_profile(value: &Value, field: &str) -> Result<Value, Routi
                     }
                 }
             }
+            "generation_modality" => {
+                let Some(s) = v.as_str() else {
+                    return Err(err());
+                };
+                if !matches!(s, "image" | "video" | "music" | "speech") {
+                    return Err(err());
+                }
+            }
+            "execution_protocol" => {
+                let Some(s) = v.as_str() else {
+                    return Err(err());
+                };
+                if !matches!(s, "sync" | "async_poll" | "sse_stream") {
+                    return Err(err());
+                }
+            }
+            "fps_options" => {
+                let Some(arr) = v.as_array() else {
+                    return Err(err());
+                };
+                if arr.is_empty() || arr.len() > 16 {
+                    return Err(err());
+                }
+                let mut seen = BTreeSet::new();
+                for item in arr {
+                    let Some(n) = as_exact_i64(item) else {
+                        return Err(err());
+                    };
+                    if !(1..=240).contains(&n) || !seen.insert(n) {
+                        return Err(err());
+                    }
+                }
+            }
+            "supports_first_last_frame"
+            | "supports_edit"
+            | "supports_lyrics"
+            | "supports_instrumental" => {
+                if !v.is_boolean() {
+                    return Err(err());
+                }
+            }
+            "styles" => {
+                let Some(arr) = v.as_array() else {
+                    return Err(err());
+                };
+                if arr.is_empty() || arr.len() > 64 {
+                    return Err(err());
+                }
+                let mut seen = BTreeSet::new();
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        return Err(err());
+                    };
+                    let len = s.chars().count();
+                    if !(1..=64).contains(&len) || !seen.insert(s) {
+                        return Err(err());
+                    }
+                }
+            }
             _ => return Err(err()),
         }
     }

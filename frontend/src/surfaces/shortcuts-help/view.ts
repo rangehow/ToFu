@@ -3,6 +3,7 @@
  * Consumes `frontend/src/ui/lit.ts` design-system primitives directly.
  */
 import { html, type TemplateResult } from 'lit-html';
+import { formatShortcut } from '../../core/platform-shortcut';
 import { uiBadgeTpl, uiButtonTpl } from '../../ui/lit';
 
 export interface ShortcutItem {
@@ -24,12 +25,14 @@ export interface ShortcutsHelpViewProps {
 
 export function renderShortcutsHelpView(props: ShortcutsHelpViewProps): TemplateResult {
   const isZh = props.lang === 'zh';
+  const helpShortcut = formatShortcut(['Mod', '/']);
+  const paletteShortcut = formatShortcut(['Mod', 'K']);
   return html`
     <div class="sh-shell" data-part="frame">
       <header class="sh-header" data-part="header">
         <div class="sh-title-group">
           <h2 class="sh-title">${isZh ? '键盘快捷键' : 'Keyboard Shortcuts'}</h2>
-          ${uiBadgeTpl({ label: '⌘/', variant: 'neutral' })}
+          ${uiBadgeTpl({ label: helpShortcut, variant: 'neutral' })}
           ${uiBadgeTpl({ label: '?', variant: 'neutral' })}
         </div>
         ${uiButtonTpl({
@@ -62,7 +65,7 @@ export function renderShortcutsHelpView(props: ShortcutsHelpViewProps): Template
         )}
       </div>
       <footer class="sh-footer" data-part="footer">
-        <span>${isZh ? '提示：随时按 ⌘K 搜索所有命令与设置' : 'Tip: press ⌘K anytime to search every command & setting'}</span>
+        <span>${isZh ? `提示：随时按 ${paletteShortcut} 搜索所有命令与设置` : `Tip: press ${paletteShortcut} anytime to search every command & setting`}</span>
         ${props.onOpenCommandPalette
           ? uiButtonTpl({
               label: isZh ? '打开命令面板' : 'Open Command Palette',

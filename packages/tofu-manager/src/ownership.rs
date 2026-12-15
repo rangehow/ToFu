@@ -13,27 +13,69 @@
 
 use crate::mlog;
 use crate::procfs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Checkout-owned sentinel: the manager crate manifest in the source root.
 pub const SENTINEL_RELATIVE: &str = "packages/tofu-manager/Cargo.toml";
+/// Packaged desktop bundle marker written by `scripts/stage_native_bundle.sh`.
+pub const PREBUILT_SENTINEL_RELATIVE: &str = ".tofu-prebuilt";
 /// `server_manager.SUPERVISOR_SOURCE_MISSING_GRACE_SECONDS`.
 pub const SOURCE_MISSING_GRACE_SECONDS: f64 = 10.0;
 /// `server_manager.SUPERVISOR_CHECKOUT_MISSING_GRACE_SECONDS`.
 pub const CHECKOUT_MISSING_GRACE_SECONDS: f64 = 0.5;
 
+/// True for either a source checkout (`packages/tofu-manager/Cargo.toml`) or a
+/// lean staged desktop bundle (`VERSION` + `static/vite/manifest.json` or
+/// `.tofu-prebuilt` + `VERSION`).
+pub fn is_valid_project_root(root: &Path) -> bool {
+    root.join(SENTINEL_RELATIVE).is_file()
+        || (root.join("VERSION").is_file()
+            && (root.join("static/vite/manifest.json").is_file()
+                || root.join(PREBUILT_SENTINEL_RELATIVE).is_file()))
+}
+
+/// Resolve the file whose existence anchors [`SupervisorOwnership`] for `root`.
+/// Source checkouts keep `packages/tofu-manager/Cargo.toml`; lean desktop
+/// bundles use `.tofu-prebuilt` or `VERSION`.
+pub fn resolve_ownership_sentinel(root: &Path) -> PathBuf {
+    let source = root.join(SENTINEL_RELATIVE);
+    if source.is_file() {
+        return source;
+    }
+    let prebuilt = root.join(PREBUILT_SENTINEL_RELATIVE);
+    if prebuilt.is_file() && root.join("VERSION").is_file() {
+        return prebuilt;
+    }
+    let version = root.join("VERSION");
+    if version.is_file() && root.join("static/vite/manifest.json").is_file() {
+        return version;
+    }
+    source
+}
+
 enum PathState {
-    Present((u64, u64)),
+    Present(Option<(u64, u64)>),
     Missing,
     Unknown,
 }
 
 fn path_state(path: &Path) -> PathState {
     match std::fs::metadata(path) {
-        Ok(info) => PathState::Present((info.dev(), info.ino())),
+        Ok(_info) => {
+            #[cfg(unix)]
+            {
+                PathState::Present(Some((_info.dev(), _info.ino())))
+            }
+            #[cfg(not(unix))]
+            {
+                PathState::Present(None)
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => PathState::Missing,
+        #[cfg(unix)]
         Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => PathState::Missing,
         Err(_) => PathState::Unknown,
     }
@@ -50,14 +92,13 @@ pub struct SupervisorOwnership {
 
 impl SupervisorOwnership {
     pub fn new(source_file: &Path, owner_pid: Option<i64>) -> Self {
-        let source_file =
-            std::fs::canonicalize(source_file).unwrap_or_else(|_| source_file.to_path_buf());
+        let source_file = crate::win32::canonical_path(source_file);
         let checkout_dir = source_file
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
         let checkout_identity = match path_state(&checkout_dir) {
-            PathState::Present(identity) => Some(identity),
+            PathState::Present(identity) => identity,
             _ => None,
         };
         SupervisorOwnership {
@@ -98,7 +139,7 @@ impl SupervisorOwnership {
         }
         let place = match path_state(&self.checkout_dir) {
             PathState::Missing => "checkout directory is gone",
-            PathState::Present(identity)
+            PathState::Present(Some(identity))
                 if self.checkout_identity.is_some() && Some(identity) != self.checkout_identity =>
             {
                 "checkout directory was replaced"

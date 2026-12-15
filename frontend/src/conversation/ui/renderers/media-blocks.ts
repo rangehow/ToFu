@@ -10,6 +10,12 @@ import '../../../styles/application/02-image-batch.css';
 import type { ConversationBlockViewModel } from '../../presentation/conversation-view-model';
 import type { ClassicConversationRendererPorts } from './ports';
 import {
+  ensureDocumentMediaCardDelegation,
+  renderUnifiedMediaCardHtml,
+  type UnifiedMediaAssetView,
+  type UnifiedMediaCardModel,
+} from '../../../features/media-studio/media-card';
+import {
   documentAttachmentGlyph,
   lineSvgIcon,
 } from './icons';
@@ -48,14 +54,51 @@ export function renderImageGenerationBlock(
 ): void {
   const generation = block.value;
   const document = node.ownerDocument;
+  ensureDocumentMediaCardDelegation(document);
   node.className = 'conversation-block conversation-block--image-generation message-body';
   const wrapper = document.createElement('div');
   wrapper.className = generation.mode === 'batch'
     ? 'ig-batch-wrapper' : 'ig-result-wrapper';
+
+  const okResults = generation.results
+    .map((result, index) => ({ result, index, source: safeMediaUrl(result.imageUrl, ports) }))
+    .filter((entry) => entry.result.ok && Boolean(entry.source));
+
+  // When all settled entries succeeded, render through the single shared Calm
+  // Editorial multimodal card (multi-image comparison, Remix, Download, Slides & Video handoff).
+  if (generation.status !== 'running' && okResults.length > 0 && okResults.length === generation.results.length) {
+    const first = okResults[0].result;
+    const assets: UnifiedMediaAssetView[] = okResults.map(({ result, source }) => ({
+      url: source,
+      downloadUrl: source,
+      modality: 'image',
+      model: result.model,
+      providerId: result.providerId,
+      aspectRatio: result.aspectRatio,
+      sizeBytes: result.fileSize,
+      elapsedSeconds: result.elapsedSeconds,
+      prompt: result.prompt,
+      ok: true,
+    }));
+    const cardModel: UnifiedMediaCardModel = {
+      generationId: generation.blockId || `ig-${Date.now()}`,
+      modality: 'image',
+      status: 'ready',
+      prompt: first.prompt || first.model || '',
+      modelId: first.model || '',
+      providerId: first.providerId || '',
+      elapsedSeconds: first.elapsedSeconds,
+      assets,
+    };
+    wrapper.innerHTML = renderUnifiedMediaCardHtml(cardModel);
+    node.replaceChildren(wrapper);
+    return;
+  }
+
   if (generation.mode === 'batch' || generation.results.length !== 1) {
     const banner = document.createElement('div');
     banner.className = 'ig-batch-banner';
-    const successes = generation.results.filter((result) => result.ok).length;
+    const successes = okResults.length;
     banner.textContent = generation.status === 'running'
       ? textFor(ports, 'chat.igGenerating', 'Generating…')
       : `${generation.results.length} results · ${successes} succeeded`;
@@ -71,61 +114,39 @@ export function renderImageGenerationBlock(
     slot.dataset.slotIdx = String(index);
     const source = safeMediaUrl(result.imageUrl, ports);
     if (result.ok && source) {
-      const card = document.createElement('div');
-      card.className = 'ig-result-card';
-      const preview = document.createElement('button');
-      preview.type = 'button';
-      preview.className = 'ig-result-preview';
-      preview.dataset.conversationAction = 'preview-generated-image';
-      preview.dataset.operation = String(index);
-      preview.setAttribute('aria-label', result.prompt || 'Preview generated image');
-      const image = document.createElement('img');
-      image.src = source;
-      image.alt = result.prompt || 'Generated image';
-      image.loading = 'lazy';
-      preview.appendChild(image);
-      const footer = document.createElement('div');
-      footer.className = 'ig-result-footer';
-      const prompt = document.createElement('span');
-      prompt.className = 'ig-result-prompt';
-      prompt.textContent = result.prompt || result.model;
-      prompt.title = result.prompt || '';
-      const metadata = document.createElement('div');
-      metadata.className = 'ig-result-meta';
-      for (const value of [
-        result.model,
-        result.providerId ? `@${result.providerId}` : '',
-        result.aspectRatio,
-        compactFileSize(result.fileSize),
-        result.elapsedSeconds == null ? '' : `${result.elapsedSeconds.toFixed(1)}s`,
-      ].filter(Boolean)) {
-        const pill = document.createElement('span');
-        pill.className = 'ig-meta-pill';
-        pill.textContent = String(value);
-        metadata.appendChild(pill);
+      const cardModel: UnifiedMediaCardModel = {
+        generationId: `${generation.blockId || 'ig'}-${index}`,
+        modality: 'image',
+        status: 'ready',
+        prompt: result.prompt || result.model || '',
+        modelId: result.model || '',
+        providerId: result.providerId || '',
+        elapsedSeconds: result.elapsedSeconds,
+        assets: [{
+          url: source,
+          downloadUrl: source,
+          modality: 'image',
+          model: result.model,
+          providerId: result.providerId,
+          aspectRatio: result.aspectRatio,
+          sizeBytes: result.fileSize,
+          elapsedSeconds: result.elapsedSeconds,
+          prompt: result.prompt,
+          ok: true,
+        }],
+      };
+      slot.innerHTML = renderUnifiedMediaCardHtml(cardModel);
+      const previewBtn = slot.querySelector<HTMLElement>('.ms-image-btn');
+      if (previewBtn) {
+        previewBtn.dataset.operation = String(index);
       }
-      const actions = document.createElement('div');
-      actions.className = 'ig-result-actions';
-      const download = document.createElement('a');
-      download.href = source;
-      download.download = `generated-image-${index + 1}`;
-      download.rel = 'noopener';
-      download.title = 'Download';
-      download.setAttribute('aria-label', 'Download');
-      download.appendChild(lineSvgIcon(document, [
-        'M8 2.5v7.25', 'm5.25 7 2.75 2.75L10.75 7', 'M3 13h10',
-      ]));
-      actions.appendChild(download);
-      footer.append(prompt, metadata, actions);
-      card.append(preview, footer);
-      slot.appendChild(card);
     } else if (generation.status === 'running' || result.error === 'pending') {
       slot.classList.add('ig-generating', 'ig-batch-loading');
       const spinner = document.createElement('div');
       spinner.className = 'ig-gen-spinner';
       const title = document.createElement('div');
       title.className = 'ig-gen-title';
-      title.textContent = result.model;
+      title.textContent = result.model || 'Generating…';
       const status = document.createElement('div');
       status.className = 'ig-gen-subtitle';
       status.textContent = textFor(ports, 'chat.igGenerating', 'Generating…');

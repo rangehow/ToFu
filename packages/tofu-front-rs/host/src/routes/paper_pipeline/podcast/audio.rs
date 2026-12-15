@@ -1,9 +1,14 @@
 //! Request owned speech and install a complete PCM Podcast artifact before its storage receipt.
 
 use crate::routes::http_client::{request_wav_speech, ResolvedProviderTarget};
+#[cfg(unix)]
 use rustix::fs::{fsync, mkdirat, open, openat, unlinkat, AtFlags, Mode, OFlags};
+#[cfg(unix)]
 use rustix::io::Errno;
 use serde_json::{json, Value};
+#[cfg(not(unix))]
+use std::fs;
+#[cfg(unix)]
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -22,24 +27,7 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(py_isspace)
 }
 
-fn py_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else {
-                n.as_f64().is_some_and(|f| f != 0.0)
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+use tofu_contracts::py_compat::py_truthy;
 
 fn strict_int(value: &Value) -> Option<i64> {
     match value {
@@ -368,6 +356,7 @@ pub(super) async fn synthesize(
     }))
 }
 
+#[cfg(unix)]
 pub(super) fn install(
     uploads: &Path,
     owner: i64,
@@ -410,6 +399,47 @@ pub(super) fn install(
         return Err(error);
     }
     Ok(path.join(name))
+}
+
+#[cfg(not(unix))]
+pub(super) fn install(
+    uploads: &Path,
+    owner: i64,
+    hash: &str,
+    task_id: &str,
+    wav: Vec<u8>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(uploads)?;
+    let mut path = uploads.canonicalize()?;
+    let owner = owner.to_string();
+    for segment in ["papers", "podcast", owner.as_str(), hash] {
+        path.push(segment);
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid podcast upload directory",
+            ));
+        }
+    }
+    let file_path = path.join(format!("{task_id}.wav"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file_path)?;
+    // The file remains private until the exact storage row names this durable artifact.
+    let write_result = file.write_all(&wav).and_then(|()| file.sync_all());
+    if let Err(error) = write_result {
+        drop(file);
+        let _ = fs::remove_file(&file_path);
+        return Err(error);
+    }
+    Ok(file_path)
 }
 
 #[cfg(all(test, unix))]

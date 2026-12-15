@@ -24,25 +24,36 @@
    and only get per-theme contrast adjustment.
    ═══════════════════════════════════════════════════════════ */
 
-/* ── Dark (host :root defaults) ─────────────────────────────── */
-:root, [data-theme="dark"] {
-  --bg:        #0a0a0c;
-  --bg1:       #0a0a0c;
-  --bg2:       #111115;
-  --bg3:       #1a1a21;
-  --bg4:       #22222b;
-  --surface:   #111115;
+/* ── Dark (host [data-theme="dark"]) ────────────────────────── */
+[data-theme="dark"] {
+  /* Canonical host design-system token names */
+  --bg-primary:   #0a0a0c;
+  --bg-secondary: #111115;
+  --bg-tertiary:  #1a1a21;
+  --bg-elevated:  #22222b;
+  --border-color: #2a2a35;
+  --border-hover: #33333f;
+  --text-primary: #e8e8ed;
+  --text-secondary: #a4a4b2;
+  --text-muted:   #848493;
+
+  --bg:        var(--bg-primary);
+  --bg1:       var(--bg-primary);
+  --bg2:       var(--bg-secondary);
+  --bg3:       var(--bg-tertiary);
+  --bg4:       var(--bg-elevated);
+  --surface:   var(--bg-secondary);
   --glass:     color-mix(in srgb, var(--bg2) 88%, transparent);
   --glass-h:   color-mix(in srgb, var(--bg2) 96%, transparent);
 
-  --border:    #2a2a35;
-  --border-h:  #33333f;
+  --border:    var(--border-color);
+  --border-h:  var(--border-hover);
   --border-a:  color-mix(in srgb, var(--accent) 35%, transparent);
   --border-glow: color-mix(in srgb, var(--accent) 18%, transparent);
 
-  --t1:        #e8e8ed;
-  --t2:        #a4a4b2;   /* AA: 7.03 on --bg3 (worst surface) */
-  --t3:        #848493;   /* AA: 4.52 on --bg3 — small text lives here */
+  --t1:        var(--text-primary);
+  --t2:        var(--text-secondary);   /* AA: 7.03 on --bg3 (worst surface) */
+  --t3:        var(--text-muted);       /* AA: 4.52 on --bg3 — small text lives here */
   /* --t4 was color-mix(var(--t2) 45%, var(--bg2)) = 2.10 on --bg3: it FAILED
      WCAG on every theme, dark included, because it blends toward the
      background. There is no room for a fourth readable tier between --t3 and
@@ -51,8 +62,6 @@
   --t4:        var(--t3);
   --text:      var(--t1);
   --muted:     var(--t2);
-  --text-secondary: var(--t2);
-  --text-muted: var(--t3);
   --text-dim:  var(--t3);
 
   /* Two roles, two tokens. --accent is a FILL (chips, buttons, bars) with
@@ -100,20 +109,41 @@
 
 /* ── Light (host [data-theme="light"]) ──────────────────────── */
 [data-theme="light"] {
-  --bg:        #f4f2ed;
-  --bg1:       #f4f2ed;
-  --bg2:       #eceae4;
-  --bg3:       #e3e1da;
-  --bg4:       #d9d7cf;
-  --surface:   #eceae4;
+  --bg-primary:   #f4f2ed;
+  --bg-secondary: #eceae4;
+  --bg-tertiary:  #e3e1da;
+  --bg-elevated:  #d9d7cf;
+  --border-color: #c2beb3;
+  --border-hover: #ada89c;
+  --text-primary: #272732;
+  --text-secondary: #474651;
+  --text-muted:   #63616c;
 
-  --border:    #c2beb3;
-  --border-h:  #ada89c;
+  --bg:        var(--bg-primary);
+  --bg1:       var(--bg-primary);
+  --bg2:       var(--bg-secondary);
+  --bg3:       var(--bg-tertiary);
+  --bg4:       var(--bg-elevated);
+  --surface:   var(--bg-secondary);
+  --glass:     color-mix(in srgb, var(--bg2) 88%, transparent);
+  --glass-h:   color-mix(in srgb, var(--bg2) 96%, transparent);
 
-  --t1:        #272732;
-  --t2:        #474651;   /* AA: 7.09 on --bg3 */
-  --t3:        #63616c;   /* AA: 4.50 on --bg3 */
-  --t4:        var(--t3);  /* see the dark block: --t4 failed AA everywhere */
+  --border:    var(--border-color);
+  --border-h:  var(--border-hover);
+  --border-a:  color-mix(in srgb, var(--accent) 35%, transparent);
+  --border-glow: color-mix(in srgb, var(--accent) 18%, transparent);
+
+  --t1:        var(--text-primary);
+  --t2:        var(--text-secondary);   /* AA: 7.09 on --bg3 */
+  --t3:        var(--text-muted);       /* AA: 4.50 on --bg3 */
+  --t4:        var(--t3);               /* see the dark block: --t4 failed AA everywhere */
+  --text:      var(--t1);
+  --muted:     var(--t2);
+  --text-dim:  var(--t3);
+  --ink:       #000000;
+  --on-accent: #ffffff;
+  --on-bright: #0a0d14;
+  --shadow-color: #1f1d18;
 
   --accent:    #4f46e5;   /* fill — --on-accent #fff reads 6.29 on it */
   --accent-text: #3b3eee; /* AA 4.50 — link/active text */
@@ -148,21 +178,42 @@
 }
 
 /* ── Tofu paper (host [data-theme="tofu"], the host default) ── */
-[data-theme="tofu"] {
-  --bg:        #faf7f0;
-  --bg1:       #faf7f0;
-  --bg2:       #f4efe5;
-  --bg3:       #ece6d9;
-  --bg4:       #e5dece;
-  --surface:   #f4efe5;
+:root, [data-theme="tofu"] {
+  --bg-primary:   #faf7f0;
+  --bg-secondary: #f4efe5;
+  --bg-tertiary:  #ece6d9;
+  --bg-elevated:  #e5dece;
+  --border-color: #e2dac8;
+  --border-hover: #dbd2bf;
+  --text-primary: #2e2822;
+  --text-secondary: #514a3d;
+  --text-muted:   #6d6552;
 
-  --border:    #e2dac8;
-  --border-h:  #dbd2bf;
+  --bg:        var(--bg-primary);
+  --bg1:       var(--bg-primary);
+  --bg2:       var(--bg-secondary);
+  --bg3:       var(--bg-tertiary);
+  --bg4:       var(--bg-elevated);
+  --surface:   var(--bg-secondary);
+  --glass:     color-mix(in srgb, var(--bg2) 88%, transparent);
+  --glass-h:   color-mix(in srgb, var(--bg2) 96%, transparent);
 
-  --t1:        #2e2822;
-  --t2:        #514a3d;   /* AA: 7.05 on --bg3 */
-  --t3:        #6d6552;   /* AA: 4.51 on --bg3 — was 2.17, the worst of the three */
-  --t4:        var(--t3);  /* see the dark block: --t4 failed AA everywhere */
+  --border:    var(--border-color);
+  --border-h:  var(--border-hover);
+  --border-a:  color-mix(in srgb, var(--accent) 35%, transparent);
+  --border-glow: color-mix(in srgb, var(--accent) 18%, transparent);
+
+  --t1:        var(--text-primary);
+  --t2:        var(--text-secondary);   /* AA: 7.05 on --bg3 */
+  --t3:        var(--text-muted);       /* AA: 4.51 on --bg3 — was 2.17, the worst of the three */
+  --t4:        var(--t3);               /* see the dark block: --t4 failed AA everywhere */
+  --text:      var(--t1);
+  --muted:     var(--t2);
+  --text-dim:  var(--t3);
+  --ink:       #000000;
+  --on-accent: #ffffff;
+  --on-bright: #0a0d14;
+  --shadow-color: #2e2822;
 
   --accent:    #945933;   /* fill — --on-accent #fff reads 5.62 on it */
   --accent-text: #89532f; /* AA 4.52 — link/active text */

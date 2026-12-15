@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
-import { createPluginApiHost } from './plugins/ports';
+import { createTradingPluginHost } from './trading-plugin-host';
 import { mountTradingMarketHistory } from './trading-market-history';
 
 afterEach(() => {
@@ -23,7 +23,7 @@ it('reads the chosen archived date range through the mounted application and ren
     ]}, meta: {requestId: 'market-history-test'}}), {headers: {'Content-Type': 'application/json'}});
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingMarketHistory(document.getElementById('tradingReplay')!, createPluginApiHost(document));
+  mountTradingMarketHistory(document.getElementById('tradingReplay')!, createTradingPluginHost(document));
   expect(fetch).not.toHaveBeenCalled();
   document.querySelector<HTMLDetailsElement>('#tradingMarketHistory')!.open = true;
   const form = document.querySelector<HTMLFormElement>('#tradingMarketHistoryQuery')!;
@@ -53,7 +53,7 @@ it('requests an exact fund market and renders published NAV without an opening p
     }, meta: {requestId: 'market-provider-test'}}), {headers: {'Content-Type': 'application/json'}});
   });
   vi.stubGlobal('fetch', fetch);
-  mountTradingMarketHistory(document.getElementById('tradingReplay')!, createPluginApiHost(document));
+  mountTradingMarketHistory(document.getElementById('tradingReplay')!, createTradingPluginHost(document));
   document.querySelector<HTMLDetailsElement>('#tradingMarketHistory')!.open = true;
   const form = document.querySelector<HTMLFormElement>('#tradingMarketHistoryQuery')!;
   const source = form.querySelector<HTMLSelectElement>('select[name="market"]')!;

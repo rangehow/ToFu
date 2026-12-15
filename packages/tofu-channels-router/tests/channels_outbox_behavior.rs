@@ -11,7 +11,7 @@ fn call(op: &str, payload: &Value) -> Result<Value, RpcError> {
 
 fn assert_chan_err(err: RpcError, expected_code: &str, needle: &str) {
     assert_eq!(err.error_type, "ChannelError", "err={err:?}");
-    assert_eq!(err.code, expected_code, "err={err:?}");
+    assert_eq!(err.code(), Some(expected_code), "err={err:?}");
     assert!(
         err.message.contains(needle),
         "expected message containing {needle:?}, got {:?}",

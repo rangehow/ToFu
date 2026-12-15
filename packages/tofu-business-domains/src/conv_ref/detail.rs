@@ -37,27 +37,7 @@ fn take_tail_chars(s: &str, n: usize) -> String {
     s.chars().skip(len - n).collect()
 }
 
-fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    }
-}
-
-fn py_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+use tofu_contracts::py_compat::{py_str_scalar as py_str, py_truthy};
 
 pub fn extract_text(content: &Value) -> String {
     match content {

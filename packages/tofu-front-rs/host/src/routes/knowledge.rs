@@ -318,7 +318,7 @@ fn json_int_default_zero(val: Option<&Value>) -> i64 {
     }
 }
 
-pub(super) fn row_to_document(row: &Map<String, Value>) -> Value {
+pub(crate) fn row_to_document(row: &Map<String, Value>) -> Value {
     let warnings = row
         .get("warnings_json")
         .and_then(Value::as_str)

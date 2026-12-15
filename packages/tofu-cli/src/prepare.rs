@@ -14,8 +14,11 @@
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -38,6 +41,7 @@ const BUILD_HINT: &str = "cargo build --release -p tofu-cli --bin tofu";
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn request_cancel(_signal: libc::c_int) {
     CANCELLED.store(true, Ordering::SeqCst);
 }
@@ -79,7 +83,11 @@ fn scratch_dir(label: &str) -> std::io::Result<PathBuf> {
             "tofu-prepare-{label}-{}-{nanos}-{attempt}",
             std::process::id()
         ));
-        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -120,6 +128,7 @@ fn stderr_tail(output: &ChildOutput, max: usize) -> String {
     tail(combined.trim(), max)
 }
 
+#[cfg(unix)]
 fn signal_group(child: &mut Child, signal: libc::c_int) {
     unsafe {
         libc::killpg(child.id() as libc::pid_t, signal);
@@ -127,16 +136,25 @@ fn signal_group(child: &mut Child, signal: libc::c_int) {
 }
 
 fn stop_and_reap(child: &mut Child, grace: f64) {
-    signal_group(child, libc::SIGTERM);
-    let deadline = Instant::now() + Duration::from_secs_f64(grace.max(0.0));
-    while Instant::now() < deadline {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
+    #[cfg(unix)]
+    {
+        signal_group(child, libc::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs_f64(grace.max(0.0));
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        signal_group(child, libc::SIGKILL);
+        let _ = child.wait();
     }
-    signal_group(child, libc::SIGKILL);
-    let _ = child.wait();
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Run one bounded child in its own process group, relaying complete output
@@ -160,18 +178,18 @@ fn run_bounded(
     let scratch = scratch_dir("child").map_err(|error| format!("{failure_subject}: {error}"))?;
     let stdout_path = scratch.join("stdout.log");
     let stderr_path = scratch.join("stderr.log");
-    let stdout_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
+    let mut out_opts = OpenOptions::new();
+    out_opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    out_opts.mode(0o600);
+    let stdout_file = out_opts
         .open(&stdout_path)
         .map_err(|error| format!("{failure_subject}: {error}"))?;
-    let stderr_file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
+    let mut err_opts = OpenOptions::new();
+    err_opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    err_opts.mode(0o600);
+    let stderr_file = err_opts
         .open(&stderr_path)
         .map_err(|error| format!("{failure_subject}: {error}"))?;
 
@@ -183,11 +201,17 @@ fn run_bounded(
         .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .process_group(0);
+        .stderr(Stdio::from(stderr_file));
+    #[cfg(unix)]
+    command.process_group(0);
+    tofu_manager::win32::configure_background_command(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("{failure_subject} could not start: {error}"))?;
+    #[cfg(windows)]
+    let _job = tofu_manager::win32::ProcessJob::new().ok().inspect(|job| {
+        let _ = job.assign_child(&child);
+    });
 
     let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
     let mut offsets = (0u64, 0u64);
@@ -257,9 +281,16 @@ fn run_bounded(
     let stdout = String::from_utf8_lossy(&read_range(&stdout_path, 0)).into_owned();
     let stderr = String::from_utf8_lossy(&read_range(&stderr_path, 0)).into_owned();
     let size = stdout.len() as u64 + stderr.len() as u64;
-    let code = status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|signal| 128 + signal).unwrap_or(1));
+    let code = status.code().unwrap_or_else(|| {
+        #[cfg(unix)]
+        {
+            status.signal().map(|signal| 128 + signal).unwrap_or(1)
+        }
+        #[cfg(not(unix))]
+        {
+            1
+        }
+    });
     let _ = fs::remove_dir_all(&scratch);
     if size > MAX_LOG_BYTES {
         return Err(format!(
@@ -433,9 +464,12 @@ impl Drop for FrontendLockLease {
     fn drop(&mut self) {
         // Explicitly release the flock before closing so a concurrently forked
         // child cannot keep the lease alive across its fork-to-exec window.
+        #[cfg(unix)]
         unsafe {
             libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
         }
+        #[cfg(windows)]
+        let _ = tofu_manager::win32::unlock_file(&self.0);
     }
 }
 
@@ -446,17 +480,22 @@ fn acquire_frontend_lock(project: &Path) -> Result<FrontendLockLease, String> {
             format!("frontend artifact rebuild lock could not be created: {error}")
         })?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .mode(0o600)
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let file = opts
         .open(&lock_path)
         .map_err(|error| format!("frontend artifact rebuild lock could not be created: {error}"))?;
     let deadline = Instant::now() + Duration::from_secs_f64(FRONTEND_LOCK_WAIT_SECONDS);
     loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
+        #[cfg(unix)]
+        let acquired = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        #[cfg(windows)]
+        let acquired = tofu_manager::win32::lock_file(&file, true, true).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let acquired = true;
+        if acquired {
             return Ok(FrontendLockLease(file));
         }
         if Instant::now() >= deadline {
@@ -811,7 +850,7 @@ pub fn build_hint() -> &'static str {
     BUILD_HINT
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

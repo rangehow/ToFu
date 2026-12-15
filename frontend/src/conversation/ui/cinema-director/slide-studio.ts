@@ -8,6 +8,7 @@
  */
 import { escapeHtml } from "../../../html-safety";
 import { t } from "../../../i18n";
+import { createSlideEditorDialog } from "../../../ui/slide-editor-shell";
 import {
   collectInspectorOps,
   renderSlideInspectorPanel,
@@ -72,18 +73,19 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     return pageRevs.get(pageNum) ?? iframeRev;
   }
 
-  const modal = doc.createElement("div");
-  modal.id = MODAL_ID;
-  modal.className = "slide-studio-modal";
-  modal.setAttribute("role", "dialog");
-  modal.setAttribute("aria-modal", "true");
-  modal.setAttribute("aria-label", `Slide Studio: ${baseName(deckPath)}`);
+  const dialogHandle = createSlideEditorDialog({
+    doc,
+    id: MODAL_ID,
+    className: "slide-studio-modal",
+    ariaLabel: `Slide Studio: ${baseName(deckPath)}`,
+    onRequestClose: () => closeSlideStudio(doc),
+  });
+  const modal = dialogHandle.dialog;
   modal.innerHTML =
-    `<div class="slide-studio-backdrop" data-studio-action="close"></div>`
-    + `<div class="slide-studio-shell">`
+    `<div class="slide-studio-shell">`
     + `<div class="slide-studio-loading">${escapeHtml(t("slideStudio.loading"))}</div>`
     + `</div>`;
-  doc.body.appendChild(modal);
+  dialogHandle.open();
 
   const onKeyDown = (ev: KeyboardEvent) => {
     const active = doc.activeElement as HTMLElement | null;
@@ -115,6 +117,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
   doc.addEventListener("keydown", onKeyDown);
   (modal as HTMLElement & { __slideStudioCleanup?: () => void }).__slideStudioCleanup = () => {
     doc.removeEventListener("keydown", onKeyDown);
+    dialogHandle.close();
   };
 
   function currentPageObj(): SlidePageManifest | null {

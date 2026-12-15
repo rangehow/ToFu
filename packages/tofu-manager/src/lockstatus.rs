@@ -5,6 +5,7 @@ use crate::procfs;
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
@@ -101,10 +102,22 @@ pub fn read_lock_status(project: &Path, worker_data_directory: &Path) -> Object 
 }
 
 fn try_flock(file: &File) -> bool {
-    let fd = file.as_raw_fd();
-    unsafe {
-        if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
-            libc::flock(fd, libc::LOCK_UN);
+    #[cfg(unix)]
+    {
+        let fd = file.as_raw_fd();
+        unsafe {
+            if libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0 {
+                libc::flock(fd, libc::LOCK_UN);
+                true
+            } else {
+                false
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if crate::win32::lock_file(file, true, true).is_ok() {
+            let _ = crate::win32::unlock_file(file);
             true
         } else {
             false
@@ -434,6 +447,7 @@ pub fn port_accepts(port: u16) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_live_lock_holder_reports_running_with_identity() {
         use std::os::unix::process::CommandExt;

@@ -133,6 +133,7 @@ export const MOTION_TOOL_PRESENTATION_NAMES: readonly string[] = Object.freeze([
   'cinema_blender_render',
   'generate_image',
   'generate_video',
+  'generate_music',
   'generate_audio_stem',
   'generate_speech',
 ]);
@@ -315,6 +316,7 @@ const MOTION_ICON_KEYS: Readonly<Record<string, string>> = Object.freeze({
   cinema_blender_render: 'mv_render',
   generate_image: 'mv_render',
   generate_video: 'mv_render',
+  generate_music: 'mv_narrate',
   generate_audio_stem: 'mv_narrate',
   generate_speech: 'mv_narrate',
   cinema_mux_av: 'mv_mux',

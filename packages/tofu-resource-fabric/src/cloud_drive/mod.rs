@@ -143,7 +143,38 @@ pub async fn read(
     max_bytes: usize,
     now_secs: i64,
 ) -> Result<CloudDriveReadResult, CloudDriveError> {
-    let max_bytes = max_bytes.clamp(1, 262_144);
+    read_unclamped(
+        config,
+        transport,
+        path,
+        file_id,
+        max_bytes.clamp(1, 262_144),
+        now_secs,
+    )
+    .await
+}
+
+/// Download a cloud drive file with its raw bytes preserved in
+/// [`CloudDriveReadResult::raw_bytes`] (without the 256 KiB inline-preview clamp)
+/// for server-side ingestion such as Knowledge Base indexing.
+pub async fn read_raw(
+    config: &CloudDriveConfig,
+    transport: &dyn CloudHttpTransport,
+    path: &str,
+    file_id: Option<&str>,
+    now_secs: i64,
+) -> Result<CloudDriveReadResult, CloudDriveError> {
+    read_unclamped(config, transport, path, file_id, usize::MAX, now_secs).await
+}
+
+async fn read_unclamped(
+    config: &CloudDriveConfig,
+    transport: &dyn CloudHttpTransport,
+    path: &str,
+    file_id: Option<&str>,
+    max_bytes: usize,
+    now_secs: i64,
+) -> Result<CloudDriveReadResult, CloudDriveError> {
     match config.driver {
         CloudDriveDriver::BaiduPan => baidu_read(config, transport, path, file_id, max_bytes).await,
         CloudDriveDriver::QuarkPan => quark_read(config, transport, path, file_id, max_bytes).await,

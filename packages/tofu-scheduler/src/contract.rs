@@ -51,107 +51,9 @@ pub use tofu_contracts::continuation_policy::{
     CONTINUATION_POLICY_KEYS, CONTINUATION_TOOL_CHOICES, PREFERENCE_BLOCKS,
 };
 
-/// Structured error returned by pure-Rust RPC operations so callers can map
-/// errors to exact domain exception types (`ValueError`, `TypeError`,
-/// `KeyError`, `RuntimeError`, `PermissionError`, `SchedulerRefused`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RpcError {
-    pub error_type: &'static str,
-    pub message: String,
-    pub code: Option<String>,
-}
-
-impl RpcError {
-    pub fn value(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "ValueError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn type_error(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "TypeError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn key_error(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "KeyError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn runtime(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "RuntimeError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn permission(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "PermissionError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn attribute(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "AttributeError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn refused(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            error_type: "SchedulerRefused",
-            message: message.into(),
-            code: Some(code.into()),
-        }
-    }
-
-    pub fn json_decode(message: impl Into<String>) -> Self {
-        Self {
-            error_type: "JSONDecodeError",
-            message: message.into(),
-            code: None,
-        }
-    }
-
-    pub fn to_error_json(&self, id: Option<&Value>) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("ok".into(), Value::Bool(false));
-        obj.insert("error".into(), Value::String(self.message.clone()));
-        obj.insert("error_type".into(), Value::String(self.error_type.into()));
-        if let Some(code) = &self.code {
-            obj.insert("code".into(), Value::String(code.clone()));
-        }
-        if let Some(id_val) = id {
-            obj.insert("id".into(), id_val.clone());
-        }
-        Value::Object(obj)
-    }
-}
-
-impl From<String> for RpcError {
-    fn from(message: String) -> Self {
-        Self::value(message)
-    }
-}
-
-impl From<&str> for RpcError {
-    fn from(message: &str) -> Self {
-        Self::value(message)
-    }
-}
+/// Structured error returned by pure-Rust RPC operations
+/// (consolidated onto [`tofu_contracts::rpc_error::RpcError`]).
+pub use tofu_contracts::rpc_error::RpcError;
 
 pub fn contract_snapshot() -> Value {
     json!({
@@ -211,7 +113,7 @@ mod tests {
         for (err, expected_type, expected_msg) in cases {
             assert_eq!(err.error_type, expected_type);
             assert_eq!(err.message, expected_msg);
-            assert_eq!(err.code, None);
+            assert_eq!(err.code(), None);
 
             let without_id = err.to_error_json(None);
             assert_eq!(
@@ -240,7 +142,7 @@ mod tests {
 
         let refused = RpcError::refused("scheduler_out_of_grant", "outside assignment");
         assert_eq!(refused.error_type, "SchedulerRefused");
-        assert_eq!(refused.code.as_deref(), Some("scheduler_out_of_grant"));
+        assert_eq!(refused.code(), Some("scheduler_out_of_grant"));
         let numeric_id = json!(99);
         assert_eq!(
             refused.to_error_json(Some(&numeric_id)),

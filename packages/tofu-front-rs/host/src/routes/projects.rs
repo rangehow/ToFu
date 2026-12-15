@@ -651,12 +651,7 @@ pub(crate) async fn handle(
     }
 }
 
-fn normalize_project_path(project_path: &str) -> String {
-    if project_path.is_empty() {
-        return String::new();
-    }
-    project_path.trim_end_matches(['/', '\\']).to_owned()
-}
+use crate::routes::normalize_project_path;
 
 fn percent_unquote(input: &str) -> String {
     let bytes = input.as_bytes();

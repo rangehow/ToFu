@@ -251,17 +251,24 @@ pub(super) fn channel_outbox_read_scope(
     }
     let owner_prefix = format!("u{owner}/");
     let text = |field| payload.get(field).and_then(Value::as_str);
-    let channel = |name| matches!(name, "dx" | "github" | "wecom" | "qq" | "wechat");
+    let channel = |name| {
+        matches!(
+            name,
+            "dx" | "github" | "wecom" | "qq" | "wechat" | "feishu" | "telegram" | "webhook"
+        )
+    };
     if operation == "record.get" {
         let Some(key) = text("key").and_then(|key| key.strip_prefix(&owner_prefix)) else {
             return Some(false);
         };
+        let account = key.strip_prefix("account/").is_some_and(channel);
         let thread = key
             .strip_prefix("thread/")
             .and_then(|thread| thread.split_once(':'))
             .is_some_and(|(name, subject)| channel(name) && !subject.is_empty());
         return Some(
-            payload.len() == 3 && (thread || exact_lower_hex(key.strip_prefix("outbox/ob"), 32)),
+            payload.len() == 3
+                && (account || thread || exact_lower_hex(key.strip_prefix("outbox/ob"), 32)),
         );
     }
     let Some((prefix, range)) = text("prefix").and_then(|prefix| {

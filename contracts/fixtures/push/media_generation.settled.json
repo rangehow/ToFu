@@ -1,0 +1,11 @@
+{
+  "actualCostUsd": 1,
+  "assets": [],
+  "error": "s",
+  "errorCode": "s",
+  "finishedAtMs": 1,
+  "generationId": "s",
+  "modality": "s",
+  "status": "s",
+  "type": "media_generation.settled"
+}

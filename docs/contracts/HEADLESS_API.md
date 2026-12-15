@@ -100,26 +100,51 @@ once.** After that, only its SHA-256 hash is stored.
 | `agents:browser`     | Server-side fetch                                      |
 | `agents:trading`     | Trading                                                |
 | `agents:image`       | Image generation                                       |
-| `agents:mcp`         | MCP bridge                                             |
+| `agents:mcp`         | Outbound MCP client management                         |
 | `agents:run`         | `/api/v4/agent/run` (single-call agent runtime)        |
+| `mcp:serve`          | Unified ToFu MCP Streamable HTTP server (`/mcp`)       |
+| `mcp:memory`         | Optional fine-grained MCP domain scope: Owner/Project Memory |
+| `mcp:knowledge`      | Optional fine-grained MCP domain scope: Knowledge Studio |
+| `mcp:research`       | Optional fine-grained MCP domain scope: Paper/Research Pipeline |
+| `mcp:office`         | Optional fine-grained MCP domain scope: Office Board   |
+| `mcp:search`         | Optional fine-grained MCP domain scope: Pure-Rust Search |
+| `mcp:conv`           | Optional fine-grained MCP domain scope: Conv-Supervision 5 primitives |
 | `providers`          | Owner model-routing and ProviderAccess management       |
-| `webhooks`           | Outbound delivery subscriptions                        |
+| `webhooks`           | Outbound signed webhook subscriptions & delivery history |
 | `capabilities`       | (public)                                               |
 | `usage`              | Per-key analytics                                      |
 | `admin`              | Implies every other scope; can manage keys/webhooks    |
 
 ### 2.3 Rate limit headers
 
-Every authenticated response carries:
+Every authenticated response with configured key limits carries (`packages/tofu-front-rs/host/src/rate_limit.rs`):
 
 ```
 X-RateLimit-Limit-Requests:      60
 X-RateLimit-Remaining-Requests:  58
+X-RateLimit-Reset-Requests:      42s
 X-RateLimit-Limit-Tokens:        1000000
 X-RateLimit-Remaining-Tokens:    998213
+X-RateLimit-Reset-Tokens:        31200s
 ```
 
-A 429 also carries `Retry-After: <seconds>`.
+HTTP `429 Too Many Requests` also carries `Retry-After: <seconds>`.
+
+### 2.4 Opt-in CORS (`TOFU_CORS_ORIGINS`)
+
+Cross-origin browser requests to `/api/*`, `/v1/*`, and `/mcp` are denied by default (emitting zero `Access-Control-*` headers). Operators may set `TOFU_CORS_ORIGINS` (comma-separated origins such as `https://app.example.com,http://localhost:3000`, or `*`) to enable pre-auth `OPTIONS` preflight and CORS response headers (`packages/tofu-front-rs/host/src/cors.rs`).
+
+### 2.5 Unified OpenAPI 3.1 & Offline Interactive Docs
+
+* `GET /api/v4/openapi.json` serves the complete unified OpenAPI 3.1 specification (all published `/api/v4/*`, `/v1/*`, and `/mcp` routes merged with v4 contract metadata and schemas).
+* `GET /api/docs` and `GET /api/redoc` serve 100% offline, self-contained HTML/CSS/JS interactive explorers with zero external CDN dependencies (suitable for air-gapped or campus intranet environments).
+
+### 2.6 Unified ToFu MCP Server (`/mcp` & `tofu mcp-serve`)
+
+External agents (Claude Code, Cursor, Codex CLI, Antigravity) can connect directly to ToFu's unified `rmcp`-based MCP server over either transport:
+
+* **Streamable HTTP (`POST`/`GET`/`DELETE /mcp`)**: Bearer PAT authenticated (`mcp:serve` scope, plus optional domain restrictions via `mcp:memory`, `mcp:knowledge`, `mcp:research`, `mcp:office`, `mcp:search`, `mcp:conv`). Supports `?profile=all|memory|knowledge|research|office|search|conv`.
+* **Stdio CLI (`tofu mcp-serve --profile <all|memory|knowledge|research|office|search|conv>`)**: Runs pure-Rust search (`packages/tofu-search/rust/src/mcp_server.rs`) and repo-native Project Memory (`tofu project-memory mcp`) directly in-process, while bridging live server domains (`knowledge`, `research`, `office`, `conv`, Owner Memory) over `/mcp`.
 
 ---
 
@@ -560,14 +585,21 @@ confirmed in the owner-scoped artifact repository.
 
 ### 3.5 Webhooks — `/api/v4/webhooks/*`
 
-Subscribe a URL to event delivery from the same `PushHub` that powers
-the WebSocket channel.
+Subscribe a URL to signed event delivery from the same `PushHub` (`packages/tofu-front-rs/host/src/push/hub.rs`) and outbound delivery engine (`packages/tofu-front-rs/host/src/webhooks_engine.rs`) that power real-time task, deliverable, approval, and chat events.
+
+Endpoints (all require scope `webhooks` or `admin`):
+
+* `GET /api/v4/webhooks` — list owner subscriptions (signing secret omitted)
+* `POST /api/v4/webhooks` — create subscription (returns signing `secret` once)
+* `PATCH /api/v4/webhooks/{sub_id}` — update `url`, `channel`, `task_id`, `event_types`, `disabled`, or `rotate_secret: true`
+* `DELETE /api/v4/webhooks/{sub_id}` — delete subscription
+* `POST /api/v4/webhooks/{sub_id}/test` — synchronously send a signed `webhook.test` probe and record the delivery receipt
+* `GET /api/v4/webhooks/{sub_id}/deliveries` — list recorded delivery receipts (`?limit=N`)
 
 ```bash
-curl -X POST /api/v4/webhooks \
-  -H "Authorization: Bearer …" \
-  -d '{"url":"https://my.app/hook","channel":"chat","event_types":["done"]}'
-# → {ok:true, subscription:{id,url,secret,…}}
+tofu webhooks create --url https://my.app/hook --channel chat --events done,approval_required
+tofu webhooks test wh_…
+tofu webhooks deliveries wh_… --limit 10
 ```
 
 Every delivered POST includes:
@@ -575,28 +607,18 @@ Every delivered POST includes:
 X-Tofu-Timestamp: 1701000000
 X-Tofu-Signature: v1=<hex hmac-sha256 of "{timestamp}.{body}">
 X-Tofu-Subscription-Id: wh_…
+X-Tofu-Delivery: whd_…
+X-Tofu-Event: done
 ```
 
-Verify with the per-subscription `secret` (returned ONCE on creation).
-Creation is atomically capped per owner and process; capacity exhaustion is a
-409 and never overwrites another concurrent subscription. `event_types`
-accepts at most 32 distinct non-empty names of at most 80 characters. Delivery
-is intentionally bounded and best-effort: personal mode defaults to 64
-subscriptions, 128 immediate items, 64 delayed retries, 16 MiB total retained
-event data, 512 KiB per event, and five actual HTTP attempts. Deleted or
-disabled subscriptions are rechecked against storage before every request, so
-already queued work cannot outlive revocation. A transient failure gates later
-events for that subscription behind the same exponential cooldown; those
-deferrals do not spend attempts, and one probe request reopens delivery after
-recovery.
+Verify using the per-subscription `secret` (returned once on creation or secret rotation). Outbound delivery re-validates SSRF rules on every attempt (`TOFU_WEBHOOK_ALLOW_HOSTS` may opt in private/loopback hosts for intranet or local testing) and records every attempt receipt to `<config_dir>/webhook_deliveries.json`.
 
 ### 3.6 Real-time push — `WS /api/push`
 
 If you want a single WebSocket multiplexing every channel/task, this
 is the same socket the UI uses. Send `{"action":"subscribe", "channel":"chat", "taskId":"…"}`
-and the server pushes every event for that task. See
-`packages/tofu-core-rs/src/engine/` for the full protocol
-(`lib.agent_core.push` is the sole PushHub owner).
+and the server pushes every event for that task. `packages/tofu-front-rs/host/src/push/hub.rs`
+is the sole `PushHub` owner.
 
 ### 3.6.1 Streaming event contract — the frontend↔backend sync interface
 
@@ -1192,107 +1214,45 @@ print(resp.choices[0].message.content)
 
 Problem: OpenAI tool declarations entered the server agent loop, causing unknown
 client tools to fail and same-named tools to run under the wrong executor.
-Decision: reuse `lib.agent_core.direct_stream` through the shared HTTP resource
-adapter for explicit client catalogs. Alternatives rejected: allowing unknown
-server handlers does not transfer execution authority; adding a second model
-loop duplicates routing, retry and settlement ownership. Verification lives in
-`test_compat_client_tools` and `test_chat_stream_direct`.
+Decision: route `/v1/*` compatibility traffic directly through the native Rust
+adapter (`packages/tofu-front-rs/host/src/routes/compat_llm.rs`) backed by
+`tofu-model-routing` and `packages/tofu-front-rs/host/src/routes/llm_live.rs`
+for explicit client catalogs. Alternatives rejected: allowing unknown server
+handlers does not transfer execution authority; adding a second model loop
+duplicates routing, retry and settlement ownership.
 
-### 4.2 Anthropic SDK
+### 4.2 Anthropic SDK & Claude Code
 
-```python
-from anthropic import Anthropic
-client = Anthropic(api_key="tofu_live_…",
-                   base_url="https://your-tofu")
-
-msg = client.messages.create(
-    model="claude-opus-4-7",
-    max_tokens=8192,
-    messages=[{"role":"user","content":"Hi"}],
-    thinking={"type":"enabled","budget_tokens":16384},
-)
+```bash
+export ANTHROPIC_BASE_URL="https://your-tofu"
+export ANTHROPIC_API_KEY="tofu_live_…"
+claude
 ```
 
 * Both `Authorization: Bearer …` and `x-api-key` headers are accepted.
-* `thinking.budget_tokens` maps onto Tofu's depth ladder.
-* Streaming uses Anthropic's named events
-  (`message_start`/`content_block_delta`/`message_stop`) — full SDK
-  compatibility.
-* `POST /v1/messages/count_tokens` works.
+* Full preservation of `tools`, array `system` blocks with `cache_control`, `tool_choice`, `thinking.budget_tokens`, `stop_sequences`, `top_p`, `top_k`, and `anthropic-beta`.
+* Streaming translates `thinking_delta`, `tool_use`/`input_json_delta`, and named Anthropic events across Anthropic, OpenAI, and Responses upstreams.
+* `POST /v1/messages/count_tokens` accounts for `system`, `tools`, and `messages`.
 
-### 4.3 LangChain, OpenWebUI, Cline, etc.
+### 4.3 Codex CLI, OpenAI Agents SDK, Cursor, Cline, OpenWebUI
 
-Anything that accepts an OpenAI- or Anthropic-compatible base URL
-works unchanged. Common bases:
+Anything speaking OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), or MCP (`/mcp` / `tofu mcp-serve`) connects directly with zero glue:
 
-* OpenWebUI / LangChain `ChatOpenAI(base_url="…/v1", api_key=…)`
-* Cline / Continue.dev: pick "OpenAI-compatible" provider, paste
-  `https://your-tofu/v1` and the Tofu key.
-* Aider: `--openai-api-base https://your-tofu/v1 --openai-api-key tofu_live_…`
+* Codex CLI / OpenAI Agents SDK: `base_url="https://your-tofu/v1"` (`POST /v1/responses`)
+* Claude Code / Anthropic SDK: `base_url="https://your-tofu"` (`POST /v1/messages`)
+* Cursor / Cline / Continue / OpenWebUI / LangChain: `base_url="https://your-tofu/v1"` (`POST /v1/chat/completions`, `GET /v1/models`)
+* MCP clients (Claude Code / Cursor / Codex / Antigravity): Streamable HTTP `https://your-tofu/mcp` or stdio `tofu mcp-serve --profile all`
 
-### 4.4 Native SDKs
+### 4.4 Native Rust CLI & TypeScript SDK
 
-For full access to Tofu-only features (tasks, capabilities, agents,
-webhooks):
+For full access to ToFu-native features (conversations & conv-supervision 5 primitives, tasks, capabilities, knowledge, research, office, skills, MCP, model-routing, keys, webhooks, plugins):
 
-| Language    | Path                  | Notes                              |
-|-------------|-----------------------|-------------------------------------|
-| Python      | clients/typescript/     | `pip install -e clients/[cli]`. Provides the `tofu` CLI. |
-| TypeScript  | `clients/typescript/` | Works in Node 18+, browsers, Cloudflare Workers, Vercel Edge, Deno, Bun. |
+| Surface | Path | Notes |
+|---------|------|-------|
+| Native Rust CLI (`tofu`) | `packages/tofu-cli/` | Single static binary providing `tofu conv`, `tofu mcp-serve`, `tofu keys`, `tofu webhooks`, `tofu plugin`, `tofu project-memory`, `tofu ctl`. |
+| TypeScript SDK (`@rangehow/tofu-sdk`) | `clients/typescript/` | Zero-runtime-dependency ESM SDK covering `conversations` (incl. 5 supervision primitives), `knowledge`, `research`, `office`, `skills`, `mcp`, `modelRouting`, `tasks`, `agents`, `keys`, `webhooks`, `projectDispatch`. Works in Node 18+, browsers, Deno, Bun, and edge runtimes. |
 
-### 4.5 In-process façade (`import tofu`)
-
-The separate storage-free `tofu_agent.AgentRuntime` runs every submitted
-execution by default (`max_inflight=None` or `0` is unlimited); a positive
-explicit limit or `TOFU_AGENT_MAX_INFLIGHT` is an operator cap. See
-[developer runtime](../DEVELOPER_RUNTIME.md) for executor ownership, async
-observation and teardown.
-
-When your code runs **in the same Python process** as Tofu (an embedding
-Flask/FastAPI app, a notebook, a worker that imported the package), use the
-top-level `tofu` façade instead of the HTTP API — no socket, no SSE
-re-parsing, and crucially **no vendoring of `lib/` internals**. It calls the
-exact same orchestrator the HTTP route does.
-
-```python
-import tofu
-
-# Blocking turn — mirrors POST /api/v4/chat/completions (stream=false).
-res = tofu.chat(
-    messages=[{"role": "user", "content": "Summarise this as JSON"}],
-    model="claude-opus-4-7",
-    response_format={"type": "json_object"},
-    config={"thinkingDepth": "high", "tools": ["search"]},
-)
-if res.ok:
-    print(res.content, res.usage)
-else:
-    print("failed:", res.error["kind"], res.error["message"])   # typed envelope
-
-# Streaming — yields the SAME native event dicts as §3.6.1.
-for ev in tofu.stream(messages=[{"role": "user", "content": "Hi"}],
-                      model="claude-opus-4-7"):
-    if ev["type"] == "delta" and ev.get("content"):
-        print(ev["content"], end="", flush=True)
-
-caps = tofu.capabilities()   # same payload as GET /api/v4/capabilities
-```
-
-* **Request knobs** mirror the HTTP chat body (`model`, `messages`,
-  `response_format`, `tools`, `temperature`, `max_tokens`, `config`, …);
-  explicit `config` values win over the top-level knobs.
-* **`tofu.chat`** returns a `ChatResult` — inspect `res.ok` /
-  `res.error["kind"]`, not just `res.content` (a turn can finish empty with a
-  typed error envelope per §3.8).
-* **`tofu.stream`** yields the native event vocabulary directly (switch on
-  `ev["type"]`); the terminal `done` event carries `error` on failure.
-* **Out of scope by design:** multi-user **billing** and **BYO ephemeral
-  providers** are HTTP-key-scoped and remain `/api/v4/*`-only. The in-process
-  façade is for trusted same-process embedders. Use the HTTP API / `tofu-sdk`
-  when you need those.
-* The kernel both surfaces share lives in `packages/tofu-tasks/`
-  (`build_chat_config` / `run_chat_sync` / `run_chat_stream`), so the HTTP
-  route and `import tofu` can never drift on how a request becomes a task.
+> Note: the legacy Python SDK and in-process `import tofu` façade were retired with the Rust cutover (`docs/RUST_REWRITE_EVIDENCE.md`). External callers integrate via `/api/v4/*`, `/v1/*`, `/mcp`, `@rangehow/tofu-sdk`, or the `tofu` CLI.
 
 ---
 

@@ -34,6 +34,16 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     truncate_chars_str(s, max_chars).to_owned()
 }
 
+/// Strip trailing `/` and `\` project path separators without allocating.
+pub fn normalize_project_path_str(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
+}
+
+/// Strip trailing `/` and `\` project path separators into an owned `String`.
+pub fn normalize_project_path(path: &str) -> String {
+    normalize_project_path_str(path).to_owned()
+}
+
 /// Constant-time byte-slice comparison (timing-safe for tokens, HMACs, CSRF
 /// state, and digests; avoids early exit on both content and length mismatch).
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
@@ -299,5 +309,15 @@ mod tests {
         assert_eq!(python_float_repr(f64::NAN), "nan");
         assert_eq!(python_float_repr(f64::INFINITY), "inf");
         assert_eq!(python_float_repr(f64::NEG_INFINITY), "-inf");
+    }
+
+    #[test]
+    fn normalize_project_path_strips_trailing_slashes_and_backslashes() {
+        assert_eq!(normalize_project_path_str(""), "");
+        assert_eq!(normalize_project_path(""), "");
+        assert_eq!(normalize_project_path_str("/"), "");
+        assert_eq!(normalize_project_path_str("/a/b/c///"), "/a/b/c");
+        assert_eq!(normalize_project_path(r"C:\repo\proj\\\"), r"C:\repo\proj");
+        assert_eq!(normalize_project_path("/a/b/\\"), "/a/b");
     }
 }

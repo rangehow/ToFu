@@ -105,27 +105,7 @@ pub fn json_f64(v: f64) -> Value {
 }
 
 /// Python-style truthiness on JSON values.
-pub fn py_truthy(v: Option<&Value>) -> bool {
-    let Some(v) = v else {
-        return false;
-    };
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else {
-                n.as_f64().is_some_and(|f| f != 0.0)
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(arr) => !arr.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy_opt as py_truthy;
 
 /// Python `str(value or "")` for JSON values.
 pub fn py_text_or_empty(v: Option<&Value>) -> String {
@@ -139,16 +119,7 @@ pub fn py_text_or_empty(v: Option<&Value>) -> String {
 }
 
 /// Python `str(value)` for JSON scalars.
-pub fn py_str(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
+pub use tofu_contracts::py_compat::py_str_scalar as py_str;
 
 /// Python `float(value or 0.0)` accepting numbers or numeric strings.
 pub fn py_float_or_zero(v: Option<&Value>) -> Result<f64, RoutingError> {

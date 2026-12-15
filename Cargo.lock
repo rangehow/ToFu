@@ -3089,6 +3089,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tofu-bytes-util",
+ "tofu-contracts",
 ]
 
 [[package]]
@@ -3125,15 +3126,20 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "libc",
+ "rmcp",
  "rustix",
  "rustls",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tofu-contracts",
  "tofu-core-utils",
  "tofu-manager",
  "tofu-memory",
  "tofu-model-routing",
+ "tofu-search-native",
+ "tokio",
+ "toml",
  "ureq",
  "webpki-roots 1.0.12",
 ]
@@ -3254,6 +3260,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tofu-bytes-util",
+ "tofu-contracts",
  "url",
  "uuid",
  "zstd",
@@ -3281,6 +3288,7 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "tofu-bytes-util",
  "tofu-compaction",
  "tofu-contracts",
  "tofu-harness-index",
@@ -3311,6 +3319,7 @@ dependencies = [
  "regex",
  "reqwest",
  "ring",
+ "rmcp",
  "rustix",
  "rustls",
  "serde",
@@ -3346,10 +3355,12 @@ dependencies = [
  "tofu-search-native",
  "tofu-storage-client",
  "tofu-tasks",
+ "tofu-trading",
  "tofu-turn-lifecycle",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "toml",
  "url",
  "webpki-roots 1.0.12",
 ]
@@ -3423,6 +3434,7 @@ dependencies = [
  "tempfile",
  "tofu-bytes-util",
  "tofu-channels-router",
+ "tofu-contracts",
  "tofu-core-rs",
  "tofu-core-utils",
  "tofu-db",
@@ -3439,6 +3451,7 @@ dependencies = [
 name = "tofu-media-studio"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "flate2",
  "fs2",
@@ -3450,6 +3463,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "url",
 ]
 
@@ -3477,6 +3491,7 @@ dependencies = [
  "regex",
  "serde_json",
  "tofu-bytes-util",
+ "tofu-contracts",
  "url",
 ]
 
@@ -3506,6 +3521,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tofu-bytes-util",
+ "tofu-contracts",
  "tofu-paper",
  "tofu-resource-fabric",
  "tofu-runtime-ops",
@@ -3562,6 +3578,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "tokio",
  "url",
  "uuid",
@@ -3583,6 +3600,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tofu-bytes-util",
+ "tofu-contracts",
  "unicode-general-category",
  "unicode-normalization",
  "url",
@@ -3642,6 +3660,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tofu-bytes-util",
  "url",
 ]
 
@@ -3829,6 +3848,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "tofu-bytes-util",
+ "tofu-contracts",
  "uuid",
 ]
 
@@ -3841,6 +3861,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tofu-api-contracts",
+ "tofu-bytes-util",
 ]
 
 [[package]]

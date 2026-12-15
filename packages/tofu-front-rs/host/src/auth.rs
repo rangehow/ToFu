@@ -35,6 +35,13 @@ pub const ALL_SCOPES: &[&str] = &[
     "agents:image",
     "agents:mcp",
     "agents:run",
+    "mcp:serve",
+    "mcp:memory",
+    "mcp:knowledge",
+    "mcp:research",
+    "mcp:office",
+    "mcp:search",
+    "mcp:conv",
     "webhooks",
     "capabilities",
     "automations:read",
@@ -208,6 +215,8 @@ fn require_value_user_id(value: i64, context: &str) -> Result<i64, String> {
 /// Synthetic full-privilege context for `mode=open` requests. The literal
 /// `local` principal keeps audit and idempotency state stable without a
 /// persisted credential row.
+// TODO(enterprise): single-user `PERSONAL_USER_ID` open-mode shortcut; enterprise deployments
+// run with default-deny auth and explicit tenant/user identity on every request.
 pub fn local_admin_context() -> AuthContext {
     AuthContext {
         key_id: "local".to_string(),

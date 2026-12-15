@@ -68,6 +68,30 @@ fn channel_outbox_reads_stay_in_the_configured_owner_and_index() {
         ),
         Some(false)
     );
+    for ch in ["feishu", "telegram", "webhook"] {
+        assert_eq!(
+            scope(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": 7,
+                    "key": format!("u7/account/{ch}"),
+                })
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            scope(
+                "record.get",
+                json!({
+                    "namespace": "channels.v1",
+                    "user_id": 7,
+                    "key": format!("u8/account/{ch}"),
+                })
+            ),
+            Some(false)
+        );
+    }
 }
 
 #[test]
@@ -393,5 +417,71 @@ fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
     assert_eq!(
         supported_kind("worker_job.get", false, false, false),
         Some("query")
+    );
+}
+
+#[test]
+fn public_pages_records_enforce_owner_and_hex_key_scope_on_sql_sidecar() {
+    use super::desktop_and_knowledge::resource_record_kind;
+
+    let ns = crate::contract::PUBLIC_PAGES_NAMESPACE;
+    let secret = "0123456789abcdef0123456789abcdef";
+    let own_key = format!("7:{secret}");
+
+    let list_ok = json!({
+        "namespace": ns,
+        "prefix": "7:",
+        "after_key": "",
+        "limit": 256,
+        "user_id": 7,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.list", list_ok.as_object().unwrap()),
+        Some("query")
+    );
+
+    let list_cross_owner = json!({
+        "namespace": ns,
+        "prefix": "8:",
+        "user_id": 7,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.list", list_cross_owner.as_object().unwrap()),
+        None
+    );
+
+    let put_ok = json!({
+        "namespace": ns,
+        "key": own_key,
+        "user_id": 7,
+        "value": { "owner_id": 7, "token": format!("7-{secret}") },
+        "expected_version": 0,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.put", put_ok.as_object().unwrap()),
+        Some("command")
+    );
+
+    let put_bad_key = json!({
+        "namespace": ns,
+        "key": "7:not-32-hex",
+        "user_id": 7,
+        "value": { "owner_id": 7 },
+        "expected_version": 0,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.put", put_bad_key.as_object().unwrap()),
+        None
+    );
+
+    let delete_ok = json!({
+        "namespace": ns,
+        "key": own_key,
+        "user_id": 7,
+        "expected_version": 1,
+    });
+    assert_eq!(
+        resource_record_kind(7, "record.delete", delete_ok.as_object().unwrap()),
+        Some("command")
     );
 }

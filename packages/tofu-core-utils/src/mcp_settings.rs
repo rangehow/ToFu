@@ -1,8 +1,13 @@
 //! The API, resident and MCP host share the per-owner Settings file lock.
 
+#[cfg(not(unix))]
+use fs2::FileExt;
+#[cfg(unix)]
 use rustix::fs::{flock, open, FlockOperation, Mode, OFlags};
 use serde_json::{json, Map, Value};
 use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::{self, OpenOptions};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,23 +36,53 @@ pub struct McpSettingsFile<'a> {
 
 impl<'a> McpSettingsFile<'a> {
     pub fn open(path: &'a Path) -> Result<Self, McpSettingsError> {
-        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let mode = Mode::RUSR | Mode::WUSR;
-        let lock = File::from(
-            open(
-                path.with_extension("json.lock"),
-                OFlags::RDWR | OFlags::CREATE | flags,
-                mode,
-            )
-            .map_err(open_error)?,
-        );
-        if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            return Err(McpSettingsError::Unavailable);
-        }
-        flock(&lock, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| McpSettingsError::Unavailable)?;
-        let file =
-            File::from(open(path, OFlags::RDONLY | flags, Mode::empty()).map_err(open_error)?);
+        #[cfg(unix)]
+        let (lock, file) = {
+            let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let mode = Mode::RUSR | Mode::WUSR;
+            let lock = File::from(
+                open(
+                    path.with_extension("json.lock"),
+                    OFlags::RDWR | OFlags::CREATE | flags,
+                    mode,
+                )
+                .map_err(open_error)?,
+            );
+            if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                return Err(McpSettingsError::Unavailable);
+            }
+            flock(&lock, FlockOperation::NonBlockingLockExclusive)
+                .map_err(|_| McpSettingsError::Unavailable)?;
+            let file =
+                File::from(open(path, OFlags::RDONLY | flags, Mode::empty()).map_err(open_error)?);
+            (lock, file)
+        };
+        #[cfg(not(unix))]
+        let (lock, file) = {
+            let lock_path = path.with_extension("json.lock");
+            if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(McpSettingsError::Unavailable);
+                }
+            }
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&lock_path)
+                .map_err(io_open_error)?;
+            if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                return Err(McpSettingsError::Unavailable);
+            }
+            lock.try_lock_exclusive()
+                .map_err(|_| McpSettingsError::Unavailable)?;
+            let meta = fs::symlink_metadata(path).map_err(io_open_error)?;
+            if meta.file_type().is_symlink() {
+                return Err(McpSettingsError::Unavailable);
+            }
+            let file = File::open(path).map_err(io_open_error)?;
+            (lock, file)
+        };
         if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
             return Err(McpSettingsError::Unavailable);
         }
@@ -132,9 +167,18 @@ impl<'a> McpSettingsFile<'a> {
     }
 }
 
+#[cfg(unix)]
 fn open_error(error: rustix::io::Errno) -> McpSettingsError {
     match error {
         rustix::io::Errno::NOENT => McpSettingsError::Missing,
+        _ => McpSettingsError::Unavailable,
+    }
+}
+
+#[cfg(not(unix))]
+fn io_open_error(error: std::io::Error) -> McpSettingsError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => McpSettingsError::Missing,
         _ => McpSettingsError::Unavailable,
     }
 }
@@ -143,6 +187,7 @@ fn open_error(error: rustix::io::Errno) -> McpSettingsError {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -186,14 +231,17 @@ mod tests {
         drop(held);
 
         // Symlinked settings path rejected via O_NOFOLLOW -> Unavailable
-        let real = dir.path().join("real.json");
-        let link = dir.path().join("link.json");
-        fs::write(&real, r#"{"srv":{"enabled":true}}"#).unwrap();
-        symlink(&real, &link).unwrap();
-        assert!(matches!(
-            McpSettingsFile::open(&link),
-            Err(McpSettingsError::Unavailable)
-        ));
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            let link = dir.path().join("link.json");
+            fs::write(&real, r#"{"srv":{"enabled":true}}"#).unwrap();
+            symlink(&real, &link).unwrap();
+            assert!(matches!(
+                McpSettingsFile::open(&link),
+                Err(McpSettingsError::Unavailable)
+            ));
+        }
     }
 
     #[test]

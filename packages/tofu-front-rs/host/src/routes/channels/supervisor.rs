@@ -1,11 +1,12 @@
 //! Unified multi-owner Rust channel supervisor and canonical outbox drainer.
 //!
 //! Discovers enabled channel accounts across ALL owners in `channels.v1`
-//! (`u{owner}/account/{wechat,wecom,qq,github}` — never hardcoding owner 1),
-//! manages live native sessions for WeChat, WeCom, and QQ, drains pending
-//! GitHub inbound events (`u{owner}/event/github:*`), and continuously drains
-//! `u{owner}/outbox-active/{wechat,wecom,qq}:*` in per-thread `queueSeq` order
-//! with platform chunking and truthful error/deferral/auth-expiry handling.
+//! using the contract-driven channel registry (`wechat`, `wecom`, `qq`,
+//! `feishu`, `telegram`, `webhook`, `github` — never hardcoding owner 1),
+//! manages live native sessions, drains pending GitHub inbound events, and
+//! continuously drains `u{owner}/outbox-active/{channel}:*` in per-thread
+//! `queueSeq` order with semantic chunking, P4 `unknown` reconciliation, and
+//! truthful error/deferral/auth-expiry handling.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,17 +17,18 @@ use serde_json::{json, Map, Value};
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 
-use tofu_channels_router::channels::{model, outbox};
+use tofu_channels_router::channels::{model, outbox, platforms, registry};
 
-use crate::routes::{now_millis, NativeRoutes};
+use crate::routes::{now_millis, now_seconds, NativeRoutes};
 
 use super::inbound_delivery::{
     account_binding, drain_pending_github_events, remove_outbox_active_index,
     set_account_status_if_matches, update_thread_bot_reply, SendOutcome,
 };
 use super::{
-    qq_bridge, store_get_with, store_put_with, store_scan_keys_with, store_scan_with,
-    wechat_bridge, wecom_bridge,
+    feishu_bridge, protocol_bridge, qq_bridge, store_get_with, store_put_with,
+    store_scan_keys_with, store_scan_with, telegram_bridge, webhook_bridge, wechat_bridge,
+    wecom_bridge,
 };
 
 /// Existing channel supervision cadence (matches docs/CHANNELS.md C6/C12).
@@ -36,7 +38,8 @@ const RECONCILE_TICK: Duration = Duration::from_secs(30);
 /// writing pending events) while at least one channel account is enabled.
 const OUTBOX_WATCH_TICK: Duration = Duration::from_secs(1);
 
-/// Optional endpoint overrides used by deterministic loopback integration tests.
+/// Optional endpoint & protocol-adapter overrides used by deterministic
+/// loopback integration tests and out-of-process `channel_protocol_v1` adapters.
 #[derive(Clone, Debug, Default)]
 pub struct SupervisorOverrides {
     pub wechat_api_base: Option<String>,
@@ -44,6 +47,10 @@ pub struct SupervisorOverrides {
     pub wecom_heartbeat: Option<Duration>,
     pub qq_endpoints: Option<qq_bridge::QQEndpoints>,
     pub qq_heartbeat: Option<Duration>,
+    pub feishu_endpoints: Option<feishu_bridge::FeishuEndpoints>,
+    pub telegram_endpoints: Option<telegram_bridge::TelegramEndpoints>,
+    pub webhook_target_url: Option<String>,
+    pub protocol_handles: HashMap<(i64, String), protocol_bridge::ProtocolAdapterHandle>,
 }
 
 /// Handle to the running channel supervisor, supporting graceful shutdown.
@@ -97,6 +104,7 @@ struct ActiveSession {
     task: JoinHandle<()>,
     wecom_handle: Option<wecom_bridge::WeComHandle>,
     qq_tokens: Option<qq_bridge::QQTokenCache>,
+    feishu_tokens: Option<feishu_bridge::FeishuTokenCache>,
 }
 
 impl ActiveSession {
@@ -120,7 +128,8 @@ struct DiscoveredAccount {
     record: Map<String, Value>,
 }
 
-/// Parse a `channels.v1` key matching `u{owner}/account/{channel}`.
+/// Parse a `channels.v1` key matching `u{owner}/account/{channel}` against
+/// the contract-driven channel registry (ignoring retired channels like `dx`).
 pub(crate) fn parse_account_key(key: &str) -> Option<(i64, String)> {
     let rest = key.strip_prefix('u')?;
     let (owner_str, channel) = rest.split_once("/account/")?;
@@ -128,7 +137,7 @@ pub(crate) fn parse_account_key(key: &str) -> Option<(i64, String)> {
         return None;
     }
     let owner = owner_str.parse::<i64>().ok().filter(|&n| n > 0)?;
-    if matches!(channel, "wechat" | "wecom" | "qq" | "github") {
+    if registry::lookup(channel).is_some_and(|spec| !spec.retired) {
         Some((owner, channel.to_owned()))
     } else {
         None
@@ -191,6 +200,7 @@ async fn run_supervisor(
     let outbox_wake = routes.channel_outbox_wake();
     let mut sessions: HashMap<(i64, String), ActiveSession> = HashMap::new();
     let mut qq_token_caches: HashMap<i64, qq_bridge::QQTokenCache> = HashMap::new();
+    let mut feishu_token_caches: HashMap<i64, feishu_bridge::FeishuTokenCache> = HashMap::new();
 
     let mut reconcile_interval = tokio::time::interval(RECONCILE_TICK);
     reconcile_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -205,6 +215,7 @@ async fn run_supervisor(
         &current_accounts,
         &mut sessions,
         &mut qq_token_caches,
+        &mut feishu_token_caches,
     )
     .await;
     let mut next_retry_at_ms = drain_all_owners(
@@ -213,6 +224,7 @@ async fn run_supervisor(
         &current_accounts,
         &mut sessions,
         &mut qq_token_caches,
+        &mut feishu_token_caches,
     )
     .await;
 
@@ -251,6 +263,7 @@ async fn run_supervisor(
                     &current_accounts,
                     &mut sessions,
                     &mut qq_token_caches,
+                    &mut feishu_token_caches,
                 )
                 .await;
                 next_retry_at_ms = drain_all_owners(
@@ -259,6 +272,7 @@ async fn run_supervisor(
                     &current_accounts,
                     &mut sessions,
                     &mut qq_token_caches,
+                    &mut feishu_token_caches,
                 )
                 .await;
             }
@@ -277,6 +291,7 @@ async fn run_supervisor(
                         &current_accounts,
                         &mut sessions,
                         &mut qq_token_caches,
+                        &mut feishu_token_caches,
                     )
                     .await;
                 } else if reaped > 0 {
@@ -286,6 +301,7 @@ async fn run_supervisor(
                         &current_accounts,
                         &mut sessions,
                         &mut qq_token_caches,
+                        &mut feishu_token_caches,
                     )
                     .await;
                 }
@@ -295,6 +311,7 @@ async fn run_supervisor(
                     &current_accounts,
                     &mut sessions,
                     &mut qq_token_caches,
+                    &mut feishu_token_caches,
                 )
                 .await;
             }
@@ -339,15 +356,25 @@ async fn reconcile_sessions(
     accounts: &[DiscoveredAccount],
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) {
     reap_finished_sessions(sessions).await;
 
     let mut desired: BTreeMap<(i64, String), &Map<String, Value>> = BTreeMap::new();
     for acc in accounts {
+        // Out-of-process protocol_handles are externally managed.
+        if overrides
+            .protocol_handles
+            .contains_key(&(acc.owner, acc.channel.clone()))
+        {
+            continue;
+        }
         let ready = match acc.channel.as_str() {
             "wechat" => wechat_bridge::account_ready_for_session(&acc.record),
             "wecom" => wecom_bridge::account_ready_for_session(&acc.record),
             "qq" => qq_bridge::account_ready_for_session(&acc.record),
+            "feishu" => feishu_bridge::account_ready_for_session(&acc.record),
+            "telegram" => telegram_bridge::account_ready_for_session(&acc.record),
             _ => false,
         };
         if ready && !account_is_terminal_stopped(&acc.record) {
@@ -402,6 +429,7 @@ async fn reconcile_sessions(
                     task,
                     wecom_handle: None,
                     qq_tokens: None,
+                    feishu_tokens: None,
                 }
             }
             "wecom" => {
@@ -429,6 +457,7 @@ async fn reconcile_sessions(
                     task,
                     wecom_handle: Some(handle),
                     qq_tokens: None,
+                    feishu_tokens: None,
                 }
             }
             "qq" => {
@@ -455,6 +484,60 @@ async fn reconcile_sessions(
                     task,
                     wecom_handle: None,
                     qq_tokens: Some(token_cache),
+                    feishu_tokens: None,
+                }
+            }
+            "feishu" => {
+                let token_cache = feishu_token_caches.entry(owner).or_default().clone();
+                let task_cache = token_cache.clone();
+                let ep_override = overrides
+                    .feishu_endpoints
+                    .clone()
+                    .or_else(|| routes.feishu_endpoints_override());
+                let task = crate::spawn_task(async move {
+                    feishu_bridge::run_session(
+                        task_routes,
+                        owner,
+                        task_cache,
+                        stop_rx,
+                        task_flag,
+                        ep_override,
+                    )
+                    .await;
+                });
+                ActiveSession {
+                    binding,
+                    stop_tx: Some(stop_tx),
+                    stop_flag,
+                    task,
+                    wecom_handle: None,
+                    qq_tokens: None,
+                    feishu_tokens: Some(token_cache),
+                }
+            }
+            "telegram" => {
+                let ep_override = overrides
+                    .telegram_endpoints
+                    .clone()
+                    .or_else(|| routes.telegram_endpoints_override());
+                let task = crate::spawn_task(async move {
+                    telegram_bridge::run_session(
+                        task_routes,
+                        owner,
+                        stop_rx,
+                        task_flag,
+                        ep_override,
+                    )
+                    .await;
+                });
+                ActiveSession {
+                    binding,
+                    stop_tx: Some(stop_tx),
+                    stop_flag,
+                    task,
+                    wecom_handle: None,
+                    qq_tokens: None,
+                    feishu_tokens: None,
                 }
             }
             _ => continue,
@@ -469,6 +552,7 @@ async fn drain_all_owners(
     accounts: &[DiscoveredAccount],
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> Option<i64> {
     let mut earliest_retry: Option<i64> = None;
     let mut github_owners = HashSet::new();
@@ -499,6 +583,7 @@ async fn drain_all_owners(
             &acc.record,
             sessions,
             qq_token_caches,
+            feishu_token_caches,
         )
         .await;
         if let Some(at) = retry {
@@ -510,6 +595,7 @@ async fn drain_all_owners(
 
 /// Drain `u{owner}/outbox-active/{channel}:*` in per-thread `queueSeq` order
 /// for one `(owner, channel)`. Public within crate for direct behavioral tests.
+#[allow(clippy::too_many_arguments)]
 async fn drain_outbox_for_channel(
     routes: &NativeRoutes,
     overrides: &SupervisorOverrides,
@@ -518,6 +604,7 @@ async fn drain_outbox_for_channel(
     account: &Map<String, Value>,
     sessions: &mut HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> Option<i64> {
     let prefix = format!("u{owner}/outbox-active/{channel}:");
     let Ok(index_rows) = store_scan_with(&routes.store, &prefix).await else {
@@ -565,20 +652,12 @@ async fn drain_outbox_for_channel(
         .iter()
         .map(|(_, item, _, _, _)| Value::Object(item.clone()))
         .collect();
-    let Ok(plan) = outbox::dispatch(
-        "channels.outbox.plan_execute_pass",
-        &json!({ "items": item_values }),
-    ) else {
-        return None;
-    };
+    let groups = outbox::plan_execute_pass(&item_values);
 
     let mut earliest_retry: Option<i64> = None;
 
-    for group in plan["groups"].as_array().into_iter().flatten() {
-        for idx_val in group.as_array().into_iter().flatten() {
-            let Some(pos) = idx_val.as_u64().map(|n| n as usize) else {
-                continue;
-            };
+    for group in groups {
+        for pos in group {
             let Some((outbox_key, mut item, mut item_ver, index_key, index_ver)) =
                 loaded.get(pos).cloned()
             else {
@@ -596,7 +675,11 @@ async fn drain_outbox_for_channel(
                 break;
             }
 
-            let state = item.get("state").and_then(Value::as_str).unwrap_or("");
+            let state = item
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             if state == "unknown"
                 && item
                     .get("trackPartSubmission")
@@ -604,48 +687,6 @@ async fn drain_outbox_for_channel(
                     .unwrap_or(false)
             {
                 // Tracked file submissions hold without blind resend (C12).
-                break;
-            }
-
-            // Transition queued -> sending (or resume interrupted sending/unknown text).
-            if state == "queued" {
-                let claimed = match outbox::dispatch(
-                    "channels.outbox.transition_claim",
-                    &json!({ "record": Value::Object(item.clone()), "now_ms": now }),
-                ) {
-                    Ok(v) if v["changed"] == true => v["record"].as_object().cloned(),
-                    _ => None,
-                };
-                let Some(mut claimed_map) = claimed else {
-                    break;
-                };
-                claimed_map.insert("updatedAtMs".to_owned(), json!(now));
-                match store_put_with(&routes.store, &outbox_key, claimed_map.clone(), item_ver)
-                    .await
-                {
-                    Ok(ver) => {
-                        item = claimed_map;
-                        item_ver = ver;
-                    }
-                    Err(_) => break,
-                }
-            } else if state == "unknown" {
-                // Re-claim unknown bot text item as sending before retrying.
-                let mut reclaimed = item.clone();
-                reclaimed.insert("state".to_owned(), json!("sending"));
-                reclaimed.insert("attemptAtMs".to_owned(), json!(now));
-                reclaimed.insert("updatedAtMs".to_owned(), json!(now));
-                reclaimed.remove("notBeforeMs");
-                reclaimed.remove("errorDetail");
-                match store_put_with(&routes.store, &outbox_key, reclaimed.clone(), item_ver).await
-                {
-                    Ok(ver) => {
-                        item = reclaimed;
-                        item_ver = ver;
-                    }
-                    Err(_) => break,
-                }
-            } else if state != "sending" {
                 break;
             }
 
@@ -687,17 +728,108 @@ async fn drain_outbox_for_channel(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
+
+            // Transition queued -> sending, or run P4 4-rung reconciliation for `unknown`.
+            if state == "queued" {
+                let claimed =
+                    match outbox::transition_claim(&Value::Object(item.clone()), now, None) {
+                        Ok(Some(rec)) => Some(rec),
+                        _ => None,
+                    };
+                let Some(mut claimed_map) = claimed else {
+                    break;
+                };
+                claimed_map.insert("updatedAtMs".to_owned(), json!(now));
+                match store_put_with(&routes.store, &outbox_key, claimed_map.clone(), item_ver)
+                    .await
+                {
+                    Ok(ver) => {
+                        item = claimed_map;
+                        item_ver = ver;
+                    }
+                    Err(_) => break,
+                }
+            } else if state == "unknown" {
+                // P4 Rung 1 & 2: query protocol adapter `lookup` / `history` for positive proof.
+                if let Some(handle) = overrides.protocol_handles.get(&(owner, channel.to_owned())) {
+                    let attempt_at_ms =
+                        item.get("attemptAtMs").and_then(Value::as_i64).unwrap_or(0);
+                    if let Some(ext_id) = handle
+                        .reconcile_unknown(&tk.kind, &peer, &item_id, attempt_at_ms)
+                        .await
+                    {
+                        let mut reconciled = item.clone();
+                        reconciled.insert("state".to_owned(), json!("sent"));
+                        reconciled.insert("error".to_owned(), Value::Null);
+                        reconciled.insert(
+                            "externalId".to_owned(),
+                            if ext_id.is_empty() {
+                                Value::Null
+                            } else {
+                                json!(ext_id)
+                            },
+                        );
+                        reconciled.remove("errorDetail");
+                        reconciled.insert("updatedAtMs".to_owned(), json!(now_millis()));
+                        if store_put_with(&routes.store, &outbox_key, reconciled, item_ver)
+                            .await
+                            .is_ok()
+                        {
+                            let _ =
+                                remove_outbox_active_index(&routes.store, &index_key, index_ver)
+                                    .await;
+                        }
+                        continue;
+                    }
+                }
+
+                // P4 Rung 3: idempotent platform-side dedup retry (QQ passive window with `qq_msg_seq`).
+                let allow_idempotent_retry = if channel == "qq" {
+                    let thread_rec =
+                        store_get_with(&routes.store, &format!("u{owner}/thread/{thread_str}"))
+                            .await
+                            .ok()
+                            .and_then(|(rec, _)| rec)
+                            .unwrap_or_default();
+                    let bot_reply = thread_rec.get("botReply").cloned().unwrap_or(Value::Null);
+                    platforms::qq_passive_allowed(&tk.kind, &bot_reply, now_seconds())
+                } else {
+                    false
+                };
+
+                if allow_idempotent_retry {
+                    let mut reclaimed = item.clone();
+                    reclaimed.insert("state".to_owned(), json!("sending"));
+                    reclaimed.insert("attemptAtMs".to_owned(), json!(now));
+                    reclaimed.insert("updatedAtMs".to_owned(), json!(now));
+                    reclaimed.remove("notBeforeMs");
+                    reclaimed.remove("errorDetail");
+                    match store_put_with(&routes.store, &outbox_key, reclaimed.clone(), item_ver)
+                        .await
+                    {
+                        Ok(ver) => {
+                            item = reclaimed;
+                            item_ver = ver;
+                        }
+                        Err(_) => break,
+                    }
+                } else {
+                    // P4 Rung 4: hold ONLY this thread without blind resend; owner may
+                    // explicitly retry via `POST /api/v4/channels/outbox/{id}/retry`.
+                    break;
+                }
+            } else if state != "sending" {
+                break;
+            }
+
             let text = item
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
 
-            // Platform-documented chunking (WeCom 20480 UTF-8 bytes; QQ & WeChat single send).
-            let max_bytes = match channel {
-                "wecom" => Some(wecom_bridge::max_markdown_bytes()),
-                _ => None,
-            };
+            // Registry-driven platform byte limit (semantic chunking preserves code fences & lists).
+            let max_bytes = registry::lookup(channel).and_then(|spec| spec.max_text_bytes);
 
             let outcome = send_item_with_chunking(
                 routes,
@@ -716,6 +848,7 @@ async fn drain_outbox_for_channel(
                 max_bytes,
                 sessions,
                 qq_token_caches,
+                feishu_token_caches,
             )
             .await;
 
@@ -727,30 +860,22 @@ async fn drain_outbox_for_channel(
                     if let Some(reply) = updated_reply {
                         update_thread_bot_reply(&routes.store, owner, &thread_str, reply).await;
                     }
-                    if let Ok(settled) = outbox::dispatch(
-                        "channels.outbox.transition_settle_send",
+                    if let Ok(Some(mut next)) = outbox::transition_settle_send(
+                        &Value::Object(item.clone()),
                         &json!({
-                            "record": Value::Object(item.clone()),
-                            "result": {
-                                "ok": true,
-                                "externalId": external_id,
-                                "clientId": item_id,
-                            }
+                            "ok": true,
+                            "externalId": external_id,
+                            "clientId": item_id,
                         }),
                     ) {
-                        if let Some(mut next) = settled["record"].as_object().cloned() {
-                            next.insert("updatedAtMs".to_owned(), json!(now_millis()));
-                            if store_put_with(&routes.store, &outbox_key, next, item_ver)
-                                .await
-                                .is_ok()
-                            {
-                                let _ = remove_outbox_active_index(
-                                    &routes.store,
-                                    &index_key,
-                                    index_ver,
-                                )
-                                .await;
-                            }
+                        next.insert("updatedAtMs".to_owned(), json!(now_millis()));
+                        if store_put_with(&routes.store, &outbox_key, next, item_ver)
+                            .await
+                            .is_ok()
+                        {
+                            let _ =
+                                remove_outbox_active_index(&routes.store, &index_key, index_ver)
+                                    .await;
                         }
                     }
                 }
@@ -759,24 +884,17 @@ async fn drain_outbox_for_channel(
                     retry_after_ms,
                     detail: _,
                 } => {
-                    if let Ok(deferred) = outbox::dispatch(
-                        "channels.outbox.transition_defer",
-                        &json!({
-                            "record": Value::Object(item.clone()),
-                            "code": code,
-                            "now_ms": now_millis(),
-                            "retry_after_ms": retry_after_ms,
-                        }),
+                    if let Ok(Some(mut next)) = outbox::transition_defer(
+                        &Value::Object(item.clone()),
+                        &code,
+                        now_millis(),
+                        retry_after_ms,
                     ) {
-                        if let Some(mut next) = deferred["record"].as_object().cloned() {
-                            next.insert("updatedAtMs".to_owned(), json!(now_millis()));
-                            if let Some(at) = next.get("notBeforeMs").and_then(Value::as_i64) {
-                                earliest_retry =
-                                    Some(earliest_retry.map_or(at, |prev| prev.min(at)));
-                            }
-                            let _ =
-                                store_put_with(&routes.store, &outbox_key, next, item_ver).await;
+                        next.insert("updatedAtMs".to_owned(), json!(now_millis()));
+                        if let Some(at) = next.get("notBeforeMs").and_then(Value::as_i64) {
+                            earliest_retry = Some(earliest_retry.map_or(at, |prev| prev.min(at)));
                         }
+                        let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     // Hold only this thread until retry time (C5/P4).
                     break;
@@ -787,20 +905,14 @@ async fn drain_outbox_for_channel(
                     if let Some(session) = sessions.remove(&(owner, channel.to_owned())) {
                         session.stop_and_join().await;
                     }
-                    if let Ok(deferred) = outbox::dispatch(
-                        "channels.outbox.transition_defer",
-                        &json!({
-                            "record": Value::Object(item.clone()),
-                            "code": "not_connected",
-                            "now_ms": now_millis(),
-                            "retry_after_ms": Value::Null,
-                        }),
+                    if let Ok(Some(mut next)) = outbox::transition_defer(
+                        &Value::Object(item.clone()),
+                        "not_connected",
+                        now_millis(),
+                        None,
                     ) {
-                        if let Some(mut next) = deferred["record"].as_object().cloned() {
-                            next.insert("updatedAtMs".to_owned(), json!(now_millis()));
-                            let _ =
-                                store_put_with(&routes.store, &outbox_key, next, item_ver).await;
-                        }
+                        next.insert("updatedAtMs".to_owned(), json!(now_millis()));
+                        let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     let account_key = format!("u{owner}/account/{channel}");
                     let binding = account_binding(account);
@@ -830,21 +942,15 @@ async fn drain_outbox_for_channel(
                     // Definite refusal never blocks later items in the same thread (C5).
                 }
                 SendOutcome::Unknown { detail } => {
-                    if let Ok(settled) = outbox::dispatch(
-                        "channels.outbox.transition_settle_send",
+                    if let Ok(Some(mut next)) = outbox::transition_settle_send(
+                        &Value::Object(item.clone()),
                         &json!({
-                            "record": Value::Object(item.clone()),
-                            "result": {
-                                "ok": false,
-                                "error": { "code": "unknown", "message": detail }
-                            }
+                            "ok": false,
+                            "error": { "code": "unknown", "message": detail }
                         }),
                     ) {
-                        if let Some(mut next) = settled["record"].as_object().cloned() {
-                            next.insert("updatedAtMs".to_owned(), json!(now_millis()));
-                            let _ =
-                                store_put_with(&routes.store, &outbox_key, next, item_ver).await;
-                        }
+                        next.insert("updatedAtMs".to_owned(), json!(now_millis()));
+                        let _ = store_put_with(&routes.store, &outbox_key, next, item_ver).await;
                     }
                     break;
                 }
@@ -855,6 +961,7 @@ async fn drain_outbox_for_channel(
     earliest_retry
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_item_with_chunking(
     routes: &NativeRoutes,
     overrides: &SupervisorOverrides,
@@ -872,6 +979,7 @@ async fn send_item_with_chunking(
     max_bytes: Option<usize>,
     sessions: &HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> SendOutcome {
     let needs_chunking = max_bytes.is_some_and(|limit| text.len() > limit);
     if !needs_chunking {
@@ -888,6 +996,7 @@ async fn send_item_with_chunking(
             item_id,
             sessions,
             qq_token_caches,
+            feishu_token_caches,
         )
         .await;
     }
@@ -898,7 +1007,7 @@ async fn send_item_with_chunking(
         .cloned()
         .unwrap_or_default();
     if chunks.is_empty() {
-        let Ok(ends) = outbox::chunk_ends(text, limit) else {
+        let Ok(ends) = outbox::semantic_chunk_ends(text, limit) else {
             return SendOutcome::Failed {
                 code: "invalid_input".to_owned(),
                 detail: "Text could not be split within platform byte limit".to_owned(),
@@ -936,6 +1045,7 @@ async fn send_item_with_chunking(
             &marker,
             sessions,
             qq_token_caches,
+            feishu_token_caches,
         )
         .await;
         match outcome {
@@ -972,6 +1082,7 @@ async fn send_item_with_chunking(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_single_send(
     routes: &NativeRoutes,
     overrides: &SupervisorOverrides,
@@ -985,7 +1096,12 @@ async fn dispatch_single_send(
     marker: &str,
     sessions: &HashMap<(i64, String), ActiveSession>,
     qq_token_caches: &mut HashMap<i64, qq_bridge::QQTokenCache>,
+    feishu_token_caches: &mut HashMap<i64, feishu_bridge::FeishuTokenCache>,
 ) -> SendOutcome {
+    if let Some(handle) = overrides.protocol_handles.get(&(owner, channel.to_owned())) {
+        let format = registry::render_format_for_channel(channel).as_str();
+        return handle.send_text(kind, peer, text, format, marker).await;
+    }
     match channel {
         "wechat" => {
             wechat_bridge::send_outbox_text(
@@ -1005,7 +1121,11 @@ async fn dispatch_single_send(
             .get(&(owner, "wecom".to_owned()))
             .and_then(|s| s.wecom_handle.as_ref())
         {
-            Some(handle) => handle.send_markdown(kind, peer, text).await,
+            Some(handle) => {
+                handle
+                    .send_markdown_with_marker(kind, peer, text, marker)
+                    .await
+            }
             None => SendOutcome::Deferred {
                 code: "not_connected".to_owned(),
                 retry_after_ms: None,
@@ -1031,6 +1151,46 @@ async fn dispatch_single_send(
             )
             .await
         }
+        "feishu" => {
+            let cache = sessions
+                .get(&(owner, "feishu".to_owned()))
+                .and_then(|s| s.feishu_tokens.clone())
+                .unwrap_or_else(|| feishu_token_caches.entry(owner).or_default().clone());
+            let ep = overrides
+                .feishu_endpoints
+                .clone()
+                .or_else(|| routes.feishu_endpoints_override());
+            feishu_bridge::send_outbox_message(
+                routes,
+                account,
+                &cache,
+                kind,
+                peer,
+                text,
+                marker,
+                ep.as_ref(),
+            )
+            .await
+        }
+        "telegram" => {
+            let ep = overrides
+                .telegram_endpoints
+                .clone()
+                .or_else(|| routes.telegram_endpoints_override());
+            telegram_bridge::send_outbox_text(routes, account, peer, text, ep.as_ref()).await
+        }
+        "webhook" => {
+            webhook_bridge::send_outbox_message(
+                routes,
+                account,
+                thread_str,
+                peer,
+                text,
+                marker,
+                overrides.webhook_target_url.as_deref(),
+            )
+            .await
+        }
         _ => SendOutcome::Failed {
             code: "unsupported_target".to_owned(),
             detail: format!("Unsupported channel {channel} for bot outbox drainer"),
@@ -1038,6 +1198,7 @@ async fn dispatch_single_send(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn settle_terminal_failure(
     routes: &NativeRoutes,
     outbox_key: &str,
@@ -1048,20 +1209,14 @@ async fn settle_terminal_failure(
     code: &str,
     detail: &str,
 ) {
-    let mut next = if let Ok(settled) = outbox::dispatch(
-        "channels.outbox.transition_settle_send",
+    let mut next = if let Ok(Some(settled)) = outbox::transition_settle_send(
+        &Value::Object(item.clone()),
         &json!({
-            "record": Value::Object(item.clone()),
-            "result": {
-                "ok": false,
-                "error": { "code": code, "message": detail }
-            }
+            "ok": false,
+            "error": { "code": code, "message": detail }
         }),
     ) {
-        settled["record"]
-            .as_object()
-            .cloned()
-            .unwrap_or_else(|| item.clone())
+        settled
     } else {
         item.clone()
     };
@@ -1093,6 +1248,18 @@ mod tests {
             Some((42, "wecom".into()))
         );
         assert_eq!(parse_account_key("u7/account/qq"), Some((7, "qq".into())));
+        assert_eq!(
+            parse_account_key("u8/account/feishu"),
+            Some((8, "feishu".into()))
+        );
+        assert_eq!(
+            parse_account_key("u9/account/telegram"),
+            Some((9, "telegram".into()))
+        );
+        assert_eq!(
+            parse_account_key("u10/account/webhook"),
+            Some((10, "webhook".into()))
+        );
         assert_eq!(
             parse_account_key("u99/account/github"),
             Some((99, "github".into()))

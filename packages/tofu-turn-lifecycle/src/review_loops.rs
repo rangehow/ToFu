@@ -111,7 +111,7 @@ pub fn validate_spec(review: &Value) -> Result<Value, RpcError> {
     let reviewers_raw = review
         .get("reviewers")
         .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::value("review.reviewers must be a list"))?;
+        .ok_or_else(|| crate::error::value("review.reviewers must be a list"))?;
     let mut reviewers = Vec::with_capacity(reviewers_raw.len());
     for item in reviewers_raw {
         let role = item.get("role").and_then(Value::as_str).unwrap_or("");
@@ -122,7 +122,7 @@ pub fn validate_spec(review: &Value) -> Result<Value, RpcError> {
             .trim()
             .to_owned();
         if role == "custom" && focus.is_empty() {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "review.reviewers: a custom reviewer needs focus, the audit it performs",
             ));
         }
@@ -131,7 +131,7 @@ pub fn validate_spec(review: &Value) -> Result<Value, RpcError> {
     let mut labels = HashSet::new();
     for (idx, r) in reviewers.iter().enumerate() {
         if !labels.insert(reviewer_label(r, idx)) {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "review.reviewers lists the same role and focus more than once",
             ));
         }
@@ -480,11 +480,11 @@ pub fn pending_loop_summary(loop_obj: &Value, scope: &Value) -> Result<Value, Rp
     let loop_id = loop_obj
         .get("loopId")
         .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::value("missing loopId"))?;
+        .ok_or_else(|| crate::error::value("missing loopId"))?;
     let author_orig = loop_obj
         .get("authorAssignmentId")
         .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::value("missing authorAssignmentId"))?;
+        .ok_or_else(|| crate::error::value("missing authorAssignmentId"))?;
     let (status, workers, author_aid) = if rounds.is_empty() {
         (
             "authoring",
@@ -498,7 +498,7 @@ pub fn pending_loop_summary(loop_obj: &Value, scope: &Value) -> Result<Value, Rp
         let aid = rw
             .get("assignmentId")
             .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::value("missing rework assignmentId"))?;
+            .ok_or_else(|| crate::error::value("missing rework assignmentId"))?;
         (
             "reworking",
             vec![json!({"assignment_id": aid, "role": "author"})],
@@ -509,24 +509,24 @@ pub fn pending_loop_summary(loop_obj: &Value, scope: &Value) -> Result<Value, Rp
         let revs = last
             .get("reviewers")
             .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::value("missing reviewers"))?;
+            .ok_or_else(|| crate::error::value("missing reviewers"))?;
         let mut wlist = Vec::with_capacity(revs.len());
         for r in revs {
             let aid = r
                 .get("assignmentId")
                 .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::value("missing reviewer assignmentId"))?;
+                .ok_or_else(|| crate::error::value("missing reviewer assignmentId"))?;
             let lbl = r
                 .get("label")
                 .and_then(Value::as_str)
-                .ok_or_else(|| RpcError::value("missing reviewer label"))?;
+                .ok_or_else(|| crate::error::value("missing reviewer label"))?;
             wlist.push(json!({"assignment_id": aid, "role": lbl}));
         }
         let a_aid = last
             .get("author")
             .and_then(|a| a.get("assignmentId"))
             .and_then(Value::as_str)
-            .ok_or_else(|| RpcError::value("missing round author assignmentId"))?;
+            .ok_or_else(|| crate::error::value("missing round author assignmentId"))?;
         ("reviewing", wlist, a_aid)
     };
     let title: String = loop_obj
@@ -846,11 +846,11 @@ mod tests {
     fn validate_spec_enforces_custom_focus_and_unique_labels() {
         assert_eq!(
             validate_spec(&json!({})),
-            Err(RpcError::value("review.reviewers must be a list"))
+            Err(crate::error::value("review.reviewers must be a list"))
         );
         assert_eq!(
             validate_spec(&json!({"reviewers": [{"role": "custom", "focus": "   "}]})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "review.reviewers: a custom reviewer needs focus, the audit it performs"
             ))
         );
@@ -861,7 +861,7 @@ mod tests {
                     {"role": "correctness"}
                 ]
             })),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "review.reviewers lists the same role and focus more than once"
             ))
         );
@@ -1044,7 +1044,7 @@ mod tests {
 
         assert_eq!(
             pending_loop_summary(&json!({"authorAssignmentId": "a-1"}), &json!({})),
-            Err(RpcError::value("missing loopId"))
+            Err(crate::error::value("missing loopId"))
         );
     }
 

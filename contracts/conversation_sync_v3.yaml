@@ -2659,6 +2659,15 @@ components:
           propertyNames: {type: string, minLength: 1, maxLength: 256}
           additionalProperties:
             $ref: '#/components/schemas/CoordinatorWorkerObservation'
+        endTurnReason:
+          type: string
+          enum: [awaiting_human, done, blocked]
+          description: "Structured turn-close declaration parsed from [END_TURN: ...] before stripping the machine token from visible prose."
+          x-tofu-fixture-skip: true
+        silent:
+          type: boolean
+          description: "True when the assistant settled with bare [SILENT] on an internal coordination notice; visible prose stays empty."
+          x-tofu-fixture-skip: true
     AppendSettledTurnSettlement:
       type: object
       additionalProperties: false
@@ -2695,6 +2704,15 @@ components:
           maxItems: 8
           items: {$ref: '#/components/schemas/TurnRetryReceipt'}
           description: Bounded durable receipts for discarded whole-turn automatic retries.
+        endTurnReason:
+          type: string
+          enum: [awaiting_human, done, blocked]
+          description: "Structured turn-close declaration parsed from [END_TURN: ...] before stripping the machine token from visible prose."
+          x-tofu-fixture-skip: true
+        silent:
+          type: boolean
+          description: "True when the assistant settled with bare [SILENT] on an internal coordination notice; visible prose stays empty."
+          x-tofu-fixture-skip: true
     ConversationQueueItem:
       type: object
       additionalProperties: false

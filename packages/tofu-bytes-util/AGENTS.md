@@ -3,9 +3,10 @@
 Leaf crate (zero `tofu-*` dependencies) owning exact-copy byte and UTF-8
 helpers shared by first-party crates: `sha256_hex` digests for stable
 identifiers and cache keys, `truncate_chars` / `truncate_chars_str` Unicode
-scalar truncation, and the ZIP record signatures plus little-endian readers
-used by the deterministic ZIP writer (`tofu-research`) and the streaming ZIP64
-reader (`tofu-knowledge-studio`).
+scalar truncation, `normalize_project_path` / `normalize_project_path_str`
+trailing-separator stripping, `constant_time_eq`, `python_float_repr`, and the
+ZIP record signatures plus little-endian readers used by the deterministic ZIP
+writer (`tofu-research`) and the streaming ZIP64 reader (`tofu-knowledge-studio`).
 
 Rules: keep this crate dependency-free beyond workspace `sha2`/`hex`; helpers
 must stay byte-identical to the semantics they replaced (digest vectors and

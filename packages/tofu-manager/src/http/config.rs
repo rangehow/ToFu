@@ -14,14 +14,19 @@ pub struct Config {
 }
 
 pub(super) fn realpath(path: &str) -> String {
-    std::fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path.to_owned())
+    crate::win32::canonical_path(Path::new(path))
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// `parse_allowlist`.
+/// `parse_allowlist`: splits on the platform path-list separator (`;` on
+/// Windows so `C:\...` drive colons stay intact, `:` on Unix).
 pub fn parse_allowlist(raw: &str) -> BTreeSet<String> {
-    raw.split(':')
+    parse_allowlist_with_separator(raw, if cfg!(windows) { ';' } else { ':' })
+}
+
+pub(crate) fn parse_allowlist_with_separator(raw: &str, separator: char) -> BTreeSet<String> {
+    raw.split(separator)
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .map(realpath)
@@ -61,6 +66,7 @@ impl Config {
             .or_else(|| allowlist.iter().next().map(PathBuf::from))
             .ok_or("--source-root is required when TOFU_SUPERVISOR_PROJECTS is empty")?;
         let source_root = std::fs::canonicalize(&source_root)
+            .map(crate::win32::normalize_path)
             .map_err(|e| format!("{}: {e}", source_root.display()))?;
         if configured.trim().is_empty() {
             allowlist.insert(source_root.to_string_lossy().into_owned());
@@ -77,15 +83,16 @@ impl Config {
     }
 }
 
-/// `is_allowed`: allow-listed and still a Tofu checkout (requires the native
-/// manager manifest sentinel).
+/// `is_allowed`: allow-listed and still a Tofu checkout or staged desktop
+/// bundle (requires either the native manager manifest sentinel or the
+/// packaged prebuilt/version + Vite manifest sentinels).
 pub fn is_allowed(project: &str, allowlist: &BTreeSet<String>) -> bool {
     if project.is_empty() {
         return false;
     }
     let canonical = realpath(project);
     let root = Path::new(&canonical);
-    allowlist.contains(&canonical) && root.join(crate::ownership::SENTINEL_RELATIVE).is_file()
+    allowlist.contains(&canonical) && crate::ownership::is_valid_project_root(root)
 }
 
 /// `lifecycle_control_source_error`.
@@ -108,4 +115,36 @@ pub fn lifecycle_control_source_error(project: &str, source: Option<&Value>) -> 
         return "Test lifecycle control cannot target a production checkout.".into();
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_semicolon_allowlist_preserves_drive_colons() {
+        let parsed =
+            parse_allowlist_with_separator(r"C:\Program Files\Tofu; D:\Users\Dev\Tofu ; ", ';');
+        assert!(parsed.contains(r"C:\Program Files\Tofu"), "{parsed:?}");
+        assert!(parsed.contains(r"D:\Users\Dev\Tofu"), "{parsed:?}");
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn is_allowed_accepts_lean_staged_desktop_bundles() {
+        let dir =
+            std::env::temp_dir().join(format!("tofu-manager-bundle-allow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("static/vite")).unwrap();
+        let canonical = realpath(&dir.to_string_lossy());
+        let mut allowlist = BTreeSet::new();
+        allowlist.insert(canonical.clone());
+
+        assert!(!is_allowed(&canonical, &allowlist));
+        std::fs::write(dir.join("VERSION"), "0.20.0\n").unwrap();
+        std::fs::write(dir.join("static/vite/manifest.json"), "{}").unwrap();
+        assert!(is_allowed(&canonical, &allowlist));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

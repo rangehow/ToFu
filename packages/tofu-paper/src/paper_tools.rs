@@ -90,26 +90,7 @@ pub(crate) fn sha1_hex(data: &[u8]) -> String {
     format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
 }
 
-pub(crate) fn py_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else if let Some(f) = n.as_f64() {
-                f != 0.0
-            } else {
-                false
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+pub(crate) use tofu_contracts::py_compat::py_truthy;
 
 /// Python `round(x, ndigits)` using round-half-to-even.
 pub(crate) fn py_round(val: f64, ndigits: u32) -> f64 {

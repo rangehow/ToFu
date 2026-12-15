@@ -1,36 +1,59 @@
 /* ═══════════════════════════════════════════════════════════
    trading/reconcile.css — the daily reconcile view
 
-   Colours come from the trading tokens, which theme-bridge.css has re-mapped
-   onto the host design system. Nothing here hardcodes a palette, so this
-   page follows light/dark automatically.
+   Colours come from the trading tokens, which theme-bridge.css maps onto
+   the host design system (tofu / light / dark). Nothing here hardcodes a
+   palette, so every card and table follows light/dark/tofu automatically.
    ═══════════════════════════════════════════════════════════ */
 
 .rec-loading { padding: 24px; color: var(--t2); font-size: 14px; text-align: center; }
 
 .rec-empty { padding: 28px 20px; text-align: center; }
 .rec-empty-title { font-size: 15px; font-weight: 600; color: var(--t1); margin-bottom: 6px; }
-.rec-empty-note { font-size: 13px; color: var(--t2); line-height: 1.6; max-width: 46ch; margin: 0 auto; }
+.rec-empty-note { font-size: 13px; color: var(--t2); line-height: 1.6; max-width: 48ch; margin: 0 auto; }
 
 .rec-section-title { font-size: 13px; font-weight: 600; color: var(--t2);
   text-transform: uppercase; letter-spacing: .04em; margin: 4px 0 10px; }
 
-/* Estimate banner: this data is a prior close, not a live quote. */
+/* ── Summary Strip ── */
+.rec-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.rec-stat-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg2);
+}
+.rec-stat-label { font-size: 12px; color: var(--t2); margin-bottom: 4px; }
+.rec-stat-value { font-size: 20px; font-weight: 700; color: var(--t1); font-family: var(--font-mono, monospace); }
+.rec-stat-sub { font-size: 12px; color: var(--t3); margin-top: 3px; }
+
+/* Estimate banner: this data is a prior close / cost basis, not a live quote. */
 .rec-estimate-banner { display: flex; align-items: center; gap: 8px;
   padding: 9px 12px; margin-bottom: 14px; border-radius: 8px;
   background: color-mix(in srgb, var(--warning) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--warning) 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 28%, transparent);
   color: var(--t2); font-size: 12.5px; }
 .rec-estimate-icon { font-weight: 700; color: var(--warning); font-size: 15px; }
 
-/* ── Action cards ── */
+/* ── Action cards & inline fill capture ── */
 .rec-action-list { display: flex; flex-direction: column; gap: 10px; }
+.rec-action-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg2);
+  overflow: hidden;
+}
 .rec-action { display: flex; justify-content: space-between; align-items: center;
-  gap: 16px; padding: 14px 16px; border: 1px solid var(--border);
-  border-radius: 10px; background: var(--bg2); }
+  gap: 16px; padding: 14px 16px; }
 .rec-action-main { flex: 1; min-width: 0; }
-.rec-action-head { display: flex; align-items: center; gap: 10px; margin-bottom: 5px; }
+.rec-action-head { display: flex; align-items: center; gap: 10px; margin-bottom: 5px; flex-wrap: wrap; }
 .rec-symbol { font-weight: 600; font-size: 15px; color: var(--t1); font-family: var(--font-mono, monospace); }
+.rec-asset-name { font-size: 13px; color: var(--t2); }
 .rec-side { padding: 2px 9px; border-radius: 20px; font-size: 12px; font-weight: 600; }
 .rec-side.buy  { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
 .rec-side.sell { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
@@ -41,9 +64,44 @@
 .rec-action-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .rec-action-actions button { padding: 7px 14px; border-radius: 7px; border: 1px solid transparent;
   font-size: 13px; font-weight: 500; cursor: pointer; transition: opacity .15s; }
-.rec-action-actions button:hover { opacity: .85; }
-.btn-done { background: var(--primary); color: var(--bg1); border: none; }
+.rec-action-actions button:hover { opacity: .88; }
+.btn-done { background: var(--primary); color: var(--on-accent); border: none; }
 .btn-skip { background: transparent; color: var(--t2); border-color: var(--border-h); }
+
+.rec-fill-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg3);
+}
+.rec-fill-field { display: flex; flex-direction: column; gap: 4px; min-width: 120px; flex: 1; }
+.rec-fill-field label { font-size: 11.5px; color: var(--t2); }
+.rec-fill-field input {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-h);
+  background: var(--bg1);
+  color: var(--t1);
+  font-size: 13px;
+  font-family: var(--font-mono, monospace);
+}
+
+/* ── Drift badges ── */
+.rec-drift-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.rec-drift-pill--aligned { background: color-mix(in srgb, var(--success) 14%, transparent); color: var(--success); }
+.rec-drift-pill--underweight { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-text); }
+.rec-drift-pill--overweight { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.rec-drift-pill--untargeted,
+.rec-drift-pill--unpriced { background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--warning); }
 
 /* ── Skipped explainer ── */
 .rec-skipped { margin-top: 16px; border: 1px dashed var(--border-h);
@@ -63,27 +121,54 @@
   color: var(--t2); font-size: 11px; font-weight: 500; flex-shrink: 0; }
 .rec-skipped-note { color: var(--t2); line-height: 1.5; flex: 1; min-width: 180px; }
 
-/* ── Targets ── */
+/* ── Targets & Form ── */
 .rec-hint { font-size: 12px; color: var(--t2); }
+.rec-target-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  align-items: center;
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg3);
+}
+.rec-target-form input[type="text"],
+.rec-target-form input[type="number"] {
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-h);
+  background: var(--bg1);
+  color: var(--t1);
+  font-size: 13px;
+}
+.rec-target-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--t2); }
 .rec-target-list { display: flex; flex-direction: column; gap: 10px; }
 .rec-target { padding: 12px 14px; border: 1px solid var(--border);
   border-radius: 10px; background: var(--bg2); }
 .rec-target.pending { border-style: dashed; border-color: color-mix(in srgb, var(--warning) 40%, transparent);
   background: color-mix(in srgb, var(--warning) 5%, transparent); }
-.rec-target-main { display: flex; align-items: center; gap: 12px; }
-.rec-target-weight { font-weight: 600; font-size: 14px; color: var(--t1); }
+.rec-target-main { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.rec-target-weight { font-weight: 600; font-size: 14px; color: var(--t1); font-family: var(--font-mono, monospace); }
 .rec-badge-pending { margin-left: auto; padding: 2px 8px; border-radius: 20px;
   background: color-mix(in srgb, var(--warning) 16%, transparent);
   color: var(--warning); font-size: 11px; font-weight: 600; }
 .rec-target-reason { font-size: 12.5px; color: var(--t2); margin-top: 5px; line-height: 1.5; }
-.btn-approve { margin-top: 10px; padding: 7px 14px; border-radius: 7px;
-  background: var(--primary); color: var(--bg1); border: none;
-  font-size: 13px; font-weight: 500; cursor: pointer; }
-.btn-approve:hover { opacity: .85; }
+.rec-target-btns { display: flex; gap: 8px; margin-top: 10px; }
+.btn-approve { padding: 6px 14px; border-radius: 7px;
+  background: var(--primary); color: var(--on-accent); border: none;
+  font-size: 12.5px; font-weight: 500; cursor: pointer; }
+.btn-approve:hover { opacity: .88; }
+.btn-remove-target { padding: 6px 12px; border-radius: 7px;
+  background: transparent; color: var(--t2); border: 1px solid var(--border-h);
+  font-size: 12.5px; cursor: pointer; }
+.btn-remove-target:hover { color: var(--danger); border-color: var(--danger); }
 .rec-target-summary { margin-top: 12px; font-size: 12.5px; color: var(--t2);
   padding-top: 10px; border-top: 1px solid var(--border); }
 
 /* ── Adoption stats ── */
-.rec-adoption { display: flex; align-items: baseline; gap: 8px; }
-.rec-adoption-rate { font-size: 20px; font-weight: 700; color: var(--t1); }
+.rec-adoption { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rec-adoption-rate { font-size: 19px; font-weight: 700; color: var(--t1); font-family: var(--font-mono, monospace); }
 .rec-adoption-label { font-size: 12px; color: var(--t2); }
+.rec-adoption-slip { font-size: 12px; color: var(--t3); font-family: var(--font-mono, monospace); }

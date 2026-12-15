@@ -2,12 +2,12 @@
 
 ## Scope
 
-`packages/tofu-knowledge-studio/` owns translation, skills, knowledge and daily
-report studio domains.
+`packages/tofu-knowledge-studio/` owns skills, knowledge, and daily report
+studio domains (document translation lives in `packages/tofu-front-rs/host/src/routes/translate.rs`).
 
-Entry points: the modules in `src/lib.rs`; the CLI/JSON-lines surface is
-`src/rpc.rs`. The document/translation pipeline is `src/translate/`; durable
-knowledge state stays with the storage authority.
+Entry points: `src/lib.rs`, `src/knowledge/`, `src/skills/`, `src/daily_report/`,
+`src/error.rs`, `src/util.rs`, and `src/zip_util.rs`. Durable knowledge state
+stays with the storage authority.
 
 ## Boundaries
 

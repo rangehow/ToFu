@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -124,9 +123,12 @@ fn malformed_and_symlink_lineage_fail_closed() {
     let manifest = f.data.join("fastpath-shadow/manifest.json");
     fs::write(&manifest, b"not json").unwrap();
     assert!(load(&manifest).is_err());
-    fs::remove_file(&manifest).unwrap();
-    std::os::unix::fs::symlink("missing", &manifest).unwrap();
-    assert!(load(&manifest).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&manifest).unwrap();
+        std::os::unix::fs::symlink("missing", &manifest).unwrap();
+        assert!(load(&manifest).is_err());
+    }
 }
 #[test]
 fn immutable_backup_is_hardlinked_and_generation_pinned() {
@@ -138,7 +140,7 @@ fn immutable_backup_is_hardlinked_and_generation_pinned() {
     assert_eq!(result["snapshot_generation"], 2);
     let backup = f.root.path().join(result["backup"].as_str().unwrap());
     let snapshot = f.data.join("fastpath-shadow/snapshot.sqlite3");
-    assert_eq!(fs::metadata(&backup).unwrap().ino(), fs::metadata(&snapshot).unwrap().ino());
+    assert_eq!(crate::platform::file_identity(&backup).unwrap(), crate::platform::file_identity(&snapshot).unwrap());
     assert_eq!(count(&backup), 1);
     put(&f.connection, "later");
     f.shipper.snapshot(&f.connection, at()).unwrap();

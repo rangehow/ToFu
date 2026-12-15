@@ -517,7 +517,7 @@ pub(in crate::routes) async fn coordinator_progress_summary(
     owner: i64,
     binding: &super::super::router::CoordinationBinding,
 ) -> Result<Option<Map<String, Value>>, ProjectRouteError> {
-    use tofu_channels_router::router::owner_ops::dispatch_projects_misc;
+    use tofu_channels_router::router::owner_ops::{projects_proactive_view, projects_wire};
 
     let Some(head) = read_progress_head(
         routes,
@@ -530,20 +530,9 @@ pub(in crate::routes) async fn coordinator_progress_summary(
     else {
         return Ok(None);
     };
-    let progress = dispatch_projects_misc(
-        "projects.proactive_view",
-        &json!({
-            "head":head,"now_ms":now_millis(),
-        }),
-    )
-    .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
-    let mut wire = dispatch_projects_misc(
-        "projects.wire",
-        &json!({
-            "page":{"projects":[progress["view"]]},
-        }),
-    )
-    .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
+    let view = Value::Object(projects_proactive_view(Some(&head), &[], now_millis()));
+    let mut wire = projects_wire(&[view], Value::Null)
+        .map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
     let Some(Value::Object(summary)) = wire
         .get_mut("projects")
         .and_then(Value::as_array_mut)
@@ -1310,6 +1299,8 @@ struct ProgressAssignmentRow {
     source_turn_id: String,
     board_task_keys: Vec<String>,
     phase: String,
+    live: bool,
+    failure_reason: Option<String>,
     last_evidence_at: Option<i64>,
     order_ts: i64,
 }
@@ -1661,19 +1652,19 @@ async fn load_progress_assignments(
         let req = &row["request"];
         let mut last_evidence_at: Option<i64> = None;
 
-        let phase = if let Some((attempt_id, _turn_id)) = exec_pair {
+        let (phase, live, failure_reason) = if let Some((attempt_id, _turn_id)) = exec_pair {
             let attempt = attempt_results.next().unwrap_or(Value::Null);
             let turn = turn_results.next().unwrap_or(Value::Null);
             let task_id = format!("conversation-attempt:{attempt_id}");
+            let live_job = active_by_task
+                .get(&task_id)
+                .or_else(|| active_by_conv.get(&recipient_id));
             if attempt.is_object() && turn.is_object() {
                 last_evidence_at = newest_evidence_ms(&attempt, &turn);
                 let mut status = cont_execution_status(&attempt, &turn, "lead_hold");
                 if matches!(status.as_str(), "pending" | "queued") {
-                    if let Some(live) = active_by_task
-                        .get(&task_id)
-                        .or_else(|| active_by_conv.get(&recipient_id))
-                    {
-                        if live == "running" {
+                    if let Some(live_st) = live_job {
+                        if live_st == "running" {
                             status = "running".to_owned();
                         }
                     }
@@ -1690,23 +1681,50 @@ async fn load_progress_assignments(
                         "resultRevision": result_revision(&turn),
                     },
                 });
-                work_evidence_phase(&view).to_owned()
+                let base_phase = work_evidence_phase(&view);
+                if matches!(base_phase, "active" | "queued") && live_job.is_none() {
+                    let err_reason = attempt
+                        .pointer("/error/code")
+                        .or_else(|| attempt.pointer("/error/kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "no_live_worker".to_owned());
+                    ("orphaned".to_owned(), false, Some(err_reason))
+                } else {
+                    let is_live = live_job.is_some()
+                        && matches!(base_phase, "active" | "queued" | "awaiting_delivery");
+                    let reason = if base_phase == "ended" {
+                        attempt
+                            .pointer("/error/code")
+                            .or_else(|| attempt.pointer("/error/kind"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    (base_phase.to_owned(), is_live, reason)
+                }
             } else if revoked {
-                "ended".to_owned()
-            } else if let Some(live) = active_by_task
-                .get(&task_id)
-                .or_else(|| active_by_conv.get(&recipient_id))
-            {
-                active_job_phase(live).to_owned()
+                ("ended".to_owned(), false, Some("revoked".to_owned()))
+            } else if let Some(live_st) = live_job {
+                (active_job_phase(live_st).to_owned(), true, None)
             } else {
-                "unknown".to_owned()
+                (
+                    "orphaned".to_owned(),
+                    false,
+                    Some("no_live_worker".to_owned()),
+                )
             }
         } else if revoked {
-            "ended".to_owned()
-        } else if let Some(live) = active_by_conv.get(&recipient_id) {
-            active_job_phase(live).to_owned()
+            ("ended".to_owned(), false, Some("revoked".to_owned()))
+        } else if let Some(live_st) = active_by_conv.get(&recipient_id) {
+            (active_job_phase(live_st).to_owned(), true, None)
         } else {
-            "queued".to_owned()
+            (
+                "orphaned".to_owned(),
+                false,
+                Some("no_live_worker".to_owned()),
+            )
         };
 
         let source_turn_id = req["authorizationSource"]["turnId"]
@@ -1740,28 +1758,50 @@ async fn load_progress_assignments(
             source_turn_id,
             board_task_keys,
             phase,
+            live,
+            failure_reason,
             last_evidence_at,
             order_ts,
         });
     }
 
-    // 2. Delegated worker assignments from `project.worker.assignment.v1`.
-    let worker_records = routes
-        .query(
-            "record.list",
-            Map::from_iter([
-                (
-                    "namespace".to_owned(),
-                    Value::String(WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
-                ),
-                ("user_id".to_owned(), Value::from(owner)),
-                ("limit".to_owned(), Value::from(200)),
-            ]),
-        )
-        .await
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    // 2. Delegated worker assignments from `project.worker.assignment.v1`
+    //    (owner-scoped paginated scan covering both `{owner}:*` and legacy unprefixed keys
+    //    so active assignments beyond 200 are never dropped).
+    let mut worker_records: Vec<Value> = Vec::new();
+    let mut after_key: Option<String> = None;
+    loop {
+        let mut q = Map::from_iter([
+            (
+                "namespace".to_owned(),
+                Value::String(WORKER_ASSIGNMENT_NAMESPACE.to_owned()),
+            ),
+            ("user_id".to_owned(), Value::from(owner)),
+            ("limit".to_owned(), Value::from(200)),
+        ]);
+        if let Some(ref cursor) = after_key {
+            q.insert("after_key".to_owned(), Value::String(cursor.clone()));
+        }
+        let page = routes
+            .query("record.list", q)
+            .await
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let page_len = page.len();
+        let last_key = page
+            .last()
+            .and_then(|e| e.get("key").and_then(Value::as_str))
+            .map(str::to_owned);
+        worker_records.extend(page);
+        if page_len < 200 {
+            break;
+        }
+        match last_key {
+            Some(k) if after_key.as_deref() != Some(k.as_str()) => after_key = Some(k),
+            _ => break,
+        }
+    }
 
     for entry in worker_records {
         let Some(val) = entry.get("value").and_then(Value::as_object) else {
@@ -1805,31 +1845,80 @@ async fn load_progress_assignments(
             .or_else(|| val.get("taskId"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let phase = if let Some(live) = active_by_task
+        let stored_reason = val
+            .get("error")
+            .or_else(|| val.get("settlement_reason"))
+            .or_else(|| val.get("failure_reason"))
+            .or_else(|| val.get("cancellation_reason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>());
+        let (phase, live, failure_reason) = if let Some(live_st) = active_by_task
             .get(task_id)
             .or_else(|| active_by_conv.get(&conv_id))
         {
-            active_job_phase(live).to_owned()
+            (active_job_phase(live_st).to_owned(), true, None)
         } else {
             match val.get("status").and_then(Value::as_str).unwrap_or("") {
-                "running" | "active" => "active".to_owned(),
-                "queued" | "pending" => "queued".to_owned(),
-                "held" | "paused" => "held".to_owned(),
+                // Deterministic Board <-> Live Worker liveness invariant:
+                // if storage says running/pending/waiting_dependencies yet ZERO
+                // live worker job exists in `worker_job.active.list`, NEVER
+                // masquerade as live `active`/`queued` — project `orphaned`.
+                "running" | "active" | "queued" | "pending" => (
+                    "orphaned".to_owned(),
+                    false,
+                    Some(stored_reason.unwrap_or_else(|| "no_live_worker".to_owned())),
+                ),
+                "waiting_dependencies" => (
+                    "orphaned".to_owned(),
+                    false,
+                    Some(
+                        stored_reason
+                            .unwrap_or_else(|| "waiting_dependencies_unscheduled".to_owned()),
+                    ),
+                ),
+                "held" | "paused" => ("held".to_owned(), false, stored_reason),
                 "completed" | "done" => {
-                    let accepted = val.get("accepted").and_then(Value::as_bool) == Some(true)
+                    let review_status = val
+                        .get("review_status")
+                        .or_else(|| val.get("reviewStatus"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let accepted = review_status == "accepted"
+                        || val.get("accepted").and_then(Value::as_bool) == Some(true)
                         || val
                             .get("review")
                             .and_then(|r| r.get("decision"))
                             .and_then(Value::as_str)
                             == Some("accept");
+                    let rejected = review_status == "rejected"
+                        || val
+                            .get("review")
+                            .and_then(|r| r.get("decision"))
+                            .and_then(Value::as_str)
+                            == Some("reject");
+                    let landed = val.get("landed").and_then(Value::as_bool) == Some(true);
                     if accepted {
-                        "delivered".to_owned()
+                        (
+                            if landed { "delivered" } else { "ended" }.to_owned(),
+                            false,
+                            None,
+                        )
+                    } else if rejected {
+                        (
+                            "ended".to_owned(),
+                            false,
+                            Some("review_rejected".to_owned()),
+                        )
                     } else {
-                        "awaiting_review".to_owned()
+                        ("awaiting_review".to_owned(), false, None)
                     }
                 }
-                "failed" | "cancelled" | "aborted" | "revoked" | "rejected" => "ended".to_owned(),
-                _ => "unknown".to_owned(),
+                "failed" | "cancelled" | "aborted" | "revoked" | "rejected" => {
+                    ("ended".to_owned(), false, stored_reason)
+                }
+                _ => ("unknown".to_owned(), false, stored_reason),
             }
         };
         let last_evidence_at = epoch_to_ms(
@@ -1876,6 +1965,8 @@ async fn load_progress_assignments(
             source_turn_id,
             board_task_keys,
             phase,
+            live,
+            failure_reason,
             last_evidence_at,
             order_ts,
         });
@@ -2175,18 +2266,25 @@ pub(super) async fn handle_coordination_progress(
             } else {
                 None
             };
-            let phase = if !is_open {
-                match status {
+            let (phase, is_live, failure_reason) = if !is_open {
+                let p = match status {
                     "completed" => "completed",
                     "cancelled" => "cancelled",
                     _ => "unknown",
-                }
+                };
+                (p, false, None)
             } else if let Some(a) = resolved {
-                a.phase.as_str()
+                (a.phase.as_str(), a.live, a.failure_reason.as_deref())
+            } else if evidence_allowed && status == "in_progress" && source == "active_dispatch" {
+                ("orphaned", false, Some("assignment_not_found"))
             } else {
-                "unknown"
+                ("unknown", false, None)
             };
             row.insert("phase".to_owned(), Value::String(phase.to_owned()));
+            row.insert("live".to_owned(), Value::Bool(is_live));
+            if let Some(reason) = failure_reason.filter(|s| !s.is_empty()) {
+                row.insert("failureReason".to_owned(), Value::String(reason.to_owned()));
+            }
             if let Some(a) = resolved {
                 if !a.conversation_id.is_empty() {
                     row.insert(
@@ -2203,6 +2301,7 @@ pub(super) async fn handle_coordination_progress(
                 "phase".to_owned(),
                 Value::String(phase_for_unlinked(task).to_owned()),
             );
+            row.insert("live".to_owned(), Value::Bool(false));
         }
         projected_rows.push(Value::Object(row));
     }
@@ -2220,13 +2319,31 @@ pub(super) async fn handle_coordination_progress(
         "projected_rows": projected_rows,
     }));
 
+    let live_worker_count: usize = assignments
+        .iter()
+        .filter(|a| a.live)
+        .map(|a| {
+            if !a.conversation_id.is_empty() {
+                a.conversation_id.as_str()
+            } else {
+                a.assignment_id.as_str()
+            }
+        })
+        .collect::<HashSet<_>>()
+        .len();
+    data.insert("liveWorkerCount".to_owned(), Value::from(live_worker_count));
     data.insert("workEvidence".to_owned(), finalized["workEvidence"].clone());
     if let Some(rows) = finalized.get("projected_rows").and_then(Value::as_array) {
         data.insert("progressEvidence".to_owned(), Value::Array(rows.clone()));
         let (stalled, unverified) = progress_stalled_and_unverified(rows);
+        let orphaned = tofu_turn_lifecycle::continuation::progress_orphaned(rows);
         data.insert(
             "stalledTaskKeys".to_owned(),
             Value::Array(stalled.into_iter().map(Value::String).collect()),
+        );
+        data.insert(
+            "orphanedTaskKeys".to_owned(),
+            Value::Array(orphaned.into_iter().map(Value::String).collect()),
         );
         data.insert(
             "unverifiedTaskKeys".to_owned(),

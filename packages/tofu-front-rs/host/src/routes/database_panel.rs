@@ -12,10 +12,11 @@
 use super::lifecycle_restart::{self, ApprovalError, Submission};
 use crate::auth::{AuthContext, ADMIN_SCOPE};
 use crate::routes::{
-    is_personal_deployment, now_seconds, parse_json_body, random_hex, raw_json_response,
-    require_owner_id, resolve_realpath_lexical, update_json_file_atomic, v4_bad_request,
+    is_personal_deployment, now_seconds, parse_json_body, random_hex, require_owner_id,
+    resolve_realpath_lexical, update_json_file_atomic, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_problem_with_code, v4_problem_with_extensions, v4_storage_problem, v4_unauthorized,
+    NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -1832,26 +1833,19 @@ async fn handle_update_lifecycle(
                     .map(|row| json!({"taskId": row["taskId"], "convId": row["conversationId"]}))
                     .collect();
                 if !siblings.is_empty() {
-                    let mut response = raw_json_response(
+                    let mut extensions = Map::new();
+                    extensions.insert("needsForce".to_owned(), Value::Bool(true));
+                    extensions.insert("runningTasks".to_owned(), Value::Array(siblings));
+                    return Some(v4_problem_with_extensions(
                         method,
                         StatusCode::CONFLICT,
-                        &json!({
-                            "type": "urn:tofu:problem:restart_running_tasks",
-                            "title": "Restart confirmation required",
-                            "status": 409,
-                            "detail": "Other conversations have active tasks.",
-                            "instance": path,
-                            "code": "restart_running_tasks",
-                            "requestId": request_id,
-                            "needsForce": true,
-                            "runningTasks": siblings,
-                        }),
-                    );
-                    response.headers_mut().insert(
-                        http::header::CONTENT_TYPE,
-                        http::HeaderValue::from_static("application/problem+json"),
-                    );
-                    return Some(response);
+                        "restart_running_tasks",
+                        "Restart confirmation required",
+                        "Other conversations have active tasks.",
+                        path,
+                        request_id,
+                        &extensions,
+                    ));
                 }
             }
             _ => {

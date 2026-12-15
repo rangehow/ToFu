@@ -12,7 +12,7 @@ procedural VFX passes, immutable `motion-cutlist-v1` compositor, `rustfft`
 stem analysis & `motion-audio-v2` score engine, and `media_model_facts.json`
 pre-spend cost quote/ledger gate).
 
-Entry points: `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
+Entry points: `src/generation/` (unified multimodal adapters & crash-consistent async state machine), `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
 (`src/motion/AGENTS.md`), `src/motion/cinema/`, `src/common.rs`, `src/lib.rs`.
 
 ## Boundaries
@@ -21,8 +21,8 @@ Entry points: `src/slides/` (`src/slides/AGENTS.md`), `src/motion/`
   browser renderer, the task loop or a generic provider transport.
 - A generated deck/video names its source brief, recipe, assets and build
   receipt. A missing asset is a typed refusal, not a silent placeholder.
-- The hardened LaTeX/PDF build is `tofu-paper-build`; slide motion export lives
-  in this crate's slides owner.
+- The hardened LaTeX/PDF build lives in `packages/tofu-paper/`; slide motion
+  export lives in this crate's slides owner.
 - Media model prices/capabilities come from the model-routing catalog; do not
   duplicate them here.
 - No new arbitrary duration/size cap; use the media contract or a
@@ -36,4 +36,4 @@ make test-contracts
 make test-frontend
 ```
 
-Domain authority: `docs/modules/production.md`, `docs/SLIDE_MOTION.md`.
+Domain authority: `docs/MEDIA_GENERATION.md`, `docs/modules/production.md`, `docs/SLIDE_MOTION.md`.

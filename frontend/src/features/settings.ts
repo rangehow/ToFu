@@ -15,7 +15,6 @@ import { modelPricePresentation } from './settings/model-price-localization';
 
 import { manualMatrixProbe } from './settings/manual-matrix-probe';
 import { jumpToSetting } from './settings/setting-jump';
-import { openKnowledgeSettings } from './settings/knowledge-tab';
 
 import { mountRequestNameEditors, planRequestNameFaces, suggestedRequestNames } from './settings/provider-request-names';
 import { openRequestNamePanel, requestNameDraftFrom } from './settings/provider-request-name-panel';
@@ -55,7 +54,6 @@ import './settings/save-export';
 import './settings/local-deploy';
 import './settings/database';
 import './settings/edition';
-import './settings/dx-channel';
 import './settings/github-channel';
 import './settings/bot-channel';
 import './settings/messaging-platforms';
@@ -93,7 +91,6 @@ setRuntimeService('modelMediaPriceSummary', (pricing: ModelRoutingMediaPricing |
 
 setRuntimeService('manualMatrixProbe', manualMatrixProbe);
 setRuntimeService('jumpToSetting', jumpToSetting);
-setRuntimeService('openKnowledgeBase', openKnowledgeSettings);
 setRuntimeService('mountProviderReasoningEditors', mountProviderReasoningEditors);
 setRuntimeService('mountRequestNameEditors', mountRequestNameEditors);
 // Request-name panel: edits the wire id AND the headers that select its

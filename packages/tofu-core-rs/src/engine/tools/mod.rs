@@ -53,7 +53,6 @@ pub mod os_sandbox;
 pub(crate) mod paper_build;
 mod paper_domain;
 pub mod paper_studio;
-#[cfg(unix)]
 pub(crate) mod project_files;
 pub mod ptc_runtime;
 pub mod registry;
@@ -70,7 +69,6 @@ pub mod search;
 pub mod storage_tools;
 pub mod surface;
 pub(in crate::engine) mod swarm_archive;
-#[cfg(target_os = "linux")]
 mod swarm_current;
 pub(super) mod timer_create;
 pub mod tool_role_policy;
@@ -148,7 +146,6 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
-    #[cfg(target_os = "linux")]
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     managed_owner_guidance: bool,
@@ -254,7 +251,6 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             native_swarm: None,
-            #[cfg(target_os = "linux")]
             swarm_sessions: None,
             guidance_turn_id: None,
             managed_owner_guidance: false,
@@ -629,14 +625,7 @@ impl ProductionToolPort {
     pub(super) fn live_swarm_sessions(
         &self,
     ) -> Option<&crate::engine::resident::SwarmSessionRegistry> {
-        #[cfg(target_os = "linux")]
-        {
-            self.swarm_sessions.as_deref()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
+        self.swarm_sessions.as_deref()
     }
 
     pub fn with_storage(
@@ -2073,6 +2062,7 @@ impl ProductionToolPort {
                 }
                 "generate_image"
                 | "generate_video"
+                | "generate_music"
                 | "generate_audio_stem"
                 | "generate_speech" => {
                     let deliverable_ws = self.deliverable_workspace();

@@ -4246,11 +4246,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = PayloadSegmentStore::initialize(directory.path()).unwrap();
         let catalog = &references[1..];
-        let minor_faults = || {
-            // SAFETY: getrusage fills the caller-owned structure.
-            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
-            usage.ru_minflt
+        let minor_faults = || -> i64 {
+            #[cfg(unix)]
+            {
+                // SAFETY: getrusage fills the caller-owned structure.
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+                usage.ru_minflt as i64
+            }
+            #[cfg(not(unix))]
+            {
+                0
+            }
         };
         let mut spare = None;
         for round in 0..4 {

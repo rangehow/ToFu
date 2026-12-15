@@ -16,7 +16,6 @@
 
 mod catalog;
 mod discovery;
-#[cfg(target_os = "linux")]
 mod install_zip;
 mod vault;
 
@@ -51,12 +50,7 @@ const MANIFEST_MAX_FILES: usize = 2_000;
 const MANIFEST_MAX_DIRECTORIES: usize = 2_000;
 const MANIFEST_MAX_SCANNED_ENTRIES: usize = 6_000;
 
-const PROJECT_SKILL_SUBDIRS: [&str; 4] = [
-    ".tofu/skills",
-    ".agents/skills",
-    ".codex/skills",
-    "bundles/meituan/skills",
-];
+const PROJECT_SKILL_SUBDIRS: [&str; 3] = [".tofu/skills", ".agents/skills", ".codex/skills"];
 
 const RESERVED_SKILL_IDS: [&str; 2] = ["catalog", "install"];
 
@@ -343,6 +337,40 @@ fn skill_scan_dirs(
             let dir_real = resolve_realpath_lossy(&dir);
             if dir_real.starts_with(&root_real) {
                 out.push((dir, "project"));
+            }
+        }
+        // Discover skill paths declared by pure-Rust `tofu-plugin.toml` manifests.
+        for plugins_parent in ["plugins", ".tofu/plugins"] {
+            let parent = root_path.join(plugins_parent);
+            let Ok(entries) = fs::read_dir(&parent) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let plugin_dir = entry.path();
+                let manifest_file =
+                    plugin_dir.join(tofu_contracts::plugin_manifest::PLUGIN_MANIFEST_FILENAME);
+                let Ok(text) = fs::read_to_string(&manifest_file) else {
+                    continue;
+                };
+                let Ok(manifest) =
+                    toml::from_str::<tofu_contracts::plugin_manifest::PluginManifest>(&text)
+                else {
+                    continue;
+                };
+                if manifest.validate().is_err() {
+                    continue;
+                }
+                if let Some(skills) = manifest.skills {
+                    let plugin_real = resolve_realpath_lossy(&plugin_dir);
+                    for rel in skills.paths {
+                        let candidate = plugin_dir.join(&rel);
+                        let cand_real = resolve_realpath_lossy(&candidate);
+                        if cand_real.starts_with(&plugin_real) && cand_real.starts_with(&root_real)
+                        {
+                            out.push((candidate, "project"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1075,23 +1103,15 @@ async fn handle_install(
             request_id,
         )
     };
-    #[cfg(target_os = "linux")]
-    {
-        let data_dir = routes.data_dir();
-        let bytes = file_part.data.clone();
-        Some(
-            match crate::spawn_blocking(move || install_zip::install(&data_dir, owner, bytes)).await
-            {
-                Ok(Ok(result)) => {
-                    v4_json_response(method, StatusCode::CREATED, &result, request_id)
-                }
-                Ok(Err(install_zip::Error::Invalid(detail))) => {
-                    v4_bad_request(method, &detail, path, request_id)
-                }
-                Ok(Err(install_zip::Error::Unavailable)) | Err(_) => unavailable(),
-            },
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    Some(unavailable())
+    let data_dir = routes.data_dir();
+    let bytes = file_part.data.clone();
+    Some(
+        match crate::spawn_blocking(move || install_zip::install(&data_dir, owner, bytes)).await {
+            Ok(Ok(result)) => v4_json_response(method, StatusCode::CREATED, &result, request_id),
+            Ok(Err(install_zip::Error::Invalid(detail))) => {
+                v4_bad_request(method, &detail, path, request_id)
+            }
+            Ok(Err(install_zip::Error::Unavailable)) | Err(_) => unavailable(),
+        },
+    )
 }

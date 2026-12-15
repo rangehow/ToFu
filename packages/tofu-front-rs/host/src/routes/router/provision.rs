@@ -104,23 +104,13 @@ pub(super) async fn provision_router_home_fs(
                 .current_dir(&watchdog_for_fs)
                 .status();
         }
-        let seeds = tofu_channels_router::router::owner_ops::dispatch_projects_misc(
-            "home.seeds",
-            &json!({}),
-        )
-        .map_err(|e| format!("Failed to load router home seeds: {e:?}"))?;
-        if let Some(readme) = seeds.get("readme").and_then(Value::as_str) {
-            write_seed_once(&home_for_fs.join("README.md"), readme)
-                .map_err(|e| format!("Failed to seed README.md: {e}"))?;
-        }
-        if let Some(gitignore) = seeds.get("gitignore").and_then(Value::as_str) {
-            write_seed_once(&home_for_fs.join(".gitignore"), gitignore)
-                .map_err(|e| format!("Failed to seed .gitignore: {e}"))?;
-        }
-        if let Some(resources) = seeds.get("resources").and_then(Value::as_str) {
-            write_seed_once(&home_for_fs.join("RESOURCES.md"), resources)
-                .map_err(|e| format!("Failed to seed RESOURCES.md: {e}"))?;
-        }
+        let seeds = tofu_channels_router::router::owner_ops::router_home_seeds();
+        write_seed_once(&home_for_fs.join("README.md"), seeds.readme)
+            .map_err(|e| format!("Failed to seed README.md: {e}"))?;
+        write_seed_once(&home_for_fs.join(".gitignore"), seeds.gitignore)
+            .map_err(|e| format!("Failed to seed .gitignore: {e}"))?;
+        write_seed_once(&home_for_fs.join("RESOURCES.md"), seeds.resources)
+            .map_err(|e| format!("Failed to seed RESOURCES.md: {e}"))?;
         write_seed_once(
             &home_for_fs.join("HOPE_QUEUE_POLICY.json"),
             HOPE_QUEUE_POLICY_SEED,

@@ -1,106 +1,69 @@
 /* ═══════════════════════════════════════════════════════════
-   FundPro — Premium FinTech Terminal v8
-   Deep space aesthetics · Glassmorphism · Electric accents
-   Gradient glows · Micro-interactions · Data-dense elegance
+   ToFu Trading Plugin Stylesheet
+   Unified onto the host light / dark / tofu design system tokens
+   declared in theme-bridge.css (--bg-primary, --text-primary,
+   --border-color, --accent, semantic P&L hues).
    ═══════════════════════════════════════════════════════════ */
 
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 
 :root{
-  /* ── Core palette — deep space navy ── */
-  --bg:        #06080d;
-  --bg1:       #0a0d14;
-  --bg2:       #0f1219;
-  --bg3:       #151922;
-  --bg4:       #1c212e;
-  --surface:   #0f1219;
+  /* ── Host-aligned structural aliases (never override theme-bridge.css palette) ── */
+  --bg:        var(--bg-primary);
+  --bg1:       var(--bg-primary);
+  --bg2:       var(--bg-secondary);
+  --bg3:       var(--bg-tertiary);
+  --bg4:       var(--bg-elevated);
+  --surface:   var(--bg-secondary);
 
   /* ── Glass layers ── */
-  --glass:     rgba(15,18,25,.72);
-  --glass-h:   rgba(15,18,25,.85);
+  --glass:     color-mix(in srgb, var(--bg-secondary) 88%, transparent);
+  --glass-h:   color-mix(in srgb, var(--bg-secondary) 96%, transparent);
   --glass-blur: 16px;
 
-  /* ── Borders — luminous subtle ── */
-  --border:    color-mix(in srgb, var(--t1) 5%, transparent);
-  --border-h:  rgba(255,255,255,.1);
-  --border-a:  color-mix(in srgb, var(--accent) 25%, transparent);
-  --border-glow: color-mix(in srgb, var(--accent) 12%, transparent);
+  /* ── Borders ── */
+  --border:    var(--border-color);
+  --border-h:  var(--border-hover);
+  --border-a:  color-mix(in srgb, var(--accent) 30%, transparent);
+  --border-glow: color-mix(in srgb, var(--accent) 16%, transparent);
 
   /* ── Text hierarchy ── */
-  --t1:        #eaf0ff;
-  --t2:        #8b95b0;
-  --t3:        #505a73;
-  --t4:        #323b50;
-  --text:      #eaf0ff;
-  --muted:     #8b95b0;
-  --text-secondary: #8b95b0;
-  --text-muted: #505a73;
+  --t1:        var(--text-primary);
+  --t2:        var(--text-secondary);
+  --t3:        var(--text-muted);
+  --t4:        var(--text-muted);
+  --text:      var(--text-primary);
+  --muted:     var(--text-secondary);
 
-  /* ── Legacy aliases (for JS inline styles) ── */
-  --primary:   #6390FF;
-  --primary-rgb: 99,144,255;
-  --success:   #00E59B;
-  --success-rgb: 0,229,155;
-  --danger:    #FF4D6A;
-  --danger-rgb: 255,77,106;
-  --warning:   #FFB547;
-  --bg-tertiary: #151922;
+  /* ── Semantic aliases ── */
+  --primary:   var(--accent);
+  --accent-d:  var(--accent-2);
+  --accent-l:  color-mix(in srgb, var(--accent) 68%, var(--on-accent));
+  --accent-bg: color-mix(in srgb, var(--accent) 8%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 22%, transparent);
+  --accent-glow: 0 0 20px color-mix(in srgb, var(--accent) 14%, transparent), 0 0 56px color-mix(in srgb, var(--accent) 5%, transparent);
 
-  /* ── Surfaces & roles introduced in the P3 token pass ──
-     Rules reference these instead of literals; theme-bridge.css overrides
-     them per theme. --ink: shadows/overlays on dark. --on-accent: text on
-     accent-coloured backgrounds. --on-bright: text on bright gradient
-     buttons. --type-*: asset-class badges. */
-  --ink:       #000000;
-  --on-accent: #ffffff;
-  --on-bright: #0a0d14;
-  --type-stock: #ffb74d;
-  --type-etf:   #64b5f6;
-  --type-fund:  #ba68c8;
-
-  /* ── P&L roles ──
-     5 rules (sim-slab-stat-val / wr-good / wr-bad / card-avg) referenced
-     --profit/--loss long before these existed anywhere — so win/loss numbers
-     silently rendered as plain inherited text, with no green/red meaning.
-     Aliased to the SEMANTIC tokens (not literals) so they follow the
-     per-theme contrast adjustments in theme-bridge.css. */
   --profit:    var(--success);
   --loss:      var(--danger);
+  --green:     var(--success);
+  --green-bg:  color-mix(in srgb, var(--success) 7%, transparent);
+  --green-glow: color-mix(in srgb, var(--success) 16%, transparent);
+  --red:       var(--danger);
+  --red-bg:    color-mix(in srgb, var(--danger) 7%, transparent);
+  --red-glow:  color-mix(in srgb, var(--danger) 16%, transparent);
+  --amber:     var(--warning);
+  --amber-bg:  color-mix(in srgb, var(--warning) 8%, transparent);
+  --purple-bg: color-mix(in srgb, var(--purple) 7%, transparent);
+  --blue-bg:   color-mix(in srgb, var(--blue) 7%, transparent);
 
-  /* ── Electric accent — luminous blue ── */
-  --accent:    #6390FF;
-  --accent-d:  #4F7AE8;
-  --accent-l:  #8BB4FF;
-  --accent-bg: color-mix(in srgb, var(--accent) 8%, transparent);
-  --accent-border: color-mix(in srgb, var(--accent) 20%, transparent);
-  --accent-glow: 0 0 20px color-mix(in srgb, var(--accent) 15%, transparent), 0 0 60px color-mix(in srgb, var(--accent) 5%, transparent);
-
-  /* ── Semantic — vivid neon signals ── */
-  --green:     #00E59B;
-  --green-bg:  rgba(0,229,155,.06);
-  --green-glow:color-mix(in srgb, var(--success) 15%, transparent);
-  --red:       #FF4D6A;
-  --red-bg:    color-mix(in srgb, var(--danger) 6%, transparent);
-  --red-glow:  color-mix(in srgb, var(--danger) 15%, transparent);
-  --amber:     #FFB547;
-  --amber-bg:  rgba(255,181,71,.06);
-  --purple:    #B07FFF;
-  --purple-bg: color-mix(in srgb, var(--purple) 6%, transparent);
-  --cyan:      #00D4E5;
-  --teal:      #00C9A7;
-  --orange:    #FF8A50;
-  --yellow:    #F5D547;
-  --blue:      #5B9CF5;
-  --blue-bg:   rgba(91,156,245,.06);
-
-  /* ── Gradients ── */
-  --grad-accent: linear-gradient(135deg, #6390FF 0%, #00D4E5 100%);
-  --grad-green:  linear-gradient(135deg, #00E59B 0%, #00D4E5 100%);
-  --grad-red:    linear-gradient(135deg, #FF4D6A 0%, #FF8A50 100%);
-  --grad-purple: linear-gradient(135deg, #B07FFF 0%, #6390FF 100%);
-  --grad-warm:   linear-gradient(135deg, #FFB547 0%, #FF8A50 100%);
-  --grad-surface:linear-gradient(180deg, color-mix(in srgb, var(--accent) 3%, transparent) 0%, transparent 100%);
-  --grad-shine:  linear-gradient(135deg, color-mix(in srgb, var(--t1) 5%, transparent) 0%, transparent 50%, color-mix(in srgb, var(--t1) 2%, transparent) 100%);
+  /* ── Gradients (theme-derived via tokens) ── */
+  --grad-accent:  linear-gradient(135deg, var(--accent) 0%, var(--cyan) 100%);
+  --grad-green:   linear-gradient(135deg, var(--success) 0%, var(--cyan) 100%);
+  --grad-red:     linear-gradient(135deg, var(--danger) 0%, var(--orange) 100%);
+  --grad-purple:  linear-gradient(135deg, var(--purple) 0%, var(--accent) 100%);
+  --grad-warm:    linear-gradient(135deg, var(--warning) 0%, var(--orange) 100%);
+  --grad-surface: linear-gradient(180deg, color-mix(in srgb, var(--accent) 3%, transparent) 0%, transparent 100%);
+  --grad-shine:   linear-gradient(135deg, color-mix(in srgb, var(--t1) 5%, transparent) 0%, transparent 50%, color-mix(in srgb, var(--t1) 2%, transparent) 100%);
 
   /* ── Radius ── */
   --r1: 6px;
@@ -108,10 +71,10 @@
   --r3: 14px;
   --r4: 18px;
 
-  /* ── Shadows — atmospheric depth ── */
-  --shadow-sm: 0 2px 8px color-mix(in srgb, var(--shadow-color) 30%, transparent), 0 1px 2px rgba(0,0,0,.2);
-  --shadow-md: 0 8px 24px rgba(0,0,0,.35), 0 2px 6px rgba(0,0,0,.2);
-  --shadow-lg: 0 16px 48px rgba(0,0,0,.45), 0 4px 12px rgba(0,0,0,.25);
+  /* ── Shadows (theme-derived via --shadow-color) ── */
+  --shadow-sm: 0 2px 8px color-mix(in srgb, var(--shadow-color) 16%, transparent), 0 1px 2px color-mix(in srgb, var(--shadow-color) 10%, transparent);
+  --shadow-md: 0 8px 24px color-mix(in srgb, var(--shadow-color) 20%, transparent), 0 2px 6px color-mix(in srgb, var(--shadow-color) 12%, transparent);
+  --shadow-lg: 0 16px 48px color-mix(in srgb, var(--shadow-color) 26%, transparent), 0 4px 12px color-mix(in srgb, var(--shadow-color) 14%, transparent);
   --shadow-glow: 0 4px 24px color-mix(in srgb, var(--accent) 8%, transparent);
 
   /* ── Motion ── */
@@ -119,10 +82,10 @@
   --ease-out: cubic-bezier(.16,1,.3,1);
   --ease-spring: cubic-bezier(.34,1.56,.64,1);
   --dur: .2s;
+  --dur-slow: .35s;
 
   /* ── Typography ── */
   --font-mono: 'JetBrains Mono', 'Fira Code', 'SF Mono', 'Menlo', monospace;
-  --dur-slow: .35s;
 }
 
 /* ── Base styles ── */

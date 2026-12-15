@@ -2,7 +2,7 @@
 
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
-import { createPluginApiHost } from './plugins/ports';
+import { createTradingPluginHost } from './trading-plugin-host';
 import { mountTradingSimArchive } from './trading-sim-archive';
 
 afterEach(() => {
@@ -16,7 +16,7 @@ function mount(path: string): HTMLElement {
   const markup = new DOMParser().parseFromString(shell, 'text/html');
   document.body.replaceChildren(...markup.body.childNodes);
   const root = document.getElementById('tradingReplay')!;
-  mountTradingSimArchive(root, createPluginApiHost(document));
+  mountTradingSimArchive(root, createTradingPluginHost(document));
   return root;
 }
 

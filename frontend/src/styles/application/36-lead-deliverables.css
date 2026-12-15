@@ -94,10 +94,21 @@
   background: var(--bg-primary); box-shadow: var(--shadow-sm); font-size: var(--font-size-xs); cursor: pointer;
   opacity: 0; pointer-events: auto; transition: opacity var(--motion-fast) var(--ease-standard);
 }
-.lead-deliverable:is(:hover, :focus-within) .lead-deliverable__source { opacity: 1; }
-.lead-deliverable__source:hover { color: var(--accent); border-color: var(--accent); }
-.lead-deliverable__source:focus-visible { outline: var(--control-edge-inset) solid var(--accent); outline-offset: var(--control-edge-inset); }
-@media (hover: none) { .lead-deliverable__source { opacity: 1; } }
+.lead-deliverable__share {
+  position: absolute; inset-block-start: var(--space-1); inset-inline-end: calc(var(--space-1) + var(--space-6) + var(--space-1));
+  display: inline-flex; width: 24px; height: 24px; align-items: center; justify-content: center; padding: 0;
+  color: var(--tctx-ink-soft); border: var(--control-edge-inset) solid var(--tctx-rule); border-radius: var(--tctx-radius);
+  background: var(--bg-primary); box-shadow: var(--shadow-sm); font-size: var(--font-size-xs); cursor: pointer;
+  opacity: 0; pointer-events: auto; transition: opacity var(--motion-fast) var(--ease-standard);
+}
+.lead-deliverable:not(:has(.lead-deliverable__source)) .lead-deliverable__share { inset-inline-end: var(--space-1); }
+.lead-deliverable:is(:hover, :focus-within) .lead-deliverable__source,
+.lead-deliverable:is(:hover, :focus-within) .lead-deliverable__share { opacity: 1; }
+.lead-deliverable__source:hover,
+.lead-deliverable__share:hover { color: var(--accent); border-color: var(--accent); }
+.lead-deliverable__source:focus-visible,
+.lead-deliverable__share:focus-visible { outline: var(--control-edge-inset) solid var(--accent); outline-offset: var(--control-edge-inset); }
+@media (hover: none) { .lead-deliverable__source, .lead-deliverable__share { opacity: 1; } }
 /* A report's attached files: chips under its title, each opening the file itself. */
 .lead-deliverable__files {
   display: flex; flex-wrap: wrap; gap: var(--space-1);

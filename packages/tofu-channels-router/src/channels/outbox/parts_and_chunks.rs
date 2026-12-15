@@ -54,49 +54,246 @@ pub fn chunk_marker(item_id: &str, index: usize) -> String {
     format!("{item_id}/t{index}")
 }
 
-/// UTF-8 byte-bounded line-aware chunk end offsets (in Unicode scalar char indices, matching Python `str` slicing!).
+/// UTF-8 byte-bounded semantic chunk end offsets (in Unicode scalar char indices).
+///
+/// Preserves fenced code blocks (```` ``` ```` / `~~~` / `┌─ ... └─`), list items
+/// (including indented continuations), leading title + core conclusion blocks,
+/// and section headings with their first content line whenever each atomic
+/// semantic unit fits within `limit` UTF-8 bytes. Falls back cleanly to line
+/// boundaries and finally UTF-8 scalar boundaries only when an individual unit
+/// exceeds `limit`. Concatenating all chunks reproduces `text` verbatim.
 pub fn chunk_ends(text: &str, limit: usize) -> Result<Vec<usize>, RpcError> {
+    semantic_chunk_ends(text, limit)
+}
+
+/// Semantic UTF-8 byte-bounded chunk end offsets (in Unicode scalar char indices).
+pub fn semantic_chunk_ends(text: &str, limit: usize) -> Result<Vec<usize>, RpcError> {
+    if text.is_empty() {
+        return Ok(vec![0]);
+    }
+    let lines = splitlines_keepends(text);
+    let units = group_semantic_units(&lines);
+
     let mut ends: Vec<usize> = Vec::new();
     let mut end: usize = 0;
     let mut size: usize = 0;
 
-    // Match Python `str.splitlines(keepends=True)`: splits on `\n`, `\r\n`, `\r`, `\v`, `\f`, `\x1c`, `\x1d`, `\x1e`, `\x85`, `\u2028`, `\u2029`.
-    let lines = splitlines_keepends(text);
-    for mut line in lines {
-        let mut width = line.len();
-        if size > 0 && size + width > limit {
-            ends.push(end);
-            size = 0;
+    for unit in units {
+        let unit_bytes: usize = unit.iter().map(|l| l.len()).sum();
+        if unit_bytes <= limit {
+            if size > 0 && size + unit_bytes > limit {
+                ends.push(end);
+                size = 0;
+            }
+            for line in unit {
+                end += line.chars().count();
+                size += line.len();
+            }
+            continue;
         }
-        while width > limit {
-            // Find largest prefix of `line` with UTF-8 byte length <= limit.
-            let mut byte_cut = 0usize;
-            let mut char_cut = 0usize;
-            for ch in line.chars() {
-                let clen = ch.len_utf8();
-                if byte_cut + clen > limit {
-                    break;
+
+        // Single semantic unit exceeds `limit`: pack line-by-line, splitting
+        // individual overlong lines strictly on UTF-8 character boundaries.
+        for mut line in unit {
+            let mut width = line.len();
+            if size > 0 && size + width > limit {
+                ends.push(end);
+                size = 0;
+            }
+            while width > limit {
+                let mut byte_cut = 0usize;
+                let mut char_cut = 0usize;
+                for ch in line.chars() {
+                    let clen = ch.len_utf8();
+                    if byte_cut + clen > limit {
+                        break;
+                    }
+                    byte_cut += clen;
+                    char_cut += 1;
                 }
-                byte_cut += clen;
-                char_cut += 1;
+                if char_cut == 0 {
+                    return Err(RpcError::value(format!(
+                        "a text limit of {limit} bytes cannot hold one character"
+                    )));
+                }
+                end += char_cut;
+                ends.push(end);
+                line = &line[byte_cut..];
+                width = line.len();
             }
-            if char_cut == 0 {
-                return Err(RpcError::value(format!(
-                    "a text limit of {limit} bytes cannot hold one character"
-                )));
-            }
-            end += char_cut;
-            ends.push(end);
-            line = &line[byte_cut..];
-            width = line.len();
+            end += line.chars().count();
+            size += width;
         }
-        end += line.chars().count();
-        size += width;
     }
+
     if size > 0 || ends.is_empty() {
         ends.push(end);
     }
     Ok(ends)
+}
+
+/// Split `text` into semantically intact UTF-8 chunks each `<= limit` bytes.
+pub fn semantic_chunk_slices(text: &str, limit: usize) -> Result<Vec<String>, RpcError> {
+    let ends = semantic_chunk_ends(text, limit)?;
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::with_capacity(ends.len());
+    let mut start = 0usize;
+    for end in ends {
+        out.push(chars[start..end].iter().collect());
+        start = end;
+    }
+    Ok(out)
+}
+
+fn line_body(line: &str) -> &str {
+    line.trim_end_matches([
+        '\n', '\r', '\u{000b}', '\u{000c}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}',
+        '\u{2028}', '\u{2029}',
+    ])
+}
+
+fn is_blank_line(line: &str) -> bool {
+    line_body(line).trim().is_empty()
+}
+
+fn fence_delimiter(line: &str) -> Option<&'static str> {
+    let trimmed = line_body(line).trim_start();
+    if trimmed.starts_with("```") {
+        Some("```")
+    } else if trimmed.starts_with("~~~") {
+        Some("~~~")
+    } else if trimmed.starts_with("┌─") {
+        Some("└─")
+    } else {
+        None
+    }
+}
+
+fn is_heading_line(line: &str) -> bool {
+    let trimmed = line_body(line).trim_start();
+    trimmed.starts_with('#')
+        || trimmed.starts_with('▍')
+        || (trimmed.starts_with('【') && trimmed.contains('】'))
+        || trimmed.starts_with("<b>")
+}
+
+fn is_divider_line(line: &str) -> bool {
+    let trimmed = line_body(line).trim();
+    trimmed == "---" || trimmed == "***" || trimmed == "___" || trimmed.starts_with("────────")
+}
+
+fn is_list_item_start(line: &str) -> bool {
+    let trimmed = line_body(line).trim_start();
+    if trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("• ")
+        || trimmed.starts_with("◦ ")
+        || trimmed.starts_with("▪ ")
+        || trimmed.starts_with("+ ")
+    {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let rest = &trimmed[digits..];
+        if rest.starts_with(". ") || rest.starts_with(") ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_indented_continuation(line: &str) -> bool {
+    let body = line_body(line);
+    !body.trim().is_empty()
+        && (body.starts_with("  ") || body.starts_with('\t'))
+        && !is_list_item_start(line)
+        && !is_heading_line(line)
+        && fence_delimiter(line).is_none()
+}
+
+fn group_semantic_units<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut units: Vec<Vec<&'a str>> = Vec::new();
+    let mut i = 0usize;
+    let n = lines.len();
+
+    while i < n {
+        // 1. Fenced code block or plain-structured code box (`┌─ ... └─`).
+        if let Some(closing) = fence_delimiter(lines[i]) {
+            let mut unit = vec![lines[i]];
+            i += 1;
+            while i < n {
+                let cur = lines[i];
+                unit.push(cur);
+                i += 1;
+                if line_body(cur).trim_start().starts_with(closing) {
+                    break;
+                }
+            }
+            units.push(unit);
+            continue;
+        }
+
+        // 2. Leading title + core conclusion (keep the headline attached to its
+        //    immediate summary paragraph so chunk 0 never delivers an orphan title).
+        if i == 0 && is_heading_line(lines[0]) {
+            let mut unit = vec![lines[0]];
+            i += 1;
+            while i < n
+                && !is_blank_line(lines[i])
+                && !is_divider_line(lines[i])
+                && !is_heading_line(lines[i])
+                && fence_delimiter(lines[i]).is_none()
+            {
+                unit.push(lines[i]);
+                i += 1;
+            }
+            units.push(unit);
+            continue;
+        }
+
+        // 3. Section heading + its first non-blank content line (or list item).
+        if is_heading_line(lines[i]) {
+            let mut unit = vec![lines[i]];
+            i += 1;
+            if i < n
+                && !is_blank_line(lines[i])
+                && !is_divider_line(lines[i])
+                && !is_heading_line(lines[i])
+                && fence_delimiter(lines[i]).is_none()
+            {
+                let first_is_list = is_list_item_start(lines[i]);
+                unit.push(lines[i]);
+                i += 1;
+                if first_is_list {
+                    while i < n && is_indented_continuation(lines[i]) {
+                        unit.push(lines[i]);
+                        i += 1;
+                    }
+                }
+            }
+            units.push(unit);
+            continue;
+        }
+
+        // 4. List item + indented continuation lines.
+        if is_list_item_start(lines[i]) {
+            let mut unit = vec![lines[i]];
+            i += 1;
+            while i < n && is_indented_continuation(lines[i]) {
+                unit.push(lines[i]);
+                i += 1;
+            }
+            units.push(unit);
+            continue;
+        }
+
+        // 5. Ordinary line.
+        units.push(vec![lines[i]]);
+        i += 1;
+    }
+
+    units
 }
 
 pub(super) fn splitlines_keepends(text: &str) -> Vec<&str> {

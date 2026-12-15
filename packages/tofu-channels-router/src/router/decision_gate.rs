@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::channels::reporting::{DecisionChoice, ReportEnvelope};
+use crate::router::digest_messages::normalize_language;
 use crate::router::scoped_directive::{
     compute_directive_id, normalize_exact_project_path, sha256_hex, DirectiveOriginKind,
     ScopedDirective,
@@ -603,6 +605,133 @@ pub fn active_optimistic_memos(
         .values()
         .filter(|memo| matches!(memo.status, MemoStatus::ActiveDefaultApplied))
         .collect()
+}
+
+impl StoredRedlineDecision {
+    /// Convert a pending Tier-3 redline decision into a clean, owner-facing
+    /// [`ReportEnvelope::DecisionRequest`] (one-sentence problem + recommended
+    /// option + one-sentence reply instruction).
+    pub fn to_report_envelope(&self, lang: &str) -> ReportEnvelope {
+        let is_en = normalize_language(Some(lang)) == "en";
+        let project = self
+            .project_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.project_path);
+        let preferred_id = match &self.timeout_fallback {
+            TimeoutFallbackAction::ApplyConservativeOption { option_id } => {
+                Some(option_id.as_str())
+            }
+            _ => None,
+        };
+        let recommended_opt = preferred_id
+            .and_then(|pid| self.options.iter().find(|o| o.option_id == pid))
+            .or_else(|| self.options.first());
+        let recommended = recommended_opt
+            .map(|o| DecisionChoice {
+                code: o.option_id.clone(),
+                label: o.label.clone(),
+                rationale: o.impact_summary.clone(),
+            })
+            .unwrap_or_else(|| DecisionChoice {
+                code: "approve".to_string(),
+                label: if is_en { "Approve" } else { "同意" }.to_string(),
+                rationale: String::new(),
+            });
+        let alternatives: Vec<DecisionChoice> = self
+            .options
+            .iter()
+            .filter(|o| o.option_id != recommended.code)
+            .map(|o| DecisionChoice {
+                code: o.option_id.clone(),
+                label: o.label.clone(),
+                rationale: o.impact_summary.clone(),
+            })
+            .collect();
+        let expires_at_ms = match self.state {
+            DecisionLifecycleState::PendingOwner { expires_at_ms, .. } => Some(expires_at_ms),
+            _ => None,
+        };
+        let reply_instruction = if is_en {
+            format!(
+                "Reply \"{}\" to adopt the recommendation, or another option code.",
+                recommended.code
+            )
+        } else {
+            format!(
+                "回复「{}」采用推荐方案，或回复对应选项编号。",
+                recommended.code
+            )
+        };
+        ReportEnvelope::decision_request(
+            lang,
+            project,
+            self.question_title.clone(),
+            self.redline_evidence.clone(),
+            true,
+            recommended,
+            alternatives,
+            reply_instruction,
+            expires_at_ms,
+        )
+    }
+}
+
+impl OptimisticDecisionMemo {
+    /// Convert a non-blocking Tier-2 optimistic default memo into a concise
+    /// [`ReportEnvelope::DecisionRequest`] (`blocking = false`).
+    pub fn to_report_envelope(&self, lang: &str) -> ReportEnvelope {
+        let is_en = normalize_language(Some(lang)) == "en";
+        let project = self
+            .project_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.project_path);
+        let alternatives: Vec<DecisionChoice> = self
+            .alternative_options
+            .iter()
+            .map(|o| DecisionChoice {
+                code: o.option_id.clone(),
+                label: o.label.clone(),
+                rationale: o.impact_summary.clone(),
+            })
+            .collect();
+        let problem = if is_en {
+            format!(
+                "Proceeding with default \"{}\" without blocking.",
+                self.applied_default_option
+            )
+        } else {
+            format!(
+                "已先按默认方案「{}」继续推进，未阻塞。",
+                self.applied_default_option
+            )
+        };
+        let reply_instruction = if is_en {
+            "No action needed to keep the default; reply an alternative code to rework.".to_string()
+        } else {
+            "认可默认方案无需回复；如需改选请直接回复备选编号。".to_string()
+        };
+        ReportEnvelope::decision_request(
+            lang,
+            project,
+            self.title.clone(),
+            problem,
+            false,
+            DecisionChoice {
+                code: "default".to_string(),
+                label: self.applied_default_option.clone(),
+                rationale: String::new(),
+            },
+            alternatives,
+            reply_instruction,
+            None,
+        )
+    }
 }
 
 #[cfg(test)]

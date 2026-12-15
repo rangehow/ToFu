@@ -56,7 +56,9 @@ var _bePollTimer = null;
 var _beUpgradeRequested = false;
 
 function openBrowserExtensionModal(options) {
-  var el = document.getElementById('browserExtensionModal');
+  var el = (typeof runtimeScope !== 'undefined' && typeof runtimeScope._openBrowserExtensionDialog === 'function')
+    ? runtimeScope._openBrowserExtensionDialog(closeBrowserExtensionModal)
+    : document.getElementById('browserExtensionModal');
   if (!el) return;
   _beUpgradeRequested = !!(options && options.browserUpgrade);
   el.classList.add('open');
@@ -75,8 +77,12 @@ function _bePaintFloor() {
 }
 
 function closeBrowserExtensionModal() {
-  var el = document.getElementById('browserExtensionModal');
-  if (el) el.classList.remove('open');
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._closeBrowserExtensionDialog === 'function') {
+    runtimeScope._closeBrowserExtensionDialog();
+  } else {
+    var el = document.getElementById('browserExtensionModal');
+    if (el) el.classList.remove('open');
+  }
   _beUpgradeRequested = false;
   if (_bePollTimer) { clearInterval(_bePollTimer); _bePollTimer = null; }
 }

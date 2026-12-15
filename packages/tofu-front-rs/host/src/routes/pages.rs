@@ -1050,22 +1050,47 @@ fn render_index_html_sync(
     Ok(replace_stylesheet_link(&html, "styles", &styles_tag))
 }
 
+fn admin_template_cache() -> &'static Mutex<HashMap<PathBuf, (FileStamp, Arc<str>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<str>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_admin_template(project_root: &Path) -> Result<Arc<str>, String> {
+    let admin_path = project_root.join("static").join("admin.html");
+    let stamp = file_stamp(&admin_path);
+    if stamp.is_some() {
+        if let Ok(guard) = admin_template_cache().lock() {
+            if let Some((cached_stamp, cached_html)) = guard.get(&admin_path) {
+                if *cached_stamp == stamp {
+                    return Ok(Arc::clone(cached_html));
+                }
+            }
+        }
+    }
+    let html = std::fs::read_to_string(&admin_path)
+        .map_err(|e| format!("Failed to read static/admin.html: {e}"))?;
+    if html.matches(ADMIN_ASSET_MARKER).count() != 1 {
+        return Err("admin.html must contain exactly one app asset marker".to_owned());
+    }
+    let cached: Arc<str> = Arc::from(html);
+    if stamp.is_some() {
+        if let Ok(mut guard) = admin_template_cache().lock() {
+            guard.insert(admin_path, (stamp, Arc::clone(&cached)));
+        }
+    }
+    Ok(cached)
+}
+
 fn render_admin_html_sync(
     project_root: &Path,
     ui_lang: &str,
     push_proof: &str,
 ) -> Result<String, String> {
     let vite_tag = build_vite_asset_tags(project_root, "admin")?;
-    let admin_path = project_root.join("static").join("admin.html");
-    let mut html = std::fs::read_to_string(&admin_path)
-        .map_err(|e| format!("Failed to read static/admin.html: {e}"))?;
-    if html.matches(ADMIN_ASSET_MARKER).count() != 1 {
-        return Err("admin.html must contain exactly one app asset marker".to_owned());
-    }
+    let template = load_admin_template(project_root)?;
     let boot_tag = boot_config_tag("admin", push_proof, ui_lang);
     let assets = format!("{boot_tag}\n{vite_tag}\n");
-    html = html.replacen(ADMIN_ASSET_MARKER, &assets, 1);
-    Ok(html)
+    Ok(template.replacen(ADMIN_ASSET_MARKER, &assets, 1))
 }
 
 fn render_trading_html_sync(
@@ -1145,9 +1170,16 @@ fn html_page_response(
     resp
 }
 
-pub(crate) fn resolve_checkout_root(routes: &NativeRoutes) -> PathBuf {
+async fn resolve_checkout_root_async(routes: &NativeRoutes) -> PathBuf {
     let root = routes.project_root();
-    if root.join("index.html").is_file() || root.join("static").is_dir() {
+    let has_index = tokio::fs::metadata(root.join("index.html"))
+        .await
+        .is_ok_and(|m| m.is_file());
+    if has_index
+        || tokio::fs::metadata(root.join("static"))
+            .await
+            .is_ok_and(|m| m.is_dir())
+    {
         return root;
     }
     std::env::current_dir().unwrap_or(root)
@@ -1169,14 +1201,14 @@ pub(crate) async fn handle(
         return None;
     }
 
-    let root = resolve_checkout_root(routes);
+    let root = resolve_checkout_root_async(routes).await;
     match path {
         "/" | "/index.html" => {
             let cookies = parse_cookies(headers);
-            let ui_lang = resolve_ui_lang(&root, &cookies);
             let (push_proof, minted_nonce) = compute_push_session(headers);
             let root_clone = root.clone();
             let rendered = crate::spawn_blocking(move || {
+                let ui_lang = resolve_ui_lang(&root_clone, &cookies);
                 render_index_html_sync(&root_clone, &ui_lang, &push_proof)
             })
             .await;
@@ -1208,10 +1240,10 @@ pub(crate) async fn handle(
         }
         "/admin" | "/admin/" => {
             let cookies = parse_cookies(headers);
-            let ui_lang = resolve_ui_lang(&root, &cookies);
             let (push_proof, minted_nonce) = compute_push_session(headers);
             let root_clone = root.clone();
             let rendered = crate::spawn_blocking(move || {
+                let ui_lang = resolve_ui_lang(&root_clone, &cookies);
                 render_admin_html_sync(&root_clone, &ui_lang, &push_proof)
             })
             .await;
@@ -1228,9 +1260,9 @@ pub(crate) async fn handle(
         }
         "/trading.html" => {
             let cookies = parse_cookies(headers);
-            let ui_lang = resolve_ui_lang(&root, &cookies);
             let (push_proof, minted_nonce) = compute_push_session(headers);
             let rendered = crate::spawn_blocking(move || {
+                let ui_lang = resolve_ui_lang(&root, &cookies);
                 render_trading_html_sync(&root, &ui_lang, &push_proof)
             })
             .await;
@@ -1247,7 +1279,7 @@ pub(crate) async fn handle(
         }
         "/login" | "/login/" | "/signup" | "/signup/" => {
             let file = root.join("static").join("login.html");
-            if file.is_file() {
+            if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
                 return Some(
                     serve_conditional_file(
                         method,
@@ -1273,7 +1305,7 @@ pub(crate) async fn handle(
         }
         "/dashboard" | "/dashboard/" => {
             let file = root.join("static").join("dashboard.html");
-            if file.is_file() {
+            if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
                 return Some(
                     serve_conditional_file(
                         method,
@@ -1300,7 +1332,7 @@ pub(crate) async fn handle(
         "/favicon.ico" | "/favicon.svg" => {
             let fname = path.trim_start_matches('/');
             let file = root.join("static").join(fname);
-            if file.is_file() {
+            if tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
                 let ct = if path.ends_with(".ico") {
                     "image/x-icon"
                 } else {

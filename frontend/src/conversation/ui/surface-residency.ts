@@ -361,11 +361,15 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
     const edgeLimit = Math.min(240, viewportHeight / 2);
     const lookahead = demand ? Math.min(viewportHeight * 4, readerTravel * 2) : 0;
     const directions = demand ? [demand] : (['earlier', 'later'] as const);
+    const boxCache = new Map<Element, { top: number; bottom: number } | null>();
     const boxOf = (node: Element | undefined): { top: number; bottom: number } | null => {
       if (!node) return null;
+      if (boxCache.has(node)) return boxCache.get(node)!;
       const rect = node.getBoundingClientRect();
-      return rect.width > 0 || rect.height > 0
+      const box = rect.width > 0 || rect.height > 0
         ? { top: rect.top - viewportTop, bottom: rect.bottom - viewportTop } : null;
+      boxCache.set(node, box);
+      return box;
     };
     let changed = false;
     let mounted = 0;
@@ -457,15 +461,13 @@ export function createSurfaceResidency(ports: SurfaceResidencyPorts) {
     return changed ? Math.max(1, mounted) : 0;
   };
 
-  /* One frame of residency. Growth is sized from estimated item heights, so a
-   * frame re-measures once after committing and tops up any shortfall within
-   * the same batch budget, before the reader can see the mounted edge. */
+  /* One frame of residency. Never follow a DOM commit with a synchronous
+   * second getBoundingClientRect() pass in the same frame (which forces a
+   * full style recalc + layout); any remaining demand continues on the next
+   * animation frame via `fillFrames`. */
   const runResidencyFrame = (demand: 'earlier' | 'later' | null, readerEvent: boolean): boolean => {
     const budget = Math.max(1, windowOptions.batchSize);
-    const first = updateResidency(demand, readerEvent, budget);
-    if (!first) return false;
-    if (demand && first < budget) updateResidency(demand, false, budget - first);
-    return true;
+    return updateResidency(demand, readerEvent, budget) > 0;
   };
 
   const scheduleResidency = (direction: 'earlier' | 'later' | null, readerEvent: boolean): void => {

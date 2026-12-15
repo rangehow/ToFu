@@ -1581,7 +1581,7 @@
       "presentation": {
         "label_key": "systemNote.reasonVirtualUser",
         "tone": "info",
-        "fallback": "Virtual user",
+        "fallback": "Autonomous directive",
         "glyph": "bot"
       },
       "group_context": true,

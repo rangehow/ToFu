@@ -607,6 +607,11 @@
       "owner": "packages/tofu-manager/src/resident.rs",
       "status": "documented"
     },
+    "TOFU_CORS_ORIGINS": {
+      "description": "Opt-in comma-separated allowlist of CORS origins (or '*') for /api/*, /v1/*, and /mcp responses and OPTIONS preflight. Unset or empty emits no CORS headers.",
+      "owner": "packages/tofu-front-rs/host/src/cors.rs",
+      "status": "documented"
+    },
     "TOFU_CUSTOM_TOOLS_ALLOW_SANDBOX": {
       "description": "",
       "owner": "packages/tofu-core-rs/src/tools_catalog/process_and_restart.rs",
@@ -1491,6 +1496,11 @@
       "description": "",
       "owner": "packages/tofu-front-rs/host/src/routes/media.rs",
       "status": "legacy"
+    },
+    "TOFU_WEBHOOK_ALLOW_HOSTS": {
+      "description": "Opt-in comma-separated host allowlist permitting outbound webhook deliveries to private/loopback hosts (e.g., intranet targets or local test harnesses).",
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "status": "documented"
     },
     "TOFU_WORKSPACE_TOOL_WAIT_SECONDS": {
       "description": "Optional explicit cancellable wait for Tofu's own task-bound workspace lease acquisitions (dependency setup, stable integration snapshots); model tool calls take no workspace lease. Unset or empty waits until acquisition; nonnegative finite values are exact, zero is fail-fast, with no 600-second clamp. Low-level omitted lease timeouts remain fail-fast.",

@@ -34,7 +34,7 @@
 .ptool-line.ptool-error,
 .ptool-line.ptool-rejected {
   flex-wrap: wrap;
-  row-gap: calc(var(--space-1) / 2);
+  row-gap: var(--space-0-5);
 }
 .ptool-error-reason {
   flex: 1 1 100%;

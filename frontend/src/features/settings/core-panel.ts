@@ -16,6 +16,8 @@ import {syncOpencodeAccountTab} from './opencode-card';
 import {syncAntigravityPromptTab} from './antigravity-prompt-card';
 import {syncSubscriptionTab} from './subscription-navigation';
 import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms';
+import {repaintActiveHubSubtabs, resolveSettingsHub, syncSettingsHubSubtabs} from './hub-tabs';
+import {goToWorkspace} from '../../application-shell/page-host';
 import {notifyMcpSettingsVisibility} from './mcp-settings-reads';
 import { loadModelRoutingAuthority, refreshCommittedModelRouting, persistModelRoutingNow } from './model-routing-authority';
 import type { ModelRoutingAuthorityPorts, ModelRoutingModelRow } from './model-routing-authority';
@@ -76,12 +78,12 @@ type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
   _populateSearchTab?: (cfg: unknown) => void;
   _populateNetworkTab?: (cfg: unknown) => void;
   _populateAdvancedTab?: (cfg: unknown) => void;
-  _populateFeishuTab?: (cfg: unknown) => void;
   _populateMtProviderSection?: (cfg: unknown) => void;
   _populateMcpTab?: () => void;
   // Shared staged settings state (retained settings.js owner).
   _stgPresets?: Record<string, unknown>;
   // Published bindings.
+  closeSettings?: () => void;
   _setVal?: (id: string, value: unknown, prop?: string) => void;
   _getAllModels?: () => ProjectedModelEntry[];
   _loadModelRoutingAuthority?: (preserveDraft?: boolean) => Promise<unknown>;
@@ -99,7 +101,7 @@ function globals(): CorePanelGlobals {
 const configSections = [
   ['preset', '_renderPresetsTab'], ['search', '_populateSearchTab'],
   ['network', '_populateNetworkTab'], ['advanced', '_populateAdvancedTab'],
-  ['feishu', '_populateFeishuTab'], ['translate', '_populateMtProviderSection'],
+  ['translate', '_populateMtProviderSection'],
 ] as const;
 
 // ══════════════════════════════════════════════════════
@@ -237,31 +239,40 @@ function syncSettingsTabPicker(): void {
 }
 
 function switchSettingsTab(tabId: string): void {
+  // Knowledge Studio is a top-level workspace (`#/knowledge`); legacy deep links redirect cleanly.
+  if (tabId === 'knowledge') {
+    const bridge = globals();
+    bridge.closeSettings?.();
+    goToWorkspace('knowledge');
+    return;
+  }
   // Chat platforms are sections of the 消息平台 tab; their old tab ids (deep links) open it there.
   if (isMessagingPlatform(tabId)) {
     switchSettingsTab('messaging');
     openMessagingPlatform(tabId);
     return;
   }
+  const { navTab, panelTab, hub } = resolveSettingsHub(tabId);
   const bridge = globals();
-  bridge._deactivateKnowledgeSettingsTab?.(tabId);
+  bridge._deactivateKnowledgeSettingsTab?.(panelTab);
   document.querySelectorAll<HTMLElement>('.settings-tab').forEach((tab) => {
-    const active = tab.dataset.tab === tabId;
+    const active = tab.dataset.tab === navTab;
     tab.classList.toggle('active', active);
     if (active) tab.setAttribute('aria-current', 'true');
     else tab.removeAttribute('aria-current');
   });
-  setVal('settingsTabSelect', tabId);
+  setVal('settingsTabSelect', navTab);
+  syncSettingsHubSubtabs(hub, panelTab, switchSettingsTab);
   document.querySelectorAll('.settings-tab-panel').forEach((panel) => {
-    panel.classList.toggle('active', panel.id === 'settingsTab_' + tabId);
+    panel.classList.toggle('active', panel.id === 'settingsTab_' + panelTab);
   });
   notifyMcpSettingsVisibility();
-  syncAntigravityAccountTab(tabId);
-  syncOpencodeAccountTab(tabId);
-  syncAntigravityPromptTab(tabId);
-  syncSubscriptionTab(tabId);
-  activateIndependentSettingsTab(tabId);
-  if (tabId === 'speech' && typeof bridge._refreshSttStatus === 'function') {
+  syncAntigravityAccountTab(panelTab);
+  syncOpencodeAccountTab(panelTab);
+  syncAntigravityPromptTab(panelTab);
+  syncSubscriptionTab(panelTab);
+  activateIndependentSettingsTab(panelTab);
+  if (panelTab === 'speech' && typeof bridge._refreshSttStatus === 'function') {
     bridge._refreshSttStatus();
   }
 
@@ -270,7 +281,7 @@ function switchSettingsTab(tabId: string): void {
    * mutates creators/models and forgets ``_renderModelRoutingTabs()``. The
    * Providers tab must NOT do this — its cards hold unsaved credential input
    * that a repaint would drop. */
-  if (tabId === 'models' && typeof bridge._renderModelCatalogTab === 'function') {
+  if (panelTab === 'models' && typeof bridge._renderModelCatalogTab === 'function') {
     bridge._renderModelCatalogTab();
   }
 }
@@ -381,7 +392,10 @@ function openSettings(): void {
   if (tabPicker) {
     const options = {signal: session.scope.signal};
     tabPicker.addEventListener('change', () => switchSettingsTab(tabPicker.value), options);
-    window.addEventListener('tofu:language-change', syncSettingsTabPicker, options);
+    window.addEventListener('tofu:language-change', () => {
+      syncSettingsTabPicker();
+      repaintActiveHubSubtabs(switchSettingsTab);
+    }, options);
   }
   /* Degraded-section contract: hide the controls of any block whose JS
    * dependency is absent (stale bundle) and show its "needs restart" notice,

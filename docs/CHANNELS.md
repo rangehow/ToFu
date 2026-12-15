@@ -22,9 +22,9 @@ the migration of the adapters onto it) is the channel protocol,
 
 | Term | Meaning |
 |---|---|
-| **Channel** | An external conversation medium: `dx` (大象), `github` (GitHub issues and pull requests, C8) and the bot platforms `wecom` (企业微信), `qq` (QQ) and `wechat` (微信) (C12). Per-channel capabilities (command chat, quote replies) are `x-channelTraits` in the contract. |
+| **Channel** | An external conversation medium registered in `contracts/channels_v1.schema.json` and exposed through `GET /api/v4/channels/registry`: first-class active channels `feishu` (飞书/Lark), `wecom` (企业微信), `qq` (QQ), `wechat` (微信), `telegram` (Telegram), `webhook` (Generic HMAC-SHA256 Webhook), and `github` (GitHub issues and pull requests, C8); legacy `dx` (大象) is marked `retired: true` (HTTP 409 `channel_unavailable`). Per-channel capabilities (`renderFormat`, `supportsCards`, `supportsMarkdown`, `maxTextBytes`, `commandChat`, `quoteReply`, `attachments`, `retired`) live in `x-channelTraits` and `packages/tofu-channels-router/src/channels/registry.rs`. |
 | **Channel account** | The owner's binding to one channel identity (大象 uid/mis/name; GitHub numeric user ID/login/name; a bot platform's owner, bound by pairing or the 微信 login, C12) plus its configuration, status and catch-up frontier. Owner-scoped. |
-| **Thread** | One event stream: `dx:gid:<gid>` (group), `dx:uid:<uid>` (private chat), `dx:pid:<pid>` (public account / bot session), `github:<owner>/<repo>#<number>` (one issue or pull request, stored lowercase because GitHub names are case-insensitive), `<wecom|qq|wechat>:uid|gid:<provider ID as lowercase base32>` (a bot platform's private chat or group, C12). 大象 IDs are digits. |
+| **Thread** | One event stream: `github:<owner>/<repo>#<number>` (one issue or pull request, stored lowercase because GitHub names are case-insensitive), `<feishu|wecom|qq|wechat|telegram|webhook>:uid|gid:<provider ID as lowercase base32>` (a first-class bot/IM private chat or group, C12), and legacy `dx:gid|uid|pid:<digits>`. |
 | **Channel event** | One inbound message, recorded once per `(owner, thread, external ID)`; its event ID is `<thread>/<external ID>` (split at the last `/`). A provider message ID belongs to exactly one thread, so this is the `(owner, channel, externalId)` identity. |
 | **Channel media** | An image, file or voice original of an event: provider facts, then the owner-scoped attachment it was stored as, or why it was not (C9). |
 | **Quote reply** | An inbound message that quotes another one. The core resolves the quoted message and shows it with its author above the message, or says why it cannot be read (C13). |
@@ -2080,10 +2080,70 @@ schedule's longest circuit. A fix is live after a server restart.
 
 **Verification:** the owning crate's test suite (per channel:
 takeover and one-action reconnect, refused and missing credentials, partial
-saves; the 大象 handover; 飞书's reported reasons),
-the owning crate's test suite (飞书's waits are the shared route
-circuit's) and the Settings specs
-`frontend/src/features/settings/{messaging-platforms,dx-channel,bot-channel}.test.ts`.
+saves, token refresh, P4 unknown hold + retry) and the Settings specs
+`frontend/src/features/settings/{messaging-platforms,bot-channel}.test.ts`.
+
+### C14. Single Reporting Policy, `ReportEnvelope` IR, Cross-Platform Rendering & Semantic Chunking (2026-12-15)
+
+**Problem:** Outbound messages to owner IM channels suffered from four compounding
+defects: (1) heterogeneous ad-hoc string templates across digest, decision gate,
+watchdog, relay forwarding, and terminal settlement leaked raw internal UUIDs,
+`attemptId`/`turnId`/`call_*`, JSON error blobs, `[Project message wake...]`
+boilerplate, and idle heartbeats onto owner chats; (2) plain-text IM apps (微信,
+QQ) displayed ugly raw Markdown syntax (`**bold**`, `### headings`, triple-backtick
+fences), while rich platforms (飞书 Interactive Card 2.0, 企业微信 Markdown/cards,
+Telegram HTML, Slack Block Kit, signed Webhook JSON) were underutilized; (3)
+byte-only splitting broke fenced code blocks, list items, and conclusion headers
+mid-element; and (4) `wecom_bridge`/`qq_bridge`/`supervisor` lacked zombie-ping
+detection, single transparent OAuth token refresh on 401/99991663, true P4 4-rung
+`unknown` reconciliation (blindly resending `unknown` items), registry-driven
+channel routing, and first-class Feishu/Telegram/Webhook adapters.
+
+**Decision:**
+- **Single Reporting Policy & `ReportEnvelope` IR** (`packages/tofu-channels-router/src/channels/reporting.rs`):
+  one strongly-typed IR covering the four golden reporting scenarios —
+  `MilestoneDelivery` (conclusion first + quantified outcomes + acceptance
+  evidence + next steps), `DecisionRequest` (one-sentence problem + recommended
+  option + one-sentence reply instruction), `ProgressDigest` (global health +
+  real progress + blockers + cost overview; silent when unchanged), and
+  `IncidentAlert` (impact + self-healing actions taken + whether owner action is
+  required). `sanitize_owner_copy` strips internal IDs, authority boilerplate,
+  and raw JSON error wrappers; `is_idle_heartbeat_or_noise` suppresses empty
+  heartbeats; `ReportDeduplicator` suppresses duplicate reports strictly by
+  structural SHA-256 content fingerprint (pure state-change deduplication, zero
+  magic cooldown/threshold knobs — Standing Principle 5).
+- **Cross-platform aesthetic renderer & semantic chunking**
+  (`packages/tofu-channels-router/src/channels/render.rs`,
+  `packages/tofu-channels-router/src/channels/outbox/parts_and_chunks.rs`):
+  driven by `x-channelTraits` (`renderFormat`, `supportsCards`, `maxTextBytes`),
+  renders WeCom Markdown + template cards, Feishu Interactive Card Schema 2.0
+  (`msg_type: "interactive"` + `uuid` server idempotency + plain fallback), clean
+  plain-structured hierarchy (`──────────` dividers, `┌─ ... └─` code boxes, status
+  badges, zero raw `**`/`###`) for WeChat and QQ, GitHub GFM, Telegram HTML (with
+  strict XML escaping + plain fallback on 400 parse errors), Slack mrkdwn + Block
+  Kit, and signed `webhook_json`. `semantic_chunk_ends` / `semantic_chunk_slices`
+  keeps fenced code blocks, list items + continuations, and headings + opening
+  conclusions intact whenever each unit fits within the platform byte limit.
+- **Hardened bridges, P4 `unknown` reconciliation, `channel_protocol_v1` host &
+  first-class registry** (`packages/tofu-channels-router/src/channels/{registry,protocol_host}.rs`,
+  `packages/tofu-front-rs/host/src/routes/channels/{supervisor,wecom_bridge,wechat_bridge,qq_bridge,feishu_bridge,telegram_bridge,webhook_bridge,protocol_bridge}.rs`):
+  prioritizes live inbound frames over heartbeat ticks in WeCom/QQ WebSockets
+  with zombie-ping/ACK disconnection; performs one transparent OAuth token refresh
+  on HTTP 401 (QQ) and `99991663` (Feishu); enforces the P4 4-rung `unknown`
+  ladder (`lookup` -> `history` -> QQ passive `msg_seq` -> thread-isolated hold
+  with explicit `POST /api/v4/channels/outbox/{item_id}/retry`, never blind
+  resend); ships a real Rust bidirectional stdio JSON-RPC 2.0 + HMAC-SHA256
+  Webhook host; replaces hardcoded `ALL_CHANNELS`/`BOT_CHANNELS` with
+  `GET /api/v4/channels/registry`; promotes Feishu to a first-class channel and
+  adds Telegram and Generic Webhook; retires dead `dx` frontend UI redundancy;
+  and migrates internal/host/core callers off legacy string `dispatch(&str, &Value)`
+  onto strongly-typed Rust APIs.
+
+**Alternatives rejected:** per-platform prompt hacks asking the LLM to strip
+Markdown or avoid UUIDs (non-deterministic and fragile); timer-based cooldown
+windows for digest/alert deduplication (violates Standing Principle 5); blind
+resend on `unknown` outbox states (duplicates messages when the remote platform
+accepted the original send).
 
 ## Durable state
 
@@ -2195,59 +2255,37 @@ it (C13).
   `GET|PUT /api/v4/channels/github` (status, token or vault entry, API base),
   `GET /api/v4/channels/github/threads`, `PUT /api/v4/channels/github/threads/{key}`
   (URL-encoded key),
-  `GET|PUT /api/v4/channels/{wecom,qq,wechat}` (status, owner, pairing code, 微信 login QR;
-  `PUT` enables/disables, sets the app ID with a secret or vault entry, issues or cancels the
-  pairing code, starts or cancels the 微信 login), `GET /api/v4/channels/{wecom,qq,wechat}/threads`,
-  `PUT /api/v4/channels/{wecom,qq,wechat}/threads/{key}`,
+  `GET /api/v4/channels/registry[?include_retired=true]` (contract-driven
+  channel capability registry),
+  `GET|PUT /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}` (status,
+  owner, pairing code, 微信 login QR; `PUT` enables/disables, live-probes
+  credentials for QQ/Feishu/Telegram, validates Webhook URL, sets vault entry,
+  issues or cancels the pairing code, starts or cancels the 微信 login),
+  `GET /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}/threads`,
+  `PUT /api/v4/channels/{feishu,wecom,qq,wechat,telegram,webhook}/threads/{key}`,
+  `POST /api/v4/channels/feishu/inbound` (url_verification challenge +
+  `im.message.receive_v1` ingest),
+  `POST /api/v4/channels/webhook/inbound` (HMAC-SHA256 verified JSON ingest),
   `GET /api/v4/channels/outbox[?channel=<channel>]` (all channels, or one),
   `GET /api/v4/channels/outbox/{id}/attachments/{index}` (an attached original image),
-  `POST /api/v4/channels/outbox/{id}/approve|discard`,
-  `GET /api/v4/channels/audit?channel=dx|github[&before=]` (C11). `PUT /api/v4/channels/dx`
-  also sets the account's `assistantNote`.
-- Browser: Settings → 大象 (`frontend/src/features/settings/dx-channel.ts`,
-  markup `frontend/src/settings-panels/dx.html`), GitHub (`github-channel.ts`,
-  `settings-panels/github.html`) and the bot platforms (`bot-channel.ts`,
-  `settings-panels/{wecom,qq,wechat}.html`: credentials, the pairing code or the 微信
-  login QR code, and the setup steps), facade `Api.channels`. With 飞书 they are the
-  collapsed sections of one 消息平台 tab (`messaging-platforms.ts`, markup
-  `settings-panels/messaging.html`, styles `14-messaging-platforms.css`): each shows a
-  one-line status from its account read, populates its panel on its first expansion,
-  and opens expanded from a `setting:<platform>` link.
-  The channel panels share one presentation (`channel-settings-view.ts`, styles
-  `frontend/src/styles/settings/13-dx-channel.css`): a status card, the
-  channel's own cards, a thread list, and the outbox of that channel only
-  (`?channel=`). A tab re-reads its account while it is `starting`,
-  `authorizing` or `disconnected`. The 大象 account card (`dx-account.ts`)
-  says what each state needs (approve in 大象, reconnect, enter a MIS, or, for
-  `runtime_unavailable`, repair the server's runtime with no login offered) and
-  switches the login MIS inline; the command chat is picked from a searchable
-  list. Its thread list (`dx-thread-list.ts`) is built for many groups: search
-  by name or key, a mode filter with counts, a one-click mode, a reply policy
-  (`notify` first, the default) and a note per thread, and selection with bulk
-  mode / reply changes, in place of per-row dropdowns. The notification robot card (`dx-robot.ts`) reads the
-  account view's `robot`: not configured, configured (client ID, the vault's
-  redacted hint and entry name) or its last refusal (`robot.error`, with the
-  setup step its code needs: 70003 adds the robot to the group; 30002 and
-  70004 the send permission; 70001, 20001 and 20002 the robot and the
-  application's publication; 20003 and `token_rejected` the credentials;
-  `robot_credential_missing` the secret again; `token_unavailable` this host's
-  network; other codes show their detail). It warns while the command chat is
-  not a group, saves a pasted secret or an existing vault entry, removes the
-  robot after a confirmation, and lists the owner setup steps with their two
-  consoles. The secret is write-only: a password input never filled from the
-  server and emptied before its request; the card re-renders only when the
-  robot, the command chat or the vault entries change, or after its own
-  command, so another card's re-render keeps what the owner typed. GitHub
-  keeps a thread table with one column header row.
-  The 代回复 card (`dx-assistant.ts`, C11) explains the review and approval
-  and edits the account's `assistantNote`; it re-renders only when the saved
-  note changes or after its own save. A thread row's note editor saves in the
-  thread's write order and keeps a refusal beside it; notes are bounded by the
-  contract (`CHANNEL_OWNER_NOTE_MAX_CHARS`). A draft in either outbox card
-  shows its approval code. Both tabs end with the 代发记录 card
-  (`createAuditList`): the newest audit page, read-only (state, thread, time,
-  text, files, `authority`, latest `decision`), older pages on request; a
-  re-read shows the newest page again.
+  `POST /api/v4/channels/outbox/{id}/approve|discard|retry`,
+  `GET /api/v4/channels/audit?channel=<channel>[&before=]` (C11).
+  Legacy `GET|PUT /api/v4/channels/dx` and `POST /api/v4/channels/dx/command-chat`
+  continue to answer `409 channel_unavailable` natively.
+- Browser: Settings → 消息平台 (`frontend/src/features/settings/messaging-platforms.ts`,
+  markup `frontend/src/settings-panels/messaging.html`, styles
+  `frontend/src/styles/settings/14-messaging-platforms.css`) hosts the seven active
+  platforms: GitHub (`frontend/src/features/settings/github-channel.ts`,
+  `frontend/src/settings-panels/github.html`) and the six first-class IM/bot platforms
+  (`frontend/src/features/settings/bot-channel.ts`,
+  `frontend/src/settings-panels/{feishu,wecom,qq,wechat,telegram,webhook}.html`:
+  credentials, pairing code or 微信 QR login, setup steps, threads, outbox with
+  Approve/Discard/Retry, and audit), facade `Api.channels`. Dead `dx` frontend UI
+  redundancy has been removed. Each platform shows a one-line status from its
+  account read, populates its panel on first expansion, and opens expanded from a
+  `setting:<platform>` link. The panels share one presentation
+  (`frontend/src/features/settings/channel-settings-view.ts`, styles
+  `frontend/src/styles/settings/13-dx-channel.css`).
 
 ## Verification
 
@@ -2272,11 +2310,16 @@ initiator. the owning crate's test suite runs the real
 codes, one-shot commands). the owning crate's test suite covers login-MIS
 session selection and the approval question; the supervisor suite covers
 asynchronous confirmation, switching and superseded approvals;
-`frontend/src/features/settings/dx-channel.test.ts` covers the 大象 tab,
-including the robot card (save, keep, vault entry, remove, refusal hints,
-group-only warning, a secret never shown back) and the assistant (the account
-note, `notify` first and stored as the default, thread notes and their
-refusals, approval codes, the audit's pages and failures);
+`frontend/src/features/settings/{messaging-platforms,bot-channel}.test.ts` cover
+the first-class messaging platform panels (飞书, 企业微信, QQ, 微信, Telegram,
+Webhook, GitHub) and P4 outbox retry;
+`packages/tofu-channels-router/tests/channels_reporting_and_protocol.rs` verifies
+the four golden `ReportEnvelope` scenarios, structural deduplication, sanitization,
+cross-platform aesthetic rendering, semantic chunking, HMAC-SHA256 webhook signing,
+and real child-process `channel_protocol_v1` stdio JSON-RPC 2.0 roundtrips;
+`packages/tofu-front-rs/host/src/routes/channels/tests.rs` verifies the registry
+endpoint, Feishu/Telegram/Webhook/QQ/WeCom/WeChat/GitHub bridges, transparent token
+refresh, P4 `unknown` thread isolation + owner retry + stdio `lookup` reconciliation.
 the owning crate's test suite saves and removes the robot over HTTP.
 the owning crate's test suite runs the notification robot against a fake
 of the SSO token endpoint and the group send API (grant form and JWT

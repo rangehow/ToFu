@@ -59,7 +59,9 @@ export function createMarkdownCodeProjection(ports: MarkdownRendererPorts, inval
         if (current.document !== environment.document) return;
         if (highlighted !== null) {
           rememberAsyncHighlight(key, highlighted);
-          invalidateCache();
+          // Unhighlighted blocks already returned `cacheable: false`, so they were
+          // never stored in the outer markdown LRU cache. Do not wipe unrelated
+          // cached markdown entries when one code block finishes async highlighting.
         }
         if (!environment.document) return;
         defer(environment.document, () => {

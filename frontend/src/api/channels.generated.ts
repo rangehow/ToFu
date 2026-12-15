@@ -5,7 +5,7 @@ export const CHANNEL_DEFAULT_REPLY_POLICY = "notify";
 export const CHANNEL_MIS_PATTERN = "^[a-z0-9][a-z0-9._-]{0,63}$";
 export const CHANNEL_OWNER_NOTE_MAX_CHARS = 2000;
 
-export type Channel = "dx" | "github" | "wecom" | "qq" | "wechat";
+export type Channel = "dx" | "github" | "wecom" | "qq" | "wechat" | "feishu" | "telegram" | "webhook";
 
 export type ThreadKind = "gid" | "uid" | "pid" | "issue";
 
@@ -224,7 +224,7 @@ export type BotLoginView = {
 };
 
 export type BotAccountView = {
-  channel: "wecom" | "qq" | "wechat";
+  channel: "wecom" | "qq" | "wechat" | "feishu" | "telegram" | "webhook";
   enabled: boolean;
   appId: string | null;
   identity: BotOwnerIdentity | null;
@@ -250,5 +250,23 @@ export type GitHubAccountUpdate = {
   token?: string;
   credentialName?: string | null;
   apiBaseUrl?: string | null;
+};
+
+export type ChannelRegistryEntry = {
+  channel: Channel;
+  label: string;
+  commandChat: boolean;
+  quoteReply: boolean;
+  attachments: boolean;
+  renderFormat: "markdown" | "gfm" | "wecom_markdown" | "feishu_card" | "plain_structured" | "telegram_html" | "slack_mrkdwn" | "webhook_json";
+  supportsCards: boolean;
+  supportsMarkdown: boolean;
+  maxTextBytes: number | null;
+  retired: boolean;
+  botChannel: boolean;
+};
+
+export type ChannelRegistryView = {
+  channels: Array<ChannelRegistryEntry>;
 };
 

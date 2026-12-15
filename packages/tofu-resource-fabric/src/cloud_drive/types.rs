@@ -202,6 +202,11 @@ pub struct CloudDriveReadResult {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Raw downloaded bytes for server-side consumers (e.g., Knowledge Base
+    /// ingestion). Skipped on JSON wire serialization so preview payloads stay
+    /// compact and backward-compatible.
+    #[serde(skip)]
+    pub raw_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

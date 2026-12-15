@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 use tofu_turn_lifecycle::{
-    commitments, deliverables, diagnostic, domain_batch2_ops, error::RpcError, projection,
-    restart_session, search_title, text,
+    commitments, deliverables, diagnostic, domain_batch2_ops, error, projection, restart_session,
+    search_title, text,
 };
 
 #[test]
@@ -98,7 +98,7 @@ fn commitments_iso_parsing_duplicate_title_and_slips_contracts() {
     assert_eq!(commitments::iso_ms(0), "1970-01-01T00:00:00+00:00");
     assert_eq!(
         commitments::due_ms(&json!(12345)).unwrap_err(),
-        RpcError::value("due must be an ISO 8601 date-time string")
+        error::value("due must be an ISO 8601 date-time string")
     );
     assert!(commitments::due_ms(&json!("not-a-date")).is_err());
 
@@ -252,7 +252,7 @@ fn deliverables_query_validation_dedup_and_deterministic_pagination() {
     ] {
         assert_eq!(
             deliverables::validate_deliverables_query(&bad_task, &Value::Null).unwrap_err(),
-            RpcError::value("Invalid deliverables task filter")
+            error::value("Invalid deliverables task filter")
         );
     }
     for bad_cursor in [
@@ -263,7 +263,7 @@ fn deliverables_query_validation_dedup_and_deterministic_pagination() {
     ] {
         assert_eq!(
             deliverables::validate_deliverables_query(&Value::Null, &bad_cursor).unwrap_err(),
-            RpcError::value("Invalid deliverables cursor")
+            error::value("Invalid deliverables cursor")
         );
     }
 
@@ -499,7 +499,7 @@ fn diagnostic_cursor_codec_validation_and_compaction_integrity() {
         assert_eq!(
             diagnostic::validate_scheduled_compaction_row(&corrupt, "c1", 7)
                 .unwrap_err()
-                .kind,
+                .error_type,
             "storage_integrity"
         );
     }

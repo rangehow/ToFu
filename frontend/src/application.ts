@@ -9,10 +9,10 @@ import {
   resolveRuntimeAction,
   setRuntimeService,
 } from './runtime/app-runtime.js';
-import { _i18nLang, _onLanguageChange, t, UI_LANGUAGES, type UiLanguage } from './i18n';
+import { _i18nLang, _onLanguageChange, t, UI_LANGUAGES, type I18nKey, type UiLanguage } from './i18n';
 import { createLanguageMirror } from './i18n/language-mirror';
 import type { createUsersEndpoints } from './api/endpoint-registry/users';
-import { createButton, installPageVisibilityAnimationGuard, toast, type ToastHandle } from './ui';
+import { installPageVisibilityAnimationGuard, setUiTranslator, toast, type ToastHandle } from './ui';
 import { installActionRegistry, registerAction, resolveRegisteredAction } from './action-registry';
 import { type FeatureCallable } from './runtime-bridge';
 import { connectFeatureRuntime, getFeatureBinding } from './feature-registry';
@@ -37,7 +37,6 @@ type DomainModule = {
 
 const settingsEntries = new Set([
   'openSettings', 'closeSettings', 'saveSettings', 'switchSettingsTab',
-  'openKnowledgeBase',
   'jumpToSetting',
   '_oauthLogin',
   'populateToolsInventory', 'searchToolsInventory',
@@ -119,12 +118,14 @@ const domainLoaders = Object.freeze({
   conversationTools: () => import('./features/conversation-tools'),
   orchestration: () => import('./features/orchestration'),
   devices: () => import('./features/devices'),
+  knowledge: () => import('./features/knowledge-workspace'),
   infrastructure: () => import('./features/infrastructure'),
 });
 
 function domainLoader(name: string): () => Promise<DomainModule> {
   if (name === 'openWorld') return domainLoaders.world;
   if (name === '_mountDevicesPage') return domainLoaders.devices;
+  if (name === '_mountKnowledgePage') return domainLoaders.knowledge;
   if (settingsEntries.has(name)) return domainLoaders.settings;
   if (memoryEntries.has(name)) return domainLoaders.memory;
   if (skillsEntries.has(name)) return domainLoaders.skills;
@@ -253,6 +254,9 @@ connectFeatureRuntime(
   (name: string) => name === 't' ? t : getRuntimeService(name),
   setRuntimeService,
 );
+// Single accessible toast authority & 7-language UI kit labels.
+setUiTranslator((key) => t(key as I18nKey, {} as never));
+setRuntimeService('_uiToast', toast);
 
 // The desktop node opens /#tofu-agent-relay to borrow this tab's login for its
 // polls (route "browser relay"). Only that entry pays for the relay at boot; it
@@ -404,9 +408,10 @@ const loadAgentDockBundle = lazySingleton(async () => {
   };
 });
 setRuntimeService('_loadAgentDockBundle', loadAgentDockBundle);
-/* The Resource Hub (aliased as Devices for compatibility) is a deep-linkable workspace. */
+/* The Resource Hub (aliased as Devices for compatibility) and Knowledge Studio are deep-linkable workspaces. */
 registerAction('openResources', () => goToWorkspace('resources'));
 registerAction('openDevices', () => goToWorkspace('resources'));
+registerAction('openKnowledgeBase', () => goToWorkspace('knowledge'));
 /* Direct Public Tunnel & Mobile QR Connect console: lazy-loads the devices
  * feature chunk (plus its stylesheet) without navigating away from chat. */
 const loadDevicesFeature = lazySingleton(() => domainLoaders.devices());
@@ -421,6 +426,43 @@ const openRemoteAccessAction = (): void => {
 setRuntimeService('openRemoteAccess', openRemoteAccessAction);
 registerAction('openRemoteAccess', openRemoteAccessAction);
 
+const loadResourceMountPicker = lazySingleton(() => import('./features/resource-mount-picker'));
+const toggleResourceMountPickerAction = (...args: unknown[]): void => {
+  const event = args[0] instanceof Event ? args[0] : undefined;
+  event?.stopPropagation?.();
+  const trigger = (event?.currentTarget instanceof HTMLElement ? event.currentTarget : null)
+    ?? document.getElementById('resourceMountBtn');
+  void loadResourceMountPicker()
+    .then((m) => { m.toggleResourceMountPicker(trigger); })
+    .catch((error: unknown) => console.warn('[resource-mount] load failed', error));
+};
+setRuntimeService('toggleResourceMountPicker', toggleResourceMountPickerAction);
+registerAction('toggleResourceMountPicker', toggleResourceMountPickerAction);
+
+const loadBrowserSitePacksHub = lazySingleton(() => import('./features/browser-site-packs-hub'));
+const toggleBrowserSitePacksHubAction = (...args: unknown[]): void => {
+  const event = args[0] instanceof Event ? args[0] : undefined;
+  event?.stopPropagation?.();
+  const trigger = (event?.currentTarget instanceof HTMLElement ? event.currentTarget : null)
+    ?? document.getElementById('browserStatusTopbarBtn');
+  void loadBrowserSitePacksHub()
+    .then((m) => { m.toggleBrowserSitePacksHub(trigger); })
+    .catch((error: unknown) => console.warn('[browser-hub] load failed', error));
+};
+setRuntimeService('toggleBrowserSitePacksHub', toggleBrowserSitePacksHubAction);
+registerAction('toggleBrowserSitePacksHub', toggleBrowserSitePacksHubAction);
+
+const loadDeliverablePublicShare = lazySingleton(() => import('./features/deliverable-public-share'));
+const publishDeliverablePublicPageAction = (...args: unknown[]): void => {
+  const payload = args[0] && typeof args[0] === 'object' ? args[0] as Record<string, unknown> : undefined;
+  if (!payload) return;
+  void loadDeliverablePublicShare()
+    .then((m) => m.publishDeliverablePublicPage(payload as Parameters<typeof m.publishDeliverablePublicPage>[0]))
+    .catch((error: unknown) => console.warn('[public-share] load failed', error));
+};
+setRuntimeService('publishDeliverablePublicPage', publishDeliverablePublicPageAction);
+registerAction('publishDeliverablePublicPage', publishDeliverablePublicPageAction);
+
 /* Unified Command Palette (⌘K) & Keyboard Shortcuts Help (⌘/): lazy lit-html surfaces (zero startup bytes). */
 const dispatchAppAction = (name: string, ...args: unknown[]): void => {
   const fn = resolveRegisteredAction(name) ?? resolveRuntimeAction(name) ?? getRuntimeService(name);
@@ -429,7 +471,51 @@ const dispatchAppAction = (name: string, ...args: unknown[]): void => {
 const loadCommandPalette = lazySingleton(() => import('./surfaces/command-palette'));
 const openCommandPaletteAction = (): void => {
   void loadCommandPalette()
-    .then((m) => m.openCommandPalette({ lang: () => _i18nLang, invokeAction: dispatchAppAction }))
+    .then((m) => m.openCommandPalette({
+      lang: () => _i18nLang,
+      invokeAction: dispatchAppAction,
+      getActiveModelId: () => {
+        const cfg = getRuntimeService('config') as { model?: string } | undefined;
+        return typeof cfg?.model === 'string' ? cfg.model : '';
+      },
+      getModels: () => {
+        const list = getRuntimeService('_registeredModels') as Array<{
+          model_id?: string; display_name?: string; provider_name?: string; creator_name?: string; availability?: string;
+        }> | undefined;
+        if (!Array.isArray(list)) return [];
+        const hidden = getRuntimeService('_hiddenModels') as ReadonlySet<string> | undefined;
+        const isChat = getRuntimeService('isChatModel') as ((row: unknown) => boolean) | undefined;
+        const shortName = getRuntimeService('_modelShortName') as ((id: string) => string) | undefined;
+        return list
+          .filter((row) => row?.model_id && !hidden?.has(row.model_id) && row.availability !== 'no_route' && (typeof isChat !== 'function' || isChat(row)))
+          .map((row) => ({
+            model_id: row.model_id!,
+            display_name: row.display_name || (typeof shortName === 'function' ? shortName(row.model_id!) : row.model_id!),
+            provider_name: row.provider_name,
+            creator_name: row.creator_name,
+            availability: row.availability,
+          }));
+      },
+      getFolders: () => {
+        const getFolders = getRuntimeService('getFolders') as (() => Array<{ id: string; name: string }>) | undefined;
+        const folders = typeof getFolders === 'function' ? getFolders() : [];
+        return Array.isArray(folders) ? folders : [];
+      },
+      getConversations: () => {
+        const convs = getRuntimeService('conversations') as Array<{
+          id: string; title?: string; folderId?: string | null; updatedAt?: number | string | null; createdAt?: number | string | null;
+        }> | undefined;
+        if (!Array.isArray(convs)) return [];
+        const displayTitle = getRuntimeService('_conversationDisplayTitle') as ((c: unknown) => string) | undefined;
+        return convs.map((conv) => ({
+          id: conv.id,
+          title: typeof displayTitle === 'function' ? displayTitle(conv) : (conv.title || ''),
+          folderId: conv.folderId,
+          updatedAt: conv.updatedAt,
+          createdAt: conv.createdAt,
+        }));
+      },
+    }))
     .catch((error: unknown) => console.warn('[command-palette] load failed', error));
 };
 setRuntimeService('openCommandPalette', openCommandPaletteAction);
@@ -592,16 +678,18 @@ let retryMirrorInitialization = false;
 const showLanguageSyncFailure = () => {
   if (languageSyncWarning && !languageSyncWarning.el.isConnected) languageSyncWarning = null;
   if (!languageSyncWarning) {
-    languageSyncWarning = toast(`${t('settings.language')}: ${t('modelCatalog.aa.statusUnavailable')}`,
-      { variant: 'error', duration: 0 });
-    languageSyncWarning.el.appendChild(createButton({
-      label: t('folder.settings.retry'), size: 'sm',
-      onClick: () => {
-        if (failedLanguageChoice) _onLanguageChange(failedLanguageChoice);
-        else if (retryMirrorInitialization) languageMirror.initialize(_i18nLang);
-        else languageMirror.choose(_i18nLang);
+    languageSyncWarning = toast(`${t('settings.language')}: ${t('modelCatalog.aa.statusUnavailable')}`, {
+      variant: 'error',
+      duration: 0,
+      action: {
+        label: t('folder.settings.retry'),
+        onClick: () => {
+          if (failedLanguageChoice) _onLanguageChange(failedLanguageChoice);
+          else if (retryMirrorInitialization) languageMirror.initialize(_i18nLang);
+          else languageMirror.choose(_i18nLang);
+        },
       },
-    }));
+    });
   }
 };
 let explicitLanguageChoice = false;
@@ -697,6 +785,7 @@ const WORKSPACE_PRELOAD_ENTRIES: Readonly<Record<string, string>> = {
   world: 'openWorld',
   devices: '_mountDevicesPage',
   resources: '_mountDevicesPage',
+  knowledge: '_mountKnowledgePage',
   paper: 'togglePaperMode',
 };
 const installIntentFeaturePreload = (): void => {
@@ -819,7 +908,13 @@ export function startApplication(): Promise<void> {
         }
         return;
       }
-      const name = page === 'world' ? 'openWorld' : page === 'devices' ? '_mountDevicesPage' : 'togglePaperMode';
+      const name = page === 'world'
+        ? 'openWorld'
+        : page === 'devices'
+          ? '_mountDevicesPage'
+          : page === 'knowledge'
+            ? '_mountKnowledgePage'
+            : 'togglePaperMode';
       await loadDomain(name);
       if (workspaceFromPath(workspacePath()) !== page) return;
       const open = getFeatureBinding(name);

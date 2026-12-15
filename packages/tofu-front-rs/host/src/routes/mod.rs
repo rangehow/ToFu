@@ -69,8 +69,10 @@ pub mod local_serve;
 pub mod logs;
 pub mod mcp;
 pub mod mcp_media_ext;
+pub mod mcp_server;
 pub mod media;
 mod media_document_upload;
+pub mod media_generations;
 pub mod memory;
 pub mod meta;
 pub mod mobile;
@@ -104,6 +106,7 @@ pub mod projects;
 pub mod proof;
 pub mod providers;
 pub mod providers_ext;
+pub(crate) mod public_pages;
 pub mod quiescence;
 pub mod remote_access;
 pub mod research;
@@ -132,6 +135,7 @@ mod trading_market_coverage;
 mod trading_nav_history;
 mod trading_price_snapshots;
 pub mod trading_provider_history;
+mod trading_reconcile;
 mod trading_replay_jobs;
 mod trading_replays;
 mod trading_sim_archive;
@@ -157,12 +161,13 @@ pub(crate) use envelopes::{
     encode_v4_envelope_and_utf8_sha256, encode_v4_envelope_bytes, if_none_match_matches,
     json_bytes_response, native_error_response, native_storage_error_response, optional_bool,
     optional_int, optional_list_str, optional_str, parse_json_body, raw_json_response,
-    require_owner_id, require_principal, require_str, sort_json_value, sorted_json_sha256_hex,
-    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_json_response_with_headers,
+    raw_json_response_sorted_nl, raw_json_response_with_headers, require_owner_id,
+    require_principal, require_str, sort_json_value, sorted_json_sha256_hex, tenant_id_str,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json, v4_forbidden,
+    v4_internal_error, v4_json_response, v4_json_response_with_headers,
     v4_native_runtime_unavailable, v4_not_found, v4_payload_too_large, v4_problem,
-    v4_problem_with_code, v4_problem_with_headers, v4_service_unavailable, v4_status_problem,
-    v4_storage_problem, v4_unauthorized,
+    v4_problem_with_code, v4_problem_with_extensions, v4_problem_with_headers,
+    v4_service_unavailable, v4_status_problem, v4_storage_problem, v4_unauthorized,
 };
 pub(crate) use wire_helpers::{
     attachment_content_disposition, civil_from_unix_secs, guess_mime_type,
@@ -410,6 +415,8 @@ pub struct NativeRoutes {
     wechat_bridge_wake: Arc<tokio::sync::Notify>,
     channel_outbox_wake: Arc<tokio::sync::Notify>,
     qq_endpoints_override: Option<channels::qq_bridge::QQEndpoints>,
+    feishu_endpoints_override: Option<channels::feishu_bridge::FeishuEndpoints>,
+    telegram_endpoints_override: Option<channels::telegram_bridge::TelegramEndpoints>,
     paper_build_instance: String,
     active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
@@ -423,6 +430,11 @@ pub struct NativeRoutes {
     /// fast path; the JSON carries the recovery timestamp and last cause.
     storage_health: Mutex<Value>,
     storage_ready: AtomicBool,
+    pub(crate) mcp_server: mcp_server::McpServerState,
+    pub(crate) route_health: Mutex<tofu_model_routing::health::HealthTable>,
+    pub(crate) rate_limiter: Arc<crate::rate_limit::ApiKeyRateLimiter>,
+    webhook_dispatcher_attached: OnceLock<()>,
+    media_generation_runtime: media_generations::MediaGenerationRuntime,
 }
 
 impl NativeRoutes {
@@ -490,6 +502,8 @@ impl NativeRoutes {
             wechat_bridge_wake: Arc::new(tokio::sync::Notify::new()),
             channel_outbox_wake: Arc::new(tokio::sync::Notify::new()),
             qq_endpoints_override: None,
+            feishu_endpoints_override: None,
+            telegram_endpoints_override: None,
             paper_build_instance: paper_build_instance(),
             active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
@@ -504,6 +518,11 @@ impl NativeRoutes {
                 "host": Value::Null,
             })),
             storage_ready: AtomicBool::new(true),
+            mcp_server: mcp_server::McpServerState::default(),
+            route_health: Mutex::new(tofu_model_routing::health::HealthTable::new(1024, 300.0)),
+            rate_limiter: Arc::new(crate::rate_limit::ApiKeyRateLimiter::new()),
+            webhook_dispatcher_attached: OnceLock::new(),
+            media_generation_runtime: media_generations::MediaGenerationRuntime::default(),
         })
     }
 
@@ -546,6 +565,22 @@ impl NativeRoutes {
             .expect("push hub attaches before NativeRoutes is shared")
             .push_hub = Some(hub);
         self
+    }
+
+    pub fn rate_limiter(&self) -> Arc<crate::rate_limit::ApiKeyRateLimiter> {
+        Arc::clone(&self.rate_limiter)
+    }
+
+    pub fn ensure_webhook_dispatcher(self: &Arc<Self>) {
+        if let Some(hub) = &self.push_hub {
+            self.ensure_webhook_dispatcher_with(hub);
+        }
+    }
+
+    pub fn ensure_webhook_dispatcher_with(self: &Arc<Self>, hub: &Arc<PushHub>) {
+        if self.webhook_dispatcher_attached.set(()).is_ok() {
+            crate::webhooks_engine::attach_webhook_dispatcher_for_routes(hub, self);
+        }
     }
 
     /// Attach the native conversation SSE wake broker so native conversation
@@ -895,6 +930,40 @@ impl NativeRoutes {
         self.qq_endpoints_override.clone()
     }
 
+    /// Override Feishu endpoints (used by deterministic loopback tests).
+    pub fn with_feishu_endpoints(
+        mut self: Arc<Self>,
+        endpoints: channels::feishu_bridge::FeishuEndpoints,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Feishu endpoints attach before NativeRoutes is shared")
+            .feishu_endpoints_override = Some(endpoints);
+        self
+    }
+
+    pub(crate) fn feishu_endpoints_override(
+        &self,
+    ) -> Option<channels::feishu_bridge::FeishuEndpoints> {
+        self.feishu_endpoints_override.clone()
+    }
+
+    /// Override Telegram endpoints (used by deterministic loopback tests).
+    pub fn with_telegram_endpoints(
+        mut self: Arc<Self>,
+        endpoints: channels::telegram_bridge::TelegramEndpoints,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Telegram endpoints attach before NativeRoutes is shared")
+            .telegram_endpoints_override = Some(endpoints);
+        self
+    }
+
+    pub(crate) fn telegram_endpoints_override(
+        &self,
+    ) -> Option<channels::telegram_bridge::TelegramEndpoints> {
+        self.telegram_endpoints_override.clone()
+    }
+
     /// Wake hint fired when a durable paper-build task settles. The
     /// `paper.build.task.v1` record stays authoritative, so a waiter must
     /// re-read the status route after each wake; this only removes fixed-count
@@ -1022,6 +1091,10 @@ impl NativeRoutes {
 
     pub(crate) fn push_hub(&self) -> Option<&Arc<PushHub>> {
         self.push_hub.as_ref()
+    }
+
+    pub(crate) fn media_generation_runtime(&self) -> &media_generations::MediaGenerationRuntime {
+        &self.media_generation_runtime
     }
 
     pub(crate) fn browser_bridge(&self) -> Option<&Arc<dyn tofu_browser::bridge::BridgePort>> {

@@ -1409,6 +1409,24 @@ pub fn extract_symbol_and_label_registry(sections: &[Value]) -> Value {
     })
 }
 
+/// Extract ONLY cited publication years (`year = {YYYY}`) from a BibTeX string so
+/// prose references to publication years ("in 2024") are sourced without allowing
+/// citation metadata (`volume = {37}`, `pages = {120--145}`, `number = {4}`) to
+/// falsely pass off fabricated empirical results as sourced (`docs/DOCUMENT_PIPELINE.md`).
+pub fn extract_bib_years_corpus(bib_text: &str) -> String {
+    static RE_BIB_YEAR: OnceLock<Regex> = OnceLock::new();
+    let re = RE_BIB_YEAR
+        .get_or_init(|| Regex::new(r#"(?i)\byear\s*=\s*[\{"']?\s*((?:19|20)\d{2})\b"#).unwrap());
+    let mut years: Vec<String> = re
+        .captures_iter(bib_text)
+        .map(|c| c[1].to_string())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    years.sort();
+    years.join(" ")
+}
+
 /// Every scientific number written in `text` (after stripping LaTeX layout
 /// dimensions, comments, `\label`/`\ref`/`\cite`/`\cmidrule` metadata,
 /// `\multicolumn` counts, structural cross-references like `Section 3`/`Theorem 1`,
@@ -1565,8 +1583,10 @@ pub fn review_badness(critique: &Value) -> (i64, i64, i64, i64) {
 }
 
 /// Parse pdflatex `.log`, `.aux`, and BibTeX `.blg` diagnostics:
-/// overfull hbox/vbox warnings (>1pt), undefined references & citations,
-/// BibTeX errors, and body page count from `\newlabel{tofu-pipeline-body-end}`.
+/// overfull hbox/vbox warnings (both `>1pt` severe and ALL TeX kernel boxes `>0.1pt`),
+/// `Float too large for page`, duplicate labels, missing font characters,
+/// undefined references & citations, BibTeX errors, and body page count from
+/// `\newlabel{tofu-pipeline-body-end}`.
 pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Option<&str>) -> Value {
     // If `log_text` is a multi-pass `latexmk` transcript, analyze ONLY the final TeX pass
     // so resolved pass-1 undefined references/citations never poison compile QA!
@@ -1587,9 +1607,12 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     static RE_UNDEF_CITE: OnceLock<Regex> = OnceLock::new();
     static RE_BIB_ERR: OnceLock<Regex> = OnceLock::new();
     static RE_BODY_END: OnceLock<Regex> = OnceLock::new();
+    static RE_FLOAT_LARGE: OnceLock<Regex> = OnceLock::new();
+    static RE_DUP_LABEL: OnceLock<Regex> = OnceLock::new();
+    static RE_MISSING_CHAR: OnceLock<Regex> = OnceLock::new();
 
     let re_over = RE_OVERFULL.get_or_init(|| {
-        Regex::new(r"(?m)^Overfull \\[hv]box \(([\d.]+)pt too \w+\)(.*)$").unwrap()
+        Regex::new(r"(?m)^Overfull \\([hv])box \(([\d.]+)pt too \w+\)(.*)$").unwrap()
     });
     let re_ref = RE_UNDEF_REF.get_or_init(|| {
         Regex::new(r"LaTeX Warning: Reference `([^']+)' on page \d+ undefined").unwrap()
@@ -1602,23 +1625,37 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
     let re_body = RE_BODY_END.get_or_init(|| {
         Regex::new(r"\\newlabel\{tofu-pipeline-body-end\}\{\{[^}]*\}\{(\d+)\}").unwrap()
     });
+    let re_float_large = RE_FLOAT_LARGE
+        .get_or_init(|| Regex::new(r"(?m)^LaTeX Warning: Float too large for page.*$").unwrap());
+    let re_dup_lbl = RE_DUP_LABEL
+        .get_or_init(|| Regex::new(r"LaTeX Warning: Label `([^']+)' multiply defined").unwrap());
+    let re_missing_char =
+        RE_MISSING_CHAR.get_or_init(|| Regex::new(r"(?m)^Missing character:.*$").unwrap());
 
     // Walk `final_pass_log` line-by-line while tracking TeX's `(...file.tex` / `)` open-file
     // stack so every `Overfull \hbox` / `\vbox` reports the exact owning `.tex` file!
     let mut file_stack: Vec<Option<String>> = Vec::new();
     let mut overfull = Vec::new();
+    let mut all_overfull = Vec::new();
+    let mut overfull_vbox_count = 0usize;
     for line in final_pass_log.lines() {
         if let Some(cap) = re_over.captures(line) {
-            let pts = cap[1].parse::<f64>().unwrap_or(0.0);
+            let axis = &cap[1];
+            let pts = cap[2].parse::<f64>().unwrap_or(0.0);
+            let cur_file = file_stack.iter().rev().find_map(|f| f.as_ref()).cloned();
+            let mut entry = json!({
+                "box": format!("{axis}box"),
+                "pt": (pts * 100.0).round() / 100.0,
+                "context": cap[3].trim(),
+            });
+            if let Some(f) = cur_file {
+                entry["file"] = json!(f);
+            }
+            if axis == "v" {
+                overfull_vbox_count += 1;
+            }
+            all_overfull.push(entry.clone());
             if pts > 1.0 {
-                let cur_file = file_stack.iter().rev().find_map(|f| f.as_ref()).cloned();
-                let mut entry = json!({
-                    "pt": (pts * 100.0).round() / 100.0,
-                    "context": cap[2].trim(),
-                });
-                if let Some(f) = cur_file {
-                    entry["file"] = json!(f);
-                }
                 overfull.push(entry);
             }
         }
@@ -1670,6 +1707,24 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         .collect();
     undef_cites.sort();
 
+    let float_too_large: Vec<String> = re_float_large
+        .find_iter(final_pass_log)
+        .map(|m| m.as_str().trim().to_string())
+        .collect();
+
+    let mut duplicate_labels: Vec<String> = re_dup_lbl
+        .captures_iter(final_pass_log)
+        .map(|c| c[1].to_string())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    duplicate_labels.sort();
+
+    let missing_characters: Vec<String> = re_missing_char
+        .find_iter(final_pass_log)
+        .map(|m| m.as_str().trim().to_string())
+        .collect();
+
     let bib_errors: Vec<String> = blg_text
         .map(|blg| {
             re_bib
@@ -1684,6 +1739,9 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         aux_text.and_then(|aux| re_body.captures(aux).and_then(|c| c[1].parse::<u64>().ok()));
 
     let clean = overfull.is_empty()
+        && float_too_large.is_empty()
+        && duplicate_labels.is_empty()
+        && missing_characters.is_empty()
         && undef_refs.is_empty()
         && undef_cites.is_empty()
         && bib_errors.is_empty();
@@ -1692,6 +1750,12 @@ pub fn parse_compile_logs(log_text: &str, aux_text: Option<&str>, blg_text: Opti
         "clean": clean,
         "overfull_count": overfull.len(),
         "overfull_boxes": overfull,
+        "all_overfull_count": all_overfull.len(),
+        "all_overfull_boxes": all_overfull,
+        "overfull_vbox_count": overfull_vbox_count,
+        "float_too_large": float_too_large,
+        "duplicate_labels": duplicate_labels,
+        "missing_characters": missing_characters,
         "undefined_references": undef_refs,
         "undefined_citations": undef_cites,
         "bibtex_errors": bib_errors,
@@ -1998,5 +2062,41 @@ Latency is 12.3 ms.
             .unwrap()
             .iter()
             .any(|v| v.as_str() == Some("\\mathbf{K}_e")));
+    }
+
+    #[test]
+    fn compile_log_parser_tracks_all_overfull_float_too_large_and_duplicate_labels() {
+        let log = "(./main.tex (./sections/experiments.tex\n\
+                   Overfull \\hbox (0.45pt too wide) in paragraph at lines 8--9\n\
+                   Overfull \\vbox (6.2pt too high) has occurred while \\output is active\n\
+                   LaTeX Warning: Float too large for page by 18.4pt on input line 42.\n\
+                   LaTeX Warning: Label `tab:main' multiply defined.\n\
+                   Missing character: There is no \u{2713} in font ptmb8t!\n\
+                   )\n)";
+        let aux = "\\newlabel{tofu-pipeline-body-end}{{5}{8}{Conclusion}{section.5}{}}\n";
+        let parsed = parse_compile_logs(log, Some(aux), None);
+        assert_eq!(parsed["overfull_count"], 1);
+        assert_eq!(parsed["all_overfull_count"], 2);
+        assert_eq!(parsed["overfull_vbox_count"], 1);
+        assert_eq!(parsed["float_too_large"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["duplicate_labels"], json!(["tab:main"]));
+        assert_eq!(parsed["missing_characters"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["clean"], false);
+    }
+
+    #[test]
+    fn bib_years_corpus_blocks_volume_and_page_numbers_from_sourcing_prose_metrics() {
+        let bib = "@inproceedings{li2024,\n  title={SnapKV},\n  author={Li, Yuhong},\n  volume={37},\n  pages={120--145},\n  year={2024}\n}\n";
+        let years_only = extract_bib_years_corpus(bib);
+        let sources = vec!["LongBench accuracy 82.1%".to_string(), years_only];
+        // Year 2024 from citation is allowed, while bib volume 37 and pages 145 MUST NOT source prose metrics!
+        assert!(
+            unsourced_numbers("Following 2024 baselines, we reach 82.1\\%.", &sources).is_empty()
+        );
+        let leaked = unsourced_numbers("Our model gains 37 points across 145 tasks.", &sources);
+        assert!(
+            leaked.contains(&"37".to_string()) && leaked.contains(&"145".to_string()),
+            "bib volume/pages must not source empirical prose numbers: {leaked:?}"
+        );
     }
 }

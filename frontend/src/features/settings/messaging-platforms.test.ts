@@ -20,14 +20,15 @@ const status = (state: State) => ({ state, detail: '', updatedAtMs: 1, connected
 
 function fakeApi() {
   return {
-    serverConfig: { get: vi.fn(async () => ({ feishu: { enabled: true, app_id: 'cli_a', connected: true } })) },
     channels: {
-      dxAccount: vi.fn(async () => ({ enabled: true, status: status('authorizing'), identity: null, loginMis: 'me' })),
       githubAccount: vi.fn(async () => ({ enabled: false, status: status('disabled'), credential: null })),
       botAccount: vi.fn(async (channel: string) => ({
+        feishu: { enabled: true, status: status('connected'), credential: { name: 'fs' }, appId: 'cli_a' },
         wecom: { enabled: true, status: status('needs_login'), credential: { name: 'n' }, appId: 'bot' },
         qq: { enabled: false, status: status('disabled'), credential: null, appId: '1024' },
         wechat: { enabled: false, status: status('disabled'), credential: null, appId: null },
+        telegram: { enabled: true, status: status('starting'), credential: { name: 'tg' }, appId: '@tofu_bot' },
+        webhook: { enabled: false, status: status('disabled'), credential: null, appId: 'https://hooks.example.com' },
       })[channel]),
     },
   };
@@ -65,10 +66,10 @@ describe('summarize', () => {
 });
 
 describe('isMessagingPlatform', () => {
-  it('knows the six chat platforms and nothing else', () => {
-    expect(MESSAGING_PLATFORMS).toEqual(['feishu', 'dx', 'github', 'wecom', 'qq', 'wechat']);
+  it('knows the seven active platforms and excludes retired dx', () => {
+    expect(MESSAGING_PLATFORMS).toEqual(['feishu', 'wecom', 'qq', 'wechat', 'telegram', 'webhook', 'github']);
     for (const platform of MESSAGING_PLATFORMS) expect(isMessagingPlatform(platform)).toBe(true);
-    for (const tab of ['messaging', 'mcp', 'general', '']) expect(isMessagingPlatform(tab)).toBe(false);
+    for (const tab of ['dx', 'messaging', 'mcp', 'general', '']) expect(isMessagingPlatform(tab)).toBe(false);
   });
 });
 
@@ -78,7 +79,7 @@ describe('消息平台 tab', () => {
   beforeEach(() => {
     populated = [];
     for (const key of Object.keys(runtime)) delete runtime[key];
-    for (const name of ['Dx', 'GitHub', 'Wecom', 'Qq', 'Wechat']) {
+    for (const name of ['Feishu', 'GitHub', 'Wecom', 'Qq', 'Wechat', 'Telegram', 'Webhook']) {
       runtime[`_populate${name}Tab`] = () => populated.push(name);
       runtime[`_destroy${name}Tab`] = () => undefined;
     }
@@ -110,15 +111,15 @@ describe('消息平台 tab', () => {
       expect(section(platform).open).toBe(false);
     }
     expect([...MESSAGING_PLATFORMS].map((platform) => chip(platform).dataset.state))
-      .toEqual(['connected', 'connecting', 'notSetUp', 'attention', 'disabled', 'notSetUp']);
+      .toEqual(['connected', 'attention', 'disabled', 'notSetUp', 'connecting', 'disabled', 'notSetUp']);
     expect(chip('wecom').textContent).toBe('settings.messaging.status.attention');
     // Collapsed sections cost one status read each, never a panel population.
     expect(populated).toEqual([]);
 
     populateMessagingTab();
     await settle();
-    expect(document.querySelectorAll('[id="settingsTab_dx"]')).toHaveLength(1);
-    expect(document.getElementById('msgPlatformBody_dx')!.children).toHaveLength(1);
+    expect(document.querySelectorAll('[id="settingsTab_feishu"]')).toHaveLength(1);
+    expect(document.getElementById('msgPlatformBody_feishu')!.children).toHaveLength(1);
   });
 
   it('expanding a section populates that platform panel; a deep link opens and re-reads it', async () => {
@@ -139,25 +140,23 @@ describe('消息平台 tab', () => {
   });
 
   it('a Settings opening re-populates every section left expanded by the previous one', async () => {
-    // 2026-11-15: Settings closed and reopened with 大象 still expanded; no toggle fired, so the
-    // panel kept the retired opening and its robot save spun forever after the PUT succeeded.
     populateMessagingTab();
-    section('dx').open = true;
+    section('feishu').open = true;
     await settle();
-    expect(populated).toEqual(['Dx']);
+    expect(populated).toEqual(['Feishu']);
     retireSettingsReads();
     beginSettingsReadSession();
     populateMessagingTab();
     await settle();
-    expect(populated).toEqual(['Dx', 'Dx']);
+    expect(populated).toEqual(['Feishu', 'Feishu']);
   });
 
   it('a deep link before the first visit still mounts the panels', async () => {
-    openMessagingPlatform('dx');
+    openMessagingPlatform('telegram');
     await settle();
-    expect(document.getElementById('settingsTab_dx')!.parentElement!.id).toBe('msgPlatformBody_dx');
-    expect(section('dx').open).toBe(true);
-    expect(populated).toEqual(['Dx']);
+    expect(document.getElementById('settingsTab_telegram')!.parentElement!.id).toBe('msgPlatformBody_telegram');
+    expect(section('telegram').open).toBe(true);
+    expect(populated).toEqual(['Telegram']);
   });
 
   it('drops status answers that arrive after Settings closed, and a failed read leaves the line empty', async () => {
@@ -176,14 +175,17 @@ describe('消息平台 tab', () => {
     expect(chip('github').dataset.state).toBe('unknown');
   });
 
-  it('renders an explicit unavailable badge when a channel returns 409 unavailable (e.g. dx)', async () => {
+  it('renders an explicit unavailable badge when a channel returns 409 unavailable', async () => {
     const api = fakeApi();
-    const unavailable = Object.assign(new Error('DX runtime unavailable'), { status: 409, code: 'dx_unavailable' });
-    api.channels.dxAccount = vi.fn(async () => { throw unavailable; }) as never;
+    const unavailable = Object.assign(new Error('Channel runtime unavailable'), { status: 409, code: 'channel_unavailable' });
+    api.channels.botAccount = vi.fn(async (channel: string) => {
+      if (channel === 'feishu') throw unavailable;
+      return { enabled: false, status: status('disabled'), credential: null, appId: null };
+    }) as never;
     runtime.Api = api;
     populateMessagingTab();
     await settle();
-    expect(chip('dx').dataset.state).toBe('unavailable');
-    expect(chip('dx').textContent).toBe('settings.dbStateDown');
+    expect(chip('feishu').dataset.state).toBe('unavailable');
+    expect(chip('feishu').textContent).toBe('settings.dbStateDown');
   });
 });

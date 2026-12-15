@@ -30,6 +30,7 @@ pub mod error;
 pub mod file_undo_journal;
 #[cfg(unix)]
 pub mod file_write_journal;
+pub(crate) mod fs_compat;
 pub mod git_classify;
 pub mod git_guard;
 pub mod git_landing_engine;

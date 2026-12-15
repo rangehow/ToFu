@@ -8,6 +8,61 @@ use super::proactive_questions::*;
 use super::watchdog_review::*;
 use super::RECORD_LIST_PROTOCOL_MAX_PAGE;
 
+fn is_running_job_status(job: &Value) -> bool {
+    let Some(status) = job
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running" | "in_progress" | "active" | "claimed"
+    )
+}
+
+fn is_running_bg_command(bg: &Value) -> bool {
+    let Some(status) = bg
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running" | "in_progress" | "active" | "starting"
+    )
+}
+
+fn is_running_swarm(sw: &Value) -> bool {
+    if let Some(agents) = sw.get("agents").and_then(Value::as_array) {
+        return agents.iter().any(|agent| {
+            agent
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "running" | "in_progress" | "active"
+                    )
+                })
+        });
+    }
+    let Some(status) = sw
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "running" | "in_progress" | "active"
+    )
+}
+
 pub(super) async fn read_office_facts(
     routes: &NativeRoutes,
     owner_id: i64,
@@ -39,7 +94,9 @@ pub(super) async fn read_office_facts(
     };
     let mut board_bindings = BTreeMap::new();
     let mut coordinator_convs = std::collections::BTreeSet::new();
+    let mut tracked_convs = std::collections::BTreeSet::new();
     let mut leads_by_conv: HashMap<String, Value> = HashMap::new();
+    let mut placements_by_conv: HashMap<String, Value> = HashMap::new();
     let mut watchdog_conv_id = String::new();
     let mut placements: Map<String, Value> = Map::new();
 
@@ -181,9 +238,11 @@ pub(super) async fn read_office_facts(
     let (wd_conv, unavailable_convs, had_binding_err, project_results) = projects_res?;
     if !wd_conv.is_empty() {
         watchdog_conv_id = wd_conv.clone();
+        tracked_convs.insert(wd_conv.clone());
         coordinator_convs.insert(wd_conv);
     }
     for conv_id in unavailable_convs {
+        tracked_convs.insert(conv_id.clone());
         coordinator_convs.insert(conv_id);
     }
     if had_binding_err {
@@ -193,6 +252,7 @@ pub(super) async fn read_office_facts(
     }
     for (binding, head_res, report_res, assignments_res) in project_results {
         coordinator_convs.insert(binding.conversation_id.clone());
+        tracked_convs.insert(binding.conversation_id.clone());
         let lead = json!({
             "conversationId": binding.conversation_id,
             "projectPath": binding.project_path,
@@ -204,8 +264,11 @@ pub(super) async fn read_office_facts(
                     .get("board")
                     .and_then(|board| board["revision"].as_u64());
                 if let Some(revision) = revision.filter(|revision| *revision > 0) {
-                    let wire = json!({"lead": lead, "revision": revision});
-                    if let Some(key) = boards.record("office_facts.board_fact", &wire) {
+                    let fact = tofu_channels_router::router::office_facts::board_fact(
+                        &lead,
+                        &json!(revision),
+                    );
+                    if let Some(key) = boards.insert_fact(fact) {
                         board_bindings.insert(key, binding.revision);
                     }
                 } else {
@@ -219,10 +282,9 @@ pub(super) async fn read_office_facts(
             Ok(report) if !report["latest"].is_null() => {
                 let mut pointer = report["latest"].clone();
                 pointer["unread"] = report["unread"].clone();
-                reports.record(
-                    "office_facts.report_fact",
-                    &json!({"lead": lead, "pointer": pointer}),
-                );
+                reports.insert_fact(tofu_channels_router::router::office_facts::report_fact(
+                    &lead, &pointer,
+                ));
             }
             Ok(_) => {}
             Err(_) => reports.coverage = "unavailable",
@@ -243,6 +305,18 @@ pub(super) async fn read_office_facts(
                         continue;
                     }
                     let recipient = req.get("recipientId").and_then(Value::as_str).unwrap_or("");
+                    if !recipient.is_empty() {
+                        tracked_convs.insert(recipient.to_owned());
+                        placements_by_conv
+                            .entry(recipient.to_owned())
+                            .or_insert_with(|| {
+                                json!({
+                                    "projectPath": binding.project_path,
+                                    "coordinatorId": binding.conversation_id,
+                                    "assignmentId": aid,
+                                })
+                            });
+                    }
                     if let Some(attempt_id) = asgn
                         .pointer("/execution/attemptId")
                         .and_then(Value::as_str)
@@ -278,9 +352,10 @@ pub(super) async fn read_office_facts(
                             if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
                                 doc_in.insert("turnId".to_owned(), json!(tid));
                             }
-                            documents.record(
-                                "office_facts.document_fact",
-                                &json!({ "result": Value::Object(doc_in) }),
+                            documents.insert_fact(
+                                tofu_channels_router::router::office_facts::document_fact(
+                                    &Value::Object(doc_in),
+                                ),
                             );
                         }
                     } else if !asgn["execution"].is_null()
@@ -307,9 +382,10 @@ pub(super) async fn read_office_facts(
                             if let Some(tid) = turn_id.filter(|s| !s.is_empty()) {
                                 res_in.insert("turnId".to_owned(), json!(tid));
                             }
-                            reports.record(
-                                "office_facts.result_fact",
-                                &json!({ "result": Value::Object(res_in) }),
+                            reports.insert_fact(
+                                tofu_channels_router::router::office_facts::result_fact(
+                                    &Value::Object(res_in),
+                                ),
                             );
                         }
                     }
@@ -344,23 +420,28 @@ pub(super) async fn read_office_facts(
             if aid.is_empty() || worker_conv.is_empty() || proj_path.is_empty() {
                 continue;
             }
+            tracked_convs.insert(worker_conv.to_owned());
+            let mut conv_pl = Map::new();
+            conv_pl.insert(
+                "projectPath".to_owned(),
+                json!(normalize_project_path(proj_path)),
+            );
+            conv_pl.insert("assignmentId".to_owned(), json!(aid));
+            if !parent_conv.is_empty() {
+                tracked_convs.insert(parent_conv.to_owned());
+                conv_pl.insert("coordinatorId".to_owned(), json!(parent_conv));
+            }
+            placements_by_conv
+                .entry(worker_conv.to_owned())
+                .or_insert_with(|| Value::Object(conv_pl.clone()));
             if let Some(task_id) = val
                 .get("task_id")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let mut pl = Map::new();
-                pl.insert(
-                    "projectPath".to_owned(),
-                    json!(normalize_project_path(proj_path)),
-                );
-                pl.insert("assignmentId".to_owned(), json!(aid));
-                if !parent_conv.is_empty() {
-                    pl.insert("coordinatorId".to_owned(), json!(parent_conv));
-                }
                 placements
                     .entry(task_id.to_owned())
-                    .or_insert(Value::Object(pl));
+                    .or_insert(Value::Object(conv_pl));
             }
             let status = val.get("status").and_then(Value::as_str).unwrap_or("");
             let review_decision = val
@@ -391,24 +472,46 @@ pub(super) async fn read_office_facts(
                 {
                     doc_in.insert("turnId".to_owned(), json!(tid));
                 }
-                documents.record(
-                    "office_facts.document_fact",
-                    &json!({ "result": Value::Object(doc_in) }),
-                );
+                documents.insert_fact(tofu_channels_router::router::office_facts::document_fact(
+                    &Value::Object(doc_in),
+                ));
             }
         }
     }
 
     // 1. Live busy jobs via `worker_job.active.list`.
+    // Only genuinely executing jobs count as `busy`; `queued` / `suspended`
+    // jobs wait on their assignment state rather than appearing falsely busy.
     match busy_jobs_res {
         Ok(Value::Array(jobs)) => {
             let mut running = Map::new();
+            let attach_placement = |placements: &mut Map<String, Value>,
+                                    leads_by_conv: &HashMap<String, Value>,
+                                    placements_by_conv: &HashMap<String, Value>,
+                                    conv_id: &str,
+                                    task_id: &str| {
+                if placements.contains_key(task_id) {
+                    return;
+                }
+                if let Some(lead) = leads_by_conv.get(conv_id) {
+                    if let Some(proj) = lead.get("projectPath").and_then(Value::as_str) {
+                        placements.insert(task_id.to_owned(), json!({ "projectPath": proj }));
+                        return;
+                    }
+                }
+                if let Some(pl) = placements_by_conv.get(conv_id) {
+                    placements.insert(task_id.to_owned(), pl.clone());
+                }
+            };
             for job in jobs {
                 let job_owner = job
                     .get("userId")
                     .or_else(|| job.get("user_id"))
                     .and_then(is_strict_int);
                 if job_owner.is_some_and(|u| u != owner_id) {
+                    continue;
+                }
+                if !is_running_job_status(&job) {
                     continue;
                 }
                 let conv_id = job
@@ -424,21 +527,25 @@ pub(super) async fn read_office_facts(
                 if conv_id.is_empty() || task_id.is_empty() {
                     continue;
                 }
-                if let Some(lead) = leads_by_conv.get(conv_id) {
-                    if let Some(proj) = lead.get("projectPath").and_then(Value::as_str) {
-                        placements
-                            .entry(task_id.to_owned())
-                            .or_insert_with(|| json!({ "projectPath": proj }));
-                    }
-                }
+                tracked_convs.insert(conv_id.to_owned());
+                attach_placement(
+                    &mut placements,
+                    &leads_by_conv,
+                    &placements_by_conv,
+                    conv_id,
+                    task_id,
+                );
                 running.insert(conv_id.to_owned(), Value::String(task_id.to_owned()));
             }
-            // Also include live in-process background commands & active swarms so
-            // Office `busy` reflects real background/swarm work, not only durable
-            // attempt jobs (already fetched concurrently in the top-level join).
+            // Also include live in-process background commands & actively running
+            // swarms so Office `busy` reflects real background/swarm work
+            // (already fetched concurrently in the top-level join).
             if let Some(activity) = bg_activity {
                 if let Some(arr) = activity.get("backgroundCommands").and_then(Value::as_array) {
                     for bg in arr {
+                        if !is_running_bg_command(bg) {
+                            continue;
+                        }
                         let cid = bg
                             .get("conversation_id")
                             .or_else(|| bg.get("conversationId"))
@@ -450,20 +557,24 @@ pub(super) async fn read_office_facts(
                             .and_then(Value::as_str)
                             .unwrap_or("bg");
                         if !cid.is_empty() && !running.contains_key(cid) {
-                            if let Some(lead) = leads_by_conv.get(cid) {
-                                if let Some(proj) = lead.get("projectPath").and_then(Value::as_str)
-                                {
-                                    placements
-                                        .entry(format!("bg:{cmd_id}"))
-                                        .or_insert_with(|| json!({ "projectPath": proj }));
-                                }
-                            }
-                            running.insert(cid.to_owned(), json!(format!("bg:{cmd_id}")));
+                            tracked_convs.insert(cid.to_owned());
+                            let key = format!("bg:{cmd_id}");
+                            attach_placement(
+                                &mut placements,
+                                &leads_by_conv,
+                                &placements_by_conv,
+                                cid,
+                                &key,
+                            );
+                            running.insert(cid.to_owned(), Value::String(key));
                         }
                     }
                 }
                 if let Some(arr) = activity.get("swarms").and_then(Value::as_array) {
                     for sw in arr {
+                        if !is_running_swarm(sw) {
+                            continue;
+                        }
                         let cid = sw
                             .get("conversation_id")
                             .or_else(|| sw.get("conversationId"))
@@ -475,35 +586,29 @@ pub(super) async fn read_office_facts(
                             .and_then(Value::as_str)
                             .unwrap_or("swarm");
                         if !cid.is_empty() && !running.contains_key(cid) {
-                            if let Some(lead) = leads_by_conv.get(cid) {
-                                if let Some(proj) = lead.get("projectPath").and_then(Value::as_str)
-                                {
-                                    placements
-                                        .entry(format!("swarm:{tid}"))
-                                        .or_insert_with(|| json!({ "projectPath": proj }));
-                                }
-                            }
-                            running.insert(cid.to_owned(), json!(format!("swarm:{tid}")));
+                            tracked_convs.insert(cid.to_owned());
+                            let key = format!("swarm:{tid}");
+                            attach_placement(
+                                &mut placements,
+                                &leads_by_conv,
+                                &placements_by_conv,
+                                cid,
+                                &key,
+                            );
+                            running.insert(cid.to_owned(), Value::String(key));
                         }
                     }
                 }
             }
-            match tofu_channels_router::router::dispatch(
-                "office_facts.build_busy_facts",
-                &json!({
-                    "running": Value::Object(running),
-                    "placements": Value::Object(placements),
-                    "previous": [],
-                }),
-            ) {
-                Ok(res) => {
-                    if let Some(map) = res.get("facts").and_then(Value::as_object) {
-                        for (k, v) in map {
-                            busy.facts.insert(k.clone(), v.clone());
-                        }
-                    }
+            let res = tofu_channels_router::router::office_facts::build_busy_facts(&json!({
+                "running": Value::Object(running),
+                "placements": Value::Object(placements),
+                "previous": [],
+            }));
+            if let Some(map) = res.get("facts").and_then(Value::as_object) {
+                for (k, v) in map {
+                    busy.facts.insert(k.clone(), v.clone());
                 }
-                Err(_) => busy.coverage = "unavailable",
             }
         }
         Ok(Value::Null) => {}
@@ -547,6 +652,7 @@ pub(super) async fn read_office_facts(
                 if cid.is_empty() || gid.is_empty() {
                     continue;
                 }
+                tracked_convs.insert(cid.to_owned());
                 let proj = val
                     .get("projectPath")
                     .and_then(Value::as_str)
@@ -577,13 +683,10 @@ pub(super) async fn read_office_facts(
                 {
                     q_fact_in.insert("turnId".to_owned(), json!(tid));
                 }
-                decisions.record(
-                    "office_facts.question_fact",
-                    &json!({
-                        "lead": Value::Object(lead),
-                        "question": Value::Object(q_fact_in),
-                    }),
-                );
+                decisions.insert_fact(tofu_channels_router::router::office_facts::question_fact(
+                    &Value::Object(lead),
+                    &Value::Object(q_fact_in),
+                ));
             }
         }
         Err(_) => decisions.coverage = "unavailable",
@@ -617,6 +720,9 @@ pub(super) async fn read_office_facts(
                     .unwrap_or("");
                 if super::is_ephemeral_probe_conv_id(cid) {
                     continue;
+                }
+                if !cid.is_empty() {
+                    tracked_convs.insert(cid.to_owned());
                 }
                 alarm_inputs.push(json!({
                     "signalId": sid,
@@ -664,6 +770,9 @@ pub(super) async fn read_office_facts(
                 if super::is_ephemeral_probe_conv_id(cid) {
                     continue;
                 }
+                if !cid.is_empty() {
+                    tracked_convs.insert(cid.to_owned());
+                }
                 alarm_inputs.push(json!({
                     "signalId": sid,
                     "conversationId": cid,
@@ -673,21 +782,12 @@ pub(super) async fn read_office_facts(
         Err(_) => alarms.coverage = "unavailable",
     }
     if alarms.coverage == "complete" {
-        match tofu_channels_router::router::dispatch(
-            "office_facts.build_alarm_facts",
-            &json!({
-                "alarms": alarm_inputs,
-                "fallback": watchdog_conv_id,
-            }),
-        ) {
-            Ok(res) => {
-                if let Some(map) = res.get("facts").and_then(Value::as_object) {
-                    for (k, v) in map {
-                        alarms.facts.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            Err(_) => alarms.coverage = "unavailable",
+        let map = tofu_channels_router::router::office_facts::build_alarm_facts(
+            &alarm_inputs,
+            &watchdog_conv_id,
+        );
+        for (k, v) in map {
+            alarms.facts.insert(k, v);
         }
     }
 
@@ -700,5 +800,6 @@ pub(super) async fn read_office_facts(
         alarms,
         board_bindings,
         coordinator_convs,
+        tracked_convs,
     })
 }

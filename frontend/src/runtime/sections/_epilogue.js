@@ -278,6 +278,8 @@ Object.assign(runtimeScope, {
   _orchestrationFlowCatalog,
   _paperModelPickerState,
   _populateModelDropdown,
+  selectModel,
+  selectModelRoute,
   _sortModelEntriesByDisplayName,
   _sortModelsByDisplayName,
   _sortedBrandKeys,

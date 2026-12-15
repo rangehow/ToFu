@@ -126,9 +126,14 @@ impl LifecycleManager {
         };
         match child.try_wait() {
             Ok(Some(status)) => {
-                use std::os::unix::process::ExitStatusExt;
                 s.worker_process = None;
-                let signal = status.signal();
+                #[cfg(unix)]
+                let signal = {
+                    use std::os::unix::process::ExitStatusExt;
+                    status.signal()
+                };
+                #[cfg(not(unix))]
+                let signal: Option<i32> = None;
                 obj(json!({
                     "pid": pid, "processStartTime": worker.get("processStartTime"), "source": "popen_returncode",
                     "rawStatus": null, "signal": signal, "signalName": signal.map(procfs::signal_name).unwrap_or_default(),

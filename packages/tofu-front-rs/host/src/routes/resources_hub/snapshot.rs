@@ -65,6 +65,7 @@ pub(super) async fn handle_snapshot(
         }
     }
 
+    let data_dir = routes.data_dir();
     let (
         fabric_res,
         custom_res,
@@ -77,6 +78,8 @@ pub(super) async fn handle_snapshot(
         health_ledger,
         knowledge_item,
         channel_items,
+        mcp_cfg,
+        home_disk_res,
     ) = tokio::join!(
         devices::fabric::hub_resource_center(routes, owner),
         list_custom_records(routes, owner),
@@ -89,13 +92,15 @@ pub(super) async fn handle_snapshot(
         load_supply_health_ledger(routes, owner),
         cloud_ops::collect_knowledge_item(routes, owner),
         cloud_ops::collect_channel_items(routes, owner),
+        mcp::load_config_async(routes, owner),
+        crate::spawn_blocking(move || stat_home_disk(&data_dir)),
     );
     let (global_charter, _) = charter_pair;
     let now_ms = now_millis();
 
     let mut acc = SnapshotAccumulator::default();
 
-    let home_disk = stat_home_disk(&routes.data_dir());
+    let home_disk = home_disk_res.ok().flatten();
     let home_cpus = std::thread::available_parallelism()
         .ok()
         .map(|n| n.get())
@@ -125,7 +130,7 @@ pub(super) async fn handle_snapshot(
     } = acc;
 
     // 7. MCP Connectors (including cloud drive / external tool MCPs)
-    if let Some(mcp_cfg) = mcp::load_config(routes, owner) {
+    if let Some(mcp_cfg) = mcp_cfg {
         sources.insert("mcp".into(), "ok".into());
         for (name, val) in &mcp_cfg {
             let Some(obj) = val.as_object() else {

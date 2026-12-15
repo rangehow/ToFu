@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use tofu_bytes_util::sha256_hex_str;
 use tofu_sql_authority::backend::{Backend, BackendCore, Config};
 use tofu_sql_authority::error::StorageError;
 use tofu_sql_authority::ops::{registry, Kind};
@@ -47,7 +47,7 @@ impl Harness {
 
     #[allow(dead_code)]
     pub fn sha256_hex(input: &str) -> String {
-        hex::encode(Sha256::digest(input.as_bytes()))
+        sha256_hex_str(input)
     }
 
     pub fn try_query(&self, operation: &str, payload: Value) -> Result<Value, StorageError> {
@@ -74,7 +74,7 @@ impl Harness {
     ) -> Result<Value, StorageError> {
         let spec = &registry()[operation];
         assert_ne!(spec.kind, Kind::Query, "{operation} is a query, not a command");
-        let digest = hex::encode(Sha256::digest(payload.to_string()));
+        let digest = sha256_hex_str(&payload.to_string());
         let map = payload.as_object().expect("command payload must be JSON object");
         let requires_receipt = spec.requires_receipt(map);
         let apply = |session: &Session<'_>| {

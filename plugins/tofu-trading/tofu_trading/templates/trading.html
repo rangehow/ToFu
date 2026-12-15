@@ -12,6 +12,11 @@
   var t = 'tofu';
   try { t = localStorage.getItem('claude_ui_theme') || 'tofu'; } catch (e) {}
   document.documentElement.setAttribute('data-theme', t);
+  window.addEventListener('storage', function (ev) {
+    if (ev.key === 'claude_ui_theme' && ev.newValue) {
+      document.documentElement.setAttribute('data-theme', ev.newValue);
+    }
+  });
 })();
 </script>
 <title>AI 帮你赚钱 — 智能投资助手</title>
@@ -23,12 +28,11 @@
      that means a page painted with no CSS at all. Guarded by
      packages/tofu-front-rs/host/tests/. -->
 {{ tofu_plugin_assets() }}
-<link rel="stylesheet" href="trading-static/trading.css">
-<!-- Loaded AFTER trading.css: the page's 3-theme palette (dark/light/tofu),
-     giving it light-theme support and mobile layouts. Self-sufficient: the
-     trading page loads no host stylesheet, so it cannot reference host
-     tokens. See static/theme-bridge.css. -->
+<!-- Host-aligned 3-theme design tokens (tofu / light / dark) loaded FIRST so
+     trading.css and reconcile.css inherit one unified token system with zero
+     dark-only literals. See static/theme-bridge.css. -->
 <link rel="stylesheet" href="trading-static/theme-bridge.css">
+<link rel="stylesheet" href="trading-static/trading.css">
 <link rel="stylesheet" href="trading-static/reconcile.css">
 </head>
 <body data-tofu-plugin-module="trading-static/js/trading/entry.js">
@@ -66,6 +70,7 @@
       <span class="status-text" id="intelStatusText">就绪</span>
     </div>
 
+    <button class="icon-btn" id="tradingThemeBtn" onclick="TradingApp.cycleTheme()" title="切换主题（豆腐 / 浅色 / 深色）"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2m-7.07-2.93 1.41-1.41M17.66 6.34l1.41-1.41M2 12h2M20 12h2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41"/></svg></button>
     <button class="icon-btn" onclick="TradingApp.showCashModal()" title="设置投资金额"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 1v22M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/></svg></button>
     <a id="homeLink" href="./" class="icon-btn" title="返回 AI 助手主页"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/><polyline points="9 22 9 12 15 12 15 22"/></svg></a>
   </div>
@@ -172,6 +177,8 @@
        load; there is no stored "today's commands" list, so skipping days
        cannot leave a backlog. -->
   <section class="page" id="page-reconcile">
+    <div id="recSummaryStrip" class="rec-summary-strip"></div>
+
     <div class="panel">
       <div class="panel-header">
         <h3>今天该做什么</h3>
@@ -185,12 +192,43 @@
 
     <div class="panel">
       <div class="panel-header">
-        <h3>目标组合</h3>
+        <h3>目标组合 vs 实际持仓对账</h3>
         <div class="panel-actions">
-          <span class="rec-hint">AI 提议，需你批准后才会影响对账</span>
+          <span class="rec-hint">按当前持仓市值实时计算偏离（漂移 &gt; 2% 触发调仓）</span>
         </div>
       </div>
-      <div class="panel-body" id="recTargetBody"></div>
+      <div class="panel-body" id="recDriftBody"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h3>目标组合</h3>
+        <div class="panel-actions">
+          <span class="rec-hint">AI 提议或手动设定，需你批准后才会影响对账</span>
+          <button class="btn btn-sm btn-primary" onclick="TradingApp.toggleTargetForm()">+ 设定目标</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <form id="recTargetForm" class="rec-target-form" style="display:none" onsubmit="TradingApp.submitTargetForm(event)">
+          <input type="text" id="recTargetSymbol" placeholder="代码（如 510300）" required maxlength="32">
+          <input type="text" id="recTargetName" placeholder="名称（可选）" maxlength="48">
+          <input type="number" id="recTargetWeight" placeholder="目标占比 %" min="0" max="100" step="0.5" required>
+          <input type="text" id="recTargetRationale" placeholder="配置理由（可选）" maxlength="160">
+          <label class="rec-target-check"><input type="checkbox" id="recTargetApproved" checked> 立即批准</label>
+          <button type="submit" class="btn btn-sm btn-primary">保存目标</button>
+        </form>
+        <div id="recTargetBody"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h3>历史采纳与滑点记录</h3>
+        <div class="panel-actions">
+          <span class="rec-hint">记录真实成交价与份数，持续验证建议质量</span>
+        </div>
+      </div>
+      <div class="panel-body" id="recHistoryBody"></div>
     </div>
   </section>
 

@@ -7,9 +7,11 @@ tab/session models, authenticated reads, cookies, content and data-island
 projection, network evidence, media/file-transfer state, form fill, devtools,
 workflow adapters and redaction.
 
-Entry points: the modules in `src/lib.rs`; the CLI/JSON-lines daemon is
-`src/rpc.rs`. The host-side transport is `packages/tofu-front-rs/host/src/routes/browser.rs`;
-browser tools are adapted in `packages/tofu-core-rs/src/engine/tools/browser.rs`.
+Entry points: `src/lib.rs`, `src/dispatch.rs`, `src/bridge.rs`, `src/access.rs`,
+`src/protocol.rs`, `src/page.rs`, `src/content.rs`, `src/stateful_ops.rs`, and
+`src/cdp_backend.rs`. The host-side transport is
+`packages/tofu-front-rs/host/src/routes/browser.rs`; browser tools are adapted
+in `packages/tofu-core-rs/src/engine/tools/browser.rs`.
 
 ## Boundaries
 

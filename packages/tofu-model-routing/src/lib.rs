@@ -16,6 +16,7 @@ pub mod health;
 pub mod inference;
 pub mod json_util;
 pub mod locality;
+pub mod media_capabilities;
 pub mod migration;
 pub mod model_defaults;
 pub mod model_info;

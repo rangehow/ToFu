@@ -148,12 +148,24 @@ export function createDeliverableOpener(ports: DeliverableOpenPorts): Deliverabl
     const dialog = createDialog({
       title: deliverableCopy(item).title, body, appearance: 'reading',
       actions: [
+        ...(item.kind !== 'completion' ? [{ id: 'share', label: t('publicShare.btnLabel'), variant: 'secondary' as const }] : []),
         ...(item.source ? [{ id: 'source', label: t('leadDeliverables.source'), variant: 'ghost' as const }] : []),
         { id: 'close', label: t('leadDeliverables.close') },
       ],
     });
     dialog.el.classList.add('lead-deliverable-dialog');
-    void dialog.open().then(action => { if (action === 'source') openSource(item); });
+    void dialog.open().then(action => {
+      if (action === 'source') {
+        openSource(item);
+      } else if (action === 'share') {
+        const copy = deliverableCopy(item);
+        void import('../deliverable-public-share').then(mod => mod.publishDeliverablePublicPage(
+          item.artifactId
+            ? { artifact_id: item.artifactId, title: copy.title, kind: 'report' }
+            : { title: copy.title, content: copy.summary || copy.title, format: 'markdown', kind: 'report', summary: copy.summary },
+        ));
+      }
+    });
   }
 
   return {

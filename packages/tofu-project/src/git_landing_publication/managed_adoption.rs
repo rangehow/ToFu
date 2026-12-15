@@ -1,7 +1,6 @@
 //! Adopt an empty Git repository through the native publication journal.
 
 use super::*;
-use rustix::fs::{open, Mode, OFlags};
 use std::io::Read;
 
 const ADOPTION: &str = "tofu-managed-adoption-pending.json";
@@ -44,14 +43,10 @@ impl AdminFile {
 
     pub(super) fn read(self, index: &Path) -> ProjectResult<Option<(Vec<u8>, u32)>> {
         let path = self.path(index)?;
-        let mut input = match open(
-            &path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => File::from(fd),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(std::io::Error::from(error).into()),
+        let mut input = match crate::fs_compat::open_regular_nofollow(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
         let metadata = input.metadata()?;
         if !metadata.is_file() {
@@ -61,7 +56,7 @@ impl AdminFile {
         }
         let mut bytes = Vec::new();
         input.read_to_end(&mut bytes)?;
-        Ok(Some((bytes, metadata.permissions().mode())))
+        Ok(Some((bytes, crate::fs_compat::permissions_mode(&metadata))))
     }
 }
 
@@ -164,11 +159,10 @@ pub(super) fn install_guidance(root: &Path, step: &Value) -> ProjectResult<()> {
     }
     let sequence = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = root.join(format!(".tofu-guidance-{}-{sequence}", std::process::id()));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(&path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    crate::fs_compat::set_open_mode(&mut opts, 0o644);
+    let mut output = opts.open(&path)?;
     let temporary = PreparedLandingIndex(path);
     output.write_all(&decode_b64(string(step, "data_b64")?)?)?;
     output.sync_all()?;

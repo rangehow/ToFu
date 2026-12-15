@@ -281,6 +281,7 @@ pub fn dag_worker_tool(name: &str, can_write: bool) -> bool {
                 | "cinema_blender_render"
                 | "generate_image"
                 | "generate_video"
+                | "generate_music"
                 | "generate_audio_stem"
                 | "generate_speech"
                 | "produce_report"

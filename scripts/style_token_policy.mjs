@@ -10,6 +10,8 @@ const HEX = /#[0-9a-fA-F]{3,8}\b/;
 const FUNC_COLOR = /\b(?:rgba|hsla)\(/;
 const LAYOUT_PROP = /^(?:(?:margin|padding|inset)(?:-[\w-]+)?|gap|(?:row|column)-gap|top|right|bottom|left)$/;
 const RAW_PX = /(?<![\w.-])[+-]?(?:[1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)px\b/;
+const FRACTIONAL_SPACE_CALC = /calc\(\s*var\(--space-1\)\s*(?:\*\s*-?[0-9]*\.[0-9]+|\/\s*[0-9]+)\s*\)/;
+const INVERTED_TEXT_SHADOW = /color-mix\([^)]*var\(--text-primary\)/;
 
 export function unchangedLegacyTokenCopy(text, sha256) {
   if (sha256 === undefined) return false;
@@ -28,6 +30,12 @@ export function styleTokenViolations(text, relativePath, options = {}) {
     if (!options.allowColor && FUNC_COLOR.test(value)) violations.push(`${at} functional color: ${declaration.toString()}`);
     if (LAYOUT_PROP.test(declaration.prop) && RAW_PX.test(value)) {
       violations.push(`${at} raw px in layout property: ${declaration.toString()}`);
+    }
+    if (FRACTIONAL_SPACE_CALC.test(value)) {
+      violations.push(`${at} fractional calc(var(--space-1) ...) bypass (use --space-*-5 tokens): ${declaration.toString()}`);
+    }
+    if (declaration.prop === 'box-shadow' && INVERTED_TEXT_SHADOW.test(value)) {
+      violations.push(`${at} inverted dark-mode box-shadow via --text-primary (use --shadow-{card,popover,modal}): ${declaration.toString()}`);
     }
   });
   if (options.themeAgnostic) source.walkRules(rule => {

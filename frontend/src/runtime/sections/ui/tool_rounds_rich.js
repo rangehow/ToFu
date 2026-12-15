@@ -160,7 +160,7 @@ function _renderMotionVideoBlock(round, svg, q, badgeHtml) {
   const tn = round?.toolName || '';
   if (tn.startsWith('cinema_') || tn.startsWith('slides_') || tn.startsWith('motion_video_')
       || tn.startsWith('produce_') || tn === 'generate_image' || tn === 'generate_video'
-      || tn === 'generate_audio_stem' || tn === 'generate_speech'
+      || tn === 'generate_music' || tn === 'generate_audio_stem' || tn === 'generate_speech'
       || tn === 'inspect_image' || tn === 'inspect_video'
       || tn === 'patch_slides' || tn === 'restyle_slides' || tn === 'edit_slides' || tn === 'revert_slides') {
     runtimeScope.cinemaDirectorController?.scheduleRefresh?.();

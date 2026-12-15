@@ -232,23 +232,7 @@ fn identity(payload: &Payload) -> OpResult<(i64, String, String, String)> {
 }
 
 /// Python `str(row[column])`.
-fn py_str(value: &SqlValue) -> String {
-    match value {
-        SqlValue::Null => "None".into(),
-        other => {
-            if other.truthy() {
-                other.text_or_empty()
-            } else {
-                match other {
-                    SqlValue::Integer(_) => "0".into(),
-                    SqlValue::Real(real) => crate::json::python_float_repr(*real),
-                    SqlValue::Blob(_) => "b''".into(),
-                    _ => String::new(),
-                }
-            }
-        }
-    }
-}
+use crate::ops::conversations::support::py_str;
 
 /// `_decode_hints`.
 fn decode_hints(raw: &SqlValue) -> OpResult<Value> {

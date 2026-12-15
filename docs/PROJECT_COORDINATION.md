@@ -335,6 +335,54 @@ classification).
 - **Alternatives rejected:** Adding worker concurrency caps, Watchdog polling timers, or disabling
   `FreeFirst` routing globally (violates Standing Principles 3 and 5).
 
+### Deterministic Board ↔ Live Worker liveness reconciliation and tiered fan-out (2026-12-15)
+
+- **Problem:** Across 8 live project boards, 93/93 `in_progress` cards (58 carrying
+  `blocker.kind = "active_dispatch"`) had zero live Workers executing. Seven defects caused the
+  divergence: (1) `load_progress_assignments` in `packages/tofu-front-rs/host/src/routes/projects/history_and_continuity.rs`
+  projected stored `"running"`/`"pending"` assignment statuses as live `"active"`/`"queued"` even when
+  `worker_job.active.list` had zero live jobs and capped `record.list` at 200 rows; (2) `review_status == "accepted"|"rejected"`
+  was misread (`accepted` bool only), leaving accepted Workers stuck in `awaiting_review`; (3) crashed,
+  refused, non-pending, and pre-entry cancelled worker attempts in `bootstrap_turn.rs` and `execute_job.rs`
+  exited without calling `settle_delegated_worker_attempt`, and `record_delegated_worker_restart_handoff` /
+  `tool_dispatch_project_assignment` / `dispatch_review_loop_rework` left stale `task_id` or
+  `parent_notified_*` markers; (4) `tool_delegate_project_work` did not consult `plan_supply` for
+  cost-optimal `WorkClass` model selection or propagate `fallbackModel`; (5) `push_sink.rs` never pushed
+  a `"project"` `coordinator_progress` invalidation frame on board/assignment tool mutations; (6) the
+  browser board rendered 334 folded finished tasks eagerly (5,143 hidden DOM nodes) and lacked an
+  explicit `orphaned` phase distinguishing dead assignments + failure reason from live Workers.
+- **Decision:**
+  1. Extended `contracts/project_coordination_v1.schema.json` (`progressWorkEvidence`,
+     `progressEvidenceRow`, `progressState`) with `phase: "orphaned"`, `live: boolean`,
+     `failureReason: string`, `orphanedTaskKeys`, and `liveWorkerCount`.
+  2. Enforced the deterministic liveness invariant in `history_and_continuity.rs` (paginated
+     owner-prefixed `record.list`, exact `review_status` mapping, zero live `worker_job` ->
+     `phase = "orphaned"`, `live = false` with `failureReason`) and `watchdog_snapshot.rs` +
+     `packages/tofu-channels-router/src/router/watchdog.rs`.
+  3. Added `reconcile_orphaned_delegated_workers` in `packages/tofu-core-rs/src/engine/tools/coordination_runtime.rs`
+     (invoked on engine boot and idle queue sweeps) plus terminal settlement hooks across crash/refusal/cancel
+     exits, fixed `task_id` + `parent_notified_*` handoff/rework resets, wired `plan_supply` (`WorkClass`)
+     + `fallbackModel` + unlimited parallel fan-out wake guidance, and emitted `"project"` `coordinator_progress`
+     push frames in `packages/tofu-server/src/execution_host/push_sink.rs`.
+  4. Updated `frontend/src/features/coordinator-progress-summary.ts` and `coordinator-progress.ts` so
+     0 live Workers never renders as `N 项进行中`, surfaces `orphaned` + localized failure reason
+     (`quota_exhausted`, `restarted`, `no_live_worker`), and lazily mounts collapsed finished/earlier
+     disclosure lists on demand.
+- **Alternatives rejected:** Polling timers or TTL staleness cutoffs to guess whether a Worker is dead
+  (violates Standing Principle 5 — `worker_job.active.list` + `ActiveTurnRegistry` provide exact
+  authoritative liveness with zero magic thresholds); adding per-project fan-out caps (violates
+  Standing Principle 3, `ResourceClass::Unlimited`).
+
+### Office facts & real-time sync consistency (2026-12-15)
+
+- **Problem:** Four state-projection bugs broke truth parity between live Workers and the Office game views:
+  (1) `packages/tofu-front-rs/host/src/routes/router/office_reports.rs` classified every non-coordinator conversation in `non_coordinator_convs`, permanently blacklisting delegated Worker scope notifications after their first event;
+  (2) `packages/tofu-front-rs/host/src/routes/router/office_facts.rs` projected every `worker_job.active.list` row (including `queued` and `suspended`) and inactive swarms/commands as `busy`, and lacked a `placements_by_conv` fallback before `execution.attemptId` was stamped;
+  (3) `frontend/src/features/world/live.ts` omitted `fact.projectPath` matching in `teamFor`, silently dropped unlisted `busy: set` facts, left stale running assignments unsettled when `busy: cleared` lacked `assignmentId`, and kept stale coalesced hint timers alive across push reconnects;
+  (4) `frontend/src/features/world/model.ts` seated revoked non-running assignments as `'waiting'` and `frontend/src/features/lead-office/projection.ts` (`deskStateOf`) let stale durable `running` rows override live terminal `cancelled`/`failed` verdicts.
+- **Decision:** Track all bound coordinators, Watchdog, assigned Workers, active busy runs, decisions, and alarms in `OfficeProjection::all_tracked_convs()` so `office_reports.rs` (`non_office_convs`) ignores only unrelated personal chats while delivering 100% of Worker lifecycle diffs; filter `worker_job.active.list`, `backgroundCommands`, and `swarms` to genuinely running states and attach `placements_by_conv` fallback in `office_facts.rs`; match `projectPath`, refresh unlisted busy teams, settle stale assignments on `busy: cleared`, and flush coalesced hint timers on reconnect in `world/live.ts`; drop revoked non-running desks in `world/model.ts` and honor live terminal verdicts in `lead-office/projection.ts`.
+- **Alternatives rejected:** Reintroducing fixed-interval frontend polling or disabling `non_office_convs` filtering globally (would re-trigger personal-chat fan-out storms; violates Standing Principle 5).
+
 ## Invariants
 
 - One Coordinator binding per project; one board; one dispatch authority.

@@ -264,6 +264,11 @@ pub fn model_fallback_receipt(rows: &[LedgerRow], accepted_model: &str) -> serde
 pub struct FallbackState {
     primary: String,
     fallback: String,
+    /// Ordered, deduplicated failover chain of alternative models (first entry
+    /// mirrors `fallback` for backward compatibility).
+    fallback_chain: Vec<String>,
+    /// Index into `fallback_chain` of the next untried model.
+    next_fallback_idx: usize,
     fallback_disabled: bool,
     active_model: String,
     /// Model the current attempt was actually dispatched on; set by
@@ -293,13 +298,43 @@ impl FallbackState {
         fallback_disabled: bool,
         fallback_429_override: Option<i64>,
     ) -> Self {
+        let fb = fallback.into();
+        let chain = if fb.is_empty() { vec![] } else { vec![fb] };
+        Self::with_fallback_chain(primary, &chain, fallback_disabled, fallback_429_override)
+    }
+
+    /// Construct a fallback state with an ordered, deduplicated chain of
+    /// alternative models. When `primary` (or an earlier fallback) fails due to
+    /// quota exhaustion or provider unavailability, advances to the next
+    /// untried healthy model in the chain without looping on dead supplies.
+    pub fn with_fallback_chain(
+        primary: impl Into<String>,
+        fallbacks: &[String],
+        fallback_disabled: bool,
+        fallback_429_override: Option<i64>,
+    ) -> Self {
         let primary = primary.into();
-        let fallback = fallback.into();
+        let mut fallback_chain = Vec::new();
+        for candidate in fallbacks {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty()
+                || trimmed == primary
+                || fallback_chain
+                    .iter()
+                    .any(|existing: &String| existing == trimmed)
+            {
+                continue;
+            }
+            fallback_chain.push(trimmed.to_owned());
+        }
+        let fallback = fallback_chain.first().cloned().unwrap_or_default();
         Self {
             dispatch_model: primary.clone(),
             active_model: primary.clone(),
             primary,
             fallback,
+            fallback_chain,
+            next_fallback_idx: 0,
             fallback_disabled,
             active_kind: None,
             refused_history_length: None,
@@ -323,6 +358,8 @@ impl FallbackState {
             active_model: accepted.clone(),
             primary: accepted,
             fallback: String::new(),
+            fallback_chain: Vec::new(),
+            next_fallback_idx: 0,
             fallback_disabled: true,
             active_kind: None,
             refused_history_length: None,
@@ -432,17 +469,37 @@ impl FallbackState {
                         kind: FailureKind::GatewayContentFilter,
                     };
                 }
-                let kind = http_error_kind(*status);
-                let on_fallback = self.model_at_dispatch() == self.fallback;
+                let kind = http_error_kind(*status, detail);
+                let dispatched = self.model_at_dispatch();
+                let on_fallback = dispatched != self.primary && !self.fallback.is_empty();
                 if on_fallback {
-                    // `_retry._fallback_max_429_attempts`: only the switched
-                    // fallback's 429s stay bounded on the same model; other
-                    // failures settle (pool rescue is a host policy).
-                    if *status == 429 && self.fallback_429_attempts < self.fallback_429_max {
+                    // `_retry._fallback_max_429_attempts`: only transient burst
+                    // 429s (never quota exhaustion) stay bounded on the same
+                    // fallback model when no further model remains in the chain.
+                    if *status == 429
+                        && kind != "quota"
+                        && self.peek_next_fallback(&dispatched).is_none()
+                        && self.fallback_429_attempts < self.fallback_429_max
+                    {
                         self.fallback_429_attempts += 1;
                         return FallbackDecision::RetrySameModel {
-                            model: self.fallback.clone(),
+                            model: dispatched,
                             backoff_s: auto_turn_backoff_seconds(self.fallback_429_attempts),
+                        };
+                    }
+                    if let Some(next_model) = self.advance_fallback(&dispatched) {
+                        self.active_model = next_model.clone();
+                        self.active_kind = Some(kind.to_string());
+                        self.fallback_429_attempts = 0;
+                        return FallbackDecision::RetryOnFallback {
+                            event: Box::new(switch_event(
+                                &dispatched,
+                                &next_model,
+                                kind,
+                                &fallback_reason(kind, detail),
+                            )),
+                            billing_label: format!("R{}", round + 1),
+                            discard_partial: false,
                         };
                     }
                     return FallbackDecision::Fail {
@@ -461,7 +518,7 @@ impl FallbackState {
                 {
                     return FallbackDecision::RetryOnFallback {
                         event: Box::new(switch_event(
-                            &self.model_at_dispatch(),
+                            &dispatched,
                             &self.fallback,
                             CONTENT_FILTER_KIND,
                             &fallback_reason(CONTENT_FILTER_KIND, detail),
@@ -470,21 +527,22 @@ impl FallbackState {
                         discard_partial: true,
                     };
                 }
-                if !self.has_distinct_fallback() {
+                let Some(next_model) = self.advance_fallback(&dispatched) else {
                     return FallbackDecision::Fail {
                         kind: FailureKind::ProviderError {
                             kind: kind.to_string(),
                         },
                     };
-                }
+                };
                 // An availability fallback latches for the rest of the
                 // attempt; only a content_filter refusal probes the primary.
-                self.active_model = self.fallback.clone();
+                self.active_model = next_model.clone();
                 self.active_kind = Some(kind.to_string());
+                self.fallback_429_attempts = 0;
                 FallbackDecision::RetryOnFallback {
                     event: Box::new(switch_event(
-                        &self.model_at_dispatch(),
-                        &self.fallback,
+                        &dispatched,
+                        &next_model,
                         kind,
                         &fallback_reason(kind, detail),
                     )),
@@ -494,11 +552,14 @@ impl FallbackState {
             }
             ProviderOutcome::Dropped { detail, .. } => {
                 self.empty_stop_retries = 0;
-                if self.has_distinct_fallback() && self.model_at_dispatch() != self.fallback {
+                let dispatched = self.model_at_dispatch();
+                if let Some(next_model) = self.advance_fallback(&dispatched) {
+                    self.active_model = next_model.clone();
+                    self.active_kind = Some("network".to_string());
                     return FallbackDecision::RetryOnFallback {
                         event: Box::new(switch_event(
-                            &self.model_at_dispatch(),
-                            &self.fallback,
+                            &dispatched,
+                            &next_model,
                             "network",
                             &fallback_reason("network", detail),
                         )),
@@ -628,6 +689,31 @@ impl FallbackState {
             && self.fallback != self.model_at_dispatch()
     }
 
+    fn peek_next_fallback(&self, current: &str) -> Option<&str> {
+        if self.fallback_disabled {
+            return None;
+        }
+        self.fallback_chain[self.next_fallback_idx..]
+            .iter()
+            .map(String::as_str)
+            .find(|m| !m.is_empty() && *m != current)
+    }
+
+    fn advance_fallback(&mut self, current: &str) -> Option<String> {
+        if self.fallback_disabled {
+            return None;
+        }
+        while self.next_fallback_idx < self.fallback_chain.len() {
+            let candidate = self.fallback_chain[self.next_fallback_idx].clone();
+            self.next_fallback_idx += 1;
+            if !candidate.is_empty() && candidate != current {
+                self.fallback = candidate.clone();
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// The model the current outcome was dispatched on: the return probe is
     /// visible in `model_for_request` but the refusal lands on the primary.
     fn model_at_dispatch(&self) -> String {
@@ -670,7 +756,10 @@ fn fallback_reason(kind: &str, detail: &str) -> String {
 }
 
 /// `lib.error_envelope` kinds the fallback path stamps for HTTP failures.
-fn http_error_kind(status: u16) -> &'static str {
+fn http_error_kind(status: u16, detail: &str) -> &'static str {
+    if super::provider_wire::is_quota_exhausted_http_error(status, detail) {
+        return "quota";
+    }
     match status {
         402 => "quota",
         429 => "ratelimit",
@@ -1260,5 +1349,61 @@ mod refusal_skip_tests {
         assert!(state.take_refused_tool_loop(&history));
         history.extend(tool_round("b"));
         assert!(!state.take_refused_tool_loop(&history));
+    }
+
+    #[test]
+    fn http_429_insufficient_quota_classifies_as_quota_and_walks_fallback_chain_without_looping() {
+        let bailian_err = ProviderOutcome::HttpError {
+            status: 429,
+            partial_text: String::new(),
+            detail: r#"{"error":{"message":"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.","type":"insufficient_quota","code":"insufficient_quota"}}"#.into(),
+        };
+
+        // Without any fallback, 429 insufficient_quota settles as "quota" (NOT "ratelimit",
+        // so Session::turn_retry does NOT loop in AUTO_RETRY_KINDS!).
+        let mut solo = FallbackState::new("deepseek-v4.1-flash-1017", "");
+        solo.begin_request(false);
+        assert_eq!(
+            solo.on_outcome(0, &bailian_err),
+            FallbackDecision::Fail {
+                kind: FailureKind::ProviderError {
+                    kind: "quota".into()
+                }
+            }
+        );
+        assert!(auto_retry_turn("quota", 0, false, false).is_none());
+
+        // With a multi-model failover chain, primary -> fb1 -> fb2 seamlessly without
+        // burning fallback_429_max retries on exhausted fb1.
+        let chain = vec!["gemini-3-flash".to_owned(), "gpt-6-luna".to_owned()];
+        let mut multi =
+            FallbackState::with_fallback_chain("deepseek-v4.1-flash-1017", &chain, false, None);
+        assert_eq!(multi.begin_request(false), "deepseek-v4.1-flash-1017");
+        match multi.on_outcome(0, &bailian_err) {
+            FallbackDecision::RetryOnFallback { event, .. } => {
+                assert_eq!(event.fallback_from, "deepseek-v4.1-flash-1017");
+                assert_eq!(event.fallback_model, "gemini-3-flash");
+                assert_eq!(event.fallback_kind, "quota");
+            }
+            other => panic!("expected failover to gemini-3-flash, got {other:?}"),
+        }
+        assert_eq!(multi.begin_request(false), "gemini-3-flash");
+        match multi.on_outcome(0, &bailian_err) {
+            FallbackDecision::RetryOnFallback { event, .. } => {
+                assert_eq!(event.fallback_from, "gemini-3-flash");
+                assert_eq!(event.fallback_model, "gpt-6-luna");
+                assert_eq!(event.fallback_kind, "quota");
+            }
+            other => panic!("expected failover to gpt-6-luna, got {other:?}"),
+        }
+        assert_eq!(multi.begin_request(false), "gpt-6-luna");
+        assert_eq!(
+            multi.on_outcome(0, &bailian_err),
+            FallbackDecision::Fail {
+                kind: FailureKind::ProviderError {
+                    kind: "quota".into()
+                }
+            }
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! QEMU TCG discovery, probes, QMP framing, and preflight planning (`rootless_vm/qemu`).
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -30,6 +31,17 @@ pub fn op_qemu_preflight_timeout(payload: &Value) -> OpsResult<Value> {
     Ok(json!({ "timeout": timeout }))
 }
 
+fn is_executable_metadata(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        meta.is_file() && (meta.mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
 pub fn op_qemu_resolve_executable(payload: &Value) -> OpsResult<Value> {
     let candidate = opt_str(payload, "candidate").unwrap_or("").trim();
     let which_resolved = opt_str(payload, "which_resolved").filter(|s| !s.is_empty());
@@ -41,7 +53,7 @@ pub fn op_qemu_resolve_executable(payload: &Value) -> OpsResult<Value> {
     } else if !candidate.is_empty() {
         let p = expand_user(candidate, home);
         let ok = fs::metadata(&p)
-            .map(|m| m.is_file() && (m.mode() & 0o111) != 0)
+            .map(|m| is_executable_metadata(&m))
             .unwrap_or(false);
         if ok {
             fs::canonicalize(&p).unwrap_or(p)
@@ -59,7 +71,7 @@ pub fn op_qemu_resolve_executable(payload: &Value) -> OpsResult<Value> {
     let canon = fs::canonicalize(&resolved_path).unwrap_or(resolved_path);
     let meta = fs::metadata(&canon)
         .map_err(|_| qemu_unavailable(format!("not an executable file: {}", canon.display())))?;
-    if !meta.is_file() || (meta.mode() & 0o111) == 0 {
+    if !is_executable_metadata(&meta) {
         return Err(qemu_unavailable(format!(
             "not an executable file: {}",
             canon.display()
@@ -367,6 +379,7 @@ pub fn op_qemu_qmp_validate(payload: &Value) -> OpsResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -408,30 +421,34 @@ mod tests {
         }
 
         let dir = ScopedDir::new("exec");
-        let non_exec = dir.0.join("not-exec");
-        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
-        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            let non_exec = dir.0.join("not-exec");
+            fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o600)).unwrap();
 
-        let err_non_exec = op_qemu_resolve_executable(&json!({
-            "candidate": non_exec.to_string_lossy(),
-            "env_name": "ROOTLESS_VM_QEMU",
-        }))
-        .expect_err("non-executable candidate refused");
-        assert_eq!(err_non_exec.error_type, "QemuUnavailableError");
-        assert!(err_non_exec.message.contains("ROOTLESS_VM_QEMU"));
+            let err_non_exec = op_qemu_resolve_executable(&json!({
+                "candidate": non_exec.to_string_lossy(),
+                "env_name": "ROOTLESS_VM_QEMU",
+            }))
+            .expect_err("non-executable candidate refused");
+            assert_eq!(err_non_exec.error_type, "QemuUnavailableError");
+            assert!(err_non_exec.message.contains("ROOTLESS_VM_QEMU"));
 
-        let err_which_non_exec = op_qemu_resolve_executable(&json!({
-            "which_resolved": non_exec.to_string_lossy(),
-            "env_name": "ROOTLESS_VM_QEMU",
-        }))
-        .expect_err("non-executable which_resolved refused");
-        assert_eq!(err_which_non_exec.error_type, "QemuUnavailableError");
-        assert!(err_which_non_exec
-            .message
-            .contains("not an executable file"));
+            let err_which_non_exec = op_qemu_resolve_executable(&json!({
+                "which_resolved": non_exec.to_string_lossy(),
+                "env_name": "ROOTLESS_VM_QEMU",
+            }))
+            .expect_err("non-executable which_resolved refused");
+            assert_eq!(err_which_non_exec.error_type, "QemuUnavailableError");
+            assert!(err_which_non_exec
+                .message
+                .contains("not an executable file"));
+        }
 
         let exec = dir.0.join("fake-qemu");
         fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&exec, fs::Permissions::from_mode(0o700)).unwrap();
         let resolved = op_qemu_resolve_executable(&json!({
             "candidate": exec.to_string_lossy(),

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -72,6 +73,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn write_exec(path: &Path, body: &str) {
     fs::write(path, body).expect("write script");
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
 }
 

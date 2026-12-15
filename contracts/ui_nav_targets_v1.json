@@ -17,203 +17,43 @@
       }
     },
     {
-      "key": "edition",
+      "key": "models-hub",
       "scheme": "setting",
-      "tab": "edition",
+      "tab": "models-hub",
       "tabLevel": true,
       "name": {
-        "zh": "版本与授权",
-        "en": "Edition & License"
+        "zh": "模型与接入",
+        "en": "Models & Access"
       }
     },
     {
-      "key": "preset",
+      "key": "capabilities",
       "scheme": "setting",
-      "tab": "preset",
+      "tab": "capabilities",
       "tabLevel": true,
       "name": {
-        "zh": "模型选择",
-        "en": "Model Selection"
+        "zh": "能力与语音",
+        "en": "Capabilities"
       }
     },
     {
-      "key": "api",
+      "key": "extensions",
       "scheme": "setting",
-      "tab": "api",
+      "tab": "extensions",
       "tabLevel": true,
       "name": {
-        "zh": "服务商",
-        "en": "Providers"
+        "zh": "工具与扩展",
+        "en": "Tools & Extensions"
       }
     },
     {
-      "key": "models",
+      "key": "connections",
       "scheme": "setting",
-      "tab": "models",
+      "tab": "connections",
       "tabLevel": true,
       "name": {
-        "zh": "模型",
-        "en": "Models"
-      }
-    },
-    {
-      "key": "oauth",
-      "scheme": "setting",
-      "tab": "oauth",
-      "tabLevel": true,
-      "name": {
-        "zh": "订阅登录",
-        "en": "Subscriptions"
-      }
-    },
-    {
-      "key": "subscriptions",
-      "scheme": "setting",
-      "tab": "oauth",
-      "tabLevel": true,
-      "name": {
-        "zh": "订阅登录",
-        "en": "Subscriptions"
-      }
-    },
-    {
-      "key": "search",
-      "scheme": "setting",
-      "tab": "search",
-      "tabLevel": true,
-      "name": {
-        "zh": "搜索",
-        "en": "Search"
-      }
-    },
-    {
-      "key": "translate",
-      "scheme": "setting",
-      "tab": "translate",
-      "tabLevel": true,
-      "name": {
-        "zh": "翻译",
-        "en": "Translation"
-      }
-    },
-    {
-      "key": "speech",
-      "scheme": "setting",
-      "tab": "speech",
-      "tabLevel": true,
-      "name": {
-        "zh": "语音识别",
-        "en": "Speech"
-      }
-    },
-    {
-      "key": "knowledge",
-      "scheme": "setting",
-      "tab": "knowledge",
-      "tabLevel": true,
-      "name": {
-        "zh": "知识库",
-        "en": "Knowledge Base"
-      }
-    },
-    {
-      "key": "network",
-      "scheme": "setting",
-      "tab": "network",
-      "tabLevel": true,
-      "name": {
-        "zh": "网络",
-        "en": "Network"
-      }
-    },
-    {
-      "key": "database",
-      "scheme": "setting",
-      "tab": "database",
-      "tabLevel": true,
-      "name": {
-        "zh": "数据库",
-        "en": "Database"
-      }
-    },
-    {
-      "key": "devices",
-      "scheme": "setting",
-      "tab": "devices",
-      "tabLevel": true,
-      "name": {
-        "zh": "资源中心",
-        "en": "Resources"
-      }
-    },
-    {
-      "key": "device-defaults",
-      "scheme": "setting",
-      "tab": "devices",
-      "tabLevel": true,
-      "name": {
-        "zh": "资源中心",
-        "en": "Resources"
-      }
-    },
-    {
-      "key": "preferences",
-      "scheme": "setting",
-      "tab": "preferences",
-      "tabLevel": true,
-      "name": {
-        "zh": "我的上下文",
-        "en": "My Context"
-      }
-    },
-    {
-      "key": "skills",
-      "scheme": "setting",
-      "tab": "skills",
-      "tabLevel": true,
-      "name": {
-        "zh": "Skills",
-        "en": "Skills"
-      }
-    },
-    {
-      "key": "tools",
-      "scheme": "setting",
-      "tab": "tools",
-      "tabLevel": true,
-      "name": {
-        "zh": "工具",
-        "en": "Tools"
-      }
-    },
-    {
-      "key": "mcp",
-      "scheme": "setting",
-      "tab": "mcp",
-      "tabLevel": true,
-      "name": {
-        "zh": "MCP",
-        "en": "MCP"
-      }
-    },
-    {
-      "key": "experiments",
-      "scheme": "setting",
-      "tab": "experiments",
-      "tabLevel": true,
-      "name": {
-        "zh": "实验",
-        "en": "Experiments"
-      }
-    },
-    {
-      "key": "advanced",
-      "scheme": "setting",
-      "tab": "advanced",
-      "tabLevel": true,
-      "name": {
-        "zh": "高级",
-        "en": "Advanced"
+        "zh": "网络与资源",
+        "en": "Network & Resources"
       }
     },
     {
@@ -237,6 +77,223 @@
       }
     },
     {
+      "key": "preferences",
+      "scheme": "setting",
+      "tab": "preferences",
+      "tabLevel": true,
+      "name": {
+        "zh": "我的上下文",
+        "en": "My Context"
+      }
+    },
+    {
+      "key": "system",
+      "scheme": "setting",
+      "tab": "system",
+      "tabLevel": true,
+      "name": {
+        "zh": "系统与数据",
+        "en": "System & Storage"
+      }
+    },
+    {
+      "key": "experiments",
+      "scheme": "setting",
+      "tab": "experiments",
+      "tabLevel": true,
+      "name": {
+        "zh": "实验",
+        "en": "Experiments"
+      }
+    },
+    {
+      "key": "edition",
+      "scheme": "setting",
+      "tab": "system",
+      "tabLevel": true,
+      "subTab": "edition",
+      "name": {
+        "zh": "版本与授权",
+        "en": "Edition & License"
+      }
+    },
+    {
+      "key": "preset",
+      "scheme": "setting",
+      "tab": "models-hub",
+      "tabLevel": true,
+      "subTab": "preset",
+      "name": {
+        "zh": "模型选择",
+        "en": "Model Selection"
+      }
+    },
+    {
+      "key": "api",
+      "scheme": "setting",
+      "tab": "models-hub",
+      "tabLevel": true,
+      "subTab": "api",
+      "name": {
+        "zh": "服务商",
+        "en": "Providers"
+      }
+    },
+    {
+      "key": "models",
+      "scheme": "setting",
+      "tab": "models-hub",
+      "tabLevel": true,
+      "subTab": "models",
+      "name": {
+        "zh": "模型",
+        "en": "Models"
+      }
+    },
+    {
+      "key": "oauth",
+      "scheme": "setting",
+      "tab": "models-hub",
+      "tabLevel": true,
+      "subTab": "oauth",
+      "name": {
+        "zh": "订阅登录",
+        "en": "Subscriptions"
+      }
+    },
+    {
+      "key": "subscriptions",
+      "scheme": "setting",
+      "tab": "models-hub",
+      "tabLevel": true,
+      "subTab": "oauth",
+      "name": {
+        "zh": "订阅登录",
+        "en": "Subscriptions"
+      }
+    },
+    {
+      "key": "search",
+      "scheme": "setting",
+      "tab": "capabilities",
+      "tabLevel": true,
+      "subTab": "search",
+      "name": {
+        "zh": "搜索",
+        "en": "Search"
+      }
+    },
+    {
+      "key": "translate",
+      "scheme": "setting",
+      "tab": "capabilities",
+      "tabLevel": true,
+      "subTab": "translate",
+      "name": {
+        "zh": "翻译",
+        "en": "Translation"
+      }
+    },
+    {
+      "key": "speech",
+      "scheme": "setting",
+      "tab": "capabilities",
+      "tabLevel": true,
+      "subTab": "speech",
+      "name": {
+        "zh": "语音识别",
+        "en": "Speech"
+      }
+    },
+    {
+      "key": "network",
+      "scheme": "setting",
+      "tab": "connections",
+      "tabLevel": true,
+      "subTab": "network",
+      "name": {
+        "zh": "网络",
+        "en": "Network"
+      }
+    },
+    {
+      "key": "database",
+      "scheme": "setting",
+      "tab": "system",
+      "tabLevel": true,
+      "subTab": "database",
+      "name": {
+        "zh": "数据库",
+        "en": "Database"
+      }
+    },
+    {
+      "key": "devices",
+      "scheme": "setting",
+      "tab": "connections",
+      "tabLevel": true,
+      "subTab": "devices",
+      "name": {
+        "zh": "资源中心",
+        "en": "Resources"
+      }
+    },
+    {
+      "key": "device-defaults",
+      "scheme": "setting",
+      "tab": "connections",
+      "tabLevel": true,
+      "subTab": "devices",
+      "name": {
+        "zh": "资源中心",
+        "en": "Resources"
+      }
+    },
+    {
+      "key": "skills",
+      "scheme": "setting",
+      "tab": "extensions",
+      "tabLevel": true,
+      "subTab": "skills",
+      "name": {
+        "zh": "Skills",
+        "en": "Skills"
+      }
+    },
+    {
+      "key": "tools",
+      "scheme": "setting",
+      "tab": "extensions",
+      "tabLevel": true,
+      "subTab": "tools",
+      "name": {
+        "zh": "工具",
+        "en": "Tools"
+      }
+    },
+    {
+      "key": "mcp",
+      "scheme": "setting",
+      "tab": "extensions",
+      "tabLevel": true,
+      "subTab": "mcp",
+      "name": {
+        "zh": "MCP",
+        "en": "MCP"
+      }
+    },
+    {
+      "key": "advanced",
+      "scheme": "setting",
+      "tab": "system",
+      "tabLevel": true,
+      "subTab": "advanced",
+      "name": {
+        "zh": "高级",
+        "en": "Advanced"
+      }
+    },
+    {
       "key": "feishu",
       "scheme": "setting",
       "tab": "messaging",
@@ -245,17 +302,6 @@
       "name": {
         "zh": "飞书",
         "en": "Feishu"
-      }
-    },
-    {
-      "key": "dx",
-      "scheme": "setting",
-      "tab": "messaging",
-      "tabLevel": true,
-      "platform": "dx",
-      "name": {
-        "zh": "大象",
-        "en": "Daxiang"
       }
     },
     {
@@ -300,6 +346,28 @@
       "name": {
         "zh": "微信",
         "en": "WeChat"
+      }
+    },
+    {
+      "key": "telegram",
+      "scheme": "setting",
+      "tab": "messaging",
+      "tabLevel": true,
+      "platform": "telegram",
+      "name": {
+        "zh": "Telegram",
+        "en": "Telegram"
+      }
+    },
+    {
+      "key": "webhook",
+      "scheme": "setting",
+      "tab": "messaging",
+      "tabLevel": true,
+      "platform": "webhook",
+      "name": {
+        "zh": "Webhook",
+        "en": "Webhook"
       }
     },
     {
@@ -393,7 +461,8 @@
     {
       "key": "default-model",
       "scheme": "setting",
-      "tab": "preset",
+      "tab": "models-hub",
+      "subTab": "preset",
       "name": {
         "zh": "默认模型",
         "en": "Default Model"
@@ -402,7 +471,8 @@
     {
       "key": "fallback-model",
       "scheme": "setting",
-      "tab": "preset",
+      "tab": "models-hub",
+      "subTab": "preset",
       "name": {
         "zh": "回退模型 （主模型失败时自动切换）",
         "en": "Fallback Model (auto-switch on primary failure)"
@@ -411,7 +481,8 @@
     {
       "key": "skip-domains",
       "scheme": "setting",
-      "tab": "search",
+      "tab": "capabilities",
+      "subTab": "search",
       "name": {
         "zh": "屏蔽域名",
         "en": "Blocked Domains"
@@ -424,7 +495,8 @@
     {
       "key": "mt-enabled",
       "scheme": "setting",
-      "tab": "translate",
+      "tab": "capabilities",
+      "subTab": "translate",
       "name": {
         "zh": "启用机器翻译",
         "en": "Enable Machine Translation"
@@ -437,7 +509,8 @@
     {
       "key": "mt-provider",
       "scheme": "setting",
-      "tab": "translate",
+      "tab": "capabilities",
+      "subTab": "translate",
       "name": {
         "zh": "翻译服务商",
         "en": "Translation Provider"
@@ -446,7 +519,8 @@
     {
       "key": "mt-api-url",
       "scheme": "setting",
-      "tab": "translate",
+      "tab": "capabilities",
+      "subTab": "translate",
       "name": {
         "zh": "API 地址 可选",
         "en": "API URL Optional"
@@ -455,7 +529,8 @@
     {
       "key": "mt-api-key",
       "scheme": "setting",
-      "tab": "translate",
+      "tab": "capabilities",
+      "subTab": "translate",
       "name": {
         "zh": "API Key",
         "en": "API Key"
@@ -464,7 +539,8 @@
     {
       "key": "mt-app-id",
       "scheme": "setting",
-      "tab": "translate",
+      "tab": "capabilities",
+      "subTab": "translate",
       "name": {
         "zh": "App ID 可选，v2 签名鉴权",
         "en": "App ID Optional, v2 signed auth"
@@ -473,7 +549,8 @@
     {
       "key": "stt-enabled",
       "scheme": "setting",
-      "tab": "speech",
+      "tab": "capabilities",
+      "subTab": "speech",
       "name": {
         "zh": "启用此识别服务",
         "en": "Enable this speech service"
@@ -486,7 +563,8 @@
     {
       "key": "stt-provider",
       "scheme": "setting",
-      "tab": "speech",
+      "tab": "capabilities",
+      "subTab": "speech",
       "name": {
         "zh": "识别服务商",
         "en": "Recognition Provider"
@@ -495,7 +573,8 @@
     {
       "key": "tool-search",
       "scheme": "setting",
-      "tab": "advanced",
+      "tab": "system",
+      "subTab": "advanced",
       "name": {
         "zh": "Tool Search",
         "en": "Tool Search"
@@ -504,7 +583,8 @@
     {
       "key": "responses-reasoning",
       "scheme": "setting",
-      "tab": "advanced",
+      "tab": "system",
+      "subTab": "advanced",
       "name": {
         "zh": "推理模式",
         "en": "Reasoning mode"
@@ -513,7 +593,8 @@
     {
       "key": "responses-transport",
       "scheme": "setting",
-      "tab": "advanced",
+      "tab": "system",
+      "subTab": "advanced",
       "name": {
         "zh": "传输",
         "en": "Transport"
@@ -522,7 +603,8 @@
     {
       "key": "responses-verbosity",
       "scheme": "setting",
-      "tab": "advanced",
+      "tab": "system",
+      "subTab": "advanced",
       "name": {
         "zh": "输出详细度",
         "en": "Output verbosity"
@@ -531,7 +613,8 @@
     {
       "key": "programmatic-calling",
       "scheme": "setting",
-      "tab": "advanced",
+      "tab": "system",
+      "subTab": "advanced",
       "name": {
         "zh": "Programmatic Tool Calling",
         "en": "Programmatic Tool Calling"
@@ -540,7 +623,8 @@
     {
       "key": "pricing",
       "scheme": "setting",
-      "tab": "advanced",
+      "tab": "system",
+      "subTab": "advanced",
       "name": {
         "zh": "价格覆盖",
         "en": "Pricing Override"

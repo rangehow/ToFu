@@ -1195,7 +1195,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
         }
         let watch_event = match outcome.kind {
             tofu_core_rs::engine::settlement::TerminalKind::Done
-                if outcome.content.contains("[END_TURN: awaiting_human]") =>
+                if outcome.end_turn_reason.as_deref() == Some("awaiting_human")
+                    || outcome.content.contains("[END_TURN: awaiting_human]") =>
             {
                 Some(tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser)
             }

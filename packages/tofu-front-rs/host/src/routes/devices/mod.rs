@@ -66,6 +66,7 @@ pub(super) use node_registry::online_adapter_agents;
 #[cfg(test)]
 use node_registry::NODE_REGISTRY_NAMESPACE;
 use node_registry::{list_node_records, read_node_row, read_node_row_from_store};
+#[cfg(unix)]
 pub(crate) use node_registry::{registered_resource_node_link, resource_node_link};
 pub(super) use pairing_tokens::mint_bridge_credential;
 use pairing_tokens::pairing_digest;

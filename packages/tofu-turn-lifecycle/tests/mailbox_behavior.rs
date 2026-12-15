@@ -277,7 +277,7 @@ fn prepared_message_identity_is_deterministic_and_body_bound() {
                 project_mailbox_write::limit("messageChars"),
                 project_mailbox_write::limit("messageBytes"),
             ),
-            Err(tofu_turn_lifecycle::error::RpcError::project_message(
+            Err(tofu_turn_lifecycle::error::project_message(
                 "Invalid message content, kind or idempotency identity"
             )),
             "must reject with exact project_message error: {bad}"

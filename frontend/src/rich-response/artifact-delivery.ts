@@ -18,6 +18,7 @@ export interface ArtifactPagePreviewPorts {
 export interface ArtifactDeliveryPorts {
   text?(key: string, fallback: string): string;
   download(): void;
+  share?(): void;
   preview?: ArtifactPagePreviewPorts;
 }
 
@@ -70,7 +71,20 @@ export function renderPublishedFile(host: HTMLElement, value: unknown, ports: Ar
   const download = createButton({ label: text('delivery.download', 'Download original'), variant: 'primary', wrap: true,
     onClick: ports.download }, doc);
   download.classList.add('artifact-file-card-download');
-  head.append(badge, identity, download);
+  if (ports.share) {
+    const shareBtn = createButton({
+      label: text('publicShare.btnLabel', 'Share Public Link'),
+      title: text('publicShare.btnTitle', 'Publish public share link (network/public_page)'),
+      variant: 'secondary',
+      wrap: true,
+      onClick: ports.share,
+    }, doc);
+    shareBtn.classList.add('artifact-file-card-share');
+    shareBtn.dataset.artifactAction = 'public-share';
+    head.append(badge, identity, shareBtn, download);
+  } else {
+    head.append(badge, identity, download);
+  }
 
   const note = doc.createElement('p');
   note.className = 'artifact-file-card-note';

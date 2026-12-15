@@ -1,5 +1,5 @@
 use crate::auth::AuthContext;
-use crate::routes::fernet::seal_bound_secret;
+use crate::routes::fernet::seal_bound_secret_async;
 use crate::routes::{
     now_millis, parse_json_body, random_hex, v4_bad_request, v4_conditional_read_response,
     v4_conflict, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
@@ -390,7 +390,15 @@ pub(super) async fn handle_create_item(
 
     let sealed_secret = match payload.get("secret").and_then(Value::as_str) {
         Some(secret) if !secret.is_empty() => {
-            match seal_bound_secret(&routes.config_dir(), secret, HUB_SECRET_PURPOSE, owner, &id) {
+            match seal_bound_secret_async(
+                &routes.config_dir(),
+                secret,
+                HUB_SECRET_PURPOSE,
+                owner,
+                &id,
+            )
+            .await
+            {
                 Ok(sealed) => Some(sealed),
                 Err(_) => {
                     return v4_problem_with_code(
@@ -565,13 +573,15 @@ pub(super) async fn handle_patch_item(
         record.sealed_secret = None;
     } else if let Some(secret) = payload.get("secret").and_then(Value::as_str) {
         if !secret.is_empty() {
-            match seal_bound_secret(
+            match seal_bound_secret_async(
                 &routes.config_dir(),
                 secret,
                 HUB_SECRET_PURPOSE,
                 owner,
                 &record.id,
-            ) {
+            )
+            .await
+            {
                 Ok(sealed) => record.sealed_secret = Some(sealed),
                 Err(_) => {
                     return v4_problem_with_code(

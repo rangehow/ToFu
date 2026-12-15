@@ -166,6 +166,18 @@ export function createConversationSurfaceController(
   const refreshTaskTimes = (force = false, turnIds = surface?.mountedTurnIds ?? []): void => {
     if (!taskTimes || !currentConversation || !currentState
       || disposed || !host.isActive(currentConversation.id)) return;
+    // Skip disposable automation-presentation fetches while the conversation
+    // view is detached or hidden (e.g. while browsing Office #/world or Devices).
+    if (surfaceContainer) {
+      const doc = surfaceContainer.ownerDocument;
+      const ws = doc?.body?.dataset?.workspace;
+      const chatColumnHidden = (ws === 'world' && doc?.body?.dataset?.conversationDock !== 'chat')
+        || ws === 'devices'
+        || (!ws && doc?.documentElement?.dataset?.landing === 'world');
+      if (chatColumnHidden || !surfaceContainer.isConnected || surfaceContainer.closest('[hidden], .hidden')) {
+        return;
+      }
+    }
     const targets: string[] = [];
     for (const turnId of turnIds) {
       const turn = currentState.turnsById[turnId];

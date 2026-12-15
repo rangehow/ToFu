@@ -3047,6 +3047,116 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/channels/feishu",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the 飞书 bot account: status, owner, pairing code or login code",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "account_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/feishu",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Enable/disable the 飞书 bot account, set its app ID and secret, pair its owner or start a login",
+      "tags": [
+        "channels"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_account_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/channels/feishu/inbound",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Ingest a Feishu event callback payload into the canonical channel pipeline",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "feishu_inbound_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/feishu/threads",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List 飞书 threads with their ingress mode and reply policy",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "threads_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/feishu/threads/<thread_key>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set a 飞书 thread's ingress mode or reply policy (null restores the default)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_thread_feishu_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/feishu_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/channels/github",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -3231,6 +3341,27 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/channels/outbox/<item_id>/retry",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Explicitly retry a held unknown or failed outbox item (owner decision)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "retry_channel_outbox_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/channels/qq",
       "transport": "http",
@@ -3320,6 +3451,225 @@
         "packages/tofu-front-rs/host/src/routes/channels.rs",
         "packages/tofu-front-rs/host/src/routes/channels/wechat.rs",
         "packages/tofu-front-rs/host/src/routes/channels/wechat_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/registry",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List registered channels and their rendering/protocol capabilities",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "channels_registry_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/telegram",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the Telegram bot account: status, owner, pairing code or login code",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "account_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/telegram",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Enable/disable the Telegram bot account, set its app ID and secret, pair its owner or start a login",
+      "tags": [
+        "channels"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_account_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/telegram/threads",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List Telegram threads with their ingress mode and reply policy",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "threads_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/telegram/threads/<thread_key>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set a Telegram thread's ingress mode or reply policy (null restores the default)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_thread_telegram_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/telegram_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/webhook",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the Webhook bot account: status, owner, pairing code or login code",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "account_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/webhook",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Enable/disable the Webhook bot account, set its app ID and secret, pair its owner or start a login",
+      "tags": [
+        "channels"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_account_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/channels/webhook/inbound",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Ingest a signed generic Webhook inbound event into the canonical channel pipeline",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "webhook_inbound_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/channels/webhook/threads",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List Webhook threads with their ingress mode and reply policy",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "threads_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
+      ]
+    },
+    {
+      "method": "PUT",
+      "path": "/api/v4/channels/webhook/threads/<thread_key>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set a Webhook thread's ingress mode or reply policy (null restores the default)",
+      "tags": [
+        "channels"
+      ],
+      "scope": "conversations",
+      "public": false,
+      "requiredScopes": [
+        "conversations"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/channels.rs",
+      "handler": "update_thread_webhook_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/channels.rs",
+        "packages/tofu-front-rs/host/src/routes/channels/webhook_bridge.rs"
       ]
     },
     {
@@ -7729,6 +8079,26 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/media/assets/<asset_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "rawSuccess": true,
+      "summary": "Stream or download an owner-scoped generated media asset",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "get_media_asset_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/media/attachments",
       "transport": "http",
@@ -7827,6 +8197,101 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/media.rs",
         "packages/tofu-front-rs/host/src/routes/media_document_upload.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/capabilities",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped multimodal generation capabilities unlocked by bound subscriptions and credentials",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "media_capabilities_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/generations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped multimodal generation jobs and persisted assets",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "list_media_generations_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/media/generations",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create a unified multimodal generation job (image, video, music, or speech)",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "create_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/media/generations/<generation_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Get a persisted multimodal generation job and its assets",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "get_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/media/generations/<generation_id>/cancel",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Cancel an active multimodal generation job",
+      "tags": [
+        "media"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/media_generations.rs",
+      "handler": "cancel_media_generation_v1",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/media_generations.rs"
       ]
     },
     {
@@ -15166,6 +15631,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/resources/hub/items/<item_id>/files/import-knowledge",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Download a file or sync a folder from a connected cloud drive or mounted storage into the owner's Knowledge Base",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/resources/hub/items/<item_id>/files/read",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -15288,6 +15774,69 @@
       "handler": "get_observations",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/devices/fabric.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/public-pages",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List active revocable public deliverable share links (network/public_page) for the authenticated owner",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/public_pages.rs",
+      "handler": "handle_api",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/public_pages.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/public-pages",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Publish a report, slide deck, video, or artifact deliverable as a revocable public share link (network/public_page)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/public_pages.rs",
+      "handler": "handle_api",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/public_pages.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/resources/public-pages/<token>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Revoke a published public deliverable share link",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/public_pages.rs",
+      "handler": "handle_api",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/public_pages.rs"
       ]
     },
     {
@@ -17371,6 +17920,153 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/v4/trading/reconcile/action/<plan_date>/<symbol>/status",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Record real adoption status (done/skipped/expired) with executed fill price, shares, and slippage",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/reconcile/adoption",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read persisted recommendation follow-through rate, mean execution slippage (bps), and recent adoption history",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/reconcile/plan",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Derive real-time Target Portfolio vs Actual Holdings reconciliation plan with explained skip gates",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/reconcile/target",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped target portfolio allocations and implied cash weight",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/reconcile/target",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create or update a target portfolio allocation proposal or approved weight",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/trading/reconcile/target/<symbol>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Delete a target portfolio allocation",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/reconcile/target/<symbol>/approve",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Approve a proposed target portfolio weight so it drives daily reconciliation",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/v4/trading/replay-jobs",
       "transport": "http",
@@ -18440,6 +19136,69 @@
       ]
     },
     {
+      "method": "PATCH",
+      "path": "/api/v4/webhooks/<sub_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Update a webhook subscription",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "update_sub",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/webhooks/<sub_id>/deliveries",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List recorded webhook delivery attempts",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "list_deliveries",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/webhooks/<sub_id>/test",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Deliver a signed test event to a webhook subscription",
+      "tags": [
+        "webhooks"
+      ],
+      "scope": "webhooks",
+      "public": false,
+      "requiredScopes": [
+        "webhooks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/webhooks.rs",
+      "handler": "test_sub",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/webhooks.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/videos/<filename>",
       "transport": "http",
@@ -18674,6 +19433,72 @@
       ]
     },
     {
+      "method": "DELETE",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Terminate an MCP Streamable HTTP session",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_delete",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "MCP Streamable HTTP SSE event stream",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_get",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/mcp",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "MCP Streamable HTTP JSON-RPC endpoint",
+      "tags": [
+        "mcp"
+      ],
+      "scope": "mcp:serve",
+      "public": false,
+      "requiredScopes": [
+        "mcp:serve"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/mcp_server.rs",
+      "handler": "mcp_streamable_post",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/mcp_server.rs"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/metrics",
       "transport": "http",
@@ -18842,6 +19667,28 @@
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
       "handler": "models",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+        "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "transport": "http",
+      "responseContract": null,
+      "summary": "OpenAI-compatible Responses API",
+      "tags": [
+        "compat:openai"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+      "handler": "responses",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"

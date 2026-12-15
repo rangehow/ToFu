@@ -1123,6 +1123,20 @@ pub static PUSH_FRAMES: &[PushFrameMetadata] = &[
         since: 1,
         contracted: true,
     },
+    PushFrameMetadata {
+        frame_type: "media_generation.updated",
+        channel: "media_generation",
+        task: "generation-id",
+        since: 1,
+        contracted: true,
+    },
+    PushFrameMetadata {
+        frame_type: "media_generation.settled",
+        channel: "media_generation",
+        task: "generation-id",
+        since: 1,
+        contracted: true,
+    },
 ];
 
 pub fn event_metadata(event_type: &str) -> Option<&'static EventMetadata> {
@@ -9772,6 +9786,80 @@ pub struct PaperSettledPushFrame {
     pub error: Option<String>,
 }
 
+/// Live state and progress update emitted whenever a unified multimodal generation job advances through queued/submitting/rendering/downloading (routes/media_generations.rs). (push channel `media_generation`, task `generation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaGenerationUpdatedPushFrame {
+    /// Durable multimodal generation job identifier.
+    #[serde(rename = "generationId")]
+    pub generation_id: String,
+    /// Generation modality ('image', 'video', 'music', or 'speech').
+    #[serde(rename = "modality")]
+    pub modality: String,
+    /// Current persistent state-machine status.
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional completion percentage in [0, 100].
+    #[serde(
+        rename = "progressPercent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub progress_percent: Option<i64>,
+    /// Optional human-readable stage detail.
+    #[serde(
+        rename = "stageMessage",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stage_message: Option<String>,
+    /// Selected provider identifier.
+    #[serde(
+        rename = "providerId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_id: Option<String>,
+    /// Selected model identifier.
+    #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Monotonic server update timestamp in milliseconds.
+    #[serde(rename = "updatedAtMs")]
+    pub updated_at_ms: i64,
+}
+
+/// Terminal completion frame emitted when a unified multimodal generation job reaches ready, failed, or cancelled (routes/media_generations.rs). (push channel `media_generation`, task `generation-id`)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaGenerationSettledPushFrame {
+    /// Durable multimodal generation job identifier.
+    #[serde(rename = "generationId")]
+    pub generation_id: String,
+    /// Generation modality ('image', 'video', 'music', or 'speech').
+    #[serde(rename = "modality")]
+    pub modality: String,
+    /// Terminal status ('ready', 'failed', or 'cancelled').
+    #[serde(rename = "status")]
+    pub status: String,
+    /// Optional list of persisted MediaAsset summaries when status is 'ready'.
+    #[serde(rename = "assets", default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<serde_json::Value>>,
+    /// Optional settled cost in USD.
+    #[serde(
+        rename = "actualCostUsd",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub actual_cost_usd: Option<serde_json::Number>,
+    /// Optional failure diagnostic message when status is 'failed'.
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Optional machine-readable failure code.
+    #[serde(rename = "errorCode", default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Terminal timestamp in milliseconds.
+    #[serde(rename = "finishedAtMs")]
+    pub finished_at_ms: i64,
+}
+
 /// A declared owner-scoped push-hub frame, tagged by `type`.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -9851,4 +9939,8 @@ pub enum ContractedPushFrame {
     Progress(ProgressPushFrame),
     #[serde(rename = "paper.settled")]
     PaperSettled(PaperSettledPushFrame),
+    #[serde(rename = "media_generation.updated")]
+    MediaGenerationUpdated(MediaGenerationUpdatedPushFrame),
+    #[serde(rename = "media_generation.settled")]
+    MediaGenerationSettled(MediaGenerationSettledPushFrame),
 }

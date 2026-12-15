@@ -677,6 +677,7 @@ pub(super) fn ordinary_config(
     let mut ordinary = Map::new();
     for key in [
         "model",
+        "fallbackModel",
         "reasoning",
         "reasoningEffort",
         "reasoningEnabled",

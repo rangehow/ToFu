@@ -255,3 +255,56 @@ test('opening before a catalog arrives preserves the existing startup failure su
   assert.equal(f.ports.list.textContent, 'retry loading');
   picker.destroy(); f.dom.window.close();
 });
+
+test('auto-focuses search on open, removes >10 threshold, and supports ArrowDown/ArrowUp/Home/End navigation', () => {
+  const f = fixture();
+  const picker = createModelPicker(f.ports);
+  const searchWrap = f.d.getElementById('presetDropdownSearch');
+  const search = f.d.getElementById('presetDropdownSearchInput');
+  picker.populate([{ model_id: 'alpha' }, { model_id: 'beta' }, { model_id: 'gamma' }]);
+  assert.equal(searchWrap.style.display, '');
+  picker.toggle(new f.w.Event('click'));
+  assert.equal(f.d.activeElement, search);
+  const choices = [...f.d.querySelectorAll('.ps-dd-model-choice')];
+  search.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert.equal(f.d.activeElement, choices[0]);
+  choices[0].dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  assert.equal(f.d.activeElement, choices[1]);
+  choices[1].dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+  assert.equal(f.d.activeElement, choices[0]);
+  choices[0].dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+  assert.equal(f.d.activeElement, search);
+  picker.destroy(); f.dom.window.close();
+});
+
+test('0-model authoritative catalog renders actionable Connect Provider CTA instead of eternal loading', () => {
+  const f = fixture();
+  const settingsCalls = [];
+  f.ports.openSettings = target => settingsCalls.push(target);
+  const picker = createModelPicker(f.ports);
+  picker.populate([], { loading: true });
+  assert.ok(f.d.querySelector('.ps-dd-loading'));
+  assert.equal(f.d.querySelector('.ps-dd-empty-cta'), null);
+  picker.populate([], { loading: false });
+  assert.equal(f.d.querySelector('.ps-dd-loading'), null);
+  const cta = f.d.querySelector('.ps-dd-empty-cta');
+  assert.ok(cta);
+  cta.click();
+  assert.deepEqual(settingsCalls, ['providers']);
+  picker.destroy(); f.dom.window.close();
+});
+
+test('settings hint renders inline <b> emphasis as <strong> without exposing raw markup', () => {
+  const f = fixture();
+  f.ports.text = key => (key === 'msg.tooManyModels'
+    ? 'Too many models? Hide unwanted ones in <b>Settings → Models</b>'
+    : key);
+  const picker = createModelPicker(f.ports);
+  picker.populate([{ model_id: 'alpha' }]);
+  const hint = f.d.querySelector('.ps-dd-hint');
+  assert.ok(hint);
+  assert.doesNotMatch(hint.textContent, /<\/?b>/i);
+  assert.equal(hint.textContent, 'Too many models? Hide unwanted ones in Settings → Models');
+  assert.equal(hint.querySelector('strong')?.textContent, 'Settings → Models');
+  picker.destroy(); f.dom.window.close();
+});

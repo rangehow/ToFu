@@ -32,6 +32,17 @@
                (static/settings_panels/experiments.html) — see
                lib/settings_panels.MAINTAINER_ONLY_TABS. -->
 
+          <div class="settings-section-title" data-i18n="settings.traceInspectorTitle">调试与请求追踪</div>
+          <div class="settings-card">
+            <div class="settings-toggle-row">
+              <div>
+                <span class="settings-toggle-label" data-i18n="settings.traceInspectorTitle">调试与请求追踪</span>
+                <div class="settings-toggle-desc" data-i18n="settings.traceInspectorDesc">查看模型请求载荷、工具调用链路与系统诊断日志（也可在命令面板中随时打开）。</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="settingsOpenTraceInspectorBtn" data-tofu-action="closeSettings();toggleDebug()" data-i18n="settings.traceInspectorOpen">打开追踪面板</button>
+            </div>
+          </div>
+
           <details class="settings-disclosure">
             <summary><strong data-i18n="settings.importExport">导入 / 导出</strong></summary>
             <div class="settings-disclosure-body">

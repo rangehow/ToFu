@@ -24,6 +24,7 @@ tofu-browser = { path = "../../tofu-browser" }
 tofu-resource-fabric = { path = "../../tofu-resource-fabric" }
 tofu-runtime-ops = { path = "../../tofu-runtime-ops" }
 tofu-storage-client = { path = "../../tofu-storage-client", features = ["async"] }
+tofu-trading = { path = "../../../plugins/tofu-trading" }
 tofu-turn-lifecycle = { path = "../../tofu-turn-lifecycle" }
 tofu-tasks = { path = "../../tofu-tasks" }
 tofu-scheduler = { path = "../../tofu-scheduler" }
@@ -75,6 +76,8 @@ regex.workspace = true
 base64.workspace = true
 hex.workspace = true
 fs2 = "0.4"
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "transport-io"] }
+toml = "0.9"
 
 
 [lints]

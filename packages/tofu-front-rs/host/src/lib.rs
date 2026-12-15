@@ -18,6 +18,7 @@ pub mod auth_mode;
 pub mod authz;
 mod control_rpc;
 pub mod conversation_sse;
+pub mod cors;
 pub mod credential;
 pub mod desktop_domain;
 /// What frontend the process is *serving*, projected into health/readiness.
@@ -26,11 +27,13 @@ pub mod licensing;
 pub mod llm_wire;
 pub mod project_dispatch_service;
 pub mod push;
+pub mod rate_limit;
 #[cfg(target_os = "linux")]
 pub mod resource_egress;
 pub mod routes;
 pub mod static_http;
 pub mod storage_auth;
+pub mod webhooks_engine;
 
 use crate::auth::AuthContext;
 use crate::auth_mode::address_is_loopback;
@@ -318,6 +321,8 @@ pub struct FrontHost {
     conversation_sse: Option<Arc<ConversationSse>>,
     native_routes: Option<Arc<NativeRoutes>>,
     request_gate: Option<Arc<dyn RequestGate>>,
+    cors_policy: Option<cors::CorsPolicy>,
+    rate_limiter: Arc<rate_limit::ApiKeyRateLimiter>,
 }
 
 impl FrontHost {
@@ -330,7 +335,17 @@ impl FrontHost {
             conversation_sse: None,
             native_routes: None,
             request_gate: None,
+            cors_policy: cors::CorsPolicy::from_env(),
+            rate_limiter: Arc::new(rate_limit::ApiKeyRateLimiter::new()),
         }))
+    }
+
+    /// Override the CORS allowlist policy explicitly (defaults to `TOFU_CORS_ORIGINS`).
+    pub fn with_cors_policy(mut self: Arc<Self>, policy: Option<cors::CorsPolicy>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("CORS policy attaches before the host is shared")
+            .cors_policy = policy;
+        self
     }
 
     /// Attach the storage-backed auth gate.
@@ -361,6 +376,8 @@ impl FrontHost {
         if let Some(sse) = &host.conversation_sse {
             routes.observe_office_reports(sse);
         }
+        routes.ensure_webhook_dispatcher();
+        host.rate_limiter = routes.rate_limiter();
         host.native_routes = Some(routes);
         self
     }
@@ -380,6 +397,9 @@ impl FrontHost {
     pub fn with_native_push(mut self: Arc<Self>, hub: Arc<crate::push::hub::PushHub>) -> Arc<Self> {
         let host = Arc::get_mut(&mut self).expect("push attaches before the host is shared");
         let build_id = build_id_provider_for_static_root(host.static_root.clone());
+        if let Some(routes) = &host.native_routes {
+            routes.ensure_webhook_dispatcher_with(&hub);
+        }
         host.push = Some(Arc::new(
             PushFrontDoor::native(hub).with_build_id_provider(build_id),
         ));
@@ -516,14 +536,33 @@ impl FrontHost {
             ));
         }
         let request_id = resolve_request_id(request.headers(), request.uri().query());
+        let cors_match = cors::resolve_cors_match(
+            self.cors_policy.as_ref(),
+            request.uri().path(),
+            request.headers(),
+        );
+        if let Some(resp) = cors::preflight_response(
+            self.cors_policy.as_ref(),
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+        ) {
+            return Ok(with_request_id(resp, &request_id));
+        }
+        let finalize = |resp: Response<BoxBody>, rl: Option<&rate_limit::RateLimitHeaders>| {
+            let resp = rate_limit::apply_rate_limit_headers(resp, rl);
+            let resp = cors::apply_cors_headers(resp, cors_match.as_ref());
+            with_request_id(resp, &request_id)
+        };
         if let Some(resp) = routes::pages::retired_api_major_response(
             request.method(),
             request.uri().path(),
             &request_id,
         ) {
-            return Ok(with_request_id(resp, &request_id));
+            return Ok(finalize(resp, None));
         }
         let mut principal: Option<AuthContext> = None;
+        let mut rate_headers: Option<rate_limit::RateLimitHeaders> = None;
         if let Some(auth) = &self.auth {
             let path = request.uri().path();
             // Match Python's `_API_PREFIXES`; an Upgrade header is not an
@@ -555,6 +594,8 @@ impl FrontHost {
             );
             let gated = (path.starts_with("/api/")
                 || path.starts_with("/v1/")
+                || path == "/mcp"
+                || path.starts_with("/mcp/")
                 || path == "/metrics"
                 || is_private_index)
                 && !public_endpoint;
@@ -592,31 +633,43 @@ impl FrontHost {
                                     request.method(),
                                     request.headers(),
                                 ) {
-                                    return Ok(with_request_id(response, &request_id));
+                                    return Ok(finalize(response, None));
                                 }
                             }
-                            return Ok(with_request_id(
+                            return Ok(finalize(
                                 routes::pages::private_index_unauthorized_response(
                                     request.method(),
                                     login_token.as_deref(),
                                     auth_mode,
                                     loopback,
                                 ),
-                                &request_id,
+                                None,
                             ));
                         }
-                        // Only exchange `?token=` into an HttpOnly session cookie on browser
-                        // HTML shell navigations (`/` or `/index.html`); API and SSE clients
-                        // passing `?token=` on `/api/*`, `/v1/*`, or `/metrics` expect a direct
-                        // response rather than a 303 redirect.
                         if is_private_index && matches!(request.method(), &Method::GET) {
                             if let Some(token) = routes::query_param(request.uri().query(), "token")
                             {
                                 if !token.is_empty() {
-                                    return Ok(with_request_id(
+                                    return Ok(finalize(
                                         session_cookie_redirect(request.uri(), &token),
-                                        &request_id,
+                                        None,
                                     ));
+                                }
+                            }
+                        }
+                        if let Some(ref ctx) = context {
+                            match self.rate_limiter.check_and_consume(ctx) {
+                                rate_limit::RateLimitDecision::Allowed(h) => {
+                                    rate_headers = Some(h);
+                                }
+                                rate_limit::RateLimitDecision::Exceeded { headers, reason } => {
+                                    let resp = rate_limit::rate_limit_exceeded_response(
+                                        path,
+                                        &reason,
+                                        &headers,
+                                        &request_id,
+                                    );
+                                    return Ok(finalize(resp, None));
                                 }
                             }
                         }
@@ -628,38 +681,35 @@ impl FrontHost {
                                 request.method(),
                                 request.headers(),
                             ) {
-                                return Ok(with_request_id(response, &request_id));
+                                return Ok(finalize(response, None));
                             }
                         }
-                        return Ok(with_request_id(
+                        return Ok(finalize(
                             routes::pages::private_index_unauthorized_response(
                                 request.method(),
                                 login_token.as_deref(),
                                 auth_mode,
                                 loopback,
                             ),
-                            &request_id,
+                            None,
                         ));
                     }
                     decision => {
-                        return Ok(with_request_id(
-                            gate_response(decision, path, &request_id),
-                            &request_id,
-                        ));
+                        return Ok(finalize(gate_response(decision, path, &request_id), None));
                     }
                 }
             }
         }
         if let Some(gate) = &self.request_gate {
             if let Some(refusal) = gate.refuse(request.method(), request.uri().path()) {
-                return Ok(with_request_id(
+                return Ok(finalize(
                     self.refusal_response(
                         request.method(),
                         request.uri().path(),
                         refusal,
                         &request_id,
                     ),
-                    &request_id,
+                    rate_headers.as_ref(),
                 ));
             }
         }
@@ -670,7 +720,7 @@ impl FrontHost {
                     let response = sse
                         .handle_multiplexed(request.uri().query(), principal.as_ref(), &request_id)
                         .await;
-                    return Ok(with_request_id(response, &request_id));
+                    return Ok(finalize(response, rate_headers.as_ref()));
                 }
                 if path == "/api/v4/conversations/watch-events" {
                     sse.ensure_watch_started();
@@ -685,7 +735,7 @@ impl FrontHost {
                             &request_id,
                         )
                         .await;
-                    return Ok(with_request_id(response, &request_id));
+                    return Ok(finalize(response, rate_headers.as_ref()));
                 }
             }
         }
@@ -700,10 +750,8 @@ impl FrontHost {
                 let response =
                     routes::desktop_workspace::stream(routes, request, &id, principal.as_ref())
                         .await;
-                return Ok(with_request_id(response, &request_id));
+                return Ok(finalize(response, rate_headers.as_ref()));
             }
-            // True streaming video upload: stream chunks straight from `Incoming`
-            // directly to disk with bounded memory — NEVER buffered via `collect_bounded_body`.
             if routes::video_upload::is_video_upload_path(request.method(), request.uri().path()) {
                 let (parts, incoming) = request.into_parts();
                 let path = parts.uri.path().to_owned();
@@ -717,7 +765,7 @@ impl FrontHost {
                     &request_id,
                 )
                 .await;
-                return Ok(with_request_id(response, &request_id));
+                return Ok(finalize(response, rate_headers.as_ref()));
             }
             if matches!(request.method(), &Method::GET | &Method::HEAD) {
                 if let Some(response) = routes
@@ -733,7 +781,7 @@ impl FrontHost {
                     )
                     .await
                 {
-                    return Ok(with_request_id(response, &request_id));
+                    return Ok(finalize(response, rate_headers.as_ref()));
                 }
             } else if routes.claims_mutation(request.method(), request.uri().path()) {
                 let (parts, incoming) = request.into_parts();
@@ -743,7 +791,7 @@ impl FrontHost {
                 let body_bytes = match collect_bounded_body(incoming, max_body).await {
                     Ok(bytes) => bytes,
                     Err(BodyReadError::TooLarge) => {
-                        return Ok(with_request_id(
+                        return Ok(finalize(
                             v4_problem_response(
                                 StatusCode::PAYLOAD_TOO_LARGE,
                                 "payload_too_large",
@@ -755,11 +803,11 @@ impl FrontHost {
                                 &path,
                                 &request_id,
                             ),
-                            &request_id,
+                            rate_headers.as_ref(),
                         ));
                     }
                     Err(BodyReadError::Transport) => {
-                        return Ok(with_request_id(
+                        return Ok(finalize(
                             v4_problem_response(
                                 StatusCode::BAD_REQUEST,
                                 "bad_request",
@@ -768,7 +816,7 @@ impl FrontHost {
                                 &path,
                                 &request_id,
                             ),
-                            &request_id,
+                            rate_headers.as_ref(),
                         ));
                     }
                 };
@@ -786,11 +834,11 @@ impl FrontHost {
                     )
                     .await
                 {
-                    return Ok(with_request_id(response, &request_id));
+                    return Ok(finalize(response, rate_headers.as_ref()));
                 }
-                return Ok(with_request_id(
+                return Ok(finalize(
                     not_found_response(&parts.method, &path, &request_id),
-                    &request_id,
+                    rate_headers.as_ref(),
                 ));
             }
         }

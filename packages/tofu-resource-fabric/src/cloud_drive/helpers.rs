@@ -98,10 +98,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    hex_encode(&digest)
-}
+/// Lowercase hex SHA-256 digest (re-exported from `tofu-bytes-util`).
+pub use tofu_bytes_util::sha256_hex;
 
 /// Standard RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -469,6 +467,7 @@ pub(super) fn format_read_result(
             size_bytes: total,
             truncated,
             content: None,
+            raw_bytes: Some(slice.to_vec()),
         }
     } else {
         CloudDriveReadResult {
@@ -477,6 +476,7 @@ pub(super) fn format_read_result(
             size_bytes: total,
             truncated,
             content: Some(String::from_utf8_lossy(slice).into_owned()),
+            raw_bytes: Some(slice.to_vec()),
         }
     }
 }

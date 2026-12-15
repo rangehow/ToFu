@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -268,7 +269,7 @@ pub fn has_parent_dir(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-pub fn mkdir_p_mode(path: &Path, mode: u32) -> OpsResult<()> {
+pub fn mkdir_p_mode(path: &Path, _mode: u32) -> OpsResult<()> {
     let mut missing = Vec::new();
     let mut cur = path.to_path_buf();
     while !cur.exists() {
@@ -278,7 +279,11 @@ pub fn mkdir_p_mode(path: &Path, mode: u32) -> OpsResult<()> {
         }
     }
     for dir in missing.into_iter().rev() {
-        let res = fs::DirBuilder::new().mode(mode).create(&dir);
+        #[allow(unused_mut)]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(_mode);
+        let res = builder.create(&dir);
         if let Err(err) = res {
             if err.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(map_io_err(err, &dir));
@@ -332,17 +337,22 @@ pub fn check_existing_private_dir(
             resolved.display()
         )));
     }
-    let bad_uid = euid.is_some_and(|u| meta.uid() != u);
-    let bad_mode = (meta.mode() & 0o077) != 0;
-    if bad_uid || bad_mode {
-        let msg = perm_msg.map(|m| m.to_string()).unwrap_or_else(|| {
-            format!(
-                "{label} must not be group/world accessible: {}",
-                resolved.display()
-            )
-        });
-        return Err(OpsError::permission_error(msg));
+    #[cfg(unix)]
+    {
+        let bad_uid = euid.is_some_and(|u| meta.uid() != u);
+        let bad_mode = (meta.mode() & 0o077) != 0;
+        if bad_uid || bad_mode {
+            let msg = perm_msg.map(|m| m.to_string()).unwrap_or_else(|| {
+                format!(
+                    "{label} must not be group/world accessible: {}",
+                    resolved.display()
+                )
+            });
+            return Err(OpsError::permission_error(msg));
+        }
     }
+    #[cfg(not(unix))]
+    let _ = euid;
     Ok(resolved)
 }
 
@@ -364,11 +374,11 @@ pub fn atomic_write_private_bytes(
         None => format!(".{file_name}.partial"),
     };
     let temporary = path.with_file_name(temp_name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
         .open(&temporary)
         .map_err(|e| map_io_err(e, &temporary))?;
     if let Err(err) = file.write_all(bytes) {
@@ -386,6 +396,7 @@ pub fn atomic_write_private_bytes(
         }
     }
     drop(file);
+    #[cfg(unix)]
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
         .map_err(|e| map_io_err(e, &temporary))?;
     fs::rename(&temporary, path).map_err(|e| {
@@ -447,6 +458,7 @@ pub fn opt_f64(payload: &Value, key: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -538,8 +550,11 @@ mod tests {
         let content = fs::read_to_string(&json_path).unwrap();
         assert!(content.ends_with('\n'));
         assert!(content.find("\"a\"").unwrap() < content.find("\"b\"").unwrap());
-        let mode = fs::metadata(&json_path).unwrap().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&json_path).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
     #[test]
@@ -561,57 +576,60 @@ mod tests {
         let dir = ScopedDir::new("sec");
         let priv_dir = dir.0.join("priv");
         mkdir_p_mode(&priv_dir, 0o700).expect("mkdir 0700");
-        let uid = fs::metadata(&priv_dir).unwrap().uid();
+        #[cfg(unix)]
+        {
+            let uid = fs::metadata(&priv_dir).unwrap().uid();
 
-        let checked = check_existing_private_dir(
-            &priv_dir.to_string_lossy(),
-            None,
-            Some(uid),
-            "root",
-            None,
-            None,
-        )
-        .expect("private dir valid");
-        assert_eq!(checked, fs::canonicalize(&priv_dir).unwrap());
+            let checked = check_existing_private_dir(
+                &priv_dir.to_string_lossy(),
+                None,
+                Some(uid),
+                "root",
+                None,
+                None,
+            )
+            .expect("private dir valid");
+            assert_eq!(checked, fs::canonicalize(&priv_dir).unwrap());
 
-        // Symlink rejected.
-        let link = dir.0.join("link");
-        symlink(&priv_dir, &link).unwrap();
-        let sym_err = check_existing_private_dir(
-            &link.to_string_lossy(),
-            None,
-            Some(uid),
-            "root",
-            None,
-            None,
-        )
-        .expect_err("symlink refused");
-        assert_eq!(sym_err.error_type, "ValueError");
-        assert!(sym_err.message.contains("must not be a symbolic link"));
+            // Symlink rejected.
+            let link = dir.0.join("link");
+            symlink(&priv_dir, &link).unwrap();
+            let sym_err = check_existing_private_dir(
+                &link.to_string_lossy(),
+                None,
+                Some(uid),
+                "root",
+                None,
+                None,
+            )
+            .expect_err("symlink refused");
+            assert_eq!(sym_err.error_type, "ValueError");
+            assert!(sym_err.message.contains("must not be a symbolic link"));
 
-        // Wrong owner or group-accessible permissions rejected.
-        let uid_err = check_existing_private_dir(
-            &priv_dir.to_string_lossy(),
-            None,
-            Some(uid.wrapping_add(1)),
-            "root",
-            None,
-            None,
-        )
-        .expect_err("wrong uid refused");
-        assert_eq!(uid_err.error_type, "PermissionError");
+            // Wrong owner or group-accessible permissions rejected.
+            let uid_err = check_existing_private_dir(
+                &priv_dir.to_string_lossy(),
+                None,
+                Some(uid.wrapping_add(1)),
+                "root",
+                None,
+                None,
+            )
+            .expect_err("wrong uid refused");
+            assert_eq!(uid_err.error_type, "PermissionError");
 
-        fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let mode_err = check_existing_private_dir(
-            &priv_dir.to_string_lossy(),
-            None,
-            Some(uid),
-            "root",
-            None,
-            None,
-        )
-        .expect_err("0755 dir refused");
-        assert_eq!(mode_err.error_type, "PermissionError");
+            fs::set_permissions(&priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let mode_err = check_existing_private_dir(
+                &priv_dir.to_string_lossy(),
+                None,
+                Some(uid),
+                "root",
+                None,
+                None,
+            )
+            .expect_err("0755 dir refused");
+            assert_eq!(mode_err.error_type, "PermissionError");
+        }
 
         // Regular file vs directory check.
         let reg = dir.0.join("regular.txt");

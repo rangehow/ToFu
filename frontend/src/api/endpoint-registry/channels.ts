@@ -1,26 +1,21 @@
 /** channels endpoint facade (docs/CHANNELS.md). Wire DTOs come from api/channels.generated.ts. */
 import type { EndpointPorts } from './contracts';
-import type { AuditPage } from '../channels.generated';
 import type {
-  BotAccountUpdate, BotAccountView, Channel, ChannelAccountUpdate, ChannelAccountView, ChannelThreadPage,
+  AuditPage, BotAccountUpdate, BotAccountView, Channel, ChannelRegistryView, ChannelThreadPage,
   ChannelThreadUpdate, ChannelThreadView, GitHubAccountUpdate, GitHubAccountView, OutboxItemView, OutboxPage,
 } from '../channels.generated';
 
-/** The bot platforms (docs/CHANNELS.md C12), one account each. */
+/** The first-class bot / IM platforms (docs/CHANNELS.md C12), one account each. */
 export type BotChannel = BotAccountView['channel'];
 
 export function createChannelsEndpoints(ports: EndpointPorts) {
   const { get, put, post, _resolve } = ports;
   return {
-    dxAccount: (signal?: AbortSignal) => get<ChannelAccountView>('/api/v4/channels/dx', { signal }),
-    updateDxAccount: (update: ChannelAccountUpdate, signal?: AbortSignal) =>
-      put<ChannelAccountView>('/api/v4/channels/dx', update, { signal }),
-    createDxCommandChat: (signal?: AbortSignal) =>
-      post<ChannelAccountView>('/api/v4/channels/dx/command-chat', {}, { signal }),
-    dxThreads: (cursor = '', signal?: AbortSignal) => get<ChannelThreadPage>('/api/v4/channels/dx/threads',
-      { query: cursor ? { cursor } : {}, signal }),
-    updateDxThread: (key: string, update: ChannelThreadUpdate, signal?: AbortSignal) =>
-      put<ChannelThreadView>(`/api/v4/channels/dx/threads/${encodeURIComponent(key)}`, update, { signal }),
+    registry: (includeRetired = false, signal?: AbortSignal) =>
+      get<ChannelRegistryView>('/api/v4/channels/registry', {
+        query: includeRetired ? { include_retired: 'true' } : {},
+        signal,
+      }),
     githubAccount: (signal?: AbortSignal) => get<GitHubAccountView>('/api/v4/channels/github', { signal }),
     updateGitHubAccount: (update: GitHubAccountUpdate, signal?: AbortSignal) =>
       put<GitHubAccountView>('/api/v4/channels/github', update, { signal }),
@@ -42,6 +37,8 @@ export function createChannelsEndpoints(ports: EndpointPorts) {
       post<OutboxItemView>(`/api/v4/channels/outbox/${encodeURIComponent(id)}/approve`, {}, { signal }),
     discardOutbox: (id: string, signal?: AbortSignal) =>
       post<OutboxItemView>(`/api/v4/channels/outbox/${encodeURIComponent(id)}/discard`, {}, { signal }),
+    retryOutbox: (id: string, signal?: AbortSignal) =>
+      post<OutboxItemView>(`/api/v4/channels/outbox/${encodeURIComponent(id)}/retry`, {}, { signal }),
     /** What Tofu recorded for other people on the owner's behalf, newest first; `before` is a page's nextBefore. */
     audit: (channel: Channel, before = '', signal?: AbortSignal) =>
       get<AuditPage>('/api/v4/channels/audit', { query: before ? { channel, before } : { channel }, signal }),

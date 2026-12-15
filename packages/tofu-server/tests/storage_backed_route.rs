@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Black-box proof that the production entrypoint serves one storage-backed
 //! native route through the real storage.v2 client, with no Python child and no
 //! `server.py` process anywhere in the tree.

@@ -381,6 +381,7 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
                 "_msgId": wake_cmd,
                 "_isVirtualUser": true,
                 "origin": {
+                    "blockId": "origin",
                     "initiator": "peer",
                     "sourceTurnId": relay_task_id,
                 },
@@ -676,6 +677,29 @@ fn handle_non_pending_attempt(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            if let Some(worker_scope) =
+                cfg.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                let term = if cancelled {
+                    "cancelled"
+                } else if status == "completed" {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    Some(attempt_id),
+                    worker_scope,
+                    term,
+                    "",
+                    None,
+                    &ctx.data_root,
+                    None,
+                );
+            }
             drain_next_queued_turn(ctx, conversation_id, &cfg);
             true
         }
@@ -686,6 +710,22 @@ fn handle_non_pending_attempt(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            if let Some(worker_scope) =
+                cfg.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    Some(attempt_id),
+                    worker_scope,
+                    "cancelled",
+                    "",
+                    Some("interrupted"),
+                    &ctx.data_root,
+                    None,
+                );
+            }
             drain_next_queued_turn(ctx, conversation_id, &cfg);
             true
         }
@@ -697,6 +737,26 @@ fn handle_non_pending_attempt(
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            if let Some(worker_scope) =
+                cfg.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            {
+                let err_code = attempt
+                    .pointer("/error/code")
+                    .or_else(|| attempt.pointer("/error/kind"))
+                    .and_then(Value::as_str);
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    ctx.owner_user_id,
+                    conversation_id,
+                    Some(attempt_id),
+                    worker_scope,
+                    if cancelled { "cancelled" } else { "failed" },
+                    "",
+                    err_code,
+                    &ctx.data_root,
+                    None,
+                );
+            }
             drain_next_queued_turn(ctx, conversation_id, &cfg);
             true
         }
@@ -760,6 +820,22 @@ fn execute_conversation_attempt(
     };
     if worker_cancellation_requested(&job) {
         settle_pending("user_abort");
+        if let Some(worker_scope) = attempt["config"]
+            .get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+        {
+            super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                &ctx.client,
+                ctx.owner_user_id,
+                conversation_id,
+                Some(attempt_id),
+                worker_scope,
+                "cancelled",
+                "",
+                Some("user_abort"),
+                &ctx.data_root,
+                None,
+            );
+        }
         return;
     }
     let external_runtime = antigravity::selected(&attempt["config"]);
@@ -1074,7 +1150,7 @@ fn execute_conversation_attempt(
         .expect("project file Attempt config")
         .clone();
     }
-    let model = match attempt_config
+    let mut model = match attempt_config
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -1098,7 +1174,17 @@ fn execute_conversation_attempt(
         .or_else(|| attempt_config.get("fallback_model"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            let cfg_dir = if ctx.data_root.join("config").is_dir() {
+                ctx.data_root.join("config")
+            } else {
+                ctx.data_root.clone()
+            };
+            let saved = tofu_core_utils::server_config::read_saved(&cfg_dir);
+            let fb = tofu_core_utils::server_config::default_fallback_model(&saved);
+            (!fb.is_empty() && fb != model).then_some(fb)
+        });
     let auto_turn_retry_max = attempt_config
         .get("autoTurnRetryMax")
         .or_else(|| attempt_config.get("auto_turn_retry_max"))
@@ -1203,6 +1289,37 @@ fn execute_conversation_attempt(
                     error["message"].as_str().or_else(|| error["code"].as_str()),
                     cancel_reason.as_deref(),
                 );
+                let external_watch_event = match status {
+                    "succeeded" => {
+                        Some(tofu_contracts::conversation_supervision::WatchEvent::Completed)
+                    }
+                    "cancelled" => None,
+                    _ => Some(tofu_contracts::conversation_supervision::WatchEvent::Failed),
+                };
+                if let Some(watch_ev) = external_watch_event {
+                    let preview: String = content.chars().take(240).collect();
+                    let detail_str = if preview.is_empty() {
+                        error["message"]
+                            .as_str()
+                            .or_else(|| error["code"].as_str())
+                            .unwrap_or("")
+                    } else {
+                        &preview
+                    };
+                    super::super::tools::conversation_supervision::dispatch_conversation_watch_transition(
+                        &ctx.client,
+                        ctx.owner_user_id,
+                        conversation_id,
+                        watch_ev,
+                        Some(turn_id),
+                        Some(attempt_id),
+                        json!({
+                            "status": status,
+                            "detail": detail_str,
+                        }),
+                        Some(&ctx.data_root),
+                    );
+                }
                 drain_next_queued_turn(ctx, conversation_id, &attempt_config);
                 return;
             }
@@ -1217,6 +1334,7 @@ fn execute_conversation_attempt(
                 );
                 attempt_config.remove("externalRuntime");
                 attempt_config.insert("model".into(), json!(native_model));
+                model = native_model;
                 attempt_config.insert(
                     "_freeSupplyFailover".into(),
                     json!({
@@ -2501,10 +2619,7 @@ fn execute_conversation_attempt(
         port.with_execution_context(tools.workspace.clone(), frame_id, cancel.clone())
             .with_force_read_only(force_swarm_read_only)
     });
-    #[cfg(target_os = "linux")]
-    {
-        tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
-    }
+    tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
     }
@@ -2826,6 +2941,7 @@ fn execute_conversation_attempt(
         ledger: None,
         require_action_on_open_work,
         omit_trace_history: true,
+        fallback_models: route_context.fallback_models,
         hooks: Vec::new(),
     };
 
@@ -3835,9 +3951,10 @@ fn execute_conversation_attempt(
             if !conversation_id.is_empty() {
                 let watch_event = match terminal_status {
                     "succeeded"
-                        if session_outcome
-                            .content
-                            .contains("[END_TURN: awaiting_human]") =>
+                        if session_outcome.end_turn_reason.as_deref() == Some("awaiting_human")
+                            || session_outcome
+                                .content
+                                .contains("[END_TURN: awaiting_human]") =>
                     {
                         Some(tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser)
                     }
@@ -4257,14 +4374,26 @@ fn format_channel_error_reason(raw: &str, zh: bool) -> String {
         if lower.contains("checkpoint tool pair") || lower.contains("checkpoint_tool_prefix") {
             return "断点恢复校验不一致（内部工具记录前缀冲突，可重试或查看会话详情）".to_owned();
         }
+        let cleaned = tofu_channels_router::channels::reporting::sanitize_owner_copy(&extracted);
+        let display = if cleaned.is_empty() {
+            extracted.clone()
+        } else {
+            cleaned
+        };
         if lower == "provider_timeout" || lower.contains("timed out") {
-            return format!("模型服务响应超时（{extracted}）");
+            return format!("模型服务响应超时（{display}）");
         }
         if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("429") {
-            return format!("模型服务触发限流，稍后可重试（{extracted}）");
+            return format!("模型服务触发限流，稍后可重试（{display}）");
         }
+        return display;
     }
-    extracted
+    let cleaned = tofu_channels_router::channels::reporting::sanitize_owner_copy(&extracted);
+    if cleaned.is_empty() {
+        extracted
+    } else {
+        cleaned
+    }
 }
 
 /// Decide the outbound channel message and idempotency key for a settled Turn,
@@ -4292,7 +4421,13 @@ fn classify_terminal_channel_delivery(
     ui_lang: &str,
 ) -> Option<(String, String)> {
     if terminal_status == "succeeded" {
-        if is_nonhuman_notice && (is_silent || trimmed_answer.is_empty()) {
+        if is_nonhuman_notice
+            && (is_silent
+                || trimmed_answer.is_empty()
+                || tofu_channels_router::channels::reporting::is_idle_heartbeat_or_noise(
+                    trimmed_answer,
+                ))
+        {
             return None;
         }
         if trimmed_answer.is_empty() {
@@ -4511,7 +4646,11 @@ fn settle_channel_outbox_delivery(
 
     let clean_content = super::super::intent_stall::delivered_answer(raw_content);
     let trimmed = clean_content.trim();
-    let is_silent = super::super::intent_stall::is_silent_turn(raw_content);
+    let is_silent = turn
+        .pointer("/settlement/silent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || super::super::intent_stall::is_silent_turn(raw_content);
     let ui_lang = resolve_channel_ui_lang(
         &ctx.client,
         ctx.owner_user_id,
@@ -4624,7 +4763,11 @@ fn settle_channel_outbox_delivery(
 }
 
 fn find_owner_command_chat(client: &StorageV2Client, owner: u64) -> Option<String> {
-    for channel in tofu_channels_router::channels::model::contract_channels() {
+    for spec in tofu_channels_router::channels::registry::active_channels() {
+        if !spec.command_chat {
+            continue;
+        }
+        let channel = spec.channel;
         let key = format!("u{owner}/account/{channel}");
         let Ok(row) = client.query(
             "record.get",
@@ -4796,28 +4939,25 @@ fn enqueue_canonical_channel_outbox(
     };
 
     let command = policy::is_command_chat(&thread_repr, Some(&account));
-    let built = match outbox::dispatch(
-        "channels.outbox.build_enqueue_record",
-        &json!({
-            "item_id": item_id,
-            "thread": thread_repr,
-            "text": text,
-            "idempotency_key": idempotency_key,
-            "state": state,
-            "decided_by": decided_by,
-            "command": command,
-            "origin": origin,
-            "created_at_ms": now_ms,
-            "queue_seq": queue_seq,
-            "authority": "owner",
-            "attachments": attachments,
-            "account": account,
-        }),
-    ) {
-        Ok(val) => match val.get("record").cloned() {
-            Some(rec) => rec,
-            None => return false,
-        },
+    let built = match outbox::build_enqueue_record(outbox::EnqueueRecordParams {
+        item_id: &item_id,
+        thread: &thread_repr,
+        text,
+        idempotency_key,
+        state: &state,
+        decided_by: &decided_by,
+        command,
+        origin,
+        created_at_ms: i64::try_from(now_ms).unwrap_or(0),
+        queue_seq: i64::try_from(queue_seq).unwrap_or(0),
+        reply_to: None,
+        reply_external: Value::Null,
+        authority: "owner",
+        attachments: attachments.to_vec(),
+        account: Some(&account),
+        required_binding: None,
+    }) {
+        Ok(rec) => Value::Object(rec),
         Err(_) => return false,
     };
 
@@ -5231,6 +5371,12 @@ pub(super) fn drain_next_queued_turn(
     input_projection.insert("_msgId".into(), json!(command_id));
     if !is_human {
         input_projection.insert("_isVirtualUser".into(), json!(true));
+        if !input_projection.contains_key("origin") {
+            input_projection.insert(
+                "origin".into(),
+                super::super::tools::coordination_runtime::canonical_nonhuman_origin(&text, kind),
+            );
+        }
     }
     tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(&mut input_projection);
 
@@ -5364,6 +5510,15 @@ pub(super) fn drain_next_queued_turn(
 pub(super) fn sweep_idle_queues_and_dispatchables(ctx: &ServeContext) -> usize {
     let now_ms = now_unix_ms();
     let mut dispatched = 0usize;
+
+    // 0. Deterministically reconcile any delegated workers whose stored status
+    //    is still `running`/`pending` despite having zero live worker jobs.
+    let _ = super::super::tools::coordination_runtime::reconcile_orphaned_delegated_workers(
+        &ctx.client,
+        ctx.owner_user_id,
+        &ctx.data_root,
+        Some(&ctx.registry),
+    );
 
     // 1. Dispatch any accepted unbound pending attempts (`taskId == ""`).
     if let Ok(Value::Array(attempts)) = ctx.client.query(
@@ -5660,6 +5815,33 @@ fn settle_attempt_refusal(
             finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
         } else {
             finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
+        }
+        if let Ok(att) = read_attempt(
+            &ctx.client,
+            identity.owner_user_id,
+            &identity.attempt_id,
+            true,
+        ) {
+            if let Some(worker_scope) = att.pointer("/config").and_then(|c| {
+                c.get(super::super::tools::coordination_runtime::DELEGATED_WORKER_SCOPE_KEY)
+            }) {
+                super::super::tools::coordination_runtime::settle_delegated_worker_attempt(
+                    &ctx.client,
+                    identity.owner_user_id,
+                    &identity.conversation_id,
+                    Some(&identity.attempt_id),
+                    worker_scope,
+                    if status == "cancelled" {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    },
+                    "",
+                    Some(code),
+                    &ctx.data_root,
+                    None,
+                );
+            }
         }
         drain_next_queued_turn(ctx, &identity.conversation_id, &Map::new());
     } else {

@@ -1,7 +1,9 @@
-/** Pure declarative lit-html view for the Tofu Command Palette (⌘K). */
+/** Pure declarative lit-html view for the Tofu Command Palette (⌘K / Ctrl+K). */
 import { html, nothing, type TemplateResult } from 'lit-html';
+import { formatShortcut } from '../../core/platform-shortcut';
+import { t, type Translator } from '../../i18n';
 
-export type CommandGroup = 'actions' | 'modes' | 'conversations' | 'projects' | 'settings';
+export type CommandGroup = 'actions' | 'models' | 'modes' | 'conversations' | 'projects' | 'settings';
 
 export interface CommandEntry {
   readonly id: string;
@@ -21,21 +23,14 @@ export interface CommandPaletteViewProps {
   readonly availableGroups?: readonly ('all' | CommandGroup)[];
   readonly totalCount?: number;
   readonly lang: string;
+  readonly translate?: Translator;
+  readonly isMac?: boolean;
   readonly onSelectGroup?: (group: 'all' | CommandGroup) => void;
   readonly onQueryInput: (value: string) => void;
   readonly onKeyDown: (event: KeyboardEvent) => void;
   readonly onSelectIndex: (index: number) => void;
   readonly onHoverIndex: (index: number) => void;
 }
-
-const GROUP_LABELS: Record<'all' | CommandGroup, { zh: string; en: string }> = {
-  all: { zh: '全部', en: 'All' },
-  actions: { zh: '快捷操作', en: 'Actions' },
-  modes: { zh: 'Agent 模式', en: 'Modes' },
-  conversations: { zh: '最近对话', en: 'Conversations' },
-  projects: { zh: '项目工作区', en: 'Projects' },
-  settings: { zh: '设置直达', en: 'Settings' },
-};
 
 function renderHighlightedTitle(title: string, rawQuery: string): TemplateResult | string {
   const q = rawQuery.trim();
@@ -45,23 +40,34 @@ function renderHighlightedTitle(title: string, rawQuery: string): TemplateResult
   return html`${title.slice(0, idx)}<mark class="cp-match">${title.slice(idx, idx + q.length)}</mark>${title.slice(idx + q.length)}`;
 }
 
+function groupLabel(tr: Translator, group: 'all' | CommandGroup): string {
+  switch (group) {
+    case 'all': return tr('cp.groupAll');
+    case 'actions': return tr('cp.groupActions');
+    case 'models': return tr('cp.groupModels');
+    case 'modes': return tr('cp.groupModes');
+    case 'conversations': return tr('cp.groupConversations');
+    case 'projects': return tr('cp.groupProjects');
+    case 'settings': return tr('cp.groupSettings');
+    default: return tr('cp.groupAll');
+  }
+}
+
 export function renderCommandPaletteView(props: CommandPaletteViewProps): TemplateResult {
-  const isZh = props.lang === 'zh';
-  const placeholder = isZh
-    ? '输入命令、对话、项目、模式或设置项…'
-    : 'Type a command, conversation, project, mode, or setting…';
-  const emptyText = isZh ? '未找到匹配项' : 'No matching commands';
-  const countLabel = isZh ? `${props.items.length} 项` : `${props.items.length} results`;
+  const tr = props.translate ?? t;
+  const placeholder = tr('cp.placeholder');
+  const emptyText = tr('cp.empty');
+  const countLabel = tr('cp.count', { n: props.items.length });
   const activeGroup = props.activeGroup ?? 'all';
   const availableGroups = props.availableGroups ?? ['all'];
+  const diffShortcut = formatShortcut(['Mod', 'Shift', 'D'], props.isMac);
 
   let lastGroup: CommandGroup | null = null;
   const rows: TemplateResult[] = [];
   props.items.forEach((item, index) => {
     if (item.group !== lastGroup) {
       lastGroup = item.group;
-      const g = GROUP_LABELS[item.group];
-      rows.push(html`<div class="cp-group-label" role="presentation">${isZh ? g.zh : g.en}</div>`);
+      rows.push(html`<div class="cp-group-label" role="presentation">${groupLabel(tr, item.group)}</div>`);
     }
     const selected = index === props.activeIndex;
     rows.push(html`
@@ -109,9 +115,8 @@ export function renderCommandPaletteView(props: CommandPaletteViewProps): Templa
       </div>
       ${availableGroups.length > 1
         ? html`
-            <div class="cp-tabs" role="tablist" aria-label=${isZh ? '命令分类筛选' : 'Command categories'}>
+            <div class="cp-tabs" role="tablist" aria-label=${tr('cp.categoriesAria')}>
               ${availableGroups.map((group) => {
-                const label = GROUP_LABELS[group];
                 const isCurrent = activeGroup === group;
                 return html`
                   <button
@@ -122,7 +127,7 @@ export function renderCommandPaletteView(props: CommandPaletteViewProps): Templa
                     aria-selected=${isCurrent ? 'true' : 'false'}
                     @click=${() => props.onSelectGroup?.(group)}
                   >
-                    ${isZh ? label.zh : label.en}
+                    ${groupLabel(tr, group)}
                   </button>
                 `;
               })}
@@ -134,10 +139,10 @@ export function renderCommandPaletteView(props: CommandPaletteViewProps): Templa
       </div>
       <div class="cp-footer" data-part="footer">
         <span class="cp-footer-hints">
-          <span><kbd>↑</kbd><kbd>↓</kbd> ${isZh ? '选择' : 'Navigate'}</span>
-          <span><kbd>Tab</kbd> ${isZh ? '分类' : 'Category'}</span>
-          <span><kbd>↵</kbd> ${isZh ? '执行' : 'Run'}</span>
-          <span><kbd>⌘⇧D</kbd> ${isZh ? '变更审查' : 'Diffs'}</span>
+          <span><kbd>↑</kbd><kbd>↓</kbd> ${tr('cp.footerNav')}</span>
+          <span><kbd>Tab</kbd> ${tr('cp.footerCategory')}</span>
+          <span><kbd>↵</kbd> ${tr('cp.footerRun')}</span>
+          <span><kbd>${diffShortcut}</kbd> ${tr('cp.footerDiffs')}</span>
         </span>
         <span>${countLabel}</span>
       </div>

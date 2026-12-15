@@ -50,6 +50,7 @@
   --composer-measure-fallback:820px;
   --sidebar-width:272px;
   --chat-bottom-clearance:120px;
+  --palette-top-offset:112px;
   --offscreen-inset:-9999px;
   --cjk-fallback:'PingFang SC','Microsoft YaHei','Hiragino Sans GB','Noto Sans SC','Noto Sans CJK SC';
   --md-sans:'Plus Jakarta Sans','Jakarta Fallback','Inter',var(--cjk-fallback),-apple-system,sans-serif;
@@ -245,6 +246,15 @@
   --ig-accent-magenta:#e879f9;
   --ig-accent-amber:#fb923c;
 
+  /* ── Model catalog modality kind inks (Dark defaults; light/tofu retuned below) ── */
+  --mc-kind-image:#f472b6;
+  --mc-kind-video:#a78bfa;
+  --mc-kind-audio:#fb923c;
+  --mc-kind-tts:#2dd4bf;
+  --mc-kind-stt:#60a5fa;
+  --mc-kind-embed:#38bdf8;
+  --mc-kind-rerank:#a3e635;
+
   /* ── Agent role & vertical-domain evidence accents (Dark defaults; retuned per theme) ── */
   --role-planner:#818cf8;
   --role-critic:#f59e0b;
@@ -429,6 +439,7 @@
   --bg-active:#403b33;
   --border:#484239;
   --border-light:#595146;
+  --border-control:#82786a;
   --text-primary:#f0e7d8;
   --text-secondary:#b9ae9c;
   --text-tertiary:#a39887;
@@ -508,7 +519,7 @@
   --s-card-hover:#2b2823;
   --switch-track-off:#3a362f;
   --switch-track-off-hover:#464139;
-  --switch-track-border:rgba(240,231,216,0.16);
+  --switch-track-border:var(--border-control);
   --switch-track-inset:inset 0 1px 2px rgba(0,0,0,0.42);
   --switch-track-on:#d9b684;
   --switch-track-on-hover:#e5c79b;
@@ -553,6 +564,7 @@
   --bg-active:#d0cdc4;
   --border:#c2beb3;
   --border-light:#ada89c;
+  --border-control:#868177;
   --text-primary:#272732;
   --text-secondary:#504f5b;
   --text-tertiary:#5E5D6A;
@@ -705,7 +717,7 @@
   --s-card-hover:#f8f7f4;
   --switch-track-off:#d4d6df;
   --switch-track-off-hover:#c4c7d4;
-  --switch-track-border:rgba(28,27,24,0.12);
+  --switch-track-border:var(--border-control);
   --switch-track-inset:inset 0 1px 2px rgba(24,24,27,0.14);
   --switch-track-on:#4F46E5;
   --switch-track-on-hover:#4338CA;
@@ -738,6 +750,7 @@
   --bg-active:#D9CDB4;
   --border:#DED2B9;
   --border-light:#ECE3D0;
+  --border-control:#8e7f69;
   --text-primary:#2C261D;
   --text-secondary:#6A5F4C;
   /* Promoted AA-verified tertiary & success inks (4.91:1 on --bg-secondary;
@@ -850,7 +863,7 @@
   --s-card-hover:#FBF7EE;
   --switch-track-off:#ddd2bf;
   --switch-track-off-hover:#d1c3ac;
-  --switch-track-border:rgba(74,56,32,0.16);
+  --switch-track-border:var(--border-control);
   --switch-track-inset:inset 0 1px 2px rgba(74,56,32,0.16);
   --switch-track-on:#8F5126;
   --switch-track-on-hover:#7B431E;
@@ -913,6 +926,13 @@
 }
 
 [data-theme="light"], [data-theme="tofu"]{
+  --mc-kind-image:#b93b70;
+  --mc-kind-video:#754ad4;
+  --mc-kind-audio:#b8621c;
+  --mc-kind-tts:#167c73;
+  --mc-kind-stt:#2c5cd6;
+  --mc-kind-embed:#167a96;
+  --mc-kind-rerank:#5a8219;
   --office-paper:#f8f3e8;
   --office-card:#fffdf8;
   --office-sunk:#efe6d3;
@@ -940,54 +960,4 @@
     --motion-base:0.01s;
     --motion-slow:0.01s;
   }
-}
-
-/* Exact paints migrated verbatim (same value in every theme) from the legacy
-   03-paper-reader.css and 14-local-control.css (now 14-browser-extension.css) sheets when they left the
-   frozen-copy list. Fold them into semantic roles when those screens are
-   redesigned; do not reuse them for new UI. */
-:root{
-  --legacy-hex-1e293b:#1e293b;
-  --legacy-hex-22c55e:#22c55e;
-  --legacy-hex-2a2a35:#2a2a35;
-  --legacy-hex-7e22ce:#7e22ce;
-  --legacy-hex-9898a8:#9898a8;
-  --legacy-hex-a855f7:#a855f7;
-  --legacy-hex-b08d57:#b08d57;
-  --legacy-hex-d29922:#d29922;
-  --legacy-hex-e2e8f0:#e2e8f0;
-  --legacy-hex-e8e8ed:#e8e8ed;
-  --legacy-hex-ef4444:#ef4444;
-  --legacy-hex-fff:#fff;
-  --legacy-rgba-0-0-0-a012:rgba(0,0,0,0.012);
-  --legacy-rgba-0-0-0-a09:rgba(0,0,0,0.09);
-  --legacy-rgba-0-0-0-a15:rgba(0,0,0,.15);
-  --legacy-rgba-0-0-0-a3:rgba(0,0,0,0.3);
-  --legacy-rgba-0-0-0-a3-rgba0003:rgba(0,0,0,.3);
-  --legacy-rgba-0-0-0-a35:rgba(0,0,0,0.35);
-  --legacy-rgba-0-0-0-a45:rgba(0,0,0,.45);
-  --legacy-rgba-0-0-0-a5:rgba(0,0,0,0.5);
-  --legacy-rgba-110-86-207-a04:rgba(110,86,207,0.04);
-  --legacy-rgba-110-86-207-a06:rgba(110,86,207,0.06);
-  --legacy-rgba-110-86-207-a28:rgba(110,86,207,.28);
-  --legacy-rgba-110-86-207-a4:rgba(110,86,207,.4);
-  --legacy-rgba-120-120-120-a12:rgba(120,120,120,.12);
-  --legacy-rgba-126-34-206-a05:rgba(126,34,206,0.05);
-  --legacy-rgba-126-34-206-a1:rgba(126,34,206,0.1);
-  --legacy-rgba-126-34-206-a35:rgba(126,34,206,0.35);
-  --legacy-rgba-168-85-247-a06:rgba(168,85,247,0.06);
-  --legacy-rgba-168-85-247-a12:rgba(168,85,247,0.12);
-  --legacy-rgba-168-85-247-a14:rgba(168,85,247,0.14);
-  --legacy-rgba-168-85-247-a18:rgba(168,85,247,0.18);
-  --legacy-rgba-168-85-247-a4:rgba(168,85,247,0.4);
-  --legacy-rgba-20-20-28-a95:rgba(20,20,28,0.95);
-  --legacy-rgba-239-68-68-a1:rgba(239,68,68,.1);
-  --legacy-rgba-255-255-255-a015:rgba(255,255,255,0.015);
-  --legacy-rgba-255-255-255-a12:rgba(255,255,255,0.12);
-  --legacy-rgba-34-197-94-a1:rgba(34,197,94,.1);
-  --legacy-rgba-34-197-94-a16:rgba(34,197,94,0.16);
-  --legacy-rgba-34-197-94-a4:rgba(34,197,94,0.4);
-  --legacy-rgba-99-102-241-a04:rgba(99,102,241,.04);
-  --legacy-rgba-99-102-241-a1:rgba(99,102,241,.1);
-  --legacy-rgba-99-102-241-a12:rgba(99,102,241,.12);
 }

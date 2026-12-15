@@ -15,7 +15,11 @@ pub mod outbox;
 pub mod pending_delivery;
 pub mod platforms;
 pub mod policy;
+pub mod protocol_host;
 pub mod quotes;
+pub mod registry;
+pub mod render;
+pub mod reporting;
 pub mod runtime;
 
 use serde_json::Value;

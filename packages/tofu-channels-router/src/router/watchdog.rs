@@ -10,6 +10,7 @@ use chrono::{Duration, NaiveDateTime};
 use serde_json::{json, Map, Value};
 
 use crate::channels::model::{bot_channels, channel_trait_str};
+use crate::channels::reporting::{sanitize_owner_copy, ReportEnvelope};
 use crate::error::RpcError;
 use crate::router::relay_forwarding::json_dumps_ascii_compact;
 use crate::util::{
@@ -116,6 +117,72 @@ fn duration_hm(ms: i64) -> String {
 pub fn signal_id(owner: i64, source: &str, identity: &Value) -> String {
     let s = compact_json(&json!([owner, source, identity]));
     sha256_hex(&s)[..32].to_string()
+}
+
+/// Build a strongly-typed [`ReportEnvelope::IncidentAlert`] from a watchdog fault
+/// signal, scrubbing internal UUIDs, `attemptId`/`turnId`, and raw JSON errors
+/// from owner-facing copy.
+pub fn signal_to_incident_envelope(
+    signal: &Value,
+    self_healing_actions: Vec<String>,
+    owner_intervention_needed: bool,
+    owner_action: Option<String>,
+    lang: &str,
+) -> ReportEnvelope {
+    let kind = signal
+        .pointer("/error/kind")
+        .and_then(Value::as_str)
+        .unwrap_or("fault");
+    let raw_detail = signal
+        .pointer("/error/detail")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let detail = sanitize_owner_copy(raw_detail);
+    let subject_channel = signal
+        .pointer("/subject/channel")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let subject_project = signal
+        .pointer("/subject/projectPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let trimmed = p.trim_end_matches('/');
+            trimmed.rsplit('/').next().unwrap_or(trimmed)
+        });
+    let subject = subject_channel
+        .map(|ch| {
+            let label = channel_trait_str(ch, "label");
+            if label.is_empty() {
+                ch.to_string()
+            } else {
+                label
+            }
+        })
+        .or_else(|| subject_project.map(ToString::to_string));
+
+    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let title = if is_en {
+        format!("Watchdog alert: {kind}")
+    } else {
+        format!("系统监控告警：{kind}")
+    };
+    let impact = if detail.is_empty() {
+        title.clone()
+    } else {
+        detail
+    };
+    let source = if is_en { "Watchdog" } else { "系统监控" };
+    ReportEnvelope::incident_alert(
+        lang,
+        source,
+        title,
+        impact,
+        self_healing_actions,
+        owner_intervention_needed,
+        owner_action,
+        subject,
+    )
 }
 
 pub fn render_signal_notice(signal: &Value) -> String {
@@ -290,6 +357,7 @@ fn aggregate_board_progress(payload: &Value) -> Value {
     let mut in_progress_total = 0usize;
     let mut in_progress_active = 0usize;
     let mut stalled_in_progress = 0usize;
+    let mut orphaned_in_progress = 0usize;
     let mut unverified_in_progress = 0usize;
     let mut ready_to_dispatch_pending = 0usize;
     let mut actionable: Vec<Value> = Vec::new();
@@ -305,8 +373,14 @@ fn aggregate_board_progress(payload: &Value) -> Value {
                 "queued" | "active" | "awaiting_review" | "awaiting_delivery" | "held"
             ) {
                 in_progress_active += 1;
-            } else if matches!(phase, "ready_to_dispatch" | "ended" | "delivered") {
+            } else if matches!(
+                phase,
+                "ready_to_dispatch" | "ended" | "delivered" | "orphaned"
+            ) {
                 stalled_in_progress += 1;
+                if phase == "orphaned" {
+                    orphaned_in_progress += 1;
+                }
                 let last_at = ev.get("lastEvidenceAt").and_then(Value::as_i64);
                 if let Some(ts) = last_at {
                     newest_stall_at = Some(match newest_stall_at {
@@ -371,6 +445,7 @@ fn aggregate_board_progress(payload: &Value) -> Value {
             "in_progress_total": in_progress_total,
             "in_progress_active": in_progress_active,
             "stalled_in_progress": stalled_in_progress,
+            "orphaned_in_progress": orphaned_in_progress,
             "unverified_in_progress": unverified_in_progress,
             "ready_to_dispatch_pending": ready_to_dispatch_pending,
             "actionable_tasks": actionable,
@@ -402,16 +477,21 @@ fn evaluate_router_stall(payload: &Value) -> Value {
         if let Some(b) = board {
             let sip = py_int_or_zero(b.get("stalled_in_progress"));
             let rdp = py_int_or_zero(b.get("ready_to_dispatch_pending"));
-            if sip > 0 || rdp > 0 {
+            let orphaned = py_int_or_zero(b.get("orphaned_in_progress"));
+            let unverified = py_int_or_zero(b.get("unverified_in_progress"));
+            if sip > 0 || rdp > 0 || orphaned > 0 || (unverified > 0 && running_workers == 0) {
                 let newest = b.get("newest_stall_at").and_then(Value::as_i64);
                 let fresh_after_turn = newest.is_some_and(|n| settled_at.is_none_or(|s| n > s));
                 let stranded_idle = running_workers == 0 && !latest_from_watchdog;
                 // If a previous watchdog wake settled without starting any worker
-                // while ready/stalled tasks remain open, keep flagging the stall
-                // rather than silently stranding the board forever.
+                // while ready/stalled/orphaned tasks remain open, keep flagging the
+                // stall rather than silently stranding the board forever.
                 let watchdog_failed_to_start_work =
                     running_workers == 0 && latest_from_watchdog && settled_at.is_some();
-                board_stalled = fresh_after_turn || stranded_idle || watchdog_failed_to_start_work;
+                board_stalled = orphaned > 0
+                    || fresh_after_turn
+                    || stranded_idle
+                    || watchdog_failed_to_start_work;
             }
         }
     }
@@ -438,9 +518,17 @@ fn evaluate_router_stall(payload: &Value) -> Value {
         if let Some(b) = board {
             let mut counts = Vec::new();
             let sip = py_int_or_zero(b.get("stalled_in_progress"));
+            let orphaned = py_int_or_zero(b.get("orphaned_in_progress"));
+            let unverified = py_int_or_zero(b.get("unverified_in_progress"));
             let rdp = py_int_or_zero(b.get("ready_to_dispatch_pending"));
+            if orphaned > 0 {
+                counts.push(format!("{orphaned} orphaned in_progress"));
+            }
             if sip > 0 {
                 counts.push(format!("{sip} stalled in_progress"));
+            }
+            if unverified > 0 && running_workers == 0 {
+                counts.push(format!("{unverified} unlinked in_progress"));
             }
             if rdp > 0 {
                 counts.push(format!("{rdp} ready_to_dispatch pending"));
@@ -1617,5 +1705,54 @@ mod settlement_tests {
                         "all_dead": false, "unroutable_reason": null}],
         }));
         assert_eq!(plan["close"], json!([]));
+    }
+
+    #[test]
+    fn aggregate_and_stall_detector_flags_orphaned_and_unverified_boards_with_zero_live_workers() {
+        let agg = aggregate_board_progress(&json!({
+            "board": {
+                "revision": 42,
+                "tasks": [
+                    {"title": "Orphaned worker task", "status": "in_progress"},
+                    {"title": "Unlinked in_progress", "status": "in_progress"},
+                ],
+            },
+            "evidence_rows": [
+                {"taskKey": "k1", "phase": "orphaned", "assignmentId": "asgn-1", "lastEvidenceAt": 1000},
+                {"taskKey": "k2", "phase": "unverified"},
+            ],
+            "page_rows": 20,
+        }));
+        let bp = &agg["board_progress"];
+        assert_eq!(bp["in_progress_total"], json!(2));
+        assert_eq!(bp["in_progress_active"], json!(0));
+        assert_eq!(bp["stalled_in_progress"], json!(1));
+        assert_eq!(bp["orphaned_in_progress"], json!(1));
+        assert_eq!(bp["unverified_in_progress"], json!(1));
+
+        // Even after a previous watchdog wake settled, orphaned rows + 0 live workers stays stalled.
+        let verdict = evaluate_router_stall(&json!({
+            "lane": {"idle": true, "settled_at": 2000},
+            "workers": [],
+            "board": bp,
+            "running_workers": 0,
+            "latest_from_watchdog": true,
+        }));
+        assert_eq!(verdict["stalled"], json!(true));
+
+        // Unverified in_progress rows with 0 live workers also trigger stall when idle.
+        let unverified_only = evaluate_router_stall(&json!({
+            "lane": {"idle": true, "settled_at": 2000},
+            "workers": [],
+            "board": {
+                "stalled_in_progress": 0,
+                "orphaned_in_progress": 0,
+                "ready_to_dispatch_pending": 0,
+                "unverified_in_progress": 3,
+            },
+            "running_workers": 0,
+            "latest_from_watchdog": false,
+        }));
+        assert_eq!(unverified_only["stalled"], json!(true));
     }
 }

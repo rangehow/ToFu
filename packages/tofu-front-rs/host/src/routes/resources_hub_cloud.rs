@@ -3,7 +3,7 @@
 //! read-only local resource auto-discovery for the Resource Hub.
 
 use crate::auth::AuthContext;
-use crate::routes::fernet::open_bound_secret;
+use crate::routes::fernet::open_bound_secret_async;
 use crate::routes::{
     now_millis, parse_json_body, parse_query_pairs, v4_bad_request, v4_conditional_read_response,
     v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem,
@@ -62,24 +62,25 @@ impl CloudHttpTransport for OwnerBoundTransport {
     }
 }
 
-fn unseal_item_secret(
+async fn unseal_item_secret(
     routes: &NativeRoutes,
     owner: i64,
     record: &CustomResourceRecord,
 ) -> Option<String> {
     let sealed = record.sealed_secret.as_deref().filter(|s| !s.is_empty())?;
-    open_bound_secret(
+    open_bound_secret_async(
         &routes.config_dir(),
         sealed,
         HUB_SECRET_PURPOSE,
         owner,
         &record.id,
     )
+    .await
     .ok()
     .filter(|s| !s.is_empty())
 }
 
-fn build_drive_config(
+async fn build_drive_config(
     routes: &NativeRoutes,
     owner: i64,
     record: &CustomResourceRecord,
@@ -89,7 +90,7 @@ fn build_drive_config(
         driver,
         endpoint: record.endpoint.clone(),
         region: record.region.clone(),
-        secret: unseal_item_secret(routes, owner, record),
+        secret: unseal_item_secret(routes, owner, record).await,
         cached_drive_id: record
             .last_probe
             .as_ref()
@@ -128,7 +129,7 @@ fn stat_disk_bytes(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
-fn resolve_confined_local_path(
+async fn resolve_confined_local_path(
     canonical_root: &Path,
     raw_rel: &str,
 ) -> Result<PathBuf, &'static str> {
@@ -147,7 +148,7 @@ fn resolve_confined_local_path(
             }
         }
     }
-    if let Ok(canon) = std::fs::canonicalize(&joined) {
+    if let Ok(canon) = tokio::fs::canonicalize(&joined).await {
         if !canon.starts_with(canonical_root) {
             return Err("Symlink target escapes mounted directory root.");
         }
@@ -155,7 +156,7 @@ fn resolve_confined_local_path(
     Ok(joined)
 }
 
-fn open_local_mount_root(
+async fn open_local_mount_root(
     routes: &NativeRoutes,
     record: &CustomResourceRecord,
 ) -> Result<PathBuf, (StatusCode, &'static str, String)> {
@@ -172,21 +173,24 @@ fn open_local_mount_root(
         ));
     };
     let expanded = expand_tilde(raw_mount);
-    let canonical_root = std::fs::canonicalize(&expanded).map_err(|err| {
+    let canonical_root = tokio::fs::canonicalize(&expanded).await.map_err(|err| {
         (
             StatusCode::BAD_GATEWAY,
             "mount_unavailable",
             format!("Mounted directory '{raw_mount}' is unreachable: {err}"),
         )
     })?;
-    if !canonical_root.is_dir() {
+    if !tokio::fs::metadata(&canonical_root)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
         return Err((
             StatusCode::BAD_GATEWAY,
             "mount_not_dir",
             format!("Mount path '{raw_mount}' is not a directory."),
         ));
     }
-    if let Ok(cfg) = std::fs::canonicalize(routes.config_dir()) {
+    if let Ok(cfg) = tokio::fs::canonicalize(routes.config_dir()).await {
         if canonical_root.starts_with(&cfg) || cfg.starts_with(&canonical_root) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -229,7 +233,7 @@ pub(super) async fn probe_custom_record(
                     owner: owner as u64,
                     inner: transport_arc,
                 };
-                let cfg = build_drive_config(routes, owner, record, driver);
+                let cfg = build_drive_config(routes, owner, record, driver).await;
                 let elapsed = || Some(started.elapsed().as_millis() as u64);
                 return match cloud_drive::probe(&cfg, &bound, now_secs_i64()).await {
                     Ok(quota) => HubProbeSnapshot {
@@ -297,7 +301,7 @@ pub(super) async fn probe_custom_record(
                     format!("{}/models", ep.trim_end_matches('/'))
                 };
                 let mut req = HttpRequest::get(models_url);
-                if let Some(secret) = unseal_item_secret(routes, owner, record) {
+                if let Some(secret) = unseal_item_secret(routes, owner, record).await {
                     req = req.with_header("authorization", format!("Bearer {}", secret.trim()));
                 }
                 if let Ok(rep) = transport_arc.send(owner as u64, req).await {
@@ -334,7 +338,7 @@ pub(super) async fn probe_custom_record(
     if let Some(endpoint) = record.endpoint.as_deref().filter(|e| is_http_probeable(e)) {
         if let Some(transport_arc) = routes.cloud_drive_transport() {
             let mut req = HttpRequest::get(endpoint);
-            if let Some(secret) = unseal_item_secret(routes, owner, record) {
+            if let Some(secret) = unseal_item_secret(routes, owner, record).await {
                 let trimmed = secret.trim();
                 let auth_val = if trimmed.starts_with("Bearer ") || trimmed.starts_with("Basic ") {
                     trimmed.to_owned()
@@ -430,9 +434,14 @@ pub(super) async fn probe_custom_record(
         let expanded = expand_tilde(mount);
         return match tokio::fs::metadata(&expanded).await {
             Ok(meta) if meta.is_dir() => {
-                let (used, total) = stat_disk_bytes(&expanded)
-                    .map(|(u, t)| (Some(u), Some(t)))
-                    .unwrap_or((None, None));
+                let expanded_for_stat = expanded.clone();
+                let (used, total) =
+                    crate::spawn_blocking(move || stat_disk_bytes(&expanded_for_stat))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(u, t)| (Some(u), Some(t)))
+                        .unwrap_or((None, None));
                 HubProbeSnapshot {
                     status: HubHealthStatus::Online,
                     probed_at_ms: now_ms,
@@ -598,7 +607,7 @@ pub(super) async fn handle_files_list(
                 owner: owner as u64,
                 inner: transport_arc,
             };
-            let cfg = build_drive_config(routes, owner, &record, driver);
+            let cfg = build_drive_config(routes, owner, &record, driver).await;
             let res = if let Some(q) = search_q {
                 cloud_drive::search(&cfg, &bound, q, limit, now_secs_i64()).await
             } else {
@@ -624,32 +633,34 @@ pub(super) async fn handle_files_list(
         }
     }
 
-    // Local mounted directory fallback
-    let root = match open_local_mount_root(routes, &record) {
+    // Local mounted directory fallback.
+    // TODO(enterprise): host-local filesystem mount fallback assumes single-owner workstation
+    // trust; multi-tenant deployments must disallow host paths or confine them per tenant root.
+    let root = match open_local_mount_root(routes, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path) {
+    let target = match resolve_confined_local_path(&root, req_path).await {
         Ok(p) => p,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    if !target.is_dir() {
+    if !tokio::fs::metadata(&target).await.is_ok_and(|m| m.is_dir()) {
         return v4_bad_request(method, "Target path is not a directory.", path, request_id);
     }
 
     let mut files: Vec<CloudDriveEntry> = Vec::new();
     let needle = search_q.map(str::to_lowercase);
-    if let Ok(rd) = std::fs::read_dir(&target) {
-        for entry in rd.flatten() {
+    if let Ok(mut rd) = tokio::fs::read_dir(&target).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
             let fname = entry.file_name().to_string_lossy().into_owned();
             if let Some(q) = needle.as_deref() {
                 if !fname.to_lowercase().contains(q) {
                     continue;
                 }
             }
-            let meta = entry.metadata().ok();
+            let meta = entry.metadata().await.ok();
             let is_folder = meta.as_ref().is_some_and(|m| m.is_dir());
             let size_bytes = if is_folder {
                 None
@@ -777,7 +788,7 @@ pub(super) async fn handle_files_read(
                 owner: owner as u64,
                 inner: transport_arc,
             };
-            let cfg = build_drive_config(routes, owner, &record, driver);
+            let cfg = build_drive_config(routes, owner, &record, driver).await;
             return match cloud_drive::read(
                 &cfg,
                 &bound,
@@ -805,17 +816,20 @@ pub(super) async fn handle_files_read(
         }
     }
 
-    let root = match open_local_mount_root(routes, &record) {
+    let root = match open_local_mount_root(routes, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path) {
+    let target = match resolve_confined_local_path(&root, req_path).await {
         Ok(p) => p,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
-    if !target.is_file() {
+    if !tokio::fs::metadata(&target)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         return v4_not_found(
             method,
             "File not found in mounted directory.",
@@ -964,7 +978,7 @@ pub(super) async fn handle_files_write(
                 owner: owner as u64,
                 inner: transport_arc,
             };
-            let cfg = build_drive_config(routes, owner, &record, driver);
+            let cfg = build_drive_config(routes, owner, &record, driver).await;
             let res = if action == "mkdir" {
                 cloud_drive::mkdir(&cfg, &bound, req_path, now_secs_i64()).await
             } else {
@@ -983,13 +997,13 @@ pub(super) async fn handle_files_write(
     }
 
     // Local mount path write / mkdir
-    let root = match open_local_mount_root(routes, &record) {
+    let root = match open_local_mount_root(routes, &record).await {
         Ok(r) => r,
         Err((status, code, msg)) => {
             return v4_problem_with_code(method, status, code, &msg, path, request_id);
         }
     };
-    let target = match resolve_confined_local_path(&root, req_path) {
+    let target = match resolve_confined_local_path(&root, req_path).await {
         Ok(p) => p,
         Err(msg) => return v4_bad_request(method, msg, path, request_id),
     };
@@ -1032,6 +1046,352 @@ pub(super) async fn handle_files_write(
             "bytes_written": content.len(),
             "is_folder": false,
             "ok": true,
+        }),
+        request_id,
+    )
+}
+
+async fn ingest_drive_bytes_to_knowledge(
+    routes: &NativeRoutes,
+    owner: i64,
+    raw_name: &str,
+    bytes: Vec<u8>,
+    indexed: &mut Vec<Value>,
+    errors: &mut Vec<Value>,
+    duplicate_count: &mut usize,
+) {
+    use crate::routes::knowledge::row_to_document;
+    use crate::routes::media::attachment_ref;
+    use crate::routes::media_document_upload::{store_document, UploadError, UploadTarget};
+    use tofu_knowledge_studio::knowledge::store_domain::op_sanitize_display_name;
+
+    let display_name = op_sanitize_display_name(&json!({ "filename": raw_name }))
+        .ok()
+        .and_then(|value| value["display_name"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "document".into());
+    match store_document(
+        routes,
+        owner,
+        display_name.clone(),
+        bytes,
+        UploadTarget::Library,
+    )
+    .await
+    {
+        Ok((document, duplicate)) => {
+            if duplicate {
+                *duplicate_count += 1;
+            }
+            let mut projected = row_to_document(&document);
+            projected["duplicate"] = Value::Bool(duplicate);
+            projected["sourceUrl"] = attachment_ref(&document)["sourceUrl"].clone();
+            indexed.push(projected);
+        }
+        Err(error) => {
+            let detail = match error {
+                UploadError::Unsupported => "This document format has no native parser",
+                UploadError::Invalid => "No searchable text could be extracted",
+                UploadError::Storage(err) if err.code == "database_conflict" => {
+                    "The document changed during import"
+                }
+                _ => "Unexpected indexing failure",
+            };
+            errors.push(json!({ "name": display_name, "error": detail }));
+        }
+    }
+}
+
+/// `POST /api/v4/resources/hub/items/{item_id}/files/import-knowledge`
+///
+/// Downloads a single file or syncs all files in a folder from a connected cloud
+/// drive or local mount and indexes them directly into the owner's Knowledge Base
+/// via the shared `store_document(..., UploadTarget::Library)` authority.
+pub(super) async fn handle_files_import_knowledge(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    item_id: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let owner = match super::require_admin_owner_pub(method, path, principal, request_id) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        true,
+        true,
+        Some(&["path", "file_id", "mode", "name"]),
+    ) {
+        Ok(m) => m,
+        Err(msg) => return v4_bad_request(method, &msg, path, request_id),
+    };
+    let found = match super::get_custom_record_pub(routes, owner, item_id).await {
+        Ok(f) => f,
+        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    };
+    let Some((record, _)) = found else {
+        return v4_not_found(method, "Resource item not found.", path, request_id);
+    };
+    let req_path = parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("/");
+    let file_id = parsed
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_name = parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mode = parsed
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or(if file_id.is_some() { "file" } else { "auto" });
+    if !matches!(mode, "auto" | "file" | "folder") {
+        return v4_bad_request(
+            method,
+            "mode must be 'auto', 'file', or 'folder'.",
+            path,
+            request_id,
+        );
+    }
+
+    let mut indexed = Vec::new();
+    let mut errors = Vec::new();
+    let mut duplicate_count: usize = 0;
+
+    if let Some(driver) = record.cloud_driver() {
+        let can_use_native = match driver {
+            CloudDriveDriver::BaiduPan
+            | CloudDriveDriver::QuarkPan
+            | CloudDriveDriver::AliyunDrive
+            | CloudDriveDriver::Pan123
+            | CloudDriveDriver::OneDrive
+            | CloudDriveDriver::Dropbox => record.has_secret(),
+            CloudDriveDriver::Alist | CloudDriveDriver::WebDav => record.endpoint.is_some(),
+            CloudDriveDriver::S3Compat => {
+                record.has_secret() && record.endpoint.as_deref().is_some_and(is_http_probeable)
+            }
+        };
+        if can_use_native {
+            let Some(transport_arc) = routes.cloud_drive_transport() else {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "cloud_drive_transport_unavailable",
+                    "Cloud drive network transport is unavailable on this host.",
+                    path,
+                    request_id,
+                );
+            };
+            let bound = OwnerBoundTransport {
+                owner: owner as u64,
+                inner: transport_arc,
+            };
+            let cfg = build_drive_config(routes, owner, &record, driver).await;
+            let now = now_secs_i64();
+            let folder_sync = mode == "folder"
+                || (mode == "auto"
+                    && file_id.is_none()
+                    && (req_path.is_empty() || req_path == "/" || req_path.ends_with('/')));
+            if folder_sync {
+                let list_path = if req_path.is_empty() { "/" } else { req_path };
+                let entries = match cloud_drive::list(&cfg, &bound, list_path, 200, now).await {
+                    Ok(entries) => entries,
+                    Err(err) => return cloud_err_response(method, path, request_id, err),
+                };
+                for entry in entries.into_iter().filter(|e| !e.is_folder) {
+                    let target_path = if entry.path.is_empty() {
+                        format!("{}/{}", list_path.trim_end_matches('/'), entry.name)
+                    } else {
+                        entry.path.clone()
+                    };
+                    let entry_id = (!entry.id.is_empty()).then_some(entry.id.as_str());
+                    match cloud_drive::read_raw(&cfg, &bound, &target_path, entry_id, now).await {
+                        Ok(res) => {
+                            let bytes = res
+                                .raw_bytes
+                                .or_else(|| res.content.map(String::into_bytes))
+                                .unwrap_or_default();
+                            ingest_drive_bytes_to_knowledge(
+                                routes,
+                                owner,
+                                &entry.name,
+                                bytes,
+                                &mut indexed,
+                                &mut errors,
+                                &mut duplicate_count,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            errors.push(json!({ "name": entry.name, "error": err.to_string() }));
+                        }
+                    }
+                }
+            } else {
+                let target_path = if req_path.is_empty() { "/" } else { req_path };
+                match cloud_drive::read_raw(&cfg, &bound, target_path, file_id, now).await {
+                    Ok(res) => {
+                        let raw_name = explicit_name
+                            .or_else(|| {
+                                (!res.entry.name.is_empty()).then_some(res.entry.name.as_str())
+                            })
+                            .or_else(|| target_path.rsplit('/').next().filter(|s| !s.is_empty()))
+                            .unwrap_or("document");
+                        let bytes = res
+                            .raw_bytes
+                            .or_else(|| res.content.map(String::into_bytes))
+                            .unwrap_or_default();
+                        ingest_drive_bytes_to_knowledge(
+                            routes,
+                            owner,
+                            raw_name,
+                            bytes,
+                            &mut indexed,
+                            &mut errors,
+                            &mut duplicate_count,
+                        )
+                        .await;
+                    }
+                    Err(err) => return cloud_err_response(method, path, request_id, err),
+                }
+            }
+            return v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "item_id": record.id,
+                    "name": record.name,
+                    "path": req_path,
+                    "imported_count": indexed.len().saturating_sub(duplicate_count),
+                    "duplicate_count": duplicate_count,
+                    "error_count": errors.len(),
+                    "indexed": indexed,
+                    "errors": errors,
+                }),
+                request_id,
+            );
+        }
+    }
+
+    // Local mounted directory import (single file or directory sync)
+    let root = match open_local_mount_root(routes, &record).await {
+        Ok(r) => r,
+        Err((status, code, msg)) => {
+            return v4_problem_with_code(method, status, code, &msg, path, request_id);
+        }
+    };
+    let target = match resolve_confined_local_path(&root, req_path).await {
+        Ok(p) => p,
+        Err(msg) => return v4_bad_request(method, msg, path, request_id),
+    };
+    let meta = match tokio::fs::metadata(&target).await {
+        Ok(m) => m,
+        Err(_) => {
+            return v4_not_found(
+                method,
+                "Target file or folder not found in mounted directory.",
+                path,
+                request_id,
+            );
+        }
+    };
+    if meta.is_file() {
+        let raw_name = explicit_name
+            .or_else(|| target.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("document");
+        match tokio::fs::read(&target).await {
+            Ok(bytes) => {
+                ingest_drive_bytes_to_knowledge(
+                    routes,
+                    owner,
+                    raw_name,
+                    bytes,
+                    &mut indexed,
+                    &mut errors,
+                    &mut duplicate_count,
+                )
+                .await;
+            }
+            Err(err) => {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    "mount_read_failed",
+                    &format!("Failed to read mounted file: {err}"),
+                    path,
+                    request_id,
+                );
+            }
+        }
+    } else if meta.is_dir() {
+        let mut rd = match tokio::fs::read_dir(&target).await {
+            Ok(rd) => rd,
+            Err(err) => {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::BAD_GATEWAY,
+                    "mount_read_failed",
+                    &format!("Failed to list mounted directory: {err}"),
+                    path,
+                    request_id,
+                );
+            }
+        };
+        let mut child_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().await.is_ok_and(|ft| ft.is_file()) {
+                child_files.push((name, entry.path()));
+            }
+        }
+        child_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, file_path) in child_files {
+            match tokio::fs::read(&file_path).await {
+                Ok(bytes) => {
+                    ingest_drive_bytes_to_knowledge(
+                        routes,
+                        owner,
+                        &name,
+                        bytes,
+                        &mut indexed,
+                        &mut errors,
+                        &mut duplicate_count,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    errors.push(json!({ "name": name, "error": err.to_string() }));
+                }
+            }
+        }
+    }
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "item_id": record.id,
+            "name": record.name,
+            "path": req_path,
+            "imported_count": indexed.len().saturating_sub(duplicate_count),
+            "duplicate_count": duplicate_count,
+            "error_count": errors.len(),
+            "indexed": indexed,
+            "errors": errors,
         }),
         request_id,
     )

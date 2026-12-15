@@ -1,7 +1,10 @@
 # 交易模块重做 — 审计与设计稿
 
-> 状态:**审计已完成(实证),设计待拍板**。零代码改动。
-> 日期:2026-07-26
+> 状态:**核心模型与统一主题已落地到 Rust 主栈**（2026-12-15）：
+> - 纯 Rust 实时对账与真实采纳/滑点模型：`plugins/tofu-trading/src/reconcile.rs`
+> - 宿主持久化 HTTP 路由（按 `user_id` 严格隔离）：`packages/tofu-front-rs/host/src/routes/trading_reconcile.rs`（`/api/v4/trading/reconcile/{plan,target,target/{symbol}/approve,target/{symbol},action/{plan_date}/{symbol}/status,adoption}`）
+> - 统一亮/暗/豆腐三主题令牌与内联成交回填 UI：`plugins/tofu-trading/tofu_trading/static/{theme-bridge.css,trading.css,reconcile.css,js/trading/reconcile.js}`
+> 原始审计日期:2026-07-26
 
 ---
 

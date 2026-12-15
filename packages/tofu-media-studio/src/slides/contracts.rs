@@ -92,7 +92,7 @@ pub fn normalise_slide_size(value: Option<&Value>) -> RpcResult<(i64, i64)> {
                 .map(|(w, h)| format!("{w}x{h}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(RpcError::bad_request(
+            Err(RpcError::bad_request_field(
                 format!("unsupported slide size; expected one of {allowed}"),
                 "size",
             ))
@@ -119,13 +119,13 @@ pub fn bounded_request_text(
 ) -> RpcResult<String> {
     let text = py_str_or_empty(value).trim().to_owned();
     if required && text.is_empty() {
-        return Err(RpcError::bad_request(
+        return Err(RpcError::bad_request_field(
             format!("slide {name} is required"),
             name,
         ));
     }
     if text.chars().count() > maximum {
-        return Err(RpcError::bad_request(
+        return Err(RpcError::bad_request_field(
             format!("slide {name} exceeds the {maximum}-character limit"),
             name,
         ));
@@ -266,7 +266,7 @@ mod tests {
 
         let bad = normalise_slide_size(Some(&json!("1920x1080"))).unwrap_err();
         assert_eq!(bad.error_type, "BadRequest");
-        assert_eq!(bad.field.as_deref(), Some("size"));
+        assert_eq!(bad.field(), Some("size"));
         assert!(
             bad.message.contains("unsupported slide size"),
             "{}",
@@ -278,13 +278,13 @@ mod tests {
     fn request_text_briefs_and_image_references_enforce_limits_and_fail_closed() {
         let missing = normalise_slide_topic(Some(&json!("   "))).unwrap_err();
         assert_eq!(missing.error_type, "BadRequest");
-        assert_eq!(missing.field.as_deref(), Some("topic"));
+        assert_eq!(missing.field(), Some("topic"));
         assert_eq!(missing.message, "slide topic is required");
 
         let too_long =
             normalise_slide_model(Some(&json!("m".repeat(MAX_SLIDE_MODEL_CHARS + 1)))).unwrap_err();
         assert_eq!(too_long.error_type, "BadRequest");
-        assert_eq!(too_long.field.as_deref(), Some("model"));
+        assert_eq!(too_long.field(), Some("model"));
         assert!(too_long.message.contains("exceeds the 256-character limit"));
 
         assert_eq!(normalise_slide_style(None).unwrap(), "");

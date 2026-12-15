@@ -5,8 +5,8 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use tofu_turn_lifecycle::{
-    commitments, continuation, deliverables, diagnostic, domain_batch2_ops, error::RpcError,
-    progress, projection, restart_session, review_loops, search_title, task_history,
+    commitments, continuation, deliverables, diagnostic, domain_batch2_ops, error, progress,
+    projection, restart_session, review_loops, search_title, task_history,
 };
 
 #[test]
@@ -261,7 +261,7 @@ fn projection_steer_authority_terminalization_and_title_pipeline_workflow() {
     );
     assert_eq!(
         progress::check_task_reasons(&[json!({"title": "X", "status": "completed", "reason": "bad"})]),
-        Err(RpcError::value(
+        Err(error::value(
             "task 'X': reason is only for pending (a note beside its blocker) or cancelled (why it stopped)"
         ))
     );

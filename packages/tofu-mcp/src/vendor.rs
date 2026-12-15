@@ -38,6 +38,7 @@ pub const WARM_SECONDS: u64 = 300;
 /// `_prewarm_negative_cache_hours`'s default (`TOFU_MCP_PREWARM_NEGATIVE_CACHE_HOURS`).
 const PREWARM_NEGATIVE_CACHE_HOURS_DEFAULT: f64 = 6.0;
 /// `packages/tofu-project/src/process_group.retire_process_group` `grace_seconds` default.
+#[cfg(unix)]
 const RETIRE_GRACE_SECONDS: Duration = Duration::from_secs(3);
 /// `packages/tofu-mcp/src` `MCP_COLD_INSTALL_TIMEOUT` default (`TOFU_MCP_COLD_INSTALL_TIMEOUT`).
 pub const MCP_COLD_INSTALL_TIMEOUT_DEFAULT: u64 = 300;
@@ -261,6 +262,7 @@ impl LauncherContext {
 
 // ── small CPython os.path helpers ─────────────────────────────────────
 
+#[cfg(unix)]
 pub(crate) fn abspath(path: &str) -> String {
     if path.starts_with('/') {
         pyos::normpath(path)
@@ -272,6 +274,33 @@ pub(crate) fn abspath(path: &str) -> String {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn abspath(path: &str) -> String {
+    use std::path::{Component, PathBuf};
+    let raw = Path::new(path);
+    let combined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(raw)
+    };
+    let mut normalized = PathBuf::new();
+    for component in combined.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
 pub(crate) fn dirname(path: &str) -> String {
     match path.rfind('/') {
         None => String::new(),
@@ -286,6 +315,25 @@ pub(crate) fn dirname(path: &str) -> String {
     }
 }
 
+#[cfg(not(unix))]
+pub(crate) fn dirname(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn is_path_like(command: &str) -> bool {
+    #[cfg(unix)]
+    {
+        command.contains('/')
+    }
+    #[cfg(not(unix))]
+    {
+        command.contains('/') || command.contains('\\')
+    }
+}
+
 pub(crate) fn is_file(path: &str) -> bool {
     Path::new(path).is_file()
 }
@@ -295,12 +343,19 @@ pub(crate) fn is_dir(path: &str) -> bool {
 }
 
 /// `os.access(path, os.X_OK)`.
+#[cfg(unix)]
 pub(crate) fn access_x(path: &str) -> bool {
     let Ok(c) = std::ffi::CString::new(path) else {
         return false;
     };
     // SAFETY: `c` is a valid NUL-terminated path for the duration of the call.
     unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// Windows has no POSIX execute permission bit; executable files are regular files.
+#[cfg(not(unix))]
+pub(crate) fn access_x(path: &str) -> bool {
+    Path::new(path).is_file()
 }
 
 fn now() -> f64 {
@@ -443,15 +498,28 @@ pub fn bundle_launchers(directories: &[String]) -> (Vec<(String, SourceLauncher)
 pub fn find_vendored_source(ctx: &LauncherContext, command: &str) -> Option<(String, bool)> {
     let spec = ctx.row(command)?;
     let root = &ctx.repo_root;
+    #[cfg(unix)]
     let tools_dir = format!("{}/", pyos::join(root, "tools"));
+    #[cfg(not(unix))]
+    let tools_dir = abspath(&Path::new(root).join("tools").to_string_lossy());
     for rel in &spec.sources {
+        #[cfg(unix)]
         let candidate = if rel.starts_with('/') {
             rel.clone()
         } else {
             abspath(&pyos::join(root, rel))
         };
+        #[cfg(not(unix))]
+        let candidate = if Path::new(rel).is_absolute() {
+            abspath(rel)
+        } else {
+            abspath(&Path::new(root).join(rel).to_string_lossy())
+        };
         if is_file(&pyos::join(&candidate, "pyproject.toml")) {
+            #[cfg(unix)]
             let snapshot = format!("{candidate}/").starts_with(&tools_dir);
+            #[cfg(not(unix))]
+            let snapshot = Path::new(&candidate).starts_with(Path::new(&tools_dir));
             return Some((candidate, !snapshot));
         }
     }
@@ -460,7 +528,7 @@ pub fn find_vendored_source(ctx: &LauncherContext, command: &str) -> Option<(Str
 
 /// `is_vendored_launcher`.
 pub fn is_vendored_launcher(ctx: &LauncherContext, command: &str) -> bool {
-    !command.is_empty() && !command.contains('/') && find_vendored_source(ctx, command).is_some()
+    !command.is_empty() && !is_path_like(command) && find_vendored_source(ctx, command).is_some()
 }
 
 fn exact_pin() -> &'static Regex {
@@ -511,7 +579,7 @@ pub fn vendored_launch_argv(
     ctx: &LauncherContext,
     command: &str,
 ) -> Result<Option<Vec<String>>, String> {
-    if command.is_empty() || command.contains('/') {
+    if command.is_empty() || is_path_like(command) {
         return Ok(None);
     }
     let Some((source, _editable)) = find_vendored_source(ctx, command) else {
@@ -552,6 +620,7 @@ fn vendor_excluded_file(name: &str) -> bool {
 }
 
 /// `int(st.st_mtime)` (truncation toward zero).
+#[cfg(unix)]
 fn int_mtime(metadata: &std::fs::Metadata) -> i64 {
     use std::os::unix::fs::MetadataExt;
     let seconds = metadata.mtime();
@@ -559,6 +628,18 @@ fn int_mtime(metadata: &std::fs::Metadata) -> i64 {
         seconds + 1
     } else {
         seconds
+    }
+}
+
+/// `int(st.st_mtime)` (truncation toward zero) on non-Unix targets.
+#[cfg(not(unix))]
+fn int_mtime(metadata: &std::fs::Metadata) -> i64 {
+    match metadata.modified() {
+        Ok(modified) => match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs() as i64,
+            Err(earlier) => -(earlier.duration().as_secs() as i64),
+        },
+        Err(_) => 0,
     }
 }
 
@@ -1032,19 +1113,45 @@ pub fn launches_into_npm_cache(config: &Value) -> bool {
     } else {
         ""
     };
-    NPM_CACHE_LAUNCHERS.contains(&pyos::basename(command))
+    #[cfg(unix)]
+    {
+        NPM_CACHE_LAUNCHERS.contains(&pyos::basename(command))
+    }
+    #[cfg(not(unix))]
+    {
+        let base = command
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(command)
+            .to_ascii_lowercase();
+        let stem = [".exe", ".cmd", ".bat", ".com"]
+            .into_iter()
+            .find_map(|suffix| base.strip_suffix(suffix))
+            .unwrap_or(&base);
+        NPM_CACHE_LAUNCHERS.contains(&stem)
+    }
 }
 
 /// The held `npm_cache_lock`; the kernel releases it when this closes.
 pub struct NpmCacheLock(#[allow(dead_code)] std::fs::File);
 
+#[cfg(not(unix))]
+impl Drop for NpmCacheLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// `npm_cache_lock`: hold the shared npm cache exclusively across processes.
 ///
-/// `flock(LOCK_EX)` blocks, and the host has one current-thread runtime and no
-/// blocking pool, so the wait runs on a thread of its own that hands the held
-/// descriptor back (or closes it if the connect went away meanwhile).
+/// `flock(LOCK_EX)` (Unix) / `LockFileEx` via `File::lock()` (Windows) blocks,
+/// and the host has one current-thread runtime and no blocking pool, so the wait
+/// runs on a thread of its own that hands the held descriptor back (or closes it
+/// if the connect went away meanwhile).
 pub async fn npm_cache_lock(ctx: &LauncherContext) -> std::io::Result<Option<NpmCacheLock>> {
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(unix)]
     use std::os::unix::io::AsRawFd;
     let mut env = Env::new();
     ctx.ensure_writable_caches(&mut env);
@@ -1059,22 +1166,30 @@ pub async fn npm_cache_lock(ctx: &LauncherContext) -> std::io::Result<Option<Npm
         return Ok(None);
     }
     std::fs::create_dir_all(&cache)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(pyos::join(&cache, ".tofu-launch.lock"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    #[cfg(unix)]
+    let lock_path = pyos::join(&cache, ".tofu-launch.lock");
+    #[cfg(not(unix))]
+    let lock_path = Path::new(&cache).join(".tofu-launch.lock");
+    let file = options.open(lock_path)?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        // SAFETY: flock on a descriptor this thread owns.
-        let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0;
-        let _ = sender.send(if held {
-            Ok(file)
-        } else {
-            Err(std::io::Error::last_os_error())
-        });
+        #[cfg(unix)]
+        let result = {
+            // SAFETY: flock on a descriptor this thread owns.
+            let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0;
+            if held {
+                Ok(file)
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        };
+        #[cfg(not(unix))]
+        let result = file.lock().map(|()| file);
+        let _ = sender.send(result);
     });
     match receiver.await {
         Ok(Ok(file)) => Ok(Some(NpmCacheLock(file))),
@@ -1097,6 +1212,7 @@ struct Completed {
 }
 
 /// TERM the group, wait the leader through the grace, KILL what remains.
+#[cfg(unix)]
 async fn retire_process_group(pid: i32, child: &mut tokio::process::Child) {
     // SAFETY: `pid` leads a session this function's caller created for the warm.
     unsafe { libc::killpg(pid, libc::SIGTERM) };
@@ -1107,6 +1223,7 @@ async fn retire_process_group(pid: i32, child: &mut tokio::process::Child) {
 }
 
 /// `_run_warm`: one uv warm as an owned process group, retired on every exit.
+#[cfg(unix)]
 async fn run_warm(
     argv: &[String],
     env: &Env,
@@ -1184,6 +1301,85 @@ async fn run_warm(
     outcome
 }
 
+/// `_run_warm` on Windows: run uv warm inside a hidden Job Object, retired on every exit.
+#[cfg(not(unix))]
+async fn run_warm(
+    argv: &[String],
+    env: &Env,
+    stop: &CancellationToken,
+) -> Result<Completed, WarmFailure> {
+    let program =
+        crate::rmcp_session::resolve_executable(&argv[0], env).unwrap_or_else(|| argv[0].clone());
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut wrapped = process_wrap::tokio::CommandWrap::from(cmd);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut flags = process_wrap::tokio::CreationFlags(Default::default());
+        flags.0 .0 = CREATE_NO_WINDOW;
+        wrapped.wrap(flags);
+        wrapped.wrap(process_wrap::tokio::JobObject);
+        wrapped.wrap(process_wrap::tokio::KillOnDrop);
+    }
+    let mut child = wrapped.spawn().map_err(|e| {
+        WarmFailure::Incomplete(match e.raw_os_error() {
+            Some(code) => format!(
+                "[Errno {code}] {}: {}",
+                pyos::strerror(&e),
+                py_repr(&argv[0])
+            ),
+            None => e.to_string(),
+        })
+    })?;
+    let mut stdout = child.stdout().take();
+    let mut stderr = child.stderr().take();
+    let outcome = {
+        let collect = async {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let read_out = async {
+                if let Some(s) = stdout.as_mut() {
+                    let _ = s.read_to_end(&mut out).await;
+                }
+            };
+            let read_err = async {
+                if let Some(s) = stderr.as_mut() {
+                    let _ = s.read_to_end(&mut err).await;
+                }
+            };
+            let (_, _, status) = tokio::join!(read_out, read_err, child.wait());
+            (out, err, status)
+        };
+        tokio::select! {
+            (out, err, status) = collect => {
+                let returncode = match status {
+                    Ok(status) => status.code().unwrap_or(-1),
+                    Err(_) => -1,
+                };
+                Ok(Completed {
+                    returncode,
+                    stdout: String::from_utf8_lossy(&out).into_owned(),
+                    stderr: String::from_utf8_lossy(&err).into_owned(),
+                })
+            }
+            _ = tokio::time::sleep(Duration::from_secs(WARM_SECONDS)) => Err(WarmFailure::Incomplete(format!(
+                "Command '{}' timed out after {WARM_SECONDS} seconds",
+                list_repr(argv)
+            ))),
+            _ = stop.cancelled() => Err(WarmFailure::Cancelled),
+        }
+    };
+    if outcome.is_err() {
+        let _ = Box::into_pin(child.kill()).await;
+    }
+    outcome
+}
+
 /// The host's shutdown signal for running warms.
 pub fn shutdown_token() -> &'static CancellationToken {
     static CELL: OnceLock<CancellationToken> = OnceLock::new();
@@ -1196,7 +1392,7 @@ pub async fn prewarm_vendored_launcher(
     command: &str,
     stop: &CancellationToken,
 ) -> Result<(bool, String), String> {
-    if command.is_empty() || command.contains('/') {
+    if command.is_empty() || is_path_like(command) {
         return Ok((true, String::new()));
     }
     let Some(argv) = vendored_launch_argv(ctx, command)? else {
@@ -1310,7 +1506,7 @@ pub async fn plan_stdio_launch(
     command: &str,
     args: &[String],
 ) -> Result<StdioLaunch, String> {
-    if !command.is_empty() && !command.contains('/') {
+    if !command.is_empty() && !is_path_like(command) {
         check_snapshot_staleness(ctx, command).await;
     }
     let mut npm_lock = npm_cache_lock(ctx).await.ok().flatten();

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ToFu API Reference (Offline OpenAPI 3.1)</title>
+<style>
+:root{--bg:#ffffff;--panel:#f6f8fa;--border:#d0d7de;--fg:#1f2328;--muted:#57606a;--accent:#0969da;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);display:grid;grid-template-columns:280px 1fr;min-height:100vh}
+nav{background:var(--panel);border-right:1px solid var(--border);padding:16px;overflow:auto;max-height:100vh;position:sticky;top:0}
+nav h1{margin:0 0 8px;font-size:16px}
+nav input{width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;margin-bottom:12px}
+nav a{display:block;padding:4px 6px;color:var(--fg);text-decoration:none;font-size:13px;border-radius:4px}
+nav a:hover{background:#eaeef2}
+main{padding:24px 32px;max-width:1040px}
+.section{margin-bottom:28px;border-bottom:1px solid var(--border);padding-bottom:18px}
+.ep{margin:12px 0;padding:12px;border:1px solid var(--border);border-radius:6px}
+.ep-title{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;font-weight:600}
+.ep-desc{color:var(--muted);font-size:13px;margin:6px 0 0}
+</style>
+</head>
+<body>
+<nav>
+  <h1>ToFu API Reference</h1>
+  <div id="meta" style="font-size:12px;color:var(--muted);margin-bottom:10px">Offline OpenAPI 3.1</div>
+  <input id="q" type="search" placeholder="Search endpoints…">
+  <div id="toc"></div>
+</nav>
+<main id="content">Loading offline OpenAPI 3.1 specification…</main>
+<script>
+(async function(){
+  let spec = null;
+  for (const url of ['/api/v4/openapi.json', '/api/openapi.json']) {
+    try { const r = await fetch(url); if (r.ok) { spec = await r.json(); break; } } catch (_) {}
+  }
+  const content = document.getElementById('content');
+  const toc = document.getElementById('toc');
+  const meta = document.getElementById('meta');
+  const q = document.getElementById('q');
+  if (!spec || !spec.paths) { content.textContent = 'Unable to load OpenAPI spec.'; return; }
+
+  const byTag = new Map();
+  let opCount = 0;
+  for (const [path, item] of Object.entries(spec.paths)) {
+    for (const m of ['get','post','put','patch','delete']) {
+      if (!item[m]) continue;
+      opCount++;
+      const op = item[m];
+      const tag = (op.tags && op.tags[0]) || 'default';
+      if (!byTag.has(tag)) byTag.set(tag, []);
+      byTag.get(tag).push({ method: m.toUpperCase(), path, summary: op.summary || '', description: op.description || '' });
+    }
+  }
+  meta.textContent = `OpenAPI ${spec.openapi || '3.1.0'} · ${Object.keys(spec.paths).length} paths · ${opCount} ops`;
+
+  function render() {
+    const filter = q.value.trim().toLowerCase();
+    toc.innerHTML = '';
+    content.innerHTML = '';
+    for (const [tag, list] of Array.from(byTag.entries()).sort((a,b)=>a[0].localeCompare(b[0]))) {
+      const matched = filter ? list.filter(x => x.path.toLowerCase().includes(filter) || x.summary.toLowerCase().includes(filter) || tag.toLowerCase().includes(filter)) : list;
+      if (!matched.length) continue;
+      const a = document.createElement('a');
+      a.href = '#tag-' + encodeURIComponent(tag);
+      a.textContent = `${tag} (${matched.length})`;
+      toc.appendChild(a);
+
+      const sec = document.createElement('div');
+      sec.className = 'section';
+      sec.id = 'tag-' + encodeURIComponent(tag);
+      const h = document.createElement('h2');
+      h.textContent = tag;
+      sec.appendChild(h);
+      for (const ep of matched) {
+        const div = document.createElement('div');
+        div.className = 'ep';
+        const t = document.createElement('div');
+        t.className = 'ep-title';
+        t.textContent = `${ep.method} ${ep.path}`;
+        const d = document.createElement('div');
+        d.className = 'ep-desc';
+        d.textContent = ep.summary || ep.description;
+        div.append(t, d);
+        sec.appendChild(div);
+      }
+      content.appendChild(sec);
+    }
+  }
+  q.addEventListener('input', render);
+  render();
+})();
+</script>
+</body>
+</html>

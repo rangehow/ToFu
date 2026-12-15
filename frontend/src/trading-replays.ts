@@ -3,7 +3,7 @@
 import './styles/application/42-trading-replays.css';
 import { readBrowserStorage } from './core/browser-storage';
 import { _applyI18n, ready, t } from './i18n';
-import { createPluginApiHost, type PluginApiHostV1 } from './plugins/ports';
+import { createTradingPluginHost, type TradingPluginApiHostV1 } from './trading-plugin-host';
 import { mountTradingHoldings } from './trading-holdings';
 import { mountTradingReplayJob } from './trading-replay-jobs';
 import { mountTradingReplayBenchmark } from './trading-replay-benchmark';
@@ -20,7 +20,7 @@ const STATUS_LABEL = {
   cancelled: 'projectCoordination.status.cancelled',
 } as const;
 
-export function mountTradingReplay(root: HTMLElement, host: PluginApiHostV1): void {
+export function mountTradingReplay(root: HTMLElement, host: TradingPluginApiHostV1): void {
   const refreshJournal = mountTradingTransactions(root, host);
   mountTradingHoldings(root, host, refreshJournal);
   mountTradingStrategyArchive(root, host);
@@ -102,6 +102,6 @@ if (root) {
   document.documentElement.dataset.theme = readBrowserStorage('claude_ui_theme') || 'tofu';
   void ready().then(() => {
     _applyI18n();
-    mountTradingReplay(root, createPluginApiHost(document));
+    mountTradingReplay(root, createTradingPluginHost(document));
   });
 }

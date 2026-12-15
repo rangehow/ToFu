@@ -29,9 +29,20 @@ async fn rust_client_replays_the_recorded_session() {
     .unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let sessions = repo().join("tests/fixtures/mcp_sessions");
-    let shim = scratch.path().join("hope-mcp");
-    std::fs::write(&shim, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
-    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let shim = {
+        let shim = scratch.path().join("hope-mcp");
+        std::fs::write(&shim, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
+        std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        shim
+    };
+    #[cfg(windows)]
+    let shim = {
+        let shim = scratch.path().join("hope-mcp.cmd");
+        std::fs::write(&shim, "@echo off\r\nnode %*\r\n").unwrap();
+        shim
+    };
 
     let mut process_env: tofu_mcp::stdio_env::Env = std::env::vars().collect();
     let cache = scratch.path().join("cache");

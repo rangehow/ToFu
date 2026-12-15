@@ -63,7 +63,7 @@ pub(in crate::engine::tools) fn tool_channel_outbox(
             Ok(k) => Some(k.as_str_repr()),
             Err(err) => {
                 return ToolRun::Finished {
-                    output: json!({"error": err.code, "detail": err.message}).to_string(),
+                    output: json!({"error": err.code(), "detail": err.message}).to_string(),
                     is_error: true,
                 };
             }
@@ -257,8 +257,9 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
                     Ok(k) => k,
                     Err(err) => {
                         return ToolRun::Finished {
-                            output: json!({"ok": false, "error": err.code, "detail": err.message})
-                                .to_string(),
+                            output:
+                                json!({"ok": false, "error": err.code(), "detail": err.message})
+                                    .to_string(),
                             is_error: true,
                         };
                     }
@@ -298,26 +299,25 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
                 thread_obj.insert("outboxSeq".into(), json!(next_seq));
 
                 let now_ms = now_unix_ms();
-                let transitioned = match tofu_channels_router::channels::outbox::dispatch(
-                    "channels.outbox.transition_approve",
-                    &json!({
-                        "record": item,
-                        "now_ms": now_ms,
-                        "queue_seq": next_seq,
-                        "by": "global_router_tool",
-                        "turn_id": "",
-                    }),
+                let transitioned = match tofu_channels_router::channels::outbox::transition_approve(
+                    &item,
+                    i64::try_from(now_ms).unwrap_or(0),
+                    i64::try_from(next_seq).unwrap_or(0),
+                    "global_router_tool",
+                    "",
                 ) {
-                    Ok(v) => v,
+                    Ok(Some(rec)) => Value::Object(rec),
+                    Ok(None) => item.clone(),
                     Err(err) => {
                         return ToolRun::Finished {
-                            output: json!({"ok": false, "error": err.code, "detail": err.message})
-                                .to_string(),
+                            output:
+                                json!({"ok": false, "error": err.code(), "detail": err.message})
+                                    .to_string(),
                             is_error: true,
                         };
                     }
                 };
-                let mut next_item = transitioned["record"].clone();
+                let mut next_item = transitioned;
                 next_item["updatedAtMs"] = json!(now_ms);
 
                 // Atomic `channels_approval` commit (same transaction as `outbox_approval.rs`).
@@ -390,34 +390,31 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
             let item_version = row.get("version").and_then(Value::as_u64);
             let item = &row["value"];
             let now_ms = now_unix_ms();
-            let transitioned = match tofu_channels_router::channels::outbox::dispatch(
-                "channels.outbox.transition_discard",
-                &json!({
-                    "record": item,
-                    "now_ms": now_ms,
-                    "by": "global_router_tool",
-                    "turn_id": "",
-                }),
+            let transitioned = match tofu_channels_router::channels::outbox::transition_discard(
+                item,
+                i64::try_from(now_ms).unwrap_or(0),
+                "global_router_tool",
+                "",
             ) {
                 Ok(v) => v,
                 Err(err) => {
                     return ToolRun::Finished {
-                        output: json!({"ok": false, "error": err.code, "detail": err.message})
+                        output: json!({"ok": false, "error": err.code(), "detail": err.message})
                             .to_string(),
                         is_error: true,
                     };
                 }
             };
-            if transitioned["changed"].as_bool() == Some(false) {
+            let Some(mut next_rec) = transitioned else {
                 let view = tofu_channels_router::channels::model::outbox_item_view(item, "")
                     .unwrap_or_else(|_| item.clone());
                 return ToolRun::Finished {
                     output: json!({"ok": true, "changed": false, "item": view}).to_string(),
                     is_error: false,
                 };
-            }
-            let mut next_item = transitioned["record"].clone();
-            next_item["updatedAtMs"] = json!(now_ms);
+            };
+            next_rec.insert("updatedAtMs".into(), json!(now_ms));
+            let next_item = Value::Object(next_rec);
             if let Err(err) = record_put(
                 cc.storage.client,
                 owner,

@@ -591,10 +591,22 @@ gate; a binary without a verified receipt is not publishable.
 
 - `scripts/release_build_verify.cjs` is the ONE implementation of the question
   and the only module both sides load (`verify`, `coverage`, `derive`). It reads
-  `-p <package> --bin <name>` out of the build plan's own argv, so the mapping
-  binary → package is the one the compiler was given, then walks that package's
-  first-parent history and takes one prose literal per file per commit (newest
-  first, up to three). Every chosen literal must appear in the bytes.
+  `-p <package> --bin <name>` out of the build plan's own argv AND resolves
+  `plan.multicallLinks` aliases (e.g. `tofu-engine` → `tofu-server`) to their
+  link source's package, so the mapping binary → package matches what the
+  compiler linked. It walks that package's history using `git show --first-parent`
+  (preventing merge-commit combined diffs `++` from bypassing comment filters)
+  and takes one prose literal per file per commit (newest first, up to three).
+  Every chosen literal must appear in the bytes.
+- `packages/tofu-xtask/src/ship/publish.rs` (`make ship`) enforces the same
+  invariant: release compiles export `CARGO_INCREMENTAL=0`, run
+  `scripts/release_build_verify.cjs verify` on the exact binary tuple before
+  calling `release_server.sh`, and write the measured `verified`,
+  `literalsChecked`, and `verificationScope` into `deploy_receipt.sh provenance`.
+- Comments (including trailing `//` comments after code), attributes, `#[cfg(test)]`
+  modules, and test-only files (`tests.rs`, `*_tests.rs`, `tests_*.rs`) are
+  skipped: `"executing as pid 3683"` and `"there is nothing to do"` occur only
+  in comments/tests, so deriving them would produce false refusals.
 - The scope is the binary's **own** package (`--scope closure` exists and is not
   the default). Measured on a real release build: `"Clear tripped circuit-breaker
   cooldowns on free or external intelligence supply entries"` is real code in

@@ -37,6 +37,165 @@ pub(super) fn create_ship_scratch(root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ByteBindingProof {
+    pub(super) verified: bool,
+    pub(super) literals_checked: u64,
+    pub(super) verification_scope: String,
+}
+
+pub(super) fn build_verify_plan_json(
+    server_bin: &Path,
+    server_sha: &str,
+    engine_bin: &Path,
+    engine_sha: &str,
+    sql_bin: &Path,
+    manager_bin: Option<&Path>,
+) -> Value {
+    let multicall_engine = !server_sha.is_empty() && server_sha == engine_sha;
+    let mut command_argv = vec![
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--offline",
+        "-p",
+        "tofu-server",
+        "--bin",
+        "tofu-server",
+    ];
+    if !multicall_engine {
+        command_argv.extend(["-p", "tofu-core-rs", "--bin", "tofu-engine"]);
+    }
+    command_argv.extend(["-p", "tofu-sql-authority", "--bin", "tofu-sql-authority"]);
+    if manager_bin.is_some() {
+        command_argv.extend(["-p", "tofu-manager", "--bin", "tofu-manager"]);
+    }
+    let mut artifacts = vec![
+        json!({"role": "server", "path": server_bin.to_string_lossy(), "kind": "file"}),
+        json!({"role": "engine", "path": engine_bin.to_string_lossy(), "kind": "file"}),
+        json!({"role": "sql-authority", "path": sql_bin.to_string_lossy(), "kind": "file"}),
+    ];
+    if let Some(mgr) = manager_bin {
+        artifacts.push(json!({"role": "manager", "path": mgr.to_string_lossy(), "kind": "file"}));
+    }
+    let multicall_links = if multicall_engine {
+        vec![json!({
+            "source": server_bin.to_string_lossy(),
+            "target": engine_bin.to_string_lossy(),
+        })]
+    } else {
+        Vec::new()
+    };
+    json!({
+        "schema": "tofu.build-plan/v1",
+        "profile": "release",
+        "locked": true,
+        "offline": true,
+        "commandArgv": command_argv,
+        "multicallLinks": multicall_links,
+        "artifacts": artifacts,
+    })
+}
+
+pub(super) fn verify_release_bytes(
+    root: &Path,
+    verify_script: &Path,
+    revision: &str,
+    verify_plan: &Value,
+    scratch: &Path,
+) -> Result<ByteBindingProof, String> {
+    if !verify_script.is_file() {
+        return Err(format!(
+            "byte-binding verifier missing at {}; refusing to publish unverified binaries",
+            verify_script.display()
+        ));
+    }
+    let plan_str = verify_plan.to_string();
+    let out = Command::new("node")
+        .arg(verify_script)
+        .args([
+            "verify",
+            "--project",
+            &root.to_string_lossy(),
+            "--plan-json",
+            &plan_str,
+            "--revision",
+            revision,
+        ])
+        .current_dir(root)
+        .env("TMPDIR", scratch)
+        .output()
+        .map_err(|e| format!("spawn {}: {e}", verify_script.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let parsed: Value = serde_json::from_str(&stdout).map_err(|e| {
+        format!(
+            "release_build_verify.cjs exited {:?} with non-JSON output ({e}):\n{}",
+            out.status.code(),
+            tail_lines(&format!("{stdout}\n{stderr}"), 20)
+        )
+    })?;
+    let verified = parsed.get("verified").and_then(Value::as_bool) == Some(true);
+    let workspace_present = parsed.get("workspacePresent").and_then(Value::as_bool) == Some(true);
+    let binaries = parsed
+        .get("binaries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let literals_checked: u64 = binaries
+        .iter()
+        .map(|b| {
+            b.get("literals")
+                .and_then(Value::as_array)
+                .map(|arr| arr.len() as u64)
+                .unwrap_or(0)
+        })
+        .sum();
+    let verification_scope = binaries
+        .first()
+        .and_then(|b| b.get("literalScope"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("own")
+        .to_owned();
+
+    if !out.status.success() || !verified {
+        let failure_summary = parsed
+            .get("failures")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| {
+                arr.iter()
+                    .map(|f| {
+                        let role = f.get("role").and_then(Value::as_str).unwrap_or("?");
+                        let reason = f.get("reason").and_then(Value::as_str).unwrap_or("unknown");
+                        let detail = f.get("detail").and_then(Value::as_str).unwrap_or("");
+                        format!("{role} ({reason}): {detail}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_else(|| tail_lines(&format!("{stdout}\n{stderr}"), 10));
+        return Err(format!(
+            "build-literals-unverified (exit {:?}): {failure_summary}",
+            out.status.code()
+        ));
+    }
+    if workspace_present && literals_checked == 0 {
+        return Err(
+            "build-literals-unverified: verifier checked 0 literals despite workspace sources being present"
+                .to_owned(),
+        );
+    }
+
+    Ok(ByteBindingProof {
+        verified: true,
+        literals_checked,
+        verification_scope,
+    })
+}
+
 pub(super) fn build_provenance_json(
     head_at_start: &str,
     head_at_finish: &str,
@@ -46,6 +205,7 @@ pub(super) fn build_provenance_json(
     sql_bin: &Path,
     manager_bin: Option<&Path>,
     frontend_info: &Value,
+    binding: &ByteBindingProof,
 ) -> Result<Value, String> {
     let mut artifacts = Vec::new();
     let mut add_file = |role: &str, path: &Path| -> Result<(), String> {
@@ -123,6 +283,9 @@ pub(super) fn build_provenance_json(
         "headAtStart": head_at_start,
         "headAtFinish": head_at_finish,
         "sourceMovedDuringBuild": head_at_start != head_at_finish,
+        "verified": binding.verified,
+        "literalsChecked": binding.literals_checked,
+        "verificationScope": binding.verification_scope,
         "reused": false,
         "artifacts": artifacts,
         "frontend": {
@@ -316,6 +479,7 @@ pub(super) fn build_and_activate_release(
         let rs_out = Command::new("cargo")
             .args(&cargo_args)
             .current_dir(root)
+            .env("CARGO_INCREMENTAL", "0")
             .env("TMPDIR", scratch)
             .output()
             .map_err(|e| format!("spawn cargo build: {e}"))?;
@@ -342,6 +506,7 @@ pub(super) fn build_and_activate_release(
             let rs_out = Command::new("cargo")
                 .args(&cargo_args)
                 .current_dir(root)
+                .env("CARGO_INCREMENTAL", "0")
                 .env("TMPDIR", scratch)
                 .output()
                 .map_err(|e| format!("spawn cargo build: {e}"))?;
@@ -429,6 +594,23 @@ pub(super) fn build_and_activate_release(
     };
 
     let expected_server_sha = sha256_file(&server_bin)?;
+    let engine_sha = sha256_file(&engine_bin)?;
+    let verify_script = root.join("scripts/release_build_verify.cjs");
+    let verify_plan = build_verify_plan_json(
+        &server_bin,
+        &expected_server_sha,
+        &engine_bin,
+        &engine_sha,
+        &sql_bin,
+        manager_bin.as_deref(),
+    );
+    if !json_output {
+        eprintln!(
+            "[ship] verifying byte binding against {}...",
+            &head_at_start[..head_at_start.len().min(12)]
+        );
+    }
+    let binding = verify_release_bytes(root, &verify_script, head_at_start, &verify_plan, scratch)?;
     let provenance_json = build_provenance_json(
         head_at_start,
         &head_at_finish,
@@ -438,6 +620,7 @@ pub(super) fn build_and_activate_release(
         &sql_bin,
         manager_bin.as_deref(),
         &frontend_info,
+        &binding,
     )?;
 
     // Publish release slot atomically via existing release_server.sh --no-restart.

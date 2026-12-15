@@ -237,6 +237,9 @@ function loadWorkspace(project) {
 }
 
 // The binary a plan artifact names, and the package that produces it.
+// Multicall hardlinks (e.g. `tofu-engine` -> `tofu-server`) have no separate
+// `-p ... --bin ...` pair in `commandArgv`; they inherit the package that built
+// their link source so their bytes are bound to the same `[[bin]]` crate.
 function binariesFromPlan(plan) {
   const argv = Array.isArray(plan && plan.commandArgv) ? plan.commandArgv : [];
   const byBinary = new Map();
@@ -252,6 +255,15 @@ function binariesFromPlan(plan) {
       const binary = String(argv[index + 1] || "");
       if (binary) byBinary.set(binary, packageName);
       index += 1;
+    }
+  }
+  const multicallLinks = Array.isArray(plan && plan.multicallLinks) ? plan.multicallLinks : [];
+  for (const entry of multicallLinks) {
+    if (!entry || typeof entry !== "object") continue;
+    const sourceBin = typeof entry.source === "string" && entry.source ? path.basename(entry.source) : "";
+    const targetBin = typeof entry.target === "string" && entry.target ? path.basename(entry.target) : "";
+    if (sourceBin && targetBin && !byBinary.has(targetBin) && byBinary.has(sourceBin)) {
+      byBinary.set(targetBin, byBinary.get(sourceBin));
     }
   }
   return byBinary;
@@ -275,9 +287,10 @@ const TEST_FILE = /(^|\/)tests?\//;
 function isCompiledSource(file) {
   if (!file.endsWith(".rs")) return false;
   if (TEST_FILE.test(file)) return false;
-  // `src/.../tests.rs` and `..._tests.rs` are `#[cfg(test)]`-only modules.
+  // `src/.../tests.rs`, `..._tests.rs`, and `tests_*.rs` are `#[cfg(test)]`-only modules.
   if (/(^|\/)tests?\.rs$/.test(file)) return false;
-  if (/_tests\.rs$/.test(file)) return false;
+  if (/_tests?\.rs$/.test(file)) return false;
+  if (/(^|\/)tests?_[^/]*\.rs$/.test(file)) return false;
   return true;
 }
 
@@ -293,13 +306,41 @@ function looksDistinctive(literal) {
   return true;
 }
 
-function literalsOnLine(line) {
+function literalsOnLine(codeLine) {
   const out = [];
-  const re = /"((?:[^"\\\n]|\\.)*)"/g;
-  let match;
-  while ((match = re.exec(line)) !== null) {
-    if (match[1].includes("\\")) continue;
-    if (looksDistinctive(match[1])) out.push(match[1]);
+  let inString = false;
+  let escape = false;
+  let hasEscape = false;
+  let current = "";
+  for (let i = 0; i < codeLine.length; i += 1) {
+    const ch = codeLine[i];
+    if (!inString) {
+      // Stop at an unquoted line comment so trailing `// "prose"` is ignored
+      // while preserving `//` inside string literals (e.g. URLs).
+      if (ch === "/" && codeLine[i + 1] === "/") break;
+      if (ch === '"') {
+        inString = true;
+        escape = false;
+        hasEscape = false;
+        current = "";
+      }
+      continue;
+    }
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      hasEscape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = false;
+      if (!hasEscape && looksDistinctive(current)) out.push(current);
+      continue;
+    }
+    current += ch;
   }
   return out;
 }
@@ -323,8 +364,12 @@ function deriveRoleLiterals(project, dirs, revision, target) {
   for (const rev of revisions) {
     if (literals.length >= target) break;
     scanned += 1;
+    // `--first-parent` forces a standard 1-parent unified diff (single `+`
+    // prefix against `rev^`) even on merge commits; without it `git show`
+    // emits combined diffs (`++`), whose extra `+` defeated the leading
+    // comment/attribute filter and extracted doc-comment prose as literals.
     const diff = git(project, [
-      "show", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", "--format=%H", rev, "--", ...dirs,
+      "show", "--first-parent", "--unified=0", "--no-color", "--no-ext-diff", "--no-renames", "--format=%H", rev, "--", ...dirs,
     ]);
     if (!diff) continue;
     const contentCache = new Map();
@@ -354,15 +399,16 @@ function deriveRoleLiterals(project, dirs, revision, target) {
       if (!line.startsWith("+") || !file || !isCompiledSource(file)) continue;
       if (fileUsed) continue;
       if (line.startsWith("+++")) continue;
+      const codeLine = line.slice(1);
       // A literal written in a comment is documentation, not object code. Doc
       // comments are the reason this filter exists: "executing as pid 3683" was
       // derived from `/// ... "executing as pid 3683" ...` and, correctly, is not
       // in any binary.
-      if (/^\s*(\/\/|\/\*|\*|#\[|#!\[)/.test(line.slice(1))) continue;
+      if (/^\s*(\/\/|\/\*|\*|#\[|#!\[)/.test(codeLine)) continue;
       const content = contentAt(rev, file);
       // `refs` naming a file the diff says was added: fine, there is no parent
       // version, so every literal on the line is new.
-      for (const literal of literalsOnLine(line)) {
+      for (const literal of literalsOnLine(codeLine)) {
         if (literals.some((chosen) => chosen.literal === literal)) continue;
         if (literals.some((chosen) => chosen.literal.includes(literal) || literal.includes(chosen.literal))) continue;
         if (content !== null && insideTestModule(content, literal)) continue;

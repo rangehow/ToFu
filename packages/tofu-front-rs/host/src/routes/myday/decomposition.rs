@@ -3,9 +3,8 @@
 use super::{cas_update_goal, evidence, get_goal_row, goal_is_linked, GoalError};
 use crate::auth::AuthContext;
 use crate::routes::devices::DesktopCommands;
-use crate::routes::execution::SharedTaskExecutionPort;
+use crate::routes::execution::{HeadlessTextRequest, HeadlessTextTarget, SharedTaskExecutionPort};
 use crate::routes::http_client::{resolve_secret_plaintext, ResolvedProviderTarget};
-use crate::routes::llm_live::auxiliary_chat_text;
 use crate::routes::{
     now_millis, now_seconds, require_owner_id, tenant_id_str, v4_json_response,
     v4_problem_with_code, v4_unauthorized, NativeRoutes, RouteStore,
@@ -163,7 +162,17 @@ async fn run(
         authorized_text_target(store, config, *owner, tenant, execution.is_some()).await?;
     let content = match selection {
         TextTarget::Regular(target, endpoint, outputs) => {
-            auxiliary_chat_text(&target, &endpoint, messages, outputs).await
+            execute_regular_text(
+                execution.as_ref(),
+                *owner,
+                tenant,
+                &target,
+                &endpoint,
+                messages,
+                outputs,
+                "myday_decompose",
+            )
+            .await
         }
         TextTarget::Codex(route) => {
             route
@@ -420,7 +429,55 @@ fn key_is_enabled(snapshot: &Value, key: &str, model: &str) -> Result<bool, Fail
 
 /// Authorized owner text target (standard provider or Codex OAuth fallback)
 /// shared with sibling routes such as `POST /api/v4/orchestrations/compose`.
-pub(crate) struct AuthorizedTextTarget(TextTarget);
+pub(crate) struct AuthorizedTextTarget {
+    owner: i64,
+    tenant: String,
+    target: TextTarget,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_regular_text(
+    execution: Option<&SharedTaskExecutionPort>,
+    owner: i64,
+    tenant: &str,
+    target: &ResolvedProviderTarget,
+    endpoint: &str,
+    messages: &[Value],
+    outputs: u64,
+    lineage: &str,
+) -> Result<String, StatusCode> {
+    let Some(port) = execution else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let protocol = if endpoint == "responses" {
+        "responses".to_owned()
+    } else {
+        target.protocol.clone()
+    };
+    let req = HeadlessTextRequest {
+        tenant_id: tenant.to_owned(),
+        lineage: lineage.to_owned(),
+        target: HeadlessTextTarget {
+            model_id: target.model_id.clone(),
+            wire_model: target.wire_model.clone(),
+            provider_id: target.provider_id.clone(),
+            base_url: target.base_url.clone(),
+            protocol,
+            api_key: target.api_key.clone(),
+            extra_headers: target.extra_headers.clone(),
+        },
+        system_prompt: None,
+        messages: messages.to_vec(),
+        temperature: Some(0.0),
+        max_output_tokens: Some(outputs.max(1)),
+        cancel: None,
+    };
+    match port.execute_headless_text(owner, req).await {
+        Ok(Some(resp)) => Ok(resp.text),
+        Ok(None) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        Err(err) => Err(err.status),
+    }
+}
 
 impl AuthorizedTextTarget {
     pub(crate) async fn complete(
@@ -428,9 +485,19 @@ impl AuthorizedTextTarget {
         routes: &NativeRoutes,
         messages: &[Value],
     ) -> Result<String, StatusCode> {
-        match self.0 {
+        match self.target {
             TextTarget::Regular(target, endpoint, outputs) => {
-                auxiliary_chat_text(&target, &endpoint, messages, outputs).await
+                execute_regular_text(
+                    routes.task_execution(),
+                    self.owner,
+                    &self.tenant,
+                    &target,
+                    &endpoint,
+                    messages,
+                    outputs,
+                    "orchestration_compose",
+                )
+                .await
             }
             TextTarget::Codex(route) => {
                 let config = routes.config_dir();
@@ -456,7 +523,7 @@ pub(crate) async fn resolve_authorized_text_target(
     tenant: &str,
 ) -> Result<AuthorizedTextTarget, StatusCode> {
     let config = routes.config_dir();
-    authorized_text_target(
+    let target = authorized_text_target(
         routes.route_store(),
         &config,
         owner,
@@ -464,10 +531,14 @@ pub(crate) async fn resolve_authorized_text_target(
         routes.task_execution().is_some(),
     )
     .await
-    .map(AuthorizedTextTarget)
     .map_err(|failure| match failure {
         Failure::Model(status) => status,
         Failure::Goal(GoalError::Storage(error)) => error.http_status(),
         Failure::Goal(_) | Failure::Stale => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    Ok(AuthorizedTextTarget {
+        owner,
+        tenant: tenant.to_owned(),
+        target,
     })
 }

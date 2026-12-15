@@ -430,6 +430,18 @@ impl ApiStoragePort for Wave8MockStore {
                 guard.insert((ns.to_owned(), key.to_owned()), (val, next_ver));
                 Ok(json!({ "key": key, "version": next_ver }))
             }
+            "record.delete" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
+                self.records
+                    .lock()
+                    .unwrap()
+                    .remove(&(ns.to_owned(), key.to_owned()));
+                Ok(json!({ "deleted": true }))
+            }
             "task_results.checkpoint" => {
                 let tid = payload["key"].as_str().expect("task key").to_owned();
                 let version = payload["expected_version"]
@@ -1434,7 +1446,8 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
     };
     set_myday_provider(mock_provider);
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
-        .with_data_dir(tmp.0.join("data"));
+        .with_data_dir(tmp.0.join("data"))
+        .with_task_execution(Arc::new(LoopbackHeadlessExecutionPort));
     let owner = make_principal(1, "myday-owner", &["admin"]);
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
@@ -2186,7 +2199,8 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
     let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
         .with_data_dir(tmp.0.join("data"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(&isolated_repo);
+        .with_project_root(&isolated_repo)
+        .with_task_execution(Arc::new(LoopbackHeadlessExecutionPort));
     let admin = make_principal(1, "k-paper", &["admin"]);
     let mut json_hdr = HeaderMap::new();
     json_hdr.insert(CONTENT_TYPE, "application/json".parse().unwrap());
@@ -3027,7 +3041,9 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
     let store = Wave8MockStore::new();
     store.set_mock_provider(&format!("http://{provider}"));
     let dir = new_temp_dir("paper-report-live-lookup");
-    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(dir.0.join("data"));
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(dir.0.join("data"))
+        .with_task_execution(Arc::new(LoopbackHeadlessExecutionPort));
     let owner = make_principal(1, "paper-owner", &["admin"]);
     let foreign = make_principal(2, "other-paper-owner", &["admin"]);
     let mut other_tenant = owner.clone();
@@ -3185,6 +3201,270 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
         json!({"task_id":task_id,"status":"done","paper_hash":hash})
     );
     assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Loopback-only test `TaskExecutionPort` exercising the unified
+/// `execute_headless_text` boundary inside `tofu-front-host` integration tests.
+struct LoopbackHeadlessExecutionPort;
+
+impl tofu_front_host::routes::execution::TaskExecutionPort for LoopbackHeadlessExecutionPort {
+    fn start_task(
+        &self,
+        _owner_user_id: i64,
+        _body: &Value,
+    ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+        Err(
+            tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported",
+                "Unsupported",
+                "test stub",
+            ),
+        )
+    }
+
+    fn abort_task(
+        &self,
+        _owner_user_id: i64,
+        _task_id: &str,
+    ) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+        Err(
+            tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported",
+                "Unsupported",
+                "test stub",
+            ),
+        )
+    }
+
+    fn execute_headless_text(
+        &self,
+        _owner_user_id: i64,
+        request: tofu_front_host::routes::execution::HeadlessTextRequest,
+    ) -> tofu_front_host::routes::execution::HeadlessTextFuture<'_> {
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let base = request.target.base_url.trim_end_matches('/');
+            let endpoint_path = if request.target.protocol == "responses" {
+                "/responses"
+            } else {
+                "/chat/completions"
+            };
+            let url = if base.ends_with(endpoint_path) {
+                base.to_owned()
+            } else {
+                format!("{base}{endpoint_path}")
+            };
+            let stripped = url.strip_prefix("http://").ok_or_else(|| {
+                tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "loopback_only",
+                    "Loopback test port",
+                    "Expected http:// loopback target",
+                )
+            })?;
+            let (host_port, req_path) = match stripped.find('/') {
+                Some(pos) => (&stripped[..pos], &stripped[pos..]),
+                None => (stripped, "/"),
+            };
+            let mut messages = Vec::new();
+            if let Some(sys) = request.system_prompt.as_deref() {
+                messages.push(json!({"role": "system", "content": sys}));
+            }
+            messages.extend(request.messages);
+            let wire_model = if request.target.wire_model.is_empty() {
+                request.target.model_id.clone()
+            } else {
+                request.target.wire_model.clone()
+            };
+            let body_json = if request.target.protocol == "responses" {
+                json!({
+                    "model": wire_model,
+                    "input": messages,
+                    "max_output_tokens": request.max_output_tokens.unwrap_or(4096),
+                })
+            } else {
+                json!({
+                    "model": wire_model,
+                    "messages": messages,
+                    "stream": false,
+                    "max_tokens": request.max_output_tokens.unwrap_or(4096),
+                })
+            };
+            let body_bytes = serde_json::to_vec(&body_json).unwrap();
+            let req_head = format!(
+                "POST {req_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let mut cancel = request.cancel;
+            if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Ok(None);
+            }
+            let mut stream = tokio::net::TcpStream::connect(host_port)
+                .await
+                .map_err(|e| {
+                    tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                        StatusCode::BAD_GATEWAY,
+                        "connect_failed",
+                        "Connect failed",
+                        e.to_string(),
+                    )
+                })?;
+            stream.write_all(req_head.as_bytes()).await.map_err(|e| {
+                tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "write_failed",
+                    "Write failed",
+                    e.to_string(),
+                )
+            })?;
+            stream.write_all(&body_bytes).await.map_err(|e| {
+                tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "write_failed",
+                    "Write failed",
+                    e.to_string(),
+                )
+            })?;
+            let mut raw = Vec::new();
+            let read_done = if let Some(rx) = cancel.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = rx.wait_for(|v| *v) => {
+                        drop(stream);
+                        return Ok(None);
+                    }
+                    res = stream.read_to_end(&mut raw) => res,
+                }
+            } else {
+                stream.read_to_end(&mut raw).await
+            };
+            read_done.map_err(|e| {
+                tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "read_failed",
+                    "Read failed",
+                    e.to_string(),
+                )
+            })?;
+            let raw_str = String::from_utf8_lossy(&raw);
+            let (head, resp_body) = raw_str.split_once("\r\n\r\n").unwrap_or(("", ""));
+            let status_code = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(502);
+            if !(200..300).contains(&status_code) {
+                return Err(
+                    tofu_front_host::routes::execution::TaskExecutionFailure::new(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_http",
+                        "Upstream HTTP",
+                        format!("Upstream HTTP {status_code}"),
+                    ),
+                );
+            }
+            let parsed: Value = serde_json::from_str(resp_body).unwrap_or_else(|_| json!({}));
+            let text = parsed["choices"][0]["message"]["content"]
+                .as_str()
+                .or_else(|| parsed["output_text"].as_str())
+                .or_else(|| parsed["output"][0]["content"][0]["text"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            Ok(Some(
+                tofu_front_host::routes::execution::HeadlessTextResponse {
+                    text,
+                    model: request.target.model_id,
+                    input_tokens: parsed["usage"]["prompt_tokens"].as_i64().unwrap_or(0),
+                    output_tokens: parsed["usage"]["completion_tokens"].as_i64().unwrap_or(0),
+                },
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn paper_pipeline_preserves_full_text_without_truncation_and_survives_restart() {
+    use http_body_util::BodyExt;
+
+    let exchange = Arc::new(ChatExchange::default());
+    exchange.release.notify_one();
+    let provider =
+        spawn_mock_external_http_server("Complete untruncated answer", Some(exchange.clone()))
+            .await;
+    let store = Wave8MockStore::new();
+    store.set_mock_provider(&format!("http://{provider}"));
+    let dir = new_temp_dir("paper-durable-untruncated");
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(dir.0.join("data"))
+        .with_task_execution(Arc::new(LoopbackHeadlessExecutionPort));
+    let owner = make_principal(1, "paper-owner", &["admin"]);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+    // Paper text > 15,000 chars with a tail sentinel past the old 12,000-char cutoff.
+    let sentinel = "TAIL_MARKER_PAST_12000_CHARS";
+    let long_text = format!("{}{sentinel}", "A".repeat(15_000));
+    let body = serde_json::to_vec(&json!({
+        "paper_hash": "0123456789abcdef0123456789abcdef",
+        "question": "What is at the end?",
+        "text": long_text,
+        "model": "mock-gpt",
+    }))
+    .unwrap();
+    let resp = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/paper/qa/start",
+            None,
+            &headers,
+            Bytes::from(body),
+            Some(&owner),
+            "paper-untruncated",
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let started: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let task_id = started["data"]["task_id"].as_str().unwrap().to_owned();
+
+    // Poll until finished using a brand-new NativeRoutes instance (simulating restart!).
+    let restarted = NativeRoutes::with_store(store.clone()).with_data_dir(dir.0.join("data"));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let poll = restarted
+            .handle(
+                &Method::GET,
+                "/api/v4/paper/qa/poll",
+                Some(&format!("task_id={task_id}")),
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&owner),
+                "paper-untruncated-poll",
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll.status(), StatusCode::OK);
+        let payload: Value =
+            serde_json::from_slice(&poll.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        if payload["data"]["status"] == "done" {
+            assert_eq!(payload["data"]["content"], "Complete untruncated answer");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
+    }
+
+    // Verify the model received the full text past 12,000 chars.
+    let sent = exchange.request.lock().unwrap().clone().unwrap();
+    let sent_str = sent["messages"].to_string();
+    assert!(
+        sent_str.contains(sentinel),
+        "paper QA prompt must not truncate past 12,000 chars"
+    );
 }
 
 #[path = "native_routes_wave8/paper_stop.rs"]

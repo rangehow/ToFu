@@ -64,6 +64,7 @@ impl SqlSession {
             try_scope!(self.evaluate_owned_credential(operation, payload, &auth));
         let timer_kind = try_scope!(self.evaluate_timer_kind(operation, payload));
         let paper_build_task = try_scope!(self.evaluate_paper_build_task(operation, payload));
+        let front_task_record = try_scope!(self.evaluate_front_task_record(operation, payload));
         let resource_kind = try_scope!(self.evaluate_resource_record_kind(operation, payload));
         let scheduler_kind = try_scope!(self.evaluate_scheduler_kind(operation, payload));
         try_scope!(self.validate_research_direction_and_workspace(operation, payload));
@@ -129,6 +130,8 @@ impl SqlSession {
             desktop.device_wait_kind
         } else if paper_build_task.is_some() {
             paper_build_task
+        } else if front_task_record.is_some() {
+            front_task_record
         } else if resource_kind.is_some() {
             resource_kind
         } else if desktop.desktop_policy || desktop.desktop_replacement || desktop.desktop_defaults
@@ -313,6 +316,7 @@ impl SqlSession {
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
                 && paper_build_task.is_none()
+                && front_task_record.is_none()
                 && !manual_record
                 && !draft_record
                 && !desktop_record
@@ -392,6 +396,7 @@ impl SqlSession {
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
                 && paper_build_task.is_none()
+                && front_task_record.is_none()
                 && !myday_record
                 && desktop_read != Some(true)
                 && !desktop_record

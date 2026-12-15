@@ -7,20 +7,19 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_seconds, percent_decode_segment, query_param, require_owner_id, tenant_id_str,
+    now_millis, now_seconds, percent_decode_segment, query_param, require_owner_id, tenant_id_str,
     v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found, v4_unauthorized,
     NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use tofu_storage_client::contract::PAPER_VLM_TASK_NAMESPACE;
 
-/// Compact in-memory metadata for a VLM PDF parse task. Extracted PDF text is
+/// Compact durable metadata for a VLM PDF parse task. Extracted PDF text is
 /// spilled to an owner-scoped file on disk (`text_path`) and loaded on demand
-/// during `GET` so process RAM never retains extracted PDF payloads.
+/// during `GET` so neither RAM nor storage records retain extracted PDF text.
 #[derive(Clone, Debug)]
 pub(crate) struct VlmParseTask {
     pub(crate) task_id: String,
@@ -43,6 +42,45 @@ impl VlmParseTask {
             "created_at": self.created_at,
         })
     }
+
+    fn to_record_value(&self) -> Value {
+        json!({
+            "task_id": self.task_id,
+            "owner_user_id": self.owner_user_id,
+            "filename": self.filename,
+            "status": self.status,
+            "pages": self.pages,
+            "created_at": self.created_at,
+        })
+    }
+
+    fn from_record_value(uploads_dir: &Path, owner_id: i64, value: &Value) -> Option<Self> {
+        let task_id = value.get("task_id")?.as_str()?.to_owned();
+        if value.get("owner_user_id").and_then(Value::as_i64) != Some(owner_id) {
+            return None;
+        }
+        let text_path = vlm_task_text_path(uploads_dir, owner_id, &task_id)?;
+        Some(Self {
+            task_id,
+            owner_user_id: owner_id,
+            filename: value
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            status: value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("done")
+                .to_owned(),
+            pages: value.get("pages").and_then(Value::as_u64).unwrap_or(0) as usize,
+            text_path,
+            created_at: value
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        })
+    }
 }
 
 fn is_valid_vlm_task_id(task_id: &str) -> bool {
@@ -51,6 +89,10 @@ fn is_valid_vlm_task_id(task_id: &str) -> bool {
         && task_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn vlm_task_key(owner_user_id: i64, task_id: &str) -> String {
+    format!("{owner_user_id}:{task_id}")
 }
 
 fn vlm_task_text_path(uploads_dir: &Path, owner_user_id: i64, task_id: &str) -> Option<PathBuf> {
@@ -66,14 +108,59 @@ fn vlm_task_text_path(uploads_dir: &Path, owner_user_id: i64, task_id: &str) -> 
     )
 }
 
-fn vlm_tasks_store() -> &'static Mutex<HashMap<String, VlmParseTask>> {
-    static TASKS: OnceLock<Mutex<HashMap<String, VlmParseTask>>> = OnceLock::new();
-    TASKS.get_or_init(|| Mutex::new(HashMap::new()))
+async fn load_vlm_task(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    task_id: &str,
+) -> Option<VlmParseTask> {
+    if !is_valid_vlm_task_id(task_id) {
+        return None;
+    }
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_VLM_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(vlm_task_key(owner_id, task_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let row = routes.query("record.get", payload).await.ok()?;
+    let value = row.get("value")?;
+    VlmParseTask::from_record_value(&routes.uploads_dir(), owner_id, value)
+}
+
+async fn list_vlm_tasks(routes: &NativeRoutes, owner_id: i64, filename: &str) -> Vec<VlmParseTask> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_VLM_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert("prefix".to_owned(), Value::String(format!("{owner_id}:")));
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("include_value".to_owned(), Value::Bool(true));
+    payload.insert("limit".to_owned(), Value::from(1000));
+    let Ok(resp) = routes.query("record.list", payload).await else {
+        return Vec::new();
+    };
+    let uploads_dir = routes.uploads_dir();
+    resp.as_array()
+        .or_else(|| resp.get("items").and_then(Value::as_array))
+        .or_else(|| resp.get("records").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let value = item.get("value").unwrap_or(item);
+            VlmParseTask::from_record_value(&uploads_dir, owner_id, value)
+        })
+        .filter(|task| task.filename == filename)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_and_register_vlm_task(
-    uploads_dir: PathBuf,
+    routes: &NativeRoutes,
     task_id: String,
     owner_user_id: i64,
     filename: String,
@@ -82,6 +169,7 @@ pub(crate) async fn persist_and_register_vlm_task(
     text: String,
     created_at: f64,
 ) -> std::io::Result<VlmParseTask> {
+    let uploads_dir = routes.uploads_dir();
     let text_path = vlm_task_text_path(&uploads_dir, owner_user_id, &task_id).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -108,11 +196,28 @@ pub(crate) async fn persist_and_register_vlm_task(
         filename,
         status,
         pages,
-        text_path,
+        text_path: text_path.clone(),
         created_at,
     };
-    let mut guard = vlm_tasks_store().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(task_id, task.clone());
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(PAPER_VLM_TASK_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(vlm_task_key(owner_user_id, &task_id)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_user_id));
+    payload.insert("value".to_owned(), task.to_record_value());
+    let cmd_id = format!("vlm-task-put:{owner_user_id}:{task_id}:{}", now_millis());
+    if let Err(err) = routes.command("record.put", payload, Some(cmd_id)).await {
+        let _ = tokio::fs::remove_file(&text_path).await;
+        return Err(std::io::Error::other(format!(
+            "Failed to persist durable VLM task metadata: {}",
+            err.message
+        )));
+    }
     Ok(task)
 }
 
@@ -243,14 +348,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let matching: Vec<VlmParseTask> = {
-            let guard = vlm_tasks_store().lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .values()
-                .filter(|t| t.owner_user_id == owner_id && t.filename == filename)
-                .cloned()
-                .collect()
-        };
+        let matching = list_vlm_tasks(routes, owner_id, &filename).await;
         let mut tasks = Vec::with_capacity(matching.len());
         for task in matching {
             if let Ok(text) = read_vlm_task_text(&task).await {
@@ -272,13 +370,7 @@ pub(crate) async fn handle(
                 let Some(owner_id) = require_owner_id(principal) else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                let found = {
-                    let guard = vlm_tasks_store().lock().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .get(&task_id)
-                        .filter(|t| t.owner_user_id == owner_id)
-                        .cloned()
-                };
+                let found = load_vlm_task(routes, owner_id, &task_id).await;
                 return match found {
                     Some(task) => match read_vlm_task_text(&task).await {
                         Ok(text) => Some(v4_conditional_read_response(
@@ -296,18 +388,20 @@ pub(crate) async fn handle(
                 let Some(owner_id) = require_owner_id(principal) else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                let removed = {
-                    let mut guard = vlm_tasks_store().lock().unwrap_or_else(|e| e.into_inner());
-                    if guard
-                        .get(&task_id)
-                        .is_some_and(|t| t.owner_user_id == owner_id)
-                    {
-                        guard.remove(&task_id)
-                    } else {
-                        None
-                    }
-                };
+                let removed = load_vlm_task(routes, owner_id, &task_id).await;
                 return if let Some(task) = removed {
+                    let mut del = Map::new();
+                    del.insert(
+                        "namespace".to_owned(),
+                        Value::String(PAPER_VLM_TASK_NAMESPACE.to_owned()),
+                    );
+                    del.insert(
+                        "key".to_owned(),
+                        Value::String(vlm_task_key(owner_id, &task_id)),
+                    );
+                    del.insert("user_id".to_owned(), Value::from(owner_id));
+                    let cmd_id = format!("vlm-task-del:{owner_id}:{task_id}:{}", now_millis());
+                    let _ = routes.command("record.delete", del, Some(cmd_id)).await;
                     let _ = tokio::fs::remove_file(&task.text_path).await;
                     Some(v4_json_response(
                         method,
@@ -335,23 +429,70 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    struct DummyStorage;
-    impl ApiStoragePort for DummyStorage {
+    struct InMemoryRecordStorage {
+        records: std::sync::Mutex<std::collections::BTreeMap<(String, String), Value>>,
+    }
+
+    impl InMemoryRecordStorage {
+        fn new() -> Self {
+            Self {
+                records: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            }
+        }
+    }
+
+    impl ApiStoragePort for InMemoryRecordStorage {
         fn query(
             &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
+            operation: &str,
+            payload: &Map<String, Value>,
         ) -> Result<Value, RouteStorageError> {
-            Ok(Value::Null)
+            let guard = self.records.lock().unwrap();
+            match operation {
+                "record.get" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+                    let key = payload["key"].as_str().unwrap_or_default().to_owned();
+                    Ok(guard
+                        .get(&(ns, key))
+                        .map(|v| json!({ "value": v, "version": 1 }))
+                        .unwrap_or(Value::Null))
+                }
+                "record.list" => {
+                    let ns = payload["namespace"].as_str().unwrap_or_default();
+                    let prefix = payload["prefix"].as_str().unwrap_or_default();
+                    let items: Vec<Value> = guard
+                        .iter()
+                        .filter(|((row_ns, row_key), _)| {
+                            row_ns == ns && row_key.starts_with(prefix)
+                        })
+                        .map(|((_, key), v)| json!({ "key": key, "value": v, "version": 1 }))
+                        .collect();
+                    Ok(json!({ "items": items }))
+                }
+                _ => Ok(Value::Null),
+            }
         }
 
         fn command(
             &self,
-            _operation: &str,
-            _payload: &Map<String, Value>,
+            operation: &str,
+            payload: &Map<String, Value>,
             _command_id: Option<&str>,
         ) -> Result<Value, RouteStorageError> {
-            Ok(Value::Null)
+            let mut guard = self.records.lock().unwrap();
+            let ns = payload["namespace"].as_str().unwrap_or_default().to_owned();
+            let key = payload["key"].as_str().unwrap_or_default().to_owned();
+            match operation {
+                "record.put" => {
+                    guard.insert((ns, key), payload["value"].clone());
+                    Ok(json!({ "version": 1 }))
+                }
+                "record.delete" => {
+                    guard.remove(&(ns, key));
+                    Ok(json!({ "deleted": true }))
+                }
+                _ => Ok(Value::Null),
+            }
         }
     }
 
@@ -381,7 +522,8 @@ mod tests {
     #[tokio::test]
     async fn vlm_parse_spills_pdf_text_to_disk_with_owner_isolation_and_zero_ram_retention() {
         let dir = tempfile::tempdir().unwrap();
-        let routes = NativeRoutes::with_store(Arc::new(DummyStorage)).with_uploads_dir(dir.path());
+        let store = Arc::new(InMemoryRecordStorage::new());
+        let routes = NativeRoutes::with_store(store.clone()).with_uploads_dir(dir.path());
         let owner1 = test_auth(101);
         let owner2 = test_auth(202);
 
@@ -436,14 +578,15 @@ mod tests {
         let task_id = post_json["task_id"].as_str().unwrap().to_owned();
         assert_eq!(post_json["pages"], json!(expected_pages));
 
-        // Verify 0 bytes of extracted PDF text are retained inside `vlm_tasks_store()` in RAM.
+        // Verify 0 bytes of extracted PDF text are retained in the durable record metadata.
         let disk_path = {
-            let guard = vlm_tasks_store().lock().unwrap_or_else(|e| e.into_inner());
-            let stored = guard.get(&task_id).expect("task registered");
-            let debug_repr = format!("{stored:?}");
+            let stored = load_vlm_task(&routes, 101, &task_id)
+                .await
+                .expect("task persisted in durable storage");
+            let record_json = serde_json::to_string(&stored.to_record_value()).unwrap();
             assert!(
-                !debug_repr.contains(unique_marker),
-                "vlm_tasks_store() must retain 0 bytes of extracted PDF text in RAM"
+                !record_json.contains(unique_marker),
+                "durable VLM record must retain 0 bytes of extracted PDF text"
             );
             assert!(
                 stored.text_path.starts_with(
@@ -461,6 +604,21 @@ mod tests {
             );
             stored.text_path.clone()
         };
+
+        // Simulate a process restart (fresh NativeRoutes backed by the same durable store).
+        let restarted_routes = NativeRoutes::with_store(store.clone()).with_uploads_dir(dir.path());
+        let restarted_get = handle(
+            &restarted_routes,
+            &Method::GET,
+            &format!("/api/v4/pdf/vlm-parse/{task_id}"),
+            None,
+            &HeaderMap::new(),
+            Some(&owner1),
+            "req-vlm-restarted",
+        )
+        .await
+        .unwrap();
+        assert_eq!(restarted_get.status(), StatusCode::OK);
 
         // Owner 1 GET /api/v4/pdf/vlm-parse/{task_id} returns byte-identical extracted text.
         let get_path = format!("/api/v4/pdf/vlm-parse/{task_id}");
@@ -582,11 +740,8 @@ mod tests {
             "DELETE must remove spilled text artifact"
         );
         assert!(
-            !vlm_tasks_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&task_id),
-            "DELETE must remove task entry from store"
+            load_vlm_task(&routes, 101, &task_id).await.is_none(),
+            "DELETE must remove durable task metadata from store"
         );
 
         let after_del = handle(

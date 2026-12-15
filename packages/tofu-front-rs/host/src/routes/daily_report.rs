@@ -35,28 +35,66 @@ use crate::BoxBody;
 use futures_util::future::join_all;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use tofu_storage_client::contract::DAILY_REPORT_JOB_NAMESPACE;
 
-fn daily_report_jobs() -> &'static Mutex<HashMap<(i64, String), Value>> {
-    static JOBS: OnceLock<Mutex<HashMap<(i64, String), Value>>> = OnceLock::new();
-    JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+fn daily_report_job_key(owner_id: i64, date_str: &str) -> String {
+    format!("{owner_id}:{date_str}")
 }
 
-fn get_daily_report_job(owner_id: i64, date_str: &str) -> Option<Value> {
-    daily_report_jobs()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&(owner_id, date_str.to_owned()))
-        .cloned()
+async fn get_daily_report_job(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    date_str: &str,
+) -> Option<Value> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(DAILY_REPORT_JOB_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(daily_report_job_key(owner_id, date_str)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let row = routes.query("record.get", payload).await.ok()?;
+    let val = row.get("value").cloned()?;
+    (!val.is_null()).then_some(val)
 }
 
-fn set_daily_report_job(owner_id: i64, date_str: &str, job: Value) {
-    daily_report_jobs()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert((owner_id, date_str.to_owned()), job);
+async fn set_daily_report_job(routes: &NativeRoutes, owner_id: i64, date_str: &str, job: Value) {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(DAILY_REPORT_JOB_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(daily_report_job_key(owner_id, date_str)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert("value".to_owned(), job);
+    let cmd_id = format!("daily-report-job:{owner_id}:{date_str}:{}", now_millis());
+    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
+}
+
+async fn clear_daily_report_job(routes: &NativeRoutes, owner_id: i64, date_str: &str) {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(DAILY_REPORT_JOB_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".to_owned(),
+        Value::String(daily_report_job_key(owner_id, date_str)),
+    );
+    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let cmd_id = format!(
+        "daily-report-job-clear:{owner_id}:{date_str}:{}",
+        now_millis()
+    );
+    let _ = routes.command("record.delete", payload, Some(cmd_id)).await;
 }
 
 fn save_daily_report_file(
@@ -708,7 +746,7 @@ async fn handle_status(
             request_id,
         ));
     };
-    if let Some(job) = get_daily_report_job(owner_id, date_str) {
+    if let Some(job) = get_daily_report_job(routes, owner_id, date_str).await {
         if job.get("status").and_then(Value::as_str) == Some("generating") {
             return Some(v4_conditional_read_response(
                 method, headers, &job, request_id,
@@ -2168,7 +2206,7 @@ async fn handle_generate_post(
             request_id,
         ));
     };
-    if let Some(job) = get_daily_report_job(owner_id, &target_date) {
+    if let Some(job) = get_daily_report_job(routes, owner_id, &target_date).await {
         if job.get("status").and_then(Value::as_str) == Some("generating") {
             return Some(v4_json_response(method, StatusCode::OK, &job, request_id));
         }
@@ -2187,22 +2225,15 @@ async fn handle_generate_post(
     }
     let progress = json!({"stage": "starting", "message": "正在启动…"});
     set_daily_report_job(
-        owner_id,
-        &target_date,
-        json!({"status": "generating", "progress": progress}),
-    );
-    let report = synthesize_daily_report(routes, owner_id, &target_date, y, m, d).await;
-    let _ = save_daily_report_file(
         routes,
         owner_id,
         &target_date,
-        Value::Object(report.clone()),
-    );
-    set_daily_report_job(
-        owner_id,
-        &target_date,
-        json!({"status": "done", "report": Value::Object(report)}),
-    );
+        json!({"status": "generating", "progress": progress, "updated_at_ms": now_millis()}),
+    )
+    .await;
+    let report = synthesize_daily_report(routes, owner_id, &target_date, y, m, d).await;
+    let _ = save_daily_report_file(routes, owner_id, &target_date, Value::Object(report));
+    clear_daily_report_job(routes, owner_id, &target_date).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,

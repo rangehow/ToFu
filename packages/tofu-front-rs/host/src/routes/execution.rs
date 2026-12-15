@@ -143,6 +143,48 @@ pub struct CodexTextRequest {
 pub type CodexTextFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, StatusCode>> + Send + 'a>>;
 
+/// Pre-verified provider route target for single-turn headless text execution.
+#[derive(Clone, Debug)]
+pub struct HeadlessTextTarget {
+    pub model_id: String,
+    pub wire_model: String,
+    pub provider_id: String,
+    pub base_url: String,
+    pub protocol: String,
+    pub api_key: String,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+/// Request for a unified single-turn headless text completion executed through
+/// [`TaskExecutionPort`] (replacing direct upstream HTTP bypasses in routes).
+pub struct HeadlessTextRequest {
+    pub tenant_id: String,
+    pub lineage: String,
+    pub target: HeadlessTextTarget,
+    pub system_prompt: Option<String>,
+    pub messages: Vec<Value>,
+    pub temperature: Option<f64>,
+    pub max_output_tokens: Option<u64>,
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// Result of a completed headless text execution.
+#[derive(Clone, Debug)]
+pub struct HeadlessTextResponse {
+    pub text: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+pub type HeadlessTextFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<HeadlessTextResponse>, TaskExecutionFailure>>
+            + Send
+            + 'a,
+    >,
+>;
+
 /// The result of checking a resident owner's durable job capability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DurableJobAvailability {
@@ -483,6 +525,25 @@ pub trait TaskExecutionPort: Send + Sync {
 
     fn send_codex_text(&self, _request: CodexTextRequest) -> CodexTextFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
+    /// Execute one owner-scoped headless text completion through the native
+    /// provider wire and shared network authority.
+    ///
+    /// Returns `Ok(None)` when cancelled cleanly via `request.cancel`.
+    fn execute_headless_text(
+        &self,
+        _owner_user_id: i64,
+        _request: HeadlessTextRequest,
+    ) -> HeadlessTextFuture<'_> {
+        Box::pin(async {
+            Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "headless_text_unavailable",
+                "Headless text execution unavailable",
+                "The native execution host is unavailable.",
+            ))
+        })
     }
 
     fn orchestration_worker_availability(

@@ -14,5 +14,6 @@ pub mod frontmatter;
 pub mod fs_util;
 pub mod project_memory;
 pub mod redact;
+pub mod search;
 pub mod storage;
 pub mod working_facts;

@@ -44,6 +44,7 @@ mod codex_oauth;
 mod execution_port;
 #[cfg(all(test, unix))]
 mod headless_test;
+mod headless_text;
 mod mcp_and_workers;
 mod paper_build;
 mod personal_timer;

@@ -130,7 +130,9 @@ async fn start(
 async fn paper_stop_arbitrates_with_native_report_completion() {
     let root = new_temp_dir("paper-report-stop");
     let store = Wave8MockStore::new();
-    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(root.0.join("data"));
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(root.0.join("data"))
+        .with_task_execution(Arc::new(LoopbackHeadlessExecutionPort));
     let owner = make_principal(1, "paper-stop-owner", &["admin"]);
     let foreign = make_principal(2, "paper-stop-foreign", &["admin"]);
     let mut other_tenant = owner.clone();
@@ -232,7 +234,9 @@ async fn paper_stop_arbitrates_with_native_report_completion() {
 async fn podcast_stop_requires_the_original_owner_tenant_and_task_kind() {
     let root = new_temp_dir("paper-podcast-stop-scope");
     let store = Wave8MockStore::new();
-    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(root.0.join("data"));
+    let routes = NativeRoutes::with_store(store.clone())
+        .with_data_dir(root.0.join("data"))
+        .with_task_execution(Arc::new(LoopbackHeadlessExecutionPort));
     let owner = make_principal(1, "podcast-key", &["admin"]);
     let foreign = make_principal(2, "foreign-podcast-key", &["admin"]);
     let mut other_tenant = owner.clone();

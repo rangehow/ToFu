@@ -1,11 +1,7 @@
 //! Native Rust handlers for agent utility endpoints
-//! (mirrors `packages/tofu-front-rs/host/src/routes` +
-//! `packages/tofu-memory/src/{tokenize,score,search,redact}.rs`):
+//! (delegating tokenization, BM25 ranking, secret redaction, and trust
+//! classification to the authoritative `tofu-memory` crate):
 //! - `POST` `/api/v4/agents/memory/search` (scope `agents:memory`)
-//!
-//! Dynamic fallthrough invariant:
-//! - Legacy unmigrated `.tofu/skills/` trees or nested YAML frontmatter fall
-//!   through cleanly to Python (same guard as `routes/memory.rs`).
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -15,183 +11,16 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use tofu_memory::contracts::{
+    lesson_trust_class, MEMORY_SEARCH_BODY_MAX_CHARS, MEMORY_SEARCH_TOP_K_DEFAULT,
+    MEMORY_SEARCH_TOP_K_MAX, MEMORY_SEARCH_TOP_K_MIN,
+};
+use tofu_memory::redact::redact_all_secrets;
 
-const BM25_K1: f64 = 1.5;
-const BM25_B: f64 = 0.75;
-const MEMORY_SEARCH_BODY_MAX_CHARS: usize = 2_000;
-const MEMORY_SEARCH_TOP_K_DEFAULT: usize = 30;
-const MEMORY_SEARCH_TOP_K_MAX: usize = 100;
+pub(crate) use tofu_memory::search::{bm25_rank, memory_tokenize};
 
-/// Tokenize text matching `packages/tofu-memory/src/tokenize.rs` (ASCII
-/// alphanumeric words >= 2 chars + CJK unigrams & bigrams).
-pub(crate) fn memory_tokenize(text: &str) -> Vec<String> {
-    let lowered = text.to_lowercase();
-    let mut tokens = Vec::new();
-    let mut ascii_word = String::new();
-    let mut cjk_run: Vec<char> = Vec::new();
-
-    let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
-        if buf.len() >= 2 {
-            out.push(std::mem::take(buf));
-        } else {
-            buf.clear();
-        }
-    };
-    let flush_cjk = |run: &mut Vec<char>, out: &mut Vec<String>| {
-        for &ch in run.iter() {
-            out.push(ch.to_string());
-        }
-        for pair in run.windows(2) {
-            let mut s = String::with_capacity(8);
-            s.push(pair[0]);
-            s.push(pair[1]);
-            out.push(s);
-        }
-        run.clear();
-    };
-
-    for ch in lowered.chars() {
-        let cp = ch as u32;
-        let is_cjk = (0x4E00..=0x9FFF).contains(&cp)
-            || (0x3400..=0x4DBF).contains(&cp)
-            || (0xF900..=0xFAFF).contains(&cp);
-        if is_cjk {
-            flush_ascii(&mut ascii_word, &mut tokens);
-            cjk_run.push(ch);
-        } else if ch.is_ascii_alphanumeric() || ch == '_' {
-            flush_cjk(&mut cjk_run, &mut tokens);
-            ascii_word.push(ch);
-        } else {
-            flush_ascii(&mut ascii_word, &mut tokens);
-            flush_cjk(&mut cjk_run, &mut tokens);
-        }
-    }
-    flush_ascii(&mut ascii_word, &mut tokens);
-    flush_cjk(&mut cjk_run, &mut tokens);
-    tokens
-}
-
-/// Okapi BM25 ranking over a list of documents, returning `(index, score)`
-/// sorted descending by score with stable index tie-breaking.
-pub(crate) fn bm25_rank(query_tokens: &[String], doc_texts: &[String]) -> Vec<(usize, f64)> {
-    let n = doc_texts.len();
-    if n == 0 || query_tokens.is_empty() {
-        return Vec::new();
-    }
-    let mut tokenized_docs: Vec<Vec<String>> = Vec::with_capacity(n);
-    let mut df: HashMap<String, usize> = HashMap::new();
-    let mut total_len: usize = 0;
-
-    for text in doc_texts {
-        let toks = memory_tokenize(text);
-        total_len += toks.len();
-        let unique: HashSet<&str> = toks.iter().map(String::as_str).collect();
-        for term in unique {
-            *df.entry(term.to_owned()).or_insert(0) += 1;
-        }
-        tokenized_docs.push(toks);
-    }
-    let avg_dl = if total_len > 0 {
-        total_len as f64 / n as f64
-    } else {
-        1.0
-    };
-
-    let mut seen_q: HashSet<&str> = HashSet::new();
-    let distinct_q: Vec<&str> = query_tokens
-        .iter()
-        .map(String::as_str)
-        .filter(|t| seen_q.insert(*t))
-        .collect();
-
-    let mut ranked: Vec<(usize, f64)> = Vec::with_capacity(n);
-    for (idx, toks) in tokenized_docs.iter().enumerate() {
-        let dl = toks.len() as f64;
-        let mut tf: HashMap<&str, usize> = HashMap::new();
-        for t in toks {
-            *tf.entry(t.as_str()).or_insert(0) += 1;
-        }
-        let mut score = 0.0f64;
-        for q in &distinct_q {
-            let Some(&f) = tf.get(q) else {
-                continue;
-            };
-            let doc_freq = *df.get(*q).unwrap_or(&0) as f64;
-            let idf = ((n as f64 - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-            let f_f = f as f64;
-            let denom = f_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg_dl));
-            score += idf * (f_f * (BM25_K1 + 1.0)) / denom;
-        }
-        ranked.push((idx, score));
-    }
-    ranked.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    ranked
-}
-
-/// Redact secret shapes (`Bearer ...`, `sk-...`, key=secret pairs) matching
-/// `packages/tofu-memory/src/redact.rs`.
 pub(crate) fn redact_memory_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        // Redact `Bearer <token>` (token >= 12 non-space chars).
-        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
-            let start = i + 7;
-            let mut end = start;
-            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
-                end += 1;
-            }
-            if end - start >= 12 {
-                out.push_str(&text[i..start]);
-                out.push_str("[REDACTED]");
-                i = end;
-                continue;
-            }
-        }
-        // Redact `sk-<16+ token chars>`
-        if bytes[i..].len() >= 19 && &bytes[i..i + 3] == b"sk-" {
-            let mut end = i + 3;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
-            {
-                end += 1;
-            }
-            if end - (i + 3) >= 16 {
-                out.push_str("[REDACTED]");
-                i = end;
-                continue;
-            }
-        }
-        if let Some(ch) = text[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-pub(crate) fn lesson_trust_class(mem: &Map<String, Value>) -> &'static str {
-    let source = mem
-        .get("source_class")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let verification = mem
-        .get("verification")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if source == "owner_stated" || verification == "owner_verified" {
-        "verified"
-    } else {
-        "inferred"
-    }
+    redact_all_secrets(text).into_owned()
 }
 
 pub(crate) fn memory_document_text(mem: &Map<String, Value>, include_body: bool) -> String {
@@ -301,6 +130,7 @@ pub async fn handle(
     if path == "/api/v4/agents/paper/report/poll" && matches!(method, &Method::GET | &Method::HEAD)
     {
         return crate::routes::paper::handle_paper_poll_idle(
+            routes,
             true,
             "task not found (may have expired)",
             method,
@@ -308,12 +138,14 @@ pub async fn handle(
             query,
             principal,
             request_id,
-        );
+        )
+        .await;
     }
     if path == "/api/v4/agents/paper/translate/poll"
         && matches!(method, &Method::GET | &Method::HEAD)
     {
         return crate::routes::paper::handle_paper_poll_idle(
+            routes,
             true,
             "task not found (expired?)",
             method,
@@ -321,7 +153,8 @@ pub async fn handle(
             query,
             principal,
             request_id,
-        );
+        )
+        .await;
     }
     if *method != Method::POST || path != "/api/v4/agents/memory/search" {
         return None;
@@ -343,21 +176,21 @@ pub async fn handle(
         ));
     }
     let raw_top_k: i64 = match parsed.get("top_k") {
-        None | Some(Value::Null) => MEMORY_SEARCH_TOP_K_DEFAULT as i64,
+        None | Some(Value::Null) => MEMORY_SEARCH_TOP_K_DEFAULT,
         Some(Value::Number(n)) => n
             .as_i64()
             .or_else(|| n.as_f64().map(|f| f as i64))
             .filter(|&v| v != 0)
-            .unwrap_or(MEMORY_SEARCH_TOP_K_DEFAULT as i64),
+            .unwrap_or(MEMORY_SEARCH_TOP_K_DEFAULT),
         Some(Value::String(s)) => s
             .trim()
             .parse::<i64>()
             .ok()
             .filter(|&v| v != 0)
-            .unwrap_or(MEMORY_SEARCH_TOP_K_DEFAULT as i64),
-        _ => MEMORY_SEARCH_TOP_K_DEFAULT as i64,
+            .unwrap_or(MEMORY_SEARCH_TOP_K_DEFAULT),
+        _ => MEMORY_SEARCH_TOP_K_DEFAULT,
     };
-    let top_k = raw_top_k.clamp(1, MEMORY_SEARCH_TOP_K_MAX as i64) as usize;
+    let top_k = raw_top_k.clamp(MEMORY_SEARCH_TOP_K_MIN, MEMORY_SEARCH_TOP_K_MAX) as usize;
 
     let query_tokens = memory_tokenize(&query);
     if query_tokens.is_empty() {

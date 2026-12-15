@@ -4,7 +4,8 @@ use super::*;
 
 // ── Wave 6 Paper Poll/Abort/Lookup, PDF Translate Status & SyncTeX/Layout ──
 
-pub(crate) fn handle_paper_poll_idle(
+pub(crate) async fn handle_paper_poll_idle(
+    routes: &NativeRoutes,
     require_task_id: bool,
     not_found_msg: &str,
     method: &Method,
@@ -24,10 +25,13 @@ pub(crate) fn handle_paper_poll_idle(
     }
     if !tid.is_empty() {
         if let Some(task) = crate::routes::paper_pipeline::get_paper_task(
+            routes,
             owner_id,
             &crate::routes::tenant_id_str(principal),
             &tid,
-        ) {
+        )
+        .await
+        {
             return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
         }
     }
@@ -35,6 +39,7 @@ pub(crate) fn handle_paper_poll_idle(
 }
 
 pub(super) async fn handle_paper_task_stop(
+    routes: &NativeRoutes,
     kind: crate::routes::paper_pipeline::CancellablePaperKind,
     task_id: &str,
     method: &Method,
@@ -61,7 +66,7 @@ pub(super) async fn handle_paper_task_stop(
         ),
     };
     Some(
-        match stop_paper_task(owner_id, &tenant, task_id, kind).await {
+        match stop_paper_task(routes, owner_id, &tenant, task_id, kind).await {
             PaperTaskStop::Confirmed => v4_json_response(
                 method,
                 StatusCode::OK,
@@ -87,7 +92,8 @@ pub(super) async fn handle_paper_task_stop(
     )
 }
 
-pub(super) fn handle_paper_abort_idle(
+pub(super) async fn handle_paper_abort_idle(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     principal: Option<&AuthContext>,
@@ -96,8 +102,9 @@ pub(super) fn handle_paper_abort_idle(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if let Some(seg) = path.rsplit('/').nth(1) {
-        if crate::routes::paper_pipeline::abort_paper_task(owner_id, seg) {
+    let tenant = crate::routes::tenant_id_str(principal);
+    if let Some(seg) = path.rsplit('/').next().filter(|s| !s.is_empty()) {
+        if crate::routes::paper_pipeline::abort_paper_task(routes, owner_id, &tenant, seg).await {
             return Some(v4_json_response(
                 method,
                 StatusCode::OK,
@@ -285,12 +292,15 @@ pub(super) async fn handle_report_lookup(
     }
     let tenant = crate::routes::tenant_id_str(principal);
     if let Some(task) = crate::routes::paper_pipeline::lookup_paper_report_task(
+        routes,
         owner_id,
         &tenant,
         &phash,
         &lang,
         include_cache,
-    ) {
+    )
+    .await
+    {
         return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
     }
     if include_cache {
@@ -397,13 +407,16 @@ pub(super) async fn handle_podcast_lookup(
         .map(str::to_owned)
         .unwrap_or_else(|| podcast_default_voice(routes));
     if let Some(task) = crate::routes::paper_pipeline::podcast::find_live(
+        routes,
         owner_id,
         &crate::routes::tenant_id_str(principal),
         &phash,
         mode,
         lang,
         &voice,
-    ) {
+    )
+    .await
+    {
         return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
     }
     let raw = match routes
@@ -501,7 +514,14 @@ pub(super) async fn handle_video_lookup(
             request_id,
         ));
     }
-    if let Some(task) = crate::routes::paper_pipeline::lookup_paper_task(owner_id, "video", &phash)
+    if let Some(task) = crate::routes::paper_pipeline::lookup_paper_task(
+        routes,
+        owner_id,
+        &crate::routes::tenant_id_str(principal),
+        "video",
+        &phash,
+    )
+    .await
     {
         return Some(v4_conditional_read_response(
             method, headers, &task, request_id,
@@ -566,8 +586,8 @@ pub(super) async fn handle_video_lookup(
     ))
 }
 
-pub(super) fn handle_recommend_abort(
-    _routes: &NativeRoutes,
+pub(super) async fn handle_recommend_abort(
+    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -590,7 +610,8 @@ pub(super) fn handle_recommend_abort(
     if tid.is_empty() {
         return Some(v4_bad_request(method, "task_id required", path, request_id));
     }
-    if crate::routes::paper_pipeline::abort_paper_task(owner_id, tid) {
+    let tenant = crate::routes::tenant_id_str(principal);
+    if crate::routes::paper_pipeline::abort_paper_task(routes, owner_id, &tenant, tid).await {
         return Some(v4_json_response(
             method,
             StatusCode::OK,

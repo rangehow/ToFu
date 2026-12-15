@@ -74,6 +74,13 @@ impl TaskExecutionPort for NativeExecution {
     ) -> tofu_front_host::routes::execution::CodexTextFuture<'_> {
         self.send_codex_text_impl(request)
     }
+    fn execute_headless_text(
+        &self,
+        owner_user_id: i64,
+        request: tofu_front_host::routes::execution::HeadlessTextRequest,
+    ) -> tofu_front_host::routes::execution::HeadlessTextFuture<'_> {
+        self.execute_headless_text_impl(owner_user_id, request)
+    }
     fn orchestration_worker_availability(
         &self,
         owner: i64,

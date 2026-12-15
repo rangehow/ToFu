@@ -1734,7 +1734,7 @@ pub(crate) async fn handle(
             random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()))
         );
         if let Err(err) = persist_and_register_vlm_task(
-            routes.uploads_dir(),
+            routes,
             task_id.clone(),
             owner_id,
             filename.clone(),

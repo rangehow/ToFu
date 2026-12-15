@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(
             call("read_files", json!({"path":"reference/note.txt"})),
             ToolRun::Finished {
-                output: "live reference\n".into(),
+                output: "   1\tlive reference\n[Showing lines 1-1 of 1]".into(),
                 is_error: false
             }
         );
@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(
             read,
             ToolRun::Finished {
-                output: "reviewed\n".into(),
+                output: "   1\treviewed\n[Showing lines 1-1 of 1]".into(),
                 is_error: false
             }
         );

@@ -43,9 +43,19 @@ pub struct ToolCallSpec {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum LineageKey {
     None,
-    FileFullRead { normalized_path: String },
-    DirectorySnapshot { normalized_path: String },
-    StatusPoll { target_id: String },
+    FileFullRead {
+        normalized_path: String,
+    },
+    DirectorySnapshot {
+        normalized_path: String,
+    },
+    StatusPoll {
+        target_id: String,
+    },
+    /// Ephemeral per-turn system context (`<system_turn_context>`) injected on
+    /// `Role::User { is_meta: true }`; automatically tombstoned and omitted on
+    /// subsequent turns so turn context never snowballs in L0/L1.
+    TurnContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +81,8 @@ pub struct SpanRecord {
     pub frame_id: FrameId,
     pub turn_group_id: TurnGroupId,
     pub role: SpanRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_meta: bool,
     pub reasoning_blocks: Vec<ReasoningBlock>,
     pub content_text: String,
     /// Optional byte length of the original `content_text`, populated when
@@ -464,6 +476,7 @@ mod compaction_slice_tests {
             frame_id: FrameId(0),
             turn_group_id: TurnGroupId(group),
             role,
+            is_meta: false,
             reasoning_blocks: Vec::new(),
             content_text: text.to_owned(),
             content_bytes: None,

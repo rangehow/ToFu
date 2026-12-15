@@ -43,7 +43,8 @@ const OFFLOAD_TAIL_CHARS: usize = 800;
 /// L1 preview char cap when projecting older tool results during compaction planning.
 const L1_OLD_TOOL_PREVIEW_CHARS: usize = 1_200;
 
-/// Port for durably offloading oversized tool results to owner-scoped artifacts.
+/// Port for durably offloading oversized tool results to owner-scoped artifacts
+/// or local session scratch files directly readable via `read_file`.
 pub trait ArtifactOffloadPort: Send + Sync {
     fn offload_tool_result(
         &self,
@@ -51,6 +52,102 @@ pub trait ArtifactOffloadPort: Send + Sync {
         tool_name: &str,
         content: &str,
     ) -> Result<String, String>;
+
+    /// Optional local session scratch file path containing the verbatim offloaded
+    /// output, directly inspectable with hot `read_file(path, start_line, end_line)`.
+    fn offload_to_scratch_file(
+        &self,
+        _tool_call_id: &str,
+        _tool_name: &str,
+        _content: &str,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// Pure-local scratch-file [`ArtifactOffloadPort`] for standalone/headless runs
+/// and local L1 offloading: writes oversized tool output to a file inside the
+/// session scratch directory so the model inspects any range with hot `read_file`.
+pub struct ScratchArtifactOffloader {
+    scratch_dir: std::path::PathBuf,
+}
+
+impl ScratchArtifactOffloader {
+    pub fn new(scratch_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            scratch_dir: scratch_dir.into(),
+        }
+    }
+
+    pub fn scratch_dir(&self) -> &std::path::Path {
+        &self.scratch_dir
+    }
+
+    pub fn write_scratch_file(
+        scratch_dir: &std::path::Path,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(scratch_dir)
+            .map_err(|e| format!("failed to create scratch dir: {e}"))?;
+        let safe_tool: String = tool_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(32)
+            .collect();
+        let safe_id: String = tool_call_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        let filename = format!(
+            "tool_{}_{}.txt",
+            if safe_tool.is_empty() {
+                "out"
+            } else {
+                &safe_tool
+            },
+            if safe_id.is_empty() { "0" } else { &safe_id }
+        );
+        let path = scratch_dir.join(filename);
+        std::fs::write(&path, content.as_bytes())
+            .map_err(|e| format!("failed to write scratch offload file: {e}"))?;
+        Ok(path)
+    }
+}
+
+impl ArtifactOffloadPort for ScratchArtifactOffloader {
+    fn offload_tool_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Result<String, String> {
+        Self::write_scratch_file(&self.scratch_dir, tool_call_id, tool_name, content)
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn offload_to_scratch_file(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> Option<std::path::PathBuf> {
+        Self::write_scratch_file(&self.scratch_dir, tool_call_id, tool_name, content).ok()
+    }
 }
 
 /// Metadata emitted when an oversized tool output was offloaded to an artifact.
@@ -77,6 +174,12 @@ pub struct ContextBudgetConfig {
     /// `ProjectCoordinatorL1`) so the 180K history cap guard stays active even
     /// on 1M-window models.
     pub is_dispatch_coordinator: bool,
+    /// Optional resolved model ID for pricing-tier cliff lookup
+    /// (`first_pricing_increase_boundary`). Flat-priced 1M models receive their
+    /// full physical window.
+    pub model_id: Option<String>,
+    /// Optional resolved provider ID for provider-scoped pricing overrides.
+    pub provider_id: Option<String>,
 }
 
 impl ContextBudgetConfig {
@@ -93,14 +196,24 @@ impl ContextBudgetConfig {
             max_inline_tool_chars: DEFAULT_MAX_INLINE_TOOL_CHARS,
             checklist: None,
             is_dispatch_coordinator: false,
+            model_id: None,
+            provider_id: None,
         }
     }
 
+    pub fn with_model(mut self, model_id: impl Into<String>, provider_id: Option<String>) -> Self {
+        self.model_id = Some(model_id.into());
+        self.provider_id = provider_id;
+        self
+    }
+
     pub fn admission_budget(&self) -> AdmissionBudget {
-        AdmissionBudget::resolve_with_cost_guards(
+        AdmissionBudget::resolve_for_model(
             self.context_window,
             self.max_output_tokens,
             self.is_dispatch_coordinator,
+            self.model_id.as_deref(),
+            self.provider_id.as_deref(),
         )
     }
 }
@@ -466,8 +579,10 @@ pub fn estimate_tool_schemas_tokens(tools: Option<&[Value]>) -> u64 {
         .sum()
 }
 
-/// Offload oversized tool output through `offloader`, returning a compact
-/// head+tail preview referencing the durable `artifact_id`.
+/// Offload oversized tool output through `offloader`, preferring a local
+/// session scratch file inspected with the hot `read_file` tool (eliminating
+/// dead `read_artifact` pointers) and falling back to durable artifact id only
+/// when no scratch path is available.
 pub fn maybe_offload_large_tool_result(
     offloader: Option<&dyn ArtifactOffloadPort>,
     tool_call_id: &str,
@@ -480,20 +595,32 @@ pub fn maybe_offload_large_tool_result(
     if char_count <= limit {
         return None;
     }
-    let artifact_id = offloader?
-        .offload_tool_result(tool_call_id, tool_name, content)
-        .ok()?;
+    let offloader = offloader?;
+    let scratch_path = offloader.offload_to_scratch_file(tool_call_id, tool_name, content);
+    let artifact_id = match offloader.offload_tool_result(tool_call_id, tool_name, content) {
+        Ok(id) => id,
+        Err(_) => scratch_path.as_ref()?.to_string_lossy().into_owned(),
+    };
     let head: String = content.chars().take(OFFLOAD_HEAD_CHARS).collect();
     let tail: String = content
         .chars()
         .skip(char_count.saturating_sub(OFFLOAD_TAIL_CHARS))
         .collect();
     let omitted = char_count.saturating_sub(OFFLOAD_HEAD_CHARS + OFFLOAD_TAIL_CHARS);
-    let preview = format!(
-        "{head}\n\n[... {omitted} characters offloaded to durable artifact {artifact_id:?} \
-         (total {char_count} chars). Call `read_artifact` with {{\"artifact_id\": \"{artifact_id}\"}} \
-         to inspect the full output. ...]\n\n{tail}"
-    );
+    let total_lines = content.lines().count().max(1);
+    let preview = if let Some(path) = scratch_path {
+        let path_str = path.to_string_lossy();
+        format!(
+            "{head}\n\n[... {omitted} chars omitted ({char_count} chars / {total_lines} lines total). \
+             Full output saved to {path_str}. Call `read_file` with {{\"path\": \"{path_str}\", \"start_line\": 1, \"end_line\": 200}} to inspect specific ranges. ...]\n\n{tail}"
+        )
+    } else {
+        format!(
+            "{head}\n\n[... {omitted} characters offloaded to durable artifact {artifact_id:?} \
+             (total {char_count} chars / {total_lines} lines). Use `read_artifact` with {{\"artifact_id\": \"{artifact_id}\"}} \
+             to inspect the full output. ...]\n\n{tail}"
+        )
+    };
     let compacted_chars = preview.chars().count();
     let compacted_tokens = estimate_text_tokens(&preview);
     Some(ToolOffloadNotice {

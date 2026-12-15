@@ -32,6 +32,7 @@ fn span(seq: SeqNo, group: u64, role: SpanRole, content: &str, raw: u32, l1: u32
         frame_id: FrameId(0),
         turn_group_id: TurnGroupId(group),
         role,
+        is_meta: false,
         reasoning_blocks: Vec::new(),
         content_text: content.to_owned(),
         content_bytes: None,

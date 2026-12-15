@@ -90,7 +90,7 @@ mod adapters;
 mod bootstrap_turn;
 pub(crate) mod coordinator_binding;
 mod execute_job;
-mod resource_context;
+pub(crate) mod resource_context;
 mod restart_forensics;
 mod self_image;
 mod signals_and_leases;

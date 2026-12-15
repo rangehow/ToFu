@@ -3565,7 +3565,11 @@ fn review_loops_end_to_end_init_rework_pass_impasse_and_poll_discovery() {
     // 3. Mixing review-loop-* ID with assignment ID is rejected cleanly.
     let (mix_err, mix_out) = call_tool(&coord_port, "poll", json!({"ids": [loop_id, author_aid]}));
     assert!(mix_err);
-    assert_eq!(mix_out["error"], json!("mixed_poll_ids"));
+    let mix_msg = mix_out["raw"].as_str().unwrap_or("");
+    assert!(
+        mix_msg.contains("mixed_poll_ids"),
+        "expected mixed_poll_ids semantic error, got {mix_out}"
+    );
 
     // 4. Author commits initial work and settles; polling the loop advances to round 1 reviewing!
     fs::write(

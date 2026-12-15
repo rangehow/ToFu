@@ -43,7 +43,7 @@ fn list_records(
     }
 }
 
-pub(super) fn build_system_context_with_authority(
+pub fn build_system_context_with_authority(
     client: &StorageV2Client,
     data_root: &Path,
     owner_user_id: u64,
@@ -257,11 +257,13 @@ pub(super) fn build_system_context_with_authority(
         ));
     }
 
-    // 3. Active paired devices / nodes
+    // 3. Registered paired devices / nodes (omit live online/active state
+    //    flapping so Layer-1 KV prefix stays immutable; `resource_brief` reports
+    //    live online status and GPU/storage tiers on demand).
     let mut paired_names = Vec::new();
     for row in node_rows {
         let node = &row["value"];
-        if node["owner"].as_u64() != Some(owner_user_id) || node["state"] != "active" {
+        if node["owner"].as_u64() != Some(owner_user_id) {
             continue;
         }
         let name = node["name"]
@@ -271,9 +273,10 @@ pub(super) fn build_system_context_with_authority(
         let id = node["nodeId"].as_str().unwrap_or("");
         paired_names.push(format!("{name} ({id})"));
     }
+    paired_names.sort();
     if !paired_names.is_empty() {
         lines.push(format!(
-            "- [nodes] Paired devices: {} (inspect live GPU/storage/network/GUI tiers with `resource_brief` or `resource_query`).",
+            "- [nodes] Registered devices: {} (call `resource_brief` or `resource_query` for live online status and GPU/storage/GUI tiers).",
             paired_names.join(", ")
         ));
     }

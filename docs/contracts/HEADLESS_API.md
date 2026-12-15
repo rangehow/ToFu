@@ -824,10 +824,27 @@ output, cache reads and cache writes. An unavailable selection enters the
 normal request or task error path.
 
 Blocking success carries `task_id`, `status`, `content`, `output`, `model`,
-`provider_id`, `finish_reason`, and `usage`. Use `none`, `summary` or `full`
-for `trajectory`. When requested, the blocking response includes a
-`trajectory` object with `mode` and `steps`. Provider credentials come from
-the configured owner catalog.
+`provider_id`, `finish_reason`, and `usage`. Use `none`, `summary`, `full`, or
+`atif` for `trajectory`. When requested, the blocking response includes a
+`trajectory` object (`ATIF-v1.2` for `"atif"`, or `mode` + `steps` for
+`"summary"` / `"full"`). Provider credentials come from the configured owner
+catalog.
+
+**Unified built-in agent loop (`AgentRunner` + `workspace` / `profile`).**
+When a `POST /api/v4/agent/run` or `POST /api/v4/chat/completions` request
+supplies a local `workspace` directory (or selects a built-in coding
+`profile`: `"minimal"`, `"coding"`, or `"full"`) without external `custom__`
+client tools, the server routes execution directly through the single
+authoritative `tofu-core-rs::engine::agent_runner::AgentRunner`
+(`TaskExecutionPort::run_headless_agent`) instead of degrading to a single bare
+HTTP completion with a synthetic 1-step trajectory. Built-in tools execute in
+real multi-round loops inside `workspace` with session-scoped
+`read_before_edit`, scratch-file output offloading, and real multi-step
+`trajectory: "atif"` (`ATIF-v1.2`) export. Missing or non-directory
+`workspace` paths fail closed with HTTP `400` (`invalid_workspace`). Responses
+also include Turn-1 cleanliness telemetry (`wire_tools`,
+`system_prompt_bytes`, `tool_schema_bytes`). Requests with `custom__` client
+tools continue using `ClientOnlyToolPort` and `POST /api/v4/tasks/{id}/tool_result`.
 
 Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202
 with `task_id`, `status` and `location`. The response also sets `Location`
@@ -1251,8 +1268,50 @@ For full access to ToFu-native features (conversations & conv-supervision 5 prim
 
 | Surface | Path | Notes |
 |---------|------|-------|
-| Native Rust CLI (`tofu`) | `packages/tofu-cli/` | Single static binary providing `tofu conv`, `tofu mcp-serve`, `tofu keys`, `tofu webhooks`, `tofu plugin`, `tofu project-memory`, `tofu ctl`. |
+| Native Rust CLI (`tofu`) | `packages/tofu-cli/` | Single static binary providing standalone headless `tofu run` / `tofu chat` (zero daemon, zero DB, or `--server URL`), plus `tofu conv`, `tofu mcp-serve`, `tofu keys`, `tofu webhooks`, `tofu plugin`, `tofu project-memory`, `tofu ctl`. |
 | TypeScript SDK (`@rangehow/tofu-sdk`) | `clients/typescript/` | Zero-runtime-dependency ESM SDK covering `conversations` (incl. 5 supervision primitives), `knowledge`, `research`, `office`, `skills`, `mcp`, `modelRouting`, `tasks`, `agents`, `keys`, `webhooks`, `projectDispatch`. Works in Node 18+, browsers, Deno, Bun, and edge runtimes. |
+
+#### Standalone Single-Binary Headless Agent (`tofu run` & `tofu chat`)
+
+`tofu run` and `tofu chat` (also exposed on `tofu-engine run` / `chat`) execute
+`AgentRunner` (`packages/tofu-core-rs/src/engine/agent_runner.rs`) directly in
+process with **zero daemon and zero database**, or delegate to a live ToFu
+server when `--server URL` is passed:
+
+* **`tofu run`** (non-interactive headless / CI / benchmark runner):
+  ```bash
+  tofu run \
+    -p "Fix failing test in src/lib.rs" \
+    --cwd . \
+    --model claude-sonnet-4-6 \
+    --provider-url https://api.anthropic.com/v1 \
+    --api-key-env ANTHROPIC_API_KEY \
+    --profile minimal \
+    --mode json \
+    --session .tofu-session.jsonl \
+    --export-atif trajectory.atif.json
+  ```
+  * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
+  * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
+    core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
+    `1,689 B` wire tools + `659 B` system prompt = `2,348 B` / `~587 tokens`
+    cold Turn-1 overhead); `coding` adds `glob` and `grep_search` (6 tools,
+    `3,225 B` / `~806 tokens`); `full` mounts the full workspace tool surface.
+  * `--mode text|json`: `json` streams real-time NDJSON structured events
+    (`session_start`, `turn_start`, `tool_start`, `tool_end`, `delta`,
+    `thinking_delta`, `usage`, `turn_end`, `done`, `error`).
+  * `--session FILE.jsonl`: append-only JSONL tree session store
+    (`packages/tofu-core-rs/src/engine/jsonl_session.rs`) supporting branching
+    and `--resume <entry-id>`.
+  * `--export-atif FILE.json`: writes an `ATIF-v1.2` trajectory ready for
+    Harbor / Terminal-Bench 4.1 evaluation harnesses.
+* **`tofu chat`** (minimal streaming terminal coding REPL):
+  ```bash
+  tofu chat --cwd . --model claude-sonnet-4-6 --profile minimal [--approve] [--resume ID]
+  ```
+  * Interactive commands: `/model`, `/profile`, `/session`, `/clear`, `/tree`,
+    `/compact`, `/help`, `/exit`; `--approve` prompts interactively before
+    mutating file writes or shell commands.
 
 > Note: the legacy Python SDK and in-process `import tofu` façade were retired with the Rust cutover (`docs/RUST_REWRITE_EVIDENCE.md`). External callers integrate via `/api/v4/*`, `/v1/*`, `/mcp`, `@rangehow/tofu-sdk`, or the `tofu` CLI.
 

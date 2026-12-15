@@ -1598,7 +1598,10 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
     assert_eq!(outcome.kind, TerminalKind::Done);
     assert_eq!(outcome.tools.len(), 2);
     assert!(!outcome.tools[0].is_error);
-    assert_eq!(outcome.tools[0].result, "hello world");
+    assert_eq!(
+        outcome.tools[0].result,
+        "   1\thello world\n[Showing lines 1-1 of 1]"
+    );
     assert!(outcome.tools[1].is_error);
     assert!(outcome.tools[1].result.contains("content"));
     assert!(!ws.join("should_not_exist.txt").exists());

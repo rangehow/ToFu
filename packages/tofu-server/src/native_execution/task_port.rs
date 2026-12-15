@@ -202,6 +202,13 @@ impl TaskExecutionPort for NativeExecution {
     ) -> Result<(), TaskExecutionFailure> {
         self.start_headless_client_task_impl(owner, request)
     }
+    fn run_headless_agent(
+        &self,
+        owner: i64,
+        request: &tofu_front_host::routes::execution::HeadlessAgentRunRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        self.run_headless_agent_impl(owner, request)
+    }
     fn answer_client_tool(
         &self,
         owner: i64,

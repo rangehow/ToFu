@@ -46,19 +46,17 @@ pub fn specification() -> Value {
         "type": "function",
         "function": {
             "name": NAME,
-            "description": "Inspect live available resources across all 6 domains: intelligence supply waterfall (OpenCode free models, :free API tiers, local GPU models, subscriptions, companion API credits, paid BYO, plus active circuit-breaker cooldowns), compute/GPUs (Google Colab & paired nodes), mounted cloud storage (Google Drive, S3/R2/OSS, WebDAV, NAS), network exits/proxies, controllable computers/browsers, active Resource Charter grants, and actionable free-resource opportunities. Optionally pass `work_class` to get a deterministic placement recommendation with automatic failover chain.",
+            "description": "Inspect live owner resources across intelligence supply (free models, subscriptions, credits, local GPU, cooldowns), compute/Colab, storage, network exits, desktops/browsers, and charter grants.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "domain": {
                         "type": "string",
-                        "enum": ["all", "supply", "compute", "storage", "network", "interaction", "opportunities"],
-                        "description": "Resource domain focus. Defaults to 'all'."
+                        "enum": ["all", "supply", "compute", "storage", "network", "interaction", "opportunities"]
                     },
                     "work_class": {
                         "type": "string",
-                        "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"],
-                        "description": "Optional intent class to compute a deterministic recommended supply and failover chain."
+                        "enum": ["bulk_free", "standard_coding", "deep_reasoning", "independent_review", "local_private"]
                     }
                 },
                 "additionalProperties": false

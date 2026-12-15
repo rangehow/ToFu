@@ -182,10 +182,11 @@ fn is_dispatch_coordinator_role(session_role: Option<&str>) -> bool {
 }
 
 impl LedgerStorageConfig {
-    /// Compute the effective history budget (subtracting fixed overhead such
-    /// as system prompt and tool schemas plus output reservation and 2% safety
-    /// margin, guarded by the 272K pricing-tier cliff and 180K dispatch-only
-    /// coordinator ceiling) and select the matching shipped preset.
+    /// Compute the effective history budget without falsely locking flat-rate
+    /// 1M models to 272K. Call [`Self::select_for_model`] whenever the active
+    /// model/provider identity is known so real tiered pricing cliffs (e.g.
+    /// GPT-6.x 272K, Muse 200K) are honored precisely while flat 1M models
+    /// retain their full 1M window.
     pub fn select(
         context_window: Option<u64>,
         max_output_tokens: u64,
@@ -195,6 +196,66 @@ impl LedgerStorageConfig {
         frame_id: u64,
         is_autopilot: bool,
         has_tools: bool,
+    ) -> Self {
+        Self::select_with_pricing_cliff(
+            context_window,
+            max_output_tokens,
+            fixed_overhead_tokens,
+            explicit_policy,
+            session_role,
+            frame_id,
+            is_autopilot,
+            has_tools,
+            None,
+        )
+    }
+
+    /// Compute the effective history budget for a concrete `(model_id, provider_id)`
+    /// by resolving `first_pricing_increase_boundary` from the authoritative
+    /// pricing table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_for_model(
+        context_window: Option<u64>,
+        max_output_tokens: u64,
+        fixed_overhead_tokens: u64,
+        explicit_policy: Option<&str>,
+        session_role: Option<&str>,
+        frame_id: u64,
+        is_autopilot: bool,
+        has_tools: bool,
+        model_id: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Self {
+        let cliff = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .and_then(|m| {
+                tofu_core_utils::pricing::first_pricing_increase_boundary(m, provider_id)
+            });
+        Self::select_with_pricing_cliff(
+            context_window,
+            max_output_tokens,
+            fixed_overhead_tokens,
+            explicit_policy,
+            session_role,
+            frame_id,
+            is_autopilot,
+            has_tools,
+            cliff,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_with_pricing_cliff(
+        context_window: Option<u64>,
+        max_output_tokens: u64,
+        fixed_overhead_tokens: u64,
+        explicit_policy: Option<&str>,
+        session_role: Option<&str>,
+        frame_id: u64,
+        is_autopilot: bool,
+        has_tools: bool,
+        pricing_cliff_tokens: Option<u64>,
     ) -> Self {
         let policy = select_ledger_policy(
             explicit_policy,
@@ -217,13 +278,9 @@ impl LedgerStorageConfig {
                 policy,
             };
         };
-        // Guard against 2× long-context pricing cliffs above 272K tokens on
-        // 1M-window models so proactive archival keeps steady-state requests in
-        // the standard-price tier.
-        let effective_window = if window > LONG_CONTEXT_PRICE_CLIFF_TOKENS {
-            LONG_CONTEXT_PRICE_CLIFF_TOKENS
-        } else {
-            window
+        let effective_window = match pricing_cliff_tokens.filter(|&c| c > 0 && window > c) {
+            Some(cliff) => cliff,
+            None => window,
         };
         let safety = (effective_window / 50).max(1024);
         let reserved = max_output_tokens
@@ -1681,8 +1738,8 @@ mod tests {
         assert_eq!(explicit.policy, "ordinary_chat");
         assert!(explicit.b_hist_tokens <= DISPATCH_COORDINATOR_HISTORY_CAP_TOKENS as u32);
 
-        // 1M window is clamped to 272K pricing cliff for standard workers.
-        let long_ctx = LedgerStorageConfig::select(
+        // Flat-priced 1M model enjoys the full 1M window (not locked at 272K).
+        let flat_long_ctx = LedgerStorageConfig::select_for_model(
             Some(1_000_000),
             16_000,
             4_000,
@@ -1691,11 +1748,32 @@ mod tests {
             0,
             false,
             true,
+            Some("deepseek-v4.1-flash"),
+            None,
         );
-        assert_eq!(long_ctx.policy, "coding_react");
+        assert_eq!(flat_long_ctx.policy, "coding_react");
         assert!(
-            u64::from(long_ctx.b_hist_tokens) < LONG_CONTEXT_PRICE_CLIFF_TOKENS,
-            "1M window must stay below 272K cliff: {long_ctx:?}"
+            u64::from(flat_long_ctx.b_hist_tokens) > 700_000,
+            "flat-priced 1M model must not be locked at 272K: {flat_long_ctx:?}"
+        );
+
+        // Tiered 1M model (`gpt-6.1-terra`, 272K price jump) stays guarded below 272K cliff.
+        let tiered_long_ctx = LedgerStorageConfig::select_for_model(
+            Some(1_000_000),
+            16_000,
+            4_000,
+            Some("unknown_preset"),
+            None,
+            0,
+            false,
+            true,
+            Some("gpt-6.1-terra"),
+            None,
+        );
+        assert_eq!(tiered_long_ctx.policy, "coding_react");
+        assert!(
+            u64::from(tiered_long_ctx.b_hist_tokens) < LONG_CONTEXT_PRICE_CLIFF_TOKENS,
+            "tiered 1M window must stay below 272K cliff: {tiered_long_ctx:?}"
         );
 
         // Dispatch coordinators clamp at 180K and pick `autopilot_workflow`.

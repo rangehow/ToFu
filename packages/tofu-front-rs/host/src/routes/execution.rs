@@ -224,6 +224,30 @@ pub struct McpSettingsToolCount {
     pub count: u64,
 }
 
+/// Request payload for unified built-in / workspace headless agent execution
+/// via `tofu-core-rs::engine::agent_runner::AgentRunner` (`POST /api/v4/agent/run`
+/// and agentic `POST /api/v4/chat/completions`).
+#[derive(Clone, Debug)]
+pub struct HeadlessAgentRunRequest {
+    pub task_id: String,
+    pub conversation_id: String,
+    pub workspace: String,
+    pub profile: String,
+    pub model_id: String,
+    pub wire_model: String,
+    pub provider_id: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub protocol: String,
+    pub extra_headers: Vec<(String, String)>,
+    pub messages: Vec<Value>,
+    pub system_prompt: Option<String>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub allowed_tool_names: Option<Vec<String>>,
+    pub trajectory_mode: String,
+}
+
 /// The resident execution owner's route-facing operations.
 /// Owner-scoped local host build delegated to the server's paper compiler.
 #[derive(Clone, Debug)]
@@ -590,6 +614,21 @@ pub trait TaskExecutionPort: Send + Sync {
             "execution_operation_unsupported",
             "Execution operation unsupported",
             "The execution owner cannot start a headless client-tool task.",
+        ))
+    }
+
+    /// Run a built-in / workspace headless agent turn through the unified
+    /// `AgentRunner` (zero duplicate loop, real tool execution, real ATIF/full/summary trajectory).
+    fn run_headless_agent(
+        &self,
+        _owner: i64,
+        _request: &HeadlessAgentRunRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "execution_operation_unsupported",
+            "Execution operation unsupported",
+            "The execution owner cannot run a headless built-in agent session.",
         ))
     }
 

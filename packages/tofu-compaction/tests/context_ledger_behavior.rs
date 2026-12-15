@@ -403,6 +403,7 @@ fn make_span(seq: SeqNo, group: u64, role: SpanRole, content: &str) -> SpanRecor
         frame_id: FrameId(0),
         turn_group_id: TurnGroupId(group),
         role,
+        is_meta: false,
         reasoning_blocks: Vec::new(),
         content_text: content.to_owned(),
         content_bytes: None,
@@ -4845,4 +4846,88 @@ fn ops_mirror_subframe_receipt_large_preview_and_edge_payload_guards() {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
+}
+
+#[test]
+fn turn_context_meta_spans_are_tombstoned_and_never_pollute_l0_or_recall() {
+    let mut store = MemoryLedgerStore::new("tenant-a");
+    let conv = "conv-meta-turn-context";
+
+    // Turn 1 appends an ephemeral `<system_turn_context>` meta span alongside real user/assistant turns.
+    let turn1 = exec_op(
+        &mut store,
+        "turn.ledger.append_group",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": conv,
+            "created_at_ms": 1_000,
+            "b_hist_tokens": 50_000,
+            "spans": [
+                {
+                    "role": "user",
+                    "is_meta": true,
+                    "content_text": "<system_turn_context authority=\"passive_reference_only\">\nTurn1UniqueSecretTokenXYZ\n</system_turn_context>"
+                },
+                {
+                    "role": "user",
+                    "content_text": "Please inspect auth.rs"
+                },
+                {
+                    "role": "assistant",
+                    "content_text": "Checked auth.rs; token validation looks solid."
+                }
+            ]
+        }),
+    );
+    assert_eq!(turn1["seq_start"], 1);
+    assert_eq!(turn1["seq_end"], 3);
+
+    // Turn 2 appends a new `<system_turn_context>` meta span; Turn 1's meta span
+    // MUST be tombstoned immediately and emit 0 bytes on compile.
+    let turn2 = exec_op(
+        &mut store,
+        "turn.ledger.append_group",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": conv,
+            "created_at_ms": 2_000,
+            "b_hist_tokens": 50_000,
+            "spans": [
+                {
+                    "role": "user",
+                    "is_meta": true,
+                    "content_text": "<system_turn_context authority=\"passive_reference_only\">\nTurn2FreshContextABC\n</system_turn_context>"
+                },
+                {
+                    "role": "user",
+                    "content_text": "Now run the test suite"
+                }
+            ]
+        }),
+    );
+    assert_eq!(turn2["seq_start"], 4);
+
+    let compiled = exec_op(
+        &mut store,
+        "turn.ledger.compile_view",
+        json!({
+            "user_id": AUTH_OWNER,
+            "conversation_id": conv,
+            "b_hist_tokens": 50_000,
+            "query_text": "Turn1UniqueSecretTokenXYZ"
+        }),
+    );
+    let rendered = compiled["messages"].to_string();
+    assert!(
+        !rendered.contains("Turn1UniqueSecretTokenXYZ"),
+        "superseded <system_turn_context> must compile to 0 bytes and never be recalled: {rendered}"
+    );
+    assert!(
+        rendered.contains("Turn2FreshContextABC"),
+        "latest turn context should still be present when active: {rendered}"
+    );
+    assert!(
+        rendered.contains("Please inspect auth.rs") && rendered.contains("Now run the test suite"),
+        "real user turns must remain intact: {rendered}"
+    );
 }

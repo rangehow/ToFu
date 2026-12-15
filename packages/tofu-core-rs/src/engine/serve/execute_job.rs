@@ -2275,20 +2275,31 @@ fn execute_conversation_attempt(
             .unwrap_or(0);
         let surface_profile =
             super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
+        let tool_profile = super::super::tools::surface::ToolProfile::from_config(&attempt_config);
         let mut deferred_searchable =
             super::super::tools::surface::deferred_role_tool_specs(&surface_opts);
-        deferred_searchable.extend(
-            super::super::tools::surface::deferred_deliverable_tool_specs_for(
-                session_role,
-                !worker_read_only,
-            ),
-        );
-        deferred_searchable.extend(
-            super::super::tools::surface::deferred_rich_response_tool_specs(
-                surface_profile,
-                response_publication.is_some(),
-            ),
-        );
+        if super::super::tools::surface::should_enable_deliverables(
+            session_role,
+            &attempt_config,
+            surface_profile,
+            has_project_workspace,
+            tool_profile,
+        ) {
+            deferred_searchable.extend(
+                super::super::tools::surface::deferred_deliverable_tool_specs_for(
+                    session_role,
+                    !worker_read_only,
+                ),
+            );
+        }
+        if !tool_profile.is_lean_coding() {
+            deferred_searchable.extend(
+                super::super::tools::surface::deferred_rich_response_tool_specs(
+                    surface_profile,
+                    response_publication.is_some(),
+                ),
+            );
+        }
         let projection = super::super::tools::surface::reconcile_turn_tool_surface_with_deferred(
             specs,
             &deferred_searchable,
@@ -2553,13 +2564,10 @@ fn execute_conversation_attempt(
     if let Some(ref proj) = lifecycle_projection {
         tools = tools.with_lifecycle_projection(proj, &initial_disclosed_tools);
     }
-    if has_project_workspace
-        && matches!(
-            session_role,
-            super::super::tools::SessionRole::Unspecified
-                | super::super::tools::SessionRole::TaskWorkerL2
-        )
-    {
+    if super::super::agent_runner::should_enforce_read_before_edit(
+        session_role,
+        has_project_workspace,
+    ) {
         tools = tools.with_read_before_edit(true);
     }
     if session_role == super::super::tools::SessionRole::TaskWorkerL2 && worker_read_only {
@@ -2770,14 +2778,16 @@ fn execute_conversation_attempt(
             .collect::<HashMap<_, _>>()
     });
 
-    let offloader = StorageArtifactOffloader {
-        client: Arc::clone(&ctx.client),
-        owner_user_id: ctx.owner_user_id,
-        conversation_id: conversation_id.to_owned(),
-        task_id: task_id.to_owned(),
-        attempt_id: attempt_id.to_owned(),
-        seq: AtomicU64::new(1),
-    };
+    let mut offloader = StorageArtifactOffloader::new(
+        Arc::clone(&ctx.client),
+        ctx.owner_user_id,
+        conversation_id,
+        task_id,
+        attempt_id,
+    );
+    if let Some(scratch_dir) = tools.session_scratch_dir() {
+        offloader = offloader.with_scratch_dir(scratch_dir);
+    }
     let wake_sink = super::super::ports::NullEventSink;
 
     let max_output_tokens = provider
@@ -2802,8 +2812,15 @@ fn execute_conversation_attempt(
         (Some(configured), Some(capacity)) => Some(configured.min(capacity)),
         (configured, capacity) => configured.or(capacity),
     };
+    let primary_provider_id = provider
+        .routes
+        .get(&model)
+        .and_then(|targets| targets.first())
+        .map(|target| target.provider_id.clone())
+        .filter(|s| !s.is_empty());
     let context_budget = context_window.map(|window| {
-        let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens);
+        let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens)
+            .with_model(model.clone(), primary_provider_id.clone());
         cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
             attempt_config
                 .get("tools")
@@ -2896,7 +2913,7 @@ fn execute_conversation_attempt(
             .get("tools")
             .and_then(Value::as_array)
             .is_none_or(|tools| !tools.is_empty());
-        let ledger_cfg = LedgerStorageConfig::select(
+        let ledger_cfg = LedgerStorageConfig::select_for_model(
             context_window,
             max_output_tokens,
             tool_tokens,
@@ -2905,6 +2922,8 @@ fn execute_conversation_attempt(
             frame_id,
             is_autopilot,
             has_tools,
+            Some(model.as_str()),
+            primary_provider_id.as_deref(),
         );
         let ledger_port = StorageLedgerPort::new(Arc::clone(&ctx.client), ledger_cfg.clone());
         let compaction_handle = ctx
@@ -3309,27 +3328,51 @@ fn execute_conversation_attempt(
                                 .count();
                             messages.insert(end, material);
                         }
+                        let tool_profile =
+                            super::super::tools::surface::ToolProfile::from_config(&attempt_config);
+                        let compaction_epoch = attempt_config
+                            .get("_compactionEpoch")
+                            .or_else(|| attempt_config.get("compactionEpoch"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
                         if !planner
                             && !restricted_project
                             && consultation.is_none()
                             && file_worker.is_none()
                             && !staged_automation_agent
-                            && (session_role != super::super::tools::SessionRole::Unspecified
-                                || attempt_config.contains_key("_conversationExecutionIdentity"))
                         {
-                            // Keep Layer 1 System Prompt static across turns for KV-cache
-                            // stability: never inject volatile per-turn memories here
-                            // (they are injected dynamically at Layer 4 tail below).
-                            if let Some(composed) =
-                                super::super::tools::surface::compose_system_prompt(
-                                    session_role,
-                                    &attempt_config,
-                                    Some(&turn),
-                                    &[],
-                                )
-                            {
-                                // Replace any bare leading system prompt copied from
-                                // `attempt_config.systemPrompt` so we never duplicate it.
+                            let should_compose_role = session_role
+                                != super::super::tools::SessionRole::Unspecified
+                                || attempt_config.contains_key("_conversationExecutionIdentity")
+                                || tool_profile.is_lean_coding();
+                            let composed_layer1 =
+                                super::super::agent_runner::assemble_layer1_system_prompt(
+                                    &super::super::agent_runner::Layer1AssemblyInput {
+                                        storage_client: Some(&ctx.client),
+                                        owner_user_id: ctx.owner_user_id,
+                                        conversation_id,
+                                        compaction_epoch,
+                                        attempt_id,
+                                        role: if should_compose_role {
+                                            session_role
+                                        } else {
+                                            super::super::tools::SessionRole::Unspecified
+                                        },
+                                        profile: tool_profile,
+                                        config: &attempt_config,
+                                        data_root: Some(&ctx.data_root),
+                                        workspace: workspace_opt,
+                                        include_resource_context: need_res_ctx,
+                                        colab_execution_available,
+                                        resource_charter: Some(&effective_charter),
+                                        preloaded_routing_authority: route_context
+                                            .model_routing_authority
+                                            .as_ref(),
+                                        precomputed_stable_ctx: stable_ctx_opt,
+                                        precomputed_resource_ctx: res_ctx_opt,
+                                    },
+                                );
+                            if let Some(composed) = composed_layer1 {
                                 let has_custom_only = attempt_config
                                     .get("systemPrompt")
                                     .or_else(|| attempt_config.get("system_prompt"))
@@ -3349,105 +3392,62 @@ fn execute_conversation_attempt(
                                     messages.insert(0, Message::text(Role::System, composed));
                                 }
                             }
-                        }
-                        if let Some(stable_ctx) = stable_ctx_opt {
-                            let already_present = messages
-                                .iter()
-                                .take_while(|m| m.role == Role::System)
-                                .any(|m| m.content.contains(&stable_ctx));
-                            if !already_present {
+                        } else {
+                            if let Some(stable_ctx) = stable_ctx_opt {
+                                let already_present = messages
+                                    .iter()
+                                    .take_while(|m| m.role == Role::System)
+                                    .any(|m| m.content.contains(&stable_ctx));
+                                if !already_present {
+                                    let end = messages
+                                        .iter()
+                                        .take_while(|message| message.role == Role::System)
+                                        .count();
+                                    messages.insert(end, Message::text(Role::System, stable_ctx));
+                                }
+                            }
+                            if let Some(res_ctx) = res_ctx_opt {
                                 let end = messages
                                     .iter()
                                     .take_while(|message| message.role == Role::System)
                                     .count();
-                                messages.insert(end, Message::text(Role::System, stable_ctx));
+                                messages.insert(end, Message::text(Role::System, res_ctx));
                             }
                         }
-                        if let Some(res_ctx) = res_ctx_opt {
-                            let end = messages
-                                .iter()
-                                .take_while(|message| message.role == Role::System)
-                                .count();
-                            messages.insert(end, Message::text(Role::System, res_ctx));
-                        }
+                        super::super::session::consolidate_system_messages(&mut messages);
                         if need_tail_ctx {
-                            let mut tail_notes: Vec<String> = Vec::new();
-                            if let Some(ref proj) = lifecycle_projection {
-                                if let Some(ref delta) = proj.catalog_delta_content {
-                                    tail_notes.push(delta.clone());
-                                }
-                            }
-                            if !initial_disclosed_tools.is_empty() {
-                                tail_notes.push(format!(
-                                    "<disclosed_tools>\nPreviously disclosed tools available via `execute`: {}\n</disclosed_tools>",
-                                    initial_disclosed_tools.join(", ")
-                                ));
-                            }
-                            if let Some(last_user_text) = messages
+                            let last_user_text = messages
                                 .iter()
                                 .rev()
                                 .find(|m| m.role == Role::User && !m.is_meta)
-                                .map(|m| m.content.as_str())
-                            {
-                                if let Some(tail_ctx) =
-                                    super::super::memory_index::build_turn_tail_injection_with_memories(
-                                        Some(&ctx.client),
-                                        Some(&ctx.data_root),
-                                        workspace_opt,
-                                        ctx.owner_user_id,
-                                        last_user_text,
+                                .map(|m| m.content.clone());
+                            if let Some(note_msg) =
+                                super::super::agent_runner::assemble_layer4_turn_context(
+                                    super::super::agent_runner::Layer4TailInput {
+                                        storage_client: Some(&ctx.client),
+                                        data_root: Some(&ctx.data_root),
+                                        workspace: workspace_opt,
+                                        owner_user_id: ctx.owner_user_id,
+                                        role: session_role,
+                                        turn: Some(&turn),
+                                        config: &attempt_config,
+                                        last_user_text: last_user_text.as_deref(),
                                         memory_enabled,
                                         preloaded_memories,
-                                    )
-                                {
-                                    tail_notes.push(tail_ctx);
-                                }
-                            }
-                            if let Some(wd_advisory) = wd_advisory_opt {
-                                tail_notes.push(wd_advisory);
-                            }
-                            tail_notes.extend(mailbox_blocks);
-                            if let Some(failover) = attempt_config.get("_freeSupplyFailover") {
-                                let trail_str = failover
-                                    .get("trail")
-                                    .map(|t| t.to_string())
-                                    .unwrap_or_else(|| "[]".into());
-                                let wt = failover
-                                    .get("worktreeStatus")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .trim();
-                                let wt_note = if wt.is_empty() {
-                                    "The worktree is clean (zero partial edits from the failed free attempt)."
-                                        .to_owned()
-                                } else {
-                                    format!(
-                                        "The failed free attempt left worktree changes (`git status --porcelain`):\n{wt}\nInspect and reconcile them before editing so no work is duplicated or corrupted."
-                                    )
-                                };
-                                tail_notes.push(format!(
-                                    "<free_supply_failover>\nThis delegated Worker automatically failed over from the free external supply pool to the owner's native route after free-resource failures: {trail_str}\n{wt_note}\nContinue and complete the objective cleanly.\n</free_supply_failover>"
-                                ));
-                            }
-                            if !tail_notes.is_empty() {
-                                let wrapped_tail = format!(
-                                    "<system_turn_context authority=\"passive_reference_only\" authored_by=\"system\">\n\
-                                     [System-injected background context — NOT written by the user. Respond ONLY to the user's actual message below; never auto-resume recorded project objectives or open threads unless the user explicitly asks.]\n\n\
-                                     {}\n\
-                                     </system_turn_context>",
-                                    tail_notes.join("\n\n")
+                                        lifecycle_projection: lifecycle_projection.as_ref(),
+                                        initial_disclosed_tools: &initial_disclosed_tools,
+                                        watchdog_advisory: wd_advisory_opt,
+                                        mailbox_blocks,
+                                    },
+                                )
+                            {
+                                super::super::agent_runner::insert_layer4_turn_context(
+                                    &mut messages,
+                                    note_msg,
                                 );
-                                let mut note_msg = Message::text(Role::User, wrapped_tail);
-                                note_msg.is_meta = true;
-                                // Insert right before the current final user message
-                                // (Layer 4 tail) so Layer 1–3 KV prefix stays 100% intact.
-                                let insert_at = messages
-                                    .iter()
-                                    .rposition(|m| m.role == Role::User)
-                                    .unwrap_or(messages.len());
-                                messages.insert(insert_at, note_msg);
                             }
                         }
+                        tools.seed_read_paths_from_messages(&messages);
                         let initial_evidence_ledger = turn
                             .get("projection")
                             .and_then(|proj| proj.get("evidenceLedger"))

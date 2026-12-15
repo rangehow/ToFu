@@ -8,8 +8,9 @@ library by the front host/server/engine (no binary or RPC surface).
 
 Modules (exactly the `pub mod` list in `src/lib.rs`):
 
-- `projection`, `continuation`, `restart_session` — Turn projection and
-  resume/continuation identity (including the restart-storm guard).
+- `projection`, `structured_projection`, `continuation`, `restart_session` — Turn projection,
+  structured read/settlement enrichment (`wakeEvent`, `controlOutcome`, `injectionPayload`,
+  `editOutcomes`), and resume/continuation identity (including the restart-storm guard).
 - `commitments`, `progress`, `deliverables`, `domain_batch2_ops` —
   project board obligations, progress and lead deliverables.
 - `project_domain`, `review_loops`, `task_history` — Coordinator/project

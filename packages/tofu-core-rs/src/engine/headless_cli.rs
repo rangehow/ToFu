@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -370,7 +370,7 @@ Interactive commands:
 fn run_remote_server_agent(
     server_url: &str,
     prompt: &str,
-    cwd: &PathBuf,
+    cwd: &Path,
     model: &str,
     profile: ToolProfile,
     mode: OutputMode,
@@ -635,11 +635,11 @@ pub fn run_headless_cli_code(args: &[String]) -> i32 {
                 return 2;
             }
             positional => {
-                if prompt.is_none() {
-                    prompt = Some(positional.to_owned());
+                if let Some(existing) = &mut prompt {
+                    existing.push(' ');
+                    existing.push_str(positional);
                 } else {
-                    prompt.as_mut().unwrap().push(' ');
-                    prompt.as_mut().unwrap().push_str(positional);
+                    prompt = Some(positional.to_owned());
                 }
             }
         }

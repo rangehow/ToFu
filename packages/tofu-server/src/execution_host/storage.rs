@@ -1375,10 +1375,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                     conversation_id: &task.identity.conversation_id,
                     compaction_epoch,
                     attempt_id: &task.identity.attempt_id,
-                    role: if !has_system_msg && role != SessionRole::Unspecified {
+                    role: if !has_system_msg {
                         role
-                    } else if !has_system_msg && tool_profile.is_lean_coding() {
-                        SessionRole::Unspecified
                     } else {
                         SessionRole::Unspecified
                     },

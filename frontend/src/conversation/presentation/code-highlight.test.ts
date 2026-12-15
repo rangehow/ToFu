@@ -65,6 +65,15 @@ describe('highlightCodeToHtml', () => {
     const big = `{"x": "${'y'.repeat(HIGHLIGHT_MAX_CHARS)}"}`;
     expect(highlightCodeToHtml(big, 'json')).toBe(escapeCodeText(big));
   });
+
+  it('tokenizes large JS/Python inputs linearly without quadratic slicing', () => {
+    const line = 'const value_1 = await compute(42, "hello"); // note\n';
+    const largeJs = line.repeat(2000); // ~104 KB, below HIGHLIGHT_MAX_CHARS
+    const html = highlightCodeToHtml(largeJs, 'javascript');
+    expect(html).toContain('<span class="tok-keyword">const</span>');
+    expect(html).toContain('<span class="tok-number">42</span>');
+    expect(html).toContain('<span class="tok-comment">// note</span>');
+  });
 });
 
 describe('detectCodeLanguage', () => {

@@ -106,7 +106,7 @@ it('tasks that left the board and items of no task stay reachable below the boar
   await flush();
   const earlier = document.querySelector<HTMLDetailsElement>('.coordinator-progress-earlier')!;
   expect(earlier.querySelector('summary')!.textContent).toContain('coordinatorProgress.earlier:1');
-  earlier.open = true;
+  earlier.open = true; earlier.dispatchEvent(new Event('toggle'));
   toggle(KEY_OLD)!.click();
   await flush();
   expect(document.querySelector(`.coordinator-task-deliverables[data-task="${KEY_OLD}"] .lead-deliverable`)!
@@ -163,12 +163,16 @@ it('without task keys (an older server) the board rows read as before and nothin
   const row = document.querySelector('.coordinator-progress-tasks .coordinator-progress-task')!;
   expect(row.textContent).toContain('Resume');
   expect(row.querySelector('.coordinator-progress-task-toggle')).toBeNull();
-  expect(document.querySelector('.coordinator-progress-earlier')!.contains(toggle(KEY_A))).toBe(true);
+  const earlierFold = document.querySelector<HTMLDetailsElement>('.coordinator-progress-earlier')!;
+  earlierFold.open = true; earlierFold.dispatchEvent(new Event('toggle'));
+  expect(earlierFold.contains(toggle(KEY_A))).toBe(true);
 });
 
 it("an earlier task reads in its display translation, with the board's Original toggle back to its title", async () => {
   setup({ ...SUMMARY, tasks: [SUMMARY.tasks[0], { ...SUMMARY.tasks[1], translation: { title: '旧调研' } }] });
   await flush();
+  const earlierFold = document.querySelector<HTMLDetailsElement>('.coordinator-progress-earlier')!;
+  earlierFold.open = true; earlierFold.dispatchEvent(new Event('toggle'));
   const name = () => toggle(KEY_OLD)!.querySelector<HTMLElement>('.coordinator-progress-task-title')!;
   expect(name().textContent).toBe('旧调研');
   expect(name().title).toBe('Old survey');
@@ -239,6 +243,9 @@ it('keeps current work first and shows recorded off-board status separately from
     { key: unknown, title: 'Unrecorded survey', count: 1, latestAt: NOW, hasDeliveryReport: true },
   ] });
   await flush();
+  for (const fold of card.el.querySelectorAll<HTMLDetailsElement>('.coordinator-progress-group')) {
+    fold.open = true; fold.dispatchEvent(new Event('toggle'));
+  }
   const tasks = [...card.el.querySelectorAll<HTMLElement>('.coordinator-progress-task')];
   expect(tasks.map(row => row.dataset.status)).toEqual(['in_progress', 'pending', 'dropped', 'completed', 'cancelled', 'unknown', 'other']);
   expect(toggle(KEY_OLD)!.textContent).toContain('coordinatorHistory.group.dropped');
@@ -253,7 +260,8 @@ it('refreshes archived status on a board revision and replaces an automatic note
   const { card, helper, store, boardChanges, handlers } = setup(auto);
   store[KEY_OLD] = { ...store[KEY_OLD], items: [note] };
   await flush();
-  card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!.open = true;
+  const finishedFold = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
+  finishedFold.open = true; finishedFold.dispatchEvent(new Event('toggle'));
   toggle(KEY_OLD)!.click();
   await flush();
   const ids = () => [...card.el.querySelectorAll<HTMLElement>(`.coordinator-task-deliverables[data-task="${KEY_OLD}"] .lead-deliverable`)]
@@ -271,6 +279,8 @@ it('refreshes archived status on a board revision and replaces an automatic note
   store[KEY_OLD] = { ...store[KEY_OLD], ...reopened };
   boardChanges.forEach(changed => changed());
   await flush();
+  const droppedFold = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-dropped');
+  if (droppedFold && !droppedFold.open) { droppedFold.open = true; droppedFold.dispatchEvent(new Event('toggle')); }
   expect(toggle(KEY_OLD)!.closest('li')!.dataset.status).toBe('dropped');
   helper.destroy();
   expect(boardChanges.size).toBe(0);
@@ -345,6 +355,8 @@ it('shares unchanged keyboard read-ahead through opening, closing and viewing an
     expect(reads).toEqual([OTHER_TASKS, KEY_A]);
     expect(signal.aborted).toBe(false);
     toggle(KEY_A)!.click();
+    const earlierFold = document.querySelector<HTMLDetailsElement>('.coordinator-progress-earlier')!;
+    earlierFold.open = true; earlierFold.dispatchEvent(new Event('toggle'));
     toggle(KEY_OLD)!.focus();
     toggle(KEY_OLD)!.click();
     await flush();
@@ -389,6 +401,8 @@ it.each([
   try {
     await flush();
     toggle(KEY_A)!.click();
+    const earlierFold = document.querySelector<HTMLDetailsElement>('.coordinator-progress-earlier')!;
+    earlierFold.open = true; earlierFold.dispatchEvent(new Event('toggle'));
     toggle(KEY_OLD)!.click();
     await flush();
     const region = helper.region(KEY_A);

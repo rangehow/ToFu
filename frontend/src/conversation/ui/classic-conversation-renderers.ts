@@ -26,6 +26,7 @@ import { renderCompactionBlock } from './renderers/compaction-block';
 import {
   renderTextBlock,
   disposeThinkingBody,
+  disposeLiveStatusAnimation,
   renderThinkingBlock,
   renderLiveStatusBlock,
 } from './renderers/text-blocks';
@@ -86,6 +87,7 @@ export function createClassicConversationRenderers(
       disposeUsageRecoveryNotice(node);
       disposeGoalRecoveryNotice(node);
       disposeToolEffectNotice(node);
+      disposeLiveStatusAnimation(node);
 
       const body = node.querySelector<HTMLElement>('.md-content');
       if (body) disposeRichMarkdownIfLoaded(body);

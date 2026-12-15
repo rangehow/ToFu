@@ -295,6 +295,8 @@ it('pins only the task board atop the Coordinator chat: no sessions, references,
   // Folded to its one-line head by default: the sidebar already lists the work.
   expect(card.open).toBe(false);
   expect(card.querySelector('.coordinator-progress-summary')?.textContent).toBe(BOARD.summary);
+  const finishedFold = card.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
+  finishedFold.open = true; finishedFold.dispatchEvent(new Event('toggle'));
   expect([...card.querySelectorAll('.coordinator-progress-task-title')].map(node => node.textContent))
     .toEqual(['Research New Year homestays', 'Fix folder creation']);
   for (const retired of ['.coordination-work-list', '.coordination-topology', '.coordination-reference',
@@ -368,6 +370,8 @@ it('shows the board in its display translation once the server attaches one, in 
   }
   await vi.waitFor(() => expect(chat.canvas.querySelector('.coordinator-progress-summary')?.textContent)
     .toBe('文件夹修复已验证；正在调研行程。'));
+  const finishedFold = chat.canvas.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
+  finishedFold.open = true; finishedFold.dispatchEvent(new Event('toggle'));
   expect([...chat.canvas.querySelectorAll('.coordinator-progress-task-title')].map(node => node.textContent))
     .toEqual(['调研新年民宿', 'Fix folder creation']);
   await vi.waitFor(() => expect(f.sidebar.querySelector<HTMLElement>('.coordination-leader')?.title)

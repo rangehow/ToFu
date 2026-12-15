@@ -131,6 +131,14 @@ function attachLiveAnimationGuard(host: HTMLElement, target: HTMLElement): void 
   liveStatusAnimCleanups.set(host, observeVisibleAnimation(target));
 }
 
+export function disposeLiveStatusAnimation(node: HTMLElement): void {
+  const cleanup = liveStatusAnimCleanups.get(node);
+  if (cleanup) {
+    liveStatusAnimCleanups.delete(node);
+    cleanup();
+  }
+}
+
 export function renderBackgroundCompletion(
   node: HTMLElement,
   completion: BackgroundCommandCompletion,

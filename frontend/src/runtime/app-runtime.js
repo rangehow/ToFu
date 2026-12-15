@@ -10510,13 +10510,41 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     api: conversationSyncApi,
     streamClientId: requiredApiTransport.pageRequestId(),
 
-    snapshotViewport() {
-      const pane = document.getElementById('chatContainer');
-      return {
-        width: pane?.clientWidth || window.innerWidth,
-        height: pane?.clientHeight || window.innerHeight,
+    snapshotViewport: (() => {
+      let cachedWidth = 0;
+      let cachedHeight = 0;
+      let observedPane = null;
+      let resizeObserver = null;
+      const ensureObserved = (pane) => {
+        if (!pane || pane === observedPane) return;
+        observedPane = pane;
+        if (typeof ResizeObserver === 'function') {
+          if (!resizeObserver) {
+            resizeObserver = new ResizeObserver((entries) => {
+              const box = entries?.[0]?.contentRect;
+              if (box) {
+                cachedWidth = box.width > 0 ? Math.round(box.width) : 0;
+                cachedHeight = box.height > 0 ? Math.round(box.height) : 0;
+              }
+            });
+            if (typeof retainedCompositionLifecycle !== 'undefined') {
+              retainedCompositionLifecycle.add(() => { resizeObserver?.disconnect(); resizeObserver = null; observedPane = null; });
+            }
+          } else {
+            resizeObserver.disconnect();
+          }
+          resizeObserver.observe(pane);
+        }
       };
-    },
+      return function snapshotViewport() {
+        const pane = document.getElementById('chatContainer');
+        ensureObserved(pane);
+        return {
+          width: cachedWidth || window.innerWidth,
+          height: cachedHeight || window.innerHeight,
+        };
+      };
+    })(),
     findConversation(conversationId) {
       if (typeof conversations === 'undefined' || !Array.isArray(conversations)) return null;
       return conversations.find(item => item?.id === conversationId) || null;
@@ -10593,8 +10621,17 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     })(),
     isTurnMounted(conversationId, turnId) {
       const node = _findMountedTurnNode(conversationId, turnId);
-      // The office keeps the chat column mounted but hidden: a hidden turn has no paint opportunity.
-      return Boolean(node) && node.checkVisibility?.() !== false;
+      if (!node || !node.isConnected || node.hidden) return false;
+      // O(1) visibility check matching 01-workspace-dock.css / 38-devices-pill.css
+      // without invoking node.checkVisibility() (which forces synchronous Blink style recalc).
+      const body = document.body;
+      const ws = body?.dataset?.workspace;
+      if ((ws === 'world' && body?.dataset?.conversationDock !== 'chat')
+          || ws === 'devices'
+          || (!ws && document.documentElement?.dataset?.landing === 'world')) {
+        return false;
+      }
+      return !node.closest('[hidden]');
     },
     disposeRenderedState(conversationId) {
       if (_mountedTurnCacheConvId === conversationId) {
@@ -17658,12 +17695,13 @@ if (!runtimeScope.__presenceWired) {
     const plan = [];
     for (const cont of containers) {
       const paneClientH = cont.clientHeight;
+      if (paneClientH <= 0) continue;
       const paneHeight = paneClientH + 'px';
       const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
       const hidden = [];
       const live = [];
       for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
+        if (rail.hidden || rail.offsetParent === null) hidden.push(rail);
         else live.push(rail);
       }
       if (live.length) anyLive = true;
@@ -17772,11 +17810,7 @@ if (!runtimeScope.__presenceWired) {
     // Short-circuit immediately during streaming growth (.chat-inner resize)
     // when zero visible .turn-ctx rails exist in the viewport.
     if (!containerResized && !_railTracksHadVisible) return;
-    const hadVisible = _railTracksHadVisible;
-    _measureRailTracks();
-    if (containerResized && (hadVisible || _railTracksHadVisible)) {
-      _scheduleRailTracks();
-    }
+    _scheduleRailTracks();
   }
 
   function _onRailTrackMutations(mutations) {

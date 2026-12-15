@@ -366,4 +366,87 @@ describe('external runtime model picker projection', () => {
     });
     expect(plan.visible.map(m => m.model_id)).toEqual(['healthy', 'dead-current']);
   });
+
+  it('distinguishes official, upstream-reported, and unverified models in picker badges', () => {
+    const doc = {
+      contract_version: 'tofu.model-routing/v2',
+      creators: [
+        { creator_id: 'openai', name: 'OpenAI' },
+        { creator_id: 'nvidia', name: 'NVIDIA' },
+      ],
+      models: [
+        {
+          creator_id: 'openai',
+          model_id: 'gpt-6.3-astra',
+          display_name: 'GPT-6.3 Astra',
+          capabilities: ['text', 'vision', 'thinking'],
+          context_window: 1_050_000,
+          quality_rank: 99,
+          registration_state: 'ready',
+          metadata_provenance: 'official_catalog',
+        },
+        {
+          creator_id: 'nvidia',
+          model_id: 'nemotron-3.5-super-vl',
+          display_name: 'Nemotron 3.5 Super VL',
+          capabilities: ['text', 'vision'],
+          context_window: 1_048_576,
+          quality_rank: 1,
+          registration_state: 'pending_metadata',
+          metadata_provenance: 'upstream_reported',
+        },
+      ],
+      providers: [{ provider_id: 'openrouter', name: 'OpenRouter', scope: 'owner' }],
+      provider_accesses: [{ provider_access_id: 'pa_or', provider_id: 'openrouter', enabled: true, quota_policy: {} }],
+      connections: [{ connection_id: 'c_or', provider_access_id: 'pa_or', base_url: 'https://openrouter.ai/api/v1', protocol: 'openai', enabled: true, priority: 100, extra_headers: {} }],
+      credentials: [],
+      offerings: [
+        { offering_id: 'off_astra', provider_access_id: 'pa_or', identity_state: 'confirmed', model: { creator_id: 'openai', model_id: 'gpt-6.3-astra' }, enabled: true, capabilities: ['text', 'vision', 'thinking'], context_window: 1_050_000, priority: 100 },
+        { offering_id: 'off_nemo', provider_access_id: 'pa_or', identity_state: 'confirmed', model: { creator_id: 'nvidia', model_id: 'nemotron-3.5-super-vl' }, enabled: true, capabilities: ['text', 'vision'], context_window: 1_048_576, metadata_provenance: 'upstream_reported', priority: 100 },
+        { offering_id: 'off_bare', provider_access_id: 'pa_or', identity_state: 'pending_identity', pending_model_id: 'custom/day0-bare', enabled: true, capabilities: ['text'], context_window: 128_000, metadata_provenance: 'unverified', priority: 100 },
+      ],
+      deployments: [
+        { deployment_id: 'd1', offering_id: 'off_astra', connection_id: 'c_or', wire_model_id: 'openai/gpt-6.3-astra', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+        { deployment_id: 'd2', offering_id: 'off_nemo', connection_id: 'c_or', wire_model_id: 'nvidia/nemotron-3.5-super-vl', identity_confidence: 'high', probe_status: 'passed', priority: 100 },
+        { deployment_id: 'd3', offering_id: 'off_bare', connection_id: 'c_or', wire_model_id: 'custom/day0-bare', identity_confidence: 'low', probe_status: 'unprobed', priority: 100 },
+      ],
+    } as unknown as ModelRoutingDocument;
+
+    const rows = projectModelPickerCatalog(doc, []);
+    document.body.innerHTML = '<div id="presetWrapper"><button id="presetToggle"></button><div id="presetDropdown"><input id="presetDropdownSearchInput" /><div id="presetDropdownList"></div></div></div>';
+    const list = document.getElementById('presetDropdownList')!;
+    const picker = createModelPicker({
+      document,
+      window,
+      list,
+      selection: () => ({ modelId: 'gpt-6.3-astra', preferredProviderId: '', modelRef: null, externalRuntime: null }),
+      hiddenModels: () => new Set<string>(),
+      isChatModel: () => true,
+      groupKey: m => m.creator_id || 'other',
+      groupLabel: (_k, m) => m.creator_name || 'Models',
+      recentIds: () => [],
+      shortName: id => id,
+      brand: () => 'openai',
+      icon: () => '',
+      text: key => ({
+        'modelPicker.freeBadge': 'Free',
+        'modelPicker.upstreamBadge': 'Upstream',
+        'modelPicker.unregisteredBadge': 'Pending',
+      }[key] ?? key),
+      select: () => {},
+      openSettings: () => {},
+    });
+    picker.populate(rows);
+
+    const rowFor = (id: string) => list.querySelector<HTMLElement>(`.preset-dropdown-item[data-value="${id}"]`)!;
+    expect(rowFor('gpt-6.3-astra').querySelector('.ps-dd-model-badge--upstream')).toBeNull();
+    expect(rowFor('gpt-6.3-astra').querySelector('.ps-dd-model-badge--unreg')).toBeNull();
+
+    expect(rowFor('nemotron-3.5-super-vl').querySelector('.ps-dd-model-badge--upstream')?.textContent).toBe('Upstream');
+    expect(rowFor('nemotron-3.5-super-vl').querySelector('.ps-dd-model-badge--unreg')).toBeNull();
+
+    expect(rowFor('custom/day0-bare').querySelector('.ps-dd-model-badge--unreg')?.textContent).toBe('Pending');
+    expect(rowFor('custom/day0-bare').querySelector('.ps-dd-model-badge--upstream')).toBeNull();
+    picker.destroy();
+  });
 });

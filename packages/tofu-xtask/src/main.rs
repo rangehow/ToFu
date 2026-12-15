@@ -61,6 +61,7 @@ mod docs_paths;
 mod events;
 mod json;
 mod json_schema_ts;
+mod model_catalog_bundle;
 mod names;
 mod native_proof;
 mod oauth;
@@ -190,10 +191,18 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
             api_v4::SWIFT_OUTPUT,
             api_v4::render_swift_client(&api_v4_doc)?,
         ),
-        // Model routing v1/v2 TS
+        // Model routing v1/v2 TS + signed cloud model catalog bundle Rust/TS
         Output::borrowed(
             api_v1_model_routing::TYPESCRIPT_OUTPUT,
             api_v1_model_routing::render_typescript(&model_routing)?,
+        ),
+        Output::borrowed(
+            model_catalog_bundle::RUST_OUTPUT,
+            model_catalog_bundle::render_rust(&read(root, model_catalog_bundle::CONTRACT)?)?,
+        ),
+        Output::borrowed(
+            model_catalog_bundle::TS_OUTPUT,
+            model_catalog_bundle::render_typescript(&read(root, model_catalog_bundle::CONTRACT)?)?,
         ),
         // Conversation sync v3
         Output::borrowed(
@@ -346,6 +355,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
         conversation_sync::RUST_CHANGE_PAGE_OUTPUT,
         project_contracts::DISPATCH_STORAGE_RS_OUTPUT,
         project_contracts::DELIVERY_MANIFEST_RS_OUTPUT,
+        model_catalog_bundle::RUST_OUTPUT,
         storage_and_replay::MODEL_CONTEXT_RS_OUTPUT,
         policy_and_abi::BROWSER_COMMAND_TIMEOUTS_RS_OUTPUT,
     ];
@@ -493,6 +503,9 @@ fn run() -> Result<ExitCode, String> {
     }
     if args.first().is_some_and(|arg| arg == "verify-live") {
         return ship::run_verify_live(&args[1..], &resolve_root(explicit)?);
+    }
+    if args.first().is_some_and(|arg| arg == "catalog-bundle") {
+        return model_catalog_bundle::run_cli(&args[1..], &resolve_root(explicit)?);
     }
     let command = parse_args(&args)?;
     let root = resolve_root(explicit)?;

@@ -52,6 +52,9 @@ it('lists one line per task behind a status glyph: in-progress work first, finis
   const fold = card.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
   expect(fold.open).toBe(false);
   expect(fold.querySelector('summary')?.textContent).toBe('coordinatorProgress.finished:{"count":2}');
+  // Folded archive mounts zero rows before demand; opening it mounts the finished list on demand.
+  expect(titles(fold)).toEqual([]);
+  fold.open = true; fold.dispatchEvent(new Event('toggle'));
   expect(titles(fold)).toEqual(['Fix the folder dialog', 'Old spike']);
   expect([...fold.querySelectorAll('li')].map(status))
     .toEqual(['coordinatorProgress.status.completed', 'coordinatorProgress.status.cancelled']);
@@ -120,7 +123,7 @@ it('renders an unavailable resource as a limit, never a waiting badge, in both l
 });
 
 it('shows the board\'s display translation and toggles to the original as written', () => {
-  const { el: card, render } = createCoordinatorProgress(ports());
+  const { el: card, render } = createCoordinatorProgress(ports({ finishedOpen: true }));
   document.body.replaceChildren(card);
   render({ kind: 'board', board, translation }, actions());
   expect(card.querySelector('.coordinator-progress-summary')?.textContent).toBe('两项进行中，一项已完成。');
@@ -504,4 +507,63 @@ it('separates positively stalled in_progress rows in summary and floats live Wor
   expect(card.invalidateEvidence()).toBe(true);
   expect(card.el.querySelectorAll('.coordinator-progress-task-stalled')).toHaveLength(0);
   expect(card.el.querySelectorAll('[data-stalled]')).toHaveLength(0);
+});
+
+it('separates orphaned in_progress tasks with failure reasons from live workers and never reports 0 live workers as active', () => {
+  const card = createCoordinatorProgress(ports());
+  const current: CoordinatorProgressBoard = {
+    ...board,
+    tasks: [
+      { title: 'Quota-killed worker', status: 'in_progress' },
+      { title: 'Restart-interrupted worker', status: 'in_progress' },
+      { title: 'Active live worker', status: 'in_progress' },
+    ],
+  };
+  const KEY_C = 'c'.repeat(32);
+  const allOrphaned: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    { taskKey: KEY_A, status: 'in_progress', phase: 'orphaned', live: false, failureReason: 'quota_exhausted', assignmentId: 'a-q', conversationId: 'w-q' },
+    { taskKey: KEY_B, status: 'in_progress', phase: 'orphaned', live: false, failureReason: 'restarted', assignmentId: 'a-r', conversationId: 'w-r' },
+    { taskKey: KEY_C, status: 'in_progress', phase: 'orphaned', live: false, failureReason: 'no_live_worker' },
+  ];
+  expect(coordinatorProgressTally(current, allOrphaned, [KEY_A, KEY_B, KEY_C])).toEqual({
+    active: 0, stalled: 3, orphaned: 3, pending: 0, waiting: 0, finished: 0, total: 3,
+  });
+  expect(coordinatorProgressHeadline(current, allOrphaned, [KEY_A, KEY_B, KEY_C])).toBe(
+    'coordinatorProgress.sidebar.orphaned:{"count":3}',
+  );
+
+  const mixed: NonNullable<CoordinatorProgressState['progressEvidence']> = [
+    allOrphaned[0],
+    allOrphaned[1],
+    { taskKey: KEY_C, status: 'in_progress', phase: 'active', live: true, assignmentId: 'a-live', conversationId: 'w-live' },
+  ];
+  card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B, KEY_C], progressEvidence: mixed }, actions());
+  expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe(
+    'coordinatorProgress.sidebar.active:{"count":1} · coordinatorProgress.sidebar.orphaned:{"count":2}',
+  );
+  const rows = [...card.el.querySelectorAll<HTMLLIElement>('.coordinator-progress-task')];
+  expect(rows[0].dataset.live).toBe('true');
+  expect(rows[0].dataset.orphaned).toBeUndefined();
+  expect(rows[1].dataset.orphaned).toBe('true');
+  expect(rows[1].querySelector('.coordinator-progress-task-orphaned')?.textContent).toBe(
+    'coordinatorProgress.status.orphaned · coordinatorProgress.orphanReason.quota_exhausted',
+  );
+  expect(rows[2].dataset.orphaned).toBe('true');
+  expect(rows[2].querySelector('.coordinator-progress-task-orphaned')?.textContent).toBe(
+    'coordinatorProgress.status.orphaned · coordinatorProgress.orphanReason.restarted',
+  );
+});
+
+it('defers mounting 350 collapsed finished rows until the finished disclosure is opened', () => {
+  const card = createCoordinatorProgress(ports({ finishedOpen: false }));
+  const tasks: CoordinatorProgressBoard['tasks'] = [
+    { title: 'Open work', status: 'in_progress' },
+    ...Array.from({ length: 350 }, (_, i) => ({ title: `Done #${i}`, status: 'completed' as const })),
+  ];
+  card.render({ kind: 'board', board: { ...board, tasks } }, actions());
+  expect(card.el.querySelectorAll('.coordinator-progress-task')).toHaveLength(1);
+  const fold = card.el.querySelector<HTMLDetailsElement>('.coordinator-progress-finished')!;
+  expect(fold.querySelector('summary')?.textContent).toBe('coordinatorProgress.finished:{"count":350}');
+  fold.open = true; fold.dispatchEvent(new Event('toggle'));
+  expect(card.el.querySelectorAll('.coordinator-progress-task')).toHaveLength(351);
 });

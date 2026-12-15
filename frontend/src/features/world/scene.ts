@@ -190,18 +190,19 @@ export function createWorldScene(ports: WorldScenePorts) {
       if (moving || landed.size || (tip.id && tip.alpha < 1) || (lastHover || lastFocus) !== tip.id) return 0;
       if (particles.busy) return 0;
       let anyActive = false;
-      let anySmoothSignal = false;
       for (const actor of actors.values()) {
         if (isMoving(actor)) return 0;
-        if (actor.person.emphasis === 'exception' || actor.person.emphasis === 'decision') anySmoothSignal = true;
-        if (actor.person.state === 'working' || actor.person.state === 'waiting' || actor.person.harness) anyActive = true;
+        if (actor.person.state === 'working' || actor.person.state === 'waiting'
+            || actor.person.harness
+            || actor.person.emphasis === 'exception' || actor.person.emphasis === 'decision') {
+          anyActive = true;
+        }
       }
       // Under reduced motion only the wall clocks change, once a minute.
       if (motionless || still) return Math.min(hour, MINUTE_MS - ((performance.timeOrigin + now) % MINUTE_MS));
-      if (anySmoothSignal) return 0;
       if (!actors.size) return hour;
-      // Beat-locked cadence: sprite typing cells only advance on BEAT_MS (125 ms) boundaries, so waking
-      // on exact beat boundaries delivers identical animation while avoiding redundant 60–144 Hz repaints.
+      // Beat-locked cadence: sprite typing cells and static exception/decision emphasis advance cleanly
+      // on BEAT_MS (125 ms) boundaries without spinning 60–144 Hz repaints when nothing is in motion.
       const cadence = anyActive ? BEAT_MS : IDLE_TICK_MS;
       return Math.min(hour, Math.max(16, cadence - ((performance.timeOrigin + now) % cadence)));
     },

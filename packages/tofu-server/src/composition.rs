@@ -342,6 +342,9 @@ pub fn compose_with_resident(
         .with_data_dir(config.data_dir.clone())
         .with_browser_bridge(browser)
         .with_motion_subtitle_tasks(motion);
+    let _ = tofu_front_host::routes::model_catalog_sync::bootstrap_persisted_catalog_overlay(
+        &config.data_dir.join("config"),
+    );
     let routes =
         routes.with_presentation_page_html(Arc::new(crate::presentation_preview::page_html));
     let template_data_dir = config.data_dir.clone();

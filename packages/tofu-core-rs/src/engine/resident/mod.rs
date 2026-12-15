@@ -50,7 +50,8 @@ mod human_gates;
 mod swarm_registry;
 
 pub use active_turns::{
-    ActiveTurnGuard, ActiveTurnRegistration, ActiveTurnRegistry, CommandRoundGuard,
+    ActiveTurnGuard, ActiveTurnRegistration, ActiveTurnRegistry, CommandRoundGuard, LiveAttempt,
+    REFUSED_BY_PLANNED_RESTART,
 };
 pub(super) use background_handles::BackgroundCommandScope;
 use background_handles::{background_start_instant, ForegroundCommandSlot};

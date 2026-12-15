@@ -2,6 +2,8 @@
  * Paper report/review/rebuttal task transport: push attachment, replay polling,
  * abort control, local view reset, and runtime teardown.
  */
+import { isTaskPushConnected } from '../../core/task-event-transport';
+import { wakePaperHeadlessSession } from './headless-session';
 import {
   paperAttachPush, paperDetachPush, paperIngestEvent, taskReplayIngestPage,
 } from './push-transport';
@@ -63,6 +65,11 @@ export function attachReportPush(view: LooseObject, stream: LooseObject): void {
   paperAttachPush(stream, stream.taskId, {
     isCurrent: () => view.stream === stream,
     isTerminal: () => !reportNeedsObservation(stream),
+    onReconnect: () => {
+      if (view.stream === stream && reportNeedsObservation(stream)) {
+        void pollReportTask(view);
+      }
+    },
     onEvent(event) {
       let dirty = paperIngestEvent(stream, event, globals()._applyReportEventRaw);
       if (dirty && (event.type === 'done' || event.type === 'error' || event.type === 'aborted')) {
@@ -86,9 +93,13 @@ export function attachReportPush(view: LooseObject, stream: LooseObject): void {
   });
 }
 
-function schedulePoll(view: LooseObject, stream: LooseObject, delay: number): void {
+function schedulePoll(view: LooseObject, stream: LooseObject, delay: number, forceFallback = false): void {
   if (view.stream !== stream || !reportNeedsObservation(stream)) return;
   if (stream.pollTimer) window.clearTimeout(stream.pollTimer);
+  stream.pollTimer = null;
+  // Push-first: when PushHub is open, live push frames + onReconnect drive the
+  // report stream with zero periodic polling loop.
+  if (!forceFallback && isTaskPushConnected()) return;
   stream.pollTimer = window.setTimeout(() => void pollReportTask(view), delay);
 }
 
@@ -177,11 +188,12 @@ export async function pollReportTask(viewArg?: LooseObject | null): Promise<void
     } else {
       stream.pollTimer = null;
       paperDetachPush(stream);
+      wakePaperHeadlessSession(stream.paperId);
     }
   } catch (error: unknown) {
     console.warn('[Paper:Report] Poll failed:', error);
     if (reportNeedsObservation(stream) && view.stream === stream) {
-      schedulePoll(view, stream, Number(globals()._REPORT_POLL_BACKOFF_MS) || 3000);
+      schedulePoll(view, stream, Number(globals()._REPORT_POLL_BACKOFF_MS) || 3000, true);
     }
   } finally {
     stream.pollBusy = false;

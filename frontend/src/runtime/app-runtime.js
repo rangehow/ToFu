@@ -6231,9 +6231,11 @@ function renderWaitingOnBlock(waitingOn, context) {
   const key = String(waitingOn.swarmKey);
   return `<details class="wait-block" data-wait-swarm-key="${escapeHtml(key)}" data-wait-conv-id="${escapeHtml(context?.conversationId || '')}"><summary><span class="wait-block-icon">${Icon('hourglass', 14)}</span><span class="wait-block-title">${escapeHtml(_waitText('waitBlock.title', 'Waiting on background work'))}</span><span class="wait-block-note">${escapeHtml(note)}</span><span class="wait-block-snapshot">${_waitingAgentChips(waitingOn.agents)}</span></summary><div class="wait-block-body"><div class="wait-block-live">${escapeHtml(_waitText('waitBlock.viewStatus', 'View live status'))}</div></div></details>`;
 }
-function _stopWaitingBlockPoll(details) {
-  const timer = _waitingBlockPolls.get(details);
-  if (timer != null) clearInterval(timer);
+function _stopWaitingBlockObservation(details) {
+  const cleanup = _waitingBlockPolls.get(details);
+  if (typeof cleanup === 'function') {
+    try { cleanup(); } catch (_ignored) {}
+  }
   _waitingBlockPolls.delete(details);
 }
 function _renderWaitingBlockStatus(details, status) {
@@ -6242,30 +6244,101 @@ function _renderWaitingBlockStatus(details, status) {
   const rows = (Array.isArray(status?.agents) ? status.agents : []).map((agent) => `<div class="wait-block-agent-row"><code>${escapeHtml(String(agent?.id || '?'))}</code><span>${escapeHtml(String(agent?.role || '?'))}</span><span>${escapeHtml(String(agent?.status || '?'))}${agent?.rounds != null ? ` · ${escapeHtml(String(agent.rounds))} rounds` : ''}</span></div>`).join('');
   body.innerHTML = rows || `<div class="wait-block-live">${escapeHtml(_waitText('waitBlock.agentStatus', 'No live agent status yet.'))}</div>`;
 }
-async function _pollWaitingBlock(details) {
-  if (!details.isConnected || !details.open) {
-    _stopWaitingBlockPoll(details);
-    return;
+function _readHydratedWaitBlockSnapshot(details) {
+  const convId = details.getAttribute('data-wait-conv-id') || '';
+  const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
+  if (!convId || !swarmKey || typeof runtimeScope === 'undefined') return null;
+  const state = runtimeScope.ConversationTurnStore?.readRuntimeState?.(convId);
+  if (!state || !state.turnsById) return null;
+  const turns = Object.values(state.turnsById)
+    .filter(Boolean)
+    .sort((a, b) => Number(a.ordinal || 0) - Number(b.ordinal || 0));
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const turn = turns[i];
+    const rounds = Array.isArray(turn?.projection?.toolRounds) ? turn.projection.toolRounds : [];
+    for (let r = rounds.length - 1; r >= 0; r -= 1) {
+      const snap = rounds[r]?._swarmSnapshot;
+      if (!snap || !Array.isArray(snap.agents) || !snap.agents.length) continue;
+      if (snap.swarm_key === swarmKey || snap.swarm_id === swarmKey || rounds[r]?.taskId === swarmKey) {
+        return { agents: snap.agents, active: snap.settled !== true, known: true, terminated: snap.settled === true };
+      }
+    }
   }
-  /* Visibility-gated like the Swarm reconciliation scheduler: a hidden tab
-   * does not poll, and the interval self-prunes on the next tick. */
-  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-  if (typeof Api === 'undefined' || !Api.swarm?.status) return;
+  return null;
+}
+async function _refreshWaitingBlockOnce(details) {
+  if (!details.isConnected || !details.open) {
+    _stopWaitingBlockObservation(details);
+    return false;
+  }
+  if (typeof Api === 'undefined' || !Api.swarm?.status) return false;
   try {
     const status = await Api.swarm.status(details.getAttribute('data-wait-swarm-key'));
-    if (!details.isConnected || !details.open) return;
+    if (!details.isConnected || !details.open) return false;
     _renderWaitingBlockStatus(details, status);
     if (status?.terminated || (status?.known === true && status?.active === false)) {
       const body = details.querySelector('.wait-block-body');
-      if (body) body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
-      _stopWaitingBlockPoll(details);
+      if (body && !body.querySelector('.wait-block-resolved')) {
+        body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
+      }
+      _stopWaitingBlockObservation(details);
+      return true;
     }
   } catch (_ignored) {}
+  return false;
 }
-function _startWaitingBlockPoll(details) {
-  _stopWaitingBlockPoll(details);
-  _pollWaitingBlock(details);
-  _waitingBlockPolls.set(details, setInterval(() => _pollWaitingBlock(details), 3000));
+function _startWaitingBlockObservation(details) {
+  _stopWaitingBlockObservation(details);
+  const swarmKey = details.getAttribute('data-wait-swarm-key') || '';
+  const convId = details.getAttribute('data-wait-conv-id') || '';
+  const hydrated = _readHydratedWaitBlockSnapshot(details);
+  if (hydrated) {
+    _renderWaitingBlockStatus(details, hydrated);
+    if (hydrated.terminated) {
+      const body = details.querySelector('.wait-block-body');
+      if (body && !body.querySelector('.wait-block-resolved')) {
+        body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
+      }
+      return;
+    }
+  }
+  // Event-driven observation over PushHub `swarm` channel (zero setInterval).
+  const cleanups = [];
+  const onSwarmFrame = (frame) => {
+    if (!details.isConnected || !details.open) {
+      _stopWaitingBlockObservation(details);
+      return;
+    }
+    const frameKey = String(frame?.swarm_key || frame?.taskId || frame?.swarm_id || '');
+    const frameConv = String(frame?.conv_id || frame?.convId || '');
+    if (swarmKey && frameKey && frameKey !== swarmKey && (!convId || frameConv !== convId)) return;
+    if (Array.isArray(frame?.agents)) {
+      _renderWaitingBlockStatus(details, frame);
+      if (frame.settled === true || frame.active === false || frame.type === 'swarm_done') {
+        const body = details.querySelector('.wait-block-body');
+        if (body && !body.querySelector('.wait-block-resolved')) {
+          body.insertAdjacentHTML('afterbegin', `<div class="wait-block-resolved">${escapeHtml(_waitText('waitBlock.resolved', 'Background work resolved.'))}</div>`);
+        }
+        _stopWaitingBlockObservation(details);
+      }
+    } else {
+      void _refreshWaitingBlockOnce(details);
+    }
+  };
+  if (typeof pushSubscribe === 'function' && swarmKey) {
+    pushSubscribe('swarm', swarmKey, onSwarmFrame);
+    cleanups.push(() => {
+      if (typeof pushUnsubscribe === 'function') pushUnsubscribe('swarm', swarmKey, onSwarmFrame);
+    });
+  }
+  if (typeof pushOnReconnect === 'function') {
+    const unsubReconnect = pushOnReconnect(() => { void _refreshWaitingBlockOnce(details); });
+    if (typeof unsubReconnect === 'function') cleanups.push(unsubReconnect);
+  }
+  _waitingBlockPolls.set(details, () => {
+    for (const fn of cleanups) { try { fn(); } catch (_ignored) {} }
+  });
+  void _refreshWaitingBlockOnce(details);
 }
 /* Feature-detect, not existence-detect (the push.js pattern): bare-node
  * harnesses stub `document = {}` without addEventListener, and an existence
@@ -6273,8 +6346,8 @@ function _startWaitingBlockPoll(details) {
 if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('toggle', (event) => {
   const details = event.target;
   if (!details?.classList?.contains('wait-block')) return;
-  if (details.open) _startWaitingBlockPoll(details);
-  else _stopWaitingBlockPoll(details);
+  if (details.open) _startWaitingBlockObservation(details);
+  else _stopWaitingBlockObservation(details);
 }, true);
 
 function _isSubscriptionRouteProvider(providerId, subProvider) {

@@ -1638,17 +1638,20 @@ async function _reconcileStuckSwarmPanelsOnce() {
         reconcileState.activeFingerprint = fingerprint;
         reconcileState.unchangedActivePolls = 0;
       }
-      /* A detached live swarm has no SSE owner, so retain status recovery but
-         back off when successive probes report the same facts. The scheduler
-         sleeps directly to the earliest due probe; 20→40→80→120s bounds both
-         browser wakeups, request noise, and terminal-detection delay. */
-      const backoffMs = Math.min(
-        120000,
-        _SW_RECONCILE_INTERVAL_MS
-          * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
-      );
-      reconcileState.nextProbeAt = now + backoffMs;
-      requestFollowup(backoffMs);
+      /* Live PushHub (`swarm` channel) + Conversation Sync v3 SSE now drive
+         active swarms and Rust hydrates `_swarmSnapshot` on every sync/history
+         read. When PushHub is connected, never arm the 20→40→80→120s periodic
+         self-rescue poll timer; only schedule a follow-up when push is offline. */
+      const pushLive = typeof pushIsConnected === 'function' && pushIsConnected() === true;
+      if (!pushLive) {
+        const backoffMs = Math.min(
+          120000,
+          _SW_RECONCILE_INTERVAL_MS
+            * (2 ** Math.min(reconcileState.unchangedActivePolls, 3)),
+        );
+        reconcileState.nextProbeAt = now + backoffMs;
+        requestFollowup(backoffMs);
+      }
       _swUpdateReconciledRound(entry, (round) => {
         round._swActiveConfirmedAt = now;
         round._swarmActive = true;
@@ -1709,6 +1712,13 @@ const _swReconciliationScheduler = createSwarmReconciliationScheduler({
 function _swDemandReconciliation(delayMs = _SW_RECONCILE_INTERVAL_MS) {
   if (typeof window === 'undefined') return;
   _swReconciliationScheduler.demand(delayMs);
+}
+
+if (typeof pushOnReconnect === 'function'
+    && typeof runtimeScope !== 'undefined'
+    && !runtimeScope.__swarmReconcileReconnectWired) {
+  runtimeScope.__swarmReconcileReconnectWired = true;
+  pushOnReconnect(() => { _swDemandReconciliation(0); });
 }
 
 /* Update elapsed nodes in place without defeating the render fingerprint. */

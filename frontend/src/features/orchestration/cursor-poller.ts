@@ -1,4 +1,12 @@
 import { orchestrationRegistry } from './registry';
+import {
+  attachTaskPush,
+  detachTaskPush,
+  ingestTaskEvent,
+  isTaskPushConnected,
+  isTaskTerminalEvent,
+  type TaskPushState,
+} from '../../core/task-event-transport';
 export interface TaskReplayEvent extends Record<string, unknown> {
   seq?: unknown;
 }
@@ -82,6 +90,10 @@ export interface CursorPollerOptions<
     context: TContext | null,
   ) => void;
   interval?: number;
+  /** Optional PushHub channel (e.g. 'orchestration') for push-first zero-poll delivery. */
+  pushChannel?: string;
+  /** Extract taskId from context when `pushChannel` is enabled. */
+  pushTaskId?: (context: TContext | null) => string;
 }
 
 export interface OrchestrationCursorPoller<TContext> {
@@ -164,6 +176,8 @@ export function createOrchestrationCursorPoller<
   let failures = 0;
   let timer: number | null = null;
   let context: TContext | null = null;
+  const pushState: TaskPushState = {};
+  let pushAttached = false;
 
   function later(callback: () => void, delay: number): number {
     return (options.setTimeout ?? window.setTimeout)(callback, delay);
@@ -189,6 +203,8 @@ export function createOrchestrationCursorPoller<
   function finish(): void {
     active = false;
     cancelTimer();
+    detachTaskPush(pushState);
+    pushAttached = false;
   }
 
   function stop(): void {
@@ -196,6 +212,8 @@ export function createOrchestrationCursorPoller<
     finish();
     context = null;
     failures = 0;
+    pushState._seqSeen = -1;
+    pushState._replayCursor = 0;
   }
 
   function schedule(runGeneration: number, delay: number): void {
@@ -295,8 +313,62 @@ export function createOrchestrationCursorPoller<
       options.onDone?.(response, requestContext);
       return;
     }
+    // Push-first: once caught up on an active PushHub channel, incoming push
+    // frames and onReconnect drive the run with zero periodic polling timer.
+    if (response.caught_up !== false && pushAttached && isTaskPushConnected()) {
+      return;
+    }
     schedule(runGeneration,
       response.caught_up === false ? 0 : (options.interval ?? 800));
+  }
+
+  function attachPush(runGeneration: number): void {
+    if (!options.pushChannel) return;
+    const rawId = options.pushTaskId
+      ? options.pushTaskId(context)
+      : String((context as Record<string, unknown> | null)?.taskId ?? '');
+    const taskId = rawId.trim();
+    if (!taskId) return;
+    pushAttached = true;
+    attachTaskPush(pushState, taskId, {
+      channel: options.pushChannel,
+      isCurrent: () => accepted(runGeneration),
+      isTerminal: () => false,
+      onReconnect: () => {
+        if (accepted(runGeneration)) void tick(runGeneration);
+      },
+      onEvent: (event) => {
+        if (!accepted(runGeneration)) return;
+        const acceptedEvent = ingestTaskEvent(pushState, event, (_s, ev) => ev);
+        if (!acceptedEvent) return;
+        const seq = typeof acceptedEvent.seq === 'number' ? acceptedEvent.seq : null;
+        if (seq !== null && seq + 1 > cursor) cursor = seq + 1;
+        const terminal = isTaskTerminalEvent(acceptedEvent);
+        const page = normalizeTaskReplayPage(
+          {
+            ok: true,
+            events: [acceptedEvent],
+            next_cursor: cursor,
+            caught_up: true,
+            done: terminal,
+          },
+          cursor,
+        ) as TPage & NormalizedTaskReplayPage;
+        void Promise.resolve(options.onResponse?.(page, context, cursor))
+          .then((keepGoing) => {
+            if (abandoned(runGeneration)) return;
+            if (terminal || keepGoing === false) {
+              finish();
+              options.onDone?.(page, context);
+            }
+          })
+          .catch((consumerError: unknown) => {
+            if (generation !== runGeneration) return;
+            finish();
+            options.onConsumerError?.(consumerError, context);
+          });
+      },
+    });
   }
 
   function start(startCursor?: number | null, nextContext?: TContext): number {
@@ -304,7 +376,10 @@ export function createOrchestrationCursorPoller<
     active = true;
     context = nextContext || {} as TContext;
     cursor = startCursor == null ? 0 : startCursor;
+    pushState._seqSeen = cursor - 1;
+    pushState._replayCursor = cursor;
     const runGeneration = generation;
+    attachPush(runGeneration);
     void tick(runGeneration);
     return runGeneration;
   }

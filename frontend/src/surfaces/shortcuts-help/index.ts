@@ -5,6 +5,7 @@
  * keyboard ergonomics, mounted inside a native `<dialog>` using `ui/lit.ts`.
  */
 import './surface.css';
+import { formatShortcutKeys, isMacPlatform } from '../../core/platform-shortcut';
 import { defineSurface, type SurfaceHandle } from '../runtime';
 import {
   renderShortcutsHelpView,
@@ -19,19 +20,20 @@ export interface ShortcutsHelpPorts {
   readonly onClose?: () => void;
 }
 
-export function buildShortcutSections(lang: string): ShortcutSection[] {
+export function buildShortcutSections(lang: string, isMac = isMacPlatform()): ShortcutSection[] {
   const isZh = lang === 'zh';
+  const keys = (tokens: readonly string[]) => formatShortcutKeys(tokens, isMac);
   return [
     {
       title: isZh ? '导航与命令' : 'Navigation & Commands',
       items: [
-        { label: isZh ? '打开统一命令面板' : 'Open Command Palette', keys: ['⌘', 'K'] },
-        { label: isZh ? '全文搜索历史对话' : 'Full-Text Transcript Search', keys: ['⌘', '⇧', 'F'] },
-        { label: isZh ? '打开变更文件审查抽屉' : 'Open Files Changed Review Drawer', keys: ['⌘', '⇧', 'D'] },
-        { label: isZh ? '切换侧边栏显示' : 'Toggle Sidebar', keys: ['⌘', 'B'] },
-        { label: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock', keys: ['⌘', '\\'] },
-        { label: isZh ? '打开设置' : 'Open Settings', keys: ['⌘', ','] },
-        { label: isZh ? '查看键盘快捷键矩阵' : 'Show Keyboard Shortcut Matrix', keys: ['⌘', '/'] },
+        { label: isZh ? '打开统一命令面板' : 'Open Command Palette', keys: keys(['Mod', 'K']) },
+        { label: isZh ? '全文搜索历史对话' : 'Full-Text Transcript Search', keys: keys(['Mod', 'Shift', 'F']) },
+        { label: isZh ? '打开变更文件审查抽屉' : 'Open Files Changed Review Drawer', keys: keys(['Mod', 'Shift', 'D']) },
+        { label: isZh ? '切换侧边栏显示' : 'Toggle Sidebar', keys: keys(['Mod', 'B']) },
+        { label: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock', keys: keys(['Mod', '\\']) },
+        { label: isZh ? '打开设置' : 'Open Settings', keys: keys(['Mod', ',']) },
+        { label: isZh ? '查看键盘快捷键矩阵' : 'Show Keyboard Shortcut Matrix', keys: keys(['Mod', '/']) },
         { label: isZh ? '快捷键速查（非输入态）' : 'Quick Shortcut Sheet (non-editing)', keys: ['?'] },
       ],
     },
@@ -39,7 +41,7 @@ export function buildShortcutSections(lang: string): ShortcutSection[] {
       title: isZh ? '对话与命令面板' : 'Conversation & Palette',
       items: [
         { label: isZh ? '发送消息' : 'Send Message', keys: ['Enter'] },
-        { label: isZh ? '输入框换行' : 'Insert Newline', keys: ['⇧', 'Enter'] },
+        { label: isZh ? '输入框换行' : 'Insert Newline', keys: keys(['Shift', 'Enter']) },
         { label: isZh ? '关闭当前弹窗 / 浮层' : 'Close Active Modal / Overlay', keys: ['Esc'] },
         { label: isZh ? '命令面板切换分类' : 'Cycle Palette Category', keys: ['Tab'] },
         { label: isZh ? '命令面板上下选择' : 'Navigate Palette Results', keys: ['↑', '↓'] },

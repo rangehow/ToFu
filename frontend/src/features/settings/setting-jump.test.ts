@@ -48,8 +48,9 @@ describe('SETTING_JUMP_TARGETS', () => {
   it('points every control-level key at an element id inside its tab panel', () => {
     for (const [key, target] of Object.entries(SETTING_JUMP_TARGETS)) {
       if (!target.elementId) continue; // tab-level target: tab switch is the landing
-      const panel = PANELS_BY_TAB[target.tab];
-      expect(panel, `${key} → panel ${target.tab}`).toBeTruthy();
+      const panelKey = target.subTab ?? target.tab;
+      const panel = PANELS_BY_TAB[panelKey];
+      expect(panel, `${key} → panel ${panelKey}`).toBeTruthy();
       expect(panel, `${key} → #${target.elementId}`).toContain(`id="${target.elementId}"`);
     }
   });
@@ -96,8 +97,18 @@ describe('resolveSettingJumpTarget', () => {
       .toEqual({ tab: 'general', elementId: 'settingDebugMode' });
   });
 
-  it('routes the local knowledge base to its Settings tab', () => {
-    expect(resolveSettingJumpTarget('knowledge')).toEqual({ tab: 'knowledge' });
+  it('maps consolidated model sub-tabs into the unified Models & Access hub', () => {
+    expect(resolveSettingJumpTarget('api')).toEqual({ tab: 'models-hub', subTab: 'api' });
+    expect(resolveSettingJumpTarget('models')).toEqual({ tab: 'models-hub', subTab: 'models' });
+    expect(resolveSettingJumpTarget('preset')).toEqual({ tab: 'models-hub', subTab: 'preset' });
+    expect(resolveSettingJumpTarget('oauth')).toEqual({ tab: 'models-hub', subTab: 'oauth' });
+  });
+
+  it('routes the local knowledge base via the top-level page registry', () => {
+    expect(resolvePageJumpTarget('knowledge-base')).toEqual({
+      entry: 'openKnowledgeBase',
+      nameKey: 'knowledge.title',
+    });
   });
 
   it('rejects unknown, empty, and non-string keys', () => {

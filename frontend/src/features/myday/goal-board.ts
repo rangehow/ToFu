@@ -14,7 +14,7 @@
  * Dependencies: injected goal API, translation, element, calendar and clock
  * ports; data is rendered with DOM text nodes only.
  */
-import { DISCLOSURE_CLASS } from '../../ui';
+import { createSkeleton, DISCLOSURE_CLASS } from '../../ui';
 import { MYDAY_PRESENTATION_ASSETS } from './presentation-assets';
 import {
   calendarMarks,
@@ -402,9 +402,9 @@ export function createMyDayGoalBoard(ports: MyDayGoalBoardPorts): Readonly<MyDay
       } else {
         for (let index = 0; index < 3; index += 1) {
           const skeleton = el('div', 'myday-task-skel');
-          const body = el('div', 'skel-body');
-          body.append(el('div', 'skel-line w75'), el('div', 'skel-line w45'));
-          skeleton.append(el('div', 'skel-check'), body);
+          const check = el('div', 'skel-check ui-skeleton');
+          const body = createSkeleton({ lines: 2, className: 'skel-body' }, doc);
+          skeleton.append(check, body);
           fragment.append(skeleton);
         }
       }

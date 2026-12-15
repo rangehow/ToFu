@@ -87,6 +87,9 @@ function openApplyModal(btn) {
   if (!code) return;
   _applyPendingCode = code.textContent || "";
 
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._ensureApplyCodeDialog === "function") {
+    runtimeScope._ensureApplyCodeDialog(closeApplyModal);
+  }
   var detectedPath = _detectFilePath(pre, code);
   var pathInput = document.getElementById("applyFilePath");
   if (pathInput) pathInput.value = detectedPath || "";
@@ -118,17 +121,25 @@ function openApplyModal(btn) {
   var confirmBtn = document.getElementById("applyConfirmBtn");
   if (confirmBtn) {
     confirmBtn.disabled = false;
-    confirmBtn.textContent = "Write File";
+    confirmBtn.textContent = typeof t === "function" ? t("applyCode.writeBtn") : "Write File";
   }
-  var modalEl = document.getElementById("applyModal");
-  if (modalEl) modalEl.classList.add("open");
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._openApplyCodeDialog === "function") {
+    runtimeScope._openApplyCodeDialog(closeApplyModal);
+  } else {
+    var modalEl = document.getElementById("applyModal");
+    if (modalEl) modalEl.classList.add("open");
+  }
   setTimeout(function () {
     document.getElementById("applyFilePath")?.focus();
   }, 100);
 }
 
 function closeApplyModal() {
-  document.getElementById("applyModal")?.classList.remove("open");
+  if (typeof runtimeScope !== "undefined" && typeof runtimeScope._closeApplyCodeDialog === "function") {
+    runtimeScope._closeApplyCodeDialog();
+  } else {
+    document.getElementById("applyModal")?.classList.remove("open");
+  }
   _applyPendingCode = "";
 }
 
@@ -163,8 +174,9 @@ async function confirmApplyCode() {
   var path = (pathEl && pathEl.value ? pathEl.value : "").trim();
   if (!path) {
     if (statusEl) {
+      var reqMsg = typeof t === "function" ? t("applyCode.pathRequired") : "Please enter a file path";
       statusEl.innerHTML =
-        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">Please enter a file path</div>';
+        '<div style="color:var(--error-text);font-size:12px;margin-top:8px">' + escapeHtml(reqMsg) + '</div>';
     }
     return;
   }
@@ -173,7 +185,7 @@ async function confirmApplyCode() {
   var btn = document.getElementById("applyConfirmBtn");
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "Writing…";
+    btn.textContent = typeof t === "function" ? t("applyCode.writing") : "Writing…";
   }
   if (statusEl) statusEl.innerHTML = "";
 
@@ -216,7 +228,7 @@ async function confirmApplyCode() {
     }
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "Write File";
+      btn.textContent = typeof t === "function" ? t("applyCode.writeBtn") : "Write File";
     }
   }
 }

@@ -32,7 +32,7 @@
 .depth-slider-value{
   display:inline-flex;
   align-items:center;
-  padding:calc(var(--space-1) / 2) var(--space-2);
+  padding:var(--space-0-5) var(--space-2);
   border-radius:var(--radius-pill);
   background:var(--accent-subtle);
   color:var(--accent);
@@ -183,6 +183,6 @@
 }
 /* Thinking-depth footer visibility follows the existing model capability gate. */
 /* Sticky footer inside the scrollable model dropdown so depth stays reachable on short viewports. */
-.ps-dd-depth-wrap{margin-top:calc(var(--space-1) * 1.25);padding-top:var(--space-2);border-top:1px solid var(--border);position:sticky;bottom:calc(var(--space-1) * -1.25);margin-bottom:calc(var(--space-1) * -1.25);padding-bottom:calc(var(--space-1) * 1.25);background:var(--bg-secondary);z-index:2}
+.ps-dd-depth-wrap{margin-top:var(--space-1-5);padding-top:var(--space-2);border-top:1px solid var(--border);position:sticky;bottom:calc(-1 * var(--space-1-5));margin-bottom:calc(-1 * var(--space-1-5));padding-bottom:var(--space-1-5);background:var(--bg-secondary);z-index:2}
 
 .depth-slider-notice{margin:calc(var(--space-2) - var(--space-1) / 4) 0 0;font-size:var(--font-size-xs);line-height:1.5;color:var(--text-secondary);white-space:normal}

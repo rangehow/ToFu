@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setUiTranslator } from './i18n-port';
 import { dismissAllToasts, toast } from './toast';
 
-describe('toast timer hygiene', () => {
+describe('toast timer hygiene and accessibility', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     document.body.innerHTML = '';
+    setUiTranslator((key) => (key === 'common.close' ? '关闭' : key));
   });
 
   afterEach(() => {
     dismissAllToasts();
+    setUiTranslator(null);
     vi.useRealTimers();
   });
 
@@ -33,5 +36,34 @@ describe('toast timer hygiene', () => {
     vi.advanceTimersByTime(3000);
     expect(document.querySelectorAll('.ui-toast')).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('renders localized close label, conversation source badge, click/keyboard jump, and hover pause', () => {
+    const onJump = vi.fn();
+    const handle = toast('', {
+      variant: 'success',
+      title: 'Task complete',
+      detail: 'Finished indexing',
+      hint: 'Click to open',
+      source: { label: 'from', title: 'Research Thread' },
+      duration: 4000,
+      onClick: onJump,
+    });
+    const closeBtn = handle.el.querySelector<HTMLButtonElement>('.ui-toast__close');
+    expect(closeBtn?.getAttribute('aria-label')).toBe('关闭');
+    expect(handle.el.querySelector('.ui-toast__source-title')?.textContent).toBe('Research Thread');
+    expect(handle.el.querySelector('.ui-toast__hint')?.textContent).toBe('Click to open');
+
+    // Hover pauses timer
+    handle.el.dispatchEvent(new MouseEvent('mouseenter'));
+    vi.advanceTimersByTime(5000);
+    expect(handle.el.isConnected).toBe(true);
+
+    // Keyboard Enter triggers onClick and dismisses
+    const body = handle.el.querySelector<HTMLElement>('.ui-toast__body')!;
+    expect(body.getAttribute('role')).toBe('button');
+    body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(onJump).toHaveBeenCalledTimes(1);
+    expect(handle.el.isConnected).toBe(false);
   });
 });

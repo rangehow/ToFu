@@ -249,13 +249,13 @@
     <div class="sidebar-header-actions">
       <!-- Sidebar header: command palette, search, debug, and settings. Network
            latency stays visible in the topbar instead of hiding behind a menu. -->
-      <button class="action-btn" id="commandPaletteBtn" data-tofu-action="openCommandPalette()" title="命令面板 (⌘K / Ctrl+K)" aria-label="Command Palette">
+      <button class="action-btn" id="commandPaletteBtn" data-tofu-action="openCommandPalette()" title="命令面板 (⌘K / Ctrl+K)" data-i18n-title="cp.ariaLabel" data-i18n-aria-label="cp.ariaLabel" aria-label="Command Palette">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
       </button>
       <button class="action-btn" id="sidebarSearchToggle" aria-controls="sidebarSearchWrapper" aria-expanded="false" data-tofu-action="toggleSidebarSearch()" title="搜索对话" data-i18n-title="sidebar.search">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
       </button>
-      <button class="action-btn" id="debugToggle" data-tofu-action="toggleDebug()" title="Debug" aria-label="Debug">
+      <button class="action-btn" id="debugToggle" data-tofu-action="toggleDebug()" title="Debug" aria-label="Debug" style="display:none">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9V8a3 3 0 0 1 6 0v1"/><path d="M8 9h8a1 1 0 0 1 1 1v5a5 5 0 0 1-10 0v-5a1 1 0 0 1 1-1"/><path d="M12 14v6"/><path d="M3 13h4M17 13h4M4 19l3.35-2M20 19l-3.35-2M4 7l3.75 2.4M20 7l-3.75 2.4"/></svg>
       </button>
       <button class="action-btn" data-tofu-action="openSettings()" title="设置" data-i18n-title="sidebar.settings">
@@ -358,13 +358,13 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
         <span class="topbar-tool-label" data-i18n="topbar.paper">Paper</span>
       </button>
+      <a class="topbar-tool-btn" id="knowledgeWorkspaceBtn" href="#/knowledge" data-workspace-link="knowledge" data-i18n-title="topbar.knowledgeTitle" title="Knowledge Studio — index, search & manage local documents">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h7M9 15h4"/></svg>
+        <span class="topbar-tool-label" data-i18n="settings.tabKnowledge">知识库</span>
+      </a>
       <button class="topbar-tool-btn" id="tradingModeBtn" data-tofu-action="openTradingMode()" title="Trading — portfolio, market intel & autopilot" style="display:none">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="m7 14 3.5-3.5 3 3L21 7"/><path d="M17 7h4v4"/></svg>
         <span class="topbar-tool-label" data-i18n="topbar.trading">Trading</span>
-      </button>
-      <button class="topbar-tool-btn" data-tofu-action="openDailyReport()" title="My Day — daily activity report">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-        <span class="topbar-tool-label" data-i18n="topbar.myday">My Day</span>
       </button>
       <button class="topbar-tool-btn" id="studioTopbarBtn" data-tofu-action="openOrchestration()" title="Orchestration Studio — design multi-agent workflows" style="display:none">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v3a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-3"/><path d="M12 13.5v2"/></svg>
@@ -383,12 +383,6 @@
           <div id="timerPanelContent"><div class="timer-panel-empty" data-i18n="timer.empty">No timers. The AI can create one with timer_create during a task.</div></div>
         </div>
       </span>
-      <!-- One-click Public Tunnel & Mobile QR Connect launcher with live tunnel status dot. -->
-      <button type="button" class="topbar-tool-btn remote-access-topbar-btn" id="remoteAccessTopbarBtn" data-tofu-action="openRemoteAccess()" data-active="false" data-i18n-title="devicesPage.remote.title" data-i18n-aria-label="devicesPage.remote.title" title="公网穿透与手机扫码连接" aria-label="公网穿透与手机扫码连接">
-        <span class="remote-access-topbar-dot" aria-hidden="true"></span>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
-        <span class="topbar-tool-label" data-remote-topbar-label data-i18n="devicesPage.hub.mobileConnectBtn">手机连接</span>
-      </button>
       <!-- Real-time network latency signal indicator (driven by push.js RTT probe).
            Kept in the topbar so the current connection quality is visible at a
            glance; it is not folded into a status menu. -->
@@ -418,6 +412,7 @@
 
   <!-- APPLICATION_SHELL_FRAGMENT:world_workspace -->
   <div id="devicesPageContainer"></div>
+  <div id="knowledgePageContainer"></div>
   <div class="chat-wrapper">
     <!-- Project Brain — read-only signal projection plus human Watch,
          Checker, decision-promotion, and Integration control surfaces. -->
@@ -518,10 +513,9 @@
       <div class="ri-main">
         <div class="debug-panel" id="debugPanel">
           <div class="debug-header">
-            <span id="debugTitle">调试消息</span>
+            <span id="debugTitle" data-i18n="debug.panelTitle">调试消息</span>
             <div style="display:flex;gap:4px;align-items:center;">
               <button class="debug-clear" id="debugCopyBtn" data-tofu-action="copyDebugContent()" data-i18n-title="debug.copyAllTooltip" title="复制全部">Copy</button>
-              <button class="debug-clear icon-box" data-tofu-action="closeDebug()" title="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></button>
             </div>
           </div>
           <div id="debugContent"></div>
@@ -575,28 +569,28 @@
             <nav class="turn-nav" id="turnNav" data-empty="true" data-i18n-aria-label="conversationBar.turns" aria-label="Turns"></nav>
           </div>
           <!-- ═══ Unified Modeless Deliverable Studio Bar (auto-surfaces when a conversation has Cinema/Slides/Report deliverables) ═══ -->
-          <div class="cinema-toolbar deliverable-bar" id="deliverableStudioBar" role="region" aria-label="Deliverable Studio">
+          <div class="cinema-toolbar deliverable-bar" id="deliverableStudioBar" role="region" data-i18n-aria-label="deliverable.studioBadge" aria-label="Deliverable Studio">
             <div class="cinema-toolbar-row">
               <span class="cinema-mode-badge">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16"/><path d="M17 4v16"/><path d="M2 12h20"/></svg>
-                <span>交付物工作台</span>
+                <span data-i18n="deliverable.studioBadge">交付物工作台</span>
               </span>
               <div class="cinema-stage-stepper" id="cinemaStageStepper" hidden>
-                <span class="cinema-stage-pill cinema-stage-active" data-stage="forensics">① 拉片</span>
-                <span class="cinema-stage-pill cinema-stage-pending" data-stage="plates">② 选图</span>
-                <span class="cinema-stage-pill cinema-stage-pending" data-stage="lock">③ 锁锚</span>
-                <span class="cinema-stage-pill cinema-stage-pending" data-stage="motion">④ 动态</span>
-                <span class="cinema-stage-pill cinema-stage-pending" data-stage="score">⑤ 配乐</span>
-                <span class="cinema-stage-pill cinema-stage-pending" data-stage="final">⑥ 成片</span>
+                <span class="cinema-stage-pill cinema-stage-active" data-stage="forensics" data-i18n="deliverable.stageForensics">① 拉片</span>
+                <span class="cinema-stage-pill cinema-stage-pending" data-stage="plates" data-i18n="deliverable.stagePlates">② 选图</span>
+                <span class="cinema-stage-pill cinema-stage-pending" data-stage="lock" data-i18n="deliverable.stageLock">③ 锁锚</span>
+                <span class="cinema-stage-pill cinema-stage-pending" data-stage="motion" data-i18n="deliverable.stageMotion">④ 动态</span>
+                <span class="cinema-stage-pill cinema-stage-pending" data-stage="score" data-i18n="deliverable.stageScore">⑤ 配乐</span>
+                <span class="cinema-stage-pill cinema-stage-pending" data-stage="final" data-i18n="deliverable.stageFinal">⑥ 成片</span>
               </div>
               <div class="deliverable-summary-pills" id="deliverableSummaryPills"></div>
               <span class="cinema-toolbar-spacer"></span>
-              <span class="cinema-spend-pill" id="cinemaSpendPill" title="本项目累计生成花费" hidden>$0.00</span>
-              <button type="button" class="cinema-toolbar-btn" id="cinemaDrawerToggleBtn" data-cinema-action="toggle-drawer" title="展开/收起工作区交付物抽屉">
-                <span>交付物</span>
+              <span class="cinema-spend-pill" id="cinemaSpendPill" data-i18n-title="deliverable.spendTitle" title="Cumulative generation spend for this project" hidden>$0.00</span>
+              <button type="button" class="cinema-toolbar-btn" id="cinemaDrawerToggleBtn" data-cinema-action="toggle-drawer" data-i18n-title="deliverable.drawerToggleTitle" title="Toggle workspace deliverables drawer">
+                <span data-i18n="deliverable.drawerLabel">交付物</span>
                 <span class="cinema-artifacts-count" id="cinemaArtifactsCount">0</span>
               </button>
-              <button type="button" class="cinema-toolbar-exit" data-cinema-action="dismiss-bar" title="收起交付物工作台">
+              <button type="button" class="cinema-toolbar-exit" data-cinema-action="dismiss-bar" data-i18n-title="deliverable.dismissTitle" data-i18n-aria-label="deliverable.dismissTitle" title="Dismiss Deliverable Studio bar">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
               </button>
             </div>
@@ -808,96 +802,43 @@
     </div>
 
     <div class="settings-body">
-      <!-- Tab Navigation (left sidebar) -->
+      <!-- Tab Navigation (left sidebar — consolidated 8 primary destinations + maintainer Experiments) -->
       <nav class="settings-tabs" aria-label="Settings" data-i18n-aria-label="settings.title">
-        <select class="settings-tab-select" id="settingsTabSelect" aria-label="Settings" data-i18n-aria-label="settings.title"></select>
         <div class="settings-tab-search-wrap">
-          <input type="search" class="settings-tab-search" id="settingsTabSearch" placeholder="筛选设置…" aria-label="Filter settings" autocomplete="off" spellcheck="false">
+          <input type="search" class="settings-tab-search" id="settingsTabSearch" data-i18n-placeholder="settings.filterPlaceholder" data-i18n-aria-label="settings.filterPlaceholder" placeholder="筛选设置…" aria-label="Filter settings" autocomplete="off" spellcheck="false">
         </div>
+        <select class="settings-tab-select" id="settingsTabSelect" aria-label="Settings" data-i18n-aria-label="settings.title"></select>
         <button class="settings-tab active" data-tab="general" data-tofu-action="switchSettingsTab('general')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
           <span data-i18n="settings.tabGeneral">通用</span>
         </button>
-        <button class="settings-tab" data-tab="edition" data-tofu-action="switchSettingsTab('edition')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
-          <span data-i18n="settings.tabEdition">版本与授权</span>
-        </button>
-        <button class="settings-tab" data-tab="preset" data-tofu-action="switchSettingsTab('preset')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
-          <span data-i18n="settings.tabModelSelection">模型选择</span>
-        </button>
-
-        <div class="settings-tab-group" data-i18n="settings.groupModels">模型接入</div>
-        <button class="settings-tab" data-tab="api" data-tofu-action="switchSettingsTab('api')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>
-          <span data-i18n="settings.tabProviders">服务商</span>
-        </button>
-        <button class="settings-tab" data-tab="models" data-tofu-action="switchSettingsTab('models')">
+        <button class="settings-tab" data-tab="models-hub" data-tofu-action="switchSettingsTab('models-hub')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l8 4.5v11L12 22l-8-4.5v-11z"/><path d="M4 6.5l8 4.5 8-4.5M12 11v11"/></svg>
-          <span data-i18n="settings.tabModels">模型</span>
+          <span data-i18n="settings.tabModelsHub">模型与接入</span>
         </button>
-        <button class="settings-tab" data-tab="oauth" data-tofu-action="switchSettingsTab('oauth')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h4a2 2 0 012 2v14a2 2 0 01-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
-          <span data-i18n="settings.tabOAuth">订阅登录</span>
+        <button class="settings-tab" data-tab="capabilities" data-tofu-action="switchSettingsTab('capabilities')">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span data-i18n="settings.tabCapabilities">能力与语音</span>
         </button>
-
-        <div class="settings-tab-group" data-i18n="settings.groupFeatures">能力</div>
-        <button class="settings-tab" data-tab="knowledge" data-tofu-action="switchSettingsTab('knowledge')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h7M9 15h4"/></svg>
-          <span data-i18n="settings.tabKnowledge">知识库</span>
+        <button class="settings-tab" data-tab="extensions" data-tofu-action="switchSettingsTab('extensions')">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <span data-i18n="settings.tabExtensions">工具与扩展</span>
         </button>
-        <button class="settings-tab" data-tab="search" data-tofu-action="switchSettingsTab('search')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span data-i18n="settings.tabSearch">搜索</span>
-        </button>
-        <button class="settings-tab" data-tab="translate" data-tofu-action="switchSettingsTab('translate')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2v3"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
-          <span data-i18n="settings.tabTranslate">翻译</span>
-        </button>
-        <button class="settings-tab" data-tab="speech" data-tofu-action="switchSettingsTab('speech')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-          <span data-i18n="settings.tabSpeech">语音识别</span>
-        </button>
-        <div class="settings-tab-group" data-i18n="settings.groupConnections">连接</div>
-        <button class="settings-tab" data-tab="network" data-tofu-action="switchSettingsTab('network')">
+        <button class="settings-tab" data-tab="connections" data-tofu-action="switchSettingsTab('connections')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z"/></svg>
-          <span data-i18n="settings.tabNetwork">网络</span>
-        </button>
-        <button class="settings-tab" data-tab="devices" data-tofu-action="switchSettingsTab('devices')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-          <span data-i18n="settings.tabDevices">设备</span>
+          <span data-i18n="settings.tabConnections">网络与资源</span>
         </button>
         <button class="settings-tab" data-tab="messaging" data-tofu-action="switchSettingsTab('messaging')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
           <span data-i18n="settings.tabMessaging">消息平台</span>
         </button>
-        <button class="settings-tab" data-tab="mcp" data-tofu-action="switchSettingsTab('mcp')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/><circle cx="12" cy="12" r="3"/><path d="M12 8V6m0 12v-2M8 12H6m12 0h-2"/></svg>
-          <span>MCP</span>
-        </button>
-        <button class="settings-tab" data-tab="skills" data-tofu-action="switchSettingsTab('skills')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
-          <span data-i18n="settings.tabSkills">Skills</span>
-        </button>
-        <button class="settings-tab" data-tab="tools" data-tofu-action="switchSettingsTab('tools')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-          <span data-i18n="settings.tabTools">工具</span>
-        </button>
-        <div class="settings-tab-group" data-i18n="settings.groupSystem">系统</div>
         <button class="settings-tab" data-tab="preferences" data-tofu-action="switchSettingsTab('preferences')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
           <span data-i18n="settings.tabPreferences">我的上下文</span>
         </button>
-        <button class="settings-tab" data-tab="database" data-tofu-action="switchSettingsTab('database')">
+        <button class="settings-tab" data-tab="system" data-tofu-action="switchSettingsTab('system')">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
-          <span data-i18n="settings.tabDatabase">数据库</span>
-        </button>
-        <!-- Relay-admin tabs (用户/定价/兑换码/支付) moved to the standalone
-             /admin console (static/admin.html). Settings is now pure
-             single-user config. -->
-        <button class="settings-tab" data-tab="advanced" data-tofu-action="switchSettingsTab('advanced')">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-          <span data-i18n="settings.tabAdvanced">高级</span>
+          <span data-i18n="settings.tabSystem">系统与数据</span>
         </button>
         <!-- Maintainer-only tab: stripped at render time in opensource builds
              (lib/settings_panels.MAINTAINER_ONLY_TABS); fragment excluded from
@@ -910,6 +851,7 @@
 
       <!-- Tab Content Panels -->
       <div class="settings-content">
+        <div class="settings-hub-subtabs" id="settingsHubSubtabs" role="tablist" hidden></div>
 
         <!-- ═══ General Tab ═══ -->
         <!-- ═══ General Tab ═══ (panel markup extracted to
@@ -1211,64 +1153,7 @@
   </div>
 </div>
 
-<!-- ★ My Day — Neo-Brutalist Tofu Block -->
-<div class="modal-overlay" id="dailyReportModal" data-tofu-action="if(event.target===this)closeDailyReport()">
-  <div class="modal myday-modal">
-    <!-- ── Left: Main task list ── -->
-    <div class="myday-main">
-      <div class="myday-header">
-        <div class="myday-header-top">
-          <div class="myday-title-area">
-            <div class="myday-tofu-face">
-              <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
-                <!-- Neo-brutalist tofu: sharp square, thick border, hard shadow face -->
-                <rect x="2" y="2" width="24" height="24" fill="currentColor" opacity="0.1" stroke="currentColor" stroke-width="2"/>
-                <rect x="8" y="10" width="3" height="3" fill="currentColor"/>
-                <rect x="17" y="10" width="3" height="3" fill="currentColor"/>
-                <line x1="10" y1="19" x2="18" y2="19" stroke="currentColor" stroke-width="2" stroke-linecap="square"/>
-              </svg>
-            </div>
-            <div>
-              <h2 class="myday-title" id="mydayTitle" data-i18n="myday.title">我的一天</h2>
-              <p class="myday-subtitle" id="mydaySubtitle"></p>
-            </div>
-          </div>
-          <div class="myday-header-actions">
-            <button class="myday-refresh-btn" id="mydayRefreshBtn" data-tofu-action="_mydayRefresh()" data-i18n-title="myday.refresh" title="刷新">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"/><path d="M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-            </button>
-            <button class="myday-close" data-tofu-action="closeDailyReport()" data-i18n-title="myday.close" title="关闭">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-            </button>
-          </div>
-        </div>
-        <!-- Progress bar -->
-        <div class="myday-progress" id="mydayProgress"></div>
-      </div>
-
-      <!-- Task list (scrollable) -->
-      <div class="myday-tasks-scroll" id="mydayTasksScroll">
-        <div id="mydayTokenCosts"></div>
-        <div class="myday-tasks" id="mydayTasks"></div>
-      </div>
-
-      <!-- Stats footer -->
-      <div class="myday-stats-bar" id="mydayStatsBar"></div>
-    </div>
-
-    <!-- ── Right: Mini calendar sidebar ── -->
-    <div class="myday-sidebar">
-      <div class="myday-cal-header" id="mydayCalHeader"></div>
-      <div class="myday-cal-grid" id="mydayCalGrid"></div>
-      <div class="myday-cal-legend">
-        <span class="cal-legend-item"><span class="cal-dot done"></span><span data-i18n="myday.done">完成</span></span>
-        <span class="cal-legend-item"><span class="cal-dot convs"></span><span data-i18n="myday.legendConvs">有对话</span></span>
-      </div>
-      <!-- Day cost summary in sidebar -->
-      <div class="myday-cal-info" id="mydayCalInfo"></div>
-    </div>
-  </div>
-</div>
+<!-- My Day (#dailyReportModal) mounts lazily as a native <dialog> via frontend/src/surfaces/myday-dialog/index.ts -->
 
 <!-- Preview Modal -->
 <div class="modal-overlay" id="previewModal" data-tofu-action="if(event.target===this||event.target===document.getElementById('previewBody'))closePreview()">
@@ -1321,150 +1206,8 @@
   </div>
 </div>
 
-<!-- ★ Browser Extension Modal — install, upgrade and status of the Tofu
-     browser extension (browser-extension.js). Opened from Settings → Search
-     & Web Access. Computer control shared this dialog as "Local Control"
-     until the owner removed it from the UI (2026-11-17). The card shows ONE
-     install instruction chosen by detected state; the Chrome LNA warning is a
-     browser-capability note inside the card. -->
-<div class="modal-overlay" id="browserExtensionModal" data-tofu-action="if(event.target===this)closeBrowserExtensionModal()">
-  <div class="modal browser-ext-modal">
-    <h3 data-i18n="settings.browserConnection">浏览器连接</h3>
-    <div class="be-cap">
-      <div class="be-cap-head">
-        <span class="be-cap-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
-        <span class="be-cap-text">
-          <strong data-i18n="browserExt.name">浏览器标签页</strong>
-          <span class="be-cap-status" id="beBrowserStatus">
-            <span class="browser-status-dot disconnected"></span>
-            <span class="be-status-text" data-i18n="browserExt.notInstalled">尚未安装</span>
-          </span>
-        </span>
-      </div>
-      <p class="be-cap-about" data-i18n="browserExt.about">读取你已打开的标签页内容，并代你点击、填表单、切换页面。</p>
-      <!-- Setup FLOOR, shipped as static markup: the install instruction is on
-           screen in the very first paint, before any status call returns.
-           browser-extension.js replaces it with a more specific instruction
-           once detection lands, or empties it when connected. -->
-      <div class="be-cap-setup" id="beBrowserSetup">
-        <p class="be-step" data-i18n="browserExt.download">下载扩展并解压，然后在 Chrome / Edge 里打开扩展管理页 → 开启「开发者模式」→「加载已解压的扩展程序」→ 选择解压出的文件夹。</p>
-        <button type="button" class="btn btn-primary btn-sm" id="beExtDownloadBtn" data-i18n="browser.stepDownloadBtn">下载扩展 ZIP</button>
-      </div>
-      <!-- Chrome 142+ Local Network Access guidance. Shown only when the
-           CONNECTED extension reports Chromium >= 142. -->
-      <div class="browser-lna-warning" id="browserLnaWarning" style="display:none">
-        <strong data-i18n="browser.lnaTitle">Chrome 142+ 可能反复弹出「访问本地网络设备」</strong>
-        <p data-i18n="browser.lnaDesc">从 Chrome 142 起，访问本地网络的网页会逐站弹出权限请求，多标签搜索时需反复点击。扩展无法代为授权，请用以下任一方式关闭提示：</p>
-        <p data-i18n-html="browser.lnaFlag"><strong>方式一（最快）</strong>：打开 <code class="copyable-url" style="cursor:pointer;border-bottom:1px dashed var(--accent-color)">chrome://flags/#local-network-access-check</code> → 设为 <strong>Disabled</strong> → 重启 Chrome。</p>
-        <p data-i18n-html="browser.lnaPolicy"><strong>方式二（持久）</strong>：放置一个 Chrome 托管策略文件，内容为：</p>
-        <code class="copyable-url" id="browserLnaPolicy" data-tooltip="点击复制" data-i18n-title="browser.clickToCopy"
-              style="cursor:pointer;display:block;padding:8px 10px;border-radius:6px;word-break:break-all;border:1px dashed var(--accent-color)">{ "LocalNetworkAccessAllowedForUrls": ["*"] }</code>
-        <p class="browser-lna-path" id="browserLnaPath" style="display:none"></p>
-      </div>
-    </div>
-
-    <div class="modal-actions">
-      <button class="btn btn-primary" data-tofu-action="closeBrowserExtensionModal()" data-i18n="browser.close">关闭</button>
-    </div>
-  </div>
-</div>
-
-<!-- ★ Memory Management Modal — v7 Tofu Block Design -->
-<div class="modal-overlay" id="memoryModal" data-tofu-action="if(event.target===this)closeMemoryModal()">
-  <div class="modal memory-modal">
-    <!-- Header — cream band with gold kintsugi -->
-    <div class="memory-modal-header">
-      <h3 class="memory-modal-title">Memory</h3>
-      <div class="memory-modal-subtitle" data-i18n="memory.title">记忆积累 · AI 自动学习并应用的知识库</div>
-      <button class="memory-modal-close" data-tofu-action="closeMemoryModal()" title="关闭" data-i18n-title="common.close">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-      </button>
-    </div>
-
-    <!-- Stats chips — tofu blocks -->
-    <div class="memory-stats" id="memoryStats"></div>
-
-    <!-- Toolbar: tabs + search -->
-    <div class="memory-toolbar">
-      <div class="memory-tabs">
-        <button class="memory-tab active" data-scope="all" data-tofu-action="switchMemoryTab('all')" data-i18n="memory.all">全部</button>
-        <button class="memory-tab" data-scope="project" data-tofu-action="switchMemoryTab('project')" data-i18n="memory.project">项目</button>
-        <button class="memory-tab" data-scope="global" data-tofu-action="switchMemoryTab('global')" data-i18n="memory.global">全局</button>
-      </div>
-      <div class="memory-search-box">
-        <svg class="memory-search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="text" id="memorySearchInput" placeholder="搜索记忆…" class="memory-search-input" data-tofu-action-input="filterMemoryList(this.value)" data-i18n-placeholder="memory.searchPh">
-      </div>
-    </div>
-
-    <!-- Memory list -->
-    <div class="memory-list" id="memoryList">
-      <div class="memory-empty">
-        <span class="memory-empty-icon"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3 4 4.5 4.5 0 0 1-3-4"/><path d="M12 18v4"/><path d="M8 18l-2 2"/><path d="M16 18l2 2"/></svg></span>
-        <div class="memory-empty-title" data-i18n="memory.emptyTitle">还没有积累任何记忆</div>
-        <div class="memory-empty-hint" data-i18n-html="memory.emptyHint">AI 在对话中发现有用模式时会自动保存记忆<br>你也可以点击下方「+ 新建」手动添加</div>
-      </div>
-    </div>
-
-    <!-- Add section -->
-    <div class="memory-add-section" id="memoryAddSection" style="display:none">
-      <div class="memory-add-header" data-i18n="memory.createNew">创建新记忆</div>
-      <input type="text" id="memoryNewName" placeholder="记忆名称 (短横线命名, e.g. react-hooks-convention)" class="memory-input" data-i18n-placeholder="memory.namePh">
-      <input type="text" id="memoryNewDesc" placeholder="简短描述 — 什么时候该使用这条记忆？" class="memory-input" data-i18n-placeholder="memory.descPh">
-      <textarea id="memoryNewBody" placeholder="记忆内容（支持 Markdown）…" class="memory-textarea" rows="5" data-i18n-placeholder="memory.bodyPh"></textarea>
-      <label class="memory-field-label" for="memoryNewTags" data-i18n="memory.tagsLabel">标签</label>
-      <input type="text" id="memoryNewTags" placeholder="例如：react, hooks, 前端" class="memory-input" data-i18n-placeholder="memory.tagsPh">
-      <div class="memory-field-hint" data-i18n="memory.tagsHint">逗号分隔的关键词，用于搜索过滤和让 AI 更精准地召回这条记忆（可选）</div>
-      <div class="memory-add-row">
-        <select id="memoryNewScope" class="memory-select">
-          <option value="project" data-i18n="memory.projectScope">项目级</option>
-          <option value="global" data-i18n="memory.globalScope">全局</option>
-        </select>
-        <button class="memory-action-btn memory-btn-on" style="flex:1" data-tofu-action="createMemoryFromModal()" data-i18n="memory.create">创建</button>
-      </div>
-    </div>
-    <div id="memoryModalStatus" class="memory-modal-status"></div>
-
-    <!-- Bottom action bar — cream band -->
-    <div class="memory-modal-footer">
-      <button class="memory-action-btn memory-btn-add" data-tofu-action="toggleMemoryAddForm()">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        <span data-i18n="memory.new">新建</span>
-      </button>
-      <button class="memory-action-btn memory-btn-add" data-tofu-action="_openSkillsStoreFromMemory()" title="在 Settings → Skills 中管理技能包（支持搜索、一键安装、文件浏览）" data-i18n-title="memory.openSkillsStore">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
-        <span data-i18n="memory.openSkillsStore">技能市场</span>
-      </button>
-      <input type="file" id="memoryInstallInput" accept=".zip,application/zip" style="display:none" data-tofu-action-change="installSkillFromFileInput(this)">
-      <div style="flex:1"></div>
-      <button class="memory-action-btn memory-btn-on" id="memoryModalToggleBtn" data-tofu-action="toggleMemoryFromModal()" data-i18n="memory.enableMemory">启用 Memory</button>
-    </div>
-
-    <!-- Drag-and-drop overlay — shown while a file is being dragged over the modal -->
-    <div class="memory-drop-overlay" id="memoryDropOverlay">
-      <div class="memory-drop-card">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        <div class="memory-drop-title" data-i18n="memory.dropTitle">松开鼠标以安装技能包</div>
-        <div class="memory-drop-hint" data-i18n="memory.dropHint">支持 Claude Skills / OpenClaw / AgentSkills 格式的 .zip</div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- ★ Apply Code Modal (NEW) -->
-<div class="modal-overlay" id="applyModal" data-tofu-action="if(event.target===this)closeApplyModal()">
-  <div class="modal apply-modal">
-    <h3>Apply Code to File</h3>
-    <label>Target File Path (relative to project root)</label>
-    <input type="text" id="applyFilePath" placeholder="src/main.py" value="">
-    <div class="apply-preview" id="applyPreview"></div>
-    <div id="applyStatus"></div>
-    <div class="modal-actions">
-      <button class="btn btn-secondary" data-tofu-action="closeApplyModal()">Cancel</button>
-      <button class="btn btn-primary" data-tofu-action="confirmApplyCode()" id="applyConfirmBtn">Write File</button>
-    </div>
-  </div>
-</div>
+<!-- Browser Extension (#browserExtensionModal), Memory (#memoryModal), and Apply Code (#applyModal)
+     mount lazily as native <dialog> surfaces on first open (frontend/src/surfaces/{browser-extension,memory,apply-code}-dialog/). -->
 
 <!-- Sidebar backdrop for mobile -->
 <div class="sidebar-backdrop" id="sidebarBackdrop" data-tofu-action="toggleSidebar()"></div>

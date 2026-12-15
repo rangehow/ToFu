@@ -843,7 +843,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
     }
 
     /// Resolve the highest-ranked authorized endpoint for an owner-scoped media
-    /// capability (`"image_gen"`, `"image"`, `"video_gen"`, `"audio_gen"`),
+    /// capability (`"image_gen"`, `"image"`, `"video_gen"`, `"audio_gen"`, `"tts"`),
     /// optionally preferring a specific `requested_model` and/or
     /// `preferred_provider_id`.
     pub fn resolve_media_capability(
@@ -854,6 +854,28 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
         requested_model: Option<&str>,
         preferred_provider_id: Option<&str>,
     ) -> Result<ResolvedProviderRoute, RouteResolveError> {
+        let mut candidates = self.resolve_media_candidates(
+            owner_user_id,
+            tenant_id,
+            capability,
+            requested_model,
+            preferred_provider_id,
+        )?;
+        Ok(candidates.remove(0))
+    }
+
+    /// Resolve ALL runnable authorized endpoints for an owner-scoped media
+    /// capability in deterministic rank order (explicit offerings plus
+    /// `tofu-model-routing` single-subscription auto-discovery and companion
+    /// `sub_credit_*` overflow accounts) so callers can overflow on 401/402/429.
+    pub fn resolve_media_candidates(
+        &self,
+        owner_user_id: u64,
+        tenant_id: &str,
+        capability: &str,
+        requested_model: Option<&str>,
+        preferred_provider_id: Option<&str>,
+    ) -> Result<Vec<ResolvedProviderRoute>, RouteResolveError> {
         if owner_user_id == 0 {
             return Err(RouteResolveError::new(
                 RouteResolveErrorKind::OwnerScopeMismatch,
@@ -964,6 +986,23 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
 
         ranked.sort_by_key(|(mm, pm, prio, oid, _)| (*mm, *pm, *prio, oid.clone()));
 
+        let mut out: Vec<ResolvedProviderRoute> = Vec::new();
+        let mut seen: std::collections::HashSet<(String, String, String, String, String, String)> =
+            std::collections::HashSet::new();
+        let mut push_unique = |route: ResolvedProviderRoute| {
+            let key = (
+                route.provider_id.clone(),
+                route.deployment_id.clone(),
+                route.connection_id.clone(),
+                route.credential_id.clone(),
+                route.account_id.clone(),
+                route.wire_model_id.clone(),
+            );
+            if seen.insert(key) {
+                out.push(route);
+            }
+        };
+
         let mut last_err: Option<RouteResolveError> = None;
         for (_, _, _, offering_id, model_id) in ranked {
             let lookup = RouteLookup {
@@ -973,7 +1012,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 ..RouteLookup::for_model(owner_user_id, model_id)
             };
             match self.resolve(&lookup) {
-                Ok(route) => return Ok(route),
+                Ok(route) => push_unique(route),
                 Err(err) => last_err = Some(err),
             }
         }
@@ -983,14 +1022,14 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
             lookup.tenant_id = tenant_id.to_owned();
             lookup.preferred_provider_id = preferred_provider_id.map(str::to_owned);
             if let Ok(route) = self.resolve(&lookup) {
-                return Ok(route);
+                push_unique(route);
             }
         }
 
-        // Single-subscription auto-discovery fallback: compile unlocked multimodal
-        // capabilities from bound subscriptions/credentials via `tofu-model-routing`
-        // so binding ONE subscription unlocks all supported image/video/music/speech
-        // agent tools without manual per-model offering registration.
+        // Single-subscription auto-discovery & companion-credit overflow:
+        // compile unlocked multimodal routes via `tofu-model-routing` so
+        // binding ONE subscription unlocks all supported image/video/music/speech
+        // tools and automatically overflows across OAuth accounts + companion credits.
         if let Some(modality) =
             tofu_contracts::generated_media_generation::MediaModality::parse(capability)
         {
@@ -1077,7 +1116,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     &cand.base_url,
                     &cand.capability.creator_id,
                 );
-                return Ok(ResolvedProviderRoute {
+                push_unique(ResolvedProviderRoute {
                     provider_id: cand.capability.provider_id.clone(),
                     offering_id: cand.capability.offering_id.clone(),
                     deployment_id: cand.capability.deployment_id.clone(),
@@ -1114,6 +1153,10 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     oauth_context: None,
                 });
             }
+        }
+
+        if !out.is_empty() {
+            return Ok(out);
         }
 
         Err(last_err.unwrap_or_else(|| {

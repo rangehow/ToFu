@@ -526,21 +526,85 @@ pub(super) async fn post_bytes_until_stopped(
     }
 }
 
-/// Stream SSE lines from an upstream HTTP/HTTPS POST endpoint into `line_tx`.
-/// Returns `Ok(status)` or `Err(OutboundError)`.
-pub(crate) async fn stream_post_lines(
+/// Pre-opened upstream HTTP response stream whose status & headers have already
+/// been received before emitting any SSE frames downstream (enabling true
+/// pre-first-byte multi-candidate failover on 401/402/429/5xx).
+pub(crate) struct OpenedStreamResponse {
+    pub status: u16,
+    resp: reqwest::Response,
+    chunk_timeout: Duration,
+}
+
+impl OpenedStreamResponse {
+    /// Drain up to `max_bytes` from a non-2xx upstream response for error diagnostics.
+    pub(crate) async fn read_error_body(mut self, max_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < max_bytes {
+            let chunk_res = tokio::time::timeout(self.chunk_timeout, self.resp.chunk()).await;
+            let Ok(Ok(Some(chunk))) = chunk_res else {
+                break;
+            };
+            let take = (max_bytes - out.len()).min(chunk.len());
+            out.extend_from_slice(&chunk[..take]);
+        }
+        out
+    }
+
+    /// Stream decoded UTF-8 lines from the already-opened upstream response into `line_tx`.
+    pub(crate) async fn stream_lines_into(
+        mut self,
+        line_tx: mpsc::Sender<String>,
+    ) -> Result<u16, OutboundError> {
+        let status = self.status;
+        let mut pending = Vec::<u8>::new();
+        loop {
+            let chunk_opt = tokio::time::timeout(self.chunk_timeout, self.resp.chunk())
+                .await
+                .map_err(|_| OutboundError::timeout("Upstream stream timed out"))?
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        OutboundError::timeout("Upstream stream timed out")
+                    } else {
+                        OutboundError::network(format!("Stream read error: {e}"))
+                    }
+                })?;
+            let Some(chunk) = chunk_opt else {
+                break;
+            };
+            pending.extend_from_slice(&chunk);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned();
+                if line_tx.send(line).await.is_err() {
+                    return Ok(status);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let tail = String::from_utf8_lossy(&pending)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            let _ = line_tx.send(tail).await;
+        }
+        Ok(status)
+    }
+}
+
+/// Send an upstream HTTP/HTTPS POST request and await ONLY the response headers/status.
+pub(crate) async fn open_post_stream(
     raw_url: &str,
     headers: &[(String, String)],
     body: Vec<u8>,
     timeout_secs: u64,
-    line_tx: mpsc::Sender<String>,
-) -> Result<u16, OutboundError> {
+) -> Result<OpenedStreamResponse, OutboundError> {
     let parsed = parse_http_url(raw_url)?;
     let client = shared_reqwest_client_for_url(&parsed, false)?;
     let req = build_reqwest_request(&client, "POST", parsed, headers, Some(body))?;
 
     let chunk_timeout = Duration::from_secs(timeout_secs.max(1));
-    let mut resp = tokio::time::timeout(chunk_timeout, req.send())
+    let resp = tokio::time::timeout(chunk_timeout, req.send())
         .await
         .map_err(|_| OutboundError::timeout("Upstream connect timed out"))?
         .map_err(|e| {
@@ -550,41 +614,25 @@ pub(crate) async fn stream_post_lines(
                 OutboundError::network(format!("Upstream connect failed: {e}"))
             }
         })?;
-
     let status = resp.status().as_u16();
-    let mut pending = Vec::<u8>::new();
-    loop {
-        let chunk_opt = tokio::time::timeout(chunk_timeout, resp.chunk())
-            .await
-            .map_err(|_| OutboundError::timeout("Upstream stream timed out"))?
-            .map_err(|e| {
-                if e.is_timeout() {
-                    OutboundError::timeout("Upstream stream timed out")
-                } else {
-                    OutboundError::network(format!("Stream read error: {e}"))
-                }
-            })?;
-        let Some(chunk) = chunk_opt else {
-            break;
-        };
-        pending.extend_from_slice(&chunk);
-        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes)
-                .trim_end_matches(['\r', '\n'])
-                .to_owned();
-            if line_tx.send(line).await.is_err() {
-                return Ok(status);
-            }
-        }
-    }
-    if !pending.is_empty() {
-        let tail = String::from_utf8_lossy(&pending)
-            .trim_end_matches(['\r', '\n'])
-            .to_owned();
-        let _ = line_tx.send(tail).await;
-    }
-    Ok(status)
+    Ok(OpenedStreamResponse {
+        status,
+        resp,
+        chunk_timeout,
+    })
+}
+
+/// Stream SSE lines from an upstream HTTP/HTTPS POST endpoint into `line_tx`.
+/// Returns `Ok(status)` or `Err(OutboundError)`.
+pub(crate) async fn stream_post_lines(
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    timeout_secs: u64,
+    line_tx: mpsc::Sender<String>,
+) -> Result<u16, OutboundError> {
+    let opened = open_post_stream(raw_url, headers, body, timeout_secs).await?;
+    opened.stream_lines_into(line_tx).await
 }
 
 #[cfg(test)]

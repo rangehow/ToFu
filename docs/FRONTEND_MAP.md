@@ -45,13 +45,14 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 
 ## Typed Endpoint Registry (`frontend/src/api/endpoint-registry/`)
 
-66 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
+69 domain modules (all HTTP calls route through `frontend/src/api/transport.ts`):
 
 - `activity` — `frontend/src/api/endpoint-registry/activity.ts`
 - `artifacts` — `frontend/src/api/endpoint-registry/artifacts.ts`
 - `attach` — `frontend/src/api/endpoint-registry/attach.ts`
 - `audio` — `frontend/src/api/endpoint-registry/audio.ts`
 - `auth-sources` — `frontend/src/api/endpoint-registry/auth-sources.ts`
+- `bootstrap` — `frontend/src/api/endpoint-registry/bootstrap.ts`
 - `browser` — `frontend/src/api/endpoint-registry/browser.ts`
 - `channels` — `frontend/src/api/endpoint-registry/channels.ts`
 - `chat` — `frontend/src/api/endpoint-registry/chat.ts`
@@ -72,6 +73,7 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 - `health` — `frontend/src/api/endpoint-registry/health.ts`
 - `idempotent-write` — `frontend/src/api/endpoint-registry/idempotent-write.ts`
 - `images` — `frontend/src/api/endpoint-registry/images.ts`
+- `keys` — `frontend/src/api/endpoint-registry/keys.ts`
 - `knowledge` — `frontend/src/api/endpoint-registry/knowledge.ts`
 - `licensing` — `frontend/src/api/endpoint-registry/licensing.ts`
 - `local-serve` — `frontend/src/api/endpoint-registry/local-serve.ts`
@@ -113,12 +115,13 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 - `user-context` — `frontend/src/api/endpoint-registry/user-context.ts`
 - `users` — `frontend/src/api/endpoint-registry/users.ts`
 - `videos` — `frontend/src/api/endpoint-registry/videos.ts`
+- `webhooks` — `frontend/src/api/endpoint-registry/webhooks.ts`
 
 ## Settings Panel Fragments (`frontend/src/settings-panels/`)
 
-All 26 panel fragments are authored here and published verbatim to `static/settings_panels/` by `npm run generate:settings-panels`:
+All 27 panel fragments are authored here and published verbatim to `static/settings_panels/` by `npm run generate:settings-panels`:
 
-`advanced`, `api`, `database`, `devices`, `edition`, `feishu`, `general`, `github`, `knowledge`, `mcp`, `messaging`, `models`, `network`, `oauth`, `preferences`, `preset`, `qq`, `search`, `skills`, `speech`, `telegram`, `tools`, `translate`, `webhook`, `wechat`, `wecom`
+`advanced`, `api`, `database`, `devices`, `edition`, `feishu`, `general`, `github`, `integrations`, `knowledge`, `mcp`, `messaging`, `models`, `network`, `oauth`, `preferences`, `preset`, `qq`, `search`, `skills`, `speech`, `telegram`, `tools`, `translate`, `webhook`, `wechat`, `wecom`
 
 ## Stylesheet Architecture & Budgets
 

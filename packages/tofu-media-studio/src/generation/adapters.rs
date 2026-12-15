@@ -970,13 +970,45 @@ impl MediaGenerationAdapter for GoogleGeminiAdapter {
                 }
                 if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data")) {
                     if let Some(b64) = inline.get("data").and_then(Value::as_str) {
-                        let mime = inline
+                        let raw_mime = inline
                             .get("mimeType")
                             .or_else(|| inline.get("mime_type"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
+                            .and_then(Value::as_str);
+                        let decoded = decode_base64_flex(b64)?;
+                        let (bytes, mime) = if raw_mime.is_some_and(|m| {
+                            let lower = m.to_ascii_lowercase();
+                            lower.starts_with("audio/l16") || lower.starts_with("audio/pcm")
+                        }) {
+                            let sample_rate = raw_mime
+                                .and_then(|m| {
+                                    m.split(';').find_map(|seg| {
+                                        seg.trim()
+                                            .strip_prefix("rate=")
+                                            .and_then(|r| r.trim().parse::<u32>().ok())
+                                    })
+                                })
+                                .unwrap_or(24_000);
+                            let data_len = u32::try_from(decoded.len()).unwrap_or(u32::MAX - 36);
+                            let mut wav = Vec::with_capacity(44 + decoded.len());
+                            wav.extend_from_slice(b"RIFF");
+                            wav.extend_from_slice(&data_len.saturating_add(36).to_le_bytes());
+                            wav.extend_from_slice(b"WAVEfmt ");
+                            wav.extend_from_slice(&16u32.to_le_bytes());
+                            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+                            wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+                            wav.extend_from_slice(&sample_rate.to_le_bytes());
+                            wav.extend_from_slice(&sample_rate.saturating_mul(2).to_le_bytes());
+                            wav.extend_from_slice(&2u16.to_le_bytes());
+                            wav.extend_from_slice(&16u16.to_le_bytes());
+                            wav.extend_from_slice(b"data");
+                            wav.extend_from_slice(&data_len.to_le_bytes());
+                            wav.extend_from_slice(&decoded);
+                            (wav, Some("audio/wav".to_owned()))
+                        } else {
+                            (decoded, raw_mime.map(str::to_owned))
+                        };
                         assets.push(RawGeneratedAsset {
-                            bytes: decode_base64_flex(b64)?,
+                            bytes,
                             mime_hint: mime,
                             duration_s: None,
                             revised_prompt: None,

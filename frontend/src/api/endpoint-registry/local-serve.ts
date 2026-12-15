@@ -9,6 +9,19 @@ export function createLocalServeEndpoints(ports: EndpointPorts) {
         (purpose ? '?purpose=' + encodeURIComponent(purpose) : ''),
       { onError: 'null' }),
     deployments: () => get('/api/v4/local-serve/deployments', { onError: 'null' }),
+    discover: (signal?: AbortSignal) => get<{
+      candidates?: Array<{
+        id: string;
+        category: string;
+        subtype: string;
+        name: string;
+        provider: string;
+        endpoint?: string;
+        detail?: string;
+        already_registered?: boolean;
+      }>;
+      scanned_at_ms?: number;
+    }>('/api/v4/resources/hub/discover', { onError: 'null', signal }),
   };
   return localServe;
 }

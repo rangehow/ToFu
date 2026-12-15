@@ -93,7 +93,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "错误",
             "portfolio_disposition_busy": "暂不可接受",
             "portfolio_disposition_target_missing": "目标不存在",
-            "portfolio_disposition_start_failed": "启动失败"
+            "portfolio_disposition_start_failed": "启动失败",
+            "memory_graduations_title": "待晋升经验（≥3×）：{count}",
+            "memory_graduation_line": "  {name}（复用 {count}×）· 可在 Memory 面板一键晋升为 Skill / 规则"
         },
         "en": {
             "title": "Daily digest",
@@ -172,7 +174,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "error",
             "portfolio_disposition_busy": "busy",
             "portfolio_disposition_target_missing": "target missing",
-            "portfolio_disposition_start_failed": "start failed"
+            "portfolio_disposition_start_failed": "start failed",
+            "memory_graduations_title": "Memories ready to promote (≥3×): {count}",
+            "memory_graduation_line": "  {name} ({count}×) · promote to Skill or rule in Memory"
         },
         "ja": {
             "title": "デイリーダイジェスト",
@@ -251,7 +255,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "エラー",
             "portfolio_disposition_busy": "現在受理できません",
             "portfolio_disposition_target_missing": "対象なし",
-            "portfolio_disposition_start_failed": "開始失敗"
+            "portfolio_disposition_start_failed": "開始失敗",
+            "memory_graduations_title": "昇格候補の記憶（≥3×）：{count}",
+            "memory_graduation_line": "  {name}（{count}×）· Memory パネルから Skill / ルールへ昇格可能"
         },
         "ko": {
             "title": "데일리 다이제스트",
@@ -330,7 +336,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "오류",
             "portfolio_disposition_busy": "현재 수락 불가",
             "portfolio_disposition_target_missing": "대상 없음",
-            "portfolio_disposition_start_failed": "시작 실패"
+            "portfolio_disposition_start_failed": "시작 실패",
+            "memory_graduations_title": "승격 대기 경험 (≥3×): {count}",
+            "memory_graduation_line": "  {name} ({count}×) · Memory 패널에서 Skill / 규칙으로 승격 가능"
         },
         "fr": {
             "title": "Résumé quotidien",
@@ -409,7 +417,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "erreur",
             "portfolio_disposition_busy": "indisponible",
             "portfolio_disposition_target_missing": "cible absente",
-            "portfolio_disposition_start_failed": "échec du démarrage"
+            "portfolio_disposition_start_failed": "échec du démarrage",
+            "memory_graduations_title": "Souvenirs prêts à promouvoir (≥3×) : {count}",
+            "memory_graduation_line": "  {name} ({count}×) · à promouvoir en Skill ou règle dans Memory"
         },
         "de": {
             "title": "Tagesübersicht",
@@ -488,7 +498,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "Fehler",
             "portfolio_disposition_busy": "derzeit nicht annehmbar",
             "portfolio_disposition_target_missing": "Ziel fehlt",
-            "portfolio_disposition_start_failed": "Start fehlgeschlagen"
+            "portfolio_disposition_start_failed": "Start fehlgeschlagen",
+            "memory_graduations_title": "Erinnerungen bereit zur Hochstufung (≥3×): {count}",
+            "memory_graduation_line": "  {name} ({count}×) · in Memory zu Skill oder Regel hochstufen"
         },
         "ru": {
             "title": "Ежедневная сводка",
@@ -567,7 +579,9 @@ fn build_catalogs() -> HashMap<&'static str, Map<String, Value>> {
             "portfolio_cause_error": "ошибка",
             "portfolio_disposition_busy": "сейчас не может принять",
             "portfolio_disposition_target_missing": "цель отсутствует",
-            "portfolio_disposition_start_failed": "ошибка запуска"
+            "portfolio_disposition_start_failed": "ошибка запуска",
+            "memory_graduations_title": "Записи к повышению (≥3×): {count}",
+            "memory_graduation_line": "  {name} ({count}×) · можно повысить до Skill или правила в Memory"
         }
     }"#;
     let base: Value = serde_json::from_str(RAW_CATALOGS).expect("valid digest catalogs JSON");

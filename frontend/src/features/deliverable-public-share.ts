@@ -11,6 +11,7 @@ import { createAlert, createButton, createDialog, toast } from '../ui';
 
 export interface PublicDeliverablePublishPayload {
   artifact_id?: string;
+  media_asset_id?: string;
   title?: string;
   content?: string;
   format?: string;
@@ -26,6 +27,7 @@ export interface PublicDeliverableShare {
   kind: string;
   format: string;
   artifact_id?: string | null;
+  media_asset_id?: string | null;
   filename?: string | null;
   mime?: string | null;
   path: string;

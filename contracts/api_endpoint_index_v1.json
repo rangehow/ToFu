@@ -2711,6 +2711,25 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/bootstrap",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read-only aggregated first-screen workspace bootstrap payload",
+      "tags": [
+        "v4"
+      ],
+      "scope": null,
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/bootstrap.rs",
+      "handler": "get_bootstrap",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/bootstrap.rs"
+      ]
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/browser/access",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -19692,6 +19711,48 @@
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
         "packages/tofu-front-rs/host/src/routes/compat_llm/sse.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/responses/<response_id>",
+      "transport": "http",
+      "responseContract": null,
+      "summary": "Delete a stored OpenAI-compatible Response object",
+      "tags": [
+        "compat:openai"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+      "handler": "responses_delete",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/compat_llm.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/v1/responses/<response_id>",
+      "transport": "http",
+      "responseContract": null,
+      "summary": "Retrieve a stored OpenAI-compatible Response object",
+      "tags": [
+        "compat:openai"
+      ],
+      "scope": "chat",
+      "public": false,
+      "requiredScopes": [
+        "chat"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/compat_llm.rs",
+      "handler": "responses_get",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/compat_llm.rs"
       ]
     }
   ],

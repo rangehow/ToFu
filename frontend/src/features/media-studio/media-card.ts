@@ -74,6 +74,8 @@ export interface MediaCardActionHandlers {
   onCancel?: (generationId: string) => void;
   onRetry?: (card: UnifiedMediaCardModel, slotIndex?: number) => void;
   onRemix?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
+  onInsertChat?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
+  onSharePublic?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
   onImportSlides?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
   onImportVideo?: (card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView) => void;
 }
@@ -213,6 +215,16 @@ function renderActionBarHtml(card: UnifiedMediaCardModel, primaryAsset?: Unified
   if (assetUrl && (card.modality === 'image' || card.modality === 'video')) {
     actions.push(
       `<button type="button" class="ms-action-btn" data-media-action="remix" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}">Remix 重绘</button>`,
+    );
+  }
+  if (assetUrl) {
+    actions.push(
+      `<button type="button" class="ms-action-btn" data-media-action="insert-chat" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset?.assetId || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">插入对话</button>`,
+    );
+  }
+  if (primaryAsset?.assetId) {
+    actions.push(
+      `<button type="button" class="ms-action-btn" data-media-action="share-public" data-gen-id="${escapeHtml(card.generationId)}" data-asset-url="${escapeHtml(assetUrl)}" data-asset-id="${escapeHtml(primaryAsset.assetId)}" data-mime="${escapeHtml(primaryAsset.mimeType || '')}" data-filename="${escapeHtml(primaryAsset.filename || '')}" data-modality="${card.modality}" data-prompt="${escapeHtml(card.prompt)}">公网分享</button>`,
     );
   }
   if (assetUrl && card.modality === 'image') {
@@ -530,6 +542,41 @@ export function wireUnifiedMediaCardInteractions(
           assets: assetUrl ? [{ url: assetUrl, modality, assetId: target.dataset.assetId || undefined, ok: true }] : [],
         });
       }
+      return;
+    }
+    if (action === 'insert-chat' && handlers.onInsertChat) {
+      const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
+      const modality = (target.dataset.modality as MediaModality) || card?.modality || 'image';
+      const synthetic: UnifiedMediaCardModel = card || {
+        generationId: genId,
+        modality,
+        status: 'ready',
+        prompt: target.dataset.prompt || '',
+        modelId: '',
+        assets: assetUrl ? [{ url: assetUrl, assetId: target.dataset.assetId || undefined, modality, ok: true }] : [],
+      };
+      handlers.onInsertChat(synthetic, synthetic.assets[0]);
+      return;
+    }
+    if (action === 'share-public' && handlers.onSharePublic) {
+      const assetUrl = target.dataset.assetUrl || card?.assets[0]?.url || '';
+      const modality = (target.dataset.modality as MediaModality) || card?.modality || 'image';
+      const synthetic: UnifiedMediaCardModel = card || {
+        generationId: genId,
+        modality,
+        status: 'ready',
+        prompt: target.dataset.prompt || '',
+        modelId: '',
+        assets: assetUrl ? [{
+          url: assetUrl,
+          assetId: target.dataset.assetId || undefined,
+          mimeType: target.dataset.mime || undefined,
+          filename: target.dataset.filename || undefined,
+          modality,
+          ok: true,
+        }] : [],
+      };
+      handlers.onSharePublic(synthetic, synthetic.assets[0]);
       return;
     }
     if (action === 'import-slides' && handlers.onImportSlides) {

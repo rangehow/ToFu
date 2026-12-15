@@ -4,6 +4,7 @@
 import type { ApiTransport } from '../transport';
 import type { EndpointPorts } from './contracts';
 import { createEndpointPorts } from './ports';
+import { createBootstrapEndpoints } from './bootstrap';
 import { createFoldersEndpoints } from './folders';
 import { createUsersEndpoints } from './users';
 import { createPaperFoldersEndpoints } from './paper-folders';
@@ -75,6 +76,7 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     ApiError: transport.ApiError,
     _resolve: transport.resolvePath,
     pageRequestId: transport.pageRequestId,
+    bootstrap: createBootstrapEndpoints(ports),
     folders: createFoldersEndpoints(ports),
     users: createUsersEndpoints(ports),
     paperFolders: createPaperFoldersEndpoints(ports),
@@ -136,6 +138,7 @@ export function createEndpointRegistry(transport: ApiTransport, readLanguage: ()
     ApiError: ApiTransport['ApiError'];
     _resolve: ApiTransport['resolvePath'];
     pageRequestId: ApiTransport['pageRequestId'];
+    bootstrap: ReturnType<typeof createBootstrapEndpoints>;
     folders: ReturnType<typeof createFoldersEndpoints>;
     users: ReturnType<typeof createUsersEndpoints>;
     paperFolders: ReturnType<typeof createPaperFoldersEndpoints>;

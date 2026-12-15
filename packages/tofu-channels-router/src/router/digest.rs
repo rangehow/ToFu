@@ -277,6 +277,11 @@ fn render_digest_body(payload: &Value) -> Value {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
     let portfolio_counts = payload.get("portfolio_counts").and_then(Value::as_object);
+    let memory_graduations = payload
+        .get("memory_graduations")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     let mut sections: Vec<String> = Vec::new();
 
@@ -429,6 +434,43 @@ fn render_digest_body(payload: &Value) -> Value {
         sections.push(psec.to_string());
     }
 
+    // 7. Recurring ≥3× memories ready to graduate into Skills / durable rules.
+    if !memory_graduations.is_empty() {
+        let mut lines = Vec::new();
+        for item in memory_graduations {
+            let name = sanitize_owner_copy(
+                item.get("name")
+                    .or_else(|| item.get("title"))
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            if name.is_empty() {
+                continue;
+            }
+            let rec = item
+                .get("recurrence_count")
+                .or_else(|| item.get("recurrenceCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(3)
+                .to_string();
+            lines.push(format_template(
+                copy_str(copy, "memory_graduation_line"),
+                &[("name", &name), ("count", &rec)],
+            ));
+        }
+        if !lines.is_empty() {
+            let gcount = lines.len().to_string();
+            let mut block = vec![format_template(
+                copy_str(copy, "memory_graduations_title"),
+                &[("count", &gcount)],
+            )];
+            block.extend(lines);
+            sections.push(block.join("\n"));
+        }
+    }
+
     if sections.is_empty() {
         return json!({ "text": Value::Null, "counts": {} });
     }
@@ -453,6 +495,10 @@ fn render_digest_body(payload: &Value) -> Value {
     counts.insert("faults".to_string(), json!(faults.len()));
     counts.insert("deliveries".to_string(), json!(deliveries.len()));
     counts.insert("silent_projects".to_string(), json!(silent.len()));
+    counts.insert(
+        "memory_graduations".to_string(),
+        json!(memory_graduations.len()),
+    );
     counts.insert("language".to_string(), json!(lang));
     if let Some(pc) = portfolio_counts {
         for (k, v) in pc {
@@ -532,6 +578,33 @@ pub fn build_progress_digest_envelope(
     faults: &[Value],
     deliveries: &[Value],
     silent_projects: &[String],
+    cost_overview: Option<CostOverview>,
+    lang: &str,
+) -> Option<ReportEnvelope> {
+    build_progress_digest_envelope_with_graduations(
+        window_label,
+        questions,
+        overdue,
+        faults,
+        deliveries,
+        silent_projects,
+        &[],
+        cost_overview,
+        lang,
+    )
+}
+
+/// Build a strongly-typed [`ReportEnvelope::ProgressDigest`] including pending
+/// ≥3× recurring memory graduation candidates.
+#[allow(clippy::too_many_arguments)]
+pub fn build_progress_digest_envelope_with_graduations(
+    window_label: &str,
+    questions: &[Value],
+    overdue: &[Value],
+    faults: &[Value],
+    deliveries: &[Value],
+    silent_projects: &[String],
+    memory_graduations_raw: &[Value],
     cost_overview: Option<CostOverview>,
     lang: &str,
 ) -> Option<ReportEnvelope> {
@@ -642,7 +715,43 @@ pub fn build_progress_digest_envelope(
         .filter(|s| !s.is_empty())
         .collect();
 
-    if progress.is_empty() && blockers.is_empty() && silent.is_empty() {
+    let memory_graduations: Vec<DigestItem> = memory_graduations_raw
+        .iter()
+        .filter_map(|item| {
+            let name = sanitize_owner_copy(
+                item.get("name")
+                    .or_else(|| item.get("title"))
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            if name.is_empty() {
+                return None;
+            }
+            let rec = item
+                .get("recurrence_count")
+                .or_else(|| item.get("recurrenceCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(3);
+            let detail = if is_en {
+                format!("reused {rec}× · promote to Skill / rule in Memory")
+            } else {
+                format!("已复用 {rec}× · 可在 Memory 一键晋升为 Skill / 规则")
+            };
+            Some(DigestItem {
+                title: name,
+                detail: Some(detail),
+                project: None,
+            })
+        })
+        .collect();
+
+    if progress.is_empty()
+        && blockers.is_empty()
+        && silent.is_empty()
+        && memory_graduations.is_empty()
+    {
         return None;
     }
 
@@ -654,36 +763,57 @@ pub fn build_progress_digest_envelope(
         DigestHealth::Healthy
     };
     let health_summary = if is_en {
-        format!(
-            "{} progress, {} blocker(s), {} fault(s)",
-            progress.len(),
-            questions.len() + overdue.len(),
-            faults.len()
-        )
-    } else {
+        if memory_graduations.is_empty() {
+            format!(
+                "{} progress, {} blocker(s), {} fault(s)",
+                progress.len(),
+                questions.len() + overdue.len(),
+                faults.len()
+            )
+        } else {
+            format!(
+                "{} progress, {} blocker(s), {} fault(s), {} ready to promote",
+                progress.len(),
+                questions.len() + overdue.len(),
+                faults.len(),
+                memory_graduations.len()
+            )
+        }
+    } else if memory_graduations.is_empty() {
         format!(
             "推进 {} 项 · 待办/超期 {} 项 · 异常 {} 项",
             progress.len(),
             questions.len() + overdue.len(),
             faults.len()
         )
+    } else {
+        format!(
+            "推进 {} 项 · 待办/超期 {} 项 · 异常 {} 项 · 待晋升经验 {} 项",
+            progress.len(),
+            questions.len() + overdue.len(),
+            faults.len(),
+            memory_graduations.len()
+        )
     };
 
-    Some(ReportEnvelope::progress_digest(
-        lang,
-        if is_en {
-            "Global Router"
-        } else {
-            "总负责人"
-        },
-        window_label,
-        health,
-        health_summary,
-        progress,
-        blockers,
-        cost_overview,
-        silent,
-    ))
+    Some(
+        ReportEnvelope::progress_digest(
+            lang,
+            if is_en {
+                "Global Router"
+            } else {
+                "总负责人"
+            },
+            window_label,
+            health,
+            health_summary,
+            progress,
+            blockers,
+            cost_overview,
+            silent,
+        )
+        .with_memory_graduations(memory_graduations),
+    )
 }
 
 /// Render a [`ReportEnvelope::ProgressDigest`] for `channel` ONLY when it has
@@ -745,5 +875,63 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
         "render" => Ok(render_digest_body(payload)),
         "format_outbox_results" => Ok(format_outbox_results(payload)),
         _ => Err(RpcError::unknown_op(format!("router.digest.{sub_op}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_body_and_envelope_surface_pending_memory_graduations() {
+        let payload = json!({
+            "language": "zh",
+            "now_ms": 1_760_000_000_000_i64,
+            "memory_graduations": [
+                {
+                    "id": "mem-1",
+                    "summary": "Symlink node_modules in worktrees",
+                    "recurrence_count": 4
+                },
+                {
+                    "id": "mem-2",
+                    "summary": "Run make contracts before clippy",
+                    "recurrence_count": 3
+                }
+            ]
+        });
+        let rendered = render_digest_body(&payload);
+        assert_eq!(rendered["counts"]["memory_graduations"], 2);
+        let text = rendered["text"]
+            .as_str()
+            .expect("graduation-only digest must produce non-null text");
+        assert!(text.contains("Symlink node_modules in worktrees"));
+        assert!(text.contains("4"));
+        assert!(text.contains("Run make contracts before clippy"));
+
+        let grads = payload["memory_graduations"].as_array().unwrap();
+        let env = build_progress_digest_envelope_with_graduations(
+            "24h",
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            grads,
+            None,
+            "zh",
+        )
+        .expect("graduation-only payload should build envelope");
+        let mut dedup = ReportDeduplicator::default();
+        let feishu = render_digest_for_channel("digest:test", &env, "feishu", &mut dedup)
+            .expect("graduation-only digest should emit");
+        assert!(feishu.text.contains("Symlink node_modules in worktrees"));
+        assert!(feishu
+            .fallback_text
+            .contains("Symlink node_modules in worktrees"));
+        assert!(
+            render_digest_for_channel("digest:test", &env, "feishu", &mut dedup).is_none(),
+            "identical digest state must deduplicate"
+        );
     }
 }

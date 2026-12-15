@@ -36,6 +36,7 @@ pub mod audio;
 pub mod auth_sources;
 pub mod automations;
 pub mod billing;
+pub mod bootstrap;
 pub mod browser;
 pub mod capabilities;
 pub mod channels;

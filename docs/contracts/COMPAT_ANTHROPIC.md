@@ -32,7 +32,9 @@ Owned by `packages/tofu-front-rs/host/src/routes/compat_llm.rs`, `packages/tofu-
 | `max_tokens`, `temperature`, `top_p`, `top_k`, `stop_sequences`, `metadata`, `service_tier` | Preserved without silent dropping. |
 | `anthropic-beta` header | Forwarded to Anthropic upstreams when supplied by the caller. |
 
-### Streaming (named Anthropic SSE events)
+### Streaming (named Anthropic SSE events & pre-first-byte failover)
+
+Streaming requests probe ranked upstream candidates via `open_streaming_candidate_with_failover` before sending HTTP 200 `text/event-stream`, recording 429/401/402/5xx/network failures in `HealthTable` and transparently failing over before the first SSE frame.
 
 Standard Anthropic named SSE lifecycle (both native Anthropic passthrough and OpenAI/Responses → Anthropic cross-protocol translation):
 

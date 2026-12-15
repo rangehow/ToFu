@@ -459,6 +459,7 @@ pub fn compose_with_resident(
                 .and_then(Value::as_str)
                 .unwrap_or("default")
                 .to_owned();
+            let conversation_id = task.identity.conversation_id.clone();
             let routes = media_routes.clone();
             let runtime = media_runtime.clone();
             Some(Arc::new(move |tool_name, owner_id, args| {
@@ -467,29 +468,31 @@ pub fn compose_with_resident(
                     .ok_or("Media provider routes unavailable")?;
                 let owner = i64::try_from(owner_id)
                     .map_err(|_| "invalid owner_user_id for media provider".to_string())?;
-                runtime.block_on(async {
-                    match tool_name {
-                        "generate_image" => {
-                            tofu_front_host::routes::motion::generate_image_owned(
-                                &routes, owner, &tenant, args,
-                            )
-                            .await
-                        }
-                        "generate_video" => {
-                            tofu_front_host::routes::motion::generate_video_owned(
-                                &routes, owner, &tenant, args,
-                            )
-                            .await
-                        }
-                        "generate_audio_stem" => {
-                            tofu_front_host::routes::motion::generate_audio_stem_owned(
-                                &routes, owner, &tenant, args,
-                            )
-                            .await
-                        }
-                        other => Err(format!("unsupported media generation tool '{other}'")),
-                    }
-                })
+                let forwarded_args = if args
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || conversation_id.trim().is_empty()
+                {
+                    args.clone()
+                } else if let Some(mut obj) = args.as_object().cloned() {
+                    obj.insert(
+                        "conversation_id".to_owned(),
+                        Value::String(conversation_id.clone()),
+                    );
+                    Value::Object(obj)
+                } else {
+                    args.clone()
+                };
+                runtime.block_on(
+                    tofu_front_host::routes::media_generations::execute_tool_media_generation(
+                        &routes,
+                        owner,
+                        &tenant,
+                        tool_name,
+                        &forwarded_args,
+                    ),
+                )
             }))
         }));
         let routes = Arc::downgrade(&routes);

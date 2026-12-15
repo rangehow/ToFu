@@ -8,25 +8,37 @@ import {
   type MediaStudioRuntimePorts,
 } from './media-studio/composer-bar';
 import '../runtime/image-generation-runtime.generated.js';
+import { getRuntimeService, resolveRuntimeAction } from '../runtime/app-runtime.js';
+import { publishDeliverablePublicPage } from './deliverable-public-share';
 import {
   announceFeatureDomainLoaded,
   invokeFeatureEntry,
   type FeatureCallable,
 } from '../runtime-bridge';
 
+function resolveCallable<T extends (...args: never[]) => unknown>(name: string): T | undefined {
+  const win = window as unknown as Record<string, unknown>;
+  const candidate = getRuntimeService(name) ?? resolveRuntimeAction(name) ?? win[name];
+  return typeof candidate === 'function' ? (candidate as T) : undefined;
+}
+
 function bindStudioController(): void {
   const win = window as unknown as Record<string, unknown>;
   const ports: MediaStudioRuntimePorts = {
     getActiveConversationId: () => {
-      const fn = win.getActiveConv as (() => { id?: string } | null) | undefined;
+      const fn = resolveCallable<() => { id?: string } | null>('getActiveConv');
       return fn?.()?.id;
     },
     openSettings: (tab) => {
-      const fn = win.openSettings as ((tabName?: string) => void) | undefined;
-      fn?.(tab);
+      const open = resolveCallable<(tabName?: string) => void>('openSettings');
+      const switchTab = resolveCallable<(tabName: string) => void>('switchSettingsTab');
+      if (open) {
+        open(tab);
+        if (tab && switchTab) switchTab(tab);
+      }
     },
     openLightbox: (src, caption) => {
-      const fn = win._openImageFullscreen as ((url: string, alt?: string) => void) | undefined;
+      const fn = resolveCallable<(url: string, alt?: string) => void>('_openImageFullscreen');
       if (fn) {
         fn(src, caption);
       } else {
@@ -43,28 +55,41 @@ function bindStudioController(): void {
       input.focus();
     },
     exitCreativeMode: () => {
-      const fn = win.exitImageGenMode as (() => void) | undefined;
+      const fn = resolveCallable<() => void>('exitImageGenMode');
       fn?.();
     },
     enterCreativeMode: () => {
-      const fn = win.enterImageGenMode as (() => void) | undefined;
+      const fn = resolveCallable<() => void>('enterImageGenMode');
       const isActive = document.querySelector('.input-box')?.classList.contains('ig-active');
       if (!isActive) fn?.();
     },
     notify: (message, level) => {
-      const toast = win.showToast as ((m: string, t?: string) => void) | undefined;
+      const toast = resolveCallable<(m: string, t?: string) => void>('showToast');
       if (toast) {
         toast(message, level || 'info');
       } else {
-        const log = win.debugLog as ((m: string, t?: string) => void) | undefined;
+        const log = resolveCallable<(m: string, t?: string) => void>('debugLog');
         log?.(message, level || 'info');
       }
     },
     subscribePush: (channel, taskId, handler) => {
-      const push = win.tofuPush as {
-        subscribe?: (ch: string, tid: string, cb: (ev: Record<string, unknown>) => void) => (() => void) | void;
-      } | undefined;
-      return push?.subscribe?.(channel, taskId, handler);
+      const subscribe = resolveCallable<
+        (ch: string, tid: string, cb: (ev: Record<string, unknown>) => void) => void
+      >('pushSubscribe');
+      const unsubscribe = resolveCallable<
+        (ch: string, tid: string, cb: (ev: Record<string, unknown>) => void) => void
+      >('pushUnsubscribe');
+      if (!subscribe) return undefined;
+      subscribe(channel, taskId, handler);
+      return () => {
+        unsubscribe?.(channel, taskId, handler);
+      };
+    },
+    sharePublicPage: async (payload) => {
+      const openRemoteAccess = resolveCallable<() => void>('openRemoteAccess');
+      await publishDeliverablePublicPage(payload, {
+        onOpenRemoteAccess: openRemoteAccess,
+      });
     },
   };
   const controller = getMediaStudioController(ports);

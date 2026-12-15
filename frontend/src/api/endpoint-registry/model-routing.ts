@@ -1,9 +1,15 @@
 /** modelRouting endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
 import type { EndpointPorts, JsonObject } from './contracts';
+import { consumeBootstrapSection } from '../../core/bootstrap-hydration';
 export function createModelRoutingEndpoints(ports: EndpointPorts) {
   const { request, get, post, put, patch } = ports;
   const modelRouting = {
-    get: (options: JsonObject) => get('/api/v4/model-routing', options),
+    get: async (options?: JsonObject) => {
+      const signal = options && 'signal' in options ? (options.signal as AbortSignal | undefined) : undefined;
+      const seeded = await consumeBootstrapSection('modelRouting', signal);
+      if (seeded !== undefined) return seeded;
+      return get('/api/v4/model-routing', options);
+    },
     replace: (modelRoutingDocument: JsonObject, expectedRevision: number) => put(
       '/api/v4/model-routing', {
         model_routing: modelRoutingDocument,

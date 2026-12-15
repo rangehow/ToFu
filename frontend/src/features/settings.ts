@@ -8,8 +8,10 @@ import { getRuntimeService, setRuntimeService } from '../runtime/app-runtime.js'
 import { attachLazyEndpoints } from '../api/endpoint-registry/attach';
 import { createChannelsEndpoints } from '../api/endpoint-registry/channels';
 import { createDatabasePanelEndpoints } from '../api/endpoint-registry/database-panel';
+import { createKeysEndpoints } from '../api/endpoint-registry/keys';
 import { createMcpEndpoints } from '../api/endpoint-registry/mcp';
 import { createOauthEndpoints } from '../api/endpoint-registry/oauth';
+import { createWebhooksEndpoints } from '../api/endpoint-registry/webhooks';
 import { featureRegistry } from '../feature-registry';
 import { modelPricePresentation } from './settings/model-price-localization';
 
@@ -59,6 +61,7 @@ import './settings/bot-channel';
 import './settings/messaging-platforms';
 import './settings/core-panel';
 import './settings/tools-inventory';
+import './settings/developer-integrations';
 import './settings/knowledge-tab';
 import { installSettingsTabFilter } from './settings/tab-filter';
 import '../runtime/settings-presenters.generated.js';
@@ -67,6 +70,8 @@ const settingsApiRoot = getRuntimeService('Api');
 attachLazyEndpoints(settingsApiRoot, 'oauth', createOauthEndpoints);
 attachLazyEndpoints(settingsApiRoot, 'channels', createChannelsEndpoints);
 attachLazyEndpoints(settingsApiRoot, 'mcp', createMcpEndpoints);
+attachLazyEndpoints(settingsApiRoot, 'keys', createKeysEndpoints);
+attachLazyEndpoints(settingsApiRoot, 'webhooks', createWebhooksEndpoints);
 attachLazyEndpoints(settingsApiRoot, 'databasePanel', createDatabasePanelEndpoints);
 
 installSettingsTabFilter(document);

@@ -29,6 +29,7 @@ export const SETTINGS_SUBTAB_META: Readonly<Record<string, SettingsSubTabMeta>> 
   'mcp': { hub: 'extensions', literal: 'MCP' },
   'skills': { hub: 'extensions', i18n: 'settings.tabSkills' },
   'tools': { hub: 'extensions', i18n: 'settings.tabTools' },
+  'integrations': { hub: 'extensions', i18n: 'settings.tabIntegrations' },
   'network': { hub: 'connections', i18n: 'settings.tabNetwork' },
   'devices': { hub: 'connections', i18n: 'settings.tabDevices' },
   'database': { hub: 'system', i18n: 'settings.tabDatabase' },
@@ -44,7 +45,7 @@ export interface SettingsHubSpec {
 export const SETTINGS_HUBS: readonly SettingsHubSpec[] = Object.freeze([
   { id: 'models-hub', subTabs: ['api', 'models', 'preset', 'oauth'] },
   { id: 'capabilities', subTabs: ['search', 'translate', 'speech'] },
-  { id: 'extensions', subTabs: ['mcp', 'skills', 'tools'] },
+  { id: 'extensions', subTabs: ['mcp', 'skills', 'tools', 'integrations'] },
   { id: 'connections', subTabs: ['network', 'devices'] },
   { id: 'system', subTabs: ['database', 'advanced', 'edition'] },
 ]);

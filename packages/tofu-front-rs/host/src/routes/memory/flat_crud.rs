@@ -474,6 +474,8 @@ pub(super) async fn handle_list_memories(
                     for extra in [
                         "recurrence_count",
                         "graduation_proposal",
+                        "promoted_to",
+                        "promoted_at_ms",
                         "valid_from_ms",
                         "invalidated_at_ms",
                         "superseded_by",

@@ -11,14 +11,16 @@
 //! per-API-key usage accounting.
 
 use crate::auth::AuthContext;
-use crate::routes::http_client::{request_bytes, sse_channel_response};
+use crate::routes::http_client::{
+    open_post_stream, request_bytes, sse_channel_response, OpenedStreamResponse,
+};
 use crate::routes::llm_live::{
     apply_session_affinity_headers, build_upstream_chat_request_with_options,
     is_anthropic_protocol, is_responses_protocol, parse_blocking_completion, UpstreamChatOptions,
 };
 use crate::routes::{
-    now_millis, now_seconds, parse_json_body, random_hex, raw_json_response, require_owner_id,
-    tenant_id_str, NativeRoutes,
+    now_millis, now_seconds, parse_json_body, percent_decode_segment, random_hex,
+    raw_json_response, require_owner_id, tenant_id_str, NativeRoutes,
 };
 use crate::BoxBody;
 use bytes::Bytes;
@@ -31,16 +33,319 @@ use tokio::sync::mpsc;
 mod routing;
 mod sse;
 
+const COMPAT_RESPONSES_NAMESPACE: &str = "compat.responses.v1";
+
+fn parse_responses_item_id(path: &str) -> Option<String> {
+    let raw = path.strip_prefix("/v1/responses/")?;
+    if raw.is_empty() || raw.contains('/') {
+        return None;
+    }
+    let decoded = percent_decode_segment(raw)?;
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn response_record_key(owner_id: i64, response_id: &str) -> String {
+    format!("u{owner_id}/{response_id}")
+}
+
+/// Extract assistant text / tool call messages from a completed OpenAI Response
+/// object so subsequent `previous_response_id` turns carry full conversation state
+/// across any upstream provider or failover route.
+fn assistant_messages_from_response(response_obj: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    if let Some(items) = response_obj.get("output").and_then(Value::as_array) {
+        for item in items {
+            match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                "message" => {
+                    if let Some(content) = item.get("content").and_then(Value::as_array) {
+                        for part in content {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
+                                    text_parts.push(t.to_owned());
+                                }
+                            }
+                        }
+                    } else if let Some(t) = item.get("content").and_then(Value::as_str) {
+                        if !t.is_empty() {
+                            text_parts.push(t.to_owned());
+                        }
+                    }
+                }
+                "function_call" => {
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_0");
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                    let arguments = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("{}");
+                    tool_calls.push(json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": arguments }
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    if text_parts.is_empty() {
+        if let Some(ot) = response_obj
+            .get("output_text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            text_parts.push(ot.to_owned());
+        }
+    }
+    if !text_parts.is_empty() || !tool_calls.is_empty() {
+        let mut msg = Map::new();
+        msg.insert("role".into(), Value::String("assistant".into()));
+        msg.insert(
+            "content".into(),
+            if text_parts.is_empty() {
+                Value::Null
+            } else {
+                Value::String(text_parts.join("\n"))
+            },
+        );
+        if !tool_calls.is_empty() {
+            msg.insert("tool_calls".into(), Value::Array(tool_calls));
+        }
+        out.push(Value::Object(msg));
+    }
+    out
+}
+
+async fn load_stored_response(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    response_id: &str,
+) -> Result<Option<Value>, String> {
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".into(),
+        Value::String(COMPAT_RESPONSES_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".into(),
+        Value::String(response_record_key(owner_id, response_id)),
+    );
+    payload.insert("user_id".into(), Value::from(owner_id));
+    let row = routes
+        .query("record.get", payload)
+        .await
+        .map_err(|e| e.message)?;
+    if row.is_null() {
+        return Ok(None);
+    }
+    let val = row.get("value").cloned().unwrap_or(row);
+    if val.get("owner_id").and_then(Value::as_i64) != Some(owner_id) {
+        return Ok(None);
+    }
+    Ok(Some(val))
+}
+
+fn build_stored_response_payload(
+    owner_id: i64,
+    response_id: &str,
+    response_obj: &Value,
+    prior_and_current_messages: &[Value],
+) -> (Map<String, Value>, String) {
+    let mut full_messages = prior_and_current_messages.to_vec();
+    full_messages.extend(assistant_messages_from_response(response_obj));
+    let record = json!({
+        "owner_id": owner_id,
+        "response_id": response_id,
+        "response": response_obj,
+        "messages": full_messages,
+        "created_at_ms": now_millis(),
+    });
+    let mut payload = Map::new();
+    payload.insert(
+        "namespace".into(),
+        Value::String(COMPAT_RESPONSES_NAMESPACE.to_owned()),
+    );
+    payload.insert(
+        "key".into(),
+        Value::String(response_record_key(owner_id, response_id)),
+    );
+    payload.insert("user_id".into(), Value::from(owner_id));
+    payload.insert("value".into(), record);
+    let cmd_id = format!("compat.response.put:{owner_id}:{response_id}");
+    (payload, cmd_id)
+}
+
+async fn persist_stored_response(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    response_id: &str,
+    response_obj: &Value,
+    prior_and_current_messages: &[Value],
+) {
+    let (payload, cmd_id) = build_stored_response_payload(
+        owner_id,
+        response_id,
+        response_obj,
+        prior_and_current_messages,
+    );
+    let _ = routes.command("record.put", payload, Some(cmd_id)).await;
+}
+
+async fn persist_stored_response_to_store(
+    store: Arc<dyn crate::routes::ApiStoragePort>,
+    owner_id: i64,
+    response_id: String,
+    response_obj: Value,
+    prior_and_current_messages: Vec<Value>,
+) {
+    let (payload, cmd_id) = build_stored_response_payload(
+        owner_id,
+        &response_id,
+        &response_obj,
+        &prior_and_current_messages,
+    );
+    let _ = crate::spawn_blocking(move || {
+        let _ = store.command("record.put", &payload, Some(cmd_id.as_str()));
+    })
+    .await;
+}
+
+fn chat_messages_to_responses_input_items(messages: &[Value]) -> Vec<Value> {
+    let mut items = Vec::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        if role == "system" {
+            continue;
+        }
+        if role == "tool" {
+            items.push(json!({
+                "type": "function_call_output",
+                "call_id": msg.get("tool_call_id").and_then(Value::as_str).unwrap_or(""),
+                "output": msg.get("content").and_then(Value::as_str).unwrap_or(""),
+            }));
+            continue;
+        }
+        if let Some(content) = msg.get("content").and_then(Value::as_str) {
+            if !content.is_empty() {
+                items.push(json!({
+                    "type": "message",
+                    "role": role,
+                    "content": content,
+                }));
+            }
+        }
+        if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+            for tc in tcs {
+                items.push(json!({
+                    "type": "function_call",
+                    "call_id": tc.get("id").and_then(Value::as_str).unwrap_or(""),
+                    "name": tc.pointer("/function/name").and_then(Value::as_str).unwrap_or(""),
+                    "arguments": tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}"),
+                }));
+            }
+        }
+    }
+    items
+}
+
+/// Probe streaming candidates in rank order BEFORE returning HTTP 200 SSE.
+/// Records candidate success/failure into `routes.route_health` identically to
+/// the blocking failover loop so 429/401/402/5xx/connect errors transparently
+/// fail over to the next healthy candidate before the first byte is written.
+async fn open_streaming_candidate_with_failover<F>(
+    routes: &NativeRoutes,
+    candidates: &[routing::CompatCandidate],
+    mut build_req: F,
+) -> Result<(usize, OpenedStreamResponse), (StatusCode, String)>
+where
+    F: FnMut(&routing::CompatCandidate) -> (String, Vec<(String, String)>, Vec<u8>),
+{
+    let mut last_err: Option<(StatusCode, String)> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let (url, hdrs, req_bytes) = build_req(cand);
+        let has_more = idx + 1 < candidates.len();
+        match open_post_stream(&url, &hdrs, req_bytes, 180).await {
+            Ok(opened) if (200..300).contains(&opened.status) => {
+                routing::record_candidate_success(routes, cand);
+                return Ok((idx, opened));
+            }
+            Ok(opened) => {
+                let status = opened.status;
+                let err_body = opened.read_error_body(64 * 1024).await;
+                let detail = extract_upstream_error_detail(status, &err_body);
+                if is_failover_status(status) {
+                    routing::record_candidate_failure(
+                        routes,
+                        cand,
+                        Some(status as i64),
+                        "upstream_http_error",
+                    );
+                }
+                last_err = Some((map_upstream_status(status), detail));
+                if has_more && is_failover_status(status) {
+                    continue;
+                }
+                break;
+            }
+            Err(e) => {
+                routing::record_candidate_failure(
+                    routes,
+                    cand,
+                    None,
+                    if e.timed_out {
+                        "connect_timeout"
+                    } else {
+                        "connection_error"
+                    },
+                );
+                last_err = Some((
+                    if e.timed_out {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
+                    e.detail,
+                ));
+                if has_more {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or((
+        StatusCode::BAD_GATEWAY,
+        "All upstream routes failed".to_owned(),
+    )))
+}
+
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && matches!(
+    if *method == Method::POST {
+        return matches!(
             path,
             "/v1/chat/completions"
                 | "/v1/embeddings"
                 | "/v1/messages"
                 | "/v1/messages/count_tokens"
                 | "/v1/responses"
-        )
+        );
+    }
+    *method == Method::DELETE && parse_responses_item_id(path).is_some()
 }
 
 fn openai_error(
@@ -755,24 +1060,34 @@ pub(crate) async fn handle(
             };
 
             if stream {
-                let cand = &candidates[0];
-                let (url, hdrs, req_bytes) =
-                    build_upstream_chat_request_with_options(&cand.target, messages, true, &opts);
-                let (tx, rx) = mpsc::channel::<Bytes>(64);
-                let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
-                crate::spawn_task(sse::relay(
-                    sse::Dialect::OpenAi,
-                    sse::Dialect::from_provider(&cand.target.protocol),
-                    format!(
-                        "chatcmpl-{}",
-                        random_hex(8).unwrap_or_else(|_| "0".to_owned())
-                    ),
-                    cand.target.model_id.clone(),
-                    (url, hdrs, req_bytes),
-                    tx,
-                    Some(cb),
-                ));
-                return Some(sse_channel_response(rx, request_id, &[]));
+                return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
+                    build_upstream_chat_request_with_options(&cand.target, messages, true, &opts)
+                })
+                .await
+                {
+                    Ok((chosen_idx, opened)) => {
+                        let cand = &candidates[chosen_idx];
+                        let (tx, rx) = mpsc::channel::<Bytes>(64);
+                        let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
+                        crate::spawn_task(sse::relay_opened(
+                            sse::Dialect::OpenAi,
+                            sse::Dialect::from_provider(&cand.target.protocol),
+                            format!(
+                                "chatcmpl-{}",
+                                random_hex(8).unwrap_or_else(|_| "0".to_owned())
+                            ),
+                            cand.target.model_id.clone(),
+                            opened,
+                            tx,
+                            Some(cb),
+                            None,
+                        ));
+                        Some(sse_channel_response(rx, request_id, &[]))
+                    }
+                    Err((status, detail)) => {
+                        Some(openai_error(method, status, "upstream_error", &detail))
+                    }
+                };
             }
 
             let mut last_err: Option<(StatusCode, String)> = None;
@@ -973,8 +1288,71 @@ pub(crate) async fn handle(
                     ))
                 }
             };
+            let prev_response_id = obj
+                .get("previous_response_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let prior_messages = if let Some(ref prev_id) = prev_response_id {
+                match load_stored_response(routes, owner_id, prev_id).await {
+                    Ok(Some(rec)) => rec
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    Ok(None) => {
+                        return Some(openai_error(
+                            method,
+                            StatusCode::NOT_FOUND,
+                            "invalid_request_error",
+                            &format!("Previous response '{prev_id}' not found"),
+                        ));
+                    }
+                    Err(msg) => {
+                        return Some(openai_error(
+                            method,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server_error",
+                            &msg,
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+
             let instructions = obj.get("instructions").and_then(Value::as_str);
-            let messages = responses_input_to_messages(input, instructions);
+            let current_messages = responses_input_to_messages(input, instructions);
+            let mut messages = Vec::with_capacity(prior_messages.len() + current_messages.len());
+            if !prior_messages.is_empty() {
+                // If caller supplied new instructions, replace any leading system prompt.
+                let has_new_sys = current_messages
+                    .first()
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("system");
+                for m in &prior_messages {
+                    if has_new_sys && m.get("role").and_then(Value::as_str) == Some("system") {
+                        continue;
+                    }
+                    messages.push(m.clone());
+                }
+            }
+            messages.extend(current_messages);
+
+            // Prepare passthrough object with resolved history (stripping previous_response_id
+            // so cross-provider and failover routes receive complete stateless context).
+            let mut passthrough_obj = obj.clone();
+            if prev_response_id.is_some() {
+                passthrough_obj.remove("previous_response_id");
+                passthrough_obj.insert(
+                    "input".into(),
+                    Value::Array(chat_messages_to_responses_input_items(&messages)),
+                );
+            }
+
+            let should_store = obj.get("store").and_then(Value::as_bool).unwrap_or(true);
             let openai_tools = obj.get("tools").map(responses_tools_to_openai);
             let text_format = obj.get("text").and_then(|t| t.get("format")).cloned();
             let reasoning_effort = obj
@@ -1009,30 +1387,92 @@ pub(crate) async fn handle(
             );
 
             if stream {
-                let cand = &candidates[0];
-                let request_tuple = if is_responses_protocol(&cand.target.protocol) {
-                    build_passthrough_responses_request(&cand.target, &obj, true, headers)
-                } else {
-                    build_upstream_chat_request_with_options(&cand.target, &messages, true, &opts)
+                return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
+                    if is_responses_protocol(&cand.target.protocol) {
+                        build_passthrough_responses_request(
+                            &cand.target,
+                            &passthrough_obj,
+                            true,
+                            headers,
+                        )
+                    } else {
+                        build_upstream_chat_request_with_options(
+                            &cand.target,
+                            &messages,
+                            true,
+                            &opts,
+                        )
+                    }
+                })
+                .await
+                {
+                    Ok((chosen_idx, opened)) => {
+                        let cand = &candidates[chosen_idx];
+                        let (tx, rx) = mpsc::channel::<Bytes>(64);
+                        let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
+                        let on_complete: Option<Arc<dyn Fn(Value) + Send + Sync>> = if should_store
+                        {
+                            let store_arc = routes.store_arc();
+                            let messages_clone = messages.clone();
+                            let prev_clone = prev_response_id.clone();
+                            let fallback_id = resp_id.clone();
+                            Some(Arc::new(move |mut completed_resp: Value| {
+                                if let Some(obj_mut) = completed_resp.as_object_mut() {
+                                    if let Some(ref pid) = prev_clone {
+                                        obj_mut
+                                            .entry("previous_response_id".to_owned())
+                                            .or_insert_with(|| Value::String(pid.clone()));
+                                    }
+                                }
+                                let stored_id = completed_resp
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(&fallback_id)
+                                    .to_owned();
+                                let store_task = Arc::clone(&store_arc);
+                                let msgs_task = messages_clone.clone();
+                                crate::spawn_task(async move {
+                                    persist_stored_response_to_store(
+                                        store_task,
+                                        owner_id,
+                                        stored_id,
+                                        completed_resp,
+                                        msgs_task,
+                                    )
+                                    .await;
+                                });
+                            }))
+                        } else {
+                            None
+                        };
+                        crate::spawn_task(sse::relay_opened(
+                            sse::Dialect::Responses,
+                            sse::Dialect::from_provider(&cand.target.protocol),
+                            resp_id,
+                            cand.target.model_id.clone(),
+                            opened,
+                            tx,
+                            Some(cb),
+                            on_complete,
+                        ));
+                        Some(sse_channel_response(rx, request_id, &[]))
+                    }
+                    Err((status, detail)) => {
+                        Some(openai_error(method, status, "upstream_error", &detail))
+                    }
                 };
-                let (tx, rx) = mpsc::channel::<Bytes>(64);
-                let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
-                crate::spawn_task(sse::relay(
-                    sse::Dialect::Responses,
-                    sse::Dialect::from_provider(&cand.target.protocol),
-                    resp_id,
-                    cand.target.model_id.clone(),
-                    request_tuple,
-                    tx,
-                    Some(cb),
-                ));
-                return Some(sse_channel_response(rx, request_id, &[]));
             }
 
             let mut last_err: Option<(StatusCode, String)> = None;
             for (idx, cand) in candidates.iter().enumerate() {
                 let (url, hdrs, req_bytes) = if is_responses_protocol(&cand.target.protocol) {
-                    build_passthrough_responses_request(&cand.target, &obj, false, headers)
+                    build_passthrough_responses_request(
+                        &cand.target,
+                        &passthrough_obj,
+                        false,
+                        headers,
+                    )
                 } else {
                     build_upstream_chat_request_with_options(&cand.target, &messages, false, &opts)
                 };
@@ -1066,7 +1506,7 @@ pub(crate) async fn handle(
                             }
                         };
                         routing::record_candidate_success(routes, cand);
-                        let (response_json, total_tokens) =
+                        let (mut response_json, total_tokens) =
                             if is_responses_protocol(&cand.target.protocol) {
                                 let total =
                                     raw["usage"]["total_tokens"].as_u64().unwrap_or_else(|| {
@@ -1093,6 +1533,30 @@ pub(crate) async fn handle(
                                     &cand.target.model_id,
                                 )
                             };
+                        if let Some(ref pid) = prev_response_id {
+                            if let Some(rmap) = response_json.as_object_mut() {
+                                rmap.insert(
+                                    "previous_response_id".into(),
+                                    Value::String(pid.clone()),
+                                );
+                            }
+                        }
+                        if should_store {
+                            let stored_id = response_json
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&resp_id)
+                                .to_owned();
+                            persist_stored_response(
+                                routes,
+                                owner_id,
+                                &stored_id,
+                                &response_json,
+                                &messages,
+                            )
+                            .await;
+                        }
                         routing::record_api_key_usage(
                             routes.config_dir(),
                             Arc::clone(&routes.rate_limiter),
@@ -1217,73 +1681,108 @@ pub(crate) async fn handle(
                     ))
                 }
             };
-            let target = &candidates[0].target;
-            let mut req_obj = obj.clone();
-            req_obj.insert("model".to_owned(), Value::String(target.wire_model.clone()));
-            let mut hdrs = vec![("Content-Type".to_owned(), "application/json".to_owned())];
-            for (k, v) in &target.extra_headers {
-                hdrs.push((k.clone(), v.clone()));
-            }
-            if !target.api_key.is_empty()
-                && !hdrs
-                    .iter()
-                    .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            {
-                hdrs.push((
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", target.api_key),
-                ));
-            }
-            let url = if target.base_url.ends_with("/embeddings") {
-                target.base_url.clone()
-            } else {
-                format!("{}/embeddings", target.base_url.trim_end_matches('/'))
-            };
-            let req_bytes =
-                serde_json::to_vec(&Value::Object(req_obj)).unwrap_or_else(|_| b"{}".to_vec());
-            match request_bytes(
-                "POST",
-                &url,
-                &hdrs,
-                Some(req_bytes),
-                60,
-                false,
-                16 * 1024 * 1024,
-            )
-            .await
-            {
-                Ok(r) if (200..300).contains(&r.status) => {
-                    let raw: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
-                    let tokens = raw["usage"]["total_tokens"]
-                        .as_u64()
-                        .or_else(|| raw["usage"]["prompt_tokens"].as_u64())
-                        .unwrap_or(0);
-                    routing::record_api_key_usage(
-                        routes.config_dir(),
-                        Arc::clone(&routes.rate_limiter),
-                        ctx.key_id.clone(),
-                        target.model_id.clone(),
-                        tokens,
-                    );
-                    Some(raw_json_response(method, StatusCode::OK, &raw))
+            let mut last_err: Option<(StatusCode, String)> = None;
+            for (idx, cand) in candidates.iter().enumerate() {
+                let target = &cand.target;
+                let has_more = idx + 1 < candidates.len();
+                let mut req_obj = obj.clone();
+                req_obj.insert("model".to_owned(), Value::String(target.wire_model.clone()));
+                let mut hdrs = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+                for (k, v) in &target.extra_headers {
+                    hdrs.push((k.clone(), v.clone()));
                 }
-                Ok(r) => Some(openai_error(
-                    method,
-                    map_upstream_status(r.status),
-                    "upstream_error",
-                    &extract_upstream_error_detail(r.status, &r.body),
-                )),
-                Err(e) => Some(openai_error(
-                    method,
-                    if e.timed_out {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
-                    "upstream_error",
-                    &e.detail,
-                )),
+                if !target.api_key.is_empty()
+                    && !hdrs
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                {
+                    hdrs.push((
+                        "Authorization".to_owned(),
+                        format!("Bearer {}", target.api_key),
+                    ));
+                }
+                let url = if target.base_url.ends_with("/embeddings") {
+                    target.base_url.clone()
+                } else {
+                    format!("{}/embeddings", target.base_url.trim_end_matches('/'))
+                };
+                let req_bytes =
+                    serde_json::to_vec(&Value::Object(req_obj)).unwrap_or_else(|_| b"{}".to_vec());
+                match request_bytes(
+                    "POST",
+                    &url,
+                    &hdrs,
+                    Some(req_bytes),
+                    60,
+                    false,
+                    16 * 1024 * 1024,
+                )
+                .await
+                {
+                    Ok(r) if (200..300).contains(&r.status) => {
+                        routing::record_candidate_success(routes, cand);
+                        let raw: Value =
+                            serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
+                        let tokens = raw["usage"]["total_tokens"]
+                            .as_u64()
+                            .or_else(|| raw["usage"]["prompt_tokens"].as_u64())
+                            .unwrap_or(0);
+                        routing::record_api_key_usage(
+                            routes.config_dir(),
+                            Arc::clone(&routes.rate_limiter),
+                            ctx.key_id.clone(),
+                            target.model_id.clone(),
+                            tokens,
+                        );
+                        return Some(raw_json_response(method, StatusCode::OK, &raw));
+                    }
+                    Ok(r) => {
+                        let detail = extract_upstream_error_detail(r.status, &r.body);
+                        if is_failover_status(r.status) {
+                            routing::record_candidate_failure(
+                                routes,
+                                cand,
+                                Some(r.status as i64),
+                                "upstream_http_error",
+                            );
+                        }
+                        last_err = Some((map_upstream_status(r.status), detail));
+                        if has_more && is_failover_status(r.status) {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        routing::record_candidate_failure(
+                            routes,
+                            cand,
+                            None,
+                            if e.timed_out {
+                                "connect_timeout"
+                            } else {
+                                "connection_error"
+                            },
+                        );
+                        last_err = Some((
+                            if e.timed_out {
+                                StatusCode::GATEWAY_TIMEOUT
+                            } else {
+                                StatusCode::BAD_GATEWAY
+                            },
+                            e.detail,
+                        ));
+                        if has_more {
+                            continue;
+                        }
+                        break;
+                    }
+                }
             }
+            let (status, detail) = last_err.unwrap_or((
+                StatusCode::BAD_GATEWAY,
+                "All upstream routes failed".to_owned(),
+            ));
+            Some(openai_error(method, status, "upstream_error", &detail))
         }
         (&Method::POST, "/v1/messages/count_tokens") => {
             let Some(ctx) = principal else {
@@ -1447,21 +1946,31 @@ pub(crate) async fn handle(
             let msg_id = format!("msg_{}", random_hex(12).unwrap_or_else(|_| "0".to_owned()));
 
             if stream {
-                let cand = &candidates[0];
-                let (url, hdrs, req_bytes) =
-                    build_upstream_chat_request_with_options(&cand.target, messages, true, &opts);
-                let (tx, rx) = mpsc::channel::<Bytes>(64);
-                let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
-                crate::spawn_task(sse::relay(
-                    sse::Dialect::Anthropic,
-                    sse::Dialect::from_provider(&cand.target.protocol),
-                    msg_id,
-                    cand.target.model_id.clone(),
-                    (url, hdrs, req_bytes),
-                    tx,
-                    Some(cb),
-                ));
-                return Some(sse_channel_response(rx, request_id, &[]));
+                return match open_streaming_candidate_with_failover(routes, &candidates, |cand| {
+                    build_upstream_chat_request_with_options(&cand.target, messages, true, &opts)
+                })
+                .await
+                {
+                    Ok((chosen_idx, opened)) => {
+                        let cand = &candidates[chosen_idx];
+                        let (tx, rx) = mpsc::channel::<Bytes>(64);
+                        let cb = usage_callback(routes, ctx, cand.target.model_id.clone());
+                        crate::spawn_task(sse::relay_opened(
+                            sse::Dialect::Anthropic,
+                            sse::Dialect::from_provider(&cand.target.protocol),
+                            msg_id,
+                            cand.target.model_id.clone(),
+                            opened,
+                            tx,
+                            Some(cb),
+                            None,
+                        ));
+                        Some(sse_channel_response(rx, request_id, &[]))
+                    }
+                    Err((status, detail)) => {
+                        Some(anthropic_error(method, status, "api_error", &detail))
+                    }
+                };
             }
 
             let mut last_err: Option<(StatusCode, String)> = None;
@@ -1582,6 +2091,579 @@ pub(crate) async fn handle(
             ));
             Some(anthropic_error(method, status, "api_error", &detail))
         }
+        (&Method::GET | &Method::HEAD, _) if parse_responses_item_id(path).is_some() => {
+            let Some(ctx) = principal else {
+                return Some(openai_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "Authentication required",
+                ));
+            };
+            let Some(owner_id) = require_owner_id(Some(ctx)) else {
+                return Some(openai_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "Authentication required",
+                ));
+            };
+            if !ctx.has_scope("chat") {
+                return Some(openai_error(
+                    method,
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "Missing required scope: chat",
+                ));
+            }
+            let response_id = parse_responses_item_id(path).unwrap_or_default();
+            match load_stored_response(routes, owner_id, &response_id).await {
+                Ok(Some(rec)) => {
+                    let resp_obj = rec.get("response").cloned().unwrap_or(Value::Null);
+                    Some(raw_json_response(method, StatusCode::OK, &resp_obj))
+                }
+                Ok(None) => Some(openai_error(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &format!("Response '{response_id}' not found"),
+                )),
+                Err(msg) => Some(openai_error(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    &msg,
+                )),
+            }
+        }
+        (&Method::DELETE, _) if parse_responses_item_id(path).is_some() => {
+            let Some(ctx) = principal else {
+                return Some(openai_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "Authentication required",
+                ));
+            };
+            let Some(owner_id) = require_owner_id(Some(ctx)) else {
+                return Some(openai_error(
+                    method,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "Authentication required",
+                ));
+            };
+            if !ctx.has_scope("chat") {
+                return Some(openai_error(
+                    method,
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "Missing required scope: chat",
+                ));
+            }
+            let response_id = parse_responses_item_id(path).unwrap_or_default();
+            match load_stored_response(routes, owner_id, &response_id).await {
+                Ok(Some(_)) => {
+                    let mut payload = Map::new();
+                    payload.insert(
+                        "namespace".into(),
+                        Value::String(COMPAT_RESPONSES_NAMESPACE.to_owned()),
+                    );
+                    payload.insert(
+                        "key".into(),
+                        Value::String(response_record_key(owner_id, &response_id)),
+                    );
+                    payload.insert("user_id".into(), Value::from(owner_id));
+                    if let Err(err) = routes
+                        .command(
+                            "record.delete",
+                            payload,
+                            Some(format!("compat.response.delete:{owner_id}:{response_id}")),
+                        )
+                        .await
+                    {
+                        return Some(openai_error(
+                            method,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server_error",
+                            &err.message,
+                        ));
+                    }
+                    Some(raw_json_response(
+                        method,
+                        StatusCode::OK,
+                        &json!({
+                            "id": response_id,
+                            "object": "response",
+                            "deleted": true,
+                        }),
+                    ))
+                }
+                Ok(None) => Some(openai_error(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    &format!("Response '{response_id}' not found"),
+                )),
+                Err(msg) => Some(openai_error(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    &msg,
+                )),
+            }
+        }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::{ApiStoragePort, RouteStorageError};
+    use http_body_util::BodyExt;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct CompatTestStore {
+        doc: Value,
+        records: Mutex<HashMap<(String, String), Value>>,
+    }
+
+    impl ApiStoragePort for CompatTestStore {
+        fn query(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+        ) -> Result<Value, RouteStorageError> {
+            match operation {
+                "model_routing.get" => Ok(json!({ "document": self.doc, "revision": 1 })),
+                "record.get" => {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let guard = self.records.lock().unwrap();
+                    if let Some(val) = guard.get(&(ns.clone(), key.clone())) {
+                        return Ok(
+                            json!({ "namespace": ns, "key": key, "value": val, "version": 1 }),
+                        );
+                    }
+                    Ok(Value::Null)
+                }
+                _ => Ok(json!({})),
+            }
+        }
+
+        fn command(
+            &self,
+            operation: &str,
+            payload: &Map<String, Value>,
+            _command_id: Option<&str>,
+        ) -> Result<Value, RouteStorageError> {
+            let ns = payload
+                .get("namespace")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let key = payload
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if operation == "record.put" {
+                let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                self.records.lock().unwrap().insert((ns, key), val);
+            } else if operation == "record.delete" {
+                self.records.lock().unwrap().remove(&(ns, key));
+            }
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    async fn spawn_mock_llm(
+        handler: impl Fn(String) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        crate::spawn_task(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let h = Arc::clone(&handler);
+                crate::spawn_task(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (status, ct, body) = h(raw);
+                    let reason = match status {
+                        200 => "OK",
+                        429 => "Too Many Requests",
+                        _ => "Error",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn dual_route_doc(primary_url: &str, backup_url: &str) -> Value {
+        json!({
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [
+                { "creator_id": "openai", "name": "OpenAI" }
+            ],
+            "models": [{
+                "creator_id": "openai",
+                "model_id": "gpt-test",
+                "capabilities": ["text"],
+                "context_window": 128000,
+                "quality_rank": 90
+            }],
+            "providers": [
+                { "provider_id": "prov_a", "name": "Primary", "scope": "public" },
+                { "provider_id": "prov_b", "name": "Backup", "scope": "public" }
+            ],
+            "provider_accesses": [
+                { "provider_access_id": "acc_a", "provider_id": "prov_a", "enabled": true },
+                { "provider_access_id": "acc_b", "provider_id": "prov_b", "enabled": true }
+            ],
+            "connections": [
+                { "connection_id": "conn_a", "provider_access_id": "acc_a", "base_url": primary_url, "protocol": "openai", "enabled": true, "priority": 1 },
+                { "connection_id": "conn_b", "provider_access_id": "acc_b", "base_url": backup_url, "protocol": "openai", "enabled": true, "priority": 2 }
+            ],
+            "credentials": [
+                {
+                    "credential_id": "cred_a",
+                    "provider_access_id": "acc_a",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["conn_a"],
+                        "models": [{ "creator_id": "openai", "model_id": "gpt-test" }]
+                    }
+                },
+                {
+                    "credential_id": "cred_b",
+                    "provider_access_id": "acc_b",
+                    "kind": "local_identity",
+                    "enabled": true,
+                    "authorization": {
+                        "connection_ids": ["conn_b"],
+                        "models": [{ "creator_id": "openai", "model_id": "gpt-test" }]
+                    }
+                }
+            ],
+            "offerings": [
+                {
+                    "offering_id": "off_a",
+                    "provider_access_id": "acc_a",
+                    "identity_state": "confirmed",
+                    "model": { "creator_id": "openai", "model_id": "gpt-test" },
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 1
+                },
+                {
+                    "offering_id": "off_b",
+                    "provider_access_id": "acc_b",
+                    "identity_state": "confirmed",
+                    "model": { "creator_id": "openai", "model_id": "gpt-test" },
+                    "capabilities": ["text"],
+                    "context_window": 128000,
+                    "enabled": true,
+                    "stale": false,
+                    "priority": 2
+                }
+            ],
+            "deployments": [
+                { "deployment_id": "dep_a", "offering_id": "off_a", "connection_id": "conn_a", "wire_model_id": "gpt-test", "priority": 1 },
+                { "deployment_id": "dep_b", "offering_id": "off_b", "connection_id": "conn_b", "wire_model_id": "gpt-test", "priority": 2 }
+            ],
+            "revocation_history": []
+        })
+    }
+
+    fn chat_ctx(owner_id: i64) -> AuthContext {
+        AuthContext {
+            key_id: format!("pat-{owner_id}"),
+            name: format!("u{owner_id}"),
+            scopes: BTreeSet::from(["chat".to_owned()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(owner_id),
+            account_user_id: String::new(),
+            tenant_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_and_messages_failover_automatically_on_429() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ph = Arc::clone(&primary_hits);
+        let primary_url = spawn_mock_llm(move |_req| {
+            ph.fetch_add(1, Ordering::SeqCst);
+            (
+                429,
+                "application/json",
+                br#"{"error":{"message":"rate limit exceeded"}}"#.to_vec(),
+            )
+        })
+        .await;
+
+        let backup_url = spawn_mock_llm(|_req| {
+            let sse = concat!(
+                "data: {\"id\":\"chatcmpl-b\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello from backup\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"chatcmpl-b\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            (200, "text/event-stream", sse.as_bytes().to_vec())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(CompatTestStore {
+            doc: dual_route_doc(&primary_url, &backup_url),
+            records: Mutex::new(HashMap::new()),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let owner1 = chat_ctx(1);
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", "application/json".parse().unwrap());
+        let body = serde_json::to_vec(&json!({
+            "model": "gpt-test",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let resp = handle(
+            &routes,
+            &Method::POST,
+            "/v1/chat/completions",
+            &hdrs,
+            &body,
+            Some(&owner1),
+            "req-stream-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            text.contains("hello from backup"),
+            "expected streamed failover payload, got: {text}"
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+        // Also verify /v1/messages streaming translates cleanly from healthy backup
+        let msg_body = serde_json::to_vec(&json!({
+            "model": "gpt-test",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "ping"}]
+        }))
+        .unwrap();
+        let msg_resp = handle(
+            &routes,
+            &Method::POST,
+            "/v1/messages",
+            &hdrs,
+            &msg_body,
+            Some(&owner1),
+            "req-stream-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg_resp.status(), StatusCode::OK);
+        let msg_text = String::from_utf8(
+            msg_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(msg_text.contains("hello from backup"));
+        assert!(msg_text.contains("message_stop"));
+    }
+
+    #[tokio::test]
+    async fn responses_stateful_previous_response_id_get_and_delete_are_owner_scoped() {
+        let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sb = Arc::clone(&seen_bodies);
+        let upstream_url = spawn_mock_llm(move |raw_req| {
+            sb.lock().unwrap().push(raw_req.clone());
+            let reply = if raw_req.contains("second turn") {
+                "remembered first turn"
+            } else {
+                "first answer"
+            };
+            let body = json!({
+                "id": "chatcmpl-r1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-test",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": reply },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8 }
+            });
+            (200, "application/json", serde_json::to_vec(&body).unwrap())
+        })
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(CompatTestStore {
+            doc: dual_route_doc(&upstream_url, &upstream_url),
+            records: Mutex::new(HashMap::new()),
+        });
+        let routes = NativeRoutes::with_store(store).with_data_dir(tmp.path());
+        let owner1 = chat_ctx(1);
+        let owner2 = chat_ctx(2);
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", "application/json".parse().unwrap());
+
+        // Turn 1: POST /v1/responses (default store=true)
+        let req1 = serde_json::to_vec(&json!({
+            "model": "gpt-test",
+            "input": "hello turn one"
+        }))
+        .unwrap();
+        let resp1 = handle(
+            &routes,
+            &Method::POST,
+            "/v1/responses",
+            &hdrs,
+            &req1,
+            Some(&owner1),
+            "r1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let v1: Value =
+            serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id1 = v1["id"].as_str().unwrap().to_owned();
+        assert_eq!(v1["output_text"], "first answer");
+
+        // GET /v1/responses/{id1} -> 200 for owner1, 404 for owner2
+        let get_ok = handle(
+            &routes,
+            &Method::GET,
+            &format!("/v1/responses/{id1}"),
+            &HeaderMap::new(),
+            &[],
+            Some(&owner1),
+            "r-get-1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_ok.status(), StatusCode::OK);
+        let get_v: Value =
+            serde_json::from_slice(&get_ok.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(get_v["id"], id1);
+
+        let get_other = handle(
+            &routes,
+            &Method::GET,
+            &format!("/v1/responses/{id1}"),
+            &HeaderMap::new(),
+            &[],
+            Some(&owner2),
+            "r-get-2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_other.status(), StatusCode::NOT_FOUND);
+
+        // Turn 2: POST /v1/responses with previous_response_id -> carries turn 1 history!
+        let req2 = serde_json::to_vec(&json!({
+            "model": "gpt-test",
+            "previous_response_id": id1,
+            "input": "second turn"
+        }))
+        .unwrap();
+        let resp2 = handle(
+            &routes,
+            &Method::POST,
+            "/v1/responses",
+            &hdrs,
+            &req2,
+            Some(&owner1),
+            "r2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let v2: Value =
+            serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v2["previous_response_id"], id1);
+        assert_eq!(v2["output_text"], "remembered first turn");
+
+        {
+            let captured = seen_bodies.lock().unwrap();
+            assert!(captured[1].contains("hello turn one"));
+            assert!(captured[1].contains("first answer"));
+            assert!(captured[1].contains("second turn"));
+        }
+
+        // DELETE /v1/responses/{id1} -> 200 deleted, then GET -> 404
+        let del = handle(
+            &routes,
+            &Method::DELETE,
+            &format!("/v1/responses/{id1}"),
+            &HeaderMap::new(),
+            &[],
+            Some(&owner1),
+            "r-del",
+        )
+        .await
+        .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let after_del = handle(
+            &routes,
+            &Method::GET,
+            &format!("/v1/responses/{id1}"),
+            &HeaderMap::new(),
+            &[],
+            Some(&owner1),
+            "r-get-after",
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_del.status(), StatusCode::NOT_FOUND);
     }
 }

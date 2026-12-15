@@ -38,6 +38,7 @@ const PUBLIC_VIEW_PREFIX: &str = "/public/pages/";
 
 const CREATE_FIELDS: &[&str] = &[
     "artifact_id",
+    "media_asset_id",
     "title",
     "content",
     "format",
@@ -56,6 +57,8 @@ struct PublicPageRecord {
     format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_asset_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +86,7 @@ impl PublicPageRecord {
             "kind": self.kind,
             "format": self.format,
             "artifact_id": self.artifact_id,
+            "media_asset_id": self.media_asset_id,
             "filename": self.filename,
             "mime": self.mime,
             "path": rel_path,
@@ -343,6 +347,12 @@ async fn handle_create(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let media_asset_id = parsed
+        .get("media_asset_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let summary = parsed
         .get("summary")
         .and_then(Value::as_str)
@@ -350,7 +360,41 @@ async fn handle_create(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let (title, format, kind, content, filename, mime) = if let Some(ref art_id) = artifact_id {
+    let (title, format, kind, content, filename, mime) = if let Some(ref mid) = media_asset_id {
+        let store =
+            tofu_media_studio::generation::state_machine::GenerationStore::open(&routes.data_dir());
+        let mid_clone = mid.clone();
+        let found_asset = crate::spawn_blocking(move || store.read_asset(owner, &mid_clone))
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten();
+        let Some((asset, _)) = found_asset else {
+            return v4_not_found(method, "Media asset not found.", path, request_id);
+        };
+        let asset_mime = requested_mime.unwrap_or_else(|| asset.mime_type.clone());
+        let asset_filename = requested_filename.unwrap_or_else(|| asset.filename.clone());
+        let asset_kind = requested_kind.unwrap_or_else(|| {
+            if asset_mime.starts_with("video/") {
+                "video".to_owned()
+            } else if asset_mime.starts_with("audio/") {
+                "audio".to_owned()
+            } else if asset_mime.starts_with("image/") {
+                "image".to_owned()
+            } else {
+                infer_deliverable_kind("file", Some(&asset_filename), Some(&asset_mime))
+            }
+        });
+        let asset_title = requested_title.unwrap_or_else(|| asset_filename.clone());
+        (
+            asset_title,
+            requested_format.unwrap_or_else(|| "file".to_owned()),
+            asset_kind,
+            None,
+            Some(asset_filename),
+            Some(asset_mime),
+        )
+    } else if let Some(ref art_id) = artifact_id {
         let payload = Map::from_iter([
             ("user_id".into(), json!(owner)),
             ("artifact_id".into(), json!(art_id)),
@@ -454,6 +498,7 @@ async fn handle_create(
         kind,
         format,
         artifact_id,
+        media_asset_id,
         content,
         filename,
         mime,
@@ -677,6 +722,28 @@ async fn resolve_raw_payload(
     routes: &NativeRoutes,
     record: &PublicPageRecord,
 ) -> Option<(Vec<u8>, String, String)> {
+    if let Some(ref mid) = record.media_asset_id {
+        let store =
+            tofu_media_studio::generation::state_machine::GenerationStore::open(&routes.data_dir());
+        let owner_id = record.owner_id;
+        let mid_clone = mid.clone();
+        let loaded = crate::spawn_blocking(move || {
+            let (asset, blob_path) = store.read_asset(owner_id, &mid_clone).ok()??;
+            let bytes = std::fs::read(&blob_path).ok()?;
+            Some((bytes, asset.mime_type, asset.filename))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((bytes, mime, filename)) = loaded {
+            return Some((
+                bytes,
+                record.mime.clone().unwrap_or(mime),
+                record.filename.clone().unwrap_or(filename),
+            ));
+        }
+        return None;
+    }
     if let Some(ref art_id) = record.artifact_id {
         let payload = Map::from_iter([
             ("user_id".into(), json!(record.owner_id)),
@@ -775,6 +842,7 @@ pub(crate) async fn handle_public(
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
             .collect();
         let disp = if mime.starts_with("video/")
+            || mime.starts_with("audio/")
             || mime.starts_with("image/")
             || mime.starts_with("text/html")
         {
@@ -805,6 +873,15 @@ pub(crate) async fn handle_public(
     let main_block = if found.kind == "video" {
         format!(
             r#"<div class="media-card"><video controls playsinline preload="metadata" src="{raw_href}"></video><div class="actions"><a class="btn" href="{raw_href}" download>Download Video</a></div></div>"#
+        )
+    } else if matches!(found.kind.as_str(), "audio" | "music" | "speech")
+        || found
+            .mime
+            .as_deref()
+            .is_some_and(|m| m.starts_with("audio/"))
+    {
+        format!(
+            r#"<div class="media-card"><audio controls preload="metadata" src="{raw_href}" style="width:100%"></audio><div class="actions"><a class="btn" href="{raw_href}" download>Download Audio</a></div></div>"#
         )
     } else if found.format == "html" {
         format!(
@@ -944,5 +1021,162 @@ mod tests {
             "video"
         );
         assert_eq!(infer_deliverable_kind("markdown", None, None), "report");
+    }
+
+    #[tokio::test]
+    async fn media_asset_public_share_serves_audio_player_and_enforces_owner_isolation() {
+        use crate::routes::{ApiStoragePort, RouteStorageError};
+        use http_body_util::BodyExt;
+        use std::collections::{BTreeSet, HashMap};
+        use std::sync::{Arc, Mutex};
+        use tofu_contracts::generated_media_generation::MediaModality;
+        use tofu_media_studio::generation::state_machine::GenerationStore;
+
+        struct MemStore(Mutex<HashMap<(String, String), Value>>);
+        impl ApiStoragePort for MemStore {
+            fn query(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+            ) -> Result<Value, RouteStorageError> {
+                if op == "record.get" {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let guard = self.0.lock().unwrap();
+                    if let Some(val) = guard.get(&(ns.clone(), key.clone())) {
+                        return Ok(
+                            json!({ "namespace": ns, "key": key, "value": val, "version": 1 }),
+                        );
+                    }
+                    return Ok(Value::Null);
+                }
+                Ok(json!({}))
+            }
+            fn command(
+                &self,
+                op: &str,
+                payload: &Map<String, Value>,
+                _: Option<&str>,
+            ) -> Result<Value, RouteStorageError> {
+                if op == "record.put" {
+                    let ns = payload
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let key = payload
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let val = payload.get("value").cloned().unwrap_or(Value::Null);
+                    self.0.lock().unwrap().insert((ns, key), val);
+                }
+                Ok(json!({"ok": true}))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_store = GenerationStore::open(tmp.path());
+        let wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+        let asset = gen_store
+            .save_asset(
+                1,
+                "mgen_share_1",
+                MediaModality::Music,
+                wav_bytes,
+                Some("audio/wav"),
+                Some(1.0),
+                1700000000000,
+            )
+            .unwrap();
+
+        let routes = NativeRoutes::with_store(Arc::new(MemStore(Mutex::new(HashMap::new()))))
+            .with_data_dir(tmp.path());
+        let owner1 = AuthContext {
+            key_id: "s1".into(),
+            name: "u1".into(),
+            scopes: BTreeSet::from(["admin".into()]),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(1),
+            account_user_id: String::new(),
+            tenant_id: None,
+        };
+        let owner2 = AuthContext {
+            owner_user_id: Some(2),
+            ..owner1.clone()
+        };
+
+        // Owner 2 cannot publish Owner 1's media asset.
+        let body = serde_json::to_vec(
+            &json!({ "media_asset_id": asset.asset_id, "title": "Stolen Track" }),
+        )
+        .unwrap();
+        let deny = handle_api(
+            &routes,
+            &Method::POST,
+            PUBLIC_PAGES_API_PATH,
+            &HeaderMap::new(),
+            &body,
+            Some(&owner2),
+            "r1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(deny.status(), StatusCode::NOT_FOUND);
+
+        // Owner 1 publishes and unauthenticated viewer gets <audio controls> + /raw WAV bytes.
+        let ok = handle_api(
+            &routes,
+            &Method::POST,
+            PUBLIC_PAGES_API_PATH,
+            &HeaderMap::new(),
+            &body,
+            Some(&owner1),
+            "r2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        let created: Value =
+            serde_json::from_slice(&ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let token = created["data"]["share"]["token"].as_str().unwrap();
+
+        let page = handle_public(&routes, &Method::GET, &format!("/public/pages/{token}"))
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            page.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            html.contains("<audio controls"),
+            "expected audio player in {html}"
+        );
+
+        let raw = handle_public(&routes, &Method::GET, &format!("/public/pages/{token}/raw"))
+            .await
+            .unwrap();
+        assert_eq!(raw.status(), StatusCode::OK);
+        assert_eq!(
+            raw.into_body().collect().await.unwrap().to_bytes().as_ref(),
+            wav_bytes
+        );
     }
 }

@@ -15,9 +15,11 @@ const client = new OpenAI({
 | Path | Status | Notes |
 |------|--------|-------|
 | `POST /v1/chat/completions` | **Stable** | Blocking + SSE streaming, full tools/reasoning/JSON schema preservation, cross-protocol Anthropic/Responses translation. |
-| `POST /v1/responses` | **Stable** | OpenAI Responses API (blocking + SSE streaming) for Codex CLI and OpenAI Agents SDK. Native passthrough on `openai_responses` upstreams and full translation on Chat/Anthropic upstreams. |
+| `POST /v1/responses` | **Stable** | OpenAI Responses API (blocking + SSE streaming) for Codex CLI and OpenAI Agents SDK. Native passthrough on `openai_responses` upstreams, full translation on Chat/Anthropic upstreams, and owner-scoped `previous_response_id` multi-turn chaining persisted on pluggable `record.*` storage (`compat.responses.v1`). |
+| `GET  /v1/responses/{response_id}` | **Stable** | Retrieves an owner-scoped stored response created via `POST /v1/responses` (`store != false`). |
+| `DELETE /v1/responses/{response_id}` | **Stable** | Deletes an owner-scoped stored response (`{ "id", "object": "response", "deleted": true }`). |
 | `GET  /v1/models` | **Stable** | Lists enabled, non-stale models from `tofu.model-routing/v2` (and legacy flat documents). |
-| `POST /v1/embeddings` | **Stable** | Proxies to the routed embedding deployment with extra headers and usage accounting. |
+| `POST /v1/embeddings` | **Stable** | Proxies to ranked embedding deployments with multi-candidate failover, extra headers, and usage accounting. |
 
 ## Mapping rules & parameter preservation
 
@@ -35,10 +37,15 @@ Owned by `packages/tofu-front-rs/host/src/routes/compat_llm.rs`, `packages/tofu-
 | `temperature`, `top_p`, `stop`, `seed`, `presence_penalty`, `frequency_penalty`, `user`, `metadata`, `service_tier`, `store` | Preserved without silent dropping. |
 | `reasoning_effort`, `reasoning`, `thinking` | Preserved natively and mapped across OpenAI `reasoning_effort` ↔ Anthropic `thinking.budget_tokens` ↔ Responses `reasoning.effort`. |
 
-### Cross-protocol streaming & Responses SSE
+### Cross-protocol streaming, pre-first-byte failover & Responses SSE
 
+* **Pre-first-byte streaming candidate failover:** `POST /v1/chat/completions`, `POST /v1/responses`, and `POST /v1/messages` with `stream: true` probe ranked candidates via `open_streaming_candidate_with_failover` (`packages/tofu-front-rs/host/src/routes/http_client.rs::open_post_stream`) **before** committing HTTP 200 SSE. Any 429/401/402/5xx or connection error records candidate health into `HealthTable` and transparently fails over to the next healthy candidate before writing the first SSE frame.
 * OpenAI ↔ Anthropic streaming translates text deltas, `thinking_delta` ↔ `reasoning_content`, `tool_use` / `input_json_delta` ↔ `tool_calls`, mapped `finish_reason` / `stop_reason`, and token usage.
-* `POST /v1/responses` with `stream: true` emits spec-compliant `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta` / `done`, `response.function_call_arguments.delta` / `done`, `response.output_item.done`, and `response.completed`.
+* `POST /v1/responses` with `stream: true` emits spec-compliant `response.created`, `response.in_progress`, `response.output_item.added`, `response.content_part.added`, `response.output_text.delta` / `done`, `response.function_call_arguments.delta` / `done`, `response.output_item.done`, and `response.completed`, persisting completed responses when `store != false`.
+
+## Self-Service MCP & Signed Webhooks Console
+
+Settings → Extensions → Integrations & Dev (`frontend/src/features/settings/developer-integrations.ts`, `frontend/src/settings-panels/integrations.html`) provides a self-service setup wizard for ToFu's `/mcp` server (live Remote Access URL, 6-domain profile chips, one-click scoped PAT generation via `POST /api/v4/keys`, copyable Claude Code / Cursor / Codex configs), a Signed Webhooks console (`/api/v4/webhooks` CRUD, secret rotate, test delivery, delivery receipts), and live Remote Access callback URLs inside Feishu & Webhook channel panels (`frontend/src/features/settings/bot-channel.ts`).
 
 ## Auth, Rate Limits & Usage Accounting
 

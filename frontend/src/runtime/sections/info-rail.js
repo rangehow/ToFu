@@ -166,7 +166,10 @@
       const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
       out.push({ label: name, tone: 'mode' });
     } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) out.push({ label: 'Autopilot', tone: 'mode' });
+      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
+        const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+        out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
+      }
     }
     return out;
   }

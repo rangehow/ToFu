@@ -572,6 +572,43 @@ fn is_turn_in_progress_error(err: &str) -> bool {
         || lower.contains("lane is busy")
 }
 
+/// Derive a canonical `TurnOrigin` object for backend-injected nonhuman turns
+/// so Lead/Watchdog/Worker wakes never fall back to missing origin (which the
+/// UI previously rendered as an unattributed `Autopilot` user bubble).
+pub(in crate::engine) fn canonical_nonhuman_origin(text: &str, queue_kind: &str) -> Value {
+    let trimmed = text.trim_start();
+    let initiator = if trimmed.starts_with("[Worker Settlement Notice") {
+        "brain"
+    } else if trimmed.starts_with("[Watchdog Stalled-Lead Resume]")
+        || trimmed.starts_with("[Watchdog Scheduled Recheck]")
+        || trimmed.starts_with("Scheduled Watchdog review:")
+        || trimmed.starts_with("[Coordinator commitment due]")
+        || trimmed.starts_with("[Restart outcome:")
+        || trimmed.starts_with("[Quiet-hours release:")
+        || trimmed.starts_with("Periodic Router Watchdog review")
+    {
+        "proactive"
+    } else if trimmed.starts_with("[Watchdog Notice")
+        || trimmed.starts_with("[Watchdog notice:")
+        || trimmed.starts_with("[Watchdog fault signal:")
+        || trimmed.starts_with("[Project report relay:")
+        || trimmed.starts_with("[Coordinator report relay:")
+        || trimmed.starts_with("[Project question relay:")
+        || trimmed.starts_with("[Project message wake:")
+        || trimmed.starts_with("[Conversation Watch Event:")
+    {
+        "peer"
+    } else if queue_kind == "autopilot" {
+        "autopilot"
+    } else {
+        "brain"
+    };
+    json!({
+        "blockId": "origin",
+        "initiator": initiator,
+    })
+}
+
 /// Enqueue a live durable Turn + Worker job via `turn.create_pair`.
 ///
 /// Always pairs `"dispatch_worker": true` with the contract's
@@ -630,6 +667,9 @@ pub(super) fn enqueue_live_turn(
     projection
         .entry("_msgId".to_owned())
         .or_insert_with(|| json!(cmd_id));
+    if input_actor != "human" && !projection.contains_key("origin") {
+        projection.insert("origin".to_owned(), canonical_nonhuman_origin(text, ""));
+    }
     payload.insert("input_projection".into(), Value::Object(projection));
 
     let defaults = match (conversation_defaults, require_new_conversation) {
@@ -701,6 +741,21 @@ pub(super) fn enqueue_or_steer_live_turn(
                             .cloned()
                             .unwrap_or_default();
                         let steer_cmd = format!("{cmd_id}:steer");
+                        let steer_origin = custom_input_projection
+                            .as_ref()
+                            .and_then(|p| p.get("origin"))
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .or_else(|| {
+                                (input_actor != "human")
+                                    .then(|| canonical_nonhuman_origin(text, queue_kind))
+                            });
+                        let mut author_obj = Map::new();
+                        author_obj.insert("actor".into(), json!(input_actor));
+                        author_obj.insert("text".into(), json!(text));
+                        if let Some(origin) = steer_origin {
+                            author_obj.insert("origin".into(), origin);
+                        }
                         let steer_payload = json!({
                             "conversation_id": conv_id,
                             "user_id": owner,
@@ -708,10 +763,7 @@ pub(super) fn enqueue_or_steer_live_turn(
                             "command_id": steer_cmd,
                             "text": text,
                             "images": images,
-                            "author": {
-                                "actor": input_actor,
-                                "text": text,
-                            },
+                            "author": Value::Object(author_obj),
                         });
                         if let Ok(steered) = client.command(
                             "turn.steer.commit",
@@ -771,7 +823,30 @@ pub(super) fn enqueue_or_steer_live_turn(
             msg.insert("text".into(), json!(text));
             msg.insert("input_actor".into(), json!(input_actor));
             msg.insert("timestamp".into(), json!(now_ms));
-            if let Some(proj) = custom_input_projection {
+            let queue_origin = custom_input_projection
+                .as_ref()
+                .and_then(|p| p.get("origin"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| {
+                    (input_actor != "human").then(|| canonical_nonhuman_origin(text, valid_kind))
+                });
+            if let Some(ref origin) = queue_origin {
+                msg.insert("origin".into(), origin.clone());
+                msg.insert(
+                    "author".into(),
+                    json!({
+                        "actor": input_actor,
+                        "text": text,
+                        "origin": origin,
+                    }),
+                );
+            }
+            if let Some(mut proj) = custom_input_projection {
+                if let (Some(obj), Some(origin)) = (proj.as_object_mut(), queue_origin.as_ref()) {
+                    obj.entry("origin".to_owned())
+                        .or_insert_with(|| origin.clone());
+                }
                 msg.insert("_user_msg".into(), proj);
             }
             let queue_payload = json!({
@@ -3156,15 +3231,18 @@ pub fn settle_delegated_worker_attempt(
                 .map(str::to_owned);
         }
         let attempt_token = resolved_attempt_key.as_deref().unwrap_or("initial");
-        // Idempotent terminal settlement fence: if this exact terminal outcome
-        // (or a prior terminal notification for the same assignment+status) was
-        // already persisted and delivered to the parent Lead, do not re-emit a
-        // duplicate `[Worker Settlement Notice]`.
+        // Idempotent terminal settlement fence: if this assignment is ALREADY
+        // persisted at this terminal status and was already delivered to the
+        // parent Lead, do not re-emit a duplicate `[Worker Settlement Notice]`.
+        // Re-opened assignments (`status == "running"`, e.g. rework rounds)
+        // must always be allowed to settle again.
+        let current_status = doc.get("status").and_then(Value::as_str);
         let already_notified_status = doc.get("parent_notified_status").and_then(Value::as_str);
         let already_notified_attempt = doc
             .get("parent_notified_attempt_id")
             .and_then(Value::as_str);
-        if already_notified_status == Some(mapped_status)
+        if current_status == Some(mapped_status)
+            && already_notified_status == Some(mapped_status)
             && (already_notified_attempt == Some(attempt_token)
                 || matches!(mapped_status, "completed" | "cancelled"))
         {
@@ -6918,6 +6996,8 @@ fn dispatch_review_loop_rework(
     }
     if let Some(obj) = doc.as_object_mut() {
         obj.remove("settled_attempt_id");
+        obj.remove("parent_notified_status");
+        obj.remove("parent_notified_attempt_id");
     }
     doc["updated_at"] = json!(now_iso());
     let _ = record_put(
@@ -7864,6 +7944,55 @@ mod dispatch_pairing_tests {
         assert_eq!(
             tofu_contracts::conversation_dispatch::resolved_dispatch_mode("", true),
             tofu_conversation_sync::dispatch_contract::CONVERSATION_EXECUTOR_DISPATCH_MODE,
+        );
+    }
+
+    #[test]
+    fn canonical_nonhuman_origin_classifies_every_internal_wake() {
+        use super::canonical_nonhuman_origin;
+
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Worker Settlement Notice · assignment_id=asgn-1 · status=completed]\nTitle: Fix",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "brain"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Watchdog Notice · severity=warning]\nSubject: Stalled",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "peer"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Watchdog Stalled-Lead Resume]\nReason: Stalled",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "proactive"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "[Conversation Watch Event: completed]\nDetails: {}",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "peer"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin(
+                "Scheduled Watchdog review: 12 open fault signal(s) detected.",
+                "peer_msg"
+            ),
+            serde_json::json!({"blockId": "origin", "initiator": "proactive"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin("Continue the request.", "peer_msg"),
+            serde_json::json!({"blockId": "origin", "initiator": "brain"})
+        );
+        assert_eq!(
+            canonical_nonhuman_origin("Keep advancing.", "autopilot"),
+            serde_json::json!({"blockId": "origin", "initiator": "autopilot"})
         );
     }
 }

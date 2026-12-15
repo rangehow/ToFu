@@ -125,10 +125,21 @@ export function actionsFor(
   taskId: string | undefined,
   requestInspectorEnabled: boolean,
   backgroundCommandInjected: boolean,
+  internalCoordinationTurn = false,
 ): ConversationTurnActionViewModel[] {
   const disabled = Boolean(commandPending);
   if (laneId !== 'main') {
     return [{ action: 'copy', disabled: false }];
+  }
+  if (internalCoordinationTurn) {
+    if (status === 'pending' || status === 'running') return [];
+    return [
+      { action: 'copy', disabled: false },
+      ...(requestInspectorEnabled && taskId
+        ? [{ action: 'inspect' as const, operation: taskId, disabled: false }]
+        : []),
+      { action: 'delete', disabled },
+    ];
   }
   const review: ConversationTurnActionViewModel[] = actor === 'assistant' && !backgroundCommandInjected
     ? [{ action: 'review', disabled: false }] : [];

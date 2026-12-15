@@ -109,6 +109,7 @@ import {
 import { formatDuration, textFor } from './localized-copy';
 import { updateAnswerNavigation } from './answer-navigation';
 import { coordinatorReportKind } from '../../presentation/view-model/report-placement';
+import { isCoordinatorIdleWaitProse } from '../../presentation/lead-signal-classification';
 
 import {
   configuredFallbackPhaseOffer,
@@ -207,13 +208,15 @@ export function renderTextBlock(
     node.prepend(body);
   }
   setStableClass(body, 'md-content');
-  if (block.terminal && turn?.source.projection.translation?.skippedReason === 'coordinator_idle_wait') {
+  if (block.terminal && isCoordinatorIdleWaitProse(block.markdown, turn)) {
     const status = node.ownerDocument.createElement('p');
     status.className = 'conversation-coordinator-idle-wait';
     status.textContent = textFor(ports, 'conversation.coordinatorIdleWait',
       'Waiting for Workers. It will continue automatically when a result settles, a delivery changes, or a message arrives.');
     status.title = block.markdown;
     body.replaceChildren(status);
+    directClassChild<HTMLElement>(node, 'conversation-answer-label')?.remove();
+    directClassChild<HTMLElement>(node, 'conversation-block-copy')?.remove();
     return;
   }
   const turnLive = turn?.status === 'pending' || turn?.status === 'running';

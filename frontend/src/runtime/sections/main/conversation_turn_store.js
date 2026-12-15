@@ -1240,27 +1240,43 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
       runId: String(result.runId || ''), error: String(result.error || '') };
   },
   roleLabel(turn) {
+    const translate = (key, fallback) => {
+      const translated = typeof t === 'function' ? t(key) : '';
+      return translated && translated !== key ? translated : fallback;
+    };
     const initiator = turn?.metadata?.origin?.initiator;
     const originLabels = {
-      autopilot: ['initiator.autopilot', 'Autopilot'],
-      proactive: ['initiator.proactive', 'Proactive Agent'],
+      autopilot: ['initiator.autopilot', 'Autonomous'],
+      proactive: ['initiator.proactive', 'Scheduled check'],
       timer: ['initiator.timer', 'Timer'],
-      brain: ['initiator.brain', 'Project Brain'],
-      peer: ['peer.senderLabel', 'Peer'],
+      brain: ['initiator.brain', 'Lead dispatch'],
+      peer: ['peer.senderLabel', 'Coordination'],
       operator: ['peer.operatorLabel', 'Operator'],
       swarm: ['initiator.swarm', 'Auto-continued'],
     };
     if (originLabels[initiator]) {
       const [key, fallback] = originLabels[initiator];
-      const translated = typeof t === 'function' ? t(key) : '';
-      return translated && translated !== key ? translated : fallback;
+      return translate(key, fallback);
     }
     if (turn.actor === 'human') {
-      return typeof t === 'function' ? t('role.you') : 'You';
+      return translate('role.you', 'You');
+    }
+    if (turn.actor === 'virtual_user') {
+      return translate('initiator.leadSchedule', 'System sync');
+    }
+    if (turn.actor === 'assistant') {
+      const convId = turn?.source?.conversationId || '';
+      const coordRole = typeof runtimeScope !== 'undefined'
+        ? runtimeScope.coordinatorRoleForConversation?.(convId) : null;
+      if (coordRole === 'router') return translate('world.role.router', 'Global Router');
+      if (coordRole === 'watchdog') return translate('world.role.watchdog', 'Watchdog');
+      if (coordRole === 'lead' || convId.startsWith('coordinator-')) {
+        return translate('coordinator.roleLead', 'Project Lead');
+      }
+      return 'Agent';
     }
     return {
-      assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-      virtual_user: 'Autopilot',
+      planner: 'Planner', critic: 'Critic',
     }[turn.actor] || turn.actor;
   },
   actionLabel(action, turn, actionView) {

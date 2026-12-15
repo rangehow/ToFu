@@ -45,8 +45,8 @@ use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
 use super::intent_stall::{
-    delivered_answer, paragraph_separator, stall_decision, StallDecision, StallInputs,
-    ToolResultMeta, ToolRoundOutcome,
+    delivered_answer, is_silent_turn, paragraph_separator, parse_end_turn_reason, stall_decision,
+    StallDecision, StallInputs, ToolResultMeta, ToolRoundOutcome,
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
@@ -200,6 +200,10 @@ pub struct SessionOutcome {
     pub control_errors: Vec<StoreError>,
     pub finish_reason: Option<String>,
     pub content: String,
+    /// Structured `[END_TURN: ...]` declaration captured before display stripping.
+    pub end_turn_reason: Option<String>,
+    /// True when the assistant explicitly settled with bare `[SILENT]`.
+    pub silent: bool,
     pub error_kind: Option<String>,
     pub error_detail: Option<String>,
     /// Total provider requests issued across all rounds (populated even when
@@ -394,6 +398,8 @@ pub fn run_with_runtime(
             control_errors: Vec::new(),
             finish_reason: None,
             content,
+            end_turn_reason: None,
+            silent: false,
             error_kind: None,
             error_detail: None,
             request_count: 0,
@@ -613,6 +619,9 @@ impl Loop<'_> {
                                 return self.settle_storage_failure(&error);
                             }
                             let answer = format!("{}{text}", self.live_text);
+                            self.trace.end_turn_reason =
+                                parse_end_turn_reason(&answer).map(str::to_owned);
+                            self.trace.silent = is_silent_turn(&answer);
                             self.trace.content = delivered_answer(&answer).into_owned();
                             let publishes_scheduled_retry =
                                 canonical_text_retry && applied_scheduled_request.is_some();
@@ -3416,12 +3425,18 @@ impl Loop<'_> {
     }
 
     fn projection(&self, status: &str) -> Value {
-        json!({
-            "turnId": self.config.turn_id,
-            "attemptId": self.config.attempt_id,
-            "status": status,
-            "content": self.trace.content,
-        })
+        let mut map = serde_json::Map::new();
+        map.insert("turnId".into(), json!(self.config.turn_id));
+        map.insert("attemptId".into(), json!(self.config.attempt_id));
+        map.insert("status".into(), json!(status));
+        map.insert("content".into(), json!(self.trace.content));
+        if let Some(ref reason) = self.trace.end_turn_reason {
+            map.insert("endTurnReason".into(), json!(reason));
+        }
+        if self.trace.silent {
+            map.insert("silent".into(), json!(true));
+        }
+        Value::Object(map)
     }
 
     fn settle_done(&mut self, round: u32, finish_reason: &str) {
@@ -4640,6 +4655,8 @@ mod streaming_delta_tests {
                 control_errors: Vec::new(),
                 finish_reason: None,
                 content: String::new(),
+                end_turn_reason: None,
+                silent: false,
                 error_kind: None,
                 error_detail: None,
                 request_count: 0,

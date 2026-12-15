@@ -381,6 +381,7 @@ fn wake_global_router_after_relay(ctx: &ServeContext, reservation: &Value, relay
                 "_msgId": wake_cmd,
                 "_isVirtualUser": true,
                 "origin": {
+                    "blockId": "origin",
                     "initiator": "peer",
                     "sourceTurnId": relay_task_id,
                 },
@@ -3834,9 +3835,10 @@ fn execute_conversation_attempt(
             if !conversation_id.is_empty() {
                 let watch_event = match terminal_status {
                     "succeeded"
-                        if session_outcome
-                            .content
-                            .contains("[END_TURN: awaiting_human]") =>
+                        if session_outcome.end_turn_reason.as_deref() == Some("awaiting_human")
+                            || session_outcome
+                                .content
+                                .contains("[END_TURN: awaiting_human]") =>
                     {
                         Some(tofu_contracts::conversation_supervision::WatchEvent::WaitingForUser)
                     }
@@ -4510,7 +4512,11 @@ fn settle_channel_outbox_delivery(
 
     let clean_content = super::super::intent_stall::delivered_answer(raw_content);
     let trimmed = clean_content.trim();
-    let is_silent = super::super::intent_stall::is_silent_turn(raw_content);
+    let is_silent = turn
+        .pointer("/settlement/silent")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || super::super::intent_stall::is_silent_turn(raw_content);
     let ui_lang = resolve_channel_ui_lang(
         &ctx.client,
         ctx.owner_user_id,
@@ -5230,6 +5236,12 @@ pub(super) fn drain_next_queued_turn(
     input_projection.insert("_msgId".into(), json!(command_id));
     if !is_human {
         input_projection.insert("_isVirtualUser".into(), json!(true));
+        if !input_projection.contains_key("origin") {
+            input_projection.insert(
+                "origin".into(),
+                super::super::tools::coordination_runtime::canonical_nonhuman_origin(&text, kind),
+            );
+        }
     }
     tofu_contracts::turn_steer::enforce_turn_projection_wire_contract(&mut input_projection);
 

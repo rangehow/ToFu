@@ -2268,6 +2268,34 @@ impl StorageProjection for LiveProjection {
                 },
             );
         let effective_status = terminal_status.unwrap_or("running");
+        let mut parsed_end_turn_reason: Option<String> = None;
+        let mut settled_silent = false;
+        if let Some(summary) = terminal {
+            if effective_status == "completed" {
+                let raw_text = guard.content.clone();
+                parsed_end_turn_reason = summary
+                    .get("endTurnReason")
+                    .and_then(Value::as_str)
+                    .filter(|s| matches!(*s, "awaiting_human" | "done" | "blocked"))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        super::super::intent_stall::parse_end_turn_reason(&raw_text)
+                            .map(str::to_owned)
+                    });
+                settled_silent = summary
+                    .get("silent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || super::super::intent_stall::is_silent_turn(&raw_text);
+                // Strip machine turn-control tokens (`[END_TURN: ...]` and bare
+                // `[SILENT]`) from the persisted visible projection and terminal
+                // text segment; structured semantics live on `settlement`.
+                let cleaned = super::super::intent_stall::delivered_answer(&raw_text);
+                if cleaned.as_ref() != raw_text.as_str() {
+                    guard.content = cleaned.into_owned();
+                }
+            }
+        }
         let effective_model = guard
             .usage
             .last_model
@@ -2398,6 +2426,12 @@ impl StorageProjection for LiveProjection {
                 }
             }
             settlement_map.insert("finishReason".into(), finish_reason);
+            if let Some(ref reason) = parsed_end_turn_reason {
+                settlement_map.insert("endTurnReason".into(), json!(reason));
+            }
+            if settled_silent {
+                settlement_map.insert("silent".into(), json!(true));
+            }
             if summary["usageComplete"] == false {
                 projection.insert("usageComplete".into(), Value::Bool(false));
                 if guard.usage.rounds == 0 {
@@ -5014,5 +5048,68 @@ mod checkpoint_projection_tests {
             assert!(entry["tStart"].is_u64());
             assert!(entry["lastObservedAt"].is_u64());
         }
+    }
+
+    #[test]
+    fn live_projection_strips_end_turn_and_silent_tokens_into_settlement() {
+        let id = StorageIdentity {
+            owner_user_id: 1,
+            conversation_id: "coordinator-test".into(),
+            turn_id: "turn-ctrl-1".into(),
+            attempt_id: "att-ctrl-1".into(),
+            task_id: "conversation-attempt:att-ctrl-1".into(),
+        };
+        // 1. `[END_TURN: awaiting_human]` is stripped from projection + segments and recorded in settlement.
+        let proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());
+        let _ = proj
+            .prepare(
+                &id,
+                &json!({"type": "delta", "content": "Waiting on your choice.\n\n[END_TURN: awaiting_human]"}),
+                None,
+            )
+            .unwrap();
+        let completed = proj
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert_eq!(completed.projection["content"], "Waiting on your choice.");
+        assert_eq!(completed.settlement["endTurnReason"], "awaiting_human");
+        assert!(completed.settlement.get("silent").is_none());
+        let seg_texts: Vec<&str> = completed.projection["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["text"].as_str())
+            .collect();
+        assert_eq!(seg_texts, vec!["Waiting on your choice."]);
+
+        // 2. Bare `[SILENT]` is stripped completely and recorded as `settlement.silent = true`.
+        let silent_proj = LiveProjection::new(0, 0, String::new(), String::new(), Vec::new());
+        let _ = silent_proj
+            .prepare(&id, &json!({"type": "delta", "content": "[SILENT]"}), None)
+            .unwrap();
+        let silent_done = silent_proj
+            .prepare(
+                &id,
+                &json!({"type": "done", "finishReason": "stop"}),
+                Some(&json!({"status": "completed"})),
+            )
+            .unwrap();
+        assert_eq!(silent_done.projection["content"], "");
+        assert_eq!(silent_done.settlement["silent"], json!(true));
+        let silent_texts: Vec<&str> = silent_done.projection["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["text"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        assert!(
+            silent_texts.is_empty(),
+            "bare [SILENT] must not emit visible text: {silent_texts:?}"
+        );
     }
 }

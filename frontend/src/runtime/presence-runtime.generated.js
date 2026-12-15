@@ -463,6 +463,14 @@ if (typeof _saveConvProjectPath !== 'function') throw new Error('presence runtim
     return !!id && (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
       || id === globalRouter.conversationId() || id === routerWatchdog.conversationId());
   };
+  runtimeScope.coordinatorRoleForConversation = function (id) {
+    if (!id) return null;
+    if (id === globalRouter.conversationId()) return 'router';
+    if (id === routerWatchdog.conversationId()) return 'watchdog';
+    if (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
+        || (typeof id === 'string' && id.startsWith('coordinator-'))) return 'lead';
+    return null;
+  };
   // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
   runtimeScope.observeCoordinatorProgress = function (progress) {
     resetProjectReadEpoch(false);

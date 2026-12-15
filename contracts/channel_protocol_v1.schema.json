@@ -11,7 +11,8 @@
     "versionPolicy": "The core supports the current major version N and N-1 (supportedVersions). initialize offers them; the adapter answers the highest one it speaks or refuses with unsupportedProtocolVersion. A field, message type or semantic change that an N adapter cannot ignore is a new major version. Optional additions inside a major version are announced by the core in coreFeatures and used by an adapter only when announced; envelopes stay strict.",
     "features": {
       "description": "The optional additions of this major version the core announces in InitializeParams.coreFeatures (an adapter uses one only when announced).",
-      "quotedMessages": "Quote replies (docs/CHANNEL_PROTOCOL.md P16). An adapter may send QuotePart.message, the quoted message as the platform carried it inside the quote, and a QuotePart of a platform that names no quoted message carries message alone. An adapter may also declare history.message and answer the method message, which reads one message by its ID. The core calls message only for a quoted message it holds no record of and has no copy of. Without the feature, a QuotePart names messageId and an adapter declares no history.message."
+      "quotedMessages": "Quote replies (docs/CHANNEL_PROTOCOL.md P16). An adapter may send QuotePart.message, the quoted message as the platform carried it inside the quote, and a QuotePart of a platform that names no quoted message carries message alone. An adapter may also declare history.message and answer the method message, which reads one message by its ID. The core calls message only for a quoted message it holds no record of and has no copy of. Without the feature, a QuotePart names messageId and an adapter declares no history.message.",
+      "structuredCards": "Structured ReportEnvelope interactive cards: when the adapter declares 'card' in OutboundIdentity.formats, the core may send OutboundCardPart carrying platform-native card JSON alongside plain fallbackText."
     },
     "deprecationPolicy": "A new major version N+1 ships with the core supporting N+1 and N. An adapter that negotiates N then runs with health connected and the core logs one deprecation line per session; the release after drops N, and an adapter still on it is refused at initialize (health runtime_missing / protocol_version_unsupported, remedy update_adapter). In-repository adapters move in the release that introduces N+1."
   },
@@ -205,6 +206,39 @@
       "identities": {
         "bot": {"notifiesOwner": true, "formats": ["plain"], "maxTextBytes": null, "quoteReply": false, "markers": false, "attachments": {"file": {"suffixes": null, "sizeBelowBytes": null, "confirmation": "ack"}}, "rateLimits": []}
       }
+    },
+    "feishu": {
+      "channel": "feishu",
+      "threadKinds": ["uid", "gid"],
+      "commandChat": true,
+      "inbound": {"mode": "push", "senderKinds": ["user", "bot"], "mentions": true, "quotes": true, "edits": false, "recalls": true, "attachments": ["image", "file"], "echoes": false},
+      "history": {"read": true, "threads": false, "byMessageId": true, "message": true},
+      "outbound": {"lookup": false, "idempotentResend": "none", "requiresInboundFirst": false, "replyWindows": null},
+      "identities": {
+        "bot": {"notifiesOwner": true, "formats": ["card", "markdown", "plain"], "maxTextBytes": {"$fact": "/x-feishu/cardMaxBytes"}, "quoteReply": true, "markers": true, "attachments": {}, "rateLimits": []}
+      }
+    },
+    "telegram": {
+      "channel": "telegram",
+      "threadKinds": ["uid", "gid"],
+      "commandChat": true,
+      "inbound": {"mode": "long_poll", "senderKinds": ["user", "bot"], "mentions": true, "quotes": true, "edits": true, "recalls": false, "attachments": ["image", "file"], "echoes": false},
+      "history": {"read": false, "threads": false, "byMessageId": false},
+      "outbound": {"lookup": false, "idempotentResend": "none", "requiresInboundFirst": false, "replyWindows": null},
+      "identities": {
+        "bot": {"notifiesOwner": true, "formats": ["html", "plain"], "maxTextBytes": {"$fact": "/x-telegram/maxTextChars"}, "quoteReply": true, "markers": false, "attachments": {}, "rateLimits": []}
+      }
+    },
+    "webhook": {
+      "channel": "webhook",
+      "threadKinds": ["uid", "gid"],
+      "commandChat": true,
+      "inbound": {"mode": "push", "senderKinds": ["user", "bot", "system"], "mentions": false, "quotes": false, "edits": false, "recalls": false, "attachments": [], "echoes": false},
+      "history": {"read": false, "threads": false, "byMessageId": false},
+      "outbound": {"lookup": true, "idempotentResend": "none", "requiresInboundFirst": false, "replyWindows": null},
+      "identities": {
+        "bot": {"notifiesOwner": true, "formats": ["card", "markdown", "plain"], "maxTextBytes": null, "quoteReply": false, "markers": true, "attachments": {}, "rateLimits": []}
+      }
     }
   },
   "$defs": {
@@ -375,7 +409,12 @@
     },
     "OutboundTextPart": {
       "type": "object", "additionalProperties": false, "required": ["type", "format", "text"],
-      "properties": {"type": {"const": "text"}, "format": {"type": "string", "enum": ["markdown", "plain"]}, "text": {"type": "string", "minLength": 1}}
+      "properties": {"type": {"const": "text"}, "format": {"type": "string", "enum": ["markdown", "plain", "html", "mrkdwn"]}, "text": {"type": "string", "minLength": 1}}
+    },
+    "OutboundCardPart": {
+      "type": "object", "additionalProperties": false, "required": ["type", "card", "fallbackText"],
+      "description": "A rendered platform-native structured card (e.g. Feishu Interactive Card, WeCom template_card, Webhook JSON envelope) with a plain fallbackText.",
+      "properties": {"type": {"const": "card"}, "card": {"type": "object"}, "fallbackText": {"type": "string", "minLength": 1}}
     },
     "OutboundAttachmentPart": {
       "type": "object", "additionalProperties": false, "required": ["type", "kind", "name", "path", "sizeBytes", "sha256"],
@@ -402,7 +441,7 @@
         "identity": {"type": "string", "enum": ["self", "bot"]},
         "replyTo": {"type": "object", "additionalProperties": false, "required": ["messageId"],
                     "properties": {"messageId": {"type": "string", "minLength": 1}, "seq": {"type": "string", "pattern": "^[0-9]{1,32}$"}}},
-        "part": {"oneOf": [{"$ref": "#/$defs/OutboundTextPart"}, {"$ref": "#/$defs/OutboundAttachmentPart"}]}
+        "part": {"oneOf": [{"$ref": "#/$defs/OutboundTextPart"}, {"$ref": "#/$defs/OutboundCardPart"}, {"$ref": "#/$defs/OutboundAttachmentPart"}]}
       }
     },
     "ReceiptStatus": {"type": "string", "enum": ["sent", "accepted", "deferred", "failed", "unknown"],
@@ -539,7 +578,7 @@
       "description": "One outbound identity: self (the owner's own account) or bot (an application or bot account). notifiesOwner: whether the owner's devices notify for a message it posts in the owner's chat (a self message never does on 大象). maxTextBytes: the platform's documented text limit in UTF-8 bytes (null: none documented; the core then sends one message). markers: whether a message can carry the idempotency key invisibly.",
       "properties": {
         "notifiesOwner": {"type": "boolean"},
-        "formats": {"type": "array", "items": {"type": "string", "enum": ["markdown", "plain"]}, "minItems": 1},
+        "formats": {"type": "array", "items": {"type": "string", "enum": ["markdown", "plain", "card", "html", "mrkdwn"]}, "minItems": 1},
         "maxTextBytes": {"type": ["integer", "null"], "minimum": 1},
         "quoteReply": {"type": "boolean"},
         "markers": {"type": "boolean"},

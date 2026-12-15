@@ -38,6 +38,38 @@ pub fn outbox_item_id(owner: i64, thread: &str, idempotency_key: &str) -> String
     )
 }
 
+/// Strongly-typed default account record for `channels.v1`.
+pub fn default_account_record(channel: &str, now_ms: i64) -> Value {
+    json!({
+        "channel": channel,
+        "enabled": false,
+        "identity": Value::Null,
+        "commandChat": Value::Null,
+        "frontierAtMs": Value::Null,
+        "status": {
+            "state": "disabled",
+            "detail": "",
+            "updatedAtMs": now_ms,
+            "connectedAtMs": Value::Null,
+        },
+    })
+}
+
+/// Strongly-typed default thread record for `channels.v1`.
+pub fn default_thread_record(key: &str, kind: &str) -> Value {
+    json!({
+        "key": key,
+        "kind": kind,
+        "title": "",
+        "mode": Value::Null,
+        "replyPolicy": Value::Null,
+        "subscribers": [],
+        "watermark": Value::Null,
+        "sinceMs": Value::Null,
+        "lastEventAtMs": Value::Null,
+    })
+}
+
 pub fn record_change_apply(
     current: Option<&Value>,
     change: &Value,
@@ -775,24 +807,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         "channels.store.default_account" => {
             let channel = payload.get("channel").and_then(Value::as_str).unwrap_or("");
             let now = py_int_or_zero(payload.get("now_ms"));
-            Ok(json!({
-                "account": {
-                    "channel": channel, "enabled": false, "identity": Value::Null,
-                    "commandChat": Value::Null, "frontierAtMs": Value::Null,
-                    "status": { "state": "disabled", "detail": "", "updatedAtMs": now, "connectedAtMs": Value::Null },
-                }
-            }))
+            Ok(json!({ "account": default_account_record(channel, now) }))
         }
         "channels.store.default_thread" => {
             let key = payload.get("key").and_then(Value::as_str).unwrap_or("");
             let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
-            Ok(json!({
-                "thread": {
-                    "key": key, "kind": kind, "title": "", "mode": Value::Null,
-                    "replyPolicy": Value::Null, "subscribers": [], "watermark": Value::Null,
-                    "sinceMs": Value::Null, "lastEventAtMs": Value::Null,
-                }
-            }))
+            Ok(json!({ "thread": default_thread_record(key, kind) }))
         }
         "channels.store.mutate_event" => {
             let mut rec = payload

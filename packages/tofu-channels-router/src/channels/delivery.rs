@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use crate::channels::model::{
     approval_code, channel_trait_bool, channel_trait_str, parse_event_id, ThreadKey,
 };
+use crate::channels::registry;
+use crate::channels::reporting::{DecisionChoice, ReportEnvelope};
 use crate::error::RpcError;
 use crate::util::{
     html_escape, local_iso_seconds, py_int_or_zero, py_str, py_str_or_empty, sha256_hex,
@@ -505,17 +507,102 @@ pub fn draft_notice_text(item_record: &Value, thread_title: &str) -> String {
     lines.join("\n")
 }
 
-pub fn notice_command_chat_select(channel: &str, accounts: &Value) -> String {
-    let candidates: Vec<&str> = if channel == "dx" {
-        vec!["dx"]
+/// Structured `ReportEnvelope::DecisionRequest` for a pending outbox draft notice.
+pub fn draft_notice_envelope(
+    item_record: &Value,
+    thread_title: &str,
+    lang: &str,
+) -> ReportEnvelope {
+    let id = py_str_or_empty(item_record.get("id"));
+    let thread = py_str_or_empty(item_record.get("thread"));
+    let text = item_record
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let code = approval_code(&id);
+    let title = if thread_title.is_empty() {
+        thread.as_str()
     } else {
-        vec![channel, "dx"]
+        thread_title
     };
+    let names: Vec<String> = item_record
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| r.get("name").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_en = crate::router::digest_messages::normalize_language(Some(lang)) == "en";
+    let problem = if names.is_empty() {
+        if is_en {
+            format!("Draft to \"{title}\": {text}")
+        } else {
+            format!("待发往「{title}」的草稿：{text}")
+        }
+    } else if is_en {
+        format!("Draft to \"{title}\": {text} (attachments: {})", names.join(", "))
+    } else {
+        format!("待发往「{title}」的草稿：{text}（附件：{}）", names.join("、"))
+    };
+    ReportEnvelope::decision_request(
+        lang,
+        title,
+        if is_en {
+            format!("Draft Approval {code}")
+        } else {
+            format!("待批草稿 {code}")
+        },
+        problem,
+        true,
+        DecisionChoice {
+            code: format!("批准 {code}"),
+            label: if is_en {
+                "Approve and send".to_string()
+            } else {
+                "批准发送".to_string()
+            },
+            rationale: String::new(),
+        },
+        vec![DecisionChoice {
+            code: format!("放弃 {code}"),
+            label: if is_en {
+                "Discard draft".to_string()
+            } else {
+                "放弃草稿".to_string()
+            },
+            rationale: String::new(),
+        }],
+        if is_en {
+            format!("Reply \"approve {code}\" to send or \"discard {code}\" to drop.")
+        } else {
+            format!("回复「批准 {code}」发送，或「放弃 {code}」丢弃。")
+        },
+        None,
+    )
+}
+
+pub fn notice_command_chat_select(channel: &str, accounts: &Value) -> String {
+    let mut candidates: Vec<String> = Vec::new();
+    if !channel.is_empty() {
+        candidates.push(channel.to_string());
+    }
+    if channel != "dx" {
+        for spec in registry::active_channels() {
+            if spec.command_chat && !candidates.iter().any(|c| c == &spec.channel) {
+                candidates.push(spec.channel);
+            }
+        }
+        if !candidates.iter().any(|c| c == "dx") {
+            candidates.push("dx".to_string());
+        }
+    }
     for cand in candidates {
-        if !channel_trait_bool(cand, "commandChat") {
+        if !channel_trait_bool(&cand, "commandChat") {
             continue;
         }
-        if let Some(acc) = accounts.get(cand).and_then(Value::as_object) {
+        if let Some(acc) = accounts.get(&cand).and_then(Value::as_object) {
             let chat = py_str_or_empty(acc.get("commandChat"));
             let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(false);
             let has_ident = acc
@@ -528,6 +615,143 @@ pub fn notice_command_chat_select(channel: &str, accounts: &Value) -> String {
         }
     }
     String::new()
+}
+
+/// Strongly-typed output of [`build_delivery`] and [`build_command_delivery`].
+#[derive(Debug, Clone)]
+pub struct DeliveryBuild {
+    pub command_id: String,
+    pub event_ids: Vec<String>,
+    pub projection: Value,
+}
+
+impl DeliveryBuild {
+    pub fn to_delivery_json(&self) -> Value {
+        json!({
+            "command_id": self.command_id,
+            "event_ids": self.event_ids,
+            "projection": self.projection,
+        })
+    }
+
+    pub fn to_command_json(&self) -> Value {
+        json!({
+            "command_id": self.command_id,
+            "projection": self.projection,
+        })
+    }
+}
+
+/// Strongly-typed builder for nonhuman channel event delivery (replaces `channels.delivery.build_delivery`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_delivery(
+    events: &[Value],
+    threads: &Value,
+    owner_uid: &str,
+    conversation_id: &str,
+    review_account: Option<&Value>,
+    quotes: &HashMap<String, (Value, String)>,
+    spilled_refs: &HashMap<String, String>,
+    inline_limit: usize,
+) -> Result<DeliveryBuild, RpcError> {
+    if events.is_empty() {
+        return Err(RpcError::value("deliver requires at least one event"));
+    }
+    let event_ids: Vec<String> = events
+        .iter()
+        .filter_map(|e| {
+            e.get("event")
+                .and_then(|ev| ev.get("event_id"))
+                .and_then(Value::as_str)
+        })
+        .map(ToString::to_string)
+        .collect();
+    let raw_events: Vec<Value> = events
+        .iter()
+        .filter_map(|e| e.get("event").cloned())
+        .collect();
+    let first = raw_events.first().cloned().unwrap_or(json!({}));
+    let first_thread = first.get("thread").and_then(Value::as_str).unwrap_or("");
+    let first_channel = first_thread.split(':').next().unwrap_or("");
+    let title = threads
+        .get(first_thread)
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cmd_id = command_id("channel-event-", conversation_id, &event_ids);
+    let content = render_events(
+        events,
+        threads,
+        owner_uid,
+        review_account,
+        quotes,
+        spilled_refs,
+        inline_limit,
+    )?;
+    let attachments = dedup_attachments(&raw_events);
+    let mut proj = serde_json::Map::new();
+    proj.insert("content".into(), json!(content));
+    proj.insert(
+        "origin".into(),
+        json!({
+            "initiator": "channel",
+            "channel": {
+                "channel": first_channel,
+                "thread": first_thread,
+                "eventIds": event_ids,
+                "title": title,
+            }
+        }),
+    );
+    if !attachments.is_empty() {
+        proj.insert("attachments".into(), Value::Array(attachments));
+    }
+    Ok(DeliveryBuild {
+        command_id: cmd_id,
+        event_ids,
+        projection: Value::Object(proj),
+    })
+}
+
+/// Strongly-typed builder for owner command-chat delivery (replaces `channels.delivery.build_command_delivery`).
+pub fn build_command_delivery(
+    event: &Value,
+    conversation_id: &str,
+    title: &str,
+    quote_text: Option<&str>,
+) -> DeliveryBuild {
+    let event_id = event.get("event_id").and_then(Value::as_str).unwrap_or("");
+    let thread = event.get("thread").and_then(Value::as_str).unwrap_or("");
+    let channel = thread.split(':').next().unwrap_or("");
+    let content = command_content(event);
+    let attachments = dedup_attachments(std::slice::from_ref(event));
+    let event_ids = vec![event_id.to_string()];
+    let cmd_id = command_id("channel-owner-", conversation_id, &event_ids);
+    let mut proj = serde_json::Map::new();
+    proj.insert("content".into(), json!(content));
+    proj.insert(
+        "origin".into(),
+        json!({
+            "initiator": "human",
+            "channel": {
+                "channel": channel,
+                "thread": thread,
+                "eventIds": [event_id],
+                "title": title,
+            }
+        }),
+    );
+    if let Some(qt) = quote_text {
+        proj.insert("replyQuotes".into(), json!([qt]));
+    }
+    if !attachments.is_empty() {
+        proj.insert("attachments".into(), Value::Array(attachments));
+    }
+    DeliveryBuild {
+        command_id: cmd_id,
+        event_ids,
+        projection: Value::Object(proj),
+    }
 }
 
 pub fn origin_events(parent: &Value) -> Vec<String> {
@@ -648,9 +872,6 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            if events.is_empty() {
-                return Err(RpcError::value("deliver requires at least one event"));
-            }
             let conv_id = payload
                 .get("conversation_id")
                 .and_then(Value::as_str)
@@ -687,60 +908,17 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                     }
                 }
             }
-            let event_ids: Vec<String> = events
-                .iter()
-                .filter_map(|e| {
-                    e.get("event")
-                        .and_then(|ev| ev.get("event_id"))
-                        .and_then(Value::as_str)
-                })
-                .map(ToString::to_string)
-                .collect();
-            let raw_events: Vec<Value> = events
-                .iter()
-                .filter_map(|e| e.get("event").cloned())
-                .collect();
-            let first = raw_events.first().cloned().unwrap_or(json!({}));
-            let first_thread = first.get("thread").and_then(Value::as_str).unwrap_or("");
-            let first_channel = first_thread.split(':').next().unwrap_or("");
-            let title = threads
-                .get(first_thread)
-                .and_then(|t| t.get("title"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let cmd_id = command_id("channel-event-", conv_id, &event_ids);
-            let content = render_events(
+            Ok(build_delivery(
                 events,
                 threads,
                 owner_uid,
+                conv_id,
                 review_account,
                 &quotes,
                 &spilled,
                 inline_limit,
-            )?;
-            let attachments = dedup_attachments(&raw_events);
-            let mut proj = serde_json::Map::new();
-            proj.insert("content".into(), json!(content));
-            proj.insert(
-                "origin".into(),
-                json!({
-                    "initiator": "channel",
-                    "channel": {
-                        "channel": first_channel,
-                        "thread": first_thread,
-                        "eventIds": event_ids,
-                        "title": title,
-                    }
-                }),
-            );
-            if !attachments.is_empty() {
-                proj.insert("attachments".into(), Value::Array(attachments));
-            }
-            Ok(json!({
-                "command_id": cmd_id,
-                "event_ids": event_ids,
-                "projection": Value::Object(proj),
-            }))
+            )?
+            .to_delivery_json())
         }
         "channels.delivery.build_command_delivery" => {
             let ev = payload
@@ -752,36 +930,7 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .unwrap_or("");
             let title = payload.get("title").and_then(Value::as_str).unwrap_or("");
             let quote_txt = payload.get("quote_text").and_then(Value::as_str);
-            let event_id = ev.get("event_id").and_then(Value::as_str).unwrap_or("");
-            let thread = ev.get("thread").and_then(Value::as_str).unwrap_or("");
-            let channel = thread.split(':').next().unwrap_or("");
-            let content = command_content(ev);
-            let attachments = dedup_attachments(std::slice::from_ref(ev));
-            let cmd_id = command_id("channel-owner-", conv_id, &[event_id.to_string()]);
-            let mut proj = serde_json::Map::new();
-            proj.insert("content".into(), json!(content));
-            proj.insert(
-                "origin".into(),
-                json!({
-                    "initiator": "human",
-                    "channel": {
-                        "channel": channel,
-                        "thread": thread,
-                        "eventIds": [event_id],
-                        "title": title,
-                    }
-                }),
-            );
-            if let Some(qt) = quote_txt {
-                proj.insert("replyQuotes".into(), json!([qt]));
-            }
-            if !attachments.is_empty() {
-                proj.insert("attachments".into(), Value::Array(attachments));
-            }
-            Ok(json!({
-                "command_id": cmd_id,
-                "projection": Value::Object(proj),
-            }))
+            Ok(build_command_delivery(ev, conv_id, title, quote_txt).to_command_json())
         }
         "channels.assistant.require_owner_named" => {
             let texts: Vec<String> = payload

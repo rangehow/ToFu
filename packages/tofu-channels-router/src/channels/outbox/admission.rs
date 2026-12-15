@@ -90,43 +90,68 @@ pub fn admission_decide(
     Ok(("draft".to_string(), String::new()))
 }
 
-pub(super) fn op_prepare_enqueue(payload: &Value) -> Result<Value, RpcError> {
-    let authority = payload
-        .get("authority")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+/// Typed parameters for [`build_enqueue_record`].
+#[derive(Debug, Clone)]
+pub struct EnqueueRecordParams<'a> {
+    pub item_id: &'a str,
+    pub thread: &'a str,
+    pub text: &'a str,
+    pub idempotency_key: &'a str,
+    pub state: &'a str,
+    pub decided_by: &'a str,
+    pub command: bool,
+    pub origin: Value,
+    pub created_at_ms: i64,
+    pub queue_seq: i64,
+    pub reply_to: Option<&'a str>,
+    pub reply_external: Value,
+    pub authority: &'a str,
+    pub attachments: Vec<Value>,
+    pub account: Option<&'a Value>,
+    pub required_binding: Option<&'a Value>,
+}
+
+/// Typed result of [`prepare_enqueue`].
+#[derive(Debug, Clone)]
+pub struct EnqueuePlan {
+    pub thread: ThreadKey,
+    pub command: bool,
+    pub state: String,
+    pub decided_by: String,
+    pub reply_external: Option<String>,
+}
+
+/// Strongly-typed enqueue preparation & admission check.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_enqueue(
+    authority: &str,
+    thread: &str,
+    text: &str,
+    idempotency_key: &str,
+    account: Option<&Value>,
+    thread_record: Option<&Value>,
+    attachments: &[Value],
+    reply_to: Option<&str>,
+    require_command_chat: bool,
+    review: &[String],
+    needs_approval: bool,
+) -> Result<EnqueuePlan, RpcError> {
     if !outbox_authorities().contains(authority) {
         return Err(RpcError::value(format!(
             "unknown outbox authority '{authority}'"
         )));
     }
-    let Some(thread_str) = payload.get("thread").and_then(Value::as_str) else {
-        return Err(RpcError::channel(
-            "invalid_thread",
-            "Thread key must look like dx:gid:<digits> or github:<owner>/<repo>#<number>",
-        ));
-    };
-    let key = ThreadKey::parse(thread_str)?;
-    let Some(text) = payload.get("text").and_then(Value::as_str) else {
-        return Err(RpcError::channel("invalid_text", "Text must be non-empty"));
-    };
+    let key = ThreadKey::parse(thread)?;
     if text.trim().is_empty() {
         return Err(RpcError::channel("invalid_text", "Text must be non-empty"));
     }
-    let Some(idem) = payload.get("idempotency_key").and_then(Value::as_str) else {
-        return Err(RpcError::channel(
-            "invalid_idempotency_key",
-            "An idempotency key of 1..200 characters is required",
-        ));
-    };
-    let idem_len = idem.chars().count();
+    let idem_len = idempotency_key.chars().count();
     if !(1..=200).contains(&idem_len) {
         return Err(RpcError::channel(
             "invalid_idempotency_key",
             "An idempotency key of 1..200 characters is required",
         ));
     }
-    let account = payload.get("account");
     let acc_ok = account
         .and_then(Value::as_object)
         .map(|a| {
@@ -140,21 +165,13 @@ pub(super) fn op_prepare_enqueue(payload: &Value) -> Result<Value, RpcError> {
             "The channel account is not enabled",
         ));
     }
-    let has_attachments = payload
-        .get("attachments")
-        .and_then(Value::as_array)
-        .map(|a| !a.is_empty())
-        .unwrap_or(false);
-    if has_attachments && key.channel == "wechat" && key.kind != "uid" {
+    if !attachments.is_empty() && key.channel == "wechat" && key.kind != "uid" {
         return Err(RpcError::channel(
             "unsupported_target",
             "Personal 微信 supports file sends only in private chats",
         ));
     }
-    let reply_to = payload
-        .get("reply_to")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+    let reply_to = reply_to.filter(|s| !s.is_empty());
     let mut reply_external: Option<String> = None;
     if let Some(rt) = reply_to {
         if !channel_trait_bool(&key.channel, "quoteReply") {
@@ -174,154 +191,109 @@ pub(super) fn op_prepare_enqueue(payload: &Value) -> Result<Value, RpcError> {
         reply_external = Some(reply_ext);
     }
     let command = is_command_chat(&key.as_str_repr(), account);
-    let require_command_chat = payload
-        .get("require_command_chat")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if require_command_chat && !command {
         return Err(RpcError::channel(
             "command_chat_changed",
             "The account no longer uses this thread as its command chat; nothing was recorded",
         ));
     }
-    let review: Vec<String> = payload
-        .get("review")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let needs_approval = payload
-        .get("needs_approval")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let (state, decided_by) = admission_decide(
         &key,
-        payload.get("thread_record"),
+        thread_record,
         account,
         authority,
-        &review,
+        review,
         reply_to,
         needs_approval,
     )?;
-    Ok(json!({
-        "thread": key.to_json(),
-        "command": command,
-        "state": state,
-        "decided_by": decided_by,
-        "reply_external": reply_external,
-    }))
+    Ok(EnqueuePlan {
+        thread: key,
+        command,
+        state,
+        decided_by,
+        reply_external,
+    })
 }
 
-pub(super) fn op_build_enqueue_record(payload: &Value) -> Result<Value, RpcError> {
-    let item_id = payload.get("item_id").and_then(Value::as_str).unwrap_or("");
-    let thread_str = payload.get("thread").and_then(Value::as_str).unwrap_or("");
-    let key = ThreadKey::parse(thread_str)?;
-    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-    let idempotency_key = payload
-        .get("idempotency_key")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let state = payload.get("state").and_then(Value::as_str).unwrap_or("");
-    let decided_by = payload
-        .get("decided_by")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let command = payload
-        .get("command")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let origin = payload.get("origin").cloned().unwrap_or_else(|| json!({}));
-    let created = py_int_or_zero(payload.get("created_at_ms"));
-    let queue_seq = py_int_or_zero(payload.get("queue_seq"));
-    let reply_to = payload
-        .get("reply_to")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let reply_external = payload
-        .get("reply_external")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let authority = payload
-        .get("authority")
-        .and_then(Value::as_str)
-        .unwrap_or("owner");
-    let attachments: Vec<Value> = payload
-        .get("attachments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut display_text = if command {
-        text.to_string()
+/// Strongly-typed builder for canonical outbox records.
+pub fn build_enqueue_record(params: EnqueueRecordParams<'_>) -> Result<Map<String, Value>, RpcError> {
+    let key = ThreadKey::parse(params.thread)?;
+    let mut display_text = if params.command {
+        params.text.to_string()
     } else {
-        format!("{} {text}", disclosure_label())
+        format!("{} {}", disclosure_label(), params.text)
     };
 
     let mut rec = Map::new();
-    rec.insert("id".into(), json!(item_id));
+    rec.insert("id".into(), json!(params.item_id));
     rec.insert("thread".into(), json!(key.as_str_repr()));
-    rec.insert("idempotencyKey".into(), json!(idempotency_key));
-    rec.insert("state".into(), json!(state));
-    rec.insert("origin".into(), origin.clone());
-    rec.insert("createdAtMs".into(), json!(created));
-    rec.insert("updatedAtMs".into(), json!(created));
+    rec.insert("idempotencyKey".into(), json!(params.idempotency_key));
+    rec.insert("state".into(), json!(params.state));
+    rec.insert("origin".into(), params.origin.clone());
+    rec.insert("createdAtMs".into(), json!(params.created_at_ms));
+    rec.insert("updatedAtMs".into(), json!(params.created_at_ms));
     rec.insert(
         "queuedAtMs".into(),
-        json!(if state == "queued" { created } else { 0 }),
+        json!(if params.state == "queued" {
+            params.created_at_ms
+        } else {
+            0
+        }),
     );
-    rec.insert("queueSeq".into(), json!(queue_seq));
+    rec.insert("queueSeq".into(), json!(params.queue_seq));
     rec.insert(
         "replyTo".into(),
-        reply_to.map(|s| json!(s)).unwrap_or(Value::Null),
+        params
+            .reply_to
+            .filter(|s| !s.is_empty())
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null),
     );
     rec.insert("externalId".into(), Value::Null);
     rec.insert("clientId".into(), Value::Null);
     rec.insert("error".into(), Value::Null);
     rec.insert("attemptAtMs".into(), json!(0));
-    rec.insert("authoredText".into(), json!(text));
-    rec.insert("replyToExternalId".into(), reply_external);
-    rec.insert("authority".into(), json!(authority));
+    rec.insert("authoredText".into(), json!(params.text));
+    rec.insert("replyToExternalId".into(), params.reply_external);
+    rec.insert("authority".into(), json!(params.authority));
 
-    if !decided_by.is_empty() {
-        let turn_id = py_str_or_empty(origin.get("turnId"));
+    if !params.decided_by.is_empty() {
+        let turn_id = py_str_or_empty(params.origin.get("turnId"));
         rec.insert(
             "decision".into(),
             json!({
                 "kind": "queued",
-                "by": decided_by,
-                "atMs": created,
+                "by": params.decided_by,
+                "atMs": params.created_at_ms,
                 "turnId": turn_id,
             }),
         );
     }
 
-    if !attachments.is_empty() {
+    if !params.attachments.is_empty() {
         if channel_trait_bool(&key.channel, "attachments") {
-            rec.insert("attachments".into(), Value::Array(attachments.clone()));
+            rec.insert("attachments".into(), Value::Array(params.attachments.clone()));
         } else {
             let platform = channel_trait_str(&key.channel, "label");
-            let notes: Vec<String> = attachments
+            let notes: Vec<String> = params
+                .attachments
                 .iter()
                 .map(|r| degraded_note(r, &platform))
                 .collect();
             display_text = format!("{}\n\n{}", display_text.trim_end(), notes.join("\n"));
             rec.insert(
                 "degradedAttachments".into(),
-                Value::Array(attachments.clone()),
+                Value::Array(params.attachments.clone()),
             );
         }
     }
     rec.insert("text".into(), json!(display_text));
 
-    let required_binding = payload.get("required_binding").filter(|v| !v.is_null());
-    if key.channel == "wechat" && (!attachments.is_empty() || required_binding.is_some()) {
+    let required_binding = params.required_binding.filter(|v| !v.is_null());
+    if key.channel == "wechat" && (!params.attachments.is_empty() || required_binding.is_some()) {
         let binding = match required_binding {
             Some(b) => b.clone(),
-            None => attachment_binding(payload.get("account")),
+            None => attachment_binding(params.account),
         };
         rec.insert("attachmentBinding".into(), binding);
         rec.insert("trackPartSubmission".into(), json!(true));
@@ -329,25 +301,20 @@ pub(super) fn op_build_enqueue_record(payload: &Value) -> Result<Value, RpcError
             .or_insert_with(|| json!([]));
     }
 
-    Ok(json!({ "record": Value::Object(rec) }))
+    Ok(rec)
 }
 
-pub(super) fn op_check_idempotency(payload: &Value) -> Result<Value, RpcError> {
-    let stored = payload
-        .get("stored")
-        .and_then(Value::as_object)
+/// Strongly-typed idempotency conflict check for an already-stored outbox record.
+pub fn check_idempotency(
+    stored: &Value,
+    text: &str,
+    reply_to: Option<&str>,
+    attachments: &[Value],
+) -> Result<(), RpcError> {
+    let stored = stored
+        .as_object()
         .ok_or_else(|| RpcError::value("stored required"))?;
-    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-    let reply_to = payload
-        .get("reply_to")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let attachments = payload
-        .get("attachments")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
+    let reply_to = reply_to.filter(|s| !s.is_empty());
     let stored_authored = stored.get("authoredText").and_then(Value::as_str);
     let stored_reply = stored
         .get("replyTo")
@@ -375,5 +342,127 @@ pub(super) fn op_check_idempotency(payload: &Value) -> Result<Value, RpcError> {
             "This idempotency_key was already used with different content",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn op_prepare_enqueue(payload: &Value) -> Result<Value, RpcError> {
+    let authority = payload
+        .get("authority")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(thread_str) = payload.get("thread").and_then(Value::as_str) else {
+        return Err(RpcError::channel(
+            "invalid_thread",
+            "Thread key must look like dx:gid:<digits> or github:<owner>/<repo>#<number>",
+        ));
+    };
+    let Some(text) = payload.get("text").and_then(Value::as_str) else {
+        return Err(RpcError::channel("invalid_text", "Text must be non-empty"));
+    };
+    let Some(idem) = payload.get("idempotency_key").and_then(Value::as_str) else {
+        return Err(RpcError::channel(
+            "invalid_idempotency_key",
+            "An idempotency key of 1..200 characters is required",
+        ));
+    };
+    let attachments = payload
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let reply_to = payload.get("reply_to").and_then(Value::as_str);
+    let require_command_chat = payload
+        .get("require_command_chat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let review: Vec<String> = payload
+        .get("review")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let needs_approval = payload
+        .get("needs_approval")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let plan = prepare_enqueue(
+        authority,
+        thread_str,
+        text,
+        idem,
+        payload.get("account"),
+        payload.get("thread_record"),
+        attachments,
+        reply_to,
+        require_command_chat,
+        &review,
+        needs_approval,
+    )?;
+    Ok(json!({
+        "thread": plan.thread.to_json(),
+        "command": plan.command,
+        "state": plan.state,
+        "decided_by": plan.decided_by,
+        "reply_external": plan.reply_external,
+    }))
+}
+
+pub(super) fn op_build_enqueue_record(payload: &Value) -> Result<Value, RpcError> {
+    let rec = build_enqueue_record(EnqueueRecordParams {
+        item_id: payload.get("item_id").and_then(Value::as_str).unwrap_or(""),
+        thread: payload.get("thread").and_then(Value::as_str).unwrap_or(""),
+        text: payload.get("text").and_then(Value::as_str).unwrap_or(""),
+        idempotency_key: payload
+            .get("idempotency_key")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        state: payload.get("state").and_then(Value::as_str).unwrap_or(""),
+        decided_by: payload
+            .get("decided_by")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        command: payload
+            .get("command")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        origin: payload.get("origin").cloned().unwrap_or_else(|| json!({})),
+        created_at_ms: py_int_or_zero(payload.get("created_at_ms")),
+        queue_seq: py_int_or_zero(payload.get("queue_seq")),
+        reply_to: payload.get("reply_to").and_then(Value::as_str),
+        reply_external: payload
+            .get("reply_external")
+            .cloned()
+            .unwrap_or(Value::Null),
+        authority: payload
+            .get("authority")
+            .and_then(Value::as_str)
+            .unwrap_or("owner"),
+        attachments: payload
+            .get("attachments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        account: payload.get("account"),
+        required_binding: payload.get("required_binding"),
+    })?;
+    Ok(json!({ "record": Value::Object(rec) }))
+}
+
+pub(super) fn op_check_idempotency(payload: &Value) -> Result<Value, RpcError> {
+    let stored = payload
+        .get("stored")
+        .ok_or_else(|| RpcError::value("stored required"))?;
+    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let reply_to = payload.get("reply_to").and_then(Value::as_str);
+    let attachments = payload
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    check_idempotency(stored, text, reply_to, attachments)?;
     Ok(json!({ "ok": true }))
 }

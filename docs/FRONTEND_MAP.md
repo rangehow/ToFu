@@ -112,9 +112,9 @@ New or rewritten interactive UI goes here (`defineSurface` + `frontend/src/ui/li
 
 ## Settings Panel Fragments (`frontend/src/settings-panels/`)
 
-All 25 panel fragments are authored here and published verbatim to `static/settings_panels/` by `npm run generate:settings-panels`:
+All 26 panel fragments are authored here and published verbatim to `static/settings_panels/` by `npm run generate:settings-panels`:
 
-`advanced`, `api`, `database`, `devices`, `dx`, `edition`, `feishu`, `general`, `github`, `knowledge`, `mcp`, `messaging`, `models`, `network`, `oauth`, `preferences`, `preset`, `qq`, `search`, `skills`, `speech`, `tools`, `translate`, `wechat`, `wecom`
+`advanced`, `api`, `database`, `devices`, `edition`, `feishu`, `general`, `github`, `knowledge`, `mcp`, `messaging`, `models`, `network`, `oauth`, `preferences`, `preset`, `qq`, `search`, `skills`, `speech`, `telegram`, `tools`, `translate`, `webhook`, `wechat`, `wecom`
 
 ## Stylesheet Architecture & Budgets
 

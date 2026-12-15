@@ -76369,6 +76369,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       Mis:
                         type: string
                         pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
@@ -76390,7 +76393,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -76602,6 +76605,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       Mis:
                         type: string
                         pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
@@ -76623,7 +76629,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -76763,7 +76769,7 @@ paths:
                   description: A 大象 (SSO) MIS account, lowercase.
                 ThreadKey:
                   type: string
-                  pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                  pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                   description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one thread
                     per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as unpadded lowercase
                     RFC 4648 base32> (a private chat with the bot or a group it is in).
@@ -76906,6 +76912,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       Mis:
                         type: string
                         pattern: ^[a-z0-9][a-z0-9._-]{0,63}$
@@ -76927,7 +76936,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -77138,7 +77147,7 @@ paths:
                               when none.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -77268,7 +77277,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -77825,7 +77834,7 @@ paths:
                               when none.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -77955,7 +77964,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -78092,6 +78101,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       enabled:
                         type: boolean
                       appId:
@@ -78148,7 +78160,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -78289,6 +78301,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       enabled:
                         type: boolean
                       appId:
@@ -78345,7 +78360,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -78454,8 +78469,8 @@ paths:
                 appId:
                   type: string
                   minLength: 1
-                  maxLength: 128
-                  description: 企业微信 BotID or QQ AppID. Changeable only while disabled.
+                  maxLength: 512
+                  description: 企业微信 BotID, QQ AppID, 飞书 App ID, Telegram Bot username, or Webhook URL. Changeable only while disabled.
                 secret:
                   type: string
                   minLength: 1
@@ -78581,7 +78596,7 @@ paths:
                               when none.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -78711,7 +78726,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -78848,6 +78863,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       enabled:
                         type: boolean
                       appId:
@@ -78904,7 +78922,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -79045,6 +79063,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       enabled:
                         type: boolean
                       appId:
@@ -79101,7 +79122,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -79210,8 +79231,8 @@ paths:
                 appId:
                   type: string
                   minLength: 1
-                  maxLength: 128
-                  description: 企业微信 BotID or QQ AppID. Changeable only while disabled.
+                  maxLength: 512
+                  description: 企业微信 BotID, QQ AppID, 飞书 App ID, Telegram Bot username, or Webhook URL. Changeable only while disabled.
                 secret:
                   type: string
                   minLength: 1
@@ -79337,7 +79358,7 @@ paths:
                               when none.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -79467,7 +79488,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -79604,6 +79625,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       enabled:
                         type: boolean
                       appId:
@@ -79660,7 +79684,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -79801,6 +79825,9 @@ paths:
                         - wecom
                         - qq
                         - wechat
+                        - feishu
+                        - telegram
+                        - webhook
                       enabled:
                         type: boolean
                       appId:
@@ -79857,7 +79884,7 @@ paths:
                             type: string
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -79966,8 +79993,8 @@ paths:
                 appId:
                   type: string
                   minLength: 1
-                  maxLength: 128
-                  description: 企业微信 BotID or QQ AppID. Changeable only while disabled.
+                  maxLength: 512
+                  description: 企业微信 BotID, QQ AppID, 飞书 App ID, Telegram Bot username, or Webhook URL. Changeable only while disabled.
                 secret:
                   type: string
                   minLength: 1
@@ -80093,7 +80120,7 @@ paths:
                               when none.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -80223,7 +80250,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -80319,6 +80346,2292 @@ paths:
       - bearerAuth:
         - conversations
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/feishu:
+    get:
+      operationId: api_v1_channels_v4_account_feishu_v1_26_get
+      tags:
+      - channels
+      summary: 'Read the 飞书 bot account: status, owner, pairing code or login code'
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: 飞书 account
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channel
+                    - enabled
+                    - appId
+                    - identity
+                    - commandChat
+                    - status
+                    - credential
+                    - pairingCode
+                    - login
+                    - routerConversationId
+                    properties:
+                      channel:
+                        type: string
+                        enum:
+                        - wecom
+                        - qq
+                        - wechat
+                        - feishu
+                        - telegram
+                        - webhook
+                      enabled:
+                        type: boolean
+                      appId:
+                        type:
+                        - string
+                        - 'null'
+                        description: 企业微信 BotID, QQ AppID, or the 微信 bot account the login bound.
+                      identity:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/get/responses/200/content/application~1json/schema/properties/data/$defs/BotOwnerIdentity'
+                        - type: 'null'
+                        description: The owner's own platform account, bound by pairing (企业微信, QQ) or
+                          by the 微信 login. Only its private chat with the bot is the command chat; everyone
+                          else is nonhuman evidence.
+                      commandChat:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                        - type: 'null'
+                      status:
+                        $ref: '#/paths/~1api~1v4~1channels~1feishu/get/responses/200/content/application~1json/schema/properties/data/$defs/ChannelAccountStatus'
+                      credential:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/get/responses/200/content/application~1json/schema/properties/data/$defs/BotCredentialView'
+                        - type: 'null'
+                      pairingCode:
+                        type:
+                        - string
+                        - 'null'
+                        description: The one-time code the owner sends to the bot in a private chat to
+                          bind their account (企业微信, QQ); null when none is pending.
+                      login:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/get/responses/200/content/application~1json/schema/properties/data/$defs/BotLoginView'
+                        - type: 'null'
+                      routerConversationId:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      BotOwnerIdentity:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - uid
+                        - name
+                        properties:
+                          uid:
+                            type: string
+                            minLength: 1
+                            maxLength: 128
+                            description: The platform's user ID of the owner (企业微信 userid, QQ user_openid,
+                              微信 user ID).
+                          name:
+                            type: string
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ChannelAccountStatus:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - detail
+                        - updatedAtMs
+                        properties:
+                          state:
+                            $ref: '#/paths/~1api~1v4~1channels~1feishu/get/responses/200/content/application~1json/schema/properties/data/$defs/AccountState'
+                          detail:
+                            type: string
+                          updatedAtMs:
+                            type: integer
+                            minimum: 0
+                          connectedAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                      AccountState:
+                        type: string
+                        enum:
+                        - disabled
+                        - starting
+                        - authorizing
+                        - connected
+                        - disconnected
+                        - needs_login
+                        - runtime_unavailable
+                        - kicked
+                        - error
+                        description: 'starting: the identity is being confirmed or the session is starting.
+                          authorizing: the login MIS has no reusable SSO session, so one 大象 login approval
+                          was requested and is awaited. runtime_unavailable: the 大象 launcher''s SSO step
+                          refused because its own runtime or configuration cannot run (the SSO adapter''s
+                          recovery_action repair_agent_configuration, for example no Node.js that meets
+                          the official engine floor); logging in again cannot fix it, and the session
+                          is retried at the next tick.'
+                      BotCredentialView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - name
+                        - hint
+                        - managed
+                        properties:
+                          name:
+                            type: string
+                            description: Credential vault entry holding the secret (企业微信 Secret, QQ AppSecret,
+                              or the 微信 bot token).
+                          hint:
+                            type: string
+                            description: The vault's redacted hint; never the value.
+                          managed:
+                            type: boolean
+                            description: True for a secret pasted in Settings or issued by a 微信 login
+                              (owner-scoped entry hidden from agents); false for an existing vault entry
+                              chosen by name.
+                      BotLoginView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - qrDataUri
+                        - detail
+                        description: 'A 微信 ClawBot QR login: waiting (scan), scanned (confirm on the phone),
+                          expired (refresh the QR code), or failed (retry). Expiry comes from the provider,
+                          not a client-side countdown. Starting a login replaces the pending code only
+                          after a new code was issued.'
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                            - waiting
+                            - scanned
+                            - expired
+                            - failed
+                          qrDataUri:
+                            type:
+                            - string
+                            - 'null'
+                            description: PNG data URI of the login QR code while it can be scanned.
+                          detail:
+                            type: string
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_channels_v4_update_account_feishu_v1_27_put
+      tags:
+      - channels
+      summary: Enable/disable the 飞书 bot account, set its app ID and secret, pair its owner or start
+        a login
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Updated 飞书 account
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channel
+                    - enabled
+                    - appId
+                    - identity
+                    - commandChat
+                    - status
+                    - credential
+                    - pairingCode
+                    - login
+                    - routerConversationId
+                    properties:
+                      channel:
+                        type: string
+                        enum:
+                        - wecom
+                        - qq
+                        - wechat
+                        - feishu
+                        - telegram
+                        - webhook
+                      enabled:
+                        type: boolean
+                      appId:
+                        type:
+                        - string
+                        - 'null'
+                        description: 企业微信 BotID, QQ AppID, or the 微信 bot account the login bound.
+                      identity:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/put/responses/200/content/application~1json/schema/properties/data/$defs/BotOwnerIdentity'
+                        - type: 'null'
+                        description: The owner's own platform account, bound by pairing (企业微信, QQ) or
+                          by the 微信 login. Only its private chat with the bot is the command chat; everyone
+                          else is nonhuman evidence.
+                      commandChat:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                        - type: 'null'
+                      status:
+                        $ref: '#/paths/~1api~1v4~1channels~1feishu/put/responses/200/content/application~1json/schema/properties/data/$defs/ChannelAccountStatus'
+                      credential:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/put/responses/200/content/application~1json/schema/properties/data/$defs/BotCredentialView'
+                        - type: 'null'
+                      pairingCode:
+                        type:
+                        - string
+                        - 'null'
+                        description: The one-time code the owner sends to the bot in a private chat to
+                          bind their account (企业微信, QQ); null when none is pending.
+                      login:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu/put/responses/200/content/application~1json/schema/properties/data/$defs/BotLoginView'
+                        - type: 'null'
+                      routerConversationId:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      BotOwnerIdentity:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - uid
+                        - name
+                        properties:
+                          uid:
+                            type: string
+                            minLength: 1
+                            maxLength: 128
+                            description: The platform's user ID of the owner (企业微信 userid, QQ user_openid,
+                              微信 user ID).
+                          name:
+                            type: string
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ChannelAccountStatus:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - detail
+                        - updatedAtMs
+                        properties:
+                          state:
+                            $ref: '#/paths/~1api~1v4~1channels~1feishu/put/responses/200/content/application~1json/schema/properties/data/$defs/AccountState'
+                          detail:
+                            type: string
+                          updatedAtMs:
+                            type: integer
+                            minimum: 0
+                          connectedAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                      AccountState:
+                        type: string
+                        enum:
+                        - disabled
+                        - starting
+                        - authorizing
+                        - connected
+                        - disconnected
+                        - needs_login
+                        - runtime_unavailable
+                        - kicked
+                        - error
+                        description: 'starting: the identity is being confirmed or the session is starting.
+                          authorizing: the login MIS has no reusable SSO session, so one 大象 login approval
+                          was requested and is awaited. runtime_unavailable: the 大象 launcher''s SSO step
+                          refused because its own runtime or configuration cannot run (the SSO adapter''s
+                          recovery_action repair_agent_configuration, for example no Node.js that meets
+                          the official engine floor); logging in again cannot fix it, and the session
+                          is retried at the next tick.'
+                      BotCredentialView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - name
+                        - hint
+                        - managed
+                        properties:
+                          name:
+                            type: string
+                            description: Credential vault entry holding the secret (企业微信 Secret, QQ AppSecret,
+                              or the 微信 bot token).
+                          hint:
+                            type: string
+                            description: The vault's redacted hint; never the value.
+                          managed:
+                            type: boolean
+                            description: True for a secret pasted in Settings or issued by a 微信 login
+                              (owner-scoped entry hidden from agents); false for an existing vault entry
+                              chosen by name.
+                      BotLoginView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - qrDataUri
+                        - detail
+                        description: 'A 微信 ClawBot QR login: waiting (scan), scanned (confirm on the phone),
+                          expired (refresh the QR code), or failed (retry). Expiry comes from the provider,
+                          not a client-side countdown. Starting a login replaces the pending code only
+                          after a new code was issued.'
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                            - waiting
+                            - scanned
+                            - expired
+                            - failed
+                          qrDataUri:
+                            type:
+                            - string
+                            - 'null'
+                            description: PNG data URI of the login QR code while it can be scanned.
+                          detail:
+                            type: string
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled:
+                  type: boolean
+                appId:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  description: 企业微信 BotID, QQ AppID, 飞书 App ID, Telegram Bot username, or Webhook URL. Changeable only while disabled.
+                secret:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  writeOnly: true
+                  description: 企业微信 long-connection Secret or QQ AppSecret. A QQ secret is verified with
+                    a token request first; stored in the owner's reserved credential vault entry and never
+                    returned.
+                credentialName:
+                  anyOf:
+                  - type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  - type: 'null'
+                  description: Use an existing credential vault entry instead of a pasted secret; null
+                    removes the credential and disables the account.
+                pair:
+                  type: boolean
+                  description: '企业微信 and QQ: true issues a new one-time pairing code; false cancels a
+                    pending one.'
+                login:
+                  type: boolean
+                  description: '微信: true starts a ClawBot QR login and enables the account; false cancels
+                    a pending login.'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/feishu/threads:
+    get:
+      operationId: api_v1_channels_v4_threads_feishu_v1_28_get
+      tags:
+      - channels
+      summary: List 飞书 threads with their ingress mode and reply policy
+      description: ''
+      parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 512
+      responses:
+        '200':
+          description: Thread page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - items
+                    - nextCursor
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ChannelThreadView'
+                      nextCursor:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      ChannelThreadView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - key
+                        - kind
+                        - title
+                        - mode
+                        - modeOverride
+                        - replyPolicy
+                        - replyPolicyOverride
+                        - isCommandChat
+                        - subscribers
+                        - lastEventAtMs
+                        - watermark
+                        - note
+                        properties:
+                          key:
+                            $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                          kind:
+                            $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKind'
+                          title:
+                            type: string
+                          mode:
+                            $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadMode'
+                          modeOverride:
+                            anyOf:
+                            - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ConfigurableThreadMode'
+                            - type: 'null'
+                          replyPolicy:
+                            $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                          replyPolicyOverride:
+                            anyOf:
+                            - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                            - type: 'null'
+                          isCommandChat:
+                            type: boolean
+                          subscribers:
+                            type: array
+                            items:
+                              type: string
+                          lastEventAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                          watermark:
+                            type:
+                            - string
+                            - 'null'
+                          note:
+                            type: string
+                            description: The owner's note for replies to this contact or group; empty
+                              when none.
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ThreadKind:
+                        type: string
+                        enum:
+                        - gid
+                        - uid
+                        - pid
+                        - issue
+                      ThreadMode:
+                        type: string
+                        enum:
+                        - command
+                        - watch
+                        - mentions
+                        - ignore
+                      ConfigurableThreadMode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      ReplyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
+                        description: 'What Tofu may send to a non-command thread (C11). notify (default):
+                          reviewing other people''s messages, Tofu only tells the owner in the command
+                          chat; a reply the owner asks for becomes a draft. draft: Tofu drafts replies
+                          in the owner''s voice and the owner approves each. auto: Tofu replies to the
+                          thread''s reviewed messages within the owner''s note without approval; anything
+                          else is a draft. never (shown as Off): nothing is sent to this thread.'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/feishu/threads/{thread_key}:
+    put:
+      operationId: api_v1_channels_v4_update_thread_feishu_v1_29_put
+      tags:
+      - channels
+      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      description: ''
+      parameters:
+      - name: thread_key
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Updated thread
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - key
+                    - kind
+                    - title
+                    - mode
+                    - modeOverride
+                    - replyPolicy
+                    - replyPolicyOverride
+                    - isCommandChat
+                    - subscribers
+                    - lastEventAtMs
+                    - watermark
+                    - note
+                    properties:
+                      key:
+                        $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                      kind:
+                        $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKind'
+                      title:
+                        type: string
+                      mode:
+                        $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadMode'
+                      modeOverride:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ConfigurableThreadMode'
+                        - type: 'null'
+                      replyPolicy:
+                        $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                      replyPolicyOverride:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                        - type: 'null'
+                      isCommandChat:
+                        type: boolean
+                      subscribers:
+                        type: array
+                        items:
+                          type: string
+                      lastEventAtMs:
+                        type:
+                        - integer
+                        - 'null'
+                        minimum: 0
+                      watermark:
+                        type:
+                        - string
+                        - 'null'
+                      note:
+                        type: string
+                        description: The owner's note for replies to this contact or group; empty when
+                          none.
+                    $defs:
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ThreadKind:
+                        type: string
+                        enum:
+                        - gid
+                        - uid
+                        - pid
+                        - issue
+                      ThreadMode:
+                        type: string
+                        enum:
+                        - command
+                        - watch
+                        - mentions
+                        - ignore
+                      ConfigurableThreadMode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      ReplyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
+                        description: 'What Tofu may send to a non-command thread (C11). notify (default):
+                          reviewing other people''s messages, Tofu only tells the owner in the command
+                          chat; a reply the owner asks for becomes a draft. draft: Tofu drafts replies
+                          in the owner''s voice and the owner approves each. auto: Tofu replies to the
+                          thread''s reviewed messages within the owner''s note without approval; anything
+                          else is a draft. never (shown as Off): nothing is sent to this thread.'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/ConfigurableThreadMode'
+                  - type: 'null'
+                replyPolicy:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/ReplyPolicy'
+                  - type: 'null'
+                note:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1feishu~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/OwnerNote'
+                  - type: 'null'
+                  description: The owner's note for replies to this contact or group; null or empty removes
+                    it.
+              $defs:
+                ConfigurableThreadMode:
+                  type: string
+                  enum:
+                  - watch
+                  - mentions
+                  - ignore
+                ReplyPolicy:
+                  type: string
+                  enum:
+                  - auto
+                  - draft
+                  - notify
+                  - never
+                  description: 'What Tofu may send to a non-command thread (C11). notify (default): reviewing
+                    other people''s messages, Tofu only tells the owner in the command chat; a reply the
+                    owner asks for becomes a draft. draft: Tofu drafts replies in the owner''s voice and
+                    the owner approves each. auto: Tofu replies to the thread''s reviewed messages within
+                    the owner''s note without approval; anything else is a draft. never (shown as Off):
+                    nothing is sent to this thread.'
+                OwnerNote:
+                  type: string
+                  maxLength: 2000
+                  description: 'Owner-authored guidance for replies Tofu drafts on the owner''s behalf
+                    (C11): context, voice, and for auto-reply the rules of what Tofu may say without approval.
+                    Never set by a model tool.'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/telegram:
+    get:
+      operationId: api_v1_channels_v4_account_telegram_v1_30_get
+      tags:
+      - channels
+      summary: 'Read the Telegram bot account: status, owner, pairing code or login code'
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Telegram account
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channel
+                    - enabled
+                    - appId
+                    - identity
+                    - commandChat
+                    - status
+                    - credential
+                    - pairingCode
+                    - login
+                    - routerConversationId
+                    properties:
+                      channel:
+                        type: string
+                        enum:
+                        - wecom
+                        - qq
+                        - wechat
+                        - feishu
+                        - telegram
+                        - webhook
+                      enabled:
+                        type: boolean
+                      appId:
+                        type:
+                        - string
+                        - 'null'
+                        description: 企业微信 BotID, QQ AppID, or the 微信 bot account the login bound.
+                      identity:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/get/responses/200/content/application~1json/schema/properties/data/$defs/BotOwnerIdentity'
+                        - type: 'null'
+                        description: The owner's own platform account, bound by pairing (企业微信, QQ) or
+                          by the 微信 login. Only its private chat with the bot is the command chat; everyone
+                          else is nonhuman evidence.
+                      commandChat:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                        - type: 'null'
+                      status:
+                        $ref: '#/paths/~1api~1v4~1channels~1telegram/get/responses/200/content/application~1json/schema/properties/data/$defs/ChannelAccountStatus'
+                      credential:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/get/responses/200/content/application~1json/schema/properties/data/$defs/BotCredentialView'
+                        - type: 'null'
+                      pairingCode:
+                        type:
+                        - string
+                        - 'null'
+                        description: The one-time code the owner sends to the bot in a private chat to
+                          bind their account (企业微信, QQ); null when none is pending.
+                      login:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/get/responses/200/content/application~1json/schema/properties/data/$defs/BotLoginView'
+                        - type: 'null'
+                      routerConversationId:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      BotOwnerIdentity:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - uid
+                        - name
+                        properties:
+                          uid:
+                            type: string
+                            minLength: 1
+                            maxLength: 128
+                            description: The platform's user ID of the owner (企业微信 userid, QQ user_openid,
+                              微信 user ID).
+                          name:
+                            type: string
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ChannelAccountStatus:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - detail
+                        - updatedAtMs
+                        properties:
+                          state:
+                            $ref: '#/paths/~1api~1v4~1channels~1telegram/get/responses/200/content/application~1json/schema/properties/data/$defs/AccountState'
+                          detail:
+                            type: string
+                          updatedAtMs:
+                            type: integer
+                            minimum: 0
+                          connectedAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                      AccountState:
+                        type: string
+                        enum:
+                        - disabled
+                        - starting
+                        - authorizing
+                        - connected
+                        - disconnected
+                        - needs_login
+                        - runtime_unavailable
+                        - kicked
+                        - error
+                        description: 'starting: the identity is being confirmed or the session is starting.
+                          authorizing: the login MIS has no reusable SSO session, so one 大象 login approval
+                          was requested and is awaited. runtime_unavailable: the 大象 launcher''s SSO step
+                          refused because its own runtime or configuration cannot run (the SSO adapter''s
+                          recovery_action repair_agent_configuration, for example no Node.js that meets
+                          the official engine floor); logging in again cannot fix it, and the session
+                          is retried at the next tick.'
+                      BotCredentialView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - name
+                        - hint
+                        - managed
+                        properties:
+                          name:
+                            type: string
+                            description: Credential vault entry holding the secret (企业微信 Secret, QQ AppSecret,
+                              or the 微信 bot token).
+                          hint:
+                            type: string
+                            description: The vault's redacted hint; never the value.
+                          managed:
+                            type: boolean
+                            description: True for a secret pasted in Settings or issued by a 微信 login
+                              (owner-scoped entry hidden from agents); false for an existing vault entry
+                              chosen by name.
+                      BotLoginView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - qrDataUri
+                        - detail
+                        description: 'A 微信 ClawBot QR login: waiting (scan), scanned (confirm on the phone),
+                          expired (refresh the QR code), or failed (retry). Expiry comes from the provider,
+                          not a client-side countdown. Starting a login replaces the pending code only
+                          after a new code was issued.'
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                            - waiting
+                            - scanned
+                            - expired
+                            - failed
+                          qrDataUri:
+                            type:
+                            - string
+                            - 'null'
+                            description: PNG data URI of the login QR code while it can be scanned.
+                          detail:
+                            type: string
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_channels_v4_update_account_telegram_v1_31_put
+      tags:
+      - channels
+      summary: Enable/disable the Telegram bot account, set its app ID and secret, pair its owner or start
+        a login
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Updated Telegram account
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channel
+                    - enabled
+                    - appId
+                    - identity
+                    - commandChat
+                    - status
+                    - credential
+                    - pairingCode
+                    - login
+                    - routerConversationId
+                    properties:
+                      channel:
+                        type: string
+                        enum:
+                        - wecom
+                        - qq
+                        - wechat
+                        - feishu
+                        - telegram
+                        - webhook
+                      enabled:
+                        type: boolean
+                      appId:
+                        type:
+                        - string
+                        - 'null'
+                        description: 企业微信 BotID, QQ AppID, or the 微信 bot account the login bound.
+                      identity:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/put/responses/200/content/application~1json/schema/properties/data/$defs/BotOwnerIdentity'
+                        - type: 'null'
+                        description: The owner's own platform account, bound by pairing (企业微信, QQ) or
+                          by the 微信 login. Only its private chat with the bot is the command chat; everyone
+                          else is nonhuman evidence.
+                      commandChat:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                        - type: 'null'
+                      status:
+                        $ref: '#/paths/~1api~1v4~1channels~1telegram/put/responses/200/content/application~1json/schema/properties/data/$defs/ChannelAccountStatus'
+                      credential:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/put/responses/200/content/application~1json/schema/properties/data/$defs/BotCredentialView'
+                        - type: 'null'
+                      pairingCode:
+                        type:
+                        - string
+                        - 'null'
+                        description: The one-time code the owner sends to the bot in a private chat to
+                          bind their account (企业微信, QQ); null when none is pending.
+                      login:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram/put/responses/200/content/application~1json/schema/properties/data/$defs/BotLoginView'
+                        - type: 'null'
+                      routerConversationId:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      BotOwnerIdentity:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - uid
+                        - name
+                        properties:
+                          uid:
+                            type: string
+                            minLength: 1
+                            maxLength: 128
+                            description: The platform's user ID of the owner (企业微信 userid, QQ user_openid,
+                              微信 user ID).
+                          name:
+                            type: string
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ChannelAccountStatus:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - detail
+                        - updatedAtMs
+                        properties:
+                          state:
+                            $ref: '#/paths/~1api~1v4~1channels~1telegram/put/responses/200/content/application~1json/schema/properties/data/$defs/AccountState'
+                          detail:
+                            type: string
+                          updatedAtMs:
+                            type: integer
+                            minimum: 0
+                          connectedAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                      AccountState:
+                        type: string
+                        enum:
+                        - disabled
+                        - starting
+                        - authorizing
+                        - connected
+                        - disconnected
+                        - needs_login
+                        - runtime_unavailable
+                        - kicked
+                        - error
+                        description: 'starting: the identity is being confirmed or the session is starting.
+                          authorizing: the login MIS has no reusable SSO session, so one 大象 login approval
+                          was requested and is awaited. runtime_unavailable: the 大象 launcher''s SSO step
+                          refused because its own runtime or configuration cannot run (the SSO adapter''s
+                          recovery_action repair_agent_configuration, for example no Node.js that meets
+                          the official engine floor); logging in again cannot fix it, and the session
+                          is retried at the next tick.'
+                      BotCredentialView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - name
+                        - hint
+                        - managed
+                        properties:
+                          name:
+                            type: string
+                            description: Credential vault entry holding the secret (企业微信 Secret, QQ AppSecret,
+                              or the 微信 bot token).
+                          hint:
+                            type: string
+                            description: The vault's redacted hint; never the value.
+                          managed:
+                            type: boolean
+                            description: True for a secret pasted in Settings or issued by a 微信 login
+                              (owner-scoped entry hidden from agents); false for an existing vault entry
+                              chosen by name.
+                      BotLoginView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - qrDataUri
+                        - detail
+                        description: 'A 微信 ClawBot QR login: waiting (scan), scanned (confirm on the phone),
+                          expired (refresh the QR code), or failed (retry). Expiry comes from the provider,
+                          not a client-side countdown. Starting a login replaces the pending code only
+                          after a new code was issued.'
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                            - waiting
+                            - scanned
+                            - expired
+                            - failed
+                          qrDataUri:
+                            type:
+                            - string
+                            - 'null'
+                            description: PNG data URI of the login QR code while it can be scanned.
+                          detail:
+                            type: string
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled:
+                  type: boolean
+                appId:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  description: 企业微信 BotID, QQ AppID, 飞书 App ID, Telegram Bot username, or Webhook URL. Changeable only while disabled.
+                secret:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  writeOnly: true
+                  description: 企业微信 long-connection Secret or QQ AppSecret. A QQ secret is verified with
+                    a token request first; stored in the owner's reserved credential vault entry and never
+                    returned.
+                credentialName:
+                  anyOf:
+                  - type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  - type: 'null'
+                  description: Use an existing credential vault entry instead of a pasted secret; null
+                    removes the credential and disables the account.
+                pair:
+                  type: boolean
+                  description: '企业微信 and QQ: true issues a new one-time pairing code; false cancels a
+                    pending one.'
+                login:
+                  type: boolean
+                  description: '微信: true starts a ClawBot QR login and enables the account; false cancels
+                    a pending login.'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/telegram/threads:
+    get:
+      operationId: api_v1_channels_v4_threads_telegram_v1_32_get
+      tags:
+      - channels
+      summary: List Telegram threads with their ingress mode and reply policy
+      description: ''
+      parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 512
+      responses:
+        '200':
+          description: Thread page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - items
+                    - nextCursor
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ChannelThreadView'
+                      nextCursor:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      ChannelThreadView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - key
+                        - kind
+                        - title
+                        - mode
+                        - modeOverride
+                        - replyPolicy
+                        - replyPolicyOverride
+                        - isCommandChat
+                        - subscribers
+                        - lastEventAtMs
+                        - watermark
+                        - note
+                        properties:
+                          key:
+                            $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                          kind:
+                            $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKind'
+                          title:
+                            type: string
+                          mode:
+                            $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadMode'
+                          modeOverride:
+                            anyOf:
+                            - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ConfigurableThreadMode'
+                            - type: 'null'
+                          replyPolicy:
+                            $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                          replyPolicyOverride:
+                            anyOf:
+                            - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                            - type: 'null'
+                          isCommandChat:
+                            type: boolean
+                          subscribers:
+                            type: array
+                            items:
+                              type: string
+                          lastEventAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                          watermark:
+                            type:
+                            - string
+                            - 'null'
+                          note:
+                            type: string
+                            description: The owner's note for replies to this contact or group; empty
+                              when none.
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ThreadKind:
+                        type: string
+                        enum:
+                        - gid
+                        - uid
+                        - pid
+                        - issue
+                      ThreadMode:
+                        type: string
+                        enum:
+                        - command
+                        - watch
+                        - mentions
+                        - ignore
+                      ConfigurableThreadMode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      ReplyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
+                        description: 'What Tofu may send to a non-command thread (C11). notify (default):
+                          reviewing other people''s messages, Tofu only tells the owner in the command
+                          chat; a reply the owner asks for becomes a draft. draft: Tofu drafts replies
+                          in the owner''s voice and the owner approves each. auto: Tofu replies to the
+                          thread''s reviewed messages within the owner''s note without approval; anything
+                          else is a draft. never (shown as Off): nothing is sent to this thread.'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/telegram/threads/{thread_key}:
+    put:
+      operationId: api_v1_channels_v4_update_thread_telegram_v1_33_put
+      tags:
+      - channels
+      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      description: ''
+      parameters:
+      - name: thread_key
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Updated thread
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - key
+                    - kind
+                    - title
+                    - mode
+                    - modeOverride
+                    - replyPolicy
+                    - replyPolicyOverride
+                    - isCommandChat
+                    - subscribers
+                    - lastEventAtMs
+                    - watermark
+                    - note
+                    properties:
+                      key:
+                        $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                      kind:
+                        $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKind'
+                      title:
+                        type: string
+                      mode:
+                        $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadMode'
+                      modeOverride:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ConfigurableThreadMode'
+                        - type: 'null'
+                      replyPolicy:
+                        $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                      replyPolicyOverride:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                        - type: 'null'
+                      isCommandChat:
+                        type: boolean
+                      subscribers:
+                        type: array
+                        items:
+                          type: string
+                      lastEventAtMs:
+                        type:
+                        - integer
+                        - 'null'
+                        minimum: 0
+                      watermark:
+                        type:
+                        - string
+                        - 'null'
+                      note:
+                        type: string
+                        description: The owner's note for replies to this contact or group; empty when
+                          none.
+                    $defs:
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ThreadKind:
+                        type: string
+                        enum:
+                        - gid
+                        - uid
+                        - pid
+                        - issue
+                      ThreadMode:
+                        type: string
+                        enum:
+                        - command
+                        - watch
+                        - mentions
+                        - ignore
+                      ConfigurableThreadMode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      ReplyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
+                        description: 'What Tofu may send to a non-command thread (C11). notify (default):
+                          reviewing other people''s messages, Tofu only tells the owner in the command
+                          chat; a reply the owner asks for becomes a draft. draft: Tofu drafts replies
+                          in the owner''s voice and the owner approves each. auto: Tofu replies to the
+                          thread''s reviewed messages within the owner''s note without approval; anything
+                          else is a draft. never (shown as Off): nothing is sent to this thread.'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/ConfigurableThreadMode'
+                  - type: 'null'
+                replyPolicy:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/ReplyPolicy'
+                  - type: 'null'
+                note:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1telegram~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/OwnerNote'
+                  - type: 'null'
+                  description: The owner's note for replies to this contact or group; null or empty removes
+                    it.
+              $defs:
+                ConfigurableThreadMode:
+                  type: string
+                  enum:
+                  - watch
+                  - mentions
+                  - ignore
+                ReplyPolicy:
+                  type: string
+                  enum:
+                  - auto
+                  - draft
+                  - notify
+                  - never
+                  description: 'What Tofu may send to a non-command thread (C11). notify (default): reviewing
+                    other people''s messages, Tofu only tells the owner in the command chat; a reply the
+                    owner asks for becomes a draft. draft: Tofu drafts replies in the owner''s voice and
+                    the owner approves each. auto: Tofu replies to the thread''s reviewed messages within
+                    the owner''s note without approval; anything else is a draft. never (shown as Off):
+                    nothing is sent to this thread.'
+                OwnerNote:
+                  type: string
+                  maxLength: 2000
+                  description: 'Owner-authored guidance for replies Tofu drafts on the owner''s behalf
+                    (C11): context, voice, and for auto-reply the rules of what Tofu may say without approval.
+                    Never set by a model tool.'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/webhook:
+    get:
+      operationId: api_v1_channels_v4_account_webhook_v1_34_get
+      tags:
+      - channels
+      summary: 'Read the Webhook bot account: status, owner, pairing code or login code'
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Webhook account
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channel
+                    - enabled
+                    - appId
+                    - identity
+                    - commandChat
+                    - status
+                    - credential
+                    - pairingCode
+                    - login
+                    - routerConversationId
+                    properties:
+                      channel:
+                        type: string
+                        enum:
+                        - wecom
+                        - qq
+                        - wechat
+                        - feishu
+                        - telegram
+                        - webhook
+                      enabled:
+                        type: boolean
+                      appId:
+                        type:
+                        - string
+                        - 'null'
+                        description: 企业微信 BotID, QQ AppID, or the 微信 bot account the login bound.
+                      identity:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/get/responses/200/content/application~1json/schema/properties/data/$defs/BotOwnerIdentity'
+                        - type: 'null'
+                        description: The owner's own platform account, bound by pairing (企业微信, QQ) or
+                          by the 微信 login. Only its private chat with the bot is the command chat; everyone
+                          else is nonhuman evidence.
+                      commandChat:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                        - type: 'null'
+                      status:
+                        $ref: '#/paths/~1api~1v4~1channels~1webhook/get/responses/200/content/application~1json/schema/properties/data/$defs/ChannelAccountStatus'
+                      credential:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/get/responses/200/content/application~1json/schema/properties/data/$defs/BotCredentialView'
+                        - type: 'null'
+                      pairingCode:
+                        type:
+                        - string
+                        - 'null'
+                        description: The one-time code the owner sends to the bot in a private chat to
+                          bind their account (企业微信, QQ); null when none is pending.
+                      login:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/get/responses/200/content/application~1json/schema/properties/data/$defs/BotLoginView'
+                        - type: 'null'
+                      routerConversationId:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      BotOwnerIdentity:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - uid
+                        - name
+                        properties:
+                          uid:
+                            type: string
+                            minLength: 1
+                            maxLength: 128
+                            description: The platform's user ID of the owner (企业微信 userid, QQ user_openid,
+                              微信 user ID).
+                          name:
+                            type: string
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ChannelAccountStatus:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - detail
+                        - updatedAtMs
+                        properties:
+                          state:
+                            $ref: '#/paths/~1api~1v4~1channels~1webhook/get/responses/200/content/application~1json/schema/properties/data/$defs/AccountState'
+                          detail:
+                            type: string
+                          updatedAtMs:
+                            type: integer
+                            minimum: 0
+                          connectedAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                      AccountState:
+                        type: string
+                        enum:
+                        - disabled
+                        - starting
+                        - authorizing
+                        - connected
+                        - disconnected
+                        - needs_login
+                        - runtime_unavailable
+                        - kicked
+                        - error
+                        description: 'starting: the identity is being confirmed or the session is starting.
+                          authorizing: the login MIS has no reusable SSO session, so one 大象 login approval
+                          was requested and is awaited. runtime_unavailable: the 大象 launcher''s SSO step
+                          refused because its own runtime or configuration cannot run (the SSO adapter''s
+                          recovery_action repair_agent_configuration, for example no Node.js that meets
+                          the official engine floor); logging in again cannot fix it, and the session
+                          is retried at the next tick.'
+                      BotCredentialView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - name
+                        - hint
+                        - managed
+                        properties:
+                          name:
+                            type: string
+                            description: Credential vault entry holding the secret (企业微信 Secret, QQ AppSecret,
+                              or the 微信 bot token).
+                          hint:
+                            type: string
+                            description: The vault's redacted hint; never the value.
+                          managed:
+                            type: boolean
+                            description: True for a secret pasted in Settings or issued by a 微信 login
+                              (owner-scoped entry hidden from agents); false for an existing vault entry
+                              chosen by name.
+                      BotLoginView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - qrDataUri
+                        - detail
+                        description: 'A 微信 ClawBot QR login: waiting (scan), scanned (confirm on the phone),
+                          expired (refresh the QR code), or failed (retry). Expiry comes from the provider,
+                          not a client-side countdown. Starting a login replaces the pending code only
+                          after a new code was issued.'
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                            - waiting
+                            - scanned
+                            - expired
+                            - failed
+                          qrDataUri:
+                            type:
+                            - string
+                            - 'null'
+                            description: PNG data URI of the login QR code while it can be scanned.
+                          detail:
+                            type: string
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+    put:
+      operationId: api_v1_channels_v4_update_account_webhook_v1_35_put
+      tags:
+      - channels
+      summary: Enable/disable the Webhook bot account, set its app ID and secret, pair its owner or start
+        a login
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: Updated Webhook account
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channel
+                    - enabled
+                    - appId
+                    - identity
+                    - commandChat
+                    - status
+                    - credential
+                    - pairingCode
+                    - login
+                    - routerConversationId
+                    properties:
+                      channel:
+                        type: string
+                        enum:
+                        - wecom
+                        - qq
+                        - wechat
+                        - feishu
+                        - telegram
+                        - webhook
+                      enabled:
+                        type: boolean
+                      appId:
+                        type:
+                        - string
+                        - 'null'
+                        description: 企业微信 BotID, QQ AppID, or the 微信 bot account the login bound.
+                      identity:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/put/responses/200/content/application~1json/schema/properties/data/$defs/BotOwnerIdentity'
+                        - type: 'null'
+                        description: The owner's own platform account, bound by pairing (企业微信, QQ) or
+                          by the 微信 login. Only its private chat with the bot is the command chat; everyone
+                          else is nonhuman evidence.
+                      commandChat:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                        - type: 'null'
+                      status:
+                        $ref: '#/paths/~1api~1v4~1channels~1webhook/put/responses/200/content/application~1json/schema/properties/data/$defs/ChannelAccountStatus'
+                      credential:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/put/responses/200/content/application~1json/schema/properties/data/$defs/BotCredentialView'
+                        - type: 'null'
+                      pairingCode:
+                        type:
+                        - string
+                        - 'null'
+                        description: The one-time code the owner sends to the bot in a private chat to
+                          bind their account (企业微信, QQ); null when none is pending.
+                      login:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook/put/responses/200/content/application~1json/schema/properties/data/$defs/BotLoginView'
+                        - type: 'null'
+                      routerConversationId:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      BotOwnerIdentity:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - uid
+                        - name
+                        properties:
+                          uid:
+                            type: string
+                            minLength: 1
+                            maxLength: 128
+                            description: The platform's user ID of the owner (企业微信 userid, QQ user_openid,
+                              微信 user ID).
+                          name:
+                            type: string
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ChannelAccountStatus:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - detail
+                        - updatedAtMs
+                        properties:
+                          state:
+                            $ref: '#/paths/~1api~1v4~1channels~1webhook/put/responses/200/content/application~1json/schema/properties/data/$defs/AccountState'
+                          detail:
+                            type: string
+                          updatedAtMs:
+                            type: integer
+                            minimum: 0
+                          connectedAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                      AccountState:
+                        type: string
+                        enum:
+                        - disabled
+                        - starting
+                        - authorizing
+                        - connected
+                        - disconnected
+                        - needs_login
+                        - runtime_unavailable
+                        - kicked
+                        - error
+                        description: 'starting: the identity is being confirmed or the session is starting.
+                          authorizing: the login MIS has no reusable SSO session, so one 大象 login approval
+                          was requested and is awaited. runtime_unavailable: the 大象 launcher''s SSO step
+                          refused because its own runtime or configuration cannot run (the SSO adapter''s
+                          recovery_action repair_agent_configuration, for example no Node.js that meets
+                          the official engine floor); logging in again cannot fix it, and the session
+                          is retried at the next tick.'
+                      BotCredentialView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - name
+                        - hint
+                        - managed
+                        properties:
+                          name:
+                            type: string
+                            description: Credential vault entry holding the secret (企业微信 Secret, QQ AppSecret,
+                              or the 微信 bot token).
+                          hint:
+                            type: string
+                            description: The vault's redacted hint; never the value.
+                          managed:
+                            type: boolean
+                            description: True for a secret pasted in Settings or issued by a 微信 login
+                              (owner-scoped entry hidden from agents); false for an existing vault entry
+                              chosen by name.
+                      BotLoginView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - state
+                        - qrDataUri
+                        - detail
+                        description: 'A 微信 ClawBot QR login: waiting (scan), scanned (confirm on the phone),
+                          expired (refresh the QR code), or failed (retry). Expiry comes from the provider,
+                          not a client-side countdown. Starting a login replaces the pending code only
+                          after a new code was issued.'
+                        properties:
+                          state:
+                            type: string
+                            enum:
+                            - waiting
+                            - scanned
+                            - expired
+                            - failed
+                          qrDataUri:
+                            type:
+                            - string
+                            - 'null'
+                            description: PNG data URI of the login QR code while it can be scanned.
+                          detail:
+                            type: string
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled:
+                  type: boolean
+                appId:
+                  type: string
+                  minLength: 1
+                  maxLength: 512
+                  description: 企业微信 BotID, QQ AppID, 飞书 App ID, Telegram Bot username, or Webhook URL. Changeable only while disabled.
+                secret:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  writeOnly: true
+                  description: 企业微信 long-connection Secret or QQ AppSecret. A QQ secret is verified with
+                    a token request first; stored in the owner's reserved credential vault entry and never
+                    returned.
+                credentialName:
+                  anyOf:
+                  - type: string
+                    pattern: ^[a-z0-9][a-z0-9_.-]{0,63}$
+                  - type: 'null'
+                  description: Use an existing credential vault entry instead of a pasted secret; null
+                    removes the credential and disables the account.
+                pair:
+                  type: boolean
+                  description: '企业微信 and QQ: true issues a new one-time pairing code; false cancels a
+                    pending one.'
+                login:
+                  type: boolean
+                  description: '微信: true starts a ClawBot QR login and enables the account; false cancels
+                    a pending login.'
+      security:
+      - bearerAuth:
+        - admin
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/webhook/threads:
+    get:
+      operationId: api_v1_channels_v4_threads_webhook_v1_36_get
+      tags:
+      - channels
+      summary: List Webhook threads with their ingress mode and reply policy
+      description: ''
+      parameters:
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 512
+      responses:
+        '200':
+          description: Thread page
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - items
+                    - nextCursor
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ChannelThreadView'
+                      nextCursor:
+                        type:
+                        - string
+                        - 'null'
+                    $defs:
+                      ChannelThreadView:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - key
+                        - kind
+                        - title
+                        - mode
+                        - modeOverride
+                        - replyPolicy
+                        - replyPolicyOverride
+                        - isCommandChat
+                        - subscribers
+                        - lastEventAtMs
+                        - watermark
+                        - note
+                        properties:
+                          key:
+                            $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                          kind:
+                            $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKind'
+                          title:
+                            type: string
+                          mode:
+                            $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ThreadMode'
+                          modeOverride:
+                            anyOf:
+                            - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ConfigurableThreadMode'
+                            - type: 'null'
+                          replyPolicy:
+                            $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                          replyPolicyOverride:
+                            anyOf:
+                            - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads/get/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                            - type: 'null'
+                          isCommandChat:
+                            type: boolean
+                          subscribers:
+                            type: array
+                            items:
+                              type: string
+                          lastEventAtMs:
+                            type:
+                            - integer
+                            - 'null'
+                            minimum: 0
+                          watermark:
+                            type:
+                            - string
+                            - 'null'
+                          note:
+                            type: string
+                            description: The owner's note for replies to this contact or group; empty
+                              when none.
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ThreadKind:
+                        type: string
+                        enum:
+                        - gid
+                        - uid
+                        - pid
+                        - issue
+                      ThreadMode:
+                        type: string
+                        enum:
+                        - command
+                        - watch
+                        - mentions
+                        - ignore
+                      ConfigurableThreadMode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      ReplyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
+                        description: 'What Tofu may send to a non-command thread (C11). notify (default):
+                          reviewing other people''s messages, Tofu only tells the owner in the command
+                          chat; a reply the owner asks for becomes a draft. draft: Tofu drafts replies
+                          in the owner''s voice and the owner approves each. auto: Tofu replies to the
+                          thread''s reviewed messages within the owner''s note without approval; anything
+                          else is a draft. never (shown as Off): nothing is sent to this thread.'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/webhook/threads/{thread_key}:
+    put:
+      operationId: api_v1_channels_v4_update_thread_webhook_v1_37_put
+      tags:
+      - channels
+      summary: Set a 企业微信 thread's ingress mode or reply policy (null restores the default)
+      description: ''
+      parameters:
+      - name: thread_key
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Updated thread
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - key
+                    - kind
+                    - title
+                    - mode
+                    - modeOverride
+                    - replyPolicy
+                    - replyPolicyOverride
+                    - isCommandChat
+                    - subscribers
+                    - lastEventAtMs
+                    - watermark
+                    - note
+                    properties:
+                      key:
+                        $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKey'
+                      kind:
+                        $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadKind'
+                      title:
+                        type: string
+                      mode:
+                        $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ThreadMode'
+                      modeOverride:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ConfigurableThreadMode'
+                        - type: 'null'
+                      replyPolicy:
+                        $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                      replyPolicyOverride:
+                        anyOf:
+                        - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/responses/200/content/application~1json/schema/properties/data/$defs/ReplyPolicy'
+                        - type: 'null'
+                      isCommandChat:
+                        type: boolean
+                      subscribers:
+                        type: array
+                        items:
+                          type: string
+                      lastEventAtMs:
+                        type:
+                        - integer
+                        - 'null'
+                        minimum: 0
+                      watermark:
+                        type:
+                        - string
+                        - 'null'
+                      note:
+                        type: string
+                        description: The owner's note for replies to this contact or group; empty when
+                          none.
+                    $defs:
+                      ThreadKey:
+                        type: string
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
+                        description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
+                          thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
+                          unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
+                          it is in).
+                      ThreadKind:
+                        type: string
+                        enum:
+                        - gid
+                        - uid
+                        - pid
+                        - issue
+                      ThreadMode:
+                        type: string
+                        enum:
+                        - command
+                        - watch
+                        - mentions
+                        - ignore
+                      ConfigurableThreadMode:
+                        type: string
+                        enum:
+                        - watch
+                        - mentions
+                        - ignore
+                      ReplyPolicy:
+                        type: string
+                        enum:
+                        - auto
+                        - draft
+                        - notify
+                        - never
+                        description: 'What Tofu may send to a non-command thread (C11). notify (default):
+                          reviewing other people''s messages, Tofu only tells the owner in the command
+                          chat; a reply the owner asks for becomes a draft. draft: Tofu drafts replies
+                          in the owner''s voice and the owner approves each. auto: Tofu replies to the
+                          thread''s reviewed messages within the owner''s note without approval; anything
+                          else is a draft. never (shown as Off): nothing is sent to this thread.'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value.
+                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
+                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
+                  and empty responses retain their declared boundaries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/ConfigurableThreadMode'
+                  - type: 'null'
+                replyPolicy:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/ReplyPolicy'
+                  - type: 'null'
+                note:
+                  anyOf:
+                  - $ref: '#/paths/~1api~1v4~1channels~1webhook~1threads~1{thread_key}/put/requestBody/content/application~1json/schema/$defs/OwnerNote'
+                  - type: 'null'
+                  description: The owner's note for replies to this contact or group; null or empty removes
+                    it.
+              $defs:
+                ConfigurableThreadMode:
+                  type: string
+                  enum:
+                  - watch
+                  - mentions
+                  - ignore
+                ReplyPolicy:
+                  type: string
+                  enum:
+                  - auto
+                  - draft
+                  - notify
+                  - never
+                  description: 'What Tofu may send to a non-command thread (C11). notify (default): reviewing
+                    other people''s messages, Tofu only tells the owner in the command chat; a reply the
+                    owner asks for becomes a draft. draft: Tofu drafts replies in the owner''s voice and
+                    the owner approves each. auto: Tofu replies to the thread''s reviewed messages within
+                    the owner''s note without approval; anything else is a draft. never (shown as Off):
+                    nothing is sent to this thread.'
+                OwnerNote:
+                  type: string
+                  maxLength: 2000
+                  description: 'Owner-authored guidance for replies Tofu drafts on the owner''s behalf
+                    (C11): context, voice, and for auto-reply the rules of what Tofu may say without approval.
+                    Never set by a model tool.'
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/channels/outbox:
     get:
       operationId: api_v1_channels_v4_list_channel_outbox_v1_21_get
@@ -80338,6 +82651,9 @@ paths:
           - wecom
           - qq
           - wechat
+          - feishu
+          - telegram
+          - webhook
       responses:
         '200':
           description: Outbox
@@ -80453,7 +82769,7 @@ paths:
                               null while it is a draft nobody decided.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -80652,6 +82968,9 @@ paths:
           - wecom
           - qq
           - wechat
+          - feishu
+          - telegram
+          - webhook
       - name: before
         in: query
         required: false
@@ -80782,7 +83101,7 @@ paths:
                               null while it is a draft nobody decided.
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -81164,7 +83483,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -81468,7 +83787,7 @@ paths:
                     $defs:
                       ThreadKey:
                         type: string
-                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat):(uid|gid):[a-z2-7]{1,128})$
+                        pattern: ^(dx:(gid|uid|pid):[0-9]{1,32}|github:[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}#[1-9][0-9]{0,9}|(wecom|qq|wechat|feishu|telegram|webhook):(uid|gid):[a-z2-7]{1,128})$
                         description: dx:<kind>:<digits>, github:<owner>/<repo>#<number> (lowercase; one
                           thread per issue or pull request), or <bot channel>:<uid|gid>:<provider ID as
                           unpadded lowercase RFC 4648 base32> (a private chat with the bot or a group
@@ -81646,6 +83965,138 @@ paths:
                   and empty responses retain their declared boundaries.
       requestBody:
         required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/registry:
+    get:
+      operationId: api_v1_channels_v4_registry_v1_38_get
+      tags:
+      - channels
+      summary: List registered channels and their rendering/protocol capabilities
+      description: ""
+      parameters: []
+      responses:
+        "200":
+          description: Channel capability registry
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required:
+                    - channels
+                    properties:
+                      channels:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: true
+                  meta:
+                    $ref: "#/components/schemas/ResponseMeta"
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/outbox/{item_id}/retry:
+    post:
+      operationId: api_v1_channels_v4_retry_channel_outbox_v1_39_post
+      tags:
+      - channels
+      summary: Explicitly retry a held unknown or failed outbox item (owner decision)
+      description: ""
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          description: Re-queued outbox item
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: true
+                  meta:
+                    $ref: "#/components/schemas/ResponseMeta"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/feishu/inbound:
+    post:
+      operationId: api_v1_channels_v4_feishu_inbound_v1_40_post
+      tags:
+      - channels
+      summary: Ingest a Feishu event callback payload into the canonical channel pipeline
+      description: ""
+      parameters: []
+      responses:
+        "200":
+          description: Event acknowledgment or url_verification challenge
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth:
+        - conversations
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/channels/webhook/inbound:
+    post:
+      operationId: api_v1_channels_v4_webhook_inbound_v1_41_post
+      tags:
+      - channels
+      summary: Ingest a signed generic Webhook inbound event into the canonical channel pipeline
+      description: ""
+      parameters: []
+      responses:
+        "200":
+          description: Inbound ingestion summary
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+      requestBody:
+        required: true
         content:
           application/json:
             schema:

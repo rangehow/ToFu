@@ -67,11 +67,12 @@ export const SETTING_JUMP_TARGETS: Readonly<Record<string, SettingJumpTarget>> =
   'channels': { tab: 'messaging' },
   /* ── Chat platforms: sections of the 消息平台 tab ── */
   'feishu': { tab: 'messaging', platform: 'feishu' },
-  'dx': { tab: 'messaging', platform: 'dx' },
   'github': { tab: 'messaging', platform: 'github' },
   'wecom': { tab: 'messaging', platform: 'wecom' },
   'qq': { tab: 'messaging', platform: 'qq' },
   'wechat': { tab: 'messaging', platform: 'wechat' },
+  'telegram': { tab: 'messaging', platform: 'telegram' },
+  'webhook': { tab: 'messaging', platform: 'webhook' },
   /* ── Control-level targets ── */
   'language': { tab: 'general', elementId: 'settingLanguage' },
   'system-prompt': { tab: 'general', elementId: 'settingSystem' },

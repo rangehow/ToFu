@@ -44,7 +44,6 @@ interface InputPorts {
   _collectCostExperimentConfig?: () => unknown;
   _collectProxyPool?: () => unknown;
   _collectProxyBypassDomains?: () => unknown;
-  _collectFeishuConfig?: () => unknown;
   _collectMtProviderConfig?: () => unknown;
 }
 const globals = () => featureRegistry as unknown as InputPorts;
@@ -116,11 +115,6 @@ function captureServerPayload(): ServerSettingsPayload {
   const bypass = (typeof bridge._collectProxyBypassDomains === 'function')
     ? bridge._collectProxyBypassDomains() : null;
   if (bypass !== null) payload.proxy_bypass_domains = bypass;
-
-  // Feishu bot config
-  if (typeof bridge._collectFeishuConfig === 'function') {
-    payload.feishu = bridge._collectFeishuConfig();
-  }
 
   // Machine translation provider config
   if (typeof bridge._collectMtProviderConfig === 'function') {

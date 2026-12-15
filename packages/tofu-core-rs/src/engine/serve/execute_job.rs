@@ -4256,14 +4256,26 @@ fn format_channel_error_reason(raw: &str, zh: bool) -> String {
         if lower.contains("checkpoint tool pair") || lower.contains("checkpoint_tool_prefix") {
             return "断点恢复校验不一致（内部工具记录前缀冲突，可重试或查看会话详情）".to_owned();
         }
+        let cleaned = tofu_channels_router::channels::reporting::sanitize_owner_copy(&extracted);
+        let display = if cleaned.is_empty() {
+            extracted.clone()
+        } else {
+            cleaned
+        };
         if lower == "provider_timeout" || lower.contains("timed out") {
-            return format!("模型服务响应超时（{extracted}）");
+            return format!("模型服务响应超时（{display}）");
         }
         if lower.contains("rate_limit") || lower.contains("rate limit") || lower.contains("429") {
-            return format!("模型服务触发限流，稍后可重试（{extracted}）");
+            return format!("模型服务触发限流，稍后可重试（{display}）");
         }
+        return display;
     }
-    extracted
+    let cleaned = tofu_channels_router::channels::reporting::sanitize_owner_copy(&extracted);
+    if cleaned.is_empty() {
+        extracted
+    } else {
+        cleaned
+    }
 }
 
 /// Decide the outbound channel message and idempotency key for a settled Turn,
@@ -4291,7 +4303,13 @@ fn classify_terminal_channel_delivery(
     ui_lang: &str,
 ) -> Option<(String, String)> {
     if terminal_status == "succeeded" {
-        if is_nonhuman_notice && (is_silent || trimmed_answer.is_empty()) {
+        if is_nonhuman_notice
+            && (is_silent
+                || trimmed_answer.is_empty()
+                || tofu_channels_router::channels::reporting::is_idle_heartbeat_or_noise(
+                    trimmed_answer,
+                ))
+        {
             return None;
         }
         if trimmed_answer.is_empty() {
@@ -4623,7 +4641,11 @@ fn settle_channel_outbox_delivery(
 }
 
 fn find_owner_command_chat(client: &StorageV2Client, owner: u64) -> Option<String> {
-    for channel in tofu_channels_router::channels::model::contract_channels() {
+    for spec in tofu_channels_router::channels::registry::active_channels() {
+        if !spec.command_chat {
+            continue;
+        }
+        let channel = spec.channel;
         let key = format!("u{owner}/account/{channel}");
         let Ok(row) = client.query(
             "record.get",
@@ -4795,28 +4817,25 @@ fn enqueue_canonical_channel_outbox(
     };
 
     let command = policy::is_command_chat(&thread_repr, Some(&account));
-    let built = match outbox::dispatch(
-        "channels.outbox.build_enqueue_record",
-        &json!({
-            "item_id": item_id,
-            "thread": thread_repr,
-            "text": text,
-            "idempotency_key": idempotency_key,
-            "state": state,
-            "decided_by": decided_by,
-            "command": command,
-            "origin": origin,
-            "created_at_ms": now_ms,
-            "queue_seq": queue_seq,
-            "authority": "owner",
-            "attachments": attachments,
-            "account": account,
-        }),
-    ) {
-        Ok(val) => match val.get("record").cloned() {
-            Some(rec) => rec,
-            None => return false,
-        },
+    let built = match outbox::build_enqueue_record(outbox::EnqueueRecordParams {
+        item_id: &item_id,
+        thread: &thread_repr,
+        text,
+        idempotency_key,
+        state: &state,
+        decided_by: &decided_by,
+        command,
+        origin,
+        created_at_ms: i64::try_from(now_ms).unwrap_or(0),
+        queue_seq: i64::try_from(queue_seq).unwrap_or(0),
+        reply_to: None,
+        reply_external: Value::Null,
+        authority: "owner",
+        attachments: attachments.to_vec(),
+        account: Some(&account),
+        required_binding: None,
+    }) {
+        Ok(rec) => Value::Object(rec),
         Err(_) => return false,
     };
 

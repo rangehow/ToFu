@@ -1066,13 +1066,25 @@ async fn wecom_put_settings_ws_subscribe_pairing_outbox_chunking_ratelimit_and_k
             },
         );
 
-        // Wait for subscribe -> connected, heartbeat ping, pairing bind, and owner command turn!
+        // Wait for subscribe -> connected, heartbeat ping, pairing bind, owner command turn,
+        // AND its non-blocking command receipt so the outbox is drained before chunk/rate-limit tests.
         wait_until(&store.changed, Duration::from_secs(5), || {
             let acc = store.get_record(CHANNELS_NAMESPACE, "u1/account/wecom");
             let paired = acc
                 .as_ref()
                 .is_some_and(|a| a["identity"]["uid"] == "alice_wecom" && a["pairing"].is_null());
-            paired && ping_seen.load(Ordering::Acquire) && store.turn_create_pairs().len() == 1
+            let receipt_sent = received_sends.lock().unwrap().iter().any(|s| {
+                s["body"]["markdown"]["content"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("总负责人正在处理"))
+            });
+            paired
+                && ping_seen.load(Ordering::Acquire)
+                && store.turn_create_pairs().len() == 1
+                && receipt_sent
+                && store
+                    .list_keys_with_prefix(CHANNELS_NAMESPACE, "u1/outbox-active/")
+                    .is_empty()
         })
         .await;
 
@@ -1782,4 +1794,964 @@ async fn supervisor_enables_periodic_outbox_tick_after_post_startup_account_enab
     })
     .await
     .expect("post-startup enable supervisor test timed out");
+}
+
+async fn spawn_mock_http_server_with_headers<F>(
+    activity_notify: Arc<tokio::sync::Notify>,
+    handler: F,
+) -> (String, MockHttpHandle)
+where
+    F: Fn(&str, &str, &BTreeMap<String, String>, &[u8]) -> (u16, Value) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(tokio::sync::Notify::new());
+    let task_stop_flag = Arc::clone(&stop_flag);
+    let task_stop_notify = Arc::clone(&stop_notify);
+    let handler = Arc::new(handler);
+    let task = crate::spawn_task(async move {
+        loop {
+            if task_stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let accepted = tokio::select! {
+                biased;
+                _ = task_stop_notify.notified() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut sock, _)) = accepted else {
+                continue;
+            };
+            let h = Arc::clone(&handler);
+            let conn_stop = Arc::clone(&task_stop_notify);
+            let conn_stop_flag = Arc::clone(&task_stop_flag);
+            let conn_activity = Arc::clone(&activity_notify);
+            crate::spawn_task(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => return,
+                    };
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let mut hdrs = BTreeMap::new();
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                let content_len: usize = hdrs
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let n = match tokio::time::timeout(Duration::from_secs(2), sock.read(&mut tmp))
+                        .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let body = &raw[header_end..raw.len().min(header_end + content_len)];
+                let (mut status, json_body) = h(method, path, &hdrs, body);
+                conn_activity.notify_waiters();
+                if status == 299 {
+                    if !conn_stop_flag.load(Ordering::Acquire) {
+                        let mut probe = [0u8; 1];
+                        tokio::select! {
+                            biased;
+                            _ = conn_stop.notified() => {}
+                            _ = sock.read(&mut probe) => return,
+                        }
+                    }
+                    status = 200;
+                }
+                let resp_bytes = serde_json::to_vec(&json_body).unwrap();
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    401 => "Unauthorized",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_bytes.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&resp_bytes).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (
+        format!("http://127.0.0.1:{port}"),
+        MockHttpHandle {
+            stop_flag,
+            stop_notify,
+            task: Some(task),
+        },
+    )
+}
+
+#[tokio::test]
+async fn channels_registry_endpoint_returns_active_channels_and_marks_dx_retired() {
+    let store = MockChannelStore::new();
+    let (_dir, routes) = setup_routes(Arc::clone(&store));
+    let principal = admin_principal(1);
+
+    let resp = super::handle(
+        &routes,
+        &Method::GET,
+        "/api/v4/channels/registry",
+        None,
+        &HeaderMap::new(),
+        b"",
+        Some(&principal),
+        "req-reg-active",
+    )
+    .await
+    .expect("registry handled");
+    let (status, body) = read_http_response(resp).await;
+    assert_eq!(status, 200);
+    let items = body["data"]["channels"].as_array().unwrap();
+    let names: Vec<&str> = items
+        .iter()
+        .filter_map(|c| c["channel"].as_str())
+        .collect();
+    for expected in ["feishu", "wecom", "qq", "wechat", "telegram", "webhook", "github"] {
+        assert!(
+            names.contains(&expected),
+            "registry missing active channel {expected}: {names:?}"
+        );
+    }
+    assert!(
+        !names.contains(&"dx"),
+        "retired dx must be excluded by default: {names:?}"
+    );
+    let feishu = items.iter().find(|c| c["channel"] == "feishu").unwrap();
+    assert_eq!(feishu["renderFormat"], "feishu_card");
+    assert_eq!(feishu["supportsCards"], true);
+    assert_eq!(feishu["botChannel"], true);
+
+    let resp_all = super::handle(
+        &routes,
+        &Method::GET,
+        "/api/v4/channels/registry",
+        Some("include_retired=true"),
+        &HeaderMap::new(),
+        b"",
+        Some(&principal),
+        "req-reg-all",
+    )
+    .await
+    .expect("registry all handled");
+    let (status_all, body_all) = read_http_response(resp_all).await;
+    assert_eq!(status_all, 200);
+    let dx = body_all["data"]["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["channel"] == "dx")
+        .expect("dx present with include_retired=true");
+    assert_eq!(dx["retired"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feishu_first_class_probe_card_send_token_refresh_and_inbound_challenge() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let store = MockChannelStore::new();
+        let token_issuance = Arc::new(AtomicUsize::new(0));
+        let sent_cards = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let tok_c = Arc::clone(&token_issuance);
+        let cards_c = Arc::clone(&sent_cards);
+        let (base_url, http_server) = spawn_mock_http_server_with_headers(
+            Arc::clone(&store.changed),
+            move |_method, path, hdrs, body| {
+                let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                    let n = tok_c.fetch_add(1, Ordering::AcqRel) + 1;
+                    if parsed["app_secret"] != "sec-feishu-ok" {
+                        return (200, json!({ "code": 10003, "msg": "invalid app_secret" }));
+                    }
+                    return (
+                        200,
+                        json!({ "code": 0, "tenant_access_token": format!("fs-tok-{n}"), "expire": 7200 }),
+                    );
+                }
+                if path.starts_with("/im/v1/messages") {
+                    let auth = hdrs.get("authorization").cloned().unwrap_or_default();
+                    let mut guard = cards_c.lock().unwrap();
+                    if guard.is_empty() {
+                        // First send simulates token expiry (99991663) to prove transparent refresh.
+                        guard.push((auth, json!({"expired": true})));
+                        return (200, json!({ "code": 99991663, "msg": "token expired" }));
+                    }
+                    guard.push((auth, parsed));
+                    return (
+                        200,
+                        json!({ "code": 0, "data": { "message_id": "om_feishu_sent_1" } }),
+                    );
+                }
+                (404, json!({}))
+            },
+        )
+        .await;
+
+        let endpoints = super::feishu_bridge::FeishuEndpoints {
+            api_base: base_url.clone(),
+        };
+        let (_dir, base_routes) = setup_routes(Arc::clone(&store));
+        let routes = base_routes.with_feishu_endpoints(endpoints.clone());
+        store.seed_router_and_conversation(&routes, 1, "router-fs");
+        let principal = admin_principal(1);
+
+        // Save Feishu credentials via first-class PUT /api/v4/channels/feishu (runs live probe).
+        let resp = super::handle(
+            &routes,
+            &Method::PUT,
+            "/api/v4/channels/feishu",
+            None,
+            &json_headers(),
+            br#"{"appId":"cli_fs_1","secret":"sec-feishu-ok","enabled":true}"#,
+            Some(&principal),
+            "req-fs-put",
+        )
+        .await
+        .expect("feishu put handled");
+        let (status, body) = read_http_response(resp).await;
+        assert_eq!(status, 200, "feishu PUT failed: {body}");
+        let pairing_code = body["data"]["pairingCode"]
+            .as_str()
+            .expect("pairing code generated")
+            .to_owned();
+
+        // Inbound url_verification challenge returns exact challenge.
+        let ch_resp = super::handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/channels/feishu/inbound",
+            None,
+            &json_headers(),
+            br#"{"type":"url_verification","challenge":"verify-token-99"}"#,
+            Some(&principal),
+            "req-fs-challenge",
+        )
+        .await
+        .expect("feishu inbound handled");
+        let (ch_status, ch_body) = read_http_response(ch_resp).await;
+        assert_eq!(ch_status, 200);
+        assert_eq!(ch_body["data"]["challenge"], "verify-token-99");
+
+        // Start supervisor so outbox drains when pairing completes.
+        let supervisor = start_with_overrides(
+            Arc::clone(&routes),
+            SupervisorOverrides {
+                feishu_endpoints: Some(endpoints),
+                ..Default::default()
+            },
+        );
+
+        // Inbound im.message.receive_v1 with pairing code pairs owner and enqueues PAIRED_TEXT.
+        let inbound_event = json!({
+            "schema": "2.0",
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_owner_1" } },
+                "message": {
+                    "message_id": "om_pair_1",
+                    "chat_id": "oc_dm_1",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "content": json!({"text": pairing_code}).to_string(),
+                    "create_time": "1730000000000"
+                }
+            }
+        });
+        let in_resp = super::handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/channels/feishu/inbound",
+            None,
+            &json_headers(),
+            &serde_json::to_vec(&inbound_event).unwrap(),
+            Some(&principal),
+            "req-fs-pair",
+        )
+        .await
+        .expect("feishu pair handled");
+        let (in_status, _) = read_http_response(in_resp).await;
+        assert_eq!(in_status, 200);
+
+        wait_until(&store.changed, Duration::from_secs(5), || {
+            sent_cards.lock().unwrap().len() >= 2
+        })
+        .await;
+
+        let calls = sent_cards.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        // Second call must use refreshed token and Interactive Card Schema 2.0 + uuid idempotency.
+        assert_ne!(calls[0].0, calls[1].0, "token must have refreshed after 99991663");
+        assert_eq!(calls[1].1["msg_type"], "interactive");
+        assert_eq!(calls[1].1["receive_id"], "ou_owner_1");
+        assert!(calls[1].1["uuid"].as_str().is_some_and(|u| !u.is_empty()));
+        assert!(calls[1].1["content"]
+            .as_str()
+            .unwrap()
+            .contains("\"schema\":\"2.0\""));
+
+        let acct = store
+            .get_record(CHANNELS_NAMESPACE, "u1/account/feishu")
+            .unwrap();
+        assert_ne!(acct["status"]["state"], "needs_login");
+
+        supervisor.stop().await;
+        http_server.stop().await;
+    })
+    .await
+    .expect("feishu first-class test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telegram_first_class_probe_long_poll_cursor_and_html_send_with_429_deferral() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let store = MockChannelStore::new();
+        let pairing_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let updates_delivered = Arc::new(AtomicBool::new(false));
+        let send_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let ps = Arc::clone(&pairing_slot);
+        let ud = Arc::clone(&updates_delivered);
+        let sc = Arc::clone(&send_calls);
+
+        let (base_url, http_server) = spawn_mock_http_server_with_headers(
+            Arc::clone(&store.changed),
+            move |_method, path, _hdrs, body| {
+                let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                if path.ends_with("/getMe") {
+                    return (
+                        200,
+                        json!({ "ok": true, "result": { "id": 9001, "username": "tofu_tg_bot" } }),
+                    );
+                }
+                if path.ends_with("/getUpdates") {
+                    let code = ps.lock().unwrap().clone();
+                    if let Some(code) = code {
+                        if !ud.swap(true, Ordering::AcqRel) {
+                            return (
+                                200,
+                                json!({
+                                    "ok": true,
+                                    "result": [{
+                                        "update_id": 700,
+                                        "message": {
+                                            "message_id": 11,
+                                            "date": 1730000000,
+                                            "from": { "id": 55501, "first_name": "Alice" },
+                                            "chat": { "id": 55501, "type": "private" },
+                                            "text": code
+                                        }
+                                    }]
+                                }),
+                            );
+                        }
+                    }
+                    return (299, json!({ "ok": true, "result": [] }));
+                }
+                if path.ends_with("/sendMessage") {
+                    let mut calls = sc.lock().unwrap();
+                    calls.push(parsed);
+                    if calls.len() == 1 {
+                        return (
+                            429,
+                            json!({
+                                "ok": false,
+                                "error_code": 429,
+                                "description": "Too Many Requests: retry after 1",
+                                "parameters": { "retry_after": 1 }
+                            }),
+                        );
+                    }
+                    return (
+                        200,
+                        json!({ "ok": true, "result": { "message_id": 888 } }),
+                    );
+                }
+                (404, json!({}))
+            },
+        )
+        .await;
+
+        let endpoints = super::telegram_bridge::TelegramEndpoints {
+            api_base: base_url.clone(),
+        };
+        let (_dir, base_routes) = setup_routes(Arc::clone(&store));
+        let routes = base_routes.with_telegram_endpoints(endpoints.clone());
+        store.seed_router_and_conversation(&routes, 1, "router-tg");
+        let principal = admin_principal(1);
+
+        // PUT /api/v4/channels/telegram with only secret auto-discovers @tofu_tg_bot.
+        let resp = super::handle(
+            &routes,
+            &Method::PUT,
+            "/api/v4/channels/telegram",
+            None,
+            &json_headers(),
+            br#"{"secret":"9001:secret-tg","enabled":true}"#,
+            Some(&principal),
+            "req-tg-put",
+        )
+        .await
+        .expect("tg put handled");
+        let (status, body) = read_http_response(resp).await;
+        assert_eq!(status, 200, "telegram PUT failed: {body}");
+        assert_eq!(body["data"]["appId"], "@tofu_tg_bot");
+        let pairing_code = body["data"]["pairingCode"].as_str().unwrap().to_owned();
+        *pairing_slot.lock().unwrap() = Some(pairing_code);
+
+        let supervisor = start_with_overrides(
+            Arc::clone(&routes),
+            SupervisorOverrides {
+                telegram_endpoints: Some(endpoints),
+                ..Default::default()
+            },
+        );
+
+        // Wait for pairing, cursor persistence ("701"), 429 deferral, and eventual 200 retry.
+        wait_until(&store.changed, Duration::from_secs(8), || {
+            let acct = store.get_record(CHANNELS_NAMESPACE, "u1/account/telegram");
+            let cursor_ok = acct.as_ref().is_some_and(|a| a["cursor"] == "701");
+            let paired_ok = acct
+                .as_ref()
+                .is_some_and(|a| a["commandChat"].as_str().is_some_and(|s| s.starts_with("telegram:uid:")));
+            cursor_ok && paired_ok && send_calls.lock().unwrap().len() >= 2
+        })
+        .await;
+
+        let calls = send_calls.lock().unwrap().clone();
+        assert_eq!(calls[1]["parse_mode"], "HTML");
+        assert_eq!(calls[1]["chat_id"], "55501");
+        assert!(calls[1]["text"].as_str().unwrap().contains("配对完成"));
+
+        supervisor.stop().await;
+        http_server.stop().await;
+    })
+    .await
+    .expect("telegram first-class test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_hmac_signed_outbound_and_verified_inbound() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let store = MockChannelStore::new();
+        let received = Arc::new(Mutex::new(Vec::<(BTreeMap<String, String>, Vec<u8>)>::new()));
+        let rec_c = Arc::clone(&received);
+        let (base_url, http_server) = spawn_mock_http_server_with_headers(
+            Arc::clone(&store.changed),
+            move |_method, _path, hdrs, body| {
+                rec_c.lock().unwrap().push((hdrs.clone(), body.to_vec()));
+                (200, json!({ "id": "wh-msg-77" }))
+            },
+        )
+        .await;
+
+        let (_dir, routes) = setup_routes(Arc::clone(&store));
+        store.seed_router_and_conversation(&routes, 1, "router-wh");
+        let principal = admin_principal(1);
+        let secret = "whsec_super_secret_123";
+        let target_url = format!("{base_url}/hook");
+
+        let resp = super::handle(
+            &routes,
+            &Method::PUT,
+            "/api/v4/channels/webhook",
+            None,
+            &json_headers(),
+            &serde_json::to_vec(&json!({
+                "appId": target_url,
+                "secret": secret,
+                "enabled": true,
+            }))
+            .unwrap(),
+            Some(&principal),
+            "req-wh-put",
+        )
+        .await
+        .expect("webhook put handled");
+        let (status, body) = read_http_response(resp).await;
+        assert_eq!(status, 200, "webhook PUT failed: {body}");
+        let pairing_code = body["data"]["pairingCode"].as_str().unwrap().to_owned();
+
+        let inbound_bytes = serde_json::to_vec(&json!({
+            "messageId": "wh-in-1",
+            "senderId": "ops-user",
+            "peer": "ops-user",
+            "kind": "uid",
+            "text": pairing_code,
+        }))
+        .unwrap();
+
+        // Reject invalid HMAC signature with 401.
+        let mut bad_hdrs = json_headers();
+        bad_hdrs.insert(
+            http::header::HeaderName::from_static("x-tofu-signature-256"),
+            http::header::HeaderValue::from_static("sha256=deadbeef"),
+        );
+        let bad_resp = super::handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/channels/webhook/inbound",
+            None,
+            &bad_hdrs,
+            &inbound_bytes,
+            Some(&principal),
+            "req-wh-bad-sig",
+        )
+        .await
+        .expect("webhook bad sig handled");
+        let (bad_status, _) = read_http_response(bad_resp).await;
+        assert_eq!(bad_status, 401);
+
+        let supervisor = start_with_overrides(
+            Arc::clone(&routes),
+            SupervisorOverrides {
+                webhook_target_url: Some(target_url.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Accept valid HMAC signature -> pairs owner -> supervisor delivers signed outbound JSON.
+        let sig = tofu_channels_router::channels::protocol_host::sign_webhook_payload(
+            secret,
+            &inbound_bytes,
+        );
+        let mut ok_hdrs = json_headers();
+        ok_hdrs.insert(
+            http::header::HeaderName::from_static("x-tofu-signature-256"),
+            http::header::HeaderValue::from_str(&sig).unwrap(),
+        );
+        let ok_resp = super::handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/channels/webhook/inbound",
+            None,
+            &ok_hdrs,
+            &inbound_bytes,
+            Some(&principal),
+            "req-wh-ok-sig",
+        )
+        .await
+        .expect("webhook ok sig handled");
+        let (ok_status, ok_body) = read_http_response(ok_resp).await;
+        assert_eq!(ok_status, 200);
+        assert_eq!(ok_body["data"]["ingested"], true);
+
+        wait_until(&store.changed, Duration::from_secs(5), || {
+            !received.lock().unwrap().is_empty()
+        })
+        .await;
+
+        let (out_hdrs, out_bytes) = received.lock().unwrap()[0].clone();
+        let out_sig = out_hdrs
+            .get("x-tofu-signature-256")
+            .expect("outbound HMAC signature header");
+        assert!(
+            tofu_channels_router::channels::protocol_host::verify_webhook_signature(
+                secret,
+                &out_bytes,
+                out_sig
+            ),
+            "outbound HMAC signature verification failed"
+        );
+        assert!(out_hdrs
+            .get("x-tofu-idempotency-key")
+            .is_some_and(|k| !k.is_empty()));
+        let out_json: Value = serde_json::from_slice(&out_bytes).unwrap();
+        assert_eq!(out_json["channel"], "webhook");
+        assert_eq!(out_json["peer"], "ops-user");
+
+        supervisor.stop().await;
+        http_server.stop().await;
+    })
+    .await
+    .expect("webhook HMAC test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbox_p4_unknown_holds_thread_without_blind_resend_until_owner_retry_and_protocol_reconcile()
+{
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let store = MockChannelStore::new();
+        let delivered_peers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dp = Arc::clone(&delivered_peers);
+        let (base_url, http_server) = spawn_mock_http_server_with_headers(
+            Arc::clone(&store.changed),
+            move |_method, _path, _hdrs, body| {
+                let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                if let Some(peer) = parsed["peer"].as_str() {
+                    dp.lock().unwrap().push(peer.to_owned());
+                }
+                (200, json!({ "id": "wh-ok" }))
+            },
+        )
+        .await;
+
+        let (_dir, routes) = setup_routes(Arc::clone(&store));
+        let principal = admin_principal(1);
+        let peer_a_enc = tofu_channels_router::channels::model::bot_encode("thread-a").unwrap();
+        let peer_b_enc = tofu_channels_router::channels::model::bot_encode("thread-b").unwrap();
+        let thread_a = format!("webhook:uid:{peer_a_enc}");
+        let thread_b = format!("webhook:uid:{peer_b_enc}");
+
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/account/webhook",
+            json!({
+                "channel": "webhook",
+                "enabled": true,
+                "appId": format!("{base_url}/hook"),
+                "identity": { "uid": "owner", "name": "Owner" },
+                "status": { "state": "connected" },
+            }),
+        );
+
+        let now = crate::routes::now_millis();
+        // Thread A: item 1 is `unknown`, item 2 is `queued` behind it.
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/outbox/ob-unknown-a1",
+            json!({
+                "id": "ob-unknown-a1",
+                "thread": thread_a,
+                "state": "unknown",
+                "text": "ambiguous message",
+                "queueSeq": 1,
+                "attemptAtMs": now,
+                "createdAtMs": now,
+                "updatedAtMs": now,
+                "origin": { "kind": "tool", "conversationId": "", "turnId": "" },
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &format!("u1/outbox-active/{thread_a}/{:020}-ob-unknown-a1", 1),
+            json!({ "itemId": "ob-unknown-a1" }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/outbox/ob-queued-a2",
+            json!({
+                "id": "ob-queued-a2",
+                "thread": thread_a,
+                "state": "queued",
+                "text": "follow-up message",
+                "queueSeq": 2,
+                "createdAtMs": now,
+                "updatedAtMs": now,
+                "origin": { "kind": "tool", "conversationId": "", "turnId": "" },
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &format!("u1/outbox-active/{thread_a}/{:020}-ob-queued-a2", 2),
+            json!({ "itemId": "ob-queued-a2" }),
+        );
+
+        // Thread B: independent `queued` item must NOT be blocked by Thread A's `unknown`.
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/outbox/ob-queued-b1",
+            json!({
+                "id": "ob-queued-b1",
+                "thread": thread_b,
+                "state": "queued",
+                "text": "independent thread message",
+                "queueSeq": 1,
+                "createdAtMs": now,
+                "updatedAtMs": now,
+                "origin": { "kind": "tool", "conversationId": "", "turnId": "" },
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &format!("u1/outbox-active/{thread_b}/{:020}-ob-queued-b1", 1),
+            json!({ "itemId": "ob-queued-b1" }),
+        );
+
+        // Part 2: also attach a real Node `channel_protocol_v1` stdio adapter for `feishu`
+        // declaring `outbound.lookup: true` to test P4 Rung 1 automatic reconciliation.
+        let script_dir = tempfile::tempdir().unwrap();
+        let adapter_path = script_dir.path().join("lookup_adapter.mjs");
+        std::fs::write(
+            &adapter_path,
+            r#"
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    send({
+      jsonrpc: '2.0', id: req.id,
+      result: {
+        protocolVersion: 1,
+        adapter: { name: 'lookup-test', version: '1.0.0' },
+        capabilities: {
+          channel: 'feishu',
+          threadKinds: ['uid', 'gid'],
+          commandChat: true,
+          inbound: { mode: 'push', senderKinds: ['user'], mentions: false, quotes: false, edits: false, recalls: false, attachments: [], echoes: false },
+          history: { read: false, threads: false, byMessageId: false },
+          outbound: { lookup: true, idempotentResend: 'server', requiresInboundFirst: false, replyWindows: null },
+          identities: {
+            bot: { notifiesOwner: true, formats: ['plain'], maxTextBytes: 4096, quoteReply: false, markers: false, attachments: {}, rateLimits: [] }
+          }
+        }
+      }
+    });
+  } else if (req.method === 'lookup') {
+    send({
+      jsonrpc: '2.0', id: req.id,
+      result: { found: true, platformMessageId: 'reconciled-42' }
+    });
+  } else if (req.method === 'send') {
+    send({
+      jsonrpc: '2.0', id: req.id,
+      result: { intentId: req.params.intentId, status: 'failed', identity: req.params.identity, code: 'should_not_resend', detail: 'blind resend forbidden' }
+    });
+  } else if (req.method === 'stop') {
+    send({ jsonrpc: '2.0', id: req.id, result: { ok: true } });
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let proto_handle = super::protocol_bridge::ProtocolAdapterHandle::spawn(
+            Arc::clone(&routes),
+            1,
+            json!(["proto"]),
+            tofu_channels_router::channels::protocol_host::StdioAdapterConfig {
+                program: "node".to_owned(),
+                args: vec![adapter_path.to_string_lossy().into_owned()],
+                channel: "feishu".to_owned(),
+                account_config: Map::new(),
+                secret_env: std::collections::HashMap::new(),
+            },
+        )
+        .await
+        .expect("spawn stdio lookup adapter");
+
+        let fs_peer_enc = tofu_channels_router::channels::model::bot_encode("fs-peer").unwrap();
+        let fs_thread = format!("feishu:uid:{fs_peer_enc}");
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/account/feishu",
+            json!({
+                "channel": "feishu",
+                "enabled": true,
+                "appId": "cli_proto",
+                "status": { "state": "connected" },
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            "u1/outbox/ob-proto-unknown",
+            json!({
+                "id": "ob-proto-unknown",
+                "thread": fs_thread,
+                "state": "unknown",
+                "text": "reconcile me via lookup",
+                "queueSeq": 1,
+                "attemptAtMs": now,
+                "createdAtMs": now,
+                "updatedAtMs": now,
+                "origin": { "kind": "tool", "conversationId": "", "turnId": "" },
+            }),
+        );
+        store.seed_record(
+            CHANNELS_NAMESPACE,
+            &format!("u1/outbox-active/{fs_thread}/{:020}-ob-proto-unknown", 1),
+            json!({ "itemId": "ob-proto-unknown" }),
+        );
+
+        let mut protocol_handles = std::collections::HashMap::new();
+        protocol_handles.insert((1, "feishu".to_owned()), proto_handle);
+
+        let supervisor = start_with_overrides(
+            Arc::clone(&routes),
+            SupervisorOverrides {
+                webhook_target_url: Some(format!("{base_url}/hook")),
+                protocol_handles,
+                ..Default::default()
+            },
+        );
+
+        // Wait until Thread B is sent AND Feishu protocol item reconciled `unknown -> sent` via lookup.
+        wait_until(&store.changed, Duration::from_secs(5), || {
+            store
+                .get_record(CHANNELS_NAMESPACE, "u1/outbox/ob-queued-b1")
+                .is_some_and(|v| v["state"] == "sent")
+                && store
+                    .get_record(CHANNELS_NAMESPACE, "u1/outbox/ob-proto-unknown")
+                    .is_some_and(|v| {
+                        v["state"] == "sent" && v["externalId"] == "reconciled-42"
+                    })
+        })
+        .await;
+
+        // Assert Thread A stayed held (`unknown` + `queued`) with ZERO blind resend!
+        assert_eq!(
+            store.get_record(CHANNELS_NAMESPACE, "u1/outbox/ob-unknown-a1").unwrap()["state"],
+            "unknown"
+        );
+        assert_eq!(
+            store.get_record(CHANNELS_NAMESPACE, "u1/outbox/ob-queued-a2").unwrap()["state"],
+            "queued"
+        );
+        assert_eq!(*delivered_peers.lock().unwrap(), vec!["thread-b".to_owned()]);
+
+        // Now owner explicitly confirms retry via POST /api/v4/channels/outbox/ob-unknown-a1/retry.
+        let retry_resp = super::handle(
+            &routes,
+            &Method::POST,
+            "/api/v4/channels/outbox/ob-unknown-a1/retry",
+            None,
+            &HeaderMap::new(),
+            b"",
+            Some(&principal),
+            "req-retry-a1",
+        )
+        .await
+        .expect("retry handled");
+        let (retry_status, retry_body) = read_http_response(retry_resp).await;
+        assert_eq!(retry_status, 200);
+        assert_eq!(retry_body["data"]["state"], "queued");
+
+        wait_until(&store.changed, Duration::from_secs(5), || {
+            store
+                .get_record(CHANNELS_NAMESPACE, "u1/outbox/ob-unknown-a1")
+                .is_some_and(|v| v["state"] == "sent")
+                && store
+                    .get_record(CHANNELS_NAMESPACE, "u1/outbox/ob-queued-a2")
+                    .is_some_and(|v| v["state"] == "sent")
+        })
+        .await;
+
+        supervisor.stop().await;
+        http_server.stop().await;
+    })
+    .await
+    .expect("p4 unknown reconciliation test timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qq_bridge_transparent_401_token_refresh_recovery_and_plain_formatting() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let store = MockChannelStore::new();
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let send_requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let tc = Arc::clone(&token_calls);
+        let sr = Arc::clone(&send_requests);
+
+        let (base_url, http_server) = spawn_mock_http_server_with_headers(
+            Arc::clone(&store.changed),
+            move |_method, path, hdrs, body| {
+                let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                if path.ends_with("/app/getAppAccessToken") {
+                    let n = tc.fetch_add(1, Ordering::AcqRel) + 1;
+                    return (
+                        200,
+                        json!({ "access_token": format!("qq-tok-{n}"), "expires_in": "7200" }),
+                    );
+                }
+                if path.starts_with("/v2/users/") && path.ends_with("/messages") {
+                    let auth = hdrs.get("authorization").cloned().unwrap_or_default();
+                    let mut guard = sr.lock().unwrap();
+                    guard.push((auth.clone(), parsed));
+                    if guard.len() == 1 {
+                        return (401, json!({ "message": "token expired" }));
+                    }
+                    return (200, json!({ "id": "qq-sent-after-refresh" }));
+                }
+                (404, json!({}))
+            },
+        )
+        .await;
+
+        let endpoints = QQEndpoints {
+            token_url: format!("{base_url}/app/getAppAccessToken"),
+            api_base: base_url.clone(),
+        };
+        let (_dir, routes) = setup_routes(Arc::clone(&store));
+        crate::routes::fernet::vault_set_entry(
+            &routes.config_dir(),
+            "channel.u1.qq.secret",
+            "qq-sec-ok",
+            None,
+        )
+        .ok()
+        .expect("vault set");
+        let peer_enc = tofu_channels_router::channels::model::bot_encode("qq-u1").unwrap();
+        let thread_str = format!("qq:uid:{peer_enc}");
+        let account: Map<String, Value> = serde_json::from_value(json!({
+            "channel": "qq",
+            "enabled": true,
+            "appId": "1020001",
+            "credential": { "name": "channel.u1.qq.secret", "managed": true },
+        }))
+        .unwrap();
+        let cache = qq_bridge::QQTokenCache::default();
+
+        let outcome = qq_bridge::send_outbox_text(
+            &routes,
+            1,
+            &account,
+            &cache,
+            &thread_str,
+            "uid",
+            "qq-u1",
+            "### **部署完成**\n- 进度 **100%**",
+            "ob-qq-refresh",
+            Some(&endpoints),
+        )
+        .await;
+
+        assert!(
+            matches!(
+                outcome,
+                super::inbound_delivery::SendOutcome::Sent { ref external_id, .. }
+                if external_id == "qq-sent-after-refresh"
+            ),
+            "expected Sent after 401 refresh, got {outcome:?}"
+        );
+        let reqs = send_requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, "QQBot qq-tok-1");
+        assert_eq!(reqs[1].0, "QQBot qq-tok-2");
+        let sent_content = reqs[1].1["content"].as_str().unwrap();
+        assert!(
+            !sent_content.contains("**") && !sent_content.contains("###"),
+            "QQ plain-structured output must have zero raw Markdown syntax: {sent_content}"
+        );
+
+        http_server.stop().await;
+    })
+    .await
+    .expect("qq 401 refresh test timed out");
 }

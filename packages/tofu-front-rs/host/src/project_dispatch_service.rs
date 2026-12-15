@@ -2969,60 +2969,56 @@ async fn run_proactive_digest_task(
         "silent": [],
         "error_titles": {},
     });
-    match tofu_channels_router::router::digest::dispatch("render", &digest_input) {
-        Ok(rendered) => {
-            let empty = rendered
-                .get("empty")
-                .and_then(Value::as_bool)
-                .unwrap_or(questions.is_empty() && faults.is_empty());
-            let body = rendered
-                .get("body")
-                .or_else(|| rendered.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let mut put_payload = Map::new();
-            put_payload.insert(
-                "namespace".to_owned(),
-                Value::String("router.proactive.digest.v1".to_owned()),
-            );
-            put_payload.insert("key".to_owned(), Value::String(format!("{user_id}:{date}")));
-            put_payload.insert("user_id".to_owned(), Value::from(user_id));
-            put_payload.insert(
-                "value".to_owned(),
-                json!({
-                    "date": date,
-                    "generatedAt": now_iso,
-                    "generatedAtMs": now_unix_ms,
-                    "empty": empty,
-                    "questionCount": questions.len(),
-                    "faultCount": faults.len(),
-                    "opportunityCount": active_opps,
-                    "body": body,
-                }),
-            );
-            let _ = routes
-                .command(
-                    "record.put",
-                    put_payload,
-                    Some(format!("proactive.digest:{user_id}:{now_iso}")),
-                )
-                .await;
-            let summary = if empty {
-                format!(
-                    "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities"
-                )
-            } else {
-                format!(
-                    "Proactive digest assembled ({date}): {} question(s), {} fault(s), {active_opps} opportunity(s)",
-                    questions.len(),
-                    faults.len()
-                )
-            };
-            (true, summary)
-        }
-        Err(err) => (false, format!("Proactive digest render failed: {err:?}")),
-    }
+    let rendered = tofu_channels_router::router::digest::render_digest(&digest_input);
+    let empty = rendered
+        .get("empty")
+        .and_then(Value::as_bool)
+        .unwrap_or(questions.is_empty() && faults.is_empty());
+    let body = rendered
+        .get("body")
+        .or_else(|| rendered.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut put_payload = Map::new();
+    put_payload.insert(
+        "namespace".to_owned(),
+        Value::String("router.proactive.digest.v1".to_owned()),
+    );
+    put_payload.insert("key".to_owned(), Value::String(format!("{user_id}:{date}")));
+    put_payload.insert("user_id".to_owned(), Value::from(user_id));
+    put_payload.insert(
+        "value".to_owned(),
+        json!({
+            "date": date,
+            "generatedAt": now_iso,
+            "generatedAtMs": now_unix_ms,
+            "empty": empty,
+            "questionCount": questions.len(),
+            "faultCount": faults.len(),
+            "opportunityCount": active_opps,
+            "body": body,
+        }),
+    );
+    let _ = routes
+        .command(
+            "record.put",
+            put_payload,
+            Some(format!("proactive.digest:{user_id}:{now_iso}")),
+        )
+        .await;
+    let summary = if empty {
+        format!(
+            "Proactive digest checked ({date}): 0 open questions, 0 open faults, {active_opps} opportunities"
+        )
+    } else {
+        format!(
+            "Proactive digest assembled ({date}): {} question(s), {} fault(s), {active_opps} opportunity(s)",
+            questions.len(),
+            faults.len()
+        )
+    };
+    (true, summary)
 }
 
 async fn run_proactive_quiet_release_task(
@@ -3050,79 +3046,69 @@ async fn run_proactive_quiet_release_task(
         unreleased_entries.push((key, version, val));
     }
 
-    match tofu_channels_router::router::owner_ops::dispatch_projects_misc(
-        "held.render_release",
-        &json!({
-            "owner": user_id,
-            "rows": render_rows,
-        }),
-    ) {
-        Ok(released) => {
-            let count = released.get("count").and_then(Value::as_u64).unwrap_or(0);
-            let summary = released
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or("Nothing held.")
-                .to_owned();
-            if count > 0 {
-                for (key, version, mut val) in unreleased_entries {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("released".to_owned(), Value::Bool(true));
-                        obj.insert("releasedAt".to_owned(), Value::String(now_iso.to_owned()));
-                        obj.insert("releasedAtMs".to_owned(), Value::from(now_unix_ms));
-                    }
-                    let mut put = Map::new();
-                    put.insert(
-                        "namespace".to_owned(),
-                        Value::String("router.proactive.held.v1".to_owned()),
-                    );
-                    put.insert("key".to_owned(), Value::String(key.clone()));
-                    put.insert("user_id".to_owned(), Value::from(user_id));
-                    if version > 0 {
-                        put.insert("expected_version".to_owned(), Value::from(version));
-                    }
-                    put.insert("value".to_owned(), val);
-                    let _ = routes
-                        .command(
-                            "record.put",
-                            put,
-                            Some(format!("proactive.quiet-release.mark:{key}:{now_iso}")),
-                        )
-                        .await;
-                }
-                let mut receipt = Map::new();
-                receipt.insert(
-                    "namespace".to_owned(),
-                    Value::String("router.proactive.quiet_release.v1".to_owned()),
-                );
-                receipt.insert(
-                    "key".to_owned(),
-                    Value::String(format!("{user_id}:{now_iso}")),
-                );
-                receipt.insert("user_id".to_owned(), Value::from(user_id));
-                receipt.insert(
-                    "value".to_owned(),
-                    json!({
-                        "releasedAt": now_iso,
-                        "count": count,
-                        "summary": summary,
-                        "ownerMessage": released.get("owner_message").cloned().unwrap_or(Value::Null),
-                        "routerNotice": released.get("router_notice").cloned().unwrap_or(Value::Null),
-                        "outboxKey": released.get("outbox_key").cloned().unwrap_or(Value::Null),
-                    }),
-                );
-                let _ = routes
-                    .command(
-                        "record.put",
-                        receipt,
-                        Some(format!("proactive.quiet-release:{user_id}:{now_iso}")),
-                    )
-                    .await;
+    let released = tofu_channels_router::router::owner_ops::render_held_release(user_id, &render_rows);
+    let count = released.get("count").and_then(Value::as_u64).unwrap_or(0);
+    let summary = released
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("Nothing held.")
+        .to_owned();
+    if count > 0 {
+        for (key, version, mut val) in unreleased_entries {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("released".to_owned(), Value::Bool(true));
+                obj.insert("releasedAt".to_owned(), Value::String(now_iso.to_owned()));
+                obj.insert("releasedAtMs".to_owned(), Value::from(now_unix_ms));
             }
-            (true, format!("Quiet-hours release: {summary}"))
+            let mut put = Map::new();
+            put.insert(
+                "namespace".to_owned(),
+                Value::String("router.proactive.held.v1".to_owned()),
+            );
+            put.insert("key".to_owned(), Value::String(key.clone()));
+            put.insert("user_id".to_owned(), Value::from(user_id));
+            if version > 0 {
+                put.insert("expected_version".to_owned(), Value::from(version));
+            }
+            put.insert("value".to_owned(), val);
+            let _ = routes
+                .command(
+                    "record.put",
+                    put,
+                    Some(format!("proactive.quiet-release.mark:{key}:{now_iso}")),
+                )
+                .await;
         }
-        Err(err) => (false, format!("Quiet-hours release failed: {err:?}")),
+        let mut receipt = Map::new();
+        receipt.insert(
+            "namespace".to_owned(),
+            Value::String("router.proactive.quiet_release.v1".to_owned()),
+        );
+        receipt.insert(
+            "key".to_owned(),
+            Value::String(format!("{user_id}:{now_iso}")),
+        );
+        receipt.insert("user_id".to_owned(), Value::from(user_id));
+        receipt.insert(
+            "value".to_owned(),
+            json!({
+                "releasedAt": now_iso,
+                "count": count,
+                "summary": summary,
+                "ownerMessage": released.get("owner_message").cloned().unwrap_or(Value::Null),
+                "routerNotice": released.get("router_notice").cloned().unwrap_or(Value::Null),
+                "outboxKey": released.get("outbox_key").cloned().unwrap_or(Value::Null),
+            }),
+        );
+        let _ = routes
+            .command(
+                "record.put",
+                receipt,
+                Some(format!("proactive.quiet-release:{user_id}:{now_iso}")),
+            )
+            .await;
     }
+    (true, format!("Quiet-hours release: {summary}"))
 }
 
 async fn run_provider_probe_daily_task(

@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 use tofu_channels_router::channels::contracts::channels_contract;
-use tofu_channels_router::channels::platforms;
+use tofu_channels_router::channels::{model, platforms, render};
 
 use crate::routes::{now_seconds, NativeRoutes};
 
@@ -302,34 +302,84 @@ pub async fn run_session(
         };
 
         let gw_url = format!("{}/gateway", endpoints.api_base.trim_end_matches('/'));
-        let gw_headers = vec![("Authorization".to_owned(), format!("QQBot {token}"))];
-        let gw_resp = tokio::select! {
-            biased;
-            _ = &mut stop_rx => return,
-            res = egress_http_request(
-                "GET",
-                &gw_url,
-                &gw_headers,
-                None,
-                HTTP_TIMEOUT,
-                MAX_RESPONSE_BYTES,
-                Some(&config_dir),
-            ) => res,
-        };
-        let gw_resp = match gw_resp {
-            Ok(r) => r,
-            Err(err) => {
-                set_account_status_if_matches(
-                    &routes.store,
-                    &account_key,
-                    Some(&binding),
-                    "disconnected",
-                    &format!("QQ gateway lookup failed: {}", err.detail()),
-                    false,
-                )
-                .await;
-                return;
+        let mut active_token = token;
+        let mut gw_resp = None;
+        for attempt in 0..2 {
+            let gw_headers = vec![("Authorization".to_owned(), format!("QQBot {active_token}"))];
+            let res = tokio::select! {
+                biased;
+                _ = &mut stop_rx => return,
+                res = egress_http_request(
+                    "GET",
+                    &gw_url,
+                    &gw_headers,
+                    None,
+                    HTTP_TIMEOUT,
+                    MAX_RESPONSE_BYTES,
+                    Some(&config_dir),
+                ) => res,
+            };
+            match res {
+                Ok(r) if matches!(r.status, 401 | 403) && attempt == 0 => {
+                    // Transparent single OAuth token refresh on stale cached token rejection.
+                    token_cache.forget().await;
+                    let refreshed = tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => return,
+                        t = token_cache.get_token(&app_id, &secret, Some(&config_dir), Some(&endpoints)) => t,
+                    };
+                    match refreshed {
+                        Ok(fresh) => {
+                            active_token = fresh;
+                            continue;
+                        }
+                        Err(QQProbeError::AuthFailed(detail)) => {
+                            set_account_status_if_matches(
+                                &routes.store,
+                                &account_key,
+                                Some(&binding),
+                                "needs_login",
+                                &detail,
+                                false,
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(QQProbeError::Unavailable(detail)) => {
+                            set_account_status_if_matches(
+                                &routes.store,
+                                &account_key,
+                                Some(&binding),
+                                "disconnected",
+                                &detail,
+                                false,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                Ok(r) => {
+                    gw_resp = Some(r);
+                    break;
+                }
+                Err(err) => {
+                    set_account_status_if_matches(
+                        &routes.store,
+                        &account_key,
+                        Some(&binding),
+                        "disconnected",
+                        &format!("QQ gateway lookup failed: {}", err.detail()),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
             }
+        }
+        let token = active_token;
+        let Some(gw_resp) = gw_resp else {
+            return;
         };
         if matches!(gw_resp.status, 401 | 403) {
             token_cache.forget().await;
@@ -457,6 +507,7 @@ pub async fn run_session(
         heartbeat.tick().await;
 
         let mut ready = false;
+        let mut awaiting_heartbeat_ack = false;
         let mut should_reconnect = false;
         let mut terminal_reported = false;
 
@@ -466,13 +517,6 @@ pub async fn run_session(
                 _ = &mut stop_rx => {
                     let _ = ws.close(None).await;
                     return;
-                }
-                _ = heartbeat.tick() => {
-                    let hb = json!({"op": 1, "d": seq});
-                    if ws.send(Message::Text(hb.to_string().into())).await.is_err() {
-                        should_reconnect = ready;
-                        break;
-                    }
                 }
                 incoming = ws.next() => {
                     let Some(frame_res) = incoming else {
@@ -497,6 +541,8 @@ pub async fn run_session(
                             let op = frame.get("op").and_then(Value::as_i64).unwrap_or(-1);
                             match op {
                                 0 => {
+                                    // Live dispatch proves socket liveness.
+                                    awaiting_heartbeat_ack = false;
                                     let event_name = frame.get("t").and_then(Value::as_str).unwrap_or("");
                                     let data = frame.get("d").unwrap_or(&Value::Null);
                                     if event_name == "READY" {
@@ -506,6 +552,7 @@ pub async fn run_session(
                                             .filter(|s| !s.is_empty())
                                             .map(str::to_owned);
                                         ready = true;
+                                        heartbeat.reset();
                                         set_account_status_if_matches(
                                             &routes.store,
                                             &account_key,
@@ -518,6 +565,7 @@ pub async fn run_session(
                                         routes.channel_outbox_wake().notify_one();
                                     } else if event_name == "RESUMED" {
                                         ready = true;
+                                        heartbeat.reset();
                                         set_account_status_if_matches(
                                             &routes.store,
                                             &account_key,
@@ -548,17 +596,31 @@ pub async fn run_session(
                                     break;
                                 }
                                 9 => {
-                                    // Invalid session: reset resume state.
-                                    session_id = None;
-                                    seq = None;
+                                    // Invalid session: reset resume state unless `d: true` indicates resumable.
+                                    let resumable = frame
+                                        .get("d")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if !resumable {
+                                        session_id = None;
+                                        seq = None;
+                                    }
                                     should_reconnect = ready;
                                     break;
+                                }
+                                11 => {
+                                    // Heartbeat ACK (`op: 11`).
+                                    awaiting_heartbeat_ack = false;
                                 }
                                 _ => {}
                             }
                         }
                         Message::Ping(data) => {
+                            awaiting_heartbeat_ack = false;
                             let _ = ws.send(Message::Pong(data)).await;
+                        }
+                        Message::Pong(_) => {
+                            awaiting_heartbeat_ack = false;
                         }
                         Message::Close(close_frame) => {
                             let code = close_frame.as_ref().map(|c| u16::from(c.code));
@@ -585,6 +647,20 @@ pub async fn run_session(
                             break;
                         }
                         _ => {}
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if awaiting_heartbeat_ack {
+                        // Missed `op: 11` Heartbeat ACK across a full gateway interval: zombie socket.
+                        let _ = ws.close(None).await;
+                        should_reconnect = ready;
+                        break;
+                    }
+                    let hb = json!({"op": 1, "d": seq});
+                    awaiting_heartbeat_ack = true;
+                    if ws.send(Message::Text(hb.to_string().into())).await.is_err() {
+                        should_reconnect = ready;
+                        break;
                     }
                 }
             }
@@ -673,18 +749,21 @@ pub async fn send_outbox_text(
         format!("/v2/groups/{peer}/messages")
     };
     let url = format!("{}{path}", ep.api_base.trim_end_matches('/'));
+    // Render cleanly into plain-structured format so QQ never exposes raw `**` / `###` syntax.
+    let formatted_text =
+        render::format_outbox_text_for_channel(text, "qq", model::disclosure_label());
     let mut passive = platforms::qq_passive_allowed(kind, &reply_ctx, now_seconds());
-    let mut body = json!({"content": text, "msg_type": 0});
+    let mut body = json!({"content": formatted_text, "msg_type": 0});
     if passive {
         body["msg_id"] = reply_ctx["msgId"].clone();
         body["msg_seq"] = json!(platforms::qq_msg_seq(item_id));
     }
 
     let errors = send_error_map();
-    let post_once = |payload: &Value| {
+    let post_with_token = |payload: &Value, tok: &str| {
         let url = url.clone();
         let headers = vec![
-            ("Authorization".to_owned(), format!("QQBot {token}")),
+            ("Authorization".to_owned(), format!("QQBot {tok}")),
             ("Content-Type".to_owned(), "application/json".to_owned()),
         ];
         let bytes = serde_json::to_vec(payload).unwrap_or_default();
@@ -703,7 +782,43 @@ pub async fn send_outbox_text(
         }
     };
 
-    let mut resp = match post_once(&body).await {
+    let mut active_token = token;
+    let mut resp = match post_with_token(&body, &active_token).await {
+        Ok(r) if r.status == 401 => {
+            // Transparent single OAuth token refresh on stale cached token rejection.
+            token_cache.forget().await;
+            match token_cache
+                .get_token(app_id, &secret, Some(&config_dir), Some(ep))
+                .await
+            {
+                Ok(fresh) => {
+                    active_token = fresh;
+                    match post_with_token(&body, &active_token).await {
+                        Ok(r2) => r2,
+                        Err(EgressError::ConnectFailed(detail)) => {
+                            return SendOutcome::Deferred {
+                                code: "not_connected".to_owned(),
+                                retry_after_ms: None,
+                                detail,
+                            };
+                        }
+                        Err(err) => {
+                            return SendOutcome::Unknown {
+                                detail: err.detail().to_owned(),
+                            };
+                        }
+                    }
+                }
+                Err(QQProbeError::AuthFailed(detail)) => return SendOutcome::AuthFailed { detail },
+                Err(QQProbeError::Unavailable(detail)) => {
+                    return SendOutcome::Deferred {
+                        code: "not_connected".to_owned(),
+                        retry_after_ms: None,
+                        detail,
+                    };
+                }
+            }
+        }
         Ok(r) => r,
         Err(EgressError::ConnectFailed(detail)) => {
             return SendOutcome::Deferred {
@@ -732,8 +847,8 @@ pub async fn send_outbox_text(
             obj.insert("used".to_owned(), json!(max_replies));
         }
         passive = false;
-        let active_body = json!({"content": text, "msg_type": 0});
-        resp = match post_once(&active_body).await {
+        let active_body = json!({"content": formatted_text, "msg_type": 0});
+        resp = match post_with_token(&active_body, &active_token).await {
             Ok(r) => r,
             Err(EgressError::ConnectFailed(detail)) => {
                 return SendOutcome::Deferred {

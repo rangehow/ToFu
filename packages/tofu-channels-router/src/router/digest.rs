@@ -6,6 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
+use crate::channels::render::{render_report_for_channel, RenderedMessage};
+use crate::channels::reporting::{
+    sanitize_owner_copy, CostOverview, DigestHealth, DigestItem, ReportDeduplicator, ReportEnvelope,
+};
 use crate::error::RpcError;
 use crate::router::digest_messages::{copy_str, messages_for, normalize_language};
 use crate::util::{
@@ -508,6 +512,189 @@ fn format_outbox_results(payload: &Value) -> Value {
         "prefix": prefix,
         "reason": reason,
     })
+}
+
+/// Strongly-typed entry point for legacy digest body rendering (replaces `router.digest.render`).
+pub fn render_digest(payload: &Value) -> Value {
+    render_digest_body(payload)
+}
+
+/// Build a strongly-typed [`ReportEnvelope::ProgressDigest`] from structured digest inputs.
+///
+/// Returns `None` when there is zero substantive progress, blockers, faults,
+/// or silent projects (enforcing no-spam silence when nothing changed).
+/// Sanitizes internal conversation IDs / UUIDs / raw JSON out of owner copy.
+#[allow(clippy::too_many_arguments)]
+pub fn build_progress_digest_envelope(
+    window_label: &str,
+    questions: &[Value],
+    overdue: &[Value],
+    faults: &[Value],
+    deliveries: &[Value],
+    silent_projects: &[String],
+    cost_overview: Option<CostOverview>,
+    lang: &str,
+) -> Option<ReportEnvelope> {
+    let is_en = normalize_language(Some(lang)) == "en";
+    let mut progress: Vec<DigestItem> = Vec::new();
+    for d in deliveries {
+        let title = sanitize_owner_copy(&py_str_or_empty(d.get("title")));
+        if title.is_empty() {
+            continue;
+        }
+        let proj = py_str_or_empty(d.get("project"));
+        let project = if proj.is_empty() {
+            None
+        } else {
+            Some(project_name(d.get("project")))
+        };
+        progress.push(DigestItem {
+            title,
+            detail: None,
+            project,
+        });
+    }
+
+    let mut blockers: Vec<DigestItem> = Vec::new();
+    for q in questions {
+        let qtext = sanitize_owner_copy(&py_str_or_empty(q.get("question")));
+        if qtext.is_empty() {
+            continue;
+        }
+        let blocking = q.get("blocking").and_then(Value::as_bool).unwrap_or(false);
+        let default_opt = sanitize_owner_copy(&py_str_or_empty(q.get("default")));
+        let detail = if !default_opt.is_empty() {
+            Some(if is_en {
+                format!("default: {default_opt}")
+            } else {
+                format!("默认方案：{default_opt}")
+            })
+        } else if blocking {
+            Some(if is_en {
+                "blocking".to_string()
+            } else {
+                "阻塞等待拍板".to_string()
+            })
+        } else {
+            None
+        };
+        blockers.push(DigestItem {
+            title: qtext,
+            detail,
+            project: None,
+        });
+    }
+    for item in overdue {
+        let title = sanitize_owner_copy(&py_str_or_empty(item.get("title")));
+        if title.is_empty() {
+            continue;
+        }
+        let proj_raw = py_str_or_empty(item.get("project"));
+        let project = if proj_raw.is_empty() {
+            None
+        } else {
+            Some(project_name(item.get("project")))
+        };
+        let due = stamp(item.get("dueAt"));
+        blockers.push(DigestItem {
+            title,
+            detail: Some(if is_en {
+                format!("overdue (due {due})")
+            } else {
+                format!("已超期（截止 {due}）")
+            }),
+            project,
+        });
+    }
+    for sig in faults {
+        let kind = sig
+            .pointer("/error/kind")
+            .and_then(Value::as_str)
+            .unwrap_or("fault");
+        let detail = sanitize_owner_copy(
+            sig.pointer("/error/detail")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let proj_raw = sig
+            .pointer("/subject/projectPath")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let project = if proj_raw.is_empty() {
+            None
+        } else {
+            Some(project_name(Some(&json!(proj_raw))))
+        };
+        blockers.push(DigestItem {
+            title: if detail.is_empty() {
+                kind.to_string()
+            } else {
+                format!("{kind}: {detail}")
+            },
+            detail: None,
+            project,
+        });
+    }
+
+    let silent: Vec<String> = silent_projects
+        .iter()
+        .map(|s| sanitize_owner_copy(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if progress.is_empty() && blockers.is_empty() && silent.is_empty() {
+        return None;
+    }
+
+    let health = if !faults.is_empty() {
+        DigestHealth::Degraded
+    } else if !blockers.is_empty() || !silent.is_empty() {
+        DigestHealth::Attention
+    } else {
+        DigestHealth::Healthy
+    };
+    let health_summary = if is_en {
+        format!(
+            "{} progress, {} blocker(s), {} fault(s)",
+            progress.len(),
+            questions.len() + overdue.len(),
+            faults.len()
+        )
+    } else {
+        format!(
+            "推进 {} 项 · 待办/超期 {} 项 · 异常 {} 项",
+            progress.len(),
+            questions.len() + overdue.len(),
+            faults.len()
+        )
+    };
+
+    Some(ReportEnvelope::progress_digest(
+        lang,
+        if is_en { "Global Router" } else { "总负责人" },
+        window_label,
+        health,
+        health_summary,
+        progress,
+        blockers,
+        cost_overview,
+        silent,
+    ))
+}
+
+/// Render a [`ReportEnvelope::ProgressDigest`] for `channel` ONLY when it has
+/// substantive content that differs from the previous delivered state for that
+/// topic (pure state-change deduplication, zero magic cooldown windows).
+pub fn render_digest_for_channel(
+    topic_key: &str,
+    envelope: &ReportEnvelope,
+    channel: &str,
+    dedup: &mut ReportDeduplicator,
+) -> Option<RenderedMessage> {
+    if !dedup.check_and_record(topic_key, envelope) {
+        return None;
+    }
+    Some(render_report_for_channel(envelope, channel))
 }
 
 pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {

@@ -12,15 +12,20 @@ use crate::util::{py_int_or_zero, py_str, py_str_or_empty};
 use super::lifecycle::*;
 use super::parts_and_chunks::*;
 
-pub(super) fn op_reconcile_text(payload: &Value) -> Result<Value, RpcError> {
-    let mut rec = payload
-        .get("record")
-        .and_then(Value::as_object)
+/// Strongly-typed outbox reconciliation against provider history.
+pub fn reconcile_text(
+    record: &Value,
+    owner_uid: &str,
+    now_ms: i64,
+    history: &[Value],
+) -> Result<(bool, Option<Map<String, Value>>, Vec<String>), RpcError> {
+    let mut rec = record
+        .as_object()
         .cloned()
         .ok_or_else(|| RpcError::value("record required"))?;
     let state = rec.get("state").and_then(Value::as_str).unwrap_or("");
     if !matches!(state, "sending" | "unknown") {
-        return Ok(json!({ "changed": false, "robot_echoes": [] }));
+        return Ok((false, None, Vec::new()));
     }
     let item_id = rec
         .get("id")
@@ -28,16 +33,6 @@ pub(super) fn op_reconcile_text(payload: &Value) -> Result<Value, RpcError> {
         .unwrap_or("")
         .to_string();
     let item_cid = py_str_or_empty(rec.get("clientId"));
-    let owner = payload
-        .get("owner_uid")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let now = py_int_or_zero(payload.get("now_ms"));
-    let history = payload
-        .get("history")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
 
     let mut found: Option<&Value> = None;
     for ev in history {
@@ -60,7 +55,7 @@ pub(super) fn op_reconcile_text(payload: &Value) -> Result<Value, RpcError> {
         let mut posted: HashMap<String, &Value> = HashMap::new();
         for ev in history {
             let sender = py_str_or_empty(ev.get("sender_id"));
-            if sender != owner {
+            if sender != owner_uid {
                 let txt = py_str_or_empty(ev.get("text"));
                 posted.insert(txt, ev);
             }
@@ -105,7 +100,7 @@ pub(super) fn op_reconcile_text(payload: &Value) -> Result<Value, RpcError> {
     } else {
         rec.insert("state".into(), json!("queued"));
         if py_int_or_zero(rec.get("queuedAtMs")) == 0 {
-            rec.insert("queuedAtMs".into(), json!(now));
+            rec.insert("queuedAtMs".into(), json!(now_ms));
         }
         let prev_len = rec
             .get("robotPosted")
@@ -116,11 +111,33 @@ pub(super) fn op_reconcile_text(payload: &Value) -> Result<Value, RpcError> {
             rec.insert("robotPosted".into(), json!(shown));
         }
     }
-    Ok(json!({
-        "changed": true,
-        "record": Value::Object(rec),
-        "robot_echoes": robot_echoes,
-    }))
+    Ok((true, Some(rec), robot_echoes))
+}
+
+pub(super) fn op_reconcile_text(payload: &Value) -> Result<Value, RpcError> {
+    let record = payload
+        .get("record")
+        .ok_or_else(|| RpcError::value("record required"))?;
+    let owner = payload
+        .get("owner_uid")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let now = py_int_or_zero(payload.get("now_ms"));
+    let history = payload
+        .get("history")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let (changed, rec, robot_echoes) = reconcile_text(record, owner, now, history)?;
+    if let Some(rec) = rec {
+        Ok(json!({
+            "changed": changed,
+            "record": Value::Object(rec),
+            "robot_echoes": robot_echoes,
+        }))
+    } else {
+        Ok(json!({ "changed": false, "robot_echoes": robot_echoes }))
+    }
 }
 
 pub(super) fn op_reconcile_chunks(payload: &Value) -> Result<Value, RpcError> {

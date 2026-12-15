@@ -706,6 +706,29 @@ pub fn apply_github_account_update(payload: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "account": Value::Object(value) }))
 }
 
+/// Strongly-typed GitHub thread lookback window (`(floor_ms, start_ms)`).
+pub fn thread_window(record: &Value, frontier: i64, skew: i64) -> (i64, i64) {
+    let decided =
+        py_int_or_zero(record.get("sinceMs")).max(py_int_or_zero(record.get("modeChangedAtMs")));
+    let floor = if decided != 0 {
+        (decided - skew).max(0)
+    } else {
+        0
+    };
+    let start = frontier.max(floor);
+    (floor, start)
+}
+
+/// Strongly-typed GitHub HTTP error status classification for outbox sends.
+pub fn send_error_code(status: u16) -> &'static str {
+    match status {
+        400 | 422 => "invalid_input",
+        403 => "forbidden",
+        404 | 410 => "unsupported_target",
+        _ => "unknown",
+    }
+}
+
 pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
     match op {
         "channels.github.external_id" => {
@@ -863,24 +886,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
             let record = payload.get("record").unwrap_or(&Value::Null);
             let frontier = py_int_or_zero(payload.get("frontier"));
             let skew = py_int_or_zero(payload.get("skew"));
-            let decided = py_int_or_zero(record.get("sinceMs"))
-                .max(py_int_or_zero(record.get("modeChangedAtMs")));
-            let floor = if decided != 0 {
-                (decided - skew).max(0)
-            } else {
-                0
-            };
-            let start = frontier.max(floor);
+            let (floor, start) = thread_window(record, frontier, skew);
             Ok(json!({ "floor": floor, "start": start }))
         }
         "channels.github.send_error_code" => {
             let status = py_int_or_zero(payload.get("status"));
-            let code = match status {
-                400 | 422 => "invalid_input",
-                403 => "forbidden",
-                404 | 410 => "unsupported_target",
-                _ => "unknown",
-            };
+            let code = u16::try_from(status).map(send_error_code).unwrap_or("unknown");
             Ok(json!({ "code": code }))
         }
         _ => Err(RpcError::unknown_op(op)),

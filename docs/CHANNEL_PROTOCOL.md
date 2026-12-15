@@ -17,18 +17,24 @@ once, in the core, for every app.
   capability descriptors (`x-adapters`, whose platform numbers are pointers
   into `contracts/channels_v1.schema.json`). This document explains it and
   records the decisions; the schema wins where they differ.
-- **Code:** `packages/tofu-channels-router/src/channels/`: `contract` (vocabulary, validation,
-  negotiation, descriptors), `codec` (protocol objects to and from today's
-  keys, IDs and outbox vocabulary), `adapter` (the adapter base), `host`
-  (the core's endpoint of one adapter session), `stdio` (the JSON-RPC 2.0
-  binding for adapters in another process or runtime).
-- **Executable specification:** `packages/tofu-channels-router/src/channels/` runs
-  protocol cases against every adapter (Conformance below).
-- **Status:** stage 2. The contract, SDK and conformance suite exist, and the
-  core closes the gaps the reference adapter exposed (migration step 1):
-  every `reference` and `reference-stdio` case passes. The adapters still
-  talk to the core through their legacy ports and run behind a
-  compatibility shim in the suite. Migration below moves them one by one.
+- **Code:** `packages/tofu-channels-router/src/channels/`: `contracts.rs` (vocabulary,
+  validation, negotiation, descriptors), `codec.rs` (protocol objects to and from
+  keys, IDs and outbox vocabulary), `registry.rs` (contract-driven channel registry),
+  `protocol_host.rs` (pure-Rust bidirectional JSON-RPC 2.0 `StdioAdapterHost` with
+  `#[serde(deny_unknown_fields)]` envelopes and constant-time RFC 2104 HMAC-SHA256
+  webhook signing/verification); runtime host bridge in
+  `packages/tofu-front-rs/host/src/routes/channels/protocol_bridge.rs` wired into
+  `packages/tofu-front-rs/host/src/routes/channels/supervisor.rs` (including P4 Rung 1
+  `lookup` and Rung 2 `history` reconciliation for `unknown` outbox items).
+- **Executable specification:** `packages/tofu-channels-router/tests/channels_reporting_and_protocol.rs`
+  and `packages/tofu-front-rs/host/src/routes/channels/tests.rs` exercise live
+  out-of-process stdio JSON-RPC 2.0 adapters (version negotiation, events -> durable
+  ingest -> ack, send receipts, mid-send crash fail-closed to `unknown`, and P4
+  `lookup` reconciliation).
+- **Status:** Rust host live (2026-12-15). First-class native bridges (`feishu`,
+  `wecom`, `qq`, `wechat`, `telegram`, `webhook`) and out-of-process `channel_protocol_v1`
+  stdio adapters share one canonical ingress, outbox, P4 reconciliation ladder, and
+  contract-driven registry (`GET /api/v4/channels/registry`).
 
 ## Vocabulary
 

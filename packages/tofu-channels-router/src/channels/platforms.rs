@@ -922,6 +922,10 @@ pub fn wecom_normalize(body: &Value) -> Value {
     })
 }
 
+pub fn wecom_is_auth_errcode(errcode: i64) -> bool {
+    matches!(errcode, 40001 | 40014 | 42001 | 93000)
+}
+
 pub fn wecom_classify_send_frame(frame: Option<&Value>) -> Value {
     let Some(fobj) = frame.and_then(Value::as_object) else {
         return json!({
@@ -939,6 +943,8 @@ pub fn wecom_classify_send_frame(frame: Option<&Value>) -> Value {
         .unwrap_or_default();
     let err_kind = if code.map(|c| rate_codes.contains(&c)).unwrap_or(false) {
         "rate_limited"
+    } else if code.map(wecom_is_auth_errcode).unwrap_or(false) {
+        "auth_failed"
     } else {
         "invalid_input"
     };
@@ -952,6 +958,375 @@ pub fn wecom_classify_send_frame(frame: Option<&Value>) -> Value {
         "ok": false,
         "error": { "code": err_kind, "message": msg },
     })
+}
+
+// ── Feishu / Lark normalization & error classification ─────────────────────
+
+pub fn feishu_is_token_expired_code(code: i64) -> bool {
+    let configured = channels_contract()["x-feishu"]["tokenExpiredCodes"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_i64).any(|c| c == code))
+        .unwrap_or(false);
+    configured || matches!(code, 99991663 | 99991661 | 99991668)
+}
+
+pub fn feishu_classify_api_error(status: u16, code: i64, msg: &str) -> (&'static str, String) {
+    let detail = if msg.trim().is_empty() {
+        format!("Feishu API error (HTTP {status}, code {code})")
+    } else {
+        format!("{code} {}", msg.trim())
+    };
+    if matches!(status, 401 | 403) || feishu_is_token_expired_code(code) {
+        return ("auth_failed", detail);
+    }
+    if status == 429 || matches!(code, 99991400 | 11232) {
+        return ("rate_limited", detail);
+    }
+    if matches!(status, 400 | 404 | 422) || matches!(code, 230001 | 230002 | 230006 | 230027) {
+        return ("invalid_input", detail);
+    }
+    ("unknown", detail)
+}
+
+/// Normalize a Feishu `im.message.receive_v1` webhook or WS event payload.
+pub fn feishu_normalize_event(payload: &Value) -> Value {
+    let event = payload.get("event").unwrap_or(payload);
+    let Some(msg) = event.get("message").and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let sender_obj = event.get("sender").and_then(Value::as_object);
+    let sender_type = sender_obj
+        .and_then(|s| s.get("sender_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("user");
+    if sender_type == "app" || sender_type == "bot" {
+        return Value::Null;
+    }
+    let sender_id_obj = sender_obj
+        .and_then(|s| s.get("sender_id"))
+        .and_then(Value::as_object);
+    let sender = [
+        py_str_or_empty(sender_id_obj.and_then(|i| i.get("open_id"))),
+        py_str_or_empty(sender_id_obj.and_then(|i| i.get("user_id"))),
+        py_str_or_empty(sender_id_obj.and_then(|i| i.get("union_id"))),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let message_id = py_str_or_empty(msg.get("message_id"));
+    if sender.is_empty() || message_id.is_empty() {
+        return Value::Null;
+    }
+    let chat_type = msg.get("chat_type").and_then(Value::as_str).unwrap_or("p2p");
+    let is_group = chat_type != "p2p";
+    let chat_id = py_str_or_empty(msg.get("chat_id"));
+    let peer = if is_group {
+        if chat_id.is_empty() {
+            return Value::Null;
+        }
+        chat_id.clone()
+    } else {
+        sender.clone()
+    };
+    let msg_type = msg.get("message_type").and_then(Value::as_str).unwrap_or("text");
+    let raw_content = msg.get("content").and_then(Value::as_str).unwrap_or("");
+    let parsed_content: Value = serde_json::from_str(raw_content).unwrap_or(Value::Null);
+    let text = match msg_type {
+        "text" => parsed_content
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or(raw_content)
+            .trim()
+            .to_string(),
+        "post" => {
+            let mut parts = Vec::new();
+            if let Some(title) = parsed_content
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                parts.push(title.trim().to_string());
+            }
+            if let Some(rows) = parsed_content.get("content").and_then(Value::as_array) {
+                for row in rows {
+                    let line: String = row
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|elem| elem.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    if !line.trim().is_empty() {
+                        parts.push(line.trim().to_string());
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        other => format!("[{other}]"),
+    };
+    let created_ms = msg
+        .get("create_time")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        });
+    let sent_at_s = created_ms.map(|ms| {
+        if ms > 10_000_000_000 {
+            ms.div_euclid(1000)
+        } else {
+            ms
+        }
+    });
+    let parent_id = py_str_or_empty(msg.get("parent_id"));
+    let mut mentioned_ids: Vec<String> = Vec::new();
+    let mut mentions_all = false;
+    if let Some(mentions) = msg.get("mentions").and_then(Value::as_array) {
+        for m in mentions {
+            let key = py_str_or_empty(m.get("key"));
+            if key == "@_all" {
+                mentions_all = true;
+            }
+            if let Some(id_obj) = m.get("id").and_then(Value::as_object) {
+                let mid = py_str_or_empty(id_obj.get("open_id"));
+                if !mid.is_empty() {
+                    mentioned_ids.push(mid);
+                }
+            }
+        }
+    }
+    json!({
+        "kind": if is_group { "gid" } else { "uid" },
+        "peer": peer,
+        "sender": sender,
+        "sender_name": sender,
+        "message_id": message_id,
+        "text": text,
+        "title": if !chat_id.is_empty() && is_group { chat_id.as_str() } else { "飞书" },
+        "sent_at_s": sent_at_s,
+        "mentioned_ids": mentioned_ids,
+        "mentions_all": mentions_all,
+        "quote_message_id": parent_id,
+        "reply": {
+            "receiveIdType": if is_group { "chat_id" } else { "open_id" },
+            "chatId": chat_id,
+            "messageId": message_id,
+        },
+    })
+}
+
+// ── Telegram Bot API normalization & error classification ──────────────────
+
+pub fn telegram_classify_api_error(status: u16, description: &str) -> (&'static str, String) {
+    let desc = description.trim();
+    let detail = if desc.is_empty() {
+        format!("Telegram API HTTP {status}")
+    } else {
+        format!("HTTP {status}: {desc}")
+    };
+    if status == 401 {
+        return ("auth_failed", detail);
+    }
+    if status == 429 {
+        return ("rate_limited", detail);
+    }
+    if status == 403 {
+        return ("forbidden", detail);
+    }
+    if status == 400 {
+        return ("invalid_input", detail);
+    }
+    ("unknown", detail)
+}
+
+/// Normalize one Telegram `Update` object from `getUpdates`.
+pub fn telegram_normalize_update(update: &Value) -> Value {
+    let Some(msg) = update
+        .get("message")
+        .or_else(|| update.get("edited_message"))
+        .and_then(Value::as_object)
+    else {
+        return Value::Null;
+    };
+    let from = msg.get("from").and_then(Value::as_object);
+    if from
+        .and_then(|f| f.get("is_bot"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Value::Null;
+    }
+    let sender = py_str_or_empty(from.and_then(|f| f.get("id")));
+    let chat = msg.get("chat").and_then(Value::as_object);
+    let chat_id = py_str_or_empty(chat.and_then(|c| c.get("id")));
+    let message_id = py_str_or_empty(msg.get("message_id"));
+    if sender.is_empty() || chat_id.is_empty() || message_id.is_empty() {
+        return Value::Null;
+    }
+    let chat_type = chat
+        .and_then(|c| c.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("private");
+    let is_group = chat_type != "private";
+    let text = msg
+        .get("text")
+        .or_else(|| msg.get("caption"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let sender_name = {
+        let first = py_str_or_empty(from.and_then(|f| f.get("first_name")));
+        let last = py_str_or_empty(from.and_then(|f| f.get("last_name")));
+        let uname = py_str_or_empty(from.and_then(|f| f.get("username")));
+        let full = format!("{first} {last}").trim().to_string();
+        if !full.is_empty() {
+            full
+        } else if !uname.is_empty() {
+            format!("@{uname}")
+        } else {
+            sender.clone()
+        }
+    };
+    let title = py_str_or_empty(chat.and_then(|c| c.get("title")));
+    let sent_at_s = msg.get("date").and_then(Value::as_i64);
+    let quote_id = py_str_or_empty(
+        msg.get("reply_to_message")
+            .and_then(|r| r.get("message_id")),
+    );
+    json!({
+        "kind": if is_group { "gid" } else { "uid" },
+        "peer": chat_id,
+        "sender": sender,
+        "sender_name": sender_name,
+        "message_id": message_id,
+        "text": text,
+        "title": if !title.is_empty() { title } else { sender_name.clone() },
+        "sent_at_s": sent_at_s,
+        "quote_message_id": quote_id,
+        "reply": { "chatId": chat_id, "messageId": message_id },
+    })
+}
+
+// ── Generic Webhook normalization & URL validation ─────────────────────────
+
+pub fn webhook_validate_target_url(raw: &str, allow_loopback: bool) -> Result<String, RpcError> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must be a valid https:// URL",
+        )
+    })?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    let scheme_ok = parsed.scheme() == "https" || (allow_loopback && parsed.scheme() == "http" && is_loopback);
+    if !scheme_ok || host.is_empty() {
+        return Err(RpcError::channel(
+            "invalid_update",
+            "Webhook target URL must use https://",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalize an inbound JSON payload posted to `/api/v4/channels/webhook/inbound`.
+pub fn webhook_normalize_inbound(payload: &Value) -> Value {
+    let Some(obj) = payload.as_object() else {
+        return Value::Null;
+    };
+    let sender = [
+        py_str_or_empty(obj.get("senderId")),
+        py_str_or_empty(obj.get("sender_id")),
+        py_str_or_empty(obj.get("sender")),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let peer = [
+        py_str_or_empty(obj.get("peer")),
+        py_str_or_empty(obj.get("threadId")),
+        py_str_or_empty(obj.get("chatId")),
+        sender.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let message_id = [
+        py_str_or_empty(obj.get("messageId")),
+        py_str_or_empty(obj.get("message_id")),
+        py_str_or_empty(obj.get("id")),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let text = py_str_or_empty(obj.get("text")).trim().to_string();
+    if sender.is_empty() || peer.is_empty() || message_id.is_empty() {
+        return Value::Null;
+    }
+    let kind = match obj.get("kind").and_then(Value::as_str) {
+        Some("gid" | "group") => "gid",
+        _ => "uid",
+    };
+    let sender_name = [
+        py_str_or_empty(obj.get("senderName")),
+        py_str_or_empty(obj.get("sender_name")),
+        sender.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let title = [
+        py_str_or_empty(obj.get("title")),
+        sender_name.clone(),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or_default();
+    let sent_at_s = obj
+        .get("sentAtS")
+        .or_else(|| obj.get("sent_at_s"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            obj.get("sentAtMs")
+                .or_else(|| obj.get("sent_at_ms"))
+                .and_then(Value::as_i64)
+                .map(|ms| ms.div_euclid(1000))
+        });
+    json!({
+        "kind": kind,
+        "peer": peer,
+        "sender": sender,
+        "sender_name": sender_name,
+        "message_id": message_id,
+        "text": text,
+        "title": title,
+        "sent_at_s": sent_at_s,
+        "reply": obj.get("reply").cloned().unwrap_or_else(|| json!({})),
+    })
+}
+
+/// Strongly-typed bot session binding tuple (replaces `channels.bots.session_binding`).
+pub fn bots_session_binding(account: &Value) -> Value {
+    json!([
+        account.get("appId").cloned().unwrap_or(Value::Null),
+        account.pointer("/credential/name").cloned().unwrap_or(Value::Null),
+        account.get("apiBaseUrl").cloned().unwrap_or(Value::Null),
+        account.pointer("/login/qrcode").cloned().unwrap_or(Value::Null),
+    ])
+}
+
+/// Strongly-typed case/whitespace-insensitive pairing code comparison
+/// (replaces `channels.bots.code_matches`).
+pub fn bots_code_matches(text: &str, code: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_uppercase()
+    };
+    let clean_code = norm(code);
+    !clean_code.is_empty() && norm(text) == clean_code
 }
 
 // ── Bot account update validation & transition ──────────────────────────────
@@ -1018,12 +1393,9 @@ pub fn bots_validate_update(
             }
         }
     }
-    let label = match channel {
-        "wecom" => "企业微信",
-        "qq" => "QQ",
-        "wechat" => "微信",
-        _ => channel,
-    };
+    let label = crate::channels::registry::lookup(channel)
+        .map(|spec| spec.label)
+        .unwrap_or_else(|| channel.to_string());
     if channel == "wechat"
         && (uobj.contains_key("appId") || uobj.contains_key("secret") || uobj.contains_key("pair"))
     {
@@ -1066,7 +1438,8 @@ pub fn bots_validate_update(
                 format!("Disable the {label} account before changing its app ID"),
             ));
         }
-        let cleaned = validate_text_field(raw_app, "appId", 128)?;
+        let max_len = if channel == "webhook" { 512 } else { 128 };
+        let cleaned = validate_text_field(raw_app, "appId", max_len)?;
         app_id = Some(cleaned);
     }
     let mut secret: Option<String> = None;
@@ -1137,7 +1510,13 @@ pub fn bots_apply_update(payload: &Value) -> Result<Value, RpcError> {
         })
     };
 
-    if update.contains_key("appId") {
+    if update.contains_key("appId")
+        || (app_id.as_str().is_some_and(|s| !s.is_empty())
+            && value
+                .get("appId")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty))
+    {
         value.insert("appId".into(), app_id);
     }
     if has_cred {
@@ -1295,26 +1674,12 @@ pub fn dispatch(op: &str, payload: &Value) -> Result<Value, RpcError> {
         "channels.bots.apply_update" => bots_apply_update(payload),
         "channels.bots.session_binding" => {
             let acc = payload.get("account").unwrap_or(&Value::Null);
-            Ok(json!({
-                "binding": [
-                    acc.get("appId").cloned().unwrap_or(Value::Null),
-                    acc.pointer("/credential/name").cloned().unwrap_or(Value::Null),
-                    acc.get("apiBaseUrl").cloned().unwrap_or(Value::Null),
-                    acc.pointer("/login/qrcode").cloned().unwrap_or(Value::Null),
-                ]
-            }))
+            Ok(json!({ "binding": bots_session_binding(acc) }))
         }
         "channels.bots.code_matches" => {
-            let norm = |v: Option<&Value>| -> String {
-                py_str_or_empty(v)
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>()
-                    .to_uppercase()
-            };
-            let text = norm(payload.get("text"));
-            let code = norm(payload.get("code"));
-            Ok(json!({ "matches": !code.is_empty() && text == code }))
+            let text = py_str_or_empty(payload.get("text"));
+            let code = py_str_or_empty(payload.get("code"));
+            Ok(json!({ "matches": bots_code_matches(&text, &code) }))
         }
         _ => Err(RpcError::unknown_op(op)),
     }

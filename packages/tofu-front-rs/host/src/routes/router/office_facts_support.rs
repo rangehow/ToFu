@@ -12,16 +12,8 @@ pub(super) struct OfficeFactGroup {
 }
 
 impl OfficeFactGroup {
-    pub(super) fn record(&mut self, operation: &str, payload: &Value) -> Option<String> {
-        let fact = tofu_channels_router::router::dispatch(operation, payload)
-            .ok()
-            .and_then(|wire| wire.get("fact").cloned());
-        if let Some((key, fact)) = fact.and_then(|fact| {
-            fact["key"]
-                .as_str()
-                .map(str::to_owned)
-                .map(|key| (key, fact))
-        }) {
+    pub(super) fn insert_fact(&mut self, fact: Value) -> Option<String> {
+        if let Some(key) = fact["key"].as_str().map(str::to_owned) {
             self.facts.insert(key.clone(), fact);
             Some(key)
         } else {

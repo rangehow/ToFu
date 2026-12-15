@@ -280,22 +280,18 @@ impl Baseline {
                 }
             }
         }
-        let result = tofu_channels_router::router::dispatch(
-            "office_facts.commit_diff",
-            &json!({
-                "facts": current,
-                "groups_index": {
-                    (BUSY): old.busy.facts.keys().collect::<Vec<_>>(),
-                    (REPORTS): old.reports.facts.keys().collect::<Vec<_>>(),
-                    (DECISIONS): old.decisions.facts.keys().collect::<Vec<_>>(),
-                    (DOCUMENTS): old.documents.facts.keys().collect::<Vec<_>>(),
-                    (BOARDS): old.boards.facts.keys().collect::<Vec<_>>(),
-                    (ALARMS): old.alarms.facts.keys().collect::<Vec<_>>(),
-                },
-                "groups": groups,
-            }),
-        )
-        .expect("Office facts use the shared projection");
+        let result = tofu_channels_router::router::office_facts::commit_diff(&json!({
+            "facts": current,
+            "groups_index": {
+                (BUSY): old.busy.facts.keys().collect::<Vec<_>>(),
+                (REPORTS): old.reports.facts.keys().collect::<Vec<_>>(),
+                (DECISIONS): old.decisions.facts.keys().collect::<Vec<_>>(),
+                (DOCUMENTS): old.documents.facts.keys().collect::<Vec<_>>(),
+                (BOARDS): old.boards.facts.keys().collect::<Vec<_>>(),
+                (ALARMS): old.alarms.facts.keys().collect::<Vec<_>>(),
+            },
+            "groups": groups,
+        }));
         if !busy_available {
             std::mem::swap(&mut next.busy.facts, &mut self.projection.busy.facts);
         }

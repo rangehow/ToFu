@@ -410,6 +410,8 @@ pub struct NativeRoutes {
     wechat_bridge_wake: Arc<tokio::sync::Notify>,
     channel_outbox_wake: Arc<tokio::sync::Notify>,
     qq_endpoints_override: Option<channels::qq_bridge::QQEndpoints>,
+    feishu_endpoints_override: Option<channels::feishu_bridge::FeishuEndpoints>,
+    telegram_endpoints_override: Option<channels::telegram_bridge::TelegramEndpoints>,
     paper_build_instance: String,
     active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
@@ -490,6 +492,8 @@ impl NativeRoutes {
             wechat_bridge_wake: Arc::new(tokio::sync::Notify::new()),
             channel_outbox_wake: Arc::new(tokio::sync::Notify::new()),
             qq_endpoints_override: None,
+            feishu_endpoints_override: None,
+            telegram_endpoints_override: None,
             paper_build_instance: paper_build_instance(),
             active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
@@ -893,6 +897,40 @@ impl NativeRoutes {
 
     pub(crate) fn qq_endpoints_override(&self) -> Option<channels::qq_bridge::QQEndpoints> {
         self.qq_endpoints_override.clone()
+    }
+
+    /// Override Feishu endpoints (used by deterministic loopback tests).
+    pub fn with_feishu_endpoints(
+        mut self: Arc<Self>,
+        endpoints: channels::feishu_bridge::FeishuEndpoints,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Feishu endpoints attach before NativeRoutes is shared")
+            .feishu_endpoints_override = Some(endpoints);
+        self
+    }
+
+    pub(crate) fn feishu_endpoints_override(
+        &self,
+    ) -> Option<channels::feishu_bridge::FeishuEndpoints> {
+        self.feishu_endpoints_override.clone()
+    }
+
+    /// Override Telegram endpoints (used by deterministic loopback tests).
+    pub fn with_telegram_endpoints(
+        mut self: Arc<Self>,
+        endpoints: channels::telegram_bridge::TelegramEndpoints,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("Telegram endpoints attach before NativeRoutes is shared")
+            .telegram_endpoints_override = Some(endpoints);
+        self
+    }
+
+    pub(crate) fn telegram_endpoints_override(
+        &self,
+    ) -> Option<channels::telegram_bridge::TelegramEndpoints> {
+        self.telegram_endpoints_override.clone()
     }
 
     /// Wake hint fired when a durable paper-build task settles. The

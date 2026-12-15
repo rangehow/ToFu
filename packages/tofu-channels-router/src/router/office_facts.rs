@@ -19,7 +19,7 @@ const DOCUMENT_FIELDS: &[&str] = &[
     "turnId",
 ];
 
-fn report_fact(lead: &Value, pointer: &Value) -> Value {
+pub fn report_fact(lead: &Value, pointer: &Value) -> Value {
     let cid = lead
         .get("conversationId")
         .and_then(Value::as_str)
@@ -38,7 +38,7 @@ fn report_fact(lead: &Value, pointer: &Value) -> Value {
     })
 }
 
-fn message_fact(lead: &Value, message: &Value) -> Value {
+pub fn message_fact(lead: &Value, message: &Value) -> Value {
     let mid = message.get("id").and_then(Value::as_str).unwrap_or("");
     json!({
         "fact": "report",
@@ -51,7 +51,7 @@ fn message_fact(lead: &Value, message: &Value) -> Value {
     })
 }
 
-fn result_fact(result: &Value) -> Value {
+pub fn result_fact(result: &Value) -> Value {
     let mut map = result.as_object().cloned().unwrap_or_default();
     let aid = map
         .get("assignmentId")
@@ -68,7 +68,7 @@ fn result_fact(result: &Value) -> Value {
     Value::Object(map)
 }
 
-fn document_fact(result: &Value) -> Value {
+pub fn document_fact(result: &Value) -> Value {
     let src = result.as_object();
     let aid = src
         .and_then(|m| m.get("assignmentId"))
@@ -92,7 +92,7 @@ fn document_fact(result: &Value) -> Value {
     Value::Object(map)
 }
 
-fn question_fact(lead: &Value, question: &Value) -> Value {
+pub fn question_fact(lead: &Value, question: &Value) -> Value {
     let mut map = question.as_object().cloned().unwrap_or_default();
     let cid = lead
         .get("conversationId")
@@ -111,7 +111,7 @@ fn question_fact(lead: &Value, question: &Value) -> Value {
     Value::Object(map)
 }
 
-fn board_fact(lead: &Value, revision: &Value) -> Value {
+pub fn board_fact(lead: &Value, revision: &Value) -> Value {
     let path = lead
         .get("projectPath")
         .and_then(Value::as_str)
@@ -294,7 +294,7 @@ fn compute_busy_step(payload: &Value) -> Value {
     })
 }
 
-fn build_busy_facts(payload: &Value) -> Value {
+pub fn build_busy_facts(payload: &Value) -> Value {
     let running = payload.get("running").and_then(Value::as_object);
     let placements = payload.get("placements").and_then(Value::as_object);
     let previous = payload
@@ -652,7 +652,7 @@ fn apply_reviews(payload: &Value) -> Value {
     json!({ "results": Value::Object(results), "documents": Value::Object(documents) })
 }
 
-fn commit_diff(payload: &Value) -> Value {
+pub fn commit_diff(payload: &Value) -> Value {
     let mut state_facts = payload
         .get("facts")
         .and_then(Value::as_object)
@@ -723,6 +723,34 @@ fn commit_diff(payload: &Value) -> Value {
     })
 }
 
+/// Strongly-typed alarm fact projection (replaces `office_facts.build_alarm_facts`).
+pub fn build_alarm_facts(alarms: &[Value], fallback: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    for a in alarms {
+        let cid = a
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        if cid.is_empty() {
+            continue;
+        }
+        let sid = a.get("signalId").and_then(Value::as_str).unwrap_or("");
+        let key = format!("alarm:{sid}");
+        out.insert(
+            key.clone(),
+            json!({
+                "fact": "alarm",
+                "key": key,
+                "conversationId": cid,
+                "source": "watchdog_signal",
+                "signalId": sid,
+            }),
+        );
+    }
+    out
+}
+
 pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
     match sub_op {
         // Single-source human todo projection: only live `PendingOwner`
@@ -772,30 +800,7 @@ pub fn dispatch(sub_op: &str, payload: &Value) -> Result<Value, RpcError> {
                 .get("fallback")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let mut out = Map::new();
-            for a in alarms {
-                let cid = a
-                    .get("conversationId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(fallback);
-                if cid.is_empty() {
-                    continue;
-                }
-                let sid = a.get("signalId").and_then(Value::as_str).unwrap_or("");
-                let key = format!("alarm:{sid}");
-                out.insert(
-                    key.clone(),
-                    json!({
-                        "fact": "alarm",
-                        "key": key,
-                        "conversationId": cid,
-                        "source": "watchdog_signal",
-                        "signalId": sid,
-                    }),
-                );
-            }
-            Ok(json!({ "facts": Value::Object(out) }))
+            Ok(json!({ "facts": Value::Object(build_alarm_facts(alarms, fallback)) }))
         }
         "plan_leads" => Ok(plan_leads(payload)),
         "build_lead_groups" => Ok(build_lead_groups(payload)),

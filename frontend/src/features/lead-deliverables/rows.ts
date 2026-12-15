@@ -22,6 +22,8 @@ export interface DeliverableRowOptions {
   now(): number;
   /** Name the project in the meta line (items of another project than the lead's). */
   showProject?: boolean;
+  /** Optional custom handler for one-click `network/public_page` publishing. */
+  onPublicShare?(item: LeadDeliverable): void;
 }
 
 const GLYPHS: Readonly<Record<DeliverableVisual, string>> = {
@@ -84,6 +86,29 @@ export function deliverableRow(item: LeadDeliverable, options: DeliverableRowOpt
   button.append(icon, text);
   button.addEventListener('click', () => open(item));
   li.append(button);
+  if (item.artifactId || item.kind === 'report' || item.kind === 'completion') {
+    const share = document.createElement('button');
+    share.type = 'button';
+    share.className = 'lead-deliverable__share';
+    share.setAttribute('aria-label', t('publicShare.btnTitle'));
+    share.title = t('publicShare.btnTitle');
+    share.innerHTML = iconHtml('globe');
+    share.addEventListener('click', event => {
+      event.stopPropagation();
+      if (options.onPublicShare) {
+        options.onPublicShare(item);
+        return;
+      }
+      const copy = deliverableCopy(item);
+      const kind = visual === 'deck' ? 'slides' : visual === 'video' ? 'video' : item.kind === 'report' || item.kind === 'completion' ? 'report' : 'document';
+      void import('../deliverable-public-share').then(mod => mod.publishDeliverablePublicPage(
+        item.artifactId
+          ? { artifact_id: item.artifactId, title: copy.title, kind }
+          : { title: copy.title, content: copy.summary || copy.title, format: 'markdown', kind, summary: copy.summary },
+      ));
+    });
+    li.append(share);
+  }
   if (item.source) {
     const source = document.createElement('button');
     source.type = 'button';

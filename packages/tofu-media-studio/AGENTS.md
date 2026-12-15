@@ -21,8 +21,8 @@ Entry points: `src/generation/` (unified multimodal adapters & crash-consistent 
   browser renderer, the task loop or a generic provider transport.
 - A generated deck/video names its source brief, recipe, assets and build
   receipt. A missing asset is a typed refusal, not a silent placeholder.
-- The hardened LaTeX/PDF build is `tofu-paper-build`; slide motion export lives
-  in this crate's slides owner.
+- The hardened LaTeX/PDF build lives in `packages/tofu-paper/`; slide motion
+  export lives in this crate's slides owner.
 - Media model prices/capabilities come from the model-routing catalog; do not
   duplicate them here.
 - No new arbitrary duration/size cap; use the media contract or a

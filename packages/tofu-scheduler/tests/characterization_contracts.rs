@@ -124,7 +124,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
 
     // resolve_actor covers dispatch failures, project worker, coordinator, router, watchdog, and owner
     let err = resolve_actor(&json!({"is_dispatch": true, "dispatch_valid": false})).unwrap_err();
-    assert_eq!(err.code.as_deref(), Some("scheduler_grant_unavailable"));
+    assert_eq!(err.code(), Some("scheduler_grant_unavailable"));
 
     let err = resolve_actor(&json!({
         "is_dispatch": true,
@@ -132,7 +132,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
         "dispatch_mode": "subagent"
     }))
     .unwrap_err();
-    assert_eq!(err.code.as_deref(), Some("scheduler_role_unsupported"));
+    assert_eq!(err.code(), Some("scheduler_role_unsupported"));
 
     let worker_actor = resolve_actor(&json!({
         "is_dispatch": true,
@@ -163,7 +163,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
         "is_watchdog": true
     }))
     .unwrap_err();
-    assert_eq!(err.code.as_deref(), Some("scheduler_role_unsupported"));
+    assert_eq!(err.code(), Some("scheduler_role_unsupported"));
 
     let coord_actor = resolve_actor(&json!({
         "is_dispatch": true,
@@ -208,8 +208,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
     assert_eq!(
         project_grant(&owner_summary, "test", None)
             .unwrap_err()
-            .code
-            .as_deref(),
+            .code(),
         Some("scheduler_role_unsupported")
     );
 
@@ -260,8 +259,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
     assert_eq!(
         require_control("coordinator", Some("/repo/app"), None, &owner_row, None)
             .unwrap_err()
-            .code
-            .as_deref(),
+            .code(),
         Some("scheduler_owner_scope")
     );
     let service_row = json!({"id": "svc-1", "task_type": "router_watchdog_review"});
@@ -269,8 +267,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
     assert_eq!(
         require_control("router", None, None, &service_row, None)
             .unwrap_err()
-            .code
-            .as_deref(),
+            .code(),
         Some("scheduler_service_scope")
     );
     let broken_wake = json!({"id": "wk-1", "task_type": "project_wake", "command": "{not json"});
@@ -279,8 +276,7 @@ fn authority_actor_resolution_grant_lifecycle_and_refusals() {
     assert_eq!(
         require_control("router", None, None, &broken_wake, None)
             .unwrap_err()
-            .code
-            .as_deref(),
+            .code(),
         Some("scheduler_grant_invalid")
     );
 

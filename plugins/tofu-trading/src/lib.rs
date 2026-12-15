@@ -4,6 +4,7 @@ pub mod fees;
 pub mod ledger;
 pub mod market;
 pub mod metrics;
+pub mod reconcile;
 pub mod replay;
 pub mod risk;
 pub mod scenario;

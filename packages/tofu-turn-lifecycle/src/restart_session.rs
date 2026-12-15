@@ -510,14 +510,14 @@ pub fn validate_window_cursor(arguments: &Value) -> Result<(String, Option<i64>)
     let lane = match lane_val {
         None => "main".to_owned(),
         Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 128 => s.clone(),
-        _ => return Err(RpcError::value("lane_id must be a Turn laneId")),
+        _ => return Err(crate::error::value("lane_id must be a Turn laneId")),
     };
     let before = match arguments.get("before_ordinal") {
         None | Some(Value::Null) => None,
         Some(v) => match strict_i64(v) {
             Some(n) if n >= 0 => Some(n),
             _ => {
-                return Err(RpcError::value(
+                return Err(crate::error::value(
                     "before_ordinal must be a window.next_before_ordinal value",
                 ));
             }
@@ -578,7 +578,7 @@ pub fn held_resume_option(
             .map(crate::projection::value_to_py_str)
             .unwrap_or_else(|| "None".to_owned());
         let cause_s = cause.filter(|s| !s.is_empty()).unwrap_or("no cause");
-        return Err(RpcError::value(format!(
+        return Err(crate::error::value(format!(
             "resume continues a Worker a lead held; this Turn is {status_s} ({cause_s}). Use the operation its settlement.resumeOptions offers instead"
         )));
     }
@@ -597,7 +597,7 @@ pub fn held_resume_option(
             }
         }
     }
-    Err(RpcError::value(
+    Err(crate::error::value(
         "This held Turn offers no continue or checkpoint_resume; follow_up gives it a new instruction instead",
     ))
 }
@@ -609,7 +609,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !ok {
-            return Err(RpcError::value(format!("{name} is required")));
+            return Err(crate::error::value(format!("{name} is required")));
         }
     }
     let model_val = arguments.get("model");
@@ -619,7 +619,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
             Value::String(s.trim().to_owned())
         }
         _ => {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "model must be a model id of 1–256 characters, or null to clear the session override",
             ));
         }
@@ -629,7 +629,7 @@ pub fn validate_session_model_request(arguments: &Value) -> Result<Value, RpcErr
         .and_then(Value::as_str)
         .unwrap_or("");
     if reason.chars().count() > 2048 {
-        return Err(RpcError::value("reason exceeds 2048 characters"));
+        return Err(crate::error::value("reason exceeds 2048 characters"));
     }
     Ok(json!({
         "conversation_id": arguments["conversation_id"],
@@ -982,11 +982,11 @@ mod tests {
         );
         assert_eq!(
             validate_window_cursor(&json!({"lane_id": ""})),
-            Err(RpcError::value("lane_id must be a Turn laneId"))
+            Err(crate::error::value("lane_id must be a Turn laneId"))
         );
         assert_eq!(
             validate_window_cursor(&json!({"before_ordinal": -1})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "before_ordinal must be a window.next_before_ordinal value"
             ))
         );
@@ -1035,7 +1035,7 @@ mod tests {
             Ok(("continue".to_owned(), json!("cont-1")))
         );
         let wrong_cause = held_resume_option(&held_turn, "other_hold").unwrap_err();
-        assert_eq!(wrong_cause.kind, "value_error");
+        assert_eq!(wrong_cause.error_type, "value_error");
         assert!(wrong_cause.message.contains("lead_hold"));
 
         let model_ok = validate_session_model_request(&json!({
@@ -1056,7 +1056,7 @@ mod tests {
         assert!(model_clear["model"].is_null());
         assert_eq!(
             validate_session_model_request(&json!({"conversation_id": "c1", "reason": "r", "idempotency_key": "k", "model": "   "})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "model must be a model id of 1–256 characters, or null to clear the session override"
             ))
         );
@@ -1064,7 +1064,7 @@ mod tests {
             validate_session_model_request(
                 &json!({"conversation_id": " ", "reason": "r", "idempotency_key": "k"})
             ),
-            Err(RpcError::value("conversation_id is required"))
+            Err(crate::error::value("conversation_id is required"))
         );
 
         // worker_phase all branches + own_workers_filter + delegation_key.

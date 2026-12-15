@@ -27,7 +27,9 @@ fn re_due_line() -> &'static Regex {
 /// Parse an ISO 8601 date-time string to epoch milliseconds (naive -> server local time).
 pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
     let Some(raw) = value.as_str() else {
-        return Err(RpcError::value("due must be an ISO 8601 date-time string"));
+        return Err(crate::error::value(
+            "due must be an ISO 8601 date-time string",
+        ));
     };
     let trimmed = raw.trim();
     let normalized = trimmed.replace(['Z', 'z'], "+00:00");
@@ -73,7 +75,7 @@ pub fn due_ms(value: &Value) -> Result<i64, RpcError> {
             }
         }
     }
-    Err(RpcError::value(format!(
+    Err(crate::error::value(format!(
         "due {} is not a date-time",
         py_repr_str(raw)
     )))
@@ -114,7 +116,7 @@ pub fn check_commitments(
     let req_tasks = request
         .get("tasks")
         .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::value("request.tasks must be an array"))?;
+        .ok_or_else(|| crate::error::value("request.tasks must be an array"))?;
     let mut seen: HashSet<&str> = HashSet::new();
     for task in req_tasks {
         let Some(due_val) = task.get("due").filter(|v| is_truthy(v)) else {
@@ -124,7 +126,7 @@ pub fn check_commitments(
         let title = task.get("title").and_then(Value::as_str).unwrap_or("");
         let status = task.get("status").and_then(Value::as_str).unwrap_or("");
         if is_open_status(status) && !seen.insert(title) {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "two open commitments share the title {}; a title identifies a commitment",
                 py_repr_str(title)
             )));
@@ -139,7 +141,7 @@ pub fn check_commitments(
         });
         if !unchanged && moment <= now_ms {
             let due_str = due_val.as_str().unwrap_or("");
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "the due time of {} must be in the future ({due_str} already passed)",
                 py_repr_str(title)
             )));
@@ -162,14 +164,14 @@ pub fn check_commitments(
                 continue;
             }
             let Some(task) = by_title.get(title).copied() else {
-                return Err(RpcError::value(format!(
+                return Err(crate::error::value(format!(
                     "the open commitment {} must not disappear from the board: mark it completed when done, cancelled when dropped, or set a new due",
                     py_repr_str(title)
                 )));
             };
             let status = task.get("status").and_then(Value::as_str).unwrap_or("");
             if !task.get("due").is_some_and(is_truthy) && is_open_status(status) {
-                return Err(RpcError::value(format!(
+                return Err(crate::error::value(format!(
                     "the write removes its due time from the open commitment {}: set a new due, or cancel it and tell the owner why",
                     py_repr_str(title)
                 )));
@@ -207,7 +209,7 @@ pub fn merge_commitments(
     let req_tasks = request
         .get("tasks")
         .and_then(Value::as_array)
-        .ok_or_else(|| RpcError::value("request.tasks must be an array"))?;
+        .ok_or_else(|| crate::error::value("request.tasks must be an array"))?;
     let mut merged = Vec::new();
     for task in req_tasks {
         let Some(due_val) = task.get("due").filter(|v| is_truthy(v)) else {
@@ -482,11 +484,13 @@ mod tests {
 
         assert_eq!(
             due_ms(&json!(12345)),
-            Err(RpcError::value("due must be an ISO 8601 date-time string"))
+            Err(crate::error::value(
+                "due must be an ISO 8601 date-time string"
+            ))
         );
         assert_eq!(
             due_ms(&json!("not-a-date")),
-            Err(RpcError::value("due 'not-a-date' is not a date-time"))
+            Err(crate::error::value("due 'not-a-date' is not a date-time"))
         );
     }
 
@@ -499,7 +503,7 @@ mod tests {
         // Missing tasks array is refused.
         assert_eq!(
             check_commitments(&json!({}), &json!({}), now_s),
-            Err(RpcError::value("request.tasks must be an array"))
+            Err(crate::error::value("request.tasks must be an array"))
         );
 
         // Duplicate open commitment titles are refused.
@@ -512,7 +516,7 @@ mod tests {
             now_s,
         )
         .unwrap_err();
-        assert_eq!(dup_err.kind, "value_error");
+        assert_eq!(dup_err.error_type, "value_error");
         assert!(dup_err
             .message
             .contains("two open commitments share the title 'Ship'"));
@@ -524,7 +528,7 @@ mod tests {
             now_s,
         )
         .unwrap_err();
-        assert_eq!(past_err.kind, "value_error");
+        assert_eq!(past_err.error_type, "value_error");
         assert!(past_err.message.contains("must be in the future"));
 
         // Unchanged existing open commitment with an already-passed due is tolerated.
@@ -540,7 +544,7 @@ mod tests {
 
         // Dropping an open commitment silently from the board is refused.
         let missing_err = check_commitments(&prev, &json!({"tasks": []}), now_s).unwrap_err();
-        assert_eq!(missing_err.kind, "value_error");
+        assert_eq!(missing_err.error_type, "value_error");
         assert!(missing_err
             .message
             .contains("must not disappear from the board"));
@@ -552,7 +556,7 @@ mod tests {
             now_s,
         )
         .unwrap_err();
-        assert_eq!(stripped_err.kind, "value_error");
+        assert_eq!(stripped_err.error_type, "value_error");
         assert!(stripped_err.message.contains("removes its due time"));
 
         // Closing the commitment (completed or cancelled) without due is allowed.

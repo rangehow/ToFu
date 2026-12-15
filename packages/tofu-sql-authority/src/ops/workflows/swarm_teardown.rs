@@ -54,9 +54,7 @@ pub(super) fn disposition_priority(disposition: &str) -> Option<i64> {
 }
 
 /// `packages/tofu-front-rs/host/src/routes/conversations.rs`.
-pub(super) fn normalize_project_path(project_path: &str) -> &str {
-    project_path.trim_end_matches(['/', '\\'])
-}
+pub(super) use tofu_bytes_util::normalize_project_path_str as normalize_project_path;
 
 /// Parse `packages/tofu-front-rs/host/src/auth.rs` into `Ok(Some(i64))` if positive and
 /// fits i64, `Ok(None)` if positive integer string/u64 exceeds i64::MAX, or

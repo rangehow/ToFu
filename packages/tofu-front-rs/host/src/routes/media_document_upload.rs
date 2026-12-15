@@ -17,7 +17,7 @@ use super::{
 };
 use crate::BoxBody;
 
-pub(super) enum UploadError {
+pub(crate) enum UploadError {
     Invalid,
     Unsupported,
     Source(std::io::Error),
@@ -32,7 +32,7 @@ impl From<std::io::Error> for UploadError {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum UploadTarget {
+pub(crate) enum UploadTarget {
     Draft,
     Library,
 }
@@ -126,7 +126,7 @@ pub(super) fn valid_document_name(name: &str) -> bool {
 }
 
 /// Store one item, reusing an existing source and index with the same digest.
-pub(super) async fn store_document(
+pub(crate) async fn store_document(
     routes: &NativeRoutes,
     owner: i64,
     name: String,

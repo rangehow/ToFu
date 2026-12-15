@@ -255,6 +255,17 @@ export interface CloudDriveWriteResult {
   ok: boolean;
 }
 
+export interface CloudDriveImportKnowledgeResult {
+  item_id: string;
+  name: string;
+  path: string;
+  imported_count: number;
+  duplicate_count: number;
+  error_count: number;
+  indexed: Array<{ id?: string; name?: string; duplicate?: boolean }>;
+  errors: Array<{ name: string; error: string }>;
+}
+
 export interface ProbeAllResult {
   probed: number;
   online: number;

@@ -21,7 +21,8 @@ import type {
   MobileLinkPayload, MobileLinkResult, RemoteAccessConfigPayload, RemoteAccessStartPayload, RemoteAccessStatus,
 } from './remote_access';
 import {
-  isValidHubSnapshot, type CloudDriveListResult, type CloudDriveReadResult, type CloudDriveWriteResult,
+  isValidHubSnapshot, type CloudDriveImportKnowledgeResult, type CloudDriveListResult,
+  type CloudDriveReadResult, type CloudDriveWriteResult,
   type CustomResourceCreatePayload, type CustomResourcePatchPayload, type HubDiscoveryCandidate,
   type HubProbeSnapshot, type HubResourceItem, type HubSnapshot, type ProbeAllResult,
   type ResourceCharter, type ResourceCharterPatchPayload,
@@ -66,6 +67,10 @@ export interface DevicesClient {
     id: string,
     payload: { action: 'write' | 'mkdir'; path: string; content?: string },
   ): Promise<CloudDriveWriteResult>;
+  importHubItemToKnowledge?(
+    id: string,
+    payload: { path?: string; file_id?: string; mode?: 'auto' | 'file' | 'folder'; name?: string },
+  ): Promise<CloudDriveImportKnowledgeResult>;
   getResourceCharter?(path?: string, signal?: AbortSignal): Promise<{ charter: ResourceCharter; inherited_from_global: boolean }>;
   saveResourceCharter?(payload: ResourceCharterPatchPayload): Promise<{ charter: ResourceCharter; inherited_from_global: boolean }>;
   resetSupplyHealth?(supplyId?: string): Promise<{ cleared: number; remaining: number }>;
@@ -199,6 +204,11 @@ export function createDevicesClient(request: Request = transportRequest): Device
     ),
     writeHubItemFile: (id, payload) => send<CloudDriveWriteResult>(
       `/api/v4/resources/hub/items/${path(id)}/files/write`,
+      'POST',
+      payload,
+    ),
+    importHubItemToKnowledge: (id, payload) => send<CloudDriveImportKnowledgeResult>(
+      `/api/v4/resources/hub/items/${path(id)}/files/import-knowledge`,
       'POST',
       payload,
     ),

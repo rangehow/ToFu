@@ -67,7 +67,45 @@ export function openCloudDriveBrowser(ports: DriveBrowserPorts): () => void {
   let files: CloudDriveEntry[] = [];
   let loading = false;
   let busy = false;
+  let importingKnowledge = false;
   let error = '';
+
+  const formatDriveUri = (filePath: string): string => {
+    const clean = filePath.trim().replace(/^\/+/, '');
+    return clean ? `@drive://${customId}/${clean}` : `@drive://${customId}/`;
+  };
+
+  async function runKnowledgeImport(payload: {
+    path?: string;
+    file_id?: string;
+    mode?: 'auto' | 'file' | 'folder';
+    name?: string;
+  }): Promise<void> {
+    if (!client.importHubItemToKnowledge || importingKnowledge) return;
+    importingKnowledge = true;
+    error = '';
+    render();
+    try {
+      const res = await client.importHubItemToKnowledge(customId, payload);
+      if (controller.signal.aborted) return;
+      const total = res.imported_count + res.duplicate_count + res.error_count;
+      if (total === 0) {
+        toast(t('devicesPage.hub.browser.importedKnowledgeEmpty'), { variant: 'info' });
+      } else {
+        toast(t('devicesPage.hub.browser.importedKnowledgeToast', {
+          imported: String(res.imported_count),
+          duplicates: String(res.duplicate_count),
+          errors: String(res.error_count),
+        }), { variant: res.error_count > 0 && res.imported_count === 0 ? 'warning' : 'success' });
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      error = err instanceof Error ? err.message : String(err);
+    } finally {
+      importingKnowledge = false;
+      if (!controller.signal.aborted) render();
+    }
+  }
   let preview: CloudDriveReadResult | null = null;
   let composerMode: 'none' | 'mkdir' | 'write' = 'none';
   let newFolderName = '';
@@ -183,6 +221,21 @@ export function openCloudDriveBrowser(ports: DriveBrowserPorts): () => void {
         onClick: () => { void loadFiles(); },
       }),
     );
+    if (client.importHubItemToKnowledge) {
+      const syncBtn = createButton({
+        label: importingKnowledge
+          ? t('devicesPage.hub.browser.syncingKnowledge')
+          : t('devicesPage.hub.browser.syncKnowledgeBtn'),
+        variant: 'secondary',
+        size: 'sm',
+        disabled: loading || importingKnowledge,
+        onClick: () => {
+          void runKnowledgeImport({ path: currentPath, mode: 'folder' });
+        },
+      });
+      syncBtn.dataset.driveAction = 'sync-knowledge';
+      toolbar.append(syncBtn);
+    }
     if (writable && client.writeHubItemFile) {
       toolbar.append(
         createButton({
@@ -389,17 +442,36 @@ export function openCloudDriveBrowser(ports: DriveBrowserPorts): () => void {
               },
             }));
           }
+          if (client.importHubItemToKnowledge) {
+            const kbBtn = createButton({
+              label: t('devicesPage.hub.browser.importFileKnowledgeBtn'),
+              variant: 'secondary',
+              size: 'sm',
+              disabled: busy || importingKnowledge,
+              onClick: () => {
+                void runKnowledgeImport({
+                  path: entry.path,
+                  file_id: entry.id,
+                  mode: 'file',
+                  name: entry.name,
+                });
+              },
+            });
+            kbBtn.dataset.driveAction = 'import-file-knowledge';
+            rowBtns.append(kbBtn);
+          }
           rowBtns.append(createButton({
             label: t('devicesPage.hub.browser.useFileInChat'),
             variant: 'ghost',
             size: 'sm',
             onClick: () => {
               dialog.close();
-              ports.onUseInChat(t('devicesPage.hub.browser.fileChatPrompt', {
+              const uri = formatDriveUri(entry.path || joinChildPath(entry.name));
+              ports.onUseInChat(`${uri} — ${t('devicesPage.hub.browser.fileChatPrompt', {
                 name: item.name,
                 id: customId,
                 path: entry.path,
-              }));
+              })}`);
             },
           }));
         }

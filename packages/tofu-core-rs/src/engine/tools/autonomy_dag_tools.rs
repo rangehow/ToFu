@@ -303,7 +303,8 @@ pub(super) fn tool_emit_scoped_directive(cc: &CoordinationContext<'_>, args: &Va
         Ok(v) => v,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }
@@ -447,7 +448,8 @@ pub(super) fn tool_revoke_scoped_directive(cc: &CoordinationContext<'_>, args: &
         Ok(v) => v,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }
@@ -605,7 +607,7 @@ pub(super) fn tool_evaluate_decision_proposal(
             Ok(v) => v,
             Err(err) => {
                 return ToolRun::Finished {
-                    output: json!({"ok": false, "error": err.code, "detail": err.message})
+                    output: json!({"ok": false, "error": err.code(), "detail": err.message})
                         .to_string(),
                     is_error: true,
                 };
@@ -746,7 +748,8 @@ pub(super) fn tool_resolve_decision_proposal(
         Ok(v) => v,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }
@@ -859,7 +862,8 @@ pub(super) fn tool_rework_decision_memo(cc: &CoordinationContext<'_>, args: &Val
         Ok(v) => v,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }

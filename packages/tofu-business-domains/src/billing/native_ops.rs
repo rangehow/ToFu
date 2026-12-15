@@ -731,13 +731,22 @@ pub fn request_invoice_decode_op(payload: &Value) -> RpcResult<Value> {
         .unwrap_or("");
     let owner = payload.get("owner").and_then(as_strict_i64);
     let held = payload.get("held").and_then(as_strict_i64);
-    let inv_obj = invoice.as_object().unwrap();
-    let quotes = inv_obj["quotes"].as_array().unwrap();
-    if inv_obj["request_id"].as_str() != Some(request_id)
-        || inv_obj["owner_user_id"].as_i64() != owner
-        || inv_obj["wallet_user_id"].as_str() != Some(wallet)
-        || inv_obj["reserved_micro"].as_i64() != held
-        || inv_obj["prepared_attempt_count"].as_u64().unwrap_or(0) < (quotes.len() as u64)
+    let inv_obj = invoice
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("Request invoice ownership or shape differs"))?;
+    let quotes = inv_obj
+        .get("quotes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("Request invoice ownership or shape differs"))?;
+    if inv_obj.get("request_id").and_then(Value::as_str) != Some(request_id)
+        || inv_obj.get("owner_user_id").and_then(Value::as_i64) != owner
+        || inv_obj.get("wallet_user_id").and_then(Value::as_str) != Some(wallet)
+        || inv_obj.get("reserved_micro").and_then(Value::as_i64) != held
+        || inv_obj
+            .get("prepared_attempt_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            < (quotes.len() as u64)
     {
         return Err(RpcError::value_error(
             "Request invoice ownership or shape differs",
@@ -745,13 +754,16 @@ pub fn request_invoice_decode_op(payload: &Value) -> RpcResult<Value> {
     }
     let mut total: i128 = 0;
     for quote in quotes {
-        let qobj = quote.as_object().unwrap();
-        if !observed_usage_totals(&qobj["usage"], true).1 {
+        let qobj = quote
+            .as_object()
+            .ok_or_else(|| RpcError::value_error("Request invoice quote must be an object"))?;
+        let usage = qobj.get("usage").unwrap_or(&Value::Null);
+        if !observed_usage_totals(usage, true).1 {
             return Err(RpcError::value_error(
                 "Request invoice lacks complete physical-attempt evidence",
             ));
         }
-        total += qobj["cost_micro"].as_i64().unwrap_or(0) as i128;
+        total += qobj.get("cost_micro").and_then(Value::as_i64).unwrap_or(0) as i128;
     }
     let declared = inv_obj["cost_micro"].as_i64().unwrap_or(-1) as i128;
     if total != declared || total > (i64::MAX as i128) {
@@ -993,8 +1005,16 @@ fn compute_native_task_cost(
         }
         previous = round_no;
 
-        let price = row_obj["nativePrice"].as_object().unwrap();
-        let amounts = &row_obj["cost"];
+        let Some(price) = row_obj.get("nativePrice").and_then(Value::as_object) else {
+            return Err(RpcError::value_error(
+                "native wallet round evidence invalid",
+            ));
+        };
+        let Some(amounts) = row_obj.get("cost") else {
+            return Err(RpcError::value_error(
+                "native wallet round evidence invalid",
+            ));
+        };
         let Some(prompt) = price
             .get("prompt_tokens")
             .and_then(as_strict_i64)
@@ -1092,8 +1112,8 @@ fn compute_native_task_cost(
         }
         billable_rounds += 1;
         for &k in CREDIT_KEYS {
-            let v = totals.get_mut(k).unwrap();
-            *v += cvals[k] as i128;
+            let v = totals.entry(k).or_insert(0);
+            *v += cvals.get(k).copied().unwrap_or(0) as i128;
             if *v > (i64::MAX as i128) {
                 return Err(RpcError::value_error(
                     "native wallet total exceeds storage integer range",
@@ -1268,8 +1288,12 @@ pub fn build_child_grant_op(payload: &Value) -> RpcResult<Value> {
                 "native child fee producer or original payer differs",
             ));
         }
-        let round_no = robj["round"].as_i64().unwrap();
-        let tid_s = tid.unwrap();
+        let round_no = robj.get("round").and_then(Value::as_i64).ok_or_else(|| {
+            RpcError::value_error("native child fee producer or original payer differs")
+        })?;
+        let tid_s = tid.ok_or_else(|| {
+            RpcError::value_error("native child fee producer or original payer differs")
+        })?;
         let rdig = fee_row_digest_hex(row)?;
         let transferred = transferred_child_row(row, parent_id)?;
         let pdig = fee_row_digest_hex(&transferred)?;
@@ -1563,10 +1587,12 @@ fn validate_quote(quote: &Value) -> RpcResult<(u64, u64)> {
                 return Err(RpcError::value_error("native amount projection invalid"));
             }
         }
-        if am["totalInputTokens"].as_u64() != Some(prompt_tokens) {
+        if am.get("totalInputTokens").and_then(Value::as_u64) != Some(prompt_tokens) {
             return Err(RpcError::value_error("native amount projection invalid"));
         }
-        am["outputTokens"].as_u64().unwrap()
+        am.get("outputTokens")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| RpcError::value_error("native amount projection invalid"))?
     };
     Ok((prompt_tokens, out_tokens))
 }
@@ -1621,27 +1647,40 @@ fn decode_actor_evidence(
     let schema = registered_actor_fees_schema();
     validate_schema(schema, schema, evidence)
         .map_err(|_| RpcError::value_error("Native actor fee evidence is invalid"))?;
-    let ev = evidence.as_object().unwrap();
+    let ev = evidence
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("Native actor fee evidence is invalid"))?;
     let Some(expected_owner) = owner_user_id else {
         return Err(RpcError::value_error("Native actor fee ownership differs"));
     };
-    if ev["owner_user_id"].as_i64() != Some(expected_owner)
-        || ev["root_task_id"].as_str() != Some(root_task_id)
-        || ev["actor_task_id"].as_str() != Some(actor_task_id)
+    if ev.get("owner_user_id").and_then(Value::as_i64) != Some(expected_owner)
+        || ev.get("root_task_id").and_then(Value::as_str) != Some(root_task_id)
+        || ev.get("actor_task_id").and_then(Value::as_str) != Some(actor_task_id)
         || root_task_id == actor_task_id
-        || !is_strict_int(&ev["tokens"])
+        || !ev.get("tokens").is_some_and(is_strict_int)
     {
         return Err(RpcError::value_error("Native actor fee ownership differs"));
     }
     let mut tokens: u128 = 0;
     let mut current_seen = false;
-    let rounds = ev["rounds"].as_array().unwrap();
+    let rounds = ev
+        .get("rounds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("Native actor fee evidence is invalid"))?;
     for (idx, row_val) in rounds.iter().enumerate() {
         let ordinal = (idx as u64) + 1;
-        let row = row_val.as_object().unwrap();
-        let producer = row["producer_task_id"].as_str().unwrap();
-        let payer = row["payer_task_id"].as_str().unwrap();
-        if row["round"].as_u64() != Some(ordinal)
+        let row = row_val
+            .as_object()
+            .ok_or_else(|| RpcError::value_error("Native actor fee evidence is invalid"))?;
+        let producer = row
+            .get("producer_task_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Native actor fee origins differ"))?;
+        let payer = row
+            .get("payer_task_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Native actor fee origins differ"))?;
+        if row.get("round").and_then(Value::as_u64) != Some(ordinal)
             || producer == root_task_id
             || payer == producer
             || payer == actor_task_id
@@ -1658,12 +1697,18 @@ fn decode_actor_evidence(
                 "Historical actor fees must retain their preceding original payer",
             ));
         }
-        let quote = &row["quote"];
+        let quote = row
+            .get("quote")
+            .ok_or_else(|| RpcError::value_error("Native actor fee evidence is invalid"))?;
         let (pt, ot) = validate_quote(quote)?;
-        let public_cost = if quote["amounts"].is_null() {
+        let public_cost = if quote.get("amounts").is_none_or(Value::is_null) {
             Value::Null
         } else {
-            let mut m = quote["amounts"].as_object().unwrap().clone();
+            let mut m = quote
+                .get("amounts")
+                .and_then(Value::as_object)
+                .ok_or_else(|| RpcError::value_error("native amount projection invalid"))?
+                .clone();
             m.insert(
                 "pricingSource".to_owned(),
                 Value::String("native_resolved_price".to_owned()),
@@ -1686,11 +1731,17 @@ fn decode_actor_evidence(
             &Value::Array(vec![public_row]),
             &Value::Array(Vec::new()),
             &[],
-            row["logical_model"].as_str().unwrap_or(""),
+            row.get("logical_model")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
         )?;
         tokens += (pt as u128) + (ot as u128);
     }
-    if tokens != (ev["tokens"].as_u64().unwrap() as u128) {
+    let declared_tokens = ev
+        .get("tokens")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RpcError::value_error("Native actor fee ownership differs"))?;
+    if tokens != (declared_tokens as u128) {
         return Err(RpcError::value_error(
             "Native actor quotes do not cover the witnessed consumption",
         ));
@@ -1750,36 +1801,48 @@ pub fn actor_from_checkpoint_op(payload: &Value) -> RpcResult<Value> {
             "Native actor checkpoint fee evidence is invalid",
         ));
     }
-    let projection = projection_val.as_object().unwrap();
-    let account = account_val.as_object().unwrap();
+    let projection = projection_val
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("Native actor checkpoint fee evidence is invalid"))?;
+    let account = account_val
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("Native actor checkpoint fee evidence is invalid"))?;
     let Some(expected_owner) = owner_user_id else {
         return Err(RpcError::value_error(
             "Native actor checkpoint fee binding differs",
         ));
     };
-    let proj_rounds = projection["rounds"].as_array().unwrap();
+    let proj_rounds = projection
+        .get("rounds")
+        .and_then(Value::as_array)
+        .ok_or_else(|| RpcError::value_error("Native actor checkpoint fee evidence is invalid"))?;
     let next_round = state.get("next_round").and_then(as_strict_u64);
     let usage_arr = state.get("usage").and_then(Value::as_array);
     let bad = state.get("owner_user_id").and_then(as_strict_i64) != Some(expected_owner)
         || state.get("task_id").and_then(Value::as_str) != Some(actor_task_id)
-        || projection["owner_user_id"].as_i64() != Some(expected_owner)
-        || projection["task_id"].as_str() != Some(actor_task_id)
-        || projection["tenant_id"].as_str() != Some(tenant_id)
-        || !projection["wallet_user_id"]
-            .as_str()
+        || projection.get("owner_user_id").and_then(Value::as_i64) != Some(expected_owner)
+        || projection.get("task_id").and_then(Value::as_str) != Some(actor_task_id)
+        || projection.get("tenant_id").and_then(Value::as_str) != Some(tenant_id)
+        || !projection
+            .get("wallet_user_id")
+            .and_then(Value::as_str)
             .unwrap_or("")
             .is_empty()
-        || projection["reserved_micro"].as_u64().unwrap_or(1) != 0
+        || projection
+            .get("reserved_micro")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            != 0
         || projection
             .get("child_rounds")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
         || projection.contains_key("wallet_settlement")
         || account.contains_key("root_tokens")
-        || account["owner_user_id"].as_i64() != Some(expected_owner)
-        || account["root_task_id"].as_str() != Some(root_task_id)
+        || account.get("owner_user_id").and_then(Value::as_i64) != Some(expected_owner)
+        || account.get("root_task_id").and_then(Value::as_str) != Some(root_task_id)
         || account.get("actor_task_id").and_then(Value::as_str) != Some(actor_task_id)
-        || account["complete"] != Value::Bool(true)
+        || account.get("complete") != Some(&Value::Bool(true))
         || next_round != Some(proj_rounds.len() as u64)
         || usage_arr.is_none_or(|u| u.len() != proj_rounds.len());
     if bad {
@@ -1787,10 +1850,16 @@ pub fn actor_from_checkpoint_op(payload: &Value) -> RpcResult<Value> {
             "Native actor checkpoint fee binding differs",
         ));
     }
-    let usage_arr = usage_arr.unwrap();
+    let Some(usage_arr) = usage_arr else {
+        return Err(RpcError::value_error(
+            "Native actor checkpoint fee binding differs",
+        ));
+    };
     let mut rounds: Vec<Value> = Vec::with_capacity(proj_rounds.len());
     for (saved_val, usage_val) in proj_rounds.iter().zip(usage_arr.iter()) {
-        let saved = saved_val.as_object().unwrap();
+        let saved = saved_val.as_object().ok_or_else(|| {
+            RpcError::value_error("Native actor checkpoint fee evidence is invalid")
+        })?;
         if saved.contains_key("public_round") || !saved.contains_key("billable_task_id") {
             return Err(RpcError::value_error(
                 "Native actor checkpoint lacks original fee origins",
@@ -1850,37 +1919,47 @@ fn decode_settlement_capsule(
             "native billing settlement capsule invalid",
         ));
     }
-    let cap = capsule.as_object().unwrap();
+    let cap = capsule
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("native billing settlement capsule invalid"))?;
     let Some(expected_owner) = owner_user_id.filter(|&v| v >= 1) else {
         return Err(RpcError::value_error(
             "native billing settlement ownership differs",
         ));
     };
-    if cap["task_id"].as_str() != Some(task_id)
-        || cap["owner_user_id"].as_i64() != Some(expected_owner)
-        || cap["wallet_user_id"].as_str() != wallet_user_id
+    if cap.get("task_id").and_then(Value::as_str) != Some(task_id)
+        || cap.get("owner_user_id").and_then(Value::as_i64) != Some(expected_owner)
+        || cap.get("wallet_user_id").and_then(Value::as_str) != wallet_user_id
     {
         return Err(RpcError::value_error(
             "native billing settlement ownership differs",
         ));
     }
-    let values = cap["componentsMicro"].as_object().unwrap();
-    if !is_strict_int(&cap["owner_user_id"])
-        || !is_strict_int(&cap["reserved_micro"])
-        || !is_strict_int(&cap["roundCount"])
+    let values = cap
+        .get("componentsMicro")
+        .and_then(Value::as_object)
+        .ok_or_else(|| RpcError::value_error("native billing settlement capsule invalid"))?;
+    if !cap.get("owner_user_id").is_some_and(is_strict_int)
+        || !cap.get("reserved_micro").is_some_and(is_strict_int)
+        || !cap.get("roundCount").is_some_and(is_strict_int)
         || values.values().any(|v| !is_strict_int(v))
     {
         return Err(RpcError::value_error(
             "native billing settlement requires exact integers",
         ));
     }
-    let inp = values["input"].as_i64().unwrap();
-    let out = values["output"].as_i64().unwrap();
-    let cr = values["cache_read"].as_i64().unwrap();
-    let cw = values["cache_write"].as_i64().unwrap();
-    let base = values["baseMicro"].as_i64().unwrap();
-    let margin = values["marginMicro"].as_i64().unwrap();
-    let total = values["totalMicro"].as_i64().unwrap();
+    let req_i64 = |k: &str| -> RpcResult<i64> {
+        values.get(k).and_then(Value::as_i64).ok_or_else(|| {
+            RpcError::value_error("native billing settlement requires exact integers")
+        })
+    };
+    let inp = req_i64("input")?;
+    let out = req_i64("output")?;
+    let cr = req_i64("cache_read")?;
+    let cw = req_i64("cache_write")?;
+    let base = req_i64("baseMicro")?;
+    let margin = req_i64("marginMicro")?;
+    let total = req_i64("totalMicro")?;
     if (base as i128) != (inp as i128) + (out as i128) + (cr as i128) + (cw as i128)
         || (total as i128) != (base as i128) + (margin as i128)
     {
@@ -2029,11 +2108,13 @@ pub fn settlement_validate_restore_op(payload: &Value) -> RpcResult<Value> {
             .sum();
         expected_components.insert(comp_key.to_owned(), json!(sum));
     }
-    let cap_obj = capsule.as_object().unwrap();
-    if cap_obj["roundCount"].as_u64() != Some(fresh.len() as u64)
+    let cap_obj = capsule
+        .as_object()
+        .ok_or_else(|| RpcError::value_error("native billing settlement capsule invalid"))?;
+    if cap_obj.get("roundCount").and_then(Value::as_u64) != Some(fresh.len() as u64)
         || cost["micro"].as_i64() != expected_components["totalMicro"].as_i64()
         || !json_schema_equal(
-            &cap_obj["componentsMicro"],
+            cap_obj.get("componentsMicro").unwrap_or(&Value::Null),
             &Value::Object(expected_components),
         )
     {
@@ -2055,7 +2136,9 @@ pub fn settlement_validate_restore_op(payload: &Value) -> RpcResult<Value> {
     let mut total_tokens: i64 = 0;
     let mut root_tokens: i64 = 0;
     for row in &original {
-        let m = row.as_object().unwrap();
+        let m = row
+            .as_object()
+            .ok_or_else(|| RpcError::value_error("native invoice source round evidence missing"))?;
         let prompt = m["nativePrice"]["prompt_tokens"].as_i64().unwrap_or(0);
         let out_t = m
             .get("cost")
@@ -2182,16 +2265,35 @@ pub fn aggregate_project_op(payload: &Value) -> RpcResult<Value> {
             ));
         };
         let fees = decode_actor_evidence(ev, Some(expected_owner), ev_root, ev_actor)?;
-        let actor_id = fees["actor_task_id"].as_str().unwrap().to_owned();
+        let actor_id = fees
+            .get("actor_task_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::value_error("Native actor fee evidence is invalid"))?
+            .to_owned();
         if actors.contains_key(&actor_id) {
             return Err(RpcError::value_error(
                 "Aggregate actor fee evidence repeats an actor",
             ));
         }
-        for row in fees["rounds"].as_array().unwrap() {
-            let producer = row["producer_task_id"].as_str().unwrap().to_owned();
-            let payer = row["payer_task_id"].as_str().unwrap().to_owned();
-            let rno = row["round"].as_u64().unwrap();
+        let fee_rounds = fees
+            .get("rounds")
+            .and_then(Value::as_array)
+            .ok_or_else(|| RpcError::value_error("Native actor fee evidence is invalid"))?;
+        for row in fee_rounds {
+            let producer = row
+                .get("producer_task_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::value_error("Native actor fee origins differ"))?
+                .to_owned();
+            let payer = row
+                .get("payer_task_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::value_error("Native actor fee origins differ"))?
+                .to_owned();
+            let rno = row
+                .get("round")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| RpcError::value_error("Native actor fee origins differ"))?;
             if let Some(prev_payer) = producers.get(&producer) {
                 if prev_payer != &payer {
                     return Err(RpcError::value_error(

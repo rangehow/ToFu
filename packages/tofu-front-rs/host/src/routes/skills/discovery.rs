@@ -570,16 +570,7 @@ pub(super) fn list_skill_files(package_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-pub(super) fn py_truthy(val: &Value) -> bool {
-    match val {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-    }
-}
+pub(super) use tofu_contracts::py_compat::py_truthy;
 
 fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let parent = path

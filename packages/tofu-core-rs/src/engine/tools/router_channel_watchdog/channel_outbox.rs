@@ -63,7 +63,7 @@ pub(in crate::engine::tools) fn tool_channel_outbox(
             Ok(k) => Some(k.as_str_repr()),
             Err(err) => {
                 return ToolRun::Finished {
-                    output: json!({"error": err.code, "detail": err.message}).to_string(),
+                    output: json!({"error": err.code(), "detail": err.message}).to_string(),
                     is_error: true,
                 };
             }
@@ -257,8 +257,9 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
                     Ok(k) => k,
                     Err(err) => {
                         return ToolRun::Finished {
-                            output: json!({"ok": false, "error": err.code, "detail": err.message})
-                                .to_string(),
+                            output:
+                                json!({"ok": false, "error": err.code(), "detail": err.message})
+                                    .to_string(),
                             is_error: true,
                         };
                     }
@@ -309,8 +310,9 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
                     Ok(None) => item.clone(),
                     Err(err) => {
                         return ToolRun::Finished {
-                            output: json!({"ok": false, "error": err.code, "detail": err.message})
-                                .to_string(),
+                            output:
+                                json!({"ok": false, "error": err.code(), "detail": err.message})
+                                    .to_string(),
                             is_error: true,
                         };
                     }
@@ -397,7 +399,7 @@ pub(in crate::engine::tools) fn tool_channel_outbox_approve(
                 Ok(v) => v,
                 Err(err) => {
                     return ToolRun::Finished {
-                        output: json!({"ok": false, "error": err.code, "detail": err.message})
+                        output: json!({"ok": false, "error": err.code(), "detail": err.message})
                             .to_string(),
                         is_error: true,
                     };

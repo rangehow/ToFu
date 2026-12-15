@@ -88,26 +88,19 @@ pub(crate) async fn persist_and_register_vlm_task(
             "Invalid VLM task owner or identifier",
         )
     })?;
-    let write_path = text_path.clone();
-    let tmp_name = format!(".{task_id}.tmp");
-    crate::spawn_blocking(move || -> std::io::Result<()> {
-        let parent = write_path.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid VLM task path")
-        })?;
-        std::fs::create_dir_all(parent)?;
-        let tmp_path = parent.join(tmp_name);
-        if let Err(err) = std::fs::write(&tmp_path, text.as_bytes()) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, &write_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|err| std::io::Error::other(format!("vlm persist task panicked: {err}")))??;
+    let parent = text_path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid VLM task path")
+    })?;
+    tokio::fs::create_dir_all(parent).await?;
+    let tmp_path = parent.join(format!(".{task_id}.tmp"));
+    if let Err(err) = tokio::fs::write(&tmp_path, text.as_bytes()).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
+    if let Err(err) = tokio::fs::rename(&tmp_path, &text_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err);
+    }
 
     let task = VlmParseTask {
         task_id: task_id.clone(),
@@ -137,10 +130,7 @@ async fn read_vlm_task_text(task: &VlmParseTask) -> std::io::Result<String> {
             "VLM task artifact path outside owner scope",
         ));
     }
-    let path = task.text_path.clone();
-    crate::spawn_blocking(move || std::fs::read_to_string(&path))
-        .await
-        .map_err(|err| std::io::Error::other(format!("vlm read task panicked: {err}")))?
+    tokio::fs::read_to_string(&task.text_path).await
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -318,11 +308,7 @@ pub(crate) async fn handle(
                     }
                 };
                 return if let Some(task) = removed {
-                    let remove_path = task.text_path;
-                    let _ = crate::spawn_blocking(move || {
-                        let _ = std::fs::remove_file(&remove_path);
-                    })
-                    .await;
+                    let _ = tokio::fs::remove_file(&task.text_path).await;
                     Some(v4_json_response(
                         method,
                         StatusCode::OK,

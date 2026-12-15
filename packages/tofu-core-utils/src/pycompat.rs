@@ -40,24 +40,7 @@ pub fn py_eq(left: &Value, right: &Value) -> bool {
 }
 
 /// Python `bool(value)` truthiness on JSON values.
-pub fn py_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else {
-                n.as_f64().is_some_and(|f| f != 0.0)
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+pub use tofu_contracts::py_compat::py_truthy;
 
 /// Python `str.isspace()` for one Unicode scalar.
 pub fn py_isspace(c: char) -> bool {
@@ -77,68 +60,8 @@ pub fn chars_prefix(s: &str, limit: usize) -> String {
 /// Exact Python `float.__repr__`-style formatting for JSON floats.
 pub use tofu_bytes_util::python_float_repr as py_float_repr;
 
-/// Python `str(value)` for JSON values.
-pub fn py_str(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else {
-                py_float_repr(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(py_repr).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Value::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", py_str_repr(k), py_repr(v)))
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-    }
-}
-
-/// Python `repr(s)` for a string (single-quoted unless containing `'` without `"`).
-pub fn py_str_repr(s: &str) -> String {
-    let use_double = s.contains('\'') && !s.contains('"');
-    let quote = if use_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
-
-pub fn py_repr(value: &Value) -> String {
-    match value {
-        Value::String(s) => py_str_repr(s),
-        _ => py_str(value),
-    }
-}
+/// Python `str(value)`, `repr(s)`, and `repr(value)` for JSON values.
+pub use tofu_contracts::py_compat::{py_repr, py_str, py_str_repr};
 
 /// JSON string escaping matching Python `json.dumps(..., ensure_ascii=...)`.
 fn write_json_string(out: &mut String, s: &str, ensure_ascii: bool) {

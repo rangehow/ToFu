@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(canonical_json(&v).unwrap(), r#"{"a":{"c":3,"d":2},"b":1}"#);
         let huge = json!({"x": "a".repeat(MAX_CANONICAL_BYTES + 1)});
         let err = canonical_json(&huge).unwrap_err();
-        assert_eq!(err.code.as_deref(), Some("record_too_large"));
+        assert_eq!(err.code(), Some("record_too_large"));
     }
 
     #[test]

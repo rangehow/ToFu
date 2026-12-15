@@ -27,10 +27,11 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const APK_MIME: &str = "application/vnd.android.package-archive";
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
@@ -194,12 +195,7 @@ fn apk_path(routes: &NativeRoutes) -> PathBuf {
         .join("app-release.apk")
 }
 
-fn parse_android_gradle_version(project_root: &Path) -> Option<String> {
-    let gradle = project_root
-        .join("android")
-        .join("app")
-        .join("build.gradle.kts");
-    let raw = std::fs::read_to_string(gradle).ok()?;
+fn parse_android_gradle_version_text(raw: &str) -> Option<String> {
     for line in raw.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("versionName") else {
@@ -222,10 +218,44 @@ fn parse_android_gradle_version(project_root: &Path) -> Option<String> {
     None
 }
 
+type GradleVersionStamp = Option<(SystemTime, u64)>;
+type GradleVersionCache = Mutex<HashMap<PathBuf, (GradleVersionStamp, Option<String>)>>;
+
+fn gradle_version_cache() -> &'static GradleVersionCache {
+    static CACHE: OnceLock<GradleVersionCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn parse_android_gradle_version_async(project_root: &Path) -> Option<String> {
+    let gradle = project_root
+        .join("android")
+        .join("app")
+        .join("build.gradle.kts");
+    let stamp = tokio::fs::metadata(&gradle)
+        .await
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    if let Ok(guard) = gradle_version_cache().lock() {
+        if let Some((cached_stamp, cached_ver)) = guard.get(&gradle) {
+            if *cached_stamp == stamp {
+                return cached_ver.clone();
+            }
+        }
+    }
+    let parsed = tokio::fs::read_to_string(&gradle)
+        .await
+        .ok()
+        .and_then(|raw| parse_android_gradle_version_text(&raw));
+    if let Ok(mut guard) = gradle_version_cache().lock() {
+        guard.insert(gradle, (stamp, parsed.clone()));
+    }
+    parsed
+}
+
 /// Discover optional client-download fields exposed on `GET /api/health`
 /// (`mobile_client_url`, `mobile_client_version`, `ios_client_url`) using the
 /// same APK source as `/api/v4/mobile/android*`.
-pub(crate) fn mobile_client_health_fields(
+pub(crate) async fn mobile_client_health_fields_async(
     routes: &NativeRoutes,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let env_non_empty = |name: &str| {
@@ -234,16 +264,23 @@ pub(crate) fn mobile_client_health_fields(
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    let mobile_client_url = env_non_empty("TOFU_MOBILE_CLIENT_URL").or_else(|| {
-        apk_path(routes)
-            .is_file()
-            .then(|| "/api/v4/mobile/android".to_owned())
-    });
-    let mobile_client_version = env_non_empty("TOFU_MOBILE_CLIENT_VERSION").or_else(|| {
-        mobile_client_url
-            .as_ref()
-            .and_then(|_| parse_android_gradle_version(&routes.project_root()))
-    });
+    let mobile_client_url = match env_non_empty("TOFU_MOBILE_CLIENT_URL") {
+        Some(url) => Some(url),
+        None => tokio::fs::metadata(apk_path(routes))
+            .await
+            .is_ok_and(|m| m.is_file())
+            .then(|| "/api/v4/mobile/android".to_owned()),
+    };
+    let mobile_client_version = match env_non_empty("TOFU_MOBILE_CLIENT_VERSION") {
+        Some(ver) => Some(ver),
+        None => {
+            if mobile_client_url.is_some() {
+                parse_android_gradle_version_async(&routes.project_root()).await
+            } else {
+                None
+            }
+        }
+    };
     let ios_client_url = env_non_empty("TOFU_IOS_CLIENT_URL");
     (mobile_client_url, mobile_client_version, ios_client_url)
 }
@@ -310,14 +347,10 @@ pub(crate) fn report_store_dir(routes: &NativeRoutes) -> PathBuf {
     if let Ok(explicit) = std::env::var("TOFU_CLIENT_REPORTS_DIR") {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            let _ = std::fs::create_dir_all(&p);
-            return p;
+            return PathBuf::from(trimmed);
         }
     }
-    let p = routes.data_dir().join("client_reports");
-    let _ = std::fs::create_dir_all(&p);
-    p
+    routes.data_dir().join("client_reports")
 }
 
 fn report_lock() -> &'static Mutex<()> {
@@ -449,7 +482,7 @@ pub(crate) async fn handle(
     match route {
         MobileRoute::AndroidApk => {
             let file = apk_path(routes);
-            if !file.is_file() {
+            if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
                 return Some(v4_not_found(
                     method,
                     "No local APK build found. Configure private release signing and run ./gradlew assembleRelease in android/ (or set TOFU_ANDROID_APK_PATH).",
@@ -511,22 +544,24 @@ pub(crate) async fn handle(
             };
             let file = apk_path(routes);
             let mut payload = Map::new();
-            let available = file.is_file();
+            let apk_meta = tokio::fs::metadata(&file)
+                .await
+                .ok()
+                .filter(|m| m.is_file());
+            let available = apk_meta.is_some();
             payload.insert("available".to_owned(), Value::Bool(available));
             payload.insert("url".to_owned(), Value::String(url));
             payload.insert("tokenEmbedded".to_owned(), Value::Bool(token_embedded));
             payload.insert("qr".to_owned(), Value::String(qr));
-            if available {
-                if let Ok(meta) = std::fs::metadata(&file) {
-                    payload.insert("sizeBytes".to_owned(), Value::from(meta.len()));
-                    let mod_ms = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    payload.insert("modifiedMs".to_owned(), Value::from(mod_ms));
-                }
+            if let Some(meta) = apk_meta {
+                payload.insert("sizeBytes".to_owned(), Value::from(meta.len()));
+                let mod_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                payload.insert("modifiedMs".to_owned(), Value::from(mod_ms));
             }
             if token_embedded {
                 Some(v4_json_response_with_headers(
@@ -594,7 +629,7 @@ pub(crate) async fn handle(
         }
         MobileRoute::AndroidPage => {
             let file = apk_path(routes);
-            let status = if let Ok(meta) = std::fs::metadata(&file) {
+            let status = if let Ok(meta) = tokio::fs::metadata(&file).await {
                 if meta.is_file() {
                     let unix_secs = meta
                         .modified()

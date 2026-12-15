@@ -861,8 +861,13 @@ async fn handle_response_artifact(
 /// fallback or a graph that renders nothing fails readiness, and digest drift
 /// from the deployed bundle is named there as `degraded` without stopping a
 /// process that serves a real published graph.
-fn application_readiness(routes: &NativeRoutes) -> (bool, Value) {
-    let root = crate::routes::pages::resolve_checkout_root(routes);
+fn application_readiness_for_root(project_root: std::path::PathBuf) -> (bool, Value) {
+    let root = if project_root.join("index.html").is_file() || project_root.join("static").is_dir()
+    {
+        project_root
+    } else {
+        std::env::current_dir().unwrap_or(project_root)
+    };
     let shell = crate::routes::pages::application_shell_health(&root);
     let frontend = crate::frontend_bundle::health(&root);
     // The lifecycle asks whether the graph this release published renders the
@@ -916,11 +921,21 @@ pub(crate) async fn handle(
             // Which frontend this process is serving: measured, not assumed, so
             // a shell rendering from the renderer's fallback graph names itself
             // here instead of passing as the released bundle.
-            let frontend = crate::frontend_bundle::health(
-                &crate::routes::pages::resolve_checkout_root(routes),
+            let project_root = routes.project_root();
+            let (frontend_res, (mobile_client_url, mobile_client_version, ios_client_url)) = tokio::join!(
+                crate::spawn_blocking(move || {
+                    let root = if project_root.join("index.html").is_file()
+                        || project_root.join("static").is_dir()
+                    {
+                        project_root
+                    } else {
+                        std::env::current_dir().unwrap_or(project_root)
+                    };
+                    crate::frontend_bundle::health(&root)
+                }),
+                crate::routes::mobile::mobile_client_health_fields_async(routes),
             );
-            let (mobile_client_url, mobile_client_version, ios_client_url) =
-                crate::routes::mobile::mobile_client_health_fields(routes);
+            let frontend = frontend_res.unwrap_or_else(|_| json!({ "ready": false }));
             let mut health = Map::from_iter([
                 ("ok".to_owned(), Value::Bool(true)),
                 ("ts".to_owned(), Value::from(now_millis())),
@@ -968,7 +983,11 @@ pub(crate) async fn handle(
             ));
         }
         (&Method::GET | &Method::HEAD, "/api/ready" | "/health/ready" | "/health/startup") => {
-            let (ready, checks) = application_readiness(routes);
+            let project_root = routes.project_root();
+            let (ready, checks) =
+                crate::spawn_blocking(move || application_readiness_for_root(project_root))
+                    .await
+                    .unwrap_or_else(|_| (false, json!({ "error": "readiness_probe_failed" })));
             let status = if ready {
                 StatusCode::OK
             } else {
@@ -2064,7 +2083,8 @@ pub(crate) async fn handle(
                     &err.message,
                 ));
             }
-            super::fernet::mark_model_routing_secrets_changed(&routes.config_dir(), owner_id);
+            super::fernet::mark_model_routing_secrets_changed_async(&routes.config_dir(), owner_id)
+                .await;
             routes.notify_model_routing_changed(owner_id);
             return Some(raw_json_response(
                 method,
@@ -2248,7 +2268,7 @@ pub(crate) async fn handle(
                     .join(owner_id.to_string())
                     .join("assets")
                     .join(&asset_id);
-                if !file.is_file() {
+                if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
                     return Some(plain_json_error(
                         method,
                         StatusCode::NOT_FOUND,
@@ -2257,10 +2277,10 @@ pub(crate) async fn handle(
                 }
                 let mut ct = guess_mime_type(&asset_id);
                 if ct == "application/octet-stream" {
-                    if let Ok(mut f) = std::fs::File::open(&file) {
-                        use std::io::Read as _;
+                    if let Ok(mut f) = tokio::fs::File::open(&file).await {
+                        use tokio::io::AsyncReadExt as _;
                         let mut head = [0u8; 16];
-                        if let Ok(n) = f.read(&mut head) {
+                        if let Ok(n) = f.read(&mut head).await {
                             if let Some(sniffed) =
                                 tofu_tasks::message_builder::sniff_image_mime_from_bytes(&head[..n])
                             {
@@ -2339,37 +2359,39 @@ pub(crate) async fn handle(
         );
         let dir = routes.data_dir().join("translated_pptx");
         let target = dir.join(&out_name);
+        let index_path = dir.join("index.json");
+        let out_name_for_index = out_name.clone();
         let data = fp.data.clone();
         let write_res = crate::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
             std::fs::write(&target, &data)?;
+            let _ = update_json_file_atomic::<_, (), String>(
+                &index_path,
+                json!({}),
+                false,
+                |mut root| {
+                    if let Some(m) = root.as_object_mut() {
+                        m.insert(
+                            out_name_for_index.clone(),
+                            json!({ "created_at": now_seconds() }),
+                        );
+                    }
+                    Ok((Some(root), ()))
+                },
+            );
             Ok(())
         })
         .await;
         return match write_res {
-            Ok(Ok(())) => {
-                // Keep pairing log atomic helper warm/used if needed
-                let _ = update_json_file_atomic::<_, (), String>(
-                    &routes.data_dir().join("translated_pptx").join("index.json"),
-                    json!({}),
-                    false,
-                    |mut root| {
-                        if let Some(m) = root.as_object_mut() {
-                            m.insert(out_name.clone(), json!({ "created_at": now_seconds() }));
-                        }
-                        Ok((Some(root), ()))
-                    },
-                );
-                Some(raw_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({
-                        "ok": true,
-                        "filename": out_name,
-                        "download_url": format!("/api/translate/pptx/download/{out_name}"),
-                    }),
-                ))
-            }
+            Ok(Ok(())) => Some(raw_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "ok": true,
+                    "filename": out_name,
+                    "download_url": format!("/api/translate/pptx/download/{out_name}"),
+                }),
+            )),
             _ => Some(plain_json_error(
                 method,
                 StatusCode::INTERNAL_SERVER_ERROR,

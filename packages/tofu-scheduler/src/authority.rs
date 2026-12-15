@@ -882,11 +882,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.error_type, "SchedulerRefused");
-        assert_eq!(err.code.as_deref(), Some("scheduler_out_of_grant"));
+        assert_eq!(err.code(), Some("scheduler_out_of_grant"));
         let err = require_control("coordinator", Some("/work/other"), None, &row, Some(false))
             .unwrap_err();
         assert_eq!(err.error_type, "SchedulerRefused");
-        assert_eq!(err.code.as_deref(), Some("scheduler_out_of_project"));
+        assert_eq!(err.code(), Some("scheduler_out_of_project"));
         assert_eq!(
             require_control("router", Some("/router"), None, &row, Some(false)).unwrap(),
             grant

@@ -145,7 +145,11 @@ fn touch_one(
     let (current_count, is_new) = match current {
         Some(raw) => {
             let value = projected_value(&raw, Some(path))?;
-            (value["count"].as_u64().unwrap(), false)
+            let count = value
+                .get("count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid_data("recent-project count is invalid"))?;
+            (count, false)
         }
         None => (0, true),
     };
@@ -248,7 +252,14 @@ pub(crate) fn list(
         })
         .collect::<io::Result<Vec<_>>>()?;
     projects.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
-    projects.sort_by_key(|project| Reverse(project["last_used"].as_u64().unwrap()));
+    projects.sort_by_key(|project| {
+        Reverse(
+            project
+                .get("last_used")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
+    });
     serde_json::to_vec(&projects)
         .map_err(|_| invalid_data("recent-project list response cannot be encoded"))
 }
@@ -275,8 +286,14 @@ pub(crate) fn relink(
         )
     })?;
     let value = projected_value(&current, Some(old_path))?;
-    let mut count = value["count"].as_u64().unwrap();
-    let mut last_used = value["last_used"].as_u64().unwrap();
+    let mut count = value
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data("recent-project count is invalid"))?;
+    let mut last_used = value
+        .get("last_used")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data("recent-project last_used is invalid"))?;
 
     let (new_key, new_logical_key) = document_key(transaction, new_path)?;
     let existing = versioned_document::get(
@@ -288,10 +305,18 @@ pub(crate) fn relink(
     )?;
     if let Some(existing) = existing {
         let existing_value = projected_value(&existing, Some(new_path))?;
+        let existing_count = existing_value
+            .get("count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("recent-project count is invalid"))?;
+        let existing_last_used = existing_value
+            .get("last_used")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data("recent-project last_used is invalid"))?;
         count = count
-            .checked_add(existing_value["count"].as_u64().unwrap())
+            .checked_add(existing_count)
             .ok_or_else(|| invalid_data("recent-project use count overflow"))?;
-        last_used = last_used.max(existing_value["last_used"].as_u64().unwrap());
+        last_used = last_used.max(existing_last_used);
         let total = read_count(database, transaction)?;
         write_count(
             database,

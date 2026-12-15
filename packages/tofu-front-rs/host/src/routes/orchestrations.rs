@@ -22,11 +22,10 @@
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    is_personal_deployment, is_strict_int, json_bytes_response, optional_bool, optional_str,
-    parse_json_body, percent_decode_segment, query_param, random_hex, require_owner_id,
-    sort_json_value, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict,
-    v4_internal_error, v4_json_response, v4_json_response_with_headers, v4_not_found,
-    v4_unauthorized, NativeRoutes,
+    is_personal_deployment, is_strict_int, optional_bool, optional_str, parse_json_body,
+    percent_decode_segment, query_param, random_hex, raw_json_response_sorted_nl, require_owner_id,
+    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_internal_error,
+    v4_json_response, v4_json_response_with_headers, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::header::{HeaderValue, ETAG, IF_MATCH};
@@ -339,13 +338,6 @@ fn safe_version_int(value: Option<&Value>) -> Option<i64> {
     value
         .and_then(is_strict_int)
         .filter(|v| (0..=MAX_DEFINITION_VERSION).contains(v))
-}
-
-fn raw_json_response(method: &Method, status: StatusCode, value: &Value) -> Response<BoxBody> {
-    let sorted = sort_json_value(value);
-    let mut bytes = serde_json::to_vec(&sorted).unwrap_or_else(|_| b"{}".to_vec());
-    bytes.push(b'\n');
-    json_bytes_response(method, status, bytes, None, &[])
 }
 
 // ── Definition list, get, delete ──────────────────────────────────────
@@ -1182,7 +1174,7 @@ async fn handle_task_events(
                 Value::String(request_id.to_owned()),
             );
         }
-        return Some(raw_json_response(
+        return Some(raw_json_response_sorted_nl(
             method,
             StatusCode::NOT_FOUND,
             &Value::Object(body),
@@ -1450,7 +1442,11 @@ async fn handle_abort_task(
                 false,
             );
             mutation["request_id"] = json!(request_id);
-            return Some(raw_json_response(method, StatusCode::OK, &mutation));
+            return Some(raw_json_response_sorted_nl(
+                method,
+                StatusCode::OK,
+                &mutation,
+            ));
         }
         if receipt["alreadyTerminal"] == true {
             let terminal_status = receipt["taskStatus"].as_str().unwrap_or(&status);
@@ -2338,7 +2334,7 @@ fn raw_mutation_error(
             Value::String(request_id.to_owned()),
         );
     }
-    raw_json_response(method, status, &Value::Object(body))
+    raw_json_response_sorted_nl(method, status, &Value::Object(body))
 }
 
 async fn handle_delete_task(

@@ -14,7 +14,7 @@ fn call(op: &str, payload: &Value) -> Result<Value, RpcError> {
 
 fn assert_chan_err(err: RpcError, expected_code: &str, needle: &str) {
     assert_eq!(err.error_type, "ChannelError", "err={err:?}");
-    assert_eq!(err.code, expected_code, "err={err:?}");
+    assert_eq!(err.code(), Some(expected_code), "err={err:?}");
     assert!(
         err.message.contains(needle),
         "expected message containing {needle:?}, got {:?}",
@@ -39,8 +39,8 @@ fn contracts_model_and_policy_enforce_thread_keys_bot_ids_and_command_vs_passive
     )
     .unwrap_err();
     assert_eq!(neg_err.error_type, "ProtocolError");
-    assert_eq!(neg_err.code, "-32001");
-    assert_eq!(neg_err.data.unwrap()["supported"], json!([1]));
+    assert_eq!(neg_err.code(), Some("-32001"));
+    assert_eq!(neg_err.data().unwrap()["supported"], json!([1]));
 
     let health_ok = call("channels.contract.health_entry", &json!({"code": "ok"})).expect("health");
     assert_eq!(health_ok["entry"]["state"], json!("connected"));
@@ -1253,7 +1253,7 @@ fn platforms_and_runtime_normalize_wechat_qq_wecom_bots_and_host_ingress_ops() {
     )
     .unwrap_err();
     assert_eq!(fin_mismatch.error_type, "ProtocolError");
-    assert_eq!(fin_mismatch.code, "-32602");
+    assert_eq!(fin_mismatch.code(), Some("-32602"));
 
     assert_eq!(
         call(
@@ -1830,7 +1830,7 @@ fn runtime_media_store_service_tools_ingress_host_autoreply_and_delivery_ops() {
     )
     .unwrap_err();
     assert_eq!(cc_uninit.error_type, "ProtocolError");
-    assert_eq!(cc_uninit.code, "-32002");
+    assert_eq!(cc_uninit.code(), Some("-32002"));
 
     assert_eq!(
         call(
@@ -1846,7 +1846,7 @@ fn runtime_media_store_service_tools_ingress_host_autoreply_and_delivery_ops() {
     )
     .unwrap_err();
     assert_eq!(ch_bad.error_type, "ProtocolError");
-    assert_eq!(ch_bad.code, "-32602");
+    assert_eq!(ch_bad.code(), Some("-32602"));
 
     let text_intent = call(
         "channels.host.build_text_intent",

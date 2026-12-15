@@ -281,7 +281,7 @@ fn validated_success(request: &RecordRequest) -> io::Result<Map<String, Value>> 
     if hint_matched && !hint_used {
         return Err(invalid_input("capture hint matched without use"));
     }
-    Ok(json!({
+    let Value::Object(map) = json!({
         "schema_version": 1,
         "strategy": strategy,
         "api_hints": hints,
@@ -291,10 +291,12 @@ fn validated_success(request: &RecordRequest) -> io::Result<Map<String, Value>> 
         "payload_bytes": raw.len(),
         "capture_hint_used": hint_used,
         "capture_hint_matched": hint_matched
-    })
-    .as_object()
-    .unwrap()
-    .clone())
+    }) else {
+        return Err(invalid_data(
+            "browser observation payload must be a JSON object",
+        ));
+    };
+    Ok(map)
 }
 
 fn validate_hint(hint: &Value) -> io::Result<()> {
@@ -551,7 +553,7 @@ fn prune_lru(
                 .get(..8)
                 .ok_or_else(|| invalid_data("browser observation LRU key is malformed"))?
                 .try_into()
-                .unwrap(),
+                .map_err(|_| invalid_data("browser observation LRU key is malformed"))?,
         );
         let entry = (
             key,
@@ -611,19 +613,25 @@ pub(crate) fn record(
     let previous = current.as_ref().map(|(_, document)| document);
     let mut next = if request.outcome == "success" {
         let success = validated_success(request)?;
-        let same_strategy =
-            previous.is_some_and(|previous| previous.get("strategy") == success.get("strategy"));
-        let confidence = if same_strategy {
-            number(previous.unwrap(), "confidence_milli")?
-                .saturating_add(100)
-                .min(1_000)
-        } else if previous.is_none() {
-            500
-        } else {
-            400
+        let confidence = match previous {
+            Some(prev) if prev.get("strategy") == success.get("strategy") => {
+                number(prev, "confidence_milli")?
+                    .saturating_add(100)
+                    .min(1_000)
+            }
+            None => 500,
+            Some(_) => 400,
         };
         let previous_number = |field| previous.map_or(Ok(0), |document| number(document, field));
-        json!({
+        let hint_used = success
+            .get("capture_hint_used")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid_input("capture_hint_used must be a boolean"))?;
+        let hint_matched = success
+            .get("capture_hint_matched")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid_input("capture_hint_matched must be a boolean"))?;
+        match json!({
             "schema_version": 1,
             "origin": request.identity.origin,
             "route_family": request.identity.route_family,
@@ -636,8 +644,8 @@ pub(crate) fn record(
             "confidence_milli": confidence,
             "visit_count": previous_number("visit_count")?.saturating_add(1),
             "successful_visits": previous_number("successful_visits")?.saturating_add(1),
-            "hinted_visits": previous_number("hinted_visits")?.saturating_add(u64::from(success["capture_hint_used"].as_bool().unwrap())),
-            "hint_match_visits": previous_number("hint_match_visits")?.saturating_add(u64::from(success["capture_hint_matched"].as_bool().unwrap())),
+            "hinted_visits": previous_number("hinted_visits")?.saturating_add(u64::from(hint_used)),
+            "hint_match_visits": previous_number("hint_match_visits")?.saturating_add(u64::from(hint_matched)),
             "consecutive_failures": 0,
             "last_outcome": "success",
             "last_elapsed_ms": success["last_elapsed_ms"],
@@ -645,9 +653,18 @@ pub(crate) fn record(
             "last_observed_at_ms": request.observed_at_ms,
             "expires_at_ms": request.observed_at_ms.checked_add(RETENTION_MS).ok_or_else(|| invalid_input("browser observation expiry overflows"))?,
             "payload_bytes": success["payload_bytes"]
-        }).as_object().unwrap().clone()
+        }) {
+            Value::Object(map) => map,
+            _ => {
+                return Err(invalid_data(
+                    "browser observation update must be a JSON object",
+                ))
+            }
+        }
     } else {
-        let previous = previous.unwrap();
+        let previous = previous.ok_or_else(|| {
+            invalid_data("browser observation non-success outcome requires prior observation")
+        })?;
         let structural = matches!(request.outcome.as_str(), "structure_mismatch" | "not_found");
         let not_observed = request.outcome == "not_observed";
         let failures = number(previous, "consecutive_failures")?

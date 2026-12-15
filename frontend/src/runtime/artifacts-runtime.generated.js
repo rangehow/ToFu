@@ -86,6 +86,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     source:   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
     copy:     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     download: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    share:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
     print:    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8" rx="1"/></svg>',
     library:  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z"/></svg>',
     docOpen:  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></svg>',
@@ -160,6 +161,9 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
           '</button>' +
           '<button class="artifact-iconbtn" data-art-action="download" title="Download original" aria-label="Download">' +
             ICON.download +
+          '</button>' +
+          '<button class="artifact-iconbtn" data-art-action="public-share" title="Publish public share link (network/public_page)" aria-label="Publish public share link">' +
+            ICON.share +
           '</button>' +
           '<button class="artifact-iconbtn artifact-iconbtn-text" data-art-action="export-pdf" title="Export as PDF" aria-label="Export as PDF">PDF</button>' +
           '<button class="artifact-iconbtn" data-art-action="print" title="Print (Ctrl/Cmd+P)" aria-label="Print">' +
@@ -255,6 +259,8 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       _copySource();
     } else if (action === "download") {
       _download();
+    } else if (action === "public-share") {
+      _publicShare();
     } else if (action === "export-pdf") {
       _exportPdf();
     } else if (action === "print") {
@@ -536,6 +542,7 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
       _disposePublishedFile = renderPublishedFile(bodyEl, meta.meta?.responseFile, {
         text: (key, fallback) => t(key) || fallback,
         download: _download,
+        share: _publicShare,
         preview: {
           pages: signal => Api.artifacts.previewPages(meta.id, signal),
           page: (index, signal) => Api.artifacts.previewPage(meta.id, index, signal),
@@ -741,6 +748,19 @@ import { mountArtifactReview } from '../rich-response/artifact-review';
     _renderBody(panel, meta, content, /*sourceView=*/ !cur);
     const srcBtn = panel.querySelector('[data-art-action="toggle-source"]');
     if (srcBtn) srcBtn.classList.toggle("artifact-iconbtn-active", !cur);
+  }
+
+  function _publicShare() {
+    if (!_activeId) return;
+    const meta = _metaCache.get(_activeId) || {};
+    const publish = window.TofuModules?.resolveAction?.("publishDeliverablePublicPage");
+    if (typeof publish === "function") {
+      void publish({
+        artifact_id: _activeId,
+        title: meta.title || undefined,
+        format: meta.format || undefined,
+      });
+    }
   }
 
   async function _exportPdf() {

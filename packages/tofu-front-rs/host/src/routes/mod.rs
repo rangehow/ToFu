@@ -106,6 +106,7 @@ pub mod projects;
 pub mod proof;
 pub mod providers;
 pub mod providers_ext;
+pub(crate) mod public_pages;
 pub mod quiescence;
 pub mod remote_access;
 pub mod research;
@@ -134,6 +135,7 @@ mod trading_market_coverage;
 mod trading_nav_history;
 mod trading_price_snapshots;
 pub mod trading_provider_history;
+mod trading_reconcile;
 mod trading_replay_jobs;
 mod trading_replays;
 mod trading_sim_archive;
@@ -159,12 +161,13 @@ pub(crate) use envelopes::{
     encode_v4_envelope_and_utf8_sha256, encode_v4_envelope_bytes, if_none_match_matches,
     json_bytes_response, native_error_response, native_storage_error_response, optional_bool,
     optional_int, optional_list_str, optional_str, parse_json_body, raw_json_response,
-    require_owner_id, require_principal, require_str, sort_json_value, sorted_json_sha256_hex,
-    tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json,
-    v4_forbidden, v4_internal_error, v4_json_response, v4_json_response_with_headers,
+    raw_json_response_sorted_nl, raw_json_response_with_headers, require_owner_id,
+    require_principal, require_str, sort_json_value, sorted_json_sha256_hex, tenant_id_str,
+    v4_bad_request, v4_conditional_read_response, v4_conflict, v4_envelope_json, v4_forbidden,
+    v4_internal_error, v4_json_response, v4_json_response_with_headers,
     v4_native_runtime_unavailable, v4_not_found, v4_payload_too_large, v4_problem,
-    v4_problem_with_code, v4_problem_with_headers, v4_service_unavailable, v4_status_problem,
-    v4_storage_problem, v4_unauthorized,
+    v4_problem_with_code, v4_problem_with_extensions, v4_problem_with_headers,
+    v4_service_unavailable, v4_status_problem, v4_storage_problem, v4_unauthorized,
 };
 pub(crate) use wire_helpers::{
     attachment_content_disposition, civil_from_unix_secs, guess_mime_type,

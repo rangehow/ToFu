@@ -236,7 +236,7 @@ pub fn build_narrative_command(p: &Value) -> Result<Value, RpcError> {
     let max_bytes = p.get("max_bytes").and_then(Value::as_u64).unwrap_or(720) as usize;
     let normalized = text::bounded_utf8(req_str(p, "text"), max_bytes);
     if normalized.is_empty() {
-        return Err(RpcError::value("narrative text is required"));
+        return Err(crate::error::value("narrative text is required"));
     }
     let raw_kind = req_str(p, "kind");
     let kind_for_hash = raw_kind;
@@ -323,7 +323,7 @@ pub fn validate_recovery_next_cursor(p: &Value) -> Result<Value, RpcError> {
     let next_cursor = snapshot.get("nextCursor").unwrap_or(&Value::Null);
     let valid = next_cursor.as_object().is_some_and(|m| !m.is_empty()) && next_cursor != cursor;
     if !valid {
-        return Err(RpcError::runtime(
+        return Err(crate::error::runtime(
             "Project Brain capped recovery page has no advancing cursor",
         ));
     }
@@ -365,12 +365,12 @@ pub fn prepare_coordination_provision(p: &Value) -> Result<Value, RpcError> {
     let title = p.get("title").and_then(Value::as_str);
     let valid_title = title.is_some_and(|t| !t.trim().is_empty() && t.chars().count() <= 160);
     if !valid_title {
-        return Err(RpcError::value("title must contain 1–160 characters"));
+        return Err(crate::error::value("title must contain 1–160 characters"));
     }
     let command_id = p.get("command_id").and_then(Value::as_str);
     let valid_cmd = command_id.is_some_and(|c| (1..=256).contains(&c.chars().count()));
     if !valid_cmd {
-        return Err(RpcError::value("A provision command id is required"));
+        return Err(crate::error::value("A provision command id is required"));
     }
     let key = req_str(p, "key");
     let path = req_str(p, "path");
@@ -418,7 +418,7 @@ pub fn validate_worker_thinking_depth(p: &Value) -> Result<Value, RpcError> {
         .unwrap_or_default();
     valid.sort();
     if !valid.iter().any(|v| v == depth) {
-        return Err(RpcError::value(format!(
+        return Err(crate::error::value(format!(
             "workerThinkingDepth must be one of {}, or null to inherit the Coordinator thinkingDepth",
             valid.join(", ")
         )));
@@ -437,22 +437,22 @@ pub fn validate_report_record_meta(p: &Value) -> Result<Value, RpcError> {
     let row = p
         .get("row")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator report record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator report record"))?;
     let owner = p.get("owner").and_then(Value::as_i64).unwrap_or(-1);
     let project = req_str(p, "project");
     let definition = req_str(p, "definition");
     let val = row
         .get("value")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator report record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator report record"))?;
     let scope = val
         .get("scope")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid Coordinator report record"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid Coordinator report record"))?;
     if scope.get("owner").and_then(Value::as_i64) != Some(owner)
         || scope.get("projectPath").and_then(Value::as_str) != Some(project)
     {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Invalid Coordinator report record",
         ));
     }
@@ -465,7 +465,7 @@ pub fn validate_report_record_meta(p: &Value) -> Result<Value, RpcError> {
         match (ro, lo) {
             (Some(r), Some(l)) if r <= l => {}
             _ => {
-                return Err(RpcError::storage_integrity(
+                return Err(crate::error::storage_integrity(
                     "Invalid Coordinator report record",
                 ));
             }
@@ -476,7 +476,7 @@ pub fn validate_report_record_meta(p: &Value) -> Result<Value, RpcError> {
         .and_then(non_bool_i64)
         .is_none_or(|v| v < 1)
     {
-        return Err(RpcError::storage_integrity(
+        return Err(crate::error::storage_integrity(
             "Invalid Coordinator report record",
         ));
     }
@@ -488,7 +488,7 @@ pub fn validate_report_deliver_turn(p: &Value) -> Result<Value, RpcError> {
     let req = p.get("request").and_then(Value::as_object);
     let turn = p.get("turn").and_then(Value::as_object);
     let (Some(scope), Some(req), Some(turn)) = (scope, req, turn) else {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "Report idempotency key conflicts with its original message",
         ));
     };
@@ -527,13 +527,13 @@ pub fn validate_report_recovery_page(p: &Value) -> Result<Value, RpcError> {
         .get("page")
         .and_then(Value::as_array)
         .filter(|arr| arr.len() <= page_size)
-        .ok_or_else(|| RpcError::storage_integrity("Invalid report recovery page"))?;
+        .ok_or_else(|| crate::error::storage_integrity("Invalid report recovery page"))?;
     for row in page {
         let key = row
             .get("key")
             .and_then(Value::as_str)
             .filter(|k| k.as_bytes() > cursor.as_bytes())
-            .ok_or_else(|| RpcError::storage_integrity("Invalid report recovery cursor"))?;
+            .ok_or_else(|| crate::error::storage_integrity("Invalid report recovery cursor"))?;
         cursor = key.to_owned();
     }
     Ok(json!({ "next_cursor": cursor }))
@@ -555,7 +555,7 @@ pub fn slice_request_workers(p: &Value) -> Result<Value, RpcError> {
             let pos = rows
                 .iter()
                 .position(|r| r.get("id").and_then(Value::as_str) == Some(c))
-                .ok_or_else(|| RpcError::value("Worker cursor is not in this request"))?;
+                .ok_or_else(|| crate::error::value("Worker cursor is not in this request"))?;
             start = pos + 1;
         }
     }
@@ -1007,7 +1007,7 @@ pub fn validate_control_session_args(p: &Value) -> Result<Value, RpcError> {
         let v = args.and_then(|m| m.get(name)).and_then(Value::as_str);
         match v {
             Some(s) if !s.trim().is_empty() => Ok(s.to_owned()),
-            _ => Err(RpcError::value(format!("{name} is required"))),
+            _ => Err(crate::error::value(format!("{name} is required"))),
         }
     };
     let action = get_text("action")?;
@@ -1024,7 +1024,7 @@ pub fn validate_control_session_args(p: &Value) -> Result<Value, RpcError> {
         "resume",
     ];
     if !VALID.contains(&action.as_str()) {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "action must be continue, checkpoint_resume, regenerate, stop, hold, resume, follow_up or set_model",
         ));
     }
@@ -1036,7 +1036,7 @@ pub fn validate_control_session_args(p: &Value) -> Result<Value, RpcError> {
             _ => true,
         });
     if has_attachments && action != "follow_up" {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "attachments go with a follow_up instruction only",
         ));
     }
@@ -1050,7 +1050,7 @@ pub fn validate_control_session_fields(p: &Value) -> Result<Value, RpcError> {
         let v = args.and_then(|m| m.get(name)).and_then(Value::as_str);
         match v {
             Some(s) if !s.trim().is_empty() => Ok(s.to_owned()),
-            _ => Err(RpcError::value(format!("{name} is required"))),
+            _ => Err(crate::error::value(format!("{name} is required"))),
         }
     };
     let turn_id = get_text("turn_id")?;
@@ -1061,7 +1061,7 @@ pub fn validate_control_session_fields(p: &Value) -> Result<Value, RpcError> {
         .cloned()
         .unwrap_or(Value::Null);
     if action != "stop" && action != "hold" && non_bool_i64(&expected).is_none_or(|n| n < 1) {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "expected_revision must be the observed Turn projectionRevision",
         ));
     }
@@ -1078,19 +1078,19 @@ pub fn validate_control_session_attempt(p: &Value) -> Result<Value, RpcError> {
     let conv_id = req_str(p, "conversation_id");
     let turn_id = req_str(p, "turn_id");
     let Some(att) = attempt else {
-        return Err(RpcError::permission(
+        return Err(crate::error::permission(
             "Attempt does not belong to the selected conversation and Turn",
         ));
     };
     if att.get("conversationId").and_then(Value::as_str) != Some(conv_id)
         || att.get("turnId").and_then(Value::as_str) != Some(turn_id)
     {
-        return Err(RpcError::permission(
+        return Err(crate::error::permission(
             "Attempt does not belong to the selected conversation and Turn",
         ));
     }
     let Some(cfg) = att.get("config").and_then(Value::as_object) else {
-        return Err(RpcError::permission(
+        return Err(crate::error::permission(
             "The accepted execution config is unavailable",
         ));
     };
@@ -1101,7 +1101,7 @@ pub fn validate_control_session_attempt(p: &Value) -> Result<Value, RpcError> {
         .get("principal_tenant_id")
         .filter(|v| !v.is_null() && v.as_str() != Some(""));
     if att_tenant != req_tenant {
-        return Err(RpcError::permission(
+        return Err(crate::error::permission(
             "Conversation execution belongs to another tenant",
         ));
     }
@@ -1132,7 +1132,7 @@ pub fn plan_hold_attempt(p: &Value) -> Result<Value, RpcError> {
                 },
             }));
         }
-        return Err(RpcError::value(format!(
+        return Err(crate::error::value(format!(
             "This Attempt is {status}, not running: there is nothing to hold"
         )));
     }
@@ -1141,7 +1141,7 @@ pub fn plan_hold_attempt(p: &Value) -> Result<Value, RpcError> {
         .and_then(|q| q.get("queueId"))
         .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
     {
-        return Err(RpcError::value(
+        return Err(crate::error::value(
             "This Attempt is still queued; hold a Worker once its Attempt runs",
         ));
     }
@@ -1158,7 +1158,7 @@ pub fn validate_review_loop_record(p: &Value) -> Result<Value, RpcError> {
     let loop_id = req_str(p, "loop_id");
     let val = row.and_then(|r| r.get("value")).and_then(Value::as_object);
     let (Some(row), Some(scope), Some(val)) = (row, scope, val) else {
-        return Err(RpcError::value(format!(
+        return Err(crate::error::value(format!(
             "{loop_id} is not a review loop of this lead; delegate_project_work with review returns review_loop_id"
         )));
     };
@@ -1166,7 +1166,7 @@ pub fn validate_review_loop_record(p: &Value) -> Result<Value, RpcError> {
         || val.get("projectPath") != scope.get("project_path")
         || val.get("coordinatorId") != scope.get("conversation_id")
     {
-        return Err(RpcError::value(format!(
+        return Err(crate::error::value(format!(
             "{loop_id} is not a review loop of this lead; delegate_project_work with review returns review_loop_id"
         )));
     }
@@ -1175,7 +1175,7 @@ pub fn validate_review_loop_record(p: &Value) -> Result<Value, RpcError> {
         scope.get("binding_revision").filter(|v| !v.is_null()),
     ) {
         if vb != sb {
-            return Err(RpcError::value(format!(
+            return Err(crate::error::value(format!(
                 "{loop_id} belongs to another Coordinator binding; start a new authorized turn"
             )));
         }
@@ -1185,7 +1185,7 @@ pub fn validate_review_loop_record(p: &Value) -> Result<Value, RpcError> {
         scope.get("tenant_id").filter(|v| !v.is_null()),
     ) {
         if vt != st {
-            return Err(RpcError::permission(format!(
+            return Err(crate::error::permission(format!(
                 "{loop_id} belongs to another tenant"
             )));
         }
@@ -1259,13 +1259,13 @@ pub fn validate_report_file_paths(p: &Value) -> Result<Vec<String>, RpcError> {
         return Ok(Vec::new());
     }
     let Some(arr) = paths.as_array() else {
-        return Err(RpcError::value("files must be a list of file paths"));
+        return Err(crate::error::value("files must be a list of file paths"));
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in arr {
         let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(RpcError::value("files must be a list of file paths"));
+            return Err(crate::error::value("files must be a list of file paths"));
         };
         if seen.insert(s.to_owned()) {
             out.push(s.to_owned());
@@ -1316,7 +1316,7 @@ pub fn parse_attachment_reference(p: &Value) -> Result<Value, RpcError> {
                 }));
             }
         }
-        return Err(RpcError::attachment_refused(format!(
+        return Err(crate::error::attachment_refused(format!(
             "{reference}: name a Worker file as worker:<assignment_id>/<path>"
         )));
     }
@@ -1426,21 +1426,21 @@ pub fn validate_catalog_page_result(p: &Value) -> Result<Value, RpcError> {
     let res = p
         .get("result")
         .and_then(Value::as_object)
-        .ok_or_else(|| RpcError::runtime("conversation catalog page is malformed"))?;
+        .ok_or_else(|| crate::error::runtime("conversation catalog page is malformed"))?;
     let items = res
         .get("items")
         .and_then(Value::as_array)
         .filter(|arr| arr.iter().all(Value::is_object))
-        .ok_or_else(|| RpcError::runtime("conversation catalog items are malformed"))?;
+        .ok_or_else(|| crate::error::runtime("conversation catalog items are malformed"))?;
     let total = res
         .get("total_count")
         .and_then(non_bool_i64)
         .filter(|&t| t >= items.len() as i64 && items.len() <= limit)
-        .ok_or_else(|| RpcError::runtime("conversation catalog total is malformed"))?;
+        .ok_or_else(|| crate::error::runtime("conversation catalog total is malformed"))?;
     let has_more = res
         .get("has_more")
         .and_then(Value::as_bool)
-        .ok_or_else(|| RpcError::runtime("conversation catalog cursor is malformed"))?;
+        .ok_or_else(|| crate::error::runtime("conversation catalog cursor is malformed"))?;
     Ok(json!({ "total_count": total, "has_more": has_more }))
 }
 
@@ -1451,13 +1451,13 @@ pub fn validate_scan_bounded_args(p: &Value) -> Result<Value, RpcError> {
         .and_then(non_bool_i64)
         .filter(|&b| b >= 1 && b <= max_batch)
         .ok_or_else(|| {
-            RpcError::value(format!(
+            crate::error::value(format!(
                 "batch_size must be an integer between 1 and {max_batch}"
             ))
         })?;
     if let Some(since) = p.get("oversized_messages_since_ms") {
         if !since.is_null() && non_bool_i64(since).is_none() {
-            return Err(RpcError::value(
+            return Err(crate::error::value(
                 "oversized_messages_since_ms must be an integer",
             ));
         }
@@ -1493,7 +1493,7 @@ pub fn validate_catalog_query_init(p: &Value) -> Result<Value, RpcError> {
         .and_then(non_bool_i64)
         .filter(|&v| v >= 1 && v <= max_limit)
         .ok_or_else(|| {
-            RpcError::value(format!(
+            crate::error::value(format!(
                 "max_active_gathers must be between 1 and {max_limit}"
             ))
         })?;
@@ -1502,7 +1502,7 @@ pub fn validate_catalog_query_init(p: &Value) -> Result<Value, RpcError> {
         .and_then(Value::as_f64)
         .filter(|&v| (0.0..=max_gather).contains(&v))
         .ok_or_else(|| {
-            RpcError::value(format!("gather_seconds must be between 0 and {max_gather}"))
+            crate::error::value(format!("gather_seconds must be between 0 and {max_gather}"))
         })?;
     Ok(json!({ "max_active_gathers": mg, "gather_seconds": gs }))
 }
@@ -1706,7 +1706,7 @@ mod tests {
             .starts_with("project-narrative:"));
         assert_eq!(
             build_narrative_command(&json!({"text": ""})),
-            Err(RpcError::value("narrative text is required"))
+            Err(crate::error::value("narrative text is required"))
         );
 
         let fail_nav = build_integration_failure_narrative(&json!({"work_id": "w9", "reason": ""}));
@@ -1739,7 +1739,7 @@ mod tests {
             validate_recovery_next_cursor(
                 &json!({"snapshot": {"capped": true, "nextCursor": {"k": 1}}, "cursor": {"k": 1}})
             ),
-            Err(RpcError::runtime(
+            Err(crate::error::runtime(
                 "Project Brain capped recovery page has no advancing cursor"
             ))
         );
@@ -1783,11 +1783,11 @@ mod tests {
         assert_eq!(prov["create_settings"]["projectPath"], "/proj");
         assert_eq!(
             prepare_coordination_provision(&json!({"title": "   ", "command_id": "c"})),
-            Err(RpcError::value("title must contain 1–160 characters"))
+            Err(crate::error::value("title must contain 1–160 characters"))
         );
         assert_eq!(
             prepare_coordination_provision(&json!({"title": "Ok", "command_id": ""})),
-            Err(RpcError::value("A provision command id is required"))
+            Err(crate::error::value("A provision command id is required"))
         );
 
         assert_eq!(
@@ -1804,7 +1804,7 @@ mod tests {
         );
         assert_eq!(
             validate_worker_thinking_depth(&json!({"candidate": "max", "valid_depths": ["low", "high"]})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "workerThinkingDepth must be one of high, low, or null to inherit the Coordinator thinkingDepth"
             ))
         );
@@ -1827,7 +1827,7 @@ mod tests {
                 "definition": "reportHead",
                 "row": {"version": 1, "value": {"scope": {"owner": 1, "projectPath": "/p"}, "readOrdinal": 6, "latest": {"ordinal": 5}}}
             })),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid Coordinator report record"
             ))
         );
@@ -1841,7 +1841,7 @@ mod tests {
         assert_eq!(delivered["pointer"]["turnId"], "t1");
         assert_eq!(
             validate_report_deliver_turn(&json!({"scope": null})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "Report idempotency key conflicts with its original message"
             ))
         );
@@ -1855,7 +1855,7 @@ mod tests {
             validate_report_recovery_page(
                 &json!({"cursor": "z", "page_size": 2, "page": [{"key": "a"}]})
             ),
-            Err(RpcError::storage_integrity(
+            Err(crate::error::storage_integrity(
                 "Invalid report recovery cursor"
             ))
         );
@@ -1871,7 +1871,7 @@ mod tests {
         assert_eq!(sliced["next_cursor"], "w2");
         assert_eq!(
             slice_request_workers(&json!({"rows": [{"id": "w1"}], "cursor": "missing"})),
-            Err(RpcError::value("Worker cursor is not in this request"))
+            Err(crate::error::value("Worker cursor is not in this request"))
         );
         let instr = build_running_workers_instruction(
             &json!({"running_len": 5, "shown_len": 2, "older": true, "has_loops": true}),
@@ -1939,13 +1939,13 @@ mod tests {
         );
         assert_eq!(
             validate_control_session_args(&json!({"arguments": {"action": "bogus"}})),
-            Err(RpcError::value("action must be continue, checkpoint_resume, regenerate, stop, hold, resume, follow_up or set_model"))
+            Err(crate::error::value("action must be continue, checkpoint_resume, regenerate, stop, hold, resume, follow_up or set_model"))
         );
         assert_eq!(
             validate_control_session_args(
                 &json!({"arguments": {"action": "resume", "attachments": ["a"]}})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "attachments go with a follow_up instruction only"
             ))
         );
@@ -1958,7 +1958,7 @@ mod tests {
             validate_control_session_fields(
                 &json!({"action": "resume", "arguments": {"turn_id": "t1", "attempt_id": "a1", "idempotency_key": "k1", "expected_revision": 0}})
             ),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "expected_revision must be the observed Turn projectionRevision"
             ))
         );
@@ -1969,7 +1969,7 @@ mod tests {
                 "principal_tenant_id": "ten-1",
                 "attempt": {"conversationId": "c1", "turnId": "t1", "config": {"_turnPrincipalTenantId": "ten-2"}}
             })),
-            Err(RpcError::permission(
+            Err(crate::error::permission(
                 "Conversation execution belongs to another tenant"
             ))
         );
@@ -1988,7 +1988,7 @@ mod tests {
                 "turn": {"status": "running"},
                 "attempt": {"attemptId": "a1", "status": "pending", "queueBinding": {"queueId": "q1"}}
             })),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "This Attempt is still queued; hold a Worker once its Attempt runs"
             ))
         );
@@ -2025,7 +2025,7 @@ mod tests {
             validate_review_loop_record(
                 &json!({"row": wrong_tenant, "scope": scope, "loop_id": "review-loop-1"})
             ),
-            Err(RpcError::permission(
+            Err(crate::error::permission(
                 "review-loop-1 belongs to another tenant"
             ))
         );
@@ -2044,7 +2044,7 @@ mod tests {
         );
         assert_eq!(
             validate_report_file_paths(&json!({"paths": [""]})),
-            Err(RpcError::value("files must be a list of file paths"))
+            Err(crate::error::value("files must be a list of file paths"))
         );
         assert_eq!(
             build_report_file_entry(
@@ -2062,7 +2062,7 @@ mod tests {
         );
         assert_eq!(
             parse_attachment_reference(&json!({"reference": "worker:bad"})),
-            Err(RpcError::attachment_refused(
+            Err(crate::error::attachment_refused(
                 "worker:bad: name a Worker file as worker:<assignment_id>/<path>"
             ))
         );
@@ -2098,11 +2098,13 @@ mod tests {
             validate_catalog_page_result(
                 &json!({"limit": 1, "result": {"items": [{}, {}], "total_count": 2, "has_more": false}})
             ),
-            Err(RpcError::runtime("conversation catalog total is malformed"))
+            Err(crate::error::runtime(
+                "conversation catalog total is malformed"
+            ))
         );
         assert_eq!(
             validate_scan_bounded_args(&json!({"max_batch": 10, "batch_size": 0})),
-            Err(RpcError::value(
+            Err(crate::error::value(
                 "batch_size must be an integer between 1 and 10"
             ))
         );
@@ -2120,7 +2122,9 @@ mod tests {
             validate_catalog_query_init(
                 &json!({"max_limit": 10, "max_gather": 0.5, "max_active_gathers": 5, "gather_seconds": 1.0})
             ),
-            Err(RpcError::value("gather_seconds must be between 0 and 0.5"))
+            Err(crate::error::value(
+                "gather_seconds must be between 0 and 0.5"
+            ))
         );
 
         let policy = resolve_session_policy_plan(&json!({

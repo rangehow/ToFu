@@ -34,15 +34,7 @@ const RUN_RESULT_FIELDS: &[&str] = &[
     "cost_usd",
 ];
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(bytes);
-    hex(&hash.finalize())
-}
+use tofu_bytes_util::{normalize_project_path, sha256_hex};
 
 /// `swarm_mailbox_key`: sha256 of the compact JSON identity array.
 fn mailbox_key(owner: u64, tenant: &str, conversation: &str, run: &str, agent: &str) -> String {
@@ -592,7 +584,9 @@ pub(super) fn delete_exact(
         }
     }
     if exact {
-        let header = header.as_ref().unwrap();
+        let header = header
+            .as_ref()
+            .ok_or_else(|| conflict("swarm retirement requires an existing session header"))?;
         if read_lifecycle_row(database, tx, run)?.is_none() {
             receipt = Some(reserve_lifecycle(
                 database,
@@ -602,7 +596,9 @@ pub(super) fn delete_exact(
                 &header.document.specs,
             )?);
         }
-        let receipt = receipt.as_ref().unwrap();
+        let receipt = receipt
+            .as_ref()
+            .ok_or_else(|| conflict("swarm retirement missing lifecycle receipt"))?;
         if !receipt["disposition"].is_null() {
             return Err(invalid_data("disposed swarm run still has a live session"));
         }
@@ -616,7 +612,9 @@ pub(super) fn delete_exact(
             return bounded_response(&unchanged);
         }
     }
-    let receipt = receipt.as_ref().unwrap();
+    let receipt = receipt
+        .as_ref()
+        .ok_or_else(|| conflict("swarm retirement missing lifecycle receipt"))?;
     let previous = receipt["disposition"].as_str();
     if let Some(previous) = previous {
         if disposition_priority(previous) >= disposition_priority(disposition) {
@@ -827,14 +825,8 @@ pub(super) fn admit(
     } else {
         None
     };
-    if continuing {
-        continue_authority(
-            database,
-            tx,
-            &ident,
-            parent.as_ref().unwrap(),
-            stage == "worker_start",
-        )?;
+    if let Some(parent_ref) = parent.as_ref() {
+        continue_authority(database, tx, &ident, parent_ref, stage == "worker_start")?;
     } else if turn_id.is_some()
         || attempt_id.is_some()
         || caller.starts_with("conversation-attempt:")
@@ -867,16 +859,17 @@ pub(super) fn admit(
     let swarm_key = ident["swarm_key"].as_str().unwrap_or("");
     let run = ident["run_id"].as_str().unwrap_or("");
     let header = session_header(database, tx, swarm_key)?;
-    let mut receipt = lifecycle_row(database, tx, run, Some(owner))?;
-    let runnable = header_matches(header.as_ref(), &ident)
-        && header
-            .as_ref()
-            .is_some_and(|h| h.state.status == SESSION_RUNNING)
-        && receipt.as_ref().is_some_and(|r| receipt_current(r, &ident));
+    let receipt = lifecycle_row(database, tx, run, Some(owner))?;
+    let (Some(header), Some(mut receipt)) = (header, receipt) else {
+        return Err(conflict("swarm run is not current and runnable"));
+    };
+    let runnable = header_matches(Some(&header), &ident)
+        && header.state.status == SESSION_RUNNING
+        && receipt_current(&receipt, &ident);
     if !runnable {
         return Err(conflict("swarm run is not current and runnable"));
     }
-    let receipt = receipt.as_mut().unwrap();
+    let receipt = &mut receipt;
     let epoch = p
         .get("checkpoint_writer_epoch")
         .and_then(Value::as_u64)
@@ -895,9 +888,8 @@ pub(super) fn admit(
             "rebound Swarm run requires a current accepted caller",
         ));
     }
-    if continuing {
-        let parent = parent.as_ref().unwrap();
-        let header_parent = parent_identity(&header.as_ref().unwrap().document.config)?;
+    if let Some(parent) = parent.as_ref() {
+        let header_parent = parent_identity(&header.document.config)?;
         if receipt.get("continue_parent") != Some(parent) || header_parent != *parent {
             return Err(conflict("swarm Continue binding is no longer current"));
         }
@@ -948,16 +940,15 @@ pub(super) fn rebind_continue(
     let owner = ident["owner_id"].as_u64().unwrap_or(0);
     let header = session_header(database, tx, swarm_key)?;
     let receipt = lifecycle_row(database, tx, run, Some(owner))?;
-    let undisposed = header_matches(header.as_ref(), &ident)
-        && receipt.as_ref().is_some_and(|r| receipt_current(r, &ident))
-        && receipt.as_ref().zip(header.as_ref()).is_some_and(|(r, h)| {
-            canonical_bytes(&r["roster"]).ok() == canonical_bytes(&h.document.specs).ok()
-        });
+    let (Some(header), Some(receipt)) = (header, receipt) else {
+        return Err(conflict("swarm Continue requires an undisposed exact run"));
+    };
+    let undisposed = header_matches(Some(&header), &ident)
+        && receipt_current(&receipt, &ident)
+        && canonical_bytes(&receipt["roster"]).ok() == canonical_bytes(&header.document.specs).ok();
     if !undisposed {
         return Err(conflict("swarm Continue requires an undisposed exact run"));
     }
-    let receipt = receipt.unwrap();
-    let header = header.unwrap();
     let config = header.document.config.clone();
     if config
         .get("native_execution_required")
@@ -1167,10 +1158,6 @@ fn run_digest(run: &str) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(run.as_bytes());
     hash.finalize().into()
-}
-
-fn normalize_project_path(path: &str) -> String {
-    path.trim_end_matches(['/', '\\']).to_owned()
 }
 
 fn lifecycle_receipt_key(tx: &AuthorityTransaction, run: &str) -> io::Result<EntityKey> {
@@ -1888,7 +1875,9 @@ pub(super) fn session_save_exact(
             "swarm update requires its exact current swarm writer",
         ));
     }
-    let header = header.as_ref().unwrap();
+    let header = header
+        .as_ref()
+        .ok_or_else(|| conflict("swarm update requires an existing session header"))?;
     if canonical_bytes(&config)? != canonical_bytes(&header.document.config)? {
         return Err(conflict(
             "swarm update cannot replace accepted parent config",

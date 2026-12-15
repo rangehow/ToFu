@@ -485,73 +485,7 @@ fn py_eq(left: &Value, right: &Value) -> bool {
     }
 }
 
-use tofu_bytes_util::python_float_repr as py_float_repr;
-
-fn py_str_repr(s: &str) -> String {
-    let use_double = s.contains('\'') && !s.contains('"');
-    let quote = if use_double { '"' } else { '\'' };
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push(quote);
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
-
-fn py_str(value: &Value) -> String {
-    match value {
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else {
-                py_float_repr(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => py_str_repr(s),
-                    _ => py_str(v),
-                })
-                .collect();
-            format!("[{}]", parts.join(", "))
-        }
-        Value::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| {
-                    let vr = match v {
-                        Value::String(s) => py_str_repr(s),
-                        _ => py_str(v),
-                    };
-                    format!("{}: {vr}", py_str_repr(k))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(", "))
-        }
-    }
-}
+use tofu_contracts::py_compat::py_str;
 
 fn json_type_matches(value: &Value, expected: &str) -> bool {
     match expected {

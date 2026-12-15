@@ -53,14 +53,14 @@ fn credentials_fingerprints_markers_and_external_ids_enforce_isolation_and_bound
     )
     .unwrap_err();
     assert_eq!(bad_obj.error_type, "ChannelError");
-    assert_eq!(bad_obj.code, "invalid_external_id");
+    assert_eq!(bad_obj.code(), Some("invalid_external_id"));
 
     let bad_time = call(
         "channels.github.external_id",
         &json!({"created_ms": -1000, "kind": 1, "object_id": 1}),
     )
     .unwrap_err();
-    assert_eq!(bad_time.code, "invalid_external_id");
+    assert_eq!(bad_time.code(), Some("invalid_external_id"));
 
     // Outbox marker extraction picks the LAST valid 34-char `ob<32-hex>` marker and ignores invalid ones.
     let id1 = "ob00000000000000000000000000000001";
@@ -280,7 +280,7 @@ fn rate_limit_time_parsing_link_headers_and_url_normalization() {
         )
         .unwrap_err();
         assert_eq!(err.error_type, "ChannelError", "{bad_url}");
-        assert_eq!(err.code, "invalid_update", "{bad_url}");
+        assert_eq!(err.code(), Some("invalid_update"), "{bad_url}");
     }
     assert_eq!(
         call(

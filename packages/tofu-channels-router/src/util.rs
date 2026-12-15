@@ -278,16 +278,7 @@ pub fn py_str_or_empty(val: Option<&Value>) -> String {
 }
 
 /// Exact Python `str(val)` for JSON scalar values (0 -> "0", False -> "False", None -> "None").
-pub fn py_str(val: &Value) -> String {
-    match val {
-        Value::Null => "None".to_string(),
-        Value::Bool(true) => "True".to_string(),
-        Value::Bool(false) => "False".to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
+pub use tofu_contracts::py_compat::py_str_scalar as py_str;
 
 /// Extract optional integer (rejecting booleans when `strict_bool` is true).
 pub fn as_i64_strict(val: Option<&Value>) -> Option<i64> {

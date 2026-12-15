@@ -31,7 +31,7 @@ pub(in crate::engine::tools) fn tool_channel_send(
         Ok(k) => k,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                output: json!({"error": err.code(), "detail": err.message}).to_string(),
                 is_error: true,
             };
         }
@@ -154,7 +154,8 @@ pub(in crate::engine::tools) fn tool_channel_send(
         Ok(plan) => plan,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }
@@ -188,7 +189,7 @@ pub(in crate::engine::tools) fn tool_channel_send(
                 &attachments,
             ) {
                 return ToolRun::Finished {
-                    output: json!({"ok": false, "error": err.code, "detail": err.message})
+                    output: json!({"ok": false, "error": err.code(), "detail": err.message})
                         .to_string(),
                     is_error: true,
                 };
@@ -266,7 +267,8 @@ pub(in crate::engine::tools) fn tool_channel_send(
         Ok(rec) => json!({ "record": Value::Object(rec) }),
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"ok": false, "error": err.code, "detail": err.message}).to_string(),
+                output: json!({"ok": false, "error": err.code(), "detail": err.message})
+                    .to_string(),
                 is_error: true,
             };
         }
@@ -391,7 +393,7 @@ pub(in crate::engine::tools) fn tool_channel_configure_thread(
         Ok(k) => k,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                output: json!({"error": err.code(), "detail": err.message}).to_string(),
                 is_error: true,
             };
         }
@@ -519,7 +521,7 @@ pub(in crate::engine::tools) fn tool_channel_subscription(
         Ok(k) => k,
         Err(err) => {
             return ToolRun::Finished {
-                output: json!({"error": err.code, "detail": err.message}).to_string(),
+                output: json!({"error": err.code(), "detail": err.message}).to_string(),
                 is_error: true,
             };
         }

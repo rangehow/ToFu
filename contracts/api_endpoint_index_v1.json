@@ -15591,6 +15591,27 @@
     },
     {
       "method": "POST",
+      "path": "/api/v4/resources/hub/items/<item_id>/files/import-knowledge",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Download a file or sync a folder from a connected cloud drive or mounted storage into the owner's Knowledge Base",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/resources_hub/mod.rs"
+      ]
+    },
+    {
+      "method": "POST",
       "path": "/api/v4/resources/hub/items/<item_id>/files/read",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -15713,6 +15734,69 @@
       "handler": "get_observations",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/devices/fabric.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/public-pages",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List active revocable public deliverable share links (network/public_page) for the authenticated owner",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/public_pages.rs",
+      "handler": "handle_api",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/public_pages.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/public-pages",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Publish a report, slide deck, video, or artifact deliverable as a revocable public share link (network/public_page)",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/public_pages.rs",
+      "handler": "handle_api",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/public_pages.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/resources/public-pages/<token>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Revoke a published public deliverable share link",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/public_pages.rs",
+      "handler": "handle_api",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/public_pages.rs"
       ]
     },
     {
@@ -17793,6 +17877,153 @@
       "handler": "handle",
       "nativeOwner": [
         "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/reconcile/action/<plan_date>/<symbol>/status",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Record real adoption status (done/skipped/expired) with executed fill price, shares, and slippage",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/reconcile/adoption",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read persisted recommendation follow-through rate, mean execution slippage (bps), and recent adoption history",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/reconcile/plan",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Derive real-time Target Portfolio vs Actual Holdings reconciliation plan with explained skip gates",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/reconcile/target",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List owner-scoped target portfolio allocations and implied cash weight",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/reconcile/target",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Create or update a target portfolio allocation proposal or approved weight",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/v4/trading/reconcile/target/<symbol>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Delete a target portfolio allocation",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/reconcile/target/<symbol>/approve",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Approve a proposed target portfolio weight so it drives daily reconciliation",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "public": false,
+      "requiredScopes": [
+        "tasks"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs",
+      "handler": "handle",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/trading_reconcile.rs"
       ]
     },
     {

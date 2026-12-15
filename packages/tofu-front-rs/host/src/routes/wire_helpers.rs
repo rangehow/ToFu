@@ -270,9 +270,7 @@ pub(crate) fn is_strict_int(value: &Value) -> Option<i64> {
 
 /// Mirror `packages/tofu-front-rs/host/src/routes/conversations.rs`:
 /// strip trailing `/` and `\`.
-pub(crate) fn normalize_project_path(path: &str) -> String {
-    path.trim_end_matches(['/', '\\']).to_owned()
-}
+pub(crate) use tofu_bytes_util::normalize_project_path;
 
 /// Resolve symlinks on the longest existing ancestor and append remaining
 /// components lexically, matching Python `os.path.realpath` even when leaf

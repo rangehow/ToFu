@@ -475,6 +475,9 @@ pub(crate) fn verify_password_pbkdf2(password: &str, stored: &str) -> Option<boo
 }
 
 // ── Operator Credential Vault (`data/config/credentials_vault.json`) ──
+// TODO(enterprise): vault file (`credentials_vault.json`) and master key (`.secret_encryption.key`)
+// are host-global for personal deployments; multi-tenant deployments must partition secrets by
+// `(tenant_id, owner_user_id)` in a KMS-backed secret store.
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct KeyFileStamp {
@@ -798,12 +801,36 @@ pub(crate) fn vault_delete_entry(config_dir: &Path, name: &str) -> Result<bool, 
     Ok(deleted)
 }
 
-pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
-    let store_path = config_dir.join("credentials_vault.json");
-    let Ok(text) = std::fs::read_to_string(&store_path) else {
-        return Vec::new();
-    };
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
+async fn load_or_create_key_file_async(key_path: PathBuf) -> Result<FernetKey, String> {
+    if let Ok(meta) = tokio::fs::metadata(&key_path).await {
+        let stamp = key_file_stamp(&meta);
+        if let Some(stamp) = stamp {
+            if let Ok(cache) = key_file_cache().lock() {
+                if let Some((cached_stamp, cached_key)) = cache.get(&key_path) {
+                    if *cached_stamp == stamp {
+                        return Ok(cached_key.clone());
+                    }
+                }
+            }
+        }
+        let raw = tokio::fs::read_to_string(&key_path)
+            .await
+            .map_err(|err| format!("vault key unreadable: {err}"))?;
+        let key = FernetKey::from_b64(raw.trim())?;
+        if let Some(stamp) = stamp {
+            if let Ok(mut cache) = key_file_cache().lock() {
+                cache.insert(key_path, (stamp, key.clone()));
+            }
+        }
+        return Ok(key);
+    }
+    crate::spawn_blocking(move || load_or_create_key_file(&key_path))
+        .await
+        .map_err(|err| format!("vault key task panicked: {err}"))?
+}
+
+fn parse_vault_list_text(text: &str) -> Vec<Value> {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
     let Some(entries) = root.get("entries").and_then(Value::as_object) else {
@@ -818,6 +845,43 @@ pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
         }
     }
     out
+}
+
+pub(crate) fn vault_list_entries_raw(config_dir: &Path) -> Vec<Value> {
+    let store_path = config_dir.join("credentials_vault.json");
+    let Ok(text) = std::fs::read_to_string(&store_path) else {
+        return Vec::new();
+    };
+    parse_vault_list_text(&text)
+}
+
+pub(crate) async fn vault_get_entry_async(
+    config_dir: PathBuf,
+    name: String,
+) -> Result<Option<String>, VaultError> {
+    crate::spawn_blocking(move || vault_get_entry(&config_dir, &name))
+        .await
+        .map_err(|err| VaultError::Internal(format!("vault read task failed: {err}")))?
+}
+
+pub(crate) async fn vault_set_entry_async(
+    config_dir: PathBuf,
+    name: String,
+    value: String,
+    note: Option<String>,
+) -> Result<Value, VaultError> {
+    crate::spawn_blocking(move || vault_set_entry(&config_dir, &name, &value, note.as_deref()))
+        .await
+        .map_err(|err| VaultError::Internal(format!("vault write task failed: {err}")))?
+}
+
+pub(crate) async fn vault_delete_entry_async(
+    config_dir: PathBuf,
+    name: String,
+) -> Result<bool, VaultError> {
+    crate::spawn_blocking(move || vault_delete_entry(&config_dir, &name))
+        .await
+        .map_err(|err| VaultError::Internal(format!("vault delete task failed: {err}")))?
 }
 
 // ── Bound Secret Envelope (`packages/tofu-front-rs/host/src/routes/fernet.rs`) ──────────────────
@@ -920,8 +984,91 @@ pub(crate) fn open_bound_secret(
         .ok_or_else(|| "stored secret payload is invalid".to_owned())
 }
 
-/// Touch `<config_dir>/model_routing_secrets.<uid>.stamp` so Python's
-/// `LLMDispatcher` stat-poll picks up credential secret changes atomically.
+async fn load_secret_envelope_key_async(config_dir: &Path) -> Result<FernetKey, String> {
+    if let Ok(env_key) = std::env::var("TOFU_SECRET_ENCRYPTION_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return FernetKey::from_b64(trimmed)
+                .map_err(|_| "TOFU_SECRET_ENCRYPTION_KEY is not a valid Fernet key".to_owned());
+        }
+    }
+    load_or_create_key_file_async(config_dir.join(".secret_encryption.key")).await
+}
+
+pub(crate) async fn seal_bound_secret_async(
+    config_dir: &Path,
+    value: &str,
+    purpose: &str,
+    owner_user_id: i64,
+    record_id: &str,
+) -> Result<String, String> {
+    let purpose = purpose.trim();
+    let record_id = record_id.trim();
+    if purpose.is_empty() || purpose.len() > 128 {
+        return Err("secret purpose must be 1-128 characters".to_owned());
+    }
+    if record_id.is_empty() || record_id.len() > 256 {
+        return Err("secret record_id must be 1-256 characters".to_owned());
+    }
+    if owner_user_id <= 0 {
+        return Err("secret owner requires a positive user_id".to_owned());
+    }
+    let envelope = sort_json_value(&json!({
+        "owner_user_id": owner_user_id,
+        "purpose": purpose,
+        "record_id": record_id,
+        "value": value,
+        "version": 1,
+    }));
+    let plaintext = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
+    let key = load_secret_envelope_key_async(config_dir).await?;
+    key.encrypt(&plaintext)
+}
+
+pub(crate) async fn open_bound_secret_async(
+    config_dir: &Path,
+    ciphertext: &str,
+    purpose: &str,
+    owner_user_id: i64,
+    record_id: &str,
+) -> Result<String, String> {
+    let purpose = purpose.trim();
+    let record_id = record_id.trim();
+    if purpose.is_empty() || purpose.len() > 128 {
+        return Err("secret purpose must be 1-128 characters".to_owned());
+    }
+    if record_id.is_empty() || record_id.len() > 256 {
+        return Err("secret record_id must be 1-256 characters".to_owned());
+    }
+    if owner_user_id <= 0 {
+        return Err("secret owner requires a positive user_id".to_owned());
+    }
+    let key = load_secret_envelope_key_async(config_dir).await?;
+    let raw = key
+        .decrypt(ciphertext)
+        .map_err(|_| "stored secret could not be decrypted".to_owned())?;
+    let text =
+        String::from_utf8(raw).map_err(|_| "stored secret could not be decrypted".to_owned())?;
+    let envelope: Value = serde_json::from_str(&text)
+        .map_err(|_| "stored secret could not be decrypted".to_owned())?;
+    let Some(obj) = envelope.as_object() else {
+        return Err("stored secret ownership binding is invalid".to_owned());
+    };
+    if obj.get("version").and_then(Value::as_i64) != Some(1)
+        || obj.get("purpose").and_then(Value::as_str) != Some(purpose)
+        || obj.get("owner_user_id").and_then(Value::as_i64) != Some(owner_user_id)
+        || obj.get("record_id").and_then(Value::as_str) != Some(record_id)
+    {
+        return Err("stored secret ownership binding is invalid".to_owned());
+    }
+    obj.get("value")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "stored secret payload is invalid".to_owned())
+}
+
+/// Touch `<config_dir>/model_routing_secrets.<uid>.stamp` so secret consumers
+/// detect credential secret changes atomically.
 pub(crate) fn mark_model_routing_secrets_changed(config_dir: &Path, owner_user_id: i64) {
     let stamp = config_dir.join(format!("model_routing_secrets.{owner_user_id}.stamp"));
     let _ = std::fs::create_dir_all(config_dir);
@@ -936,6 +1083,27 @@ pub(crate) fn mark_model_routing_secrets_changed(config_dir: &Path, owner_user_i
     ));
     if std::fs::write(&tmp, token.as_bytes()).is_ok() {
         let _ = std::fs::rename(&tmp, &stamp);
+    }
+}
+
+/// Async non-blocking variant of [`mark_model_routing_secrets_changed`].
+pub(crate) async fn mark_model_routing_secrets_changed_async(
+    config_dir: &Path,
+    owner_user_id: i64,
+) {
+    let stamp = config_dir.join(format!("model_routing_secrets.{owner_user_id}.stamp"));
+    let _ = tokio::fs::create_dir_all(config_dir).await;
+    let token = format!(
+        "{}:{}\n",
+        now_seconds(),
+        random_hex(8).unwrap_or_else(|_| "0".to_owned())
+    );
+    let tmp = config_dir.join(format!(
+        ".model_routing_secrets.{owner_user_id}.{}.tmp",
+        std::process::id()
+    ));
+    if tokio::fs::write(&tmp, token.as_bytes()).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, &stamp).await;
     }
 }
 

@@ -27,24 +27,7 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(py_isspace)
 }
 
-fn py_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i != 0
-            } else if let Some(u) = n.as_u64() {
-                u != 0
-            } else {
-                n.as_f64().is_some_and(|f| f != 0.0)
-            }
-        }
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
+use tofu_contracts::py_compat::py_truthy;
 
 fn strict_int(value: &Value) -> Option<i64> {
     match value {

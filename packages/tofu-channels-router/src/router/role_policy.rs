@@ -230,7 +230,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(tool_err.error_type, "ChannelError");
-        assert_eq!(tool_err.code, "outside_review");
+        assert_eq!(tool_err.code(), Some("outside_review"));
 
         let att_err = channels::dispatch(
             "channels.tools.confine_review",
@@ -243,7 +243,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(att_err.error_type, "ChannelError");
-        assert_eq!(att_err.code, "attachments_not_allowed");
+        assert_eq!(att_err.code(), Some("attachments_not_allowed"));
     }
 
     #[test]

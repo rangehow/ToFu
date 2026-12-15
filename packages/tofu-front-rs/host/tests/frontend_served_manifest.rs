@@ -25,9 +25,9 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tofu_bytes_util::sha256_hex;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 
 /// The health/ready projections must not need storage; anything reaching this
@@ -63,10 +63,6 @@ impl ApiStoragePort for NoStorage {
     ) -> Result<Value, RouteStorageError> {
         Err(Self::refuse(operation))
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 fn repo_root() -> PathBuf {

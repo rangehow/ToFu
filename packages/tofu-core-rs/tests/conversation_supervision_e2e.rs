@@ -18,8 +18,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, PipeWriter};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -75,7 +74,7 @@ fn now_ms() -> u64 {
 
 struct IsolatedTofuDb {
     root: PathBuf,
-    lease: Option<UnixStream>,
+    lease: Option<PipeWriter>,
     worker: Option<JoinHandle<()>>,
     port: u16,
 }
@@ -92,8 +91,8 @@ impl IsolatedTofuDb {
             &mut AUTH_SECRET.to_vec(),
         )
         .unwrap();
-        let (lease, reader) = UnixStream::pair().unwrap();
-        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let (reader, lease) = std::io::pipe().unwrap();
+        let (ready, mut writer) = std::io::pipe().unwrap();
         let worker = thread::spawn(move || {
             serve_supervised(config, reader, &mut writer).unwrap();
         });

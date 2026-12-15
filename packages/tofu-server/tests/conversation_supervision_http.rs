@@ -3,6 +3,7 @@
 //! real `AuthGate`, real `NativeRoutes` + `ConversationSse` + `PushHub`,
 //! real `PendingHumanGateRegistry`, and a real isolated `tofu-db` authority.
 
+#![cfg(unix)]
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;

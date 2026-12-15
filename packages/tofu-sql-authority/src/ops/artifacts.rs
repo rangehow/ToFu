@@ -105,13 +105,8 @@ fn retention_limits() -> (i64, i64) {
 
 fn disk_free_mib() -> Option<i64> {
     let path = std::env::var("TOFU_DATA_DIR").ok().filter(|path| !path.is_empty()).unwrap_or_else(|| ".".into());
-    let path = std::ffi::CString::new(path).ok()?;
-    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is NUL-terminated and `stats` is a valid out pointer.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
-        return None;
-    }
-    Some((stats.f_bavail as u128 * stats.f_frsize as u128 / (1024 * 1024)) as i64)
+    let space = crate::platform::volume_space(std::path::Path::new(&path)).ok()?;
+    Some((space.available_bytes / (1024 * 1024)) as i64)
 }
 
 /// `_canonical_manifest_digest_input`.
@@ -134,10 +129,7 @@ fn tool_result_content_digest(content: &str, media: &str) -> String {
 fn random_cursor_key() -> String {
     // `secrets.token_hex(32)`: 32 bytes from the OS CSPRNG.
     let mut bytes = [0u8; 32];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes))
-        .is_ok();
-    if !filled {
+    if crate::platform::fill_os_random(&mut bytes).is_err() {
         bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     }

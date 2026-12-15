@@ -256,6 +256,21 @@
     if (projectReadOwnerWired) return;
     projectReadOwnerWired = true;
     projectReadPushHandler = function (frame) {
+      // Ignore frames targeting a different project/conversation than anything
+      // currently mounted so cross-project worker traffic never aborts/refetches
+      // the open project board.
+      if (frame && (typeof frame.projectKey === 'string' || typeof frame.conversationId === 'string')) {
+        var normP = function (p) { return typeof p === 'string' ? p.replace(/[/\\]+$/, '') : ''; };
+        var frameProj = normP(frame.projectKey);
+        var frameConv = typeof frame.conversationId === 'string' ? frame.conversationId : '';
+        var activeProj = normP(projectPath());
+        var sideProj = normP(sidebarPath());
+        var activeConv = activeRouterConversationId();
+        var mountedCoord = sidebar.querySelector('[data-coordinator-id]')?.dataset.coordinatorId || '';
+        var matchesProject = frameProj && (frameProj === activeProj || frameProj === sideProj);
+        var matchesConv = frameConv && (frameConv === activeConv || frameConv === mountedCoord);
+        if (!matchesProject && !matchesConv && (activeProj || sideProj || activeConv)) return;
+      }
       // A frame is newer than every read it precedes; do not let a read from
       // before the frame satisfy one started after it.
       resetProjectReadEpoch(false);
@@ -392,6 +407,14 @@
     return !!id && (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
       || id === globalRouter.conversationId() || id === routerWatchdog.conversationId());
   };
+  runtimeScope.coordinatorRoleForConversation = function (id) {
+    if (!id) return null;
+    if (id === globalRouter.conversationId()) return 'router';
+    if (id === routerWatchdog.conversationId()) return 'watchdog';
+    if (id === surface.coordinatorId() || id === sidebarSurface.coordinatorId()
+        || (typeof id === 'string' && id.startsWith('coordinator-'))) return 'lead';
+    return null;
+  };
   // Progress rounds seen in the open conversation (ui/tool_rounds.js) refresh the board.
   runtimeScope.observeCoordinatorProgress = function (progress) {
     resetProjectReadEpoch(false);
@@ -444,14 +467,21 @@
       mergeConversationCatalogRows([{ id: id, settings: { projectPath: path } }]);
     },
     adoptPage: function (page) {
-      for (const item of page.conversations) {
-        mergeConversationCatalogRows([{
+      if (!page || !Array.isArray(page.conversations) || page.conversations.length === 0) return;
+      var batch = [];
+      var ids = new Set();
+      for (var i = 0; i < page.conversations.length; i += 1) {
+        var item = page.conversations[i];
+        batch.push({
           id: item.conversationId, title: item.title, msgCount: item.turnCount,
           createdAt: item.createdAt, updatedAt: item.updatedAt, busy: item.busy === true,
           settings: { _coordinatorSource: item.coordinatorId, folderId: item.folderId },
-        }]);
-        var local = conversations.find(function (row) { return row.id === item.conversationId; });
-        if (local) local._localOnly = false;
+        });
+        ids.add(item.conversationId);
+      }
+      mergeConversationCatalogRows(batch);
+      for (var j = 0; j < conversations.length; j += 1) {
+        if (ids.has(conversations[j].id)) conversations[j]._localOnly = false;
       }
     },
     open: function (id) { if (typeof loadConversation === 'function') loadConversation(id); },

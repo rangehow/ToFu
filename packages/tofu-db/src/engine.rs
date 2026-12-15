@@ -5821,7 +5821,7 @@ mod tests {
     include!("engine_tests.rs");
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "engine_restart_open_tests.rs"]
 mod restart_open_tests;
 

@@ -6,7 +6,7 @@
 # the browser and runs `tofu-node --tray` (packages/tofu-cli/src/desktop_launcher.rs).
 # There is no PyInstaller, bundled interpreter or `_internal/` tree.
 #
-# Usage: scripts/build_desktop_bundle.sh [--skip-build] [--deb] [--out DIR]
+# Usage: scripts/build_desktop_bundle.sh [--skip-build] [--deb] [--out DIR] [--bin-dir DIR] [--profile release|dist]
 #
 # Outputs (Linux):   dist/Tofu-<version>-linux-<arch>.tar.gz
 #                    dist/Tofu-<version>-linux-<arch>.deb   (with --deb)
@@ -20,12 +20,16 @@ cd "$ROOT"
 
 SKIP_BUILD=0
 BUILD_DEB=0
+BIN_DIR=""
+PROFILE=""
 OUT="${TOFU_DIST_DIR:-$ROOT/dist}"
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
     --deb) BUILD_DEB=1; shift ;;
     --out) OUT="${2:?--out requires a directory}"; shift 2 ;;
+    --bin-dir) BIN_DIR="${2:?--bin-dir requires a directory}"; shift 2 ;;
+    --profile) PROFILE="${2:?--profile requires release or dist}"; shift 2 ;;
     -h|--help)
       sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -48,15 +52,20 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 fi
 
 STAGE="$OUT/desktop/Tofu"
-scripts/stage_native_bundle.sh "$STAGE" "$VERSION"
+STAGE_ARGS=()
+[[ -n "$PROFILE" ]] && STAGE_ARGS+=(--profile "$PROFILE")
+[[ -n "$BIN_DIR" ]] && STAGE_ARGS+=(--bin-dir "$BIN_DIR")
+scripts/stage_native_bundle.sh "${STAGE_ARGS[@]}" "$STAGE" "$VERSION"
 
 # Desktop entry payload. `Tofu` is the same binary; argv[0] selects the
 # launcher. Native Windows keeps the `.exe` suffix and does not take the Linux
 # menu/install metadata.
-if [[ -f "$STAGE/target/release/tofu.exe" ]]; then
+if [[ -f "$STAGE/bin/tofu.exe" ]]; then
+  cp "$STAGE/bin/tofu.exe" "$STAGE/Tofu.exe"
+elif [[ -f "$STAGE/target/release/tofu.exe" ]]; then
   cp "$STAGE/target/release/tofu.exe" "$STAGE/Tofu.exe"
 else
-  cp "$STAGE/target/release/tofu" "$STAGE/Tofu"
+  cp "$STAGE/bin/tofu" "$STAGE/Tofu"
   cp desktop/tofu.desktop "$STAGE/tofu.desktop"
   cp desktop/install-linux.sh "$STAGE/install.sh"
   chmod +x "$STAGE/Tofu" "$STAGE/install.sh" 2>/dev/null || true
@@ -157,12 +166,28 @@ PLIST
       aarch64|arm64) ARCH=aarch64 ;;
       *) echo "unsupported Windows architecture: $(uname -m)" >&2; exit 1 ;;
     esac
-    # A portable ZIP must not silently omit a production binary. Check the
-    # staged tree rather than the source tree so launcher and payload agree.
+    # A portable ZIP must not silently omit a production binary, contract, or
+    # built frontend manifest. Check the staged tree so launcher and payload agree.
     for required in \
       VERSION \
-      static/dashboard.html \
+      .tofu-prebuilt \
+      index.html \
+      static/vite/manifest.json \
+      contracts/storage_v2.json \
+      contracts/native_storage_connection_v2.json \
+      README-Windows.txt \
+      Create-Tofu-Shortcut.ps1 \
       Tofu.exe \
+      bin/tofu.exe \
+      bin/tofu-manager.exe \
+      bin/tofu-db.exe \
+      bin/tofu-sql-authority.exe \
+      bin/tofu-engine.exe \
+      bin/tofu-server.exe \
+      bin/tofu-mcp-host.exe \
+      bin/tofu-project-cli.exe \
+      bin/tofu-overleaf-mcp.exe \
+      bin/tofu-node.exe \
       target/release/tofu.exe \
       target/release/tofu-manager.exe \
       target/release/tofu-db.exe \
@@ -173,8 +198,14 @@ PLIST
       target/release/tofu-project-cli.exe \
       target/release/tofu-overleaf-mcp.exe \
       target/release/tofu-node.exe; do
-      [[ -s "$STAGE/$required" ]] || { echo "incomplete staged payload: $required" >&2; exit 1; }
+      [[ -e "$STAGE/$required" ]] || { echo "incomplete staged payload: $required" >&2; exit 1; }
+      if [[ "$required" != ".tofu-prebuilt" ]]; then
+        [[ -s "$STAGE/$required" ]] || { echo "empty staged payload file: $required" >&2; exit 1; }
+      fi
     done
+    if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
+      node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet >/dev/null
+    fi
 
     POWERSHELL=""
     for candidate in pwsh powershell powershell.exe; do

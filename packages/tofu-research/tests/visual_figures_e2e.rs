@@ -74,6 +74,8 @@ fn sample_paradigm_contrast() -> ParadigmContrastSpec {
         ],
         invariant_callout: "Theorem 1: Zero first-order logit bias".to_string(),
         palette: Some("editorial".to_string()),
+        compact: false,
+        suppress_sublabels: false,
     }
 }
 
@@ -485,8 +487,8 @@ fn sample_multipanel() -> MultiPanelSpec {
             ),
         ],
         palette: Some("editorial".to_string()),
-        panel_width_cm: Some(4.2),
-        panel_height_cm: Some(3.8),
+        panel_width_cm: None,
+        panel_height_cm: None,
     }
 }
 
@@ -726,6 +728,7 @@ fn sample_algorithm() -> AlgorithmSpec {
             },
         ],
         complexity: Some("$\\mathcal{O}(d r)$ per token, zero extra attention passes".to_string()),
+        wide: false,
     }
 }
 
@@ -742,6 +745,8 @@ fn sample_booktabs_table() -> TableSpec {
         caption: "Main comparison on 128K-context benchmarks (Llama-3.1-8B-Instruct, 12.5\\% KV budget, mean $\\pm$ std over 3 seeds). Best results are \\textbf{bold} and second-best are \\underline{underlined}.".to_string(),
         label: "tab:main".to_string(),
         wide: true,
+        caption_below: false,
+        footnote: None,
         column_groups: vec![
             ColumnGroup {
                 title: "LongBench-128K".to_string(),
@@ -936,25 +941,130 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
     let out_dir = PathBuf::from(out_dir_str);
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    // 1. Compile all 12 standalone vector figures + takeaway box and render 200-DPI PNGs.
-    let standalone_figs = [
-        ("01_paradigm_contrast", &fig_paradigm),
-        ("02_staged_pipeline", &fig_pipeline),
-        ("03_scaling_curve", &fig_scaling),
-        ("04_ablation_bar", &fig_ablation),
-        ("05_pareto_frontier", &fig_pareto),
-        ("06_multipanel_groupplot", &fig_multipanel),
-        ("07_sensitivity_heatmap", &fig_heatmap),
-        ("08_architecture_flow", &fig_arch),
-        ("09_stacked_latency_bar", &fig_stacked),
-        ("10_radar_profile", &fig_radar),
-        ("11_qualitative_case", &fig_case),
-        ("12_composite_teaser", &fig_composite),
+    // 1. Compile all 12 standalone vector figures + Nature 2x2 multipanel + ACL palette curve
+    //    + standalone booktabs table + algorithm/takeaway box and render 200-DPI PNGs.
+    let fig_mp_2x2 = figures::render_multipanel_line_tex(&MultiPanelSpec {
+        panels: vec![
+            sample_multipanel().panels[0].clone(),
+            sample_multipanel().panels[1].clone(),
+            sample_multipanel().panels[2].clone(),
+            LineChartSpec {
+                xlabel: "KV Budget (%)".to_string(),
+                ylabel: "Summ. ROUGE-L".to_string(),
+                title: Some("Long Summarization".to_string()),
+                log_x: false,
+                reference_line: Some(("Full-KV".to_string(), 34.2)),
+                vertical_marker: None,
+                annotations: Vec::new(),
+                width_cm: None,
+                height_cm: None,
+                palette: Some("nature".to_string()),
+                series: vec![
+                    LineSeries {
+                        name: "SpecFold (Ours)".to_string(),
+                        is_ours: true,
+                        dashed: false,
+                        points: [5.0, 12.5, 25.0, 50.0]
+                            .into_iter()
+                            .zip([31.4, 33.1, 33.8, 34.0])
+                            .map(|(x, y)| LinePoint {
+                                x,
+                                y,
+                                err: Some(0.4),
+                            })
+                            .collect(),
+                    },
+                    LineSeries {
+                        name: "SnapKV".to_string(),
+                        is_ours: false,
+                        dashed: false,
+                        points: [5.0, 12.5, 25.0, 50.0]
+                            .into_iter()
+                            .zip([24.2, 27.6, 30.1, 32.0])
+                            .map(|(x, y)| LinePoint {
+                                x,
+                                y,
+                                err: Some(0.6),
+                            })
+                            .collect(),
+                    },
+                    LineSeries {
+                        name: "H2O".to_string(),
+                        is_ours: false,
+                        dashed: true,
+                        points: [5.0, 12.5, 25.0, 50.0]
+                            .into_iter()
+                            .zip([21.8, 25.1, 28.0, 30.8])
+                            .map(|(x, y)| LinePoint {
+                                x,
+                                y,
+                                err: Some(0.7),
+                            })
+                            .collect(),
+                    },
+                ],
+            },
+        ],
+        palette: Some("nature".to_string()),
+        panel_width_cm: None,
+        panel_height_cm: None,
+    });
+    let mut acl_scaling_spec = sample_scaling_curve();
+    acl_scaling_spec.palette = Some("acl".to_string());
+    let fig_acl_scaling = figures::render_line_chart_tex(&acl_scaling_spec);
+
+    let standalone_figs: Vec<(&str, &str, PalettePreset)> = vec![
+        (
+            "01_paradigm_contrast",
+            &fig_paradigm,
+            PalettePreset::Editorial,
+        ),
+        (
+            "02_staged_pipeline",
+            &fig_pipeline,
+            PalettePreset::Editorial,
+        ),
+        ("03_scaling_curve", &fig_scaling, PalettePreset::Editorial),
+        ("04_ablation_bar", &fig_ablation, PalettePreset::Editorial),
+        ("05_pareto_frontier", &fig_pareto, PalettePreset::Editorial),
+        (
+            "06_multipanel_groupplot",
+            &fig_multipanel,
+            PalettePreset::Editorial,
+        ),
+        (
+            "07_sensitivity_heatmap",
+            &fig_heatmap,
+            PalettePreset::Editorial,
+        ),
+        ("08_architecture_flow", &fig_arch, PalettePreset::Editorial),
+        (
+            "09_stacked_latency_bar",
+            &fig_stacked,
+            PalettePreset::Editorial,
+        ),
+        ("10_radar_profile", &fig_radar, PalettePreset::Editorial),
+        ("11_qualitative_case", &fig_case, PalettePreset::Editorial),
+        (
+            "12_composite_teaser",
+            &fig_composite,
+            PalettePreset::Editorial,
+        ),
+        (
+            "13_multipanel_2x2_nature",
+            &fig_mp_2x2,
+            PalettePreset::Nature,
+        ),
+        (
+            "14_scaling_acl_palette",
+            &fig_acl_scaling,
+            PalettePreset::Acl,
+        ),
     ];
-    for (name, body) in standalone_figs {
+    for (name, body, pal) in standalone_figs {
         let dir = out_dir.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let tex = figures::wrap_standalone_tex(body, PalettePreset::Editorial);
+        let tex = figures::wrap_standalone_tex(body, pal);
         let tex_name = format!("{name}.tex");
         std::fs::write(dir.join(&tex_name), tex).unwrap();
         let (ok, log) = compile_pdflatex(&dir, &tex_name, 2);
@@ -1087,9 +1197,15 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
           \\caption{{Qualitative 128K multi-hop error analysis. Hard eviction discards the quiet bridge clause at token 41K, whereas \\textsc{{SpecFold}} preserves its Gram subspace and retrieves Annex IX-b verbatim.}}\n\
           \\label{{fig:case}}\n\
           \\end{{figure*}}\n\n\
-         \\section{{Limitations and Conclusion}}\n\
-         Our spectral invariant assumes approximate low-rank key energy over evicted chunks; synthetic uniform-random key sequences degrade linearly with $r/B$. \
-         In natural language, however, key spectra decay rapidly, allowing \\textsc{{SpecFold}} to preserve long-range retrieval at a fraction of Full-KV cost.\n"
+         \\section{{Conclusion}}\n\
+         We introduced \\textsc{{SpecFold}}, a streaming spectral-folding operator that preserves the evicted key-value Gram matrix $\\mathbf{{K}}_e^\\top \\mathbf{{V}}_e$ with $\\mathcal{{O}}(d r)$ per-token cost. \
+         Across LongBench-128K and RULER at a 12.5\\% KV memory budget, \\textsc{{SpecFold}} eliminates the 64K retrieval cliff (+18.7 points QA over SnapKV) while achieving $2.9\\times$ faster decoding than Full-KV attention.\n\n\
+         \\section*{{Limitations}}\n\
+         Our spectral invariant assumes approximate low-rank key energy over evicted chunks; synthetic uniform-random key sequences with flat singular spectra degrade linearly with $r/B$. \
+         In addition, our evaluations cover English long-context benchmarks on 8B-parameter models and have not yet been verified on multilingual 70B deployments.\n\n\
+         \\section*{{Ethics Statement}}\n\
+         All experiments rely solely on publicly released academic benchmarks (LongBench and RULER) and open-weights models without human-subject data collection or personally identifiable information. \
+         Reducing KV memory footprint lowers inference energy consumption for long-context language models.\n"
     );
 
     let bib_block = "\\begin{thebibliography}{9}\n\\small\n\
@@ -1098,9 +1214,9 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
         \\bibitem{li2024} Yuhong Li, Yingbing Huang, Bowen Yang, Bharat Venkitesh, Acyr Locatelli, Hanchen Ye, Tianle Cai, Patrick Lewis, and Deming Chen. SnapKV: LLM Knows What You are Looking for Before Generation. NeurIPS 2024.\n\
         \\end{thebibliography}";
 
-    let extra_preamble = figures::figure_preamble_packages(PalettePreset::Editorial);
+    let extra_preamble = figures::figure_preamble_packages(PalettePreset::Acl);
     let main_tex = venue::frame_fallback_ccfa_tex(
-        "ICML 2026 Conference Submission",
+        "ACL 2027 Conference Submission",
         "SpecFold: Gram-Preserving Spectral Folding for Long-Context KV Compression",
         "Anonymous Authors",
         abstract_body,
@@ -1109,7 +1225,7 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
         &extra_preamble,
         true,
     );
-    std::fs::write(paper_dir.join("main.tex"), main_tex).unwrap();
+    std::fs::write(paper_dir.join("main.tex"), &main_tex).unwrap();
 
     let (ok, log) = compile_pdflatex(&paper_dir, "main.tex", 3);
     assert!(ok, "paper main.tex failed pdflatex:\n{log}");
@@ -1133,8 +1249,25 @@ fn all_ccfa_figure_archetypes_tables_and_paper_frame_compile_cleanly() {
     );
     let body_pages = qa["body_pages"].as_u64().unwrap_or(0);
     assert!(
-        body_pages >= 2,
-        "FloatBarrier must report true multi-page body_pages (>= 2), got: {qa}"
+        (2..=8).contains(&body_pages),
+        "ACL body_pages must be in 2..=8 (excluding Limitations/Ethics/Refs), got: {qa}"
+    );
+    let catalogue = venue::shipped_catalogue();
+    let conformance = venue::audit_venue_conformance(
+        "ACL 2027",
+        "submission",
+        Some("long"),
+        &main_tex,
+        &[("body".to_string(), paper_body.clone())],
+        Some(&qa),
+        None,
+        &catalogue,
+    );
+    eprintln!("ACL VENUE CONFORMANCE: {conformance}");
+    assert_eq!(
+        conformance["passed"],
+        json!(true),
+        "ACL 2027 showcase paper must pass venue conformance gate: {conformance}"
     );
 
     let status = Command::new("pdftoppm")

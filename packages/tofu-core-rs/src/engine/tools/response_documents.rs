@@ -1,11 +1,14 @@
 //! Publish immutable text files from the existing managed conversation root.
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd,
+    unix::fs::{MetadataExt, OpenOptionsExt},
+};
 use std::{
     fs::{File, Metadata, OpenOptions},
     io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
     path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
@@ -185,6 +188,7 @@ pub(in crate::engine) fn rich_response_specification() -> Value {
         .expect("publish_rich_response tool contract")
 }
 
+#[cfg(unix)]
 fn open_file_without_links(path: &Path) -> io::Result<File> {
     let mut components = path.components().peekable();
     if components.next() != Some(Component::RootDir) {
@@ -209,20 +213,102 @@ fn open_file_without_links(path: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
+#[cfg(not(unix))]
+fn open_file_without_links(path: &Path) -> io::Result<File> {
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut current = PathBuf::new();
+    let mut components = path.components().peekable();
+    let mut saw_normal = false;
+    while let Some(component) = components.next() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                if saw_normal {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                current.push(component.as_os_str());
+            }
+            Component::Normal(name) => {
+                saw_normal = true;
+                current.push(name);
+                let meta = std::fs::symlink_metadata(&current)?;
+                if meta.file_type().is_symlink() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                #[cfg(windows)]
+                if (meta.file_attributes() & crate::engine::win32::FILE_ATTRIBUTE_REPARSE_POINT)
+                    != 0
+                {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                if components.peek().is_some() {
+                    if !meta.file_type().is_dir() {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                } else if !meta.file_type().is_file() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    opts.custom_flags(crate::engine::win32::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = opts.open(&current)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    if (meta.file_attributes() & crate::engine::win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
 fn same_snapshot(first: &Metadata, second: &Metadata) -> bool {
-    first.dev() == second.dev()
-        && first.ino() == second.ino()
-        && first.nlink() == second.nlink()
-        && first.len() == second.len()
-        && (first.mtime(), first.mtime_nsec()) == (second.mtime(), second.mtime_nsec())
-        && (first.ctime(), first.ctime_nsec()) == (second.ctime(), second.ctime_nsec())
+    #[cfg(unix)]
+    {
+        first.dev() == second.dev()
+            && first.ino() == second.ino()
+            && first.nlink() == second.nlink()
+            && first.len() == second.len()
+            && (first.mtime(), first.mtime_nsec()) == (second.mtime(), second.mtime_nsec())
+            && (first.ctime(), first.ctime_nsec()) == (second.ctime(), second.ctime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        first.len() == second.len()
+            && first.last_write_time() == second.last_write_time()
+            && first.creation_time() == second.creation_time()
+            && first.file_attributes() == second.file_attributes()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        first.len() == second.len() && first.modified().ok() == second.modified().ok()
+    }
 }
 
 fn read_snapshot(path: &Path, cancel: &CancelToken) -> io::Result<Vec<u8>> {
     let mut source = open_file_without_links(path)?;
     let original = source.metadata()?;
     // A second name may refer to an inode outside the verified workspace.
-    if !original.is_file() || original.nlink() != 1 {
+    #[cfg(unix)]
+    let invalid_file = !original.is_file() || original.nlink() != 1;
+    #[cfg(windows)]
+    let invalid_file = !original.is_file()
+        || (original.file_attributes() & crate::engine::win32::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    #[cfg(not(any(unix, windows)))]
+    let invalid_file = !original.is_file();
+    if invalid_file {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut bytes = Vec::new();

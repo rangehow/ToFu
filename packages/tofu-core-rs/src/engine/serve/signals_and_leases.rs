@@ -49,6 +49,15 @@ pub(super) fn current_hostname() -> String {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
     "localhost".to_owned()
 }
 
@@ -83,7 +92,19 @@ pub(super) fn manager_process_alive(manager_pid: u32, manager_start: Option<u64>
         // SAFETY: signal 0 checks process existence without delivering a signal.
         unsafe { libc::kill(manager_pid as libc::pid_t, 0) == 0 }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if !crate::engine::win32::pid_is_alive(manager_pid) {
+            return false;
+        }
+        if let Some(expected) = manager_start {
+            if let Some(actual) = crate::engine::win32::process_start_ticks(manager_pid) {
+                return actual == expected;
+            }
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (manager_pid, manager_start);
         true
@@ -358,6 +379,47 @@ impl Drop for ManagerFdWatcher {
     }
 }
 
+/// Dedicated watcher thread observing EOF on the manager-provided `stdin` pipe
+/// on Windows (`tofu-manager.exe` spawns `tofu-engine.exe` with `Stdio::piped()`
+/// on stdin and closes the writer when stopping gracefully or exiting).
+#[cfg(windows)]
+pub(super) struct ManagerStdinWatcher {
+    disarmed: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl ManagerStdinWatcher {
+    pub(super) fn start(on_eof: impl Fn() + Send + 'static) -> io::Result<Self> {
+        let disarmed = Arc::new(AtomicBool::new(false));
+        let thread_disarmed = Arc::clone(&disarmed);
+        thread::Builder::new()
+            .name("tofu-manager-stdin".into())
+            .spawn(move || {
+                let mut stdin = io::stdin();
+                let mut buf = [0u8; 64];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if !thread_disarmed.load(Ordering::SeqCst) {
+                    on_eof();
+                }
+            })?;
+        Ok(Self { disarmed })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ManagerStdinWatcher {
+    fn drop(&mut self) {
+        self.disarmed.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Atomically publish a private (`0600`) JSON file via same-directory temp+rename.
 pub fn write_control_file_atomic(path: &Path, payload: &Value) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -618,6 +680,122 @@ pub(super) mod signals {
                 let _ = watcher.join();
             }
         }
+    }
+}
+
+#[cfg(windows)]
+pub(super) mod signals {
+    use super::*;
+    use crate::engine::win32;
+
+    static STOP_SIGNAL: AtomicI32 = AtomicI32::new(-1);
+    static CTRL_STATE: std::sync::OnceLock<Arc<(Mutex<CtrlState>, Condvar)>> =
+        std::sync::OnceLock::new();
+
+    #[derive(Default)]
+    struct CtrlState {
+        pending: bool,
+        closed: bool,
+    }
+
+    fn ctrl_state() -> &'static Arc<(Mutex<CtrlState>, Condvar)> {
+        CTRL_STATE.get_or_init(|| Arc::new((Mutex::new(CtrlState::default()), Condvar::new())))
+    }
+
+    /// Which stop signal arrived, if any (`SIGINT` for Ctrl-C/Ctrl-Break,
+    /// `SIGTERM` for console close/logoff/shutdown).
+    pub(crate) fn stop_signal() -> Option<i32> {
+        match STOP_SIGNAL.load(Ordering::Acquire) {
+            sig if sig > 0 => Some(sig),
+            _ => None,
+        }
+    }
+
+    extern "system" fn handle_console_ctrl(ctrl_type: u32) -> win32::Bool {
+        let mapped = match ctrl_type {
+            win32::CTRL_C_EVENT | win32::CTRL_BREAK_EVENT => libc::SIGINT,
+            win32::CTRL_CLOSE_EVENT | win32::CTRL_LOGOFF_EVENT | win32::CTRL_SHUTDOWN_EVENT => {
+                libc::SIGTERM
+            }
+            _ => return 0,
+        };
+        STOP_SIGNAL.store(mapped, Ordering::Release);
+        let (lock, cv) = &**ctrl_state();
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = true;
+            cv.notify_all();
+        }
+        1
+    }
+
+    pub struct SignalGuard {
+        installed: bool,
+        watcher: Option<JoinHandle<()>>,
+    }
+
+    impl SignalGuard {
+        pub fn install(on_stop: impl Fn() + Send + 'static) -> io::Result<Self> {
+            STOP_SIGNAL.store(-1, Ordering::Release);
+            let state = Arc::clone(ctrl_state());
+            {
+                let (lock, _) = &*state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pending = false;
+                guard.closed = false;
+            }
+            let installed = win32::install_ctrl_handler(handle_console_ctrl);
+            let watcher_state = Arc::clone(&state);
+            let watcher = thread::Builder::new()
+                .name("tofu-win-ctrl-watcher".into())
+                .spawn(move || {
+                    let (lock, cv) = &*watcher_state;
+                    loop {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !guard.pending && !guard.closed {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let fire = guard.pending;
+                        guard.pending = false;
+                        let closed = guard.closed;
+                        drop(guard);
+                        if fire {
+                            on_stop();
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
+                })?;
+            Ok(Self {
+                installed,
+                watcher: Some(watcher),
+            })
+        }
+    }
+
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            if self.installed {
+                let _ = win32::remove_ctrl_handler(handle_console_ctrl);
+                self.installed = false;
+            }
+            let (lock, cv) = &**ctrl_state();
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.closed = true;
+                cv.notify_all();
+            }
+            if let Some(watcher) = self.watcher.take() {
+                let _ = watcher.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) mod signals {
+    pub(crate) fn stop_signal() -> Option<i32> {
+        None
     }
 }
 

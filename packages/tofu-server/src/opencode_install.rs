@@ -8,13 +8,13 @@ use std::{
     fs::{self, File, OpenOptions},
     future::Future,
     io::{self, BufReader, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -135,12 +135,18 @@ fn prepare_at(
     find_installed: impl FnOnce() -> Option<PathBuf>,
 ) -> InstallResult<Preparation> {
     fs::create_dir_all(bin).map_err(|_| "install_failed")?;
-    let lock = OpenOptions::new()
+    let mut lock_opts = OpenOptions::new();
+    lock_opts
         .read(true)
         .write(true)
         .create(true)
-        .truncate(false)
-        .mode(0o600)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock = lock_opts
         .open(bin.join(".tofu-opencode-install.lock"))
         .map_err(|_| "install_failed")?;
     fs2::FileExt::lock_exclusive(&lock).map_err(|_| "install_failed")?;
@@ -314,10 +320,14 @@ fn publish(payload: &Path, staging: &Staging, compressed: bool) -> InstallResult
         return Err("install_failed");
     }
     staged.flush().map_err(|_| "install_failed")?;
-    staged
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))
-        .map_err(|_| "install_failed")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))
+            .map_err(|_| "install_failed")?;
+    }
     staged.as_file().sync_all().map_err(|_| "install_failed")?;
     fs::hard_link(staged.path(), target).map_err(|error| match error.kind() {
         io::ErrorKind::AlreadyExists => "destination_exists",
@@ -329,6 +339,7 @@ fn is_binary_member(path: &[u8]) -> bool {
     path == b"opencode" || path.ends_with(b"/opencode")
 }
 
+#[cfg(unix)]
 fn copy_executable_tar(payload: &Path, staged: &mut NamedTempFile) -> InstallResult<()> {
     let input = File::open(payload).map_err(|_| "install_failed")?;
     let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(input)));
@@ -345,6 +356,11 @@ fn copy_executable_tar(payload: &Path, staged: &mut NamedTempFile) -> InstallRes
     }
     io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(|_| "archive_invalid")?;
     found.then_some(()).ok_or("archive_invalid")
+}
+
+#[cfg(not(unix))]
+fn copy_executable_tar(_payload: &Path, _staged: &mut NamedTempFile) -> InstallResult<()> {
+    Err("archive_invalid")
 }
 
 fn copy_executable_zip(payload: &Path, staged: &mut NamedTempFile) -> InstallResult<()> {
@@ -427,6 +443,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn tar_publish_extracts_single_binary() {
         let root = tempfile::tempdir().unwrap();

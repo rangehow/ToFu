@@ -50,13 +50,54 @@ function plaque(ctx: Ctx, x: number, y: number, width: number, height: number) {
   ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
 }
 
-export function paintPlaceSign(ctx: Ctx, family: string, label: string, x: number, y: number, scale: number, maxWidth: number) {
-  const size = Math.max(11, 11 * scale), height = size + PADDING;
-  ctx.font = `650 ${size}px ${family}`;
-  const name = fitLabel(label, maxWidth - PADDING * 2, value => ctx.measureText(value).width);
-  if (!name) return;
-  plaque(ctx, x, y - height / 2, ctx.measureText(name).width + PADDING * 2, height);
-  ctx.fillStyle = CREAM; ctx.fillText(name, x + PADDING, y + 0.5);
+const placeSignCache = new Map<string, { key: string; layer: HTMLCanvasElement | null; width: number; height: number }>();
+
+export function paintPlaceSign(
+  ctx: Ctx,
+  family: string,
+  label: string,
+  x: number,
+  y: number,
+  scale: number,
+  maxWidth: number,
+  density = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+) {
+  const size = Math.max(11, Math.round(11 * scale)), height = size + PADDING;
+  const space = Math.floor(maxWidth);
+  const key = `${family}|${size}|${space}|${density}`;
+  let entry = placeSignCache.get(label);
+  if (entry?.key !== key) {
+    const layer = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+    const g = layer?.getContext('2d') ?? null;
+    if (!layer || !g) {
+      ctx.font = `650 ${size}px ${family}`;
+      const name = fitLabel(label, maxWidth - PADDING * 2, value => ctx.measureText(value).width);
+      if (!name) return;
+      plaque(ctx, x, y - height / 2, ctx.measureText(name).width + PADDING * 2, height);
+      ctx.fillStyle = CREAM; ctx.fillText(name, x + PADDING, y + 0.5);
+      return;
+    }
+    const font = `650 ${size}px ${family}`;
+    g.font = font;
+    const name = fitLabel(label, space - PADDING * 2, value => g.measureText(value).width);
+    if (!name) {
+      placeSignCache.set(label, { key, layer: null, width: 0, height });
+      return;
+    }
+    const width = g.measureText(name).width + PADDING * 2;
+    layer.width = Math.ceil((width + 2) * density);
+    layer.height = Math.ceil((height + 2) * density);
+    g.scale(density, density);
+    plaque(g, 0, 0, width, height);
+    g.font = font;
+    g.fillStyle = CREAM;
+    g.fillText(name, PADDING, height / 2 + 0.5);
+    entry = { key, layer, width, height };
+    placeSignCache.set(label, entry);
+  }
+  if (entry.layer) {
+    ctx.drawImage(entry.layer, Math.round(x), Math.round(y - entry.height / 2), entry.layer.width / density, entry.layer.height / density);
+  }
 }
 
 export function createRoomSigns(family: string) {

@@ -13,11 +13,14 @@ use crate::http_client::{self, percent_encode};
 use crate::login_url::parse_env_boolean;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -293,34 +296,53 @@ pub fn configured_port_snapshot(project: &Path, ambient: &Env) -> Value {
     }
 }
 
-/// Read filesystem disk usage for `path` via `libc::statvfs`.
+/// Read filesystem disk usage for `path`.
 pub fn disk_snapshot(path: &Path) -> Value {
     let target = if path.exists() {
         path
     } else {
-        path.parent().unwrap_or(Path::new("/"))
+        path.parent().unwrap_or(Path::new("."))
     };
-    let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) else {
-        return json!({"error": "invalid path"});
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return json!({"error": std::io::Error::last_os_error().to_string()});
+    #[cfg(unix)]
+    {
+        let Ok(cpath) = CString::new(target.as_os_str().as_bytes()) else {
+            return json!({"error": "invalid path"});
+        };
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return json!({"error": std::io::Error::last_os_error().to_string()});
+        }
+        let frsize = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        let total = (stat.f_blocks as u64).saturating_mul(frsize);
+        let free = (stat.f_bavail as u64).saturating_mul(frsize);
+        let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(frsize));
+        json!({
+            "totalBytes": total,
+            "usedBytes": used,
+            "freeBytes": free,
+        })
     }
-    let frsize = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
-    } else {
-        stat.f_bsize as u64
-    };
-    let total = (stat.f_blocks as u64).saturating_mul(frsize);
-    let free = (stat.f_bavail as u64).saturating_mul(frsize);
-    let used = total.saturating_sub((stat.f_bfree as u64).saturating_mul(frsize));
-    json!({
-        "totalBytes": total,
-        "usedBytes": used,
-        "freeBytes": free,
-    })
+    #[cfg(windows)]
+    {
+        match tofu_manager::win32::disk_capacity_bytes(target) {
+            (Some(total), Some(free)) => json!({
+                "totalBytes": total,
+                "usedBytes": total.saturating_sub(free),
+                "freeBytes": free,
+            }),
+            _ => json!({"error": "GetDiskFreeSpaceExW failed"}),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target;
+        json!({"error": "disk usage unsupported on this platform"})
+    }
 }
 
 fn read_first_text(paths: &[&str]) -> Option<String> {
@@ -389,6 +411,7 @@ pub fn cgroup_memory_snapshot(worker_pid: Option<i64>) -> Value {
     let oom_kills = parse_counter(events.as_deref(), "oom_kill");
     let failcnt =
         finite_bytes(read_first_text(&["/sys/fs/cgroup/memory/memory.failcnt"]).as_deref());
+    #[cfg(unix)]
     let worker_rss = worker_pid.filter(|&pid| pid > 0).and_then(|pid| {
         let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         let rss_pages = text.split_whitespace().nth(1)?.parse::<u64>().ok()?;
@@ -399,6 +422,11 @@ pub fn cgroup_memory_snapshot(worker_pid: Option<i64>) -> Value {
             None
         }
     });
+    #[cfg(not(unix))]
+    let worker_rss: Option<u64> = {
+        let _ = worker_pid;
+        None
+    };
     let usage_pct = match (usage, limit) {
         (Some(u), Some(l)) if l > 0 => Some(((u as f64) * 1000.0 / (l as f64)).round() / 10.0),
         _ => None,
@@ -522,7 +550,10 @@ fn legacy_snapshot_inventory(data_dir: &Path) -> Value {
                 continue;
             };
             let size = meta.len();
+            #[cfg(unix)]
             let alloc = meta.blocks().saturating_mul(512);
+            #[cfg(not(unix))]
+            let alloc = size;
             if is_published {
                 published_count += 1;
                 published_bytes = published_bytes.saturating_add(size);
@@ -543,9 +574,29 @@ fn legacy_snapshot_inventory(data_dir: &Path) -> Value {
         "temporaryAllocatedBytes": temporary_alloc,
         "totalBytes": published_bytes.saturating_add(temporary_bytes),
         "totalAllocatedBytes": published_alloc.saturating_add(temporary_alloc),
-        "allocatedBytesAvailable": true,
+        "allocatedBytesAvailable": cfg!(unix),
         "scanTruncated": truncated,
     })
+}
+
+/// Howard Hinnant's civil-to-days algorithm (UTC Unix epoch seconds).
+fn utc_civil_to_epoch(year: i32, mon: i32, day: i32, hour: i32, min: i32, sec: i32) -> Option<i64> {
+    if !(1..=12).contains(&mon)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let y = year as i64 - if mon <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = mon as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64)
 }
 
 fn parse_iso8601_utc_epoch(raw: &str) -> Option<f64> {
@@ -596,14 +647,7 @@ fn parse_iso8601_utc_epoch(raw: &str) -> Option<f64> {
         return None; // Require explicit timezone like Python's parsed.tzinfo is None check.
     };
 
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = mon - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = min;
-    tm.tm_sec = sec;
-    let base = unsafe { libc::timegm(&mut tm) } as i64;
+    let base = utc_civil_to_epoch(year, mon, day, hour, min, sec)?;
     let epoch = (base - tz_offset_secs) as f64;
     (epoch.is_finite() && epoch > 0.0).then_some(epoch)
 }
@@ -861,14 +905,7 @@ fn parse_clf_timestamp(raw: &str) -> Option<f64> {
     };
     let oh: i64 = tz[1..3].parse().ok()?;
     let om: i64 = tz[3..5].parse().ok()?;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    tm.tm_year = year - 1900;
-    tm.tm_mon = mon - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = min;
-    tm.tm_sec = sec;
-    let base = unsafe { libc::timegm(&mut tm) } as i64;
+    let base = utc_civil_to_epoch(year, mon, day, hour, min, sec)?;
     Some((base - sign * (oh * 3600 + om * 60)) as f64)
 }
 

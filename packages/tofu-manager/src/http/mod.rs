@@ -32,6 +32,7 @@ use crate::{resident, slog};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -529,30 +530,51 @@ impl Server {
             self.config.host,
             self.config.port
         );
+        #[cfg(unix)]
         let fd = listener.as_raw_fd();
-        let mut ownership = crate::ownership::SupervisorOwnership::new(
-            &self
-                .config
-                .source_root
-                .join(crate::ownership::SENTINEL_RELATIVE),
-            self.config.owner_pid,
-        );
+        #[cfg(not(unix))]
+        let _ = listener.set_nonblocking(true);
+        let sentinel = crate::ownership::resolve_ownership_sentinel(&self.config.source_root);
+        let mut ownership =
+            crate::ownership::SupervisorOwnership::new(&sentinel, self.config.owner_pid);
         let mut last_ownership_check = std::time::Instant::now();
         while !self.shutdown.load(Ordering::SeqCst) {
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut poll, 1, 100) };
-            if ready > 0 {
-                if let Ok((stream, _)) = listener.accept() {
-                    // A reply is two sends (headers, then body); never hold the body for an ACK.
-                    let _ = stream.set_nodelay(true);
-                    let server = self.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("tofu-manager-request".into())
-                        .spawn(move || server.handle(stream));
+            #[cfg(unix)]
+            {
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+                if ready > 0 {
+                    if let Ok((stream, _)) = listener.accept() {
+                        // A reply is two sends (headers, then body); never hold the body for an ACK.
+                        let _ = stream.set_nodelay(true);
+                        let server = self.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("tofu-manager-request".into())
+                            .spawn(move || server.handle(stream));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
+                        let server = self.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("tofu-manager-request".into())
+                            .spawn(move || server.handle(stream));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        sleep(0.05);
+                    }
+                    Err(_) => {
+                        sleep(0.05);
+                    }
                 }
             }
             if last_ownership_check.elapsed().as_secs_f64() >= OWNERSHIP_POLL_SECONDS {

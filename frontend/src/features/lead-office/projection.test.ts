@@ -52,10 +52,14 @@ describe('deskStateOf', () => {
     expect(deskStateOf(row('a', { status: 'completed', revoked: true }), none)).toBeNull();
   });
 
-  it('upgrades a desk to working only from live evidence', () => {
+  it('upgrades a desk to working only from live evidence and overrides stale running rows on terminal live status', () => {
     const reviewed = row('a', { status: 'completed', review: { decision: 'accept', note: '', resultRevision: 1 } });
     expect(deskStateOf(reviewed, 'running')).toBe('working');
     expect(deskStateOf(row('b', { status: 'queued' }), 'done')).toBe('queued');
+    expect(deskStateOf(row('c', { status: 'running' }), 'cancelled')).toBeNull();
+    expect(deskStateOf(row('d', { status: 'running' }), 'failed')).toBe('failed');
+    const reviewedRunning = row('e', { status: 'running', resultRevision: 1, review: { decision: 'reject', note: '', resultRevision: 1 } });
+    expect(deskStateOf(reviewedRunning, 'failed')).toBeNull();
   });
 });
 

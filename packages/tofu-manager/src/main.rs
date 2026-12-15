@@ -5,14 +5,20 @@
 //! handler takes no lock. `/reload` re-execs this binary in place, keeping
 //! the resident hosts' manager-control writers open across the exec.
 
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::io::FromRawFd;
-use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::Ordering;
 use tofu_manager::http::{Config, Server};
 use tofu_manager::{manager, resident, slog};
 
+#[cfg(unix)]
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn on_signal(signum: libc::c_int) {
     let fd = SIGNAL_WRITE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -23,6 +29,7 @@ extern "C" fn on_signal(signum: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 fn install_signal_pipe(server: std::sync::Arc<Server>) {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -49,6 +56,43 @@ fn install_signal_pipe(server: std::sync::Arc<Server>) {
                 server.request_shutdown();
             }
         });
+}
+
+#[cfg(windows)]
+static WINDOWS_SERVER: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<Server>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+extern "system" fn on_windows_ctrl(ctrl_type: u32) -> tofu_manager::win32::Bool {
+    if matches!(
+        ctrl_type,
+        tofu_manager::win32::CTRL_C_EVENT
+            | tofu_manager::win32::CTRL_BREAK_EVENT
+            | tofu_manager::win32::CTRL_CLOSE_EVENT
+            | tofu_manager::win32::CTRL_LOGOFF_EVENT
+            | tofu_manager::win32::CTRL_SHUTDOWN_EVENT
+    ) {
+        if let Some(slot) = WINDOWS_SERVER.get() {
+            if let Some(server) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = server.shutdown_signal.compare_exchange(
+                    0,
+                    (ctrl_type as i32) + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                server.request_shutdown();
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(windows)]
+fn install_signal_pipe(server: std::sync::Arc<Server>) {
+    let slot = WINDOWS_SERVER.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+    tofu_manager::win32::install_ctrl_handler(on_windows_ctrl);
 }
 
 fn usage() -> ! {
@@ -239,12 +283,28 @@ fn main() {
                 .unwrap_or(""),
         );
         server.prepare_exec();
-        use std::os::unix::process::CommandExt;
-        let error = std::process::Command::new(&image)
-            .arg0(&server.executable)
-            .args(&args[1..])
-            .exec();
-        slog!(Error, "re-exec failed: {error}");
-        std::process::exit(1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&image)
+                .arg0(&server.executable)
+                .args(&args[1..])
+                .exec();
+            slog!(Error, "re-exec failed: {error}");
+            std::process::exit(1);
+        }
+        #[cfg(not(unix))]
+        {
+            let mut cmd = std::process::Command::new(&image);
+            cmd.args(&args[1..]);
+            tofu_manager::win32::configure_background_command(&mut cmd);
+            match cmd.spawn() {
+                Ok(_) => return,
+                Err(error) => {
+                    slog!(Error, "re-spawn reload failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 }

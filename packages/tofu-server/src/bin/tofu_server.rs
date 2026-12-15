@@ -60,19 +60,24 @@ struct Cli {
 }
 
 fn multicall_identity(argv0: &str) -> Option<&'static str> {
-    let base = std::path::Path::new(argv0)
-        .file_name()
-        .and_then(|name| name.to_str())
+    let base = argv0
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
         .unwrap_or(argv0);
-    let stem = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base);
-    match stem {
-        "tofu-engine" => Some("tofu-engine"),
-        "tofu-mcp-host" => Some("tofu-mcp-host"),
-        "tofu-project-cli" => Some("tofu-project-cli"),
-        _ => None,
+    let stem = if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
+    if stem.eq_ignore_ascii_case("tofu-engine") {
+        Some("tofu-engine")
+    } else if stem.eq_ignore_ascii_case("tofu-mcp-host") {
+        Some("tofu-mcp-host")
+    } else if stem.eq_ignore_ascii_case("tofu-project-cli") {
+        Some("tofu-project-cli")
+    } else {
+        None
     }
 }
 
@@ -290,4 +295,27 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<Cli>, Conf
         log_level,
         log_file,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multicall_identity_handles_windows_paths_case_and_exe_suffix() {
+        assert_eq!(multicall_identity("tofu-engine"), Some("tofu-engine"));
+        assert_eq!(
+            multicall_identity(r"C:\Program Files\Tofu\bin\tofu-engine.exe"),
+            Some("tofu-engine")
+        );
+        assert_eq!(
+            multicall_identity(r"C:\Tofu\TOFU-MCP-HOST.EXE"),
+            Some("tofu-mcp-host")
+        );
+        assert_eq!(
+            multicall_identity(r"C:\Tofu\bin\Tofu-Project-Cli.Exe"),
+            Some("tofu-project-cli")
+        );
+        assert_eq!(multicall_identity(r"C:\Tofu\bin\tofu-server.exe"), None);
+    }
 }

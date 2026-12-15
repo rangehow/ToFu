@@ -199,12 +199,13 @@ function projectTeam(input: TeamInput, labels: PersonLabels): Team {
   const seat = (id: string, title: string, row: ProjectDispatchHistoryRow | undefined) => {
     const status = row ? assignmentStatus(row) : null;
     const running = busy.has(id);
-    if (!running && !(status && SEATED.has(status)) && !input.held?.has(id)) return;
+    const activeAssignment = Boolean(status && SEATED.has(status) && !row?.revoked);
+    if (!running && !activeAssignment && !input.held?.has(id)) return;
     seated.add(id);
     const { name, detail } = personName(title);
     workers.push({
       id, role: 'worker', team: input.key, name, detail, model: workerModel(id, title),
-      state: running ? 'working' : status && SEATED.has(status) ? 'waiting' : 'idle', emphasis: null,
+      state: running ? 'working' : activeAssignment ? 'waiting' : 'idle', emphasis: null,
       assignment: row ? {
         assignmentId: row.assignmentId, status: status!, resultRevision: row.execution?.resultRevision ?? null,
         turnId: row.execution?.turnId ?? null,

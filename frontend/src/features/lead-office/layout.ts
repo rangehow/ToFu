@@ -19,8 +19,8 @@ export const FLOOR_STRIP = 16;
 export const FLOOR_FEET = 10;
 /** The elevator spine on the right edge; its door opens onto every room. */
 export const SHAFT = { x: 294, width: 26, door: { x: 297, width: 20, height: 40 } } as const;
-/** A floor's name card on its bare left wall. */
-export const FLOOR_CARD = { x: 8, y: 10, width: 168, height: 58 } as const;
+/** A floor's name card on its bare left wall, sized to sit cleanly above department props. */
+export const FLOOR_CARD = { x: 8, y: 8, width: 168, height: 42 } as const;
 /** A Worker floor's stations (x along the floor, room units). */
 export const FLOOR_SPOTS = { chair: 224, desk: 234, deskWidth: 52, beside: 196, door: 282 } as const;
 /** The lead office's stations. */

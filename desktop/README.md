@@ -33,25 +33,31 @@ Outputs:
 | macOS | `dist/Tofu-<version>-macos-<arch>.dmg` (unsigned local build) |
 | Windows | `dist/Tofu-<version>-windows-<arch>.zip` (unsigned portable bundle) |
 
-Use `--skip-build` to package binaries that are already built, or
-`--out DIR` to change the output root. `--deb` additionally builds the
-Debian package through `desktop/build-deb.sh`; that package installs under
-`/opt/Tofu`, so use the tarball when the application root must be writable by
-the user. When the host provides a SHA-256 tool, packaging writes a `.sha256`
-sidecar alongside the archive (the Windows path uses PowerShell).
+Use `--skip-build` to package binaries that are already built, `--bin-dir DIR`
+to point at a specific Cargo target output directory (used by CI), or `--out DIR`
+to change the output root. `--deb` additionally builds the Debian package
+through `desktop/build-deb.sh`; that package installs under `/opt/Tofu`, so use
+the tarball when the application root must be writable by the user. Every
+packaging path verifies the built frontend bundle with
+`scripts/frontend_bundle_digest.mjs` before and after staging, and writes a
+`.sha256` sidecar alongside the archive (the Windows path uses PowerShell).
 
 ## What is included
 
 - `Tofu` — the `tofu` binary copied under its desktop name; argv[0] starts the
   desktop launcher (`packages/tofu-cli/src/desktop_launcher.rs`). Native Windows
   builds use `Tofu.exe` and the `.exe` payload names.
-- `tofu-server`, `tofu-engine`, `tofu-db`, `tofu-sql-authority`,
-  `tofu-manager`, `tofu-node`, MCP and project CLIs.
-- `static/` — the built browser application.
-- `contracts/`, `scripts/`, sources and package manifests for in-place repair
-  and provenance.
-- `install.sh`, `tofu.desktop` and the application icon for Linux integration
-  (not included in the Windows ZIP).
+- `bin/` (and `target/release/` compatibility links): `tofu`, `tofu-manager`,
+  `tofu-server`, `tofu-db`, `tofu-sql-authority`, `tofu-overleaf-mcp`,
+  `tofu-node`, plus multicall aliases `tofu-engine`, `tofu-mcp-host`, and
+  `tofu-project-cli` (hardlinked to `tofu-server` with automatic copy fallback).
+- `static/` — the built browser application (pruned to files referenced by
+  `static/vite/manifest.json` and digest-verified).
+- `contracts/` — runtime contracts (`storage_v2.json`,
+  `native_storage_connection_v2.json`, `tofudb_ir_v1.json`,
+  `release_signing_public_v1.json`), `VERSION`, and `.tofu-prebuilt`.
+- `install.sh` and `tofu.desktop` on Linux; `README-Windows.txt` and
+  `Create-Tofu-Shortcut.ps1` on Windows.
 
 `Tofu` starts the application's `tofu-manager` on loopback, asks it to start
 the worker (storage, engine and resident services), opens the default browser
@@ -99,10 +105,17 @@ signed release.
 ## Data and logs
 
 The app keeps `data/`, `logs/` and other durable state under the application
-root when it is writable. When installed read-only (for example `/opt/Tofu`),
-the server uses the per-user data directory (`XDG_DATA_HOME` /
-`~/.local/share/Tofu`). Desktop lifecycle diagnostics are appended to
-`logs/desktop.log` next to that root.
+root when it is writable. When installed read-only (for example `/opt/Tofu`,
+macOS `Tofu.app`, or `C:\Program Files\Tofu`), the launcher and manager store
+durable data and logs under the per-user directory:
+
+- Linux: `$XDG_DATA_HOME/Tofu` (default `~/.local/share/Tofu`)
+- macOS: `~/Library/Application Support/Tofu`
+- Windows: `%LOCALAPPDATA%\Tofu` (fallback `%USERPROFILE%\AppData\Local\Tofu`)
+
+Override the runtime root explicitly with `TOFU_DATA_DIR`. Desktop lifecycle
+diagnostics are appended to `logs/desktop.log` and `logs/server-manager.log`
+under that root.
 
 ## Verification
 
@@ -121,22 +134,50 @@ with the same staging script; desktop artifacts are built by this script.
 
 ## Windows
 
-The Windows artifact is an unsigned portable ZIP, not an installer. Extract it
-and run `Tofu.exe`; the launcher behaves like the Linux/macOS entry (manager,
-worker, browser and tray) and keeps `data/`, `logs/` and the rest of the
-mutable state under the extracted application root when it is writable.
+The Windows artifact is an unsigned portable ZIP (`Tofu-<version>-windows-x86_64.zip`
+plus `.sha256`), not an installer. Extract the full archive and double-click
+`Tofu.exe` (or run it from PowerShell):
 
 ```powershell
 Expand-Archive -Path Tofu-<version>-windows-x86_64.zip -DestinationPath Tofu
 .\Tofu\Tofu.exe
 ```
 
-The ZIP is assembled by `scripts/build_desktop_bundle.sh` from the native
-`target/release/*.exe` tree staged by `scripts/stage_native_bundle.sh`, using
-PowerShell `Compress-Archive`, and ships a `.sha256` sidecar. The release
-workflow builds it on `windows-latest`.
+Runtime behavior on Windows:
+- **Zero console popups & anti-orphan process trees**: `Tofu.exe` and
+  `tofu-manager.exe` launch background daemons (`tofu-server.exe`,
+  `tofu-engine.exe`, `tofu-db.exe`, `tofu-sql-authority.exe`, `tofu-node.exe`)
+  with `CREATE_NO_WINDOW` and attach managed child trees to Win32 Job Objects
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+- **Single-instance launch**: starting `Tofu.exe` a second time for the same
+  data root reuses the active instance and opens its loopback URL in the
+  default browser instead of colliding on the port.
+- **Graceful shutdown & clean tray teardown**: clicking **Quit** in the system
+  tray posts `WM_QUIT` to remove the Win32 notification icon cleanly, asks the
+  manager to drain `tofu-server.exe`, `tofu-engine.exe`, and storage via
+  supervised stdin EOF, and exits without leaving background processes.
+- **Writable portable folder or read-only install**: extracting to a writable
+  folder keeps `data/` and `logs/` beside `Tofu.exe`; installing read-only
+  under `C:\Program Files\Tofu` automatically stores state under
+  `%LOCALAPPDATA%\Tofu`.
+- **Shortcuts & login autostart**: run `.\Create-Tofu-Shortcut.ps1` (bundled in
+  the ZIP alongside `README-Windows.txt`) to create Desktop and Start Menu
+  shortcuts, or add `-Autostart` to register login startup via
+  `bin\tofu-node.exe autostart --enable` (`HKCU\...\Run`).
 
-There is no NSIS installer, no installer-driven Start Menu integration and no
-Authenticode signing in this pipeline. Windows SmartScreen may warn on the
-unsigned executable; a signed installer remains a separate follow-up. Build
-from source in Git Bash when a local artifact is needed.
+The ZIP is assembled by `scripts/build_desktop_bundle.sh` from the native
+`bin/*.exe` and `target/release/*.exe` tree staged by
+`scripts/stage_native_bundle.sh` using PowerShell `Compress-Archive`, after
+verifying the built Vite frontend digest (`scripts/frontend_bundle_digest.mjs`).
+`.github/workflows/desktop.yml` builds all desktop binaries (including
+`tofu-manager.exe`) on `windows-latest`, assembles the ZIP, unpacks it, and
+runs an executable smoke gate across `Tofu.exe`, `tofu.exe`, `tofu-manager.exe`,
+`tofu-server.exe`, `tofu-db.exe`, `tofu-node.exe`, and multicall aliases
+(`tofu-engine.exe`, `tofu-mcp-host.exe`, `tofu-project-cli.exe`) before
+uploading the artifact.
+
+There is no NSIS installer and no Authenticode code-signing certificate in this
+pipeline. Windows Defender SmartScreen may warn on first run of the unsigned
+executable ("More info" -> "Run anyway"); a signed installer remains a separate
+follow-up. Build locally from source in Git Bash when a local Windows artifact
+is needed.

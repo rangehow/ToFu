@@ -177,6 +177,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   let conversationsLoaded = false;
   let conversationsInFlight = false;
   let conversationsAgain = false;
+  let conversationsHintQueued = false;
+  function scheduleConversationsHint() {
+    if (conversationsHintQueued || lifetime.signal.aborted) return;
+    conversationsHintQueued = true;
+    queueMicrotask(() => {
+      conversationsHintQueued = false;
+      if (!lifetime.signal.aborted && conversationsLoaded && !document.hidden) readConversations();
+    });
+  }
   // Owner questions come from the office facts' complete decision index, so the first screen does not read
   // one full conversation snapshot per lead just to find them. Only a server without that coverage falls
   // back to the tail reads; each question's own card reads its Turn when the owner opens it.
@@ -510,22 +519,50 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     onChange();
   }
 
-  /** The team a fact belongs to: a Worker's lead, the lead itself, or the team page that lists it. */
+  /** The team a fact belongs to: a Worker's lead, the lead itself, its project path, or the team page that lists it. */
   function teamFor(fact: Fact): LiveTeam | undefined {
+    const projectKey = fact.projectPath ? trimPath(fact.projectPath) : '';
     return (fact.coordinatorId ? state.teams.find(team => team.leadId === fact.coordinatorId) : undefined)
       || state.teams.find(team => team.leadId === fact.conversationId)
+      || (projectKey ? state.teams.find(team => trimPath(team.key) === projectKey) : undefined)
       || state.teams.find(team => team.team.value?.conversations.some(member => member.conversationId === fact.conversationId));
   }
 
   function factEffect(fact: Fact, change: 'set' | 'cleared') {
     const team = teamFor(fact);
-    if (!team) return;
+    if (!team) {
+      // A freshly delegated Worker may become busy before the team page or placement
+      // lists it: refresh project/router member pages so it never stays invisible.
+      if (fact.fact === 'busy') {
+        if (change === 'set') {
+          for (const candidate of state.teams) {
+            if (candidate.kind !== 'watchdog') refresh(candidate, 'team');
+          }
+        }
+        scheduleActivityHint();
+        if (change === 'cleared') schedulePayrollHint();
+      }
+      return;
+    }
     const listed = fact.conversationId === team.leadId
       || Boolean(team.team.value?.conversations.some(member => member.conversationId === fact.conversationId));
     const knownRow = (id: string) => Boolean(team.assignments.value?.some(row => row.assignmentId === id));
     if (fact.fact === 'busy') {
       if (change === 'set' && !listed) refresh(team, 'team');
-      if (fact.assignmentId && (change === 'cleared' || !knownRow(fact.assignmentId))) readRow(team, fact.assignmentId);
+      if (fact.assignmentId && (change === 'cleared' || !knownRow(fact.assignmentId))) {
+        readRow(team, fact.assignmentId);
+      } else if (change === 'cleared' && fact.conversationId !== team.leadId) {
+        // When a busy clear carries no assignmentId (e.g. background job or pre-attempt run),
+        // converge any local active assignment row for this Worker immediately.
+        const staleRow = team.assignments.value?.find(row =>
+          row.request.recipientId === fact.conversationId
+          && (row.execution?.status === 'running' || row.execution?.status === 'queued' || row.execution?.status === 'waiting'));
+        if (staleRow) readRow(team, staleRow.assignmentId);
+        else if (team.assignments.value === null) refresh(team, 'assignments');
+      }
+      if (change === 'cleared' && fact.conversationId === team.leadId) {
+        if (!factsCoverDecisions()) refresh(team, 'questions');
+      }
       scheduleActivityHint();
       if (change === 'cleared') schedulePayrollHint();
     } else if ((fact.fact === 'report' && fact.source === 'assignment_result') || fact.fact === 'document') {
@@ -581,7 +618,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
           route(frame.convId);
           schedulePayrollHint();
           scheduleActivityHint();
-          if (conversationsLoaded && !document.hidden) readConversations();
+          if (conversationsLoaded && !document.hidden) scheduleConversationsHint();
         }
       }));
       releases.push(push.subscribe('project', frame => {
@@ -603,6 +640,11 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
         if (frame?.type === 'office.fact') applyFrame(frame as unknown as FactFrame);
       }));
       releases.push(push.onReconnect(() => {
+        // Cancel stale coalesced hint timers so fresh reconnect reads converge immediately.
+        for (const entry of hinted.values()) window.clearTimeout(entry.timer);
+        hinted.clear();
+        if (payrollHintTimer) { window.clearTimeout(payrollHintTimer); payrollHintTimer = 0; }
+        if (activityHintTimer) { window.clearTimeout(activityHintTimer); activityHintTimer = 0; }
         // Frames may have been lost, and a restarted server may now have office facts.
         factsSupported = true;
         factsPaused = false; factsStale = false;

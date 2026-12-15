@@ -1,6 +1,7 @@
 //! Host-only scratch placement policy (`rootless_vm/host_paths`).
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -159,6 +160,7 @@ pub fn validate_host_path_inner(raw: &str, ctx: &HostPathContext) -> OpsResult<P
                 component.display()
             )));
         }
+        #[cfg(unix)]
         if meta.file_type().is_dir() && (meta.mode() & 0o002) != 0 {
             return Err(OpsError::permission_error(format!(
                 "host path directory is world-writable: {}",
@@ -210,7 +212,11 @@ pub fn private_temporary_root_inner(
         }
     }
     for directory in missing.into_iter().rev() {
-        let res = fs::DirBuilder::new().mode(0o700).create(&directory);
+        #[allow(unused_mut)]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        let res = builder.create(&directory);
         if let Err(err) = res {
             if err.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(map_io_err(err, &directory));
@@ -219,13 +225,23 @@ pub fn private_temporary_root_inner(
     }
     validate_host_path_inner(&root.to_string_lossy(), ctx)?;
     let meta = fs::metadata(&root).map_err(|e| map_io_err(e, &root))?;
-    if !meta.file_type().is_dir() || meta.uid() != ctx.euid || (meta.mode() & 0o077) != 0 {
+    if !meta.file_type().is_dir() || !is_owned_private(&meta, ctx.euid) {
         return Err(OpsError::permission_error(format!(
             "host scratch root must be owned and private (0700): {}",
             root.display()
         )));
     }
     Ok(root)
+}
+
+#[cfg(unix)]
+fn is_owned_private(meta: &fs::Metadata, euid: u32) -> bool {
+    meta.uid() == euid && (meta.mode() & 0o077) == 0
+}
+
+#[cfg(not(unix))]
+fn is_owned_private(_meta: &fs::Metadata, _euid: u32) -> bool {
+    true
 }
 
 pub fn op_network_volume(payload: &Value) -> OpsResult<Value> {
@@ -271,7 +287,7 @@ pub fn op_child_storage_environment(payload: &Value) -> OpsResult<Value> {
         .parent()
         .ok_or_else(|| OpsError::value_error("temporary root has no parent"))?;
     let info = fs::metadata(runtime).map_err(|e| map_io_err(e, runtime))?;
-    if info.uid() != ctx.euid || (info.mode() & 0o077) != 0 {
+    if !is_owned_private(&info, ctx.euid) {
         return Err(OpsError::permission_error(format!(
             "child runtime root must be owned and private: {}",
             runtime.display()
@@ -281,14 +297,18 @@ pub fn op_child_storage_environment(payload: &Value) -> OpsResult<Value> {
     for name in ["tmp", "cache", "state", "data", "home", "config"] {
         let candidate = runtime.join(name);
         let path = validate_host_path_inner(&candidate.to_string_lossy(), &ctx)?;
-        let res = fs::DirBuilder::new().mode(0o700).create(&path);
+        #[allow(unused_mut)]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        let res = builder.create(&path);
         if let Err(err) = res {
             if err.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(map_io_err(err, &path));
             }
         }
         let info = fs::metadata(&path).map_err(|e| map_io_err(e, &path))?;
-        if !info.file_type().is_dir() || info.uid() != ctx.euid || (info.mode() & 0o077) != 0 {
+        if !info.file_type().is_dir() || !is_owned_private(&info, ctx.euid) {
             return Err(OpsError::permission_error(format!(
                 "child runtime directory must be owned and private: {}",
                 path.display()
@@ -335,7 +355,7 @@ pub fn op_child_storage_environment(payload: &Value) -> OpsResult<Value> {
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};

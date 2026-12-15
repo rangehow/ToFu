@@ -547,7 +547,6 @@ mod tests {
     }
 
     fn try_gate_lock(path: &Path) -> Option<std::fs::File> {
-        use std::os::fd::AsRawFd;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
@@ -558,11 +557,21 @@ mod tests {
             .truncate(false)
             .open(path)
             .unwrap();
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            Some(file)
-        } else {
-            None
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                Some(file)
+            } else {
+                None
+            }
+        }
+        #[cfg(windows)]
+        {
+            crate::win32::lock_file(&file, true, true)
+                .ok()
+                .map(|()| file)
         }
     }
 

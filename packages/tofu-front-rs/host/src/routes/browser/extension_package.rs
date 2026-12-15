@@ -7,12 +7,16 @@ use crate::routes::{query_param, require_owner_id, NativeRoutes};
 use crate::BoxBody;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, HOST, REFERER};
 use http::{HeaderMap, Method, Response, StatusCode};
+#[cfg(unix)]
 use rustix::fd::OwnedFd;
+#[cfg(unix)]
 use rustix::fs::{open, openat, Dir, Mode, OFlags};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+#[cfg(not(unix))]
+use std::path::PathBuf;
 use url::Url;
 
 const ARCHIVE_ROOT: &str = "tofu-browser-extension";
@@ -34,13 +38,92 @@ fn package_error() -> io::Error {
     )
 }
 
-fn read_asset(parent: &OwnedFd, name: &str, remaining: &mut u64) -> io::Result<Vec<u8>> {
-    let file = File::from(openat(
+#[cfg(unix)]
+type DirHandle = OwnedFd;
+#[cfg(not(unix))]
+type DirHandle = PathBuf;
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> io::Result<DirHandle> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
+    Ok(open(path, flags, Mode::empty())?)
+}
+
+#[cfg(not(unix))]
+fn open_dir_nofollow(path: &Path) -> io::Result<DirHandle> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(package_error());
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn open_subdir_nofollow(parent: &DirHandle, name: &str) -> io::Result<DirHandle> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
+    Ok(openat(parent, name, flags, Mode::empty())?)
+}
+
+#[cfg(not(unix))]
+fn open_subdir_nofollow(parent: &DirHandle, name: &str) -> io::Result<DirHandle> {
+    open_dir_nofollow(&parent.join(name))
+}
+
+#[cfg(unix)]
+fn list_worker_scripts(worker: &DirHandle) -> io::Result<Vec<String>> {
+    let mut workers = Vec::new();
+    for entry in Dir::read_from(worker)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str().map_err(|_| package_error())?;
+        if name.ends_with(".js") && !name.starts_with('.') {
+            if name.contains('\\') || name.chars().any(char::is_control) {
+                return Err(package_error());
+            }
+            workers.push(name.to_owned());
+        }
+    }
+    Ok(workers)
+}
+
+#[cfg(not(unix))]
+fn list_worker_scripts(worker: &DirHandle) -> io::Result<Vec<String>> {
+    let mut workers = Vec::new();
+    for entry in std::fs::read_dir(worker)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name = file_name.to_str().ok_or_else(package_error)?;
+        if name.ends_with(".js") && !name.starts_with('.') {
+            if name.contains('\\') || name.contains('/') || name.chars().any(char::is_control) {
+                return Err(package_error());
+            }
+            workers.push(name.to_owned());
+        }
+    }
+    Ok(workers)
+}
+
+#[cfg(unix)]
+fn open_asset_file(parent: &DirHandle, name: &str) -> io::Result<File> {
+    Ok(File::from(openat(
         parent,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
-    )?);
+    )?))
+}
+
+#[cfg(not(unix))]
+fn open_asset_file(parent: &DirHandle, name: &str) -> io::Result<File> {
+    let path = parent.join(name);
+    let meta = std::fs::symlink_metadata(&path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(package_error());
+    }
+    File::open(&path)
+}
+
+fn read_asset(parent: &DirHandle, name: &str, remaining: &mut u64) -> io::Result<Vec<u8>> {
+    let file = open_asset_file(parent, name)?;
     let info = file.metadata()?;
     if !info.is_file() || info.len() == 0 || info.len() > *remaining {
         return Err(package_error());
@@ -57,20 +140,9 @@ fn read_asset(parent: &OwnedFd, name: &str, remaining: &mut u64) -> io::Result<V
 }
 
 fn read_bundle(root: &Path, preseed_bytes: usize) -> io::Result<Vec<(String, Vec<u8>)>> {
-    let directory_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::DIRECTORY;
-    let root = open(root, directory_flags, Mode::empty())?;
-    let worker = openat(&root, "worker", directory_flags, Mode::empty())?;
-    let mut workers = Vec::new();
-    for entry in Dir::read_from(&worker)? {
-        let entry = entry?;
-        let name = entry.file_name().to_str().map_err(|_| package_error())?;
-        if name.ends_with(".js") && !name.starts_with('.') {
-            if name.contains('\\') || name.chars().any(char::is_control) {
-                return Err(package_error());
-            }
-            workers.push(name.to_owned());
-        }
-    }
+    let root = open_dir_nofollow(root)?;
+    let worker = open_subdir_nofollow(&root, "worker")?;
+    let mut workers = list_worker_scripts(&worker)?;
     if workers.is_empty() || workers.len() + RUNTIME_FILES.len() + 1 > usize::from(u16::MAX) {
         return Err(package_error());
     }

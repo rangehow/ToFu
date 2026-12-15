@@ -224,8 +224,13 @@ pub(super) fn cmd_install_recovery(config: &CtlConfig, args: &[String]) -> i32 {
     for (pid, _line) in doctor::matching_proc_pids_and_lines("tofu_guard.sh --loop", &project_text)
     {
         if pid > 1 {
-            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-            if rc == 0 {
+            #[cfg(unix)]
+            let terminated = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0;
+            #[cfg(windows)]
+            let terminated = tofu_manager::win32::terminate_pid(pid as u32, 1);
+            #[cfg(not(any(unix, windows)))]
+            let terminated = false;
+            if terminated {
                 terminated_guards.push(pid);
             }
         }

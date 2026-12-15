@@ -27,7 +27,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -249,12 +251,13 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> Result<String, St
     let mut resolved: Option<PathBuf> = None;
     let mut searched: Vec<PathBuf> = Vec::new();
 
+    let cargo_bin = crate::win32::exe_name("cargo");
     if let Some(path_var) = build_environment.get("PATH").filter(|v| !v.is_empty()) {
         for dir in std::env::split_paths(path_var) {
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = dir.join("cargo");
+            let candidate = dir.join(&cargo_bin);
             searched.push(candidate.clone());
             if server_binary::is_executable_file(&candidate) {
                 resolved = Some(candidate);
@@ -269,7 +272,7 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> Result<String, St
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
         {
-            let candidate = PathBuf::from(cargo_home).join("bin").join("cargo");
+            let candidate = PathBuf::from(cargo_home).join("bin").join(&cargo_bin);
             searched.push(candidate.clone());
             if server_binary::is_executable_file(&candidate) {
                 resolved = Some(candidate);
@@ -278,15 +281,21 @@ pub fn resolve_cargo_for_build(build_environment: &mut Env) -> Result<String, St
     }
 
     if resolved.is_none() {
-        if let Some(home) = build_environment
-            .get("HOME")
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-        {
-            let candidate = PathBuf::from(home).join(".cargo").join("bin").join("cargo");
-            searched.push(candidate.clone());
-            if server_binary::is_executable_file(&candidate) {
-                resolved = Some(candidate);
+        for home_key in ["HOME", "USERPROFILE"] {
+            if let Some(home) = build_environment
+                .get(home_key)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+            {
+                let candidate = PathBuf::from(home)
+                    .join(".cargo")
+                    .join("bin")
+                    .join(&cargo_bin);
+                searched.push(candidate.clone());
+                if server_binary::is_executable_file(&candidate) {
+                    resolved = Some(candidate);
+                    break;
+                }
             }
         }
     }
@@ -395,39 +404,54 @@ fn acquire_build_lock(root: &Path, cancel: Option<&AtomicBool>) -> Result<FlockL
     fs::create_dir_all(root)
         .map_err(|error| format!("Cannot prepare runtime build directory: {error}"))?;
     let lock_path = root.join(BUILD_LOCK_FILE);
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|error| {
-            format!(
-                "Cannot open runtime build lock {}: {error}",
-                lock_path.display()
-            )
-        })?;
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&lock_path).map_err(|error| {
+        format!(
+            "Cannot open runtime build lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
     let deadline = Instant::now() + Duration::from_secs_f64(ARTIFACT_PREPARATION_SECONDS);
     loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err("Build runtime generation cancelled while waiting for build lock".into());
         }
-        // SAFETY: `file` is a valid open file descriptor owned by this scope.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            let owned: OwnedFd = file.into();
-            return Ok(FlockLease::from_owned(owned));
+        #[cfg(unix)]
+        {
+            // SAFETY: `file` is a valid open file descriptor owned by this scope.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                let owned: OwnedFd = file.into();
+                return Ok(FlockLease::from_owned(owned));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(format!(
+                    "Cannot lock runtime build directory {}: {err}",
+                    lock_path.display()
+                ));
+            }
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(format!(
-                "Cannot lock runtime build directory {}: {err}",
-                lock_path.display()
-            ));
+        #[cfg(windows)]
+        {
+            match crate::win32::lock_file(&file, true, true) {
+                Ok(()) => return Ok(FlockLease::from_file(file)),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.raw_os_error() == Some(33) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Cannot lock runtime build directory {}: {err}",
+                        lock_path.display()
+                    ));
+                }
+            }
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -833,12 +857,15 @@ fn stage_one_binary(
                 tmp.display()
             )
         })?;
-        let mut perms = fs::metadata(&tmp)
-            .map_err(|error| format!("Cannot stat staged {name}: {error}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&tmp, perms)
-            .map_err(|error| format!("Cannot chmod staged {name}: {error}"))?;
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&tmp)
+                .map_err(|error| format!("Cannot stat staged {name}: {error}"))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&tmp, perms)
+                .map_err(|error| format!("Cannot chmod staged {name}: {error}"))?;
+        }
         let staged_sha = sha256_file(&tmp)
             .map_err(|error| format!("Cannot fingerprint staged {name}: {error}"))?;
         if staged_sha != expected_sha {
@@ -1552,7 +1579,9 @@ pub fn prepare_with_cancel(
     cancel: Option<&AtomicBool>,
 ) -> Result<PreparedRuntime, String> {
     let project = canonical(project);
-    let canonical_release = project.join("data/releases/current/tofu-server");
+    let canonical_release = project
+        .join("data/releases/current")
+        .join(crate::win32::exe_name(SERVER_BIN));
     let explicit_pin = environment
         .get(server_binary::EXPLICIT_ENV)
         .map(|value| value.trim())
@@ -1573,8 +1602,8 @@ pub fn prepare_with_cancel(
                     Some(revision.to_owned()),
                 )?;
                 let release_dir = canonical_release.parent().unwrap_or(&project);
-                let bundled_engine = release_dir.join(ENGINE_BIN);
-                let bundled_sql = release_dir.join(SQL_AUTHORITY_BIN);
+                let bundled_engine = release_dir.join(crate::win32::exe_name(ENGINE_BIN));
+                let bundled_sql = release_dir.join(crate::win32::exe_name(SQL_AUTHORITY_BIN));
                 if server_binary::is_executable_file(&bundled_engine)
                     && server_binary::is_executable_file(&bundled_sql)
                 {
@@ -1667,7 +1696,7 @@ pub fn prepare_with_cancel(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

@@ -16,11 +16,16 @@ use crate::timing::{sleep, Deadline};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -41,10 +46,12 @@ pub enum Kind {
     Execution,
 }
 
+#[cfg(unix)]
 struct ManagedChild(libc::pid_t);
 
+#[cfg(unix)]
 impl ManagedChild {
-    fn poll_exit(&self) -> std::io::Result<Option<ExitStatus>> {
+    fn poll_exit(&mut self) -> std::io::Result<Option<ExitStatus>> {
         let mut status = 0;
         let rc = unsafe { libc::waitpid(self.0, &mut status, libc::WNOHANG) };
         if rc > 0 {
@@ -59,7 +66,7 @@ impl ManagedChild {
         Ok(None)
     }
 
-    fn try_wait_exited(&self) -> Option<String> {
+    fn try_wait_exited(&mut self) -> Option<String> {
         match self.poll_exit() {
             Ok(status) => status.map(|status| status.to_string()),
             Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
@@ -69,7 +76,7 @@ impl ManagedChild {
         }
     }
 
-    fn wait_blocking(&self) {
+    fn wait_blocking(self) {
         let mut status: libc::c_int = 0;
         loop {
             let rc = unsafe { libc::waitpid(self.0, &mut status, 0) };
@@ -80,8 +87,45 @@ impl ManagedChild {
     }
 }
 
+#[cfg(windows)]
+struct ManagedChild {
+    child: std::process::Child,
+    control_stdin: Option<std::process::ChildStdin>,
+    _lease: Option<FlockLease>,
+}
+
+#[cfg(windows)]
+impl ManagedChild {
+    fn pid(&self) -> i64 {
+        self.child.id() as i64
+    }
+
+    fn close_control(&mut self) {
+        self.control_stdin = None;
+    }
+
+    fn poll_exit(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn try_wait_exited(&mut self) -> Option<String> {
+        match self.poll_exit() {
+            Ok(status) => status.map(|status| status.to_string()),
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
+    fn kill_and_wait(mut self) {
+        self.control_stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
 struct RawFdGuard(i32);
 
+#[cfg(unix)]
 impl RawFdGuard {
     fn fd(&self) -> i32 {
         self.0
@@ -97,6 +141,7 @@ impl RawFdGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawFdGuard {
     fn drop(&mut self) {
         self.close();
@@ -121,6 +166,8 @@ impl std::fmt::Display for ServiceError {
 pub struct ResidentService {
     pub kind: Kind,
     pub project: PathBuf,
+    pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
     pub source_root: Option<PathBuf>,
     pub state_path: PathBuf,
     pub lock_path: PathBuf,
@@ -137,6 +184,7 @@ pub fn process_matches(pid: Option<i64>, ticks: Option<i64>) -> bool {
 }
 
 /// Verify an endpoint against its private kernel pipe identity.
+#[cfg(unix)]
 pub fn manager_control_matches(record: &Object, descriptor: i64, write: bool) -> bool {
     let control = record.obj_of("managerControl");
     if control.is_empty() || descriptor < 0 || descriptor > i32::MAX as i64 {
@@ -162,12 +210,18 @@ pub fn manager_control_matches(record: &Object, descriptor: i64, write: bool) ->
             }
 }
 
+#[cfg(not(unix))]
+pub fn manager_control_matches(_record: &Object, _descriptor: i64, _write: bool) -> bool {
+    false
+}
+
 fn manager_identity() -> (i64, Option<i64>) {
     let me = std::process::id() as i64;
     (me, procfs::start_ticks(me))
 }
 
 /// Only this manager may close the exact writer it published, including after exec.
+#[cfg(unix)]
 pub fn close_manager_control(record: &Object) {
     let (me, ticks) = manager_identity();
     if record.i64_of("managerPid") != Some(me)
@@ -184,7 +238,11 @@ pub fn close_manager_control(record: &Object) {
     }
 }
 
+#[cfg(not(unix))]
+pub fn close_manager_control(_record: &Object) {}
+
 /// The writer descriptor this manager published, if it still holds it.
+#[cfg(unix)]
 pub fn owned_control_descriptor(record: &Object) -> Option<i32> {
     let (me, _) = manager_identity();
     if record.i64_of("managerPid") != Some(me) {
@@ -192,6 +250,11 @@ pub fn owned_control_descriptor(record: &Object) -> Option<i32> {
     }
     let descriptor = record.obj_of("managerControl").i64_of("fd")?;
     manager_control_matches(record, descriptor, true).then_some(descriptor as i32)
+}
+
+#[cfg(not(unix))]
+pub fn owned_control_descriptor(_record: &Object) -> Option<i32> {
+    None
 }
 
 fn host_matches_kind(record: &Object, allow_rust_engine: bool, allow_rust_storage: bool) -> bool {
@@ -204,55 +267,103 @@ fn host_matches_kind(record: &Object, allow_rust_engine: bool, allow_rust_storag
     if !process_matches(Some(pid), record.i64_of("processStartTime")) {
         return false;
     }
-    let Some(args) = procfs::cmdline_args(pid) else {
-        return false;
-    };
-    let service_match = args.windows(2).any(|pair| {
-        pair[0].as_slice() == b"--service-id"
-            && pair[1].as_slice() == record.str_of("serviceId").as_bytes()
-    });
-    let rust_engine_match = allow_rust_engine
-        && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
-        && args.iter().any(|arg| arg.as_slice() == b"--state-file");
-    let rust_storage_match = allow_rust_storage
-        && record.str_of("implementation") == "rust"
-        && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
-        && storage_invocation_matches(&args, &record.obj_of("plan"))
-        && args.first().map(|arg| arg.as_slice())
-            == Some(record.obj_of("plan").str_of("binary").as_bytes());
-    (rust_engine_match && service_match) || rust_storage_match
+    #[cfg(unix)]
+    {
+        let Some(args) = procfs::cmdline_args(pid) else {
+            return false;
+        };
+        let service_match = args.windows(2).any(|pair| {
+            pair[0].as_slice() == b"--service-id"
+                && pair[1].as_slice() == record.str_of("serviceId").as_bytes()
+        });
+        let rust_engine_match = allow_rust_engine
+            && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
+            && args.iter().any(|arg| arg.as_slice() == b"--state-file");
+        let rust_storage_match = allow_rust_storage
+            && record.str_of("implementation") == "rust"
+            && args.iter().skip(1).any(|arg| arg.as_slice() == b"serve")
+            && storage_invocation_matches(&args, &record.obj_of("plan"))
+            && args.first().map(|arg| arg.as_slice())
+                == Some(record.obj_of("plan").str_of("binary").as_bytes());
+        (rust_engine_match && service_match) || rust_storage_match
+    }
+    #[cfg(windows)]
+    {
+        if !allow_rust_engine && !allow_rust_storage {
+            return false;
+        }
+        let expected_bin = record.obj_of("plan").str_of("binary").to_owned();
+        if expected_bin.is_empty() {
+            return false;
+        }
+        let Some(actual_exe) = procfs::executable_path(pid) else {
+            return false;
+        };
+        let actual = crate::win32::canonical_path(&actual_exe)
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let expected = crate::win32::canonical_path(Path::new(&expected_bin))
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        actual == expected
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
-        return false;
+    #[cfg(unix)]
+    {
+        if !meta.is_file() || (meta.permissions().mode() & 0o111 == 0) {
+            return false;
+        }
+        CString::new(path.as_os_str().as_bytes())
+            .map(|cpath| unsafe { libc::access(cpath.as_ptr(), libc::X_OK) } == 0)
+            .unwrap_or(false)
     }
-    CString::new(path.as_os_str().as_bytes())
-        .map(|cpath| unsafe { libc::access(cpath.as_ptr(), libc::X_OK) } == 0)
-        .unwrap_or(false)
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 fn canonical_executable(path: &Path) -> Option<PathBuf> {
     if !is_executable_file(path) {
         return None;
     }
-    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    Some(crate::win32::canonical_path(path))
 }
 
-/// Native ELF executables can be proven through `/proc/<pid>/exe`; shell
-/// wrappers in fixtures cannot and are left to their own readiness handshake.
+/// Native executables (ELF on Linux, PE `MZ` on Windows, Mach-O on macOS) can
+/// be proven against the running process image; shell wrappers in fixtures
+/// cannot and are left to their own readiness handshake.
 fn is_native_executable(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = File::open(path) else {
         return false;
     };
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).is_ok() && magic == *b"\x7fELF"
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    if cfg!(windows) {
+        magic[0] == b'M' && magic[1] == b'Z'
+    } else if cfg!(target_os = "macos") {
+        matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+        )
+    } else {
+        magic == *b"\x7fELF"
+    }
 }
 
+#[cfg(unix)]
 fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
     if plan.str_of("backend") != "sqlite" {
         return args.iter().any(|arg| arg.as_slice() == b"--data-dir");
@@ -268,7 +379,7 @@ fn storage_invocation_matches(args: &[Vec<u8>], plan: &Object) -> bool {
 }
 
 pub fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBuf, String> {
-    let name = "tofu-sql-authority";
+    let name = crate::win32::exe_name("tofu-sql-authority");
     if let Some(raw) = environment
         .get("TOFU_SQL_AUTHORITY_BIN")
         .map(|value| value.trim())
@@ -284,14 +395,14 @@ pub fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBu
             .ok_or_else(|| format!("TOFU_SQL_AUTHORITY_BIN is not an executable file: {raw}"));
     }
     let local = [
-        project.join("current/bin").join(name),
-        project.join("bin").join(name),
-        project.join("target/release").join(name),
-        project.join("target/debug").join(name),
+        project.join("current/bin").join(&name),
+        project.join("bin").join(&name),
+        project.join("target/release").join(&name),
+        project.join("target/debug").join(&name),
     ];
     let sibling = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)));
     let path = environment
         .get("PATH")
         .cloned()
@@ -300,7 +411,7 @@ pub fn resolve_sql_authority(project: &Path, environment: &Env) -> Result<PathBu
     local
         .into_iter()
         .chain(sibling)
-        .chain(std::env::split_paths(&path).map(|dir| dir.join(name)))
+        .chain(std::env::split_paths(&path).map(|dir| dir.join(&name)))
         .find_map(|candidate| canonical_executable(&candidate))
         .ok_or_else(|| format!("Native SQLite Sidecar '{name}' not found; run make build-native."))
 }
@@ -313,6 +424,7 @@ pub fn resolve_execution_runtime(
     source_root: Option<&Path>,
     environment: &Env,
 ) -> Result<PathBuf, String> {
+    let name = crate::win32::exe_name("tofu-engine");
     if let Some(raw) = environment
         .get(EXECUTION_ENGINE_BIN_ENV)
         .map(|v| v.trim())
@@ -329,10 +441,10 @@ pub fn resolve_execution_runtime(
     }
 
     for candidate in [
-        project.join("current/bin/tofu-engine"),
-        project.join("bin/tofu-engine"),
-        project.join("target/release/tofu-engine"),
-        project.join("target/debug/tofu-engine"),
+        project.join("current/bin").join(&name),
+        project.join("bin").join(&name),
+        project.join("target/release").join(&name),
+        project.join("target/debug").join(&name),
     ] {
         if let Some(bin) = canonical_executable(&candidate) {
             return Ok(bin);
@@ -342,13 +454,13 @@ pub fn resolve_execution_runtime(
     let mut external_candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            external_candidates.push(dir.join("tofu-engine"));
+            external_candidates.push(dir.join(&name));
         }
     }
     if let Some(root) = source_root {
         external_candidates.extend([
-            root.join("target/release/tofu-engine"),
-            root.join("target/debug/tofu-engine"),
+            root.join("target/release").join(&name),
+            root.join("target/debug").join(&name),
         ]);
     }
     for candidate in external_candidates {
@@ -363,17 +475,17 @@ pub fn resolve_execution_runtime(
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     for entry in std::env::split_paths(&path_var) {
-        if let Some(bin) = canonical_executable(&entry.join("tofu-engine")) {
+        if let Some(bin) = canonical_executable(&entry.join(&name)) {
             return Ok(bin);
         }
     }
 
     Err(format!(
-        "Native execution binary 'tofu-engine' not found. Build it with cargo build --release -p tofu-core-rs --bin tofu-engine or set {EXECUTION_ENGINE_BIN_ENV} to its path."
+        "Native execution binary '{name}' not found. Build it with cargo build --release -p tofu-core-rs --bin tofu-engine or set {EXECUTION_ENGINE_BIN_ENV} to its path."
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn sha256_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut file = File::open(path)
@@ -441,7 +553,7 @@ fn prepare_rust_execution_plan(
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
         .map(|path| project.join(path))
-        .unwrap_or_else(|| project.join("data/native-storage-connection.json"));
+        .unwrap_or_else(|| data_root.join("native-storage-connection.json"));
     Ok(json!({
         "format": crate::execution_plan::PLAN_FORMAT,
         "implementation": "rust",
@@ -460,7 +572,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
     if !matches!(backend.as_str(), "tofudb" | "sqlite") {
         return Ok(None);
     }
-    let project = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    let project = crate::win32::canonical_path(project);
     let data_root = datapaths::runtime_base(&project, environment).join("data");
     let owner_id = match environment
         .get("TOFUDB_OWNER_ID")
@@ -474,7 +586,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
             .ok_or_else(|| format!("TOFUDB_OWNER_ID is not a positive integer: {raw}"))?,
         None => 1,
     };
-    let storage_config = project.join("data/native-storage-connection.json");
+    let storage_config = data_root.join("native-storage-connection.json");
     if backend == "sqlite" {
         let binary = resolve_sql_authority(&project, environment)?;
         return Ok(Some(json!({
@@ -710,8 +822,15 @@ fn storage_connection_document(
 }
 
 fn wait_for_storage_config(project: &Path, storage_config: &Path) -> Result<(), ServiceError> {
-    let managed_state = (storage_config == project.join("data/native-storage-connection.json"))
-        .then(|| project.join("data/native-storage-service.json"));
+    let managed_state = storage_config
+        .file_name()
+        .is_some_and(|name| name == "native-storage-connection.json")
+        .then(|| {
+            storage_config
+                .parent()
+                .unwrap_or(project)
+                .join("native-storage-service.json")
+        });
     let project_str = project.to_string_lossy();
     let deadline = Deadline::after(NATIVE_SERVICE_PREPARATION_SECONDS);
     loop {
@@ -769,6 +888,7 @@ fn wait_for_storage_config(project: &Path, storage_config: &Path) -> Result<(), 
 /// start ticks, and only then release the child to `execve`. This eliminates
 /// any startup race where `tofu-engine serve` inspects `--state-file` before
 /// the manager finishes `fsync`+`rename`.
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn spawn_prepublished<F>(
     program: &Path,
@@ -1005,11 +1125,11 @@ pub fn read_record_file(path: &Path, record_format: &str) -> Object {
     let Ok(info) = std::fs::symlink_metadata(path) else {
         return Object::new();
     };
-    if !info.file_type().is_file()
-        || info.mode() & 0o077 != 0
-        || info.len() == 0
-        || info.len() > 65536
-    {
+    #[cfg(unix)]
+    let bad_mode = info.mode() & 0o077 != 0;
+    #[cfg(not(unix))]
+    let bad_mode = false;
+    if !info.file_type().is_file() || bad_mode || info.len() == 0 || info.len() > 65536 {
         return Object::new();
     }
     let record = read_object(path);
@@ -1021,33 +1141,66 @@ pub fn read_record_file(path: &Path, record_format: &str) -> Object {
 }
 
 fn acquire_service_lock(path: &Path) -> Result<File, ServiceError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| {
-            ServiceError::Failed(format!("resident service lock unavailable: {error}"))
-        })?;
-    let info = file
-        .metadata()
-        .map_err(|error| ServiceError::Failed(error.to_string()))?;
-    if !info.file_type().is_file()
-        || info.uid() != unsafe { libc::geteuid() }
-        || info.mode() & 0o077 != 0
+    #[cfg(unix)]
     {
-        return Err(ServiceError::Failed(
-            "resident service lock is not private".into(),
-        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|error| {
+                ServiceError::Failed(format!("resident service lock unavailable: {error}"))
+            })?;
+        let info = file
+            .metadata()
+            .map_err(|error| ServiceError::Failed(error.to_string()))?;
+        if !info.file_type().is_file()
+            || info.uid() != unsafe { libc::geteuid() }
+            || info.mode() & 0o077 != 0
+        {
+            return Err(ServiceError::Failed(
+                "resident service lock is not private".into(),
+            ));
+        }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(ServiceError::Draining(
+                "resident service owner is still draining".into(),
+            ));
+        }
+        Ok(file)
     }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(ServiceError::Draining(
-            "resident service owner is still draining".into(),
-        ));
+    #[cfg(windows)]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(ServiceError::Failed(
+                    "resident service lock must not be a symlink".into(),
+                ));
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|error| {
+                ServiceError::Failed(format!("resident service lock unavailable: {error}"))
+            })?;
+        if !file.metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+            return Err(ServiceError::Failed(
+                "resident service lock is not a regular file".into(),
+            ));
+        }
+        if crate::win32::lock_file(&file, true, true).is_err() {
+            return Err(ServiceError::Draining(
+                "resident service owner is still draining".into(),
+            ));
+        }
+        Ok(file)
     }
-    Ok(file)
 }
 
 fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
@@ -1083,9 +1236,16 @@ fn fill_random_bytes(buf: &mut [u8]) -> std::io::Result<()> {
             return Ok(());
         }
     }
-    use std::io::Read;
-    let mut random = File::open("/dev/urandom")?;
-    random.read_exact(buf)
+    #[cfg(windows)]
+    {
+        return crate::win32::fill_random_bytes(buf);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut random = File::open("/dev/urandom")?;
+        random.read_exact(buf)
+    }
 }
 
 fn new_service_id() -> Result<String, ServiceError> {
@@ -1098,6 +1258,7 @@ fn new_service_id() -> Result<String, ServiceError> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+#[cfg(unix)]
 fn clear_cloexec(fd: i32) {
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFD);
@@ -1109,18 +1270,35 @@ fn clear_cloexec(fd: i32) {
 
 impl ResidentService {
     pub fn new(kind: Kind, project: &Path) -> Self {
-        let state_name = match kind {
-            Kind::Storage => "native-storage-service",
-            Kind::Execution => "execution-service",
-        };
+        let data_dir = project.join("data");
+        let logs_dir = project.join("logs");
+        let state_name = Self::state_name(kind);
         ResidentService {
             kind,
             project: project.to_path_buf(),
+            state_path: data_dir.join(format!("{state_name}.json")),
+            lock_path: data_dir.join(format!(".{state_name}.lock")),
+            data_dir,
+            logs_dir,
             source_root: None,
-            state_path: project.join("data").join(format!("{state_name}.json")),
-            lock_path: project.join("data").join(format!(".{state_name}.lock")),
             process: Mutex::new(None),
         }
+    }
+
+    fn state_name(kind: Kind) -> &'static str {
+        match kind {
+            Kind::Storage => "native-storage-service",
+            Kind::Execution => "execution-service",
+        }
+    }
+
+    pub fn with_runtime_dirs(mut self, data_dir: PathBuf, logs_dir: PathBuf) -> Self {
+        let state_name = Self::state_name(self.kind);
+        self.state_path = data_dir.join(format!("{state_name}.json"));
+        self.lock_path = data_dir.join(format!(".{state_name}.lock"));
+        self.data_dir = data_dir;
+        self.logs_dir = logs_dir;
+        self
     }
 
     pub fn with_source_root(mut self, source_root: PathBuf) -> Self {
@@ -1143,7 +1321,7 @@ impl ResidentService {
     }
 
     pub fn connection_path(&self) -> PathBuf {
-        self.project.join("data/native-storage-connection.json")
+        self.data_dir.join("native-storage-connection.json")
     }
 
     fn identity_fields(&self) -> Object {
@@ -1357,8 +1535,27 @@ impl ResidentService {
         {
             std::fs::create_dir_all(parent).map_err(|e| ServiceError::Failed(e.to_string()))?;
         }
+        #[cfg(unix)]
+        {
+            self.ensure_unix(plan, &binary, &env, &record, execution_paths)
+        }
+        #[cfg(windows)]
+        {
+            self.ensure_windows(plan, &binary, &env, execution_paths)
+        }
+    }
+
+    #[cfg(unix)]
+    fn ensure_unix(
+        &self,
+        plan: &Value,
+        binary: &Path,
+        env: &Env,
+        record: &Object,
+        execution_paths: Option<(PathBuf, PathBuf)>,
+    ) -> Result<String, ServiceError> {
         let lease = acquire_service_lock(&self.lock_path)?;
-        close_manager_control(&record);
+        close_manager_control(record);
         let mut fds = [0i32; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err(ServiceError::Failed(format!(
@@ -1381,7 +1578,7 @@ impl ResidentService {
                     self.service_name()
                 ))
             })?;
-            let log = self.project.join("logs/server-console.log");
+            let log = self.logs_dir.join("server-console.log");
             if let Some(parent) = log.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1410,10 +1607,10 @@ impl ResidentService {
                     lease_fd.to_string(),
                 ];
                 let raw_pid = match spawn_prepublished(
-                    &binary,
+                    binary,
                     &args,
                     &self.project,
-                    &env,
+                    env,
                     &log,
                     lease_fd,
                     reader_fd,
@@ -1459,8 +1656,8 @@ impl ResidentService {
                 };
                 *self.process.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(ManagedChild(raw_pid));
-                self.wait_for_rust_ready(raw_pid, &service_id)?;
-                if let Err(error) = self.verify_running_binary(raw_pid, plan) {
+                self.wait_for_rust_ready(raw_pid as i64, &service_id)?;
+                if let Err(error) = self.verify_running_binary(raw_pid as i64, plan) {
                     unsafe {
                         libc::kill(raw_pid, libc::SIGKILL);
                     }
@@ -1474,8 +1671,8 @@ impl ResidentService {
                 Ok(self.result_path())
             } else {
                 let backend = storage_backend(plan);
-                let args = storage_arguments(&binary, plan)?;
-                let log = self.project.join("logs/native-storage-host.log");
+                let args = storage_arguments(binary, plan)?;
+                let log = self.logs_dir.join("native-storage-host.log");
                 if let Some(parent) = log.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -1491,7 +1688,7 @@ impl ResidentService {
                     storage_env.insert("TOFU_STORAGE_PARENT_PID".into(), me.to_string());
                 }
                 let raw_pid = match spawn_prepublished(
-                    &binary,
+                    binary,
                     &args,
                     &self.project,
                     &storage_env,
@@ -1576,7 +1773,7 @@ impl ResidentService {
                             ))
                         },
                     )?;
-                    self.verify_running_binary(raw_pid, plan)?;
+                    self.verify_running_binary(raw_pid as i64, plan)?;
                     Ok(())
                 };
                 if let Err(error) = publish_ready() {
@@ -1609,9 +1806,232 @@ impl ResidentService {
         result
     }
 
+    #[cfg(windows)]
+    fn ensure_windows(
+        &self,
+        plan: &Value,
+        binary: &Path,
+        env: &Env,
+        execution_paths: Option<(PathBuf, PathBuf)>,
+    ) -> Result<String, ServiceError> {
+        let lease_file = acquire_service_lock(&self.lock_path)?;
+        let lease = FlockLease::from_file(lease_file);
+        let service_id = new_service_id()?;
+        let (me, ticks) = manager_identity();
+        let ticks = ticks.ok_or_else(|| {
+            ServiceError::Failed(format!(
+                "{} requires verifiable manager process identity",
+                self.service_name()
+            ))
+        })?;
+
+        let publish_starting = |pid: i64| -> Result<(), ServiceError> {
+            let mut record = Object::new();
+            record.insert("format".into(), json!(self.record_format()));
+            record.insert("host".into(), json!(procfs::hostname()));
+            record.insert("projectPath".into(), json!(self.project.to_string_lossy()));
+            for (key, value) in self.identity_fields() {
+                record.insert(key, value);
+            }
+            record.insert("serviceId".into(), json!(service_id));
+            record.insert("pid".into(), json!(pid));
+            record.insert("processStartTime".into(), json!(procfs::start_ticks(pid)));
+            record.insert("managerPid".into(), json!(me));
+            record.insert("managerStartTime".into(), json!(ticks));
+            record.insert("implementation".into(), json!("rust"));
+            record.insert("plan".into(), plan.clone());
+            record.insert("state".into(), json!("starting"));
+            write_private_atomic(&self.state_path, &Value::Object(record)).map_err(|error| {
+                ServiceError::Failed(format!(
+                    "{} record could not be published: {error}",
+                    self.service_name()
+                ))
+            })
+        };
+
+        if let Some((data_root, storage_config)) = execution_paths {
+            let log = self.logs_dir.join("server-console.log");
+            if let Some(parent) = log.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let log_file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)
+                .map_err(|e| ServiceError::Failed(format!("open execution log: {e}")))?;
+            let log_err = log_file
+                .try_clone()
+                .map_err(|e| ServiceError::Failed(format!("clone execution log: {e}")))?;
+            // Publish a pre-spawn placeholder so `tofu-engine serve` can
+            // immediately locate its state file if it boots fast; updated with
+            // exact child PID right after `spawn()`.
+            let mut command = std::process::Command::new(binary);
+            command
+                .args([
+                    "serve",
+                    "--storage-config",
+                    &storage_config.to_string_lossy(),
+                    "--data-root",
+                    &data_root.to_string_lossy(),
+                    "--state-file",
+                    &self.state_path.to_string_lossy(),
+                    "--service-id",
+                    &service_id,
+                    "--manager-pid",
+                    &me.to_string(),
+                    "--manager-start",
+                    &ticks.to_string(),
+                ])
+                .current_dir(&self.project)
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+            crate::win32::configure_background_command(&mut command);
+            let mut child = command.spawn().map_err(|error| {
+                ServiceError::Failed(format!(
+                    "{} host spawn failed: {error}",
+                    self.service_name()
+                ))
+            })?;
+            crate::win32::assign_to_process_job(&child);
+            let pid = child.id() as i64;
+            let control_stdin = child.stdin.take();
+            if let Err(error) = publish_starting(pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(ManagedChild {
+                child,
+                control_stdin,
+                _lease: Some(lease),
+            });
+            self.wait_for_rust_ready(pid, &service_id)?;
+            if let Err(error) = self.verify_running_binary(pid, plan) {
+                if let Some(child) = self
+                    .process
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    child.kill_and_wait();
+                }
+                if self.record().str_of("serviceId") == service_id {
+                    let _ = std::fs::remove_file(&self.state_path);
+                }
+                return Err(error);
+            }
+            Ok(self.result_path())
+        } else {
+            let backend = storage_backend(plan);
+            let args = storage_arguments(binary, plan)?;
+            let log = self.logs_dir.join("native-storage-host.log");
+            if let Some(parent) = log.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let log_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&log)
+                .map_err(|e| ServiceError::Failed(format!("open storage log: {e}")))?;
+            let log_err = log_file
+                .try_clone()
+                .map_err(|e| ServiceError::Failed(format!("clone storage log: {e}")))?;
+            let token = format!("{}{}", new_service_id()?, new_service_id()?);
+            let mut storage_env = env.clone();
+            storage_env.insert("TOFU_STORAGE_TOKEN".into(), token.clone());
+            if backend == "sqlite" {
+                storage_env.insert("TOFU_STORAGE_PARENT_PID".into(), me.to_string());
+            }
+            let mut command = std::process::Command::new(binary);
+            command
+                .args(&args[1..])
+                .current_dir(&self.project)
+                .env_clear()
+                .envs(&storage_env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+            crate::win32::configure_background_command(&mut command);
+            let mut child = command.spawn().map_err(|error| {
+                ServiceError::Failed(format!(
+                    "{} host spawn failed: {error}",
+                    self.service_name()
+                ))
+            })?;
+            crate::win32::assign_to_process_job(&child);
+            let pid = child.id() as i64;
+            let control_stdin = child.stdin.take();
+            if let Err(error) = publish_starting(pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            *self.process.lock().unwrap_or_else(|e| e.into_inner()) = Some(ManagedChild {
+                child,
+                control_stdin,
+                _lease: Some(lease),
+            });
+            let publish_ready = || {
+                let ready =
+                    await_storage_ready(&log, backend, NATIVE_SERVICE_PREPARATION_SECONDS, || {
+                        Ok(self.try_reap_status())
+                    })?;
+                let document = storage_connection_document(
+                    &self.project,
+                    plan,
+                    &ready,
+                    &token,
+                    pid,
+                    &service_id,
+                )?;
+                write_private_atomic(&self.connection_path(), &document).map_err(|error| {
+                    ServiceError::Failed(format!(
+                        "{} connection document could not be published: {error}",
+                        self.service_name()
+                    ))
+                })?;
+                let mut record = self.record();
+                record.insert("state".into(), json!("ready"));
+                record.insert(
+                    "connectionFile".into(),
+                    json!(self.connection_path().to_string_lossy()),
+                );
+                record.insert("port".into(), json!(ready.port));
+                write_private_atomic(&self.state_path, &Value::Object(record)).map_err(
+                    |error| {
+                        ServiceError::Failed(format!(
+                            "{} ready record could not be published: {error}",
+                            self.service_name()
+                        ))
+                    },
+                )?;
+                self.verify_running_binary(pid, plan)?;
+                Ok(())
+            };
+            if let Err(error) = publish_ready() {
+                if let Some(child) = self
+                    .process
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    child.kill_and_wait();
+                }
+                let _ = std::fs::remove_file(self.connection_path());
+                let _ = std::fs::remove_file(&self.state_path);
+                return Err(error);
+            }
+            Ok(self.result_path())
+        }
+    }
+
     /// Prove the ready process is the executable the plan selected. Script
     /// fixtures (whose `/proc/<pid>/exe` is the interpreter) are skipped.
-    fn verify_running_binary(&self, pid: libc::pid_t, plan: &Value) -> Result<(), ServiceError> {
+    fn verify_running_binary(&self, pid: i64, plan: &Value) -> Result<(), ServiceError> {
         let expected = plan
             .get("binarySha256")
             .and_then(Value::as_str)
@@ -1623,7 +2043,12 @@ impl ResidentService {
         if !is_native_executable(binary) {
             return Ok(());
         }
-        let exe = PathBuf::from(format!("/proc/{pid}/exe"));
+        let exe = procfs::executable_path(pid).ok_or_else(|| {
+            ServiceError::Failed(format!(
+                "{} host pid={pid} executable identity could not be queried",
+                self.service_name()
+            ))
+        })?;
         match crate::certification::sha256_file(&exe) {
             Ok(observed) if observed == expected => Ok(()),
             Ok(observed) => Err(ServiceError::Failed(format!(
@@ -1637,7 +2062,7 @@ impl ResidentService {
         }
     }
 
-    fn wait_for_rust_ready(&self, pid: libc::pid_t, service_id: &str) -> Result<(), ServiceError> {
+    fn wait_for_rust_ready(&self, pid: i64, service_id: &str) -> Result<(), ServiceError> {
         let deadline = Deadline::after(NATIVE_SERVICE_PREPARATION_SECONDS);
         loop {
             let current = self.record();
@@ -1678,8 +2103,20 @@ impl ResidentService {
                 )));
             }
             if deadline.expired() {
+                #[cfg(unix)]
                 unsafe {
-                    libc::kill(pid, libc::SIGTERM);
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+                #[cfg(windows)]
+                {
+                    if let Some(child) = self
+                        .process
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        child.close_control();
+                    }
                 }
                 let stop_deadline = Deadline::after(10.0);
                 while !stop_deadline.expired() && self.try_reap_status().is_none() {
@@ -1691,10 +2128,18 @@ impl ResidentService {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
+                    #[cfg(unix)]
+                    {
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                        child.wait_blocking();
                     }
-                    child.wait_blocking();
+                    #[cfg(windows)]
+                    {
+                        let _ = pid;
+                        child.kill_and_wait();
+                    }
                 }
                 if self.record().str_of("serviceId") == service_id {
                     let _ = std::fs::remove_file(&self.state_path);
@@ -1711,7 +2156,7 @@ impl ResidentService {
 
     fn try_reap_status(&self) -> Option<String> {
         let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
-        let status = guard.as_ref()?.try_wait_exited()?;
+        let status = guard.as_mut()?.try_wait_exited()?;
         *guard = None;
         Some(status)
     }
@@ -1734,26 +2179,51 @@ impl ResidentService {
     ) -> Result<Option<ExitStatus>, String> {
         let pid = record.i64_of("pid").unwrap_or_default();
         loop {
-            let observed = procfs::start_ticks(pid);
-            if pid <= 0 || observed.is_none() || observed != record.i64_of("processStartTime") {
-                return Err("native storage exit status is unavailable".into());
-            }
-            match ManagedChild(pid as libc::pid_t).poll_exit() {
-                Ok(Some(status)) => {
-                    let mut tracked = self.process.lock().unwrap_or_else(|e| e.into_inner());
-                    if tracked
-                        .as_ref()
-                        .is_some_and(|child| i64::from(child.0) == pid)
-                    {
-                        *tracked = None;
-                    }
-                    return Ok(Some(status));
+            #[cfg(unix)]
+            {
+                let observed = procfs::start_ticks(pid);
+                if pid <= 0 || observed.is_none() || observed != record.i64_of("processStartTime") {
+                    return Err("native storage exit status is unavailable".into());
                 }
-                Ok(None) => {}
-                Err(error)
-                    if error.raw_os_error() == Some(libc::ECHILD) && self.host_matches(record) => {}
-                Err(error) => {
-                    return Err(format!("could not confirm native storage exit: {error}"))
+                match ManagedChild(pid as libc::pid_t).poll_exit() {
+                    Ok(Some(status)) => {
+                        let mut tracked = self.process.lock().unwrap_or_else(|e| e.into_inner());
+                        if tracked
+                            .as_ref()
+                            .is_some_and(|child| i64::from(child.0) == pid)
+                        {
+                            *tracked = None;
+                        }
+                        return Ok(Some(status));
+                    }
+                    Ok(None) => {}
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ECHILD)
+                            && self.host_matches(record) => {}
+                    Err(error) => {
+                        return Err(format!("could not confirm native storage exit: {error}"))
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                let mut tracked = self.process.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(child) = tracked.as_mut().filter(|c| c.pid() == pid) {
+                    match child.poll_exit() {
+                        Ok(Some(status)) => {
+                            *tracked = None;
+                            return Ok(Some(status));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Err(format!("could not confirm native storage exit: {error}"));
+                        }
+                    }
+                } else {
+                    drop(tracked);
+                    if !self.host_matches(record) {
+                        return Err("native storage exit status is unavailable".into());
+                    }
                 }
             }
             if deadline.expired() {
@@ -1783,11 +2253,30 @@ impl ResidentService {
         }
 
         // Closing this exact writer delivers EOF to the authority’s graceful drain path.
+        #[cfg(unix)]
         close_manager_control(record);
+        #[cfg(windows)]
+        {
+            if let Some(child) = self
+                .process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                child.close_control();
+            }
+        }
         let mut exit = self.wait_for_native_storage_exit(record, *deadline);
         if matches!(exit, Ok(None)) && retire_failed_close && self.host_matches(record) {
             if let Some(pid) = record.i64_of("pid").filter(|&p| p > 0) {
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+                #[cfg(windows)]
+                {
+                    let _ = crate::win32::terminate_pid(pid as u32, 1);
+                }
             }
             *deadline = Deadline::after(timeout);
             exit = self.wait_for_native_storage_exit(record, *deadline);
@@ -1847,9 +2336,21 @@ impl ResidentService {
                 self.stop_native_storage(&record, timeout, &mut deadline, retire_failed_close)?;
         } else if live_execution {
             let pid = record.i64_of("pid").filter(|&p| p > 0).map(|p| p as i32);
+            #[cfg(unix)]
             if let Some(pid) = pid {
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Some(child) = self
+                    .process
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    child.close_control();
                 }
             }
             while self.host_matches(&record) && !deadline.expired() {
@@ -1864,8 +2365,13 @@ impl ResidentService {
                     )));
                 }
                 if let Some(pid) = pid {
+                    #[cfg(unix)]
                     unsafe {
                         libc::kill(pid, libc::SIGKILL);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let _ = crate::win32::terminate_pid(pid as u32, 1);
                     }
                 }
                 retired = format!("did not stop within {timeout:.0}s; killed");
@@ -1876,7 +2382,7 @@ impl ResidentService {
                 }
                 if self.host_matches(&record) {
                     return Err(ServiceError::Draining(format!(
-                        "{} service survived SIGKILL",
+                        "{} service survived termination",
                         self.service_name()
                     )));
                 }
@@ -1902,9 +2408,8 @@ impl ResidentService {
                 }
                 retired = detail;
             }
-            // Wait for the kernel to finish `exit_files()` + `exit_notify()` on
-            // our signaled direct child so its own `lease_fd` is closed before
-            // `acquire_released_lease` probes the flock.
+            // Wait for the kernel to finish closing the child's handles before
+            // `acquire_released_lease` probes the lock.
             while self.has_live_child() && !deadline.expired() {
                 self.reap_process();
                 if !self.has_live_child() {
@@ -1914,6 +2419,18 @@ impl ResidentService {
             }
         }
         self.reap_process();
+        #[cfg(windows)]
+        {
+            // Drop any tracked child handle (and its held `_lease`) now that
+            // the process has exited so the lock is released cleanly.
+            let mut guard = self.process.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_mut()
+                .is_some_and(|c| c.try_wait_exited().is_some())
+            {
+                *guard = None;
+            }
+        }
         if self.lock_path.exists() {
             // A concurrent fork may retain a copy after the stopped child exits.
             // A retry can resume from the same manager's stopped record.
@@ -1981,7 +2498,12 @@ impl ResidentService {
     ) -> Result<FlockLease, ServiceError> {
         loop {
             match acquire_service_lock(&self.lock_path) {
-                Ok(file) => return Ok(FlockLease::from_owned(file.into())),
+                Ok(file) => {
+                    #[cfg(unix)]
+                    return Ok(FlockLease::from_owned(file.into()));
+                    #[cfg(windows)]
+                    return Ok(FlockLease::from_file(file));
+                }
                 Err(ServiceError::Draining(message)) => {
                     if deadline.is_none_or(|deadline| deadline.expired()) {
                         return Err(ServiceError::Draining(message));
@@ -1995,15 +2517,16 @@ impl ResidentService {
 
     /// Prepare this host's plan; `None` when another owner keeps the resource.
     pub fn prepare(&self, environment: &Env) -> Result<Option<Value>, String> {
+        let storage_root_supported = self
+            .project
+            .join("contracts/native_storage_connection_v2.json")
+            .is_file()
+            || crate::ownership::is_valid_project_root(&self.project);
         if self.kind == Kind::Storage
-            && (!cfg!(target_os = "linux")
-                || environment
-                    .get("TOFU_STORAGE_CONNECTION_FILE")
-                    .is_some_and(|value| !value.trim().is_empty())
-                || !self
-                    .project
-                    .join("contracts/native_storage_connection_v2.json")
-                    .is_file())
+            && (environment
+                .get("TOFU_STORAGE_CONNECTION_FILE")
+                .is_some_and(|value| !value.trim().is_empty())
+                || !storage_root_supported)
         {
             return Ok(None);
         }
@@ -2056,8 +2579,11 @@ impl ResidentService {
             std::process::id(),
         ));
         let authority = root.join("authority");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
+        #[allow(unused_mut)]
+        let mut dir_builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        dir_builder.mode(0o700);
+        dir_builder
             .create(&root)
             .map_err(|error| error.to_string())?;
         let result = (|| {
@@ -2065,13 +2591,16 @@ impl ResidentService {
             let probe_plan = if backend == "sqlite" {
                 json!({"backend":"sqlite","dataDirectory":root.join("data")})
             } else {
-                let init = std::process::Command::new(binary)
+                let mut init_cmd = std::process::Command::new(binary);
+                init_cmd
                     .args(["init", "--data-dir", authority.to_string_lossy().as_ref()])
                     .env_clear()
                     .envs(environment)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
+                    .stderr(Stdio::piped());
+                crate::win32::configure_background_command(&mut init_cmd);
+                let init = init_cmd
                     .output()
                     .map_err(|error| format!("candidate engine init failed: {error}"))?;
                 if !init.status.success() {
@@ -2095,10 +2624,11 @@ impl ResidentService {
                 });
             }
             let log_path = root.join("serve.log");
-            let log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
+            let mut log_opts = OpenOptions::new();
+            log_opts.create(true).append(true);
+            #[cfg(unix)]
+            log_opts.mode(0o600);
+            let log = log_opts
                 .open(&log_path)
                 .map_err(|error| error.to_string())?;
             let token = format!(
@@ -2106,7 +2636,8 @@ impl ResidentService {
                 new_service_id().map_err(|error| error.to_string())?,
                 new_service_id().map_err(|error| error.to_string())?,
             );
-            let mut child = std::process::Command::new(binary)
+            let mut serve_cmd = std::process::Command::new(binary);
+            serve_cmd
                 .args(&args[1..])
                 .env_clear()
                 .envs(&probe_environment)
@@ -2115,9 +2646,13 @@ impl ResidentService {
                 .stdout(Stdio::from(
                     log.try_clone().map_err(|error| error.to_string())?,
                 ))
-                .stderr(Stdio::from(log))
+                .stderr(Stdio::from(log));
+            crate::win32::configure_background_command(&mut serve_cmd);
+            let mut child = serve_cmd
                 .spawn()
                 .map_err(|error| format!("candidate engine did not start: {error}"))?;
+            #[cfg(windows)]
+            crate::win32::assign_to_process_job(&child);
             let readiness =
                 await_storage_ready(&log_path, backend, NATIVE_GENERATION_PROBE_SECONDS, || {
                     child
@@ -2197,30 +2732,34 @@ impl ResidentService {
 /// Mark every inherited descriptor above stderr close-on-exec, so no child
 /// inherits a descriptor it was not passed (Python's `close_fds=True`).
 pub fn close_inherited_descriptors_on_exec() {
-    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
-        return;
-    };
-    let descriptors: Vec<i32> = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
-        .filter(|fd| *fd > 2)
-        .collect();
-    for fd in descriptors {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+    #[cfg(unix)]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return;
+        };
+        let descriptors: Vec<i32> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+            .filter(|fd| *fd > 2)
+            .collect();
+        for fd in descriptors {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
             }
         }
     }
 }
 
 /// Keep `fd` open across this process's own exec (`/reload`).
-pub fn retain_across_exec(fd: i32) {
-    clear_cloexec(fd);
+pub fn retain_across_exec(_fd: i32) {
+    #[cfg(unix)]
+    clear_cloexec(_fd);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

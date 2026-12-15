@@ -13,10 +13,10 @@ import { rr, type Ctx } from './paint';
 import { fitLabel } from './label-fit';
 import type { WageTier } from './payroll';
 
-export type Status = 'working' | 'waiting' | 'idle' | 'decision' | 'exception' | 'delivering';
+export type Status = 'working' | 'waiting' | 'blocked' | 'idle' | 'decision' | 'exception' | 'delivering';
 /** Status lights. Decision amber, exception red and deliverable gold are the art's reserved signal hues. */
 export const STATUS_COLOR: Readonly<Record<Status, string>> = {
-  working: '#5fd37a', waiting: '#9aa7ff', idle: '#a89c8a', decision: '#F4B740', exception: '#e5534b', delivering: '#E8B04A',
+  working: '#5fd37a', waiting: '#9aa7ff', blocked: '#d98a4e', idle: '#a89c8a', decision: '#F4B740', exception: '#e5534b', delivering: '#E8B04A',
 };
 const INK = '#2a1d14';
 const CREAM = '#fbf1da';
@@ -152,16 +152,72 @@ export function packLines(spans: ReadonlyArray<{ left: number; right: number }>,
   return lines;
 }
 
+let tagSpriteBucket = '';
+const tagSprites = new Map<string, { canvas: HTMLCanvasElement; w: number; h: number }>();
+
 /** A name tag in screen pixels (call under the screen transform; (x, y) is the projected centre): a pill with a
  * status light and the name; a lead has a team-colour rail. In the light theme the tag is cream with ink
  * text, so a busy floor is not peppered with dark labels; in the dark theme it is walnut with cream text. `pulse`
- * (0..1) breathes the light of someone asking the owner, the one state that waits on them. */
+ * (0..1) breathes the light of someone asking the owner, the one state that waits on them.
+ * Static pill + text glyphs are rasterized once per (zoom, dpr) bucket and blitted 1:1 on subsequent frames. */
 export function nameTag(ctx: Ctx, family: string, name: string, status: Status, lead: boolean, team: string,
   x: number, y: number, pulse: number, pixel: number, light: boolean) {
   const k = tagPixels(pixel) / TAG_FONT;
   const world = tagBox(family, name, lead, 0, 0, pixel);
   const w = world.w / pixel, h = world.h / pixel;
-  const box = { x: Math.round(x - w / 2), y: Math.round(y - h / 2), w, h };
+  const drawX = Math.round(x - w / 2), drawY = Math.round(y - h / 2);
+  const density = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const bucket = `${family}|${pixel.toFixed(4)}|${density}`;
+  if (bucket !== tagSpriteBucket) {
+    tagSpriteBucket = bucket;
+    tagSprites.clear();
+  }
+  const color = STATUS_COLOR[status];
+  const dotOffsetX = world.text ? (lead ? 8.5 : 5.5) * k : w / 2;
+  const spriteKey = `${world.text}\0${status}\0${lead ? 1 : 0}\0${lead ? team : ''}\0${light ? 1 : 0}`;
+  let cached = tagSprites.get(spriteKey);
+  if (!cached && typeof document !== 'undefined') {
+    const pad = 2;
+    const cw = Math.ceil((w + pad * 2) * density);
+    const ch = Math.ceil((h + pad * 2) * density);
+    const off = document.createElement('canvas');
+    off.width = cw;
+    off.height = ch;
+    const g = off.getContext('2d');
+    if (g) {
+      g.scale(density, density);
+      const radius = (lead ? 4 : 3) * k;
+      if (lead) {
+        g.fillStyle = light ? 'rgba(74, 46, 24, 0.16)' : 'rgba(8, 5, 3, 0.3)';
+        rr(g, pad, pad + 1, w, h, radius); g.fill();
+      }
+      g.fillStyle = light ? (lead ? '#fffbf1' : '#f5efe2') : (lead ? '#302219' : '#261b15');
+      rr(g, pad, pad, w, h, radius); g.fill();
+      g.strokeStyle = light ? 'rgba(90, 62, 40, 0.25)' : 'rgba(255, 236, 206, 0.22)'; g.lineWidth = 1; g.stroke();
+      if (lead && world.text) {
+        g.fillStyle = team;
+        rr(g, pad + 2 * k, pad + 3 * k, 1.7 * k, h - 6 * k, k); g.fill();
+      }
+      g.fillStyle = color; g.beginPath(); g.arc(pad + dotOffsetX, pad + h / 2, 2.2 * k, 0, Math.PI * 2); g.fill();
+      if (light) { g.strokeStyle = 'rgba(42, 29, 20, 0.28)'; g.lineWidth = 0.8; g.stroke(); }
+      g.fillStyle = light ? INK : CREAM; g.font = world.font; g.textAlign = 'left'; g.textBaseline = 'middle';
+      if (world.text) g.fillText(world.text, pad + tagInset(lead) * k, pad + h / 2 + 0.5);
+      cached = { canvas: off, w: cw / density, h: ch / density };
+      setBounded(tagSprites, spriteKey, cached);
+    }
+  }
+  if (cached) {
+    ctx.drawImage(cached.canvas, drawX - 2, drawY - 2, cached.w, cached.h);
+    if (pulse > 0) {
+      const base = ctx.globalAlpha;
+      ctx.fillStyle = color;
+      ctx.globalAlpha = base * 0.35 * pulse;
+      ctx.beginPath(); ctx.arc(drawX + dotOffsetX, drawY + h / 2, 3.8 * k, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = base;
+    }
+    return;
+  }
+  const box = { x: drawX, y: drawY, w, h };
   const radius = (lead ? 4 : 3) * k;
   if (lead) {
     ctx.fillStyle = light ? 'rgba(74, 46, 24, 0.16)' : 'rgba(8, 5, 3, 0.3)';
@@ -174,8 +230,7 @@ export function nameTag(ctx: Ctx, family: string, name: string, status: Status, 
     ctx.fillStyle = team;
     rr(ctx, box.x + 2 * k, box.y + 3 * k, 1.7 * k, box.h - 6 * k, k); ctx.fill();
   }
-  const color = STATUS_COLOR[status];
-  const dot = { x: box.x + (world.text ? (lead ? 8.5 : 5.5) * k : box.w / 2), y: box.y + box.h / 2 };
+  const dot = { x: box.x + dotOffsetX, y: box.y + box.h / 2 };
   if (pulse > 0) { ctx.fillStyle = color; ctx.globalAlpha *= 0.35 * pulse; ctx.beginPath(); ctx.arc(dot.x, dot.y, 3.8 * k, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha /= 0.35 * pulse; }
   ctx.fillStyle = color; ctx.beginPath(); ctx.arc(dot.x, dot.y, 2.2 * k, 0, Math.PI * 2); ctx.fill();
   if (light) { ctx.strokeStyle = 'rgba(42, 29, 20, 0.28)'; ctx.lineWidth = 0.8; ctx.stroke(); }
@@ -195,6 +250,22 @@ export function thinking(ctx: Ctx, x: number, y: number, t: number) {
     ctx.fillStyle = k === lit ? '#5a63c8' : '#b9bde6';
     ctx.beginPath(); ctx.arc(left + 5 + k * 5, top + h / 2 - (k === lit ? 0.8 : 0), 1.5, 0, Math.PI * 2); ctx.fill();
   }
+}
+
+/** A warm-amber pause badge over a blocked or quota-suspended worker, visually distinct from queued dots. */
+export function blockedBubble(ctx: Ctx, x: number, y: number, t: number) {
+  const w = 18, h = 11, left = x - w / 2 + 4, top = y - h - 5;
+  const base = ctx.globalAlpha;
+  const pulse = t ? 0.82 + 0.18 * Math.sin(t / 460) : 1;
+  ctx.fillStyle = 'rgba(12, 8, 5, 0.25)'; rr(ctx, left + 0.6, top + 1, w, h, 5.5); ctx.fill();
+  ctx.fillStyle = '#fff4e6'; rr(ctx, left, top, w, h, 5.5); ctx.fill();
+  ctx.strokeStyle = '#c46c2b'; ctx.lineWidth = 0.95; ctx.stroke();
+  ctx.beginPath(); ctx.arc(x + 1, y - 3, 1.8, 0, Math.PI * 2); ctx.fillStyle = '#fff4e6'; ctx.fill(); ctx.stroke();
+  ctx.globalAlpha = base * pulse;
+  ctx.fillStyle = '#c46c2b';
+  rr(ctx, left + 5.8, top + 2.8, 2.2, 5.4, 0.8); ctx.fill();
+  rr(ctx, left + 10, top + 2.8, 2.2, 5.4, 0.8); ctx.fill();
+  ctx.globalAlpha = base;
 }
 
 /** A red ring pulsing out on the floor under someone with an exception. */
@@ -332,7 +403,7 @@ export function drawTerminalBadge(ctx: Ctx, x: number, y: number, count: number,
 }
 
 /** Compact live mini-Kanban panel drawn on a project room's back wall when real tasks exist. */
-export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ status: string }>, daylight: boolean) {
+export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ status: string }>, daylight: boolean, hovered = false) {
   if (!tasks.length || zone.w < 230) return;
   const bw = 42, bh = 22;
   const x = zone.x + zone.w - 84;
@@ -341,7 +412,7 @@ export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ statu
   rr(ctx, x + 1, y + 1.5, bw, bh, 2.5); ctx.fill();
   ctx.fillStyle = daylight ? '#fcf7ec' : '#e7dfd0';
   rr(ctx, x, y, bw, bh, 2.5); ctx.fill();
-  ctx.strokeStyle = '#5a402e'; ctx.lineWidth = 1; ctx.stroke();
+  ctx.strokeStyle = hovered ? '#f5ca6f' : '#5a402e'; ctx.lineWidth = hovered ? 1.5 : 1; ctx.stroke();
   const cols = 6, rows = 3;
   const shown = tasks.slice(0, cols * rows);
   const padX = 3.5, padY = 3.5, cell = 4.6, gap = 1.4;
@@ -355,7 +426,7 @@ export function drawRoomBoard(ctx: Ctx, zone: Rect, tasks: ReadonlyArray<{ statu
   });
 }
 
-/** Walnut-and-brass Company Payroll Wall Board inside the Owner's Office. */
+/** Walnut-and-brass Company Payroll Wall Board inside the Owner's Office (strictly fitted & clipped to frame). */
 export function drawPayrollWallBoard(
   ctx: Ctx,
   rect: Rect,
@@ -367,6 +438,14 @@ export function drawPayrollWallBoard(
   hovered: boolean,
 ) {
   const { x, y, w, h } = rect;
+  const maxTextW = Math.max(16, w - 14);
+  const titleFont = `600 7.5px ${family}`;
+  const amountFont = `750 11px ${family}`;
+  const subFont = `500 7px ${family}`;
+  const fit = (font: string, value: string) => {
+    ctx.font = font;
+    return fitLabel(value, maxTextW, candidate => measureBadgeWidth(ctx, font, candidate));
+  };
   ctx.fillStyle = daylight ? 'rgba(58, 34, 14, 0.20)' : 'rgba(0, 0, 0, 0.36)';
   rr(ctx, x + 1, y + 2, w, h, 4.5); ctx.fill();
   ctx.fillStyle = '#2c2017';
@@ -374,20 +453,27 @@ export function drawPayrollWallBoard(
   ctx.strokeStyle = hovered ? '#f5ca6f' : 'rgba(232, 176, 74, 0.55)';
   ctx.lineWidth = hovered ? 1.5 : 1;
   ctx.stroke();
+  ctx.save();
+  rr(ctx, x + 0.5, y + 0.5, w - 1, h - 1, 4);
+  ctx.clip();
   ctx.fillStyle = '#e8b04a';
   rr(ctx, x + 4, y + 4, 2.5, h - 8, 1.2); ctx.fill();
   ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  ctx.font = `600 7.5px ${family}`;
+  const titleFit = fit(titleFont, title);
+  ctx.font = titleFont;
   ctx.fillStyle = '#deccb1';
-  ctx.fillText(title, x + 10, y + 10);
-  ctx.font = `750 11px ${family}`;
+  ctx.fillText(titleFit, x + 10, y + 10);
+  const amountFit = fit(amountFont, amount);
+  ctx.font = amountFont;
   ctx.fillStyle = '#f8d675';
-  ctx.fillText(amount, x + 10, y + 23);
+  ctx.fillText(amountFit, x + 10, y + 23);
   if (sub) {
-    ctx.font = `500 7px ${family}`;
+    const subFit = fit(subFont, sub);
+    ctx.font = subFont;
     ctx.fillStyle = '#95ce8c';
-    ctx.fillText(sub, x + 10, y + 34);
+    ctx.fillText(subFit, x + 10, y + 34);
   }
+  ctx.restore();
 }
 
 /** Calm security radar / live signal counter on the Watchdog station desk. */

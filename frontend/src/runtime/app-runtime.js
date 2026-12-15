@@ -9528,27 +9528,43 @@ const _nativeTurnRenderers = createLazyClassicConversationRenderers({
       runId: String(result.runId || ''), error: String(result.error || '') };
   },
   roleLabel(turn) {
+    const translate = (key, fallback) => {
+      const translated = typeof t === 'function' ? t(key) : '';
+      return translated && translated !== key ? translated : fallback;
+    };
     const initiator = turn?.metadata?.origin?.initiator;
     const originLabels = {
-      autopilot: ['initiator.autopilot', 'Autopilot'],
-      proactive: ['initiator.proactive', 'Proactive Agent'],
+      autopilot: ['initiator.autopilot', 'Autonomous'],
+      proactive: ['initiator.proactive', 'Scheduled check'],
       timer: ['initiator.timer', 'Timer'],
-      brain: ['initiator.brain', 'Project Brain'],
-      peer: ['peer.senderLabel', 'Peer'],
+      brain: ['initiator.brain', 'Lead dispatch'],
+      peer: ['peer.senderLabel', 'Coordination'],
       operator: ['peer.operatorLabel', 'Operator'],
       swarm: ['initiator.swarm', 'Auto-continued'],
     };
     if (originLabels[initiator]) {
       const [key, fallback] = originLabels[initiator];
-      const translated = typeof t === 'function' ? t(key) : '';
-      return translated && translated !== key ? translated : fallback;
+      return translate(key, fallback);
     }
     if (turn.actor === 'human') {
-      return typeof t === 'function' ? t('role.you') : 'You';
+      return translate('role.you', 'You');
+    }
+    if (turn.actor === 'virtual_user') {
+      return translate('initiator.leadSchedule', 'System sync');
+    }
+    if (turn.actor === 'assistant') {
+      const convId = turn?.source?.conversationId || '';
+      const coordRole = typeof runtimeScope !== 'undefined'
+        ? runtimeScope.coordinatorRoleForConversation?.(convId) : null;
+      if (coordRole === 'router') return translate('world.role.router', 'Global Router');
+      if (coordRole === 'watchdog') return translate('world.role.watchdog', 'Watchdog');
+      if (coordRole === 'lead' || convId.startsWith('coordinator-')) {
+        return translate('coordinator.roleLead', 'Project Lead');
+      }
+      return 'Agent';
     }
     return {
-      assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-      virtual_user: 'Autopilot',
+      planner: 'Planner', critic: 'Critic',
     }[turn.actor] || turn.actor;
   },
   actionLabel(action, turn, actionView) {
@@ -10494,13 +10510,41 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     api: conversationSyncApi,
     streamClientId: requiredApiTransport.pageRequestId(),
 
-    snapshotViewport() {
-      const pane = document.getElementById('chatContainer');
-      return {
-        width: pane?.clientWidth || window.innerWidth,
-        height: pane?.clientHeight || window.innerHeight,
+    snapshotViewport: (() => {
+      let cachedWidth = 0;
+      let cachedHeight = 0;
+      let observedPane = null;
+      let resizeObserver = null;
+      const ensureObserved = (pane) => {
+        if (!pane || pane === observedPane) return;
+        observedPane = pane;
+        if (typeof ResizeObserver === 'function') {
+          if (!resizeObserver) {
+            resizeObserver = new ResizeObserver((entries) => {
+              const box = entries?.[0]?.contentRect;
+              if (box) {
+                cachedWidth = box.width > 0 ? Math.round(box.width) : 0;
+                cachedHeight = box.height > 0 ? Math.round(box.height) : 0;
+              }
+            });
+            if (typeof retainedCompositionLifecycle !== 'undefined') {
+              retainedCompositionLifecycle.add(() => { resizeObserver?.disconnect(); resizeObserver = null; observedPane = null; });
+            }
+          } else {
+            resizeObserver.disconnect();
+          }
+          resizeObserver.observe(pane);
+        }
       };
-    },
+      return function snapshotViewport() {
+        const pane = document.getElementById('chatContainer');
+        ensureObserved(pane);
+        return {
+          width: cachedWidth || window.innerWidth,
+          height: cachedHeight || window.innerHeight,
+        };
+      };
+    })(),
     findConversation(conversationId) {
       if (typeof conversations === 'undefined' || !Array.isArray(conversations)) return null;
       return conversations.find(item => item?.id === conversationId) || null;
@@ -10577,8 +10621,17 @@ runtimeScope.requestAuthoritativeConversationRender = function (
     })(),
     isTurnMounted(conversationId, turnId) {
       const node = _findMountedTurnNode(conversationId, turnId);
-      // The office keeps the chat column mounted but hidden: a hidden turn has no paint opportunity.
-      return Boolean(node) && node.checkVisibility?.() !== false;
+      if (!node || !node.isConnected || node.hidden) return false;
+      // O(1) visibility check matching 01-workspace-dock.css / 38-devices-pill.css
+      // without invoking node.checkVisibility() (which forces synchronous Blink style recalc).
+      const body = document.body;
+      const ws = body?.dataset?.workspace;
+      if ((ws === 'world' && body?.dataset?.conversationDock !== 'chat')
+          || ws === 'devices'
+          || (!ws && document.documentElement?.dataset?.landing === 'world')) {
+        return false;
+      }
+      return !node.closest('[hidden]');
     },
     disposeRenderedState(conversationId) {
       if (_mountedTurnCacheConvId === conversationId) {
@@ -12649,9 +12702,9 @@ function renderPendingQueueUI(convId) {
   }
   container.classList.remove('queue-removing');
   /* Cancel on the sentinel row = DISARM (not just queue-remove). */
-  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autopilot will take over';
-  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autopilot';
-  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autopilot armed';
+  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autonomous continuation queued';
+  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autonomous continuation';
+  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autonomous mode armed';
   const rows = sentinels.map(() => `<div class="pending-queue-item pending-queue-autopilot">
     <span class="queue-item-number queue-item-autopilot-icon">${_QUEUE_ICON_AUTOPILOT}</span>
     <span class="queue-item-text">${escapeHtml(apLabel)}</span>
@@ -17246,6 +17299,9 @@ function _ensurePresenceRuntime() {
 
 if (!runtimeScope.__presenceWired) {
   runtimeScope.isCoordinatorConversation = () => false;
+  runtimeScope.coordinatorRoleForConversation = (id) => (
+    typeof id === 'string' && id.startsWith('coordinator-') ? 'lead' : null
+  );
   runtimeScope.routerConversationIds = () => [];
   runtimeScope.presenceRefresh = () => {
     void _ensurePresenceRuntime();
@@ -17434,7 +17490,10 @@ if (!runtimeScope.__presenceWired) {
       const name = (typeof _flowDisplayName === 'function') ? _flowDisplayName(flow) : 'Flow';
       out.push({ label: name, tone: 'mode' });
     } else {
-      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) out.push({ label: 'Autopilot', tone: 'mode' });
+      if (typeof autopilotEnabled !== 'undefined' && autopilotEnabled) {
+        const autoLabel = (typeof t === 'function') ? t('toolbar.autopilot') : 'Autonomous';
+        out.push({ label: autoLabel && autoLabel !== 'toolbar.autopilot' ? autoLabel : 'Autonomous', tone: 'mode' });
+      }
     }
     return out;
   }
@@ -17636,12 +17695,13 @@ if (!runtimeScope.__presenceWired) {
     const plan = [];
     for (const cont of containers) {
       const paneClientH = cont.clientHeight;
+      if (paneClientH <= 0) continue;
       const paneHeight = paneClientH + 'px';
       const writePaneH = cont.style.getPropertyValue('--tctx-pane-h') !== paneHeight;
       const hidden = [];
       const live = [];
       for (const rail of cont.querySelectorAll('.turn-ctx')) {
-        if (rail.offsetParent === null || rail.hidden) hidden.push(rail);
+        if (rail.hidden || rail.offsetParent === null) hidden.push(rail);
         else live.push(rail);
       }
       if (live.length) anyLive = true;
@@ -17750,11 +17810,7 @@ if (!runtimeScope.__presenceWired) {
     // Short-circuit immediately during streaming growth (.chat-inner resize)
     // when zero visible .turn-ctx rails exist in the viewport.
     if (!containerResized && !_railTracksHadVisible) return;
-    const hadVisible = _railTracksHadVisible;
-    _measureRailTracks();
-    if (containerResized && (hadVisible || _railTracksHadVisible)) {
-      _scheduleRailTracks();
-    }
+    _scheduleRailTracks();
   }
 
   function _onRailTrackMutations(mutations) {

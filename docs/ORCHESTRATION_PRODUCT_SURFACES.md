@@ -14,10 +14,14 @@ Tasks panel was retired because it re-projected the same durable run events
 the chat already renders — a second, diverging read model with no added
 intervention power.
 
-Goal Mode is a durable-run specialization. The historical `autopilot` ingress
-spelling selects the canonical worker ⇄ virtual-user FlowExecutor graph; no
-environment flag or post-turn interpreter fallback exists. Its Studio template
-does not create a duplicate Agent Mode choice.
+Autonomous Mode (historically spelled `autopilot` / Goal Mode) is a durable-run
+specialization. All user-facing surfaces present it as **自主推进 / Autonomous**
+(never `Autopilot` or `Virtual user` / `虚拟用户`), while the historical
+`autopilot` ingress spelling, API routes (`/api/v4/chat/autopilot/*`), and
+settings fields (`autopilotEnabled`, `actor: 'virtual_user'`) remain intact for
+wire and history compatibility and select the canonical worker ⇄ verifier
+FlowExecutor graph; no environment flag or post-turn interpreter fallback exists.
+Its Studio template does not create a duplicate Agent Mode choice.
 
 Each sequential Goal phase after the first allocates its running Turn before
 dispatch. Deltas, reasoning and tools use that Turn's ordinary attempt patches,

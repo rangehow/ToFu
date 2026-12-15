@@ -71,6 +71,7 @@ fn reload_notices_a_new_binary_even_when_source_fingerprint_is_unchanged() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn reload_follows_rotated_manager_current_symlink() {
     use std::os::unix::fs::symlink;

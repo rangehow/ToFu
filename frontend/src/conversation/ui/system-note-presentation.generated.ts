@@ -78,7 +78,7 @@ export const SYSTEM_NOTE_REASON_PRESENTATION: Readonly<
   "ui_nav_directory": { labelKey: "systemNote.reasonUiNavDirectory", tone: "info", fallback: "UI shortcuts", glyph: "compass" },
   "url_prefetch": { labelKey: "systemNote.reasonUrlPrefetch", tone: "info", fallback: "URL prefetch", glyph: "download" },
   "user_context": { labelKey: "systemNote.reasonUserContext", tone: "info", fallback: "My Context", glyph: "user" },
-  "virtual_user_directive": { labelKey: "systemNote.reasonVirtualUser", tone: "info", fallback: "Virtual user", glyph: "bot" },
+  "virtual_user_directive": { labelKey: "systemNote.reasonVirtualUser", tone: "info", fallback: "Autonomous directive", glyph: "bot" },
   "worker_artifacts": { labelKey: "systemNote.reasonWorkerArtifacts", tone: "info", fallback: "Worker artifacts", glyph: "package" },
   "worker_dependencies": { labelKey: "systemNote.reasonWorkerDeps", tone: "info", fallback: "Dependency ready", glyph: "check" },
   "worker_team": { labelKey: "systemNote.reasonWorkerTeam", tone: "info", fallback: "Team identity", glyph: "users" },

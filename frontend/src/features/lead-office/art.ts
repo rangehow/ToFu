@@ -247,6 +247,32 @@ function clock(ctx: CanvasRenderingContext2D, x: number, y: number) {
   ctx.fillStyle = 'rgba(40,22,10,0.18)'; ctx.beginPath(); ctx.arc(x + .8, y + .8, 6, 0, TAU); ctx.fill();
   ctx.fillStyle = '#7a5233'; ctx.beginPath(); ctx.arc(x, y, 6, 0, TAU); ctx.fill();
   ctx.fillStyle = PAPER; ctx.beginPath(); ctx.arc(x, y, 4.8, 0, TAU); ctx.fill();
+  ctx.fillStyle = INK;
+  for (let k = 0; k < 12; k += 3) {
+    const a = (k / 12) * TAU;
+    ctx.fillRect(x + Math.sin(a) * 3.5 - .35, y - Math.cos(a) * 3.5 - .35, .7, .7);
+  }
+}
+/** Live hour and minute hands painted onto the cached wall clock bezel. */
+export function drawClockHands(ctx: CanvasRenderingContext2D, x: number, y: number, minuteOfDay: number) {
+  const m = ((minuteOfDay % 60) + 60) % 60;
+  const h = (((minuteOfDay / 60) % 12) + 12) % 12;
+  const ha = (h / 12) * TAU, ma = (m / 60) * TAU;
+  ctx.save();
+  ctx.strokeStyle = INK; ctx.lineCap = 'round';
+  ctx.lineWidth = 1.1; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.sin(ha) * 2.5, y - Math.cos(ha) * 2.5); ctx.stroke();
+  ctx.lineWidth = .75; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.sin(ma) * 3.6, y - Math.cos(ma) * 3.6); ctx.stroke();
+  ctx.fillStyle = '#c98a3e'; ctx.beginPath(); ctx.arc(x, y, .65, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+/** Subtle live server-rack LEDs on active engineer/executor floors. */
+export function drawRackLeds(ctx: CanvasRenderingContext2D, feet: number, active: boolean, tick: number) {
+  for (let row = 0; row < 4; row++) {
+    const y = feet - 25 + row * 5;
+    const on = active && ((tick + row * 2) % 4 !== 0);
+    rect(ctx, on ? (row === 3 ? SIGNAL.gold : SIGNAL.good) : '#3a4250', 98.2, y, 1.5, 1.2);
+    if (active && (tick + row) % 3 === 0) rect(ctx, '#8ec2f2', 95.8, y, 1.2, 1.2);
+  }
 }
 /** The pendant lamp: cord from the slab and a brass shade. */
 function pendant(ctx: CanvasRenderingContext2D, x: number, drop: number) {
@@ -291,7 +317,7 @@ function paintFloor(ctx: CanvasRenderingContext2D, model: CharacterModel) {
     rect(ctx, '#5a3a24', 92, feet - 16, 2, 16);
   } else {
     books(ctx, 18, feet - 32, 30, 10, 6);
-    plant(ctx, 94, feet, 18);
+    plant(ctx, 94, feet, 15);
   }
   // The wall piece above the desk, beside the window.
   frame(ctx, 254, 40, 26, 18);
@@ -451,22 +477,48 @@ export function createLights(ctx: CanvasRenderingContext2D) {
   return { pool, beam };
 }
 
-export type ScreenMode = 'off' | 'code' | 'paused' | 'done' | 'error';
-/** A monitor's screen in room units; `tick` advances the code it shows. */
+export type ScreenMode = 'off' | 'code' | 'chart' | 'doc' | 'search' | 'test' | 'paused' | 'done' | 'error';
+/** A monitor's screen in room units; `tick` advances the live work it shows. */
 export function drawScreen(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, mode: ScreenMode, tick: number) {
   if (mode === 'off') {
     rect(ctx, '#2a2f38', x, y, w, h);
     ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.beginPath(); ctx.moveTo(x, y + h * .7); ctx.lineTo(x + w * .5, y); ctx.lineTo(x + w * .7, y); ctx.lineTo(x, y + h); ctx.closePath(); ctx.fill();
     return;
   }
-  const back = mode === 'code' ? '#1b2b2a' : mode === 'paused' ? '#2b2a22' : mode === 'done' ? '#235d3c' : '#5a1f1a';
+  const back = mode === 'code' || mode === 'test' ? '#1b2b2a'
+    : mode === 'chart' || mode === 'search' ? '#1a2736'
+    : mode === 'doc' ? '#2c2924'
+    : mode === 'paused' ? '#2b2a22'
+    : mode === 'done' ? '#235d3c' : '#5a1f1a';
   rect(ctx, back, x, y, w, h);
   if (mode === 'code') {
     for (let line = 0; line < 4; line++) {
       const seed = (tick >> 1) + line, width = 3 + ((seed * 7) % 9);
-      rect(ctx, line % 3 === 1 ? '#e8c47c' : '#7fd6a0', x + 1.5 + (seed % 2) * 2, y + 1.5 + line * 3.1, Math.min(width, w - 4), 1.2);
+      rect(ctx, line % 3 === 1 ? '#e8c47c' : '#7fd6a0', x + 1.5 + (seed % 2) * 2, y + 1.5 + line * 2.5, Math.min(width, w - 4), 1.1);
     }
-    if (tick % 2) rect(ctx, '#e8f5ea', x + w - 3, y + h - 3, 1.6, 1.6);
+    if (tick % 2) rect(ctx, '#e8f5ea', x + w - 3, y + h - 3, 1.5, 1.5);
+  } else if (mode === 'chart') {
+    for (let bar = 0; bar < 4; bar++) {
+      const bh = 2.5 + (((tick >> 1) + bar * 3) % 6);
+      rect(ctx, bar === 3 ? SIGNAL.good : '#7bc4e8', x + 1.8 + bar * 3.1, y + h - 1.5 - bh, 2.1, bh);
+    }
+  } else if (mode === 'doc') {
+    rect(ctx, '#f5ebd8', x + 1.5, y + 1.4, w - 3, h - 2.8);
+    for (let line = 0; line < 3; line++) {
+      const lw = Math.min(w - 5.5, 4 + (((tick >> 1) + line * 5) % 6));
+      rect(ctx, '#6b5a48', x + 2.5, y + 2.8 + line * 2.6, lw, 1);
+    }
+  } else if (mode === 'search') {
+    ctx.strokeStyle = '#9fd8ff'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(x + 4.8, y + 4.8, 2.1, 0, TAU); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 6.4, y + 6.4); ctx.lineTo(x + 8.2, y + 8.2); ctx.stroke();
+    const row = (tick >> 1) % 3;
+    for (let i = 0; i < 3; i++) rect(ctx, i === row ? SIGNAL.gold : '#6d8aa8', x + 9, y + 2.5 + i * 2.8, 4.5, 1.2);
+  } else if (mode === 'test') {
+    const step = (tick >> 1) % 3;
+    for (let i = 0; i < 3; i++) {
+      rect(ctx, i <= step ? SIGNAL.good : '#586e68', x + 2, y + 2 + i * 3, 2, 1.8);
+      rect(ctx, '#b9dcd0', x + 5.2, y + 2.3 + i * 3, 7.5 - i, 1.1);
+    }
   } else if (mode === 'paused') {
     rect(ctx, SIGNAL.ask, x + w / 2 - 3, y + h / 2 - 3, 2, 6); rect(ctx, SIGNAL.ask, x + w / 2 + 1, y + h / 2 - 3, 2, 6);
   } else if (mode === 'done') {
@@ -475,9 +527,8 @@ export function drawScreen(ctx: CanvasRenderingContext2D, x: number, y: number, 
   } else {
     rect(ctx, '#ffd6cf', x + w / 2 - .8, y + 2.5, 1.6, h - 7); rect(ctx, '#ffd6cf', x + w / 2 - .8, y + h - 3.5, 1.6, 1.6);
   }
-  // The screen's glow on the wall and the person in front of it.
-  ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.globalAlpha = .12; ctx.fillStyle = back;
-  ctx.fillRect(x - 6, y - 4, w + 12, h + 8); ctx.restore();
+  ctx.save(); ctx.globalAlpha = .1; ctx.fillStyle = back;
+  ctx.fillRect(x - 5, y - 3, w + 10, h + 6); ctx.restore();
 }
 
 /* ------------------------------------------------------------------- people */

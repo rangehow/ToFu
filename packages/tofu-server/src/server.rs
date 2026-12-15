@@ -296,7 +296,8 @@ async fn recover_orphaned_turns_on_boot(
 }
 
 /// Wait for a process termination request. SIGTERM is the supervisor's normal
-/// path; Ctrl-C is the interactive equivalent.
+/// path on Unix; on Windows, the supervisor closes the worker's piped stdin to
+/// request graceful shutdown; Ctrl-C is the interactive equivalent everywhere.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -305,6 +306,34 @@ async fn shutdown_signal() {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let supervised = std::env::var("TOFU_MANAGED_BY")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("supervisor"));
+        if supervised {
+            let (stdin_tx, stdin_rx) = oneshot::channel::<()>();
+            let _ = std::thread::Builder::new()
+                .name("tofu-server-supervisor-stdin".into())
+                .spawn(move || {
+                    use std::io::Read as _;
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let _ = stdin_tx.send(());
+                });
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = stdin_rx => {}
             }
             return;
         }

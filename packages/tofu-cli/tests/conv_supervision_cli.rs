@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -204,6 +205,7 @@ fn tofu_conv_cli_covers_all_ten_subcommands_auth_and_chunked_sse_watch() {
     fs::write(tmp.join("Cargo.toml"), "[workspace]\n").unwrap();
     let tok_path = tmp.join("data/config/.first_run_token");
     fs::write(&tok_path, "tofu_first_run_secret_token_123456\n").unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let run = |args: &[&str]| -> (i32, String, String) {

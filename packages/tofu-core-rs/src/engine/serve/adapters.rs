@@ -2432,6 +2432,14 @@ impl StorageProjection for LiveProjection {
             if settled_silent {
                 settlement_map.insert("silent".into(), json!(true));
             }
+            if parsed_end_turn_reason.is_some() || settled_silent {
+                let mut ctrl = Map::new();
+                ctrl.insert("silent".into(), Value::Bool(settled_silent));
+                if let Some(ref reason) = parsed_end_turn_reason {
+                    ctrl.insert("endTurnReason".into(), json!(reason));
+                }
+                projection.insert("controlOutcome".into(), Value::Object(ctrl));
+            }
             if summary["usageComplete"] == false {
                 projection.insert("usageComplete".into(), Value::Bool(false));
                 if guard.usage.rounds == 0 {

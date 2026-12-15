@@ -28,6 +28,7 @@ import { goToWorkspace, installWorkspaceNavigation, showWorkspace, workspaceFrom
 import { createFeatureLoadRecovery, installFeatureLoadRecovery } from './core/feature-load-recovery';
 import { createFeatureModuleCache } from './core/feature-module-cache';
 import type { TurnRuntime } from './core/turn-runtime';
+import './conversation/application/turn-intent';
 import { startBootSplash } from './boot-splash';
 
 type DomainModule = {

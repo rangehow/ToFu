@@ -7,6 +7,11 @@
  *   or delegated Worker session) produces Cinema, Slides/PPTX, or Document deliverables.
  */
 import '../../../styles/application/09-cinema-studio.css';
+import {
+  submitTurnIntent,
+  type TurnIntentName,
+  type TypedTurnIntent,
+} from "../../application/turn-intent";
 import { escapeHtml } from "../../../html-safety";
 import { t, type I18nKey } from "../../../i18n";
 import type { SlideStudioApi } from "./studio-types";
@@ -26,8 +31,9 @@ function closeMediaLightboxModal(doc: Document): void {
 export interface CinemaDirectorPorts {
   getConvId(): string;
   getApi(): CinemaApiFacade | null;
-  sendPrompt(text: string): void;
-  fillPrompt(text: string): void;
+  sendPrompt?(text: string): void;
+  fillPrompt?(text: string): void;
+  submitIntent?(intent: TypedTurnIntent): void | Promise<unknown>;
   showToast?(message: string, type?: string): void;
   onVisibilityChange?(): void;
   onSnapshotChange?(): void;
@@ -84,13 +90,22 @@ const STAGE_LABEL_KEYS: Readonly<Record<string, I18nKey>> = {
   final: "deliverable.stageFinal",
 };
 
-const STARTER_PROMPTS: Readonly<Record<string, string>> = {
-  forensics:
-    "请先检查本机视频制作环境（motion_video_env_check），我想先拉片拆解一条参考短片并制定我们的电影级分镜方案。请告诉我需要我提供什么素材或参考视频链接/路径。",
-  scratch:
-    "我想从零策划并制作一条 15 秒电影级短片。请先检查环境，给我一版 6 镜头的分镜与视觉锚点设计方案，并通过 cinema_cost_quote 给出分项预算报价，等我在卡片上点击批准后再开始生成素材。",
-  score:
-    "请检查工作区里已有的视频剪辑与音频分轨，帮我规划单乐器分轨卡点配乐方案，先通过 cinema_cost_quote 报价，批准后再生成分轨并渲染 motion-audio-v2 卡点母带。",
+const STARTER_INTENTS: Readonly<Record<string, TypedTurnIntent>> = {
+  forensics: {
+    intent: "cinema.starter",
+    params: { mode: "forensics" },
+    displayLabel: "拉片拆解参考短片并制定分镜方案",
+  },
+  scratch: {
+    intent: "cinema.starter",
+    params: { mode: "scratch" },
+    displayLabel: "策划并制作 15 秒电影级短片（先出分镜与报价）",
+  },
+  score: {
+    intent: "cinema.starter",
+    params: { mode: "score" },
+    displayLabel: "规划分轨卡点配乐并报价",
+  },
 };
 
 function unwrapData<T>(resp: unknown): T | null {
@@ -110,6 +125,21 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
   let dismissedConvId = "";
   let lastSnapshot: WorkspaceSnapshot | null = null;
   let approvedHashes = new Set<string>();
+
+  function dispatchIntent(intent: TypedTurnIntent, convIdOverride?: string): void {
+    const convId = (convIdOverride || ports.getConvId() || lastConvId || "").trim();
+    if (ports.submitIntent) {
+      void Promise.resolve(ports.submitIntent(intent)).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        ports.showToast?.(msg, "error");
+      });
+      return;
+    }
+    void submitTurnIntent(convId, intent).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      ports.showToast?.(msg, "error");
+    });
+  }
 
   function setBarVisibility(doc: Document, visible: boolean): void {
     const box = doc.querySelector<HTMLElement>(".input-box");
@@ -336,13 +366,13 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
             + `</div></div>`;
         }
         if (kind === "document") {
-          const toSlidesPrompt = `请将报告 ${p} 的核心结论提炼成一份 8 页以内的可编辑 PPTX 演示稿（先 slides_plan 再 produce_slides）。`;
+          const intentParams = JSON.stringify({ path: p, maxPages: 8 });
           return `<div class="cinema-drawer-item cinema-drawer-doc-item">`
             + `<div class="cinema-drawer-doc-badge">📄 PDF</div>`
             + `<span class="cinema-drawer-name" title="${escapeHtml(p)}">${escapeHtml(name)}</span>`
             + `<div class="cinema-drawer-doc-actions">`
             + `<a class="cinema-media-dl" href="${escapeHtml(url)}" download="${escapeHtml(name)}">⬇ 下载</a>`
-            + `<button type="button" class="cinema-link-btn" data-cinema-action="quick-prompt" data-cinema-prompt="${escapeHtml(toSlidesPrompt)}">转 PPT</button>`
+            + `<button type="button" class="cinema-link-btn" data-cinema-action="submit-intent" data-cinema-intent="slides.from_report" data-cinema-params="${escapeHtml(intentParams)}" data-cinema-label="${escapeHtml(`将报告 ${name} 转为可编辑 PPT`)}">转 PPT</button>`
             + `</div></div>`;
         }
         if (kind === "image") {
@@ -454,9 +484,11 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       if (statusEl) statusEl.textContent = "服务端已签名并落盘 approvals.json";
       ports.showToast?.(`预算上限 $${maxUsd.toFixed(2)} 已批准，导演将继续生成`, "success");
       void refresh(convId);
-      ports.sendPrompt(
-        `我已在界面点击批准本次预算报价（quote_hash: ${quoteHash}，批准上限 $${maxUsd.toFixed(2)} USD）。请直接使用该 quote_hash 继续执行生成步骤。`,
-      );
+      dispatchIntent({
+        intent: "cinema.quote.approve",
+        params: { quoteHash, maxUsd },
+        displayLabel: `已批准预算报价（上限 $${maxUsd.toFixed(2)} USD），继续生成`,
+      }, convId);
     } catch (err) {
       btn.disabled = false;
       btn.textContent = prevLabel;
@@ -518,9 +550,13 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         likedNames.length ? `留用：${likedNames.join("、")}` : "",
         rejectedNames.length ? `淘汰：${rejectedNames.join("、")}` : "",
       ].filter(Boolean);
-      ports.sendPrompt(
-        `我已完成候选画面品鉴并写入 taste_summary.json（${summaryParts.join("；") || `共 ${ratings.length} 项评分`}）。请读取 taste_summary.json，按我的审美偏好锁定最终锚点或重绘淘汰镜头。`,
-      );
+      dispatchIntent({
+        intent: "cinema.taste.submit",
+        params: { liked: likedNames, rejected: rejectedNames, count: ratings.length },
+        displayLabel: summaryParts.length
+          ? `已提交画面品鉴（${summaryParts.join("；")}）`
+          : `已提交 ${ratings.length} 项候选画面品鉴`,
+      }, convId);
     } catch (err) {
       btn.disabled = false;
       btn.textContent = prevLabel;
@@ -615,9 +651,11 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
       if (action === "use-cheaper") {
         ev.preventDefault();
         const qh = target.dataset.quoteHash || "";
-        ports.sendPrompt(
-          `请将刚才报价（${qh.slice(0, 12)}）切换为更便宜的官方认证模型档位，重新调用 cinema_cost_quote 给出新报价后再等我批准。`,
-        );
+        dispatchIntent({
+          intent: "cinema.quote.cheaper",
+          params: { quoteHash: qh },
+          displayLabel: "切换为更经济的认证模型档位并重新报价",
+        });
         return;
       }
       if (action === "rate-plate") {
@@ -645,17 +683,37 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
         void handleSubmitTaste(target as HTMLButtonElement);
         return;
       }
+      if (action === "submit-intent") {
+        ev.preventDefault();
+        const intentName = (target.dataset.cinemaIntent || "").trim() as TurnIntentName;
+        if (!intentName) return;
+        let params: Record<string, unknown> | undefined;
+        if (target.dataset.cinemaParams) {
+          try {
+            const parsed = JSON.parse(target.dataset.cinemaParams) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              params = parsed as Record<string, unknown>;
+            }
+          } catch { /* ignore malformed params */ }
+        }
+        dispatchIntent({
+          intent: intentName,
+          ...(params ? { params } : {}),
+          ...(target.dataset.cinemaLabel ? { displayLabel: target.dataset.cinemaLabel } : {}),
+        });
+        return;
+      }
       if (action === "quick-prompt") {
         ev.preventDefault();
         const prompt = target.dataset.cinemaPrompt || "";
-        if (prompt) ports.sendPrompt(prompt);
+        if (prompt && ports.sendPrompt) ports.sendPrompt(prompt);
         return;
       }
       if (action === "starter") {
         ev.preventDefault();
         const key = target.dataset.cinemaStarter || "";
-        const prompt = STARTER_PROMPTS[key] || "";
-        if (prompt) ports.fillPrompt(prompt);
+        const starterIntent = STARTER_INTENTS[key];
+        if (starterIntent) dispatchIntent(starterIntent);
         return;
       }
       if (action === "dismiss-bar") {
@@ -698,6 +756,7 @@ export function createCinemaDirectorController(ports: CinemaDirectorPorts) {
           deckPath,
           initialPage: Number.isFinite(page) && page >= 1 ? page : 1,
           api,
+          submitIntent: (intent) => dispatchIntent(intent, convId),
           sendPrompt: ports.sendPrompt,
           showToast: ports.showToast,
           onDeckMutated: () => { void refresh(convId); },

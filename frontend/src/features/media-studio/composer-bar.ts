@@ -13,6 +13,7 @@
 import { apiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import { createMediaEndpoints } from '../../api/endpoint-registry/media';
+import { submitTurnIntent } from '../../conversation/application/turn-intent';
 import { _i18nLang, t } from '../../i18n';
 
 export type MediaStudioApiClient = ReturnType<typeof createMediaEndpoints>;
@@ -364,26 +365,42 @@ export class UnifiedMediaStudioController {
     const refUrl = chosen?.url || '';
     this.closeGallery();
     this.ports.exitCreativeMode?.();
-    const prompt = `请使用这张已生成的视觉素材（${refUrl}，原描述：${card.prompt || '配图'}）制作或更新演示幻灯片（produce_slides），将其融入核心页面并保持版式简洁清晰。`;
-    this.ports.focusPromptInput?.(prompt);
-    this.ports.notify?.('已生成幻灯片导入指令，按 Enter 发送即可执行', 'success');
+    void submitTurnIntent('', {
+      intent: 'slides.from_media',
+      params: {
+        assetUrl: refUrl,
+        ...(chosen?.assetId ? { assetId: chosen.assetId } : {}),
+        prompt: card.prompt || '',
+      },
+      displayLabel: '将已生成视觉素材融入演示幻灯片',
+    }).then(() => {
+      this.ports.notify?.('已发送幻灯片制作意图', 'success');
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ports.notify?.(msg, 'error');
+    });
   }
 
   handoffToVideo(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
     const chosen = asset || card.assets[0];
     const refUrl = chosen?.url || '';
-    const kindDesc = card.modality === 'music'
-      ? '背景配乐'
-      : card.modality === 'speech'
-        ? '旁白配音'
-        : card.modality === 'video'
-          ? '视频镜头'
-          : '视觉画面素材';
     this.closeGallery();
     this.ports.exitCreativeMode?.();
-    const prompt = `请将这段已生成的${kindDesc}（${refUrl}，原描述：${card.prompt || kindDesc}）导入解说视频 / Cinema Director 制作流程中，与画面、旁白字幕和音频总线自动对齐合成。`;
-    this.ports.focusPromptInput?.(prompt);
-    this.ports.notify?.('已生成解说视频导入指令，按 Enter 发送即可执行', 'success');
+    void submitTurnIntent('', {
+      intent: 'video.from_media',
+      params: {
+        assetUrl: refUrl,
+        ...(chosen?.assetId ? { assetId: chosen.assetId } : {}),
+        modality: card.modality,
+        prompt: card.prompt || '',
+      },
+      displayLabel: '将已生成素材导入解说视频制作流程',
+    }).then(() => {
+      this.ports.notify?.('已发送解说视频制作意图', 'success');
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ports.notify?.(msg, 'error');
+    });
   }
 
   openImageLightbox(src: string, caption = ''): void {

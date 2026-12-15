@@ -1204,6 +1204,13 @@ components:
         programLimits:
           type: object
           additionalProperties: true
+        editOutcomes:
+          type: array
+          items: {$ref: '#/components/schemas/TurnToolEditOutcome'}
+          description: Authoritative per-edit outcomes parsed server-side with closed EK_* error taxonomy.
+        _swarmSnapshot:
+          $ref: '#/components/schemas/JsonObject'
+          description: Server-hydrated settled or live swarm agent snapshot for spawn_agents rounds.
         _snapshotToolResult: {$ref: '#/components/schemas/SnapshotToolResultReference'}
         _snapshotDocumentRefs:
           $ref: '#/components/schemas/SnapshotDocumentReferences'
@@ -1512,6 +1519,86 @@ components:
       properties:
         id: {type: string}
         title: {type: string}
+    TurnToolEditOutcome:
+      type: object
+      additionalProperties: false
+      required: [index, ok]
+      properties:
+        index: {type: integer, minimum: 0}
+        ok: {type: boolean}
+        path: {type: string}
+        operation: {type: string, maxLength: 64}
+        kind: {type: string, maxLength: 64}
+        message: {type: string}
+        body: {type: string}
+    TurnInjectionPayload:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [swarm_update, task_notification]
+        agentId: {type: string, maxLength: 160}
+        role: {type: string, maxLength: 80}
+        status: {type: string, maxLength: 64}
+        elapsed: {type: string, maxLength: 64}
+        tokens: {type: string, maxLength: 64}
+        outputFile: {type: string, maxLength: 512}
+        error: {type: string, maxLength: 2000}
+        preview: {type: string, maxLength: 8000}
+        previewTruncated: {type: boolean}
+        running:
+          oneOf: [{type: integer, minimum: 0}, {type: 'null'}]
+        pending:
+          oneOf: [{type: integer, minimum: 0}, {type: 'null'}]
+    TurnIntentPayload:
+      type: object
+      additionalProperties: false
+      required: [intent]
+      properties:
+        intent:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[a-z][a-z0-9._-]{0,127}$'
+        params: {$ref: '#/components/schemas/JsonObject'}
+        displayLabel:
+          type: string
+          maxLength: 500
+    TurnWakeEvent:
+      type: object
+      additionalProperties: false
+      required: [kind, tone, labelKey, labelFallback]
+      properties:
+        kind:
+          type: string
+          enum:
+            - worker_settlement
+            - project_report
+            - project_question
+            - project_message
+            - watchdog_alert
+            - watchdog_resume
+            - watchdog_check
+            - watch_event
+            - system_event
+            - machine_brief
+        tone:
+          type: string
+          enum: [success, warning, danger, info, muted]
+        labelKey: {type: string, maxLength: 128}
+        labelFallback: {type: string, maxLength: 160}
+        summary: {type: string, maxLength: 1000}
+    TurnControlOutcome:
+      type: object
+      additionalProperties: false
+      properties:
+        silent: {type: boolean}
+        endTurnReason:
+          oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
+        idleWait: {type: boolean}
+        displayContent: {type: string}
     TurnInjectionPreview:
       type: object
       additionalProperties: true
@@ -1523,6 +1610,7 @@ components:
           description: Exact durable delivery intent consumed by this receipt; never inferred from command text.
         commandId: {type: string}
         backgroundCommand: {$ref: '#/components/schemas/BackgroundCommandCompletion'}
+        injectionPayload: {$ref: '#/components/schemas/TurnInjectionPayload'}
         textTruncated: {type: boolean}
         text: {type: string}
         agentId: {type: string}
@@ -2419,6 +2507,9 @@ components:
         imageGeneration: {$ref: '#/components/schemas/TurnImageGeneration'}
         proposedPlan: {$ref: '#/components/schemas/TurnProposedPlan'}
         planExecution: {$ref: '#/components/schemas/TurnPlanExecution'}
+        turnIntent: {$ref: '#/components/schemas/TurnIntentPayload'}
+        wakeEvent: {$ref: '#/components/schemas/TurnWakeEvent'}
+        controlOutcome: {$ref: '#/components/schemas/TurnControlOutcome'}
 
         usageRecovery:
           type: object
@@ -3369,6 +3460,7 @@ components:
         commandId: {type: string, minLength: 1, maxLength: 256}
         inputTurn: {}
         message: {}
+        turnIntent: {$ref: '#/components/schemas/TurnIntentPayload'}
         config: {$ref: '#/components/schemas/JsonObject'}
         laneId: {type: string}
         parentTurnId:

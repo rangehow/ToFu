@@ -727,6 +727,15 @@ pub(super) fn load_initial_messages(
             {
                 cursor = None;
             }
+        } else if actor == "human" {
+            if let Some(intent_doc) = projection
+                .and_then(|p| p.get("turnIntent"))
+                .filter(|v| v.is_object())
+            {
+                formatted =
+                    tofu_core_utils::turn_intent::turn_intent_model_prompt(intent_doc, content)
+                        .map_err(|error| error.to_string())?;
+            }
         }
         let mut images = Vec::new();
         let mut videos = Vec::new();
@@ -734,8 +743,8 @@ pub(super) fn load_initial_messages(
             use tofu_tasks::message_builder::{
                 format_conversation_references, format_reply_quotes,
             };
-            if !content.is_empty() {
-                formatted = format_reply_quotes(projection, content);
+            if !formatted.is_empty() {
+                formatted = format_reply_quotes(projection, &formatted);
             }
             let ids = projection
                 .get("convRefs")

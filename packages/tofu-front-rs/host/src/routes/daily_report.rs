@@ -2789,6 +2789,7 @@ async fn handle_delete_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn report_date_validation_rejects_non_canonical_and_invalid_dates() {

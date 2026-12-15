@@ -1,5 +1,6 @@
 /** Welcome shortcuts and their dispatch to the existing workspace and composer owners.
  * Focuses on 4 distinct high-frequency starting intents without duplicating the topbar. */
+import { attachPendingComposerIntent } from '../conversation/application/turn-intent';
 import { t, type Translator } from '../i18n';
 import { goToWorkspace } from './page-host';
 
@@ -65,10 +66,18 @@ export function launchStudioCard(cardId: unknown, deps: StudioLaunchpadDeps = {}
         ? deps.getComposer()
         : document.getElementById('userInput') as HTMLTextAreaElement | null;
       if (!input) return false;
-      if (!input.value.trim()) {
-        input.value = translate('welcome.studio.deliverablePrompt');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      }
+      const doc = input.ownerDocument ?? document;
+      attachPendingComposerIntent(
+        {
+          intent: 'deliverables.start',
+          displayLabel: translate('welcome.studio.deliverableTitle'),
+        },
+        {
+          doc,
+          focusComposer: false,
+          placeholder: translate('welcome.studio.deliverablePrompt'),
+        },
+      );
       input.focus();
       return true;
     }

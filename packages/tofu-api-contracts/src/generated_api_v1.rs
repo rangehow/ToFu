@@ -18153,6 +18153,12 @@ pub struct ConversationSyncV3CreateTurnRequest {
     pub parent_turn_id: Option<Option<String>>,
     #[serde(rename = "runId", default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(
+        rename = "turnIntent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turn_intent: Option<ConversationSyncV3TurnIntentPayload>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -19782,6 +19788,28 @@ pub struct ConversationSyncV3TurnContinuation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnControlOutcome {
+    #[serde(
+        rename = "displayContent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_content: Option<String>,
+    #[serde(
+        rename = "endTurnReason",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub end_turn_reason: Option<Option<String>>,
+    #[serde(rename = "idleWait", default, skip_serializing_if = "Option::is_none")]
+    pub idle_wait: Option<bool>,
+    #[serde(rename = "silent", default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationSyncV3TurnConversationReference {
     #[serde(rename = "id", default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -20192,6 +20220,61 @@ pub struct ConversationSyncV3TurnImageGenerationResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnInjectionPayload {
+    #[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(rename = "elapsed", default, skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<String>,
+    #[serde(rename = "error", default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(rename = "kind")]
+    pub kind: ConversationSyncV3TurnInjectionPayloadKind,
+    #[serde(
+        rename = "outputFile",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_file: Option<String>,
+    #[serde(
+        rename = "pending",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending: Option<Option<i64>>,
+    #[serde(rename = "preview", default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(
+        rename = "previewTruncated",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub preview_truncated: Option<bool>,
+    #[serde(rename = "role", default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(
+        rename = "running",
+        default,
+        deserialize_with = "crate::wire::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub running: Option<Option<i64>>,
+    #[serde(rename = "status", default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(rename = "tokens", default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConversationSyncV3TurnInjectionPayloadKind {
+    #[serde(rename = "swarm_update")]
+    SwarmUpdate,
+    #[serde(rename = "task_notification")]
+    TaskNotification,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationSyncV3TurnInjectionPreview {
     #[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -20205,6 +20288,12 @@ pub struct ConversationSyncV3TurnInjectionPreview {
     pub command_id: Option<String>,
     #[serde(rename = "fromConv", default, skip_serializing_if = "Option::is_none")]
     pub from_conv: Option<String>,
+    #[serde(
+        rename = "injectionPayload",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub injection_payload: Option<ConversationSyncV3TurnInjectionPayload>,
     /// Exact durable delivery intent consumed by this receipt; never inferred from command text.
     #[serde(rename = "queueId", default, skip_serializing_if = "Option::is_none")]
     pub queue_id: Option<String>,
@@ -20219,6 +20308,21 @@ pub struct ConversationSyncV3TurnInjectionPreview {
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnIntentPayload {
+    #[serde(
+        rename = "displayLabel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_label: Option<String>,
+    #[serde(rename = "intent")]
+    pub intent: String,
+    #[serde(rename = "params", default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<ConversationSyncV3JsonObject>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20885,6 +20989,12 @@ pub struct ConversationSyncV3TurnProjection {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_snapshot: Option<ConversationSyncV3TurnContextSnapshot>,
+    #[serde(
+        rename = "controlOutcome",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub control_outcome: Option<ConversationSyncV3TurnControlOutcome>,
     #[serde(rename = "convRefs", default, skip_serializing_if = "Option::is_none")]
     pub conv_refs: Option<Vec<ConversationSyncV3TurnConversationReference>>,
     #[serde(rename = "cost", default, skip_serializing_if = "Option::is_none")]
@@ -21076,6 +21186,12 @@ pub struct ConversationSyncV3TurnProjection {
         skip_serializing_if = "Option::is_none"
     )]
     pub translation: Option<ConversationSyncV3TurnTranslation>,
+    #[serde(
+        rename = "turnIntent",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turn_intent: Option<ConversationSyncV3TurnIntentPayload>,
     #[serde(rename = "usage", default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ConversationSyncV3JsonObject>,
     #[serde(
@@ -21095,6 +21211,8 @@ pub struct ConversationSyncV3TurnProjection {
     pub videos: Option<Vec<ConversationSyncV3TurnVideoAttachment>>,
     #[serde(rename = "waitingOn", default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<ConversationSyncV3JsonObject>,
+    #[serde(rename = "wakeEvent", default, skip_serializing_if = "Option::is_none")]
+    pub wake_event: Option<ConversationSyncV3TurnWakeEvent>,
 }
 
 /// Human-confirmed new-budget receipt; never evidence that earlier unknown usage was settled.
@@ -22049,6 +22167,25 @@ pub struct ConversationSyncV3TurnToolDisplayMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnToolEditOutcome {
+    #[serde(rename = "body", default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(rename = "index")]
+    pub index: i64,
+    #[serde(rename = "kind", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(rename = "message", default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(rename = "ok")]
+    pub ok: bool,
+    #[serde(rename = "operation", default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(rename = "path", default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationSyncV3TurnToolRejection {
     #[serde(rename = "attempted", default, skip_serializing_if = "Option::is_none")]
     pub attempted: Option<String>,
@@ -22122,6 +22259,13 @@ pub struct ConversationSyncV3TurnToolRound {
         skip_serializing_if = "Option::is_none"
     )]
     pub snapshot_tool_result: Option<ConversationSyncV3SnapshotToolResultReference>,
+    /// Server-hydrated settled or live swarm agent snapshot for spawn_agents rounds.
+    #[serde(
+        rename = "_swarmSnapshot",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub swarm_snapshot: Option<ConversationSyncV3JsonObject>,
     /// Legacy swarm display identity. Only unstamped historical rows infer an Inspector stream from the displaying task and agent id. New producers carry inspectorRef unchanged, including its 1-based request round and opaque invocation token.
     #[serde(rename = "agentId", default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -22165,6 +22309,13 @@ pub struct ConversationSyncV3TurnToolRound {
         skip_serializing_if = "Option::is_none"
     )]
     pub deadline_ts: Option<serde_json::Number>,
+    /// Authoritative per-edit outcomes parsed server-side with closed EK_* error taxonomy.
+    #[serde(
+        rename = "editOutcomes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub edit_outcomes: Option<Vec<ConversationSyncV3TurnToolEditOutcome>>,
     #[serde(
         rename = "execElapsedMs",
         default,
@@ -22511,6 +22662,59 @@ pub struct ConversationSyncV3TurnVideoAttachment {
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationSyncV3TurnWakeEvent {
+    #[serde(rename = "kind")]
+    pub kind: ConversationSyncV3TurnWakeEventKind,
+    #[serde(rename = "labelFallback")]
+    pub label_fallback: String,
+    #[serde(rename = "labelKey")]
+    pub label_key: String,
+    #[serde(rename = "summary", default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(rename = "tone")]
+    pub tone: ConversationSyncV3TurnWakeEventTone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConversationSyncV3TurnWakeEventKind {
+    #[serde(rename = "worker_settlement")]
+    WorkerSettlement,
+    #[serde(rename = "project_report")]
+    ProjectReport,
+    #[serde(rename = "project_question")]
+    ProjectQuestion,
+    #[serde(rename = "project_message")]
+    ProjectMessage,
+    #[serde(rename = "watchdog_alert")]
+    WatchdogAlert,
+    #[serde(rename = "watchdog_resume")]
+    WatchdogResume,
+    #[serde(rename = "watchdog_check")]
+    WatchdogCheck,
+    #[serde(rename = "watch_event")]
+    WatchEvent,
+    #[serde(rename = "system_event")]
+    SystemEvent,
+    #[serde(rename = "machine_brief")]
+    MachineBrief,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConversationSyncV3TurnWakeEventTone {
+    #[serde(rename = "success")]
+    Success,
+    #[serde(rename = "warning")]
+    Warning,
+    #[serde(rename = "danger")]
+    Danger,
+    #[serde(rename = "info")]
+    Info,
+    #[serde(rename = "muted")]
+    Muted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

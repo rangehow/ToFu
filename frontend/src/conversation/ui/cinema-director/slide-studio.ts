@@ -6,6 +6,7 @@
  * - One-click deterministic narrated MP4 export via `/api/v4/motion/cinema/slides/to-video` -> launches Video Theater
  * - 100% 7-locale i18n and semantic CSS tokens (zero hardcoded hex)
  */
+import { submitTurnIntent, type TypedTurnIntent } from "../../application/turn-intent";
 import { escapeHtml } from "../../../html-safety";
 import { t } from "../../../i18n";
 import { createSlideEditorDialog } from "../../../ui/slide-editor-shell";
@@ -32,7 +33,8 @@ export interface SlideStudioOptions {
   deckPath: string;
   initialPage?: number;
   api: SlideStudioApi;
-  sendPrompt(text: string): void;
+  submitIntent?(intent: TypedTurnIntent): void | Promise<unknown>;
+  sendPrompt?(text: string): void;
   showToast?(message: string, type?: string): void;
   onDeckMutated?(): void;
   onOpenVideo?(videoPath: string, vttPath?: string, caption?: string): void;
@@ -400,9 +402,16 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
     if (busy) return;
     if (!api.cinemaSlidesToVideo) {
       closeSlideStudio(doc);
-      opts.sendPrompt(
-        `请调用 slides_to_video 将可编辑演示稿 ${deckPath} 一键生成带中英字幕与自动闪避背景音乐的讲解视频 MP4，并在完成后通过 av_qa 与视觉 contact sheet 验收。`,
-      );
+      const intent: TypedTurnIntent = {
+        intent: "slides.to_video",
+        params: { deckPath },
+        displayLabel: `将演示稿 ${baseName(deckPath)} 导出为配音讲解视频`,
+      };
+      if (opts.submitIntent) {
+        void Promise.resolve(opts.submitIntent(intent));
+      } else {
+        void submitTurnIntent(convId, intent);
+      }
       return;
     }
     busy = true;
@@ -593,9 +602,16 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       ev.preventDefault();
       const pgTitle = currentPageObj()?.title || t("slideStudio.pageNum", { page: String(currentPage) });
       closeSlideStudio(doc);
-      opts.sendPrompt(
-        `请使用 patch_slides 优化可编辑演示稿 ${deckPath} 的第 ${currentPage} 页（${pgTitle}）：提升视觉层次、精简文案并确保无溢出，然后重新导出 PPTX 并验证 pptx_qa。`,
-      );
+      const intent: TypedTurnIntent = {
+        intent: "slides.rewrite_page",
+        params: { deckPath, page: currentPage, pageTitle: pgTitle },
+        displayLabel: `AI 优化演示稿第 ${currentPage} 页（${pgTitle}）`,
+      };
+      if (opts.submitIntent) {
+        void Promise.resolve(opts.submitIntent(intent));
+      } else {
+        void submitTurnIntent(convId, intent);
+      }
       return;
     }
     if (action === "to-narrated-video") {

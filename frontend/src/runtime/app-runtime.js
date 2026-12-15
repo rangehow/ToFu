@@ -11903,8 +11903,9 @@ async function _submitComposerDraft() {
   const input = document.getElementById('userInput');
   if (!input) return;
   const initialText = input.value.trim();
-  if (!initialText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  const hasPendingIntent = Boolean(runtimeScope.peekPendingComposerIntent?.());
+  if (!initialText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
@@ -11953,8 +11954,8 @@ async function _submitComposerDraft() {
   }
   if (activeConvId !== selectionBeforePreparation) return;
   const finalText = input.value.trim();
-  if (!finalText && pendingImages.length === 0 && pendingPdfTexts.length === 0
-      && pendingVideos.length === 0) {
+  if (!finalText && !hasPendingIntent && pendingImages.length === 0
+      && pendingPdfTexts.length === 0 && pendingVideos.length === 0) {
     return;
   }
 
@@ -12054,11 +12055,15 @@ async function _submitComposerDraft() {
   const readyLegacyVideos = draft.videos.filter(
     (video) => video && !video.attachmentId && !video._status,
   );
+  const capturedTurnIntent = typeof runtimeScope.consumePendingComposerIntent === 'function'
+    ? runtimeScope.consumePendingComposerIntent() : null;
+  const visibleText = finalText || capturedTurnIntent?.displayLabel || '';
   const msgPayload = {
-    text: finalText,
+    text: visibleText,
     images: [...draft.images],
     timestamp: Date.now(),
     _msgId: draft.commandId,
+    ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
   };
   const mediaAttachments = [
     ...referencedDocuments.map((documentAttachment) =>
@@ -12084,7 +12089,7 @@ async function _submitComposerDraft() {
 
   const draftProjection = {
     role: 'user',
-    content: finalText,
+    content: visibleText,
     images: msgPayload.images,
     timestamp: msgPayload.timestamp,
     _msgId: msgPayload._msgId,
@@ -12249,13 +12254,16 @@ async function _submitComposerDraft() {
           inFlightOnCancel: 'settle',
           run: (signal) => runtimeScope.ConversationTurnStore.submitConversation(
             conv, (ownedImagePayload || msgPayload),
-            sendConfig, buildTurnSubmissionExtra({
-              commandId: draft.commandId,
-              settings: sendSettings,
-              config: sendConfig,
-              signal,
-              injectMode: selectedInjectMode,
-            })),
+            sendConfig, {
+              ...buildTurnSubmissionExtra({
+                commandId: draft.commandId,
+                settings: sendSettings,
+                config: sendConfig,
+                signal,
+                injectMode: selectedInjectMode,
+              }),
+              ...(capturedTurnIntent ? { turnIntent: capturedTurnIntent } : {}),
+            }),
           onRetry: announceAutomaticRetry,
         });
         break;
@@ -15619,19 +15627,24 @@ const _cinemaDirectorController = (() => {
   const ports = {
     getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
     getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    submitIntent: (intentPayload) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, intentPayload);
+    },
     sendPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      if (typeof sendMessage === 'function') sendMessage();
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, {
+        intent: 'cinema.action',
+        params: { action: 'custom', detail: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 500),
+      });
     },
     fillPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
+      runtimeScope.attachPendingComposerIntent?.({
+        intent: 'deliverables.start',
+        params: { topic: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 200),
+      });
     },
     showToast: (msg, type) => {
       if (typeof showToast === 'function') showToast(msg, type);

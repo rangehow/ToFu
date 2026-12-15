@@ -173,9 +173,10 @@ export function renderSlidesPlan(p: MotionPayload, _text: MotionText): string {
       if (!id) return "";
       const label = strVal(obj.name || obj.label) || id;
       const dots = renderPaletteSwatches(obj.colors || obj);
-      const prompt = `请严格按照刚才的 slides_plan 规划，使用主题预设 theme_preset="${id}" 调用 produce_slides 生成可编辑 PPTX 演示稿，为每页撰写简洁演讲备注，并附带 pptx_qa 质检结果。`;
-      return `<button type="button" class="slides-theme-chip" data-cinema-action="quick-prompt"`
-        + ` data-cinema-prompt="${escapeValue(prompt)}">${dots}<span>${escapeValue(label)}</span></button>`;
+      const paramsAttr = escapeValue(JSON.stringify({ themePreset: id }));
+      return `<button type="button" class="slides-theme-chip" data-cinema-action="submit-intent"`
+        + ` data-cinema-intent="slides.from_plan" data-cinema-params="${paramsAttr}"`
+        + ` data-cinema-label="${escapeValue(`使用主题 ${label} 生成演示稿`)}">${dots}<span>${escapeValue(label)}</span></button>`;
     }).filter(Boolean).join("");
     if (chips) {
       presetsHtml = `<div class="slides-theme-picker">`
@@ -187,12 +188,13 @@ export function renderSlidesPlan(p: MotionPayload, _text: MotionText): string {
   const actions = renderQuickActions([
     {
       label: "⚡ 按此规划生成 PPTX",
-      prompt: `请严格按照刚才的 slides_plan 规划调用 produce_slides 生成可编辑 PPTX 演示稿（附带演讲备注与 .pptd.json 可编辑清单），并附带 pptx_qa 质检结果。`,
+      intent: "slides.from_plan",
       primary: true,
     },
     {
       label: "✂️ 精简页数",
-      prompt: "请将这份 PPT 规划精简到更紧凑的页数，每页只保留一个核心结论后再生成 PPTX。",
+      intent: "cinema.action",
+      params: { action: "trim_slides_plan" },
     },
   ]);
   return rows + outlineHtml + presetsHtml + actions;
@@ -232,7 +234,8 @@ export function renderSlidesQa(p: MotionPayload, _text: MotionText, ports?: Moti
     ? renderQuickActions([
       {
         label: "🔧 自动修复排版问题",
-        prompt: `请根据刚才 slides_qa 报告的排版问题使用 patch_slides 自动修复 ${deckPath || "对应演示稿"} 并重新导出 PPTX，复检通过后给我下载。`,
+        intent: "cinema.action",
+        params: { action: "fix_slides_qa", targetPath: deckPath },
         primary: true,
       },
     ])
@@ -298,19 +301,23 @@ export function renderProduce(
     actionsHtml = renderQuickActions([
       {
         label: "🎙️ 一键转为配音视频",
-        prompt: `请直接调用 slides_to_video 将可编辑演示稿 ${outPath} 一键生成带中英字幕、Ken Burns 动效与自动闪避配乐的讲解视频 MP4（本地零成本模式免审批，或若需高端付费音色请先 cinema_cost_quote 报价）。`,
+        intent: "slides.to_video",
+        params: { deckPath: outPath },
       },
       {
         label: "🎨 零成本换风格",
-        prompt: `请调用 restyle_slides 给演示稿 ${outPath} 换一套更高级克制的主题风格（如 executive_navy 或 warm_studio）并重新导出 PPTX。`,
+        intent: "cinema.action",
+        params: { action: "restyle_slides", targetPath: outPath },
       },
       {
         label: "✂️ 精简文案",
-        prompt: `请使用 patch_slides 精简演示稿 ${outPath} 每页的文字密度，突出核心观点与数据指标后重新导出 PPTX。`,
+        intent: "cinema.action",
+        params: { action: "trim_slides", targetPath: outPath },
       },
       {
         label: "🌐 翻成英文版",
-        prompt: `请将演示稿 ${outPath} 完整翻译为地道英文商务版，保持排版不溢出并另存一份英文 PPTX。`,
+        intent: "cinema.action",
+        params: { action: "translate_slides", targetPath: outPath, detail: "en" },
       },
     ]);
   } else if (isReportTool) {
@@ -318,15 +325,17 @@ export function renderProduce(
       downloadHtml = renderDeliverableDownloadCard(ports, outPath, "📄 PDF", "⬇ 下载 PDF");
     }
     if (outPath || p.topic || p.task_id) {
-      const refTarget = outPath || String(p.topic || "刚才的报告");
+      const refTarget = outPath || String(p.topic || "");
       actionsHtml = renderQuickActions([
         {
           label: "📊 转为 PPT 演示稿",
-          prompt: `请将 ${refTarget} 的核心洞察与数据提炼成一份 8–10 页可编辑 PPTX 演示稿（先 slides_plan 规划结构再 produce_slides 生成）。`,
+          intent: "slides.from_report",
+          params: { path: refTarget, maxPages: 10 },
         },
         {
           label: "🎬 转为配音宣传短片",
-          prompt: `请基于 ${refTarget} 的核心亮点策划一条带旁白配音、字幕与卡点配乐的 15 秒宣传短片，先给出分镜脚本与 cinema_cost_quote 预算报价，等我批准后再生成。`,
+          intent: "cinema.action",
+          params: { action: "report_to_promo_video", targetPath: refTarget },
         },
       ]);
     }

@@ -830,19 +830,24 @@ const _cinemaDirectorController = (() => {
   const ports = {
     getConvId: () => (typeof activeConvId === 'string' ? activeConvId : ''),
     getApi: () => (typeof Api !== 'undefined' && Api?.motion ? Api.motion : null),
+    submitIntent: (intentPayload) => {
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, intentPayload);
+    },
     sendPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      if (typeof sendMessage === 'function') sendMessage();
+      const convId = typeof activeConvId === 'string' ? activeConvId : '';
+      return runtimeScope.submitTurnIntent?.(convId, {
+        intent: 'cinema.action',
+        params: { action: 'custom', detail: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 500),
+      });
     },
     fillPrompt: (promptText) => {
-      const input = document.getElementById('userInput');
-      if (!input) return;
-      input.value = promptText;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
+      runtimeScope.attachPendingComposerIntent?.({
+        intent: 'deliverables.start',
+        params: { topic: String(promptText || '') },
+        displayLabel: String(promptText || '').slice(0, 200),
+      });
     },
     showToast: (msg, type) => {
       if (typeof showToast === 'function') showToast(msg, type);

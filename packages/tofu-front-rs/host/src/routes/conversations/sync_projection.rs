@@ -515,6 +515,7 @@ pub(super) async fn handle_sync_snapshot(
                 tobj.insert("presentationId".to_owned(), Value::String(tid));
             }
         }
+        crate::routes::swarm::hydrate_turn_swarm_snapshots(routes, principal, user_id, turn).await;
         adapt_turn_read(turn);
         if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
             return Some(crate::routes::v4_native_runtime_unavailable(

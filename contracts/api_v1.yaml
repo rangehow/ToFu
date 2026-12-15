@@ -95705,6 +95705,8 @@ components:
           - type: 'null'
         runId:
           type: string
+        turnIntent:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnIntentPayload'
       required:
       - commandId
       - config
@@ -97330,6 +97332,21 @@ components:
       - turnId
       - attemptId
       type: object
+    ConversationSyncV3_TurnControlOutcome:
+      additionalProperties: false
+      properties:
+        displayContent:
+          type: string
+        endTurnReason:
+          oneOf:
+          - maxLength: 64
+            type: string
+          - type: 'null'
+        idleWait:
+          type: boolean
+        silent:
+          type: boolean
+      type: object
     ConversationSyncV3_TurnConversationReference:
       additionalProperties: true
       properties:
@@ -97675,6 +97692,53 @@ components:
       - prompt
       - model
       type: object
+    ConversationSyncV3_TurnInjectionPayload:
+      additionalProperties: false
+      properties:
+        agentId:
+          maxLength: 160
+          type: string
+        elapsed:
+          maxLength: 64
+          type: string
+        error:
+          maxLength: 2000
+          type: string
+        kind:
+          enum:
+          - swarm_update
+          - task_notification
+          type: string
+        outputFile:
+          maxLength: 512
+          type: string
+        pending:
+          oneOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+        preview:
+          maxLength: 8000
+          type: string
+        previewTruncated:
+          type: boolean
+        role:
+          maxLength: 80
+          type: string
+        running:
+          oneOf:
+          - minimum: 0
+            type: integer
+          - type: 'null'
+        status:
+          maxLength: 64
+          type: string
+        tokens:
+          maxLength: 64
+          type: string
+      required:
+      - kind
+      type: object
     ConversationSyncV3_TurnInjectionPreview:
       additionalProperties: true
       properties:
@@ -97686,6 +97750,8 @@ components:
           type: string
         fromConv:
           type: string
+        injectionPayload:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnInjectionPayload'
         queueId:
           description: Exact durable delivery intent consumed by this receipt; never inferred from command text.
           maxLength: 256
@@ -97695,6 +97761,22 @@ components:
           type: string
         textTruncated:
           type: boolean
+      type: object
+    ConversationSyncV3_TurnIntentPayload:
+      additionalProperties: false
+      properties:
+        displayLabel:
+          maxLength: 500
+          type: string
+        intent:
+          maxLength: 128
+          minLength: 1
+          pattern: ^[a-z][a-z0-9._-]{0,127}$
+          type: string
+        params:
+          $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+      required:
+      - intent
       type: object
     ConversationSyncV3_TurnLastRoundUsage:
       additionalProperties: false
@@ -98121,6 +98203,8 @@ components:
           type: string
         contextSnapshot:
           $ref: '#/components/schemas/ConversationSyncV3_TurnContextSnapshot'
+        controlOutcome:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnControlOutcome'
         convRefs:
           items:
             $ref: '#/components/schemas/ConversationSyncV3_TurnConversationReference'
@@ -98218,6 +98302,8 @@ components:
           type: string
         translation:
           $ref: '#/components/schemas/ConversationSyncV3_TurnTranslation'
+        turnIntent:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnIntentPayload'
         usage:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
         usageComplete:
@@ -98244,6 +98330,8 @@ components:
           type: array
         waitingOn:
           $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+        wakeEvent:
+          $ref: '#/components/schemas/ConversationSyncV3_TurnWakeEvent'
       type: object
     ConversationSyncV3_TurnProjectionChange:
       additionalProperties: false
@@ -99128,6 +99216,30 @@ components:
           maxLength: 240
           type: string
       type: object
+    ConversationSyncV3_TurnToolEditOutcome:
+      additionalProperties: false
+      properties:
+        body:
+          type: string
+        index:
+          minimum: 0
+          type: integer
+        kind:
+          maxLength: 64
+          type: string
+        message:
+          type: string
+        ok:
+          type: boolean
+        operation:
+          maxLength: 64
+          type: string
+        path:
+          type: string
+      required:
+      - index
+      - ok
+      type: object
     ConversationSyncV3_TurnToolRejection:
       additionalProperties: true
       properties:
@@ -99185,6 +99297,9 @@ components:
           description: Snapshot-only references for repeated, immutable request-local browser fields, including pending and running Turns. The generated browser client restores every entry from ConversationSyncSnapshot.sharedToolDocuments before TurnStore or replay patch application; live base fields are never deferred.
         _snapshotToolResult:
           $ref: '#/components/schemas/ConversationSyncV3_SnapshotToolResultReference'
+        _swarmSnapshot:
+          $ref: '#/components/schemas/ConversationSyncV3_JsonObject'
+          description: Server-hydrated settled or live swarm agent snapshot for spawn_agents rounds.
         agentId:
           description: Legacy swarm display identity. Only unstamped historical rows infer an Inspector stream from the displaying task and agent id. New producers carry inspectorRef unchanged, including its 1-based request round and opaque invocation token.
           type: string
@@ -99215,6 +99330,11 @@ components:
           type: number
         deadlineTs:
           type: number
+        editOutcomes:
+          description: Authoritative per-edit outcomes parsed server-side with closed EK_* error taxonomy.
+          items:
+            $ref: '#/components/schemas/ConversationSyncV3_TurnToolEditOutcome'
+          type: array
         execElapsedMs:
           minimum: 0
           type: number
@@ -99409,6 +99529,45 @@ components:
         width:
           minimum: 0
           type: integer
+      type: object
+    ConversationSyncV3_TurnWakeEvent:
+      additionalProperties: false
+      properties:
+        kind:
+          enum:
+          - worker_settlement
+          - project_report
+          - project_question
+          - project_message
+          - watchdog_alert
+          - watchdog_resume
+          - watchdog_check
+          - watch_event
+          - system_event
+          - machine_brief
+          type: string
+        labelFallback:
+          maxLength: 160
+          type: string
+        labelKey:
+          maxLength: 128
+          type: string
+        summary:
+          maxLength: 1000
+          type: string
+        tone:
+          enum:
+          - success
+          - warning
+          - danger
+          - info
+          - muted
+          type: string
+      required:
+      - kind
+      - tone
+      - labelKey
+      - labelFallback
       type: object
     ConversationSyncV3_UpdateTurnRequest:
       additionalProperties: false

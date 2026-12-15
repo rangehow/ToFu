@@ -7,11 +7,11 @@
  */
 import { request as transportRequest, type RequestOptions } from '../api/transport';
 import { goToWorkspace } from '../application-shell/page-host';
+import { attachPendingComposerIntent } from '../conversation/application/turn-intent';
 import { t } from '../i18n';
 import { createButton, createSpinner } from '../ui';
 import type { DevicesStore } from './devices/live';
 import { getDevicesStore } from './devices/shell';
-import { insertComposerResourceToken } from './resource-mount-picker';
 
 export interface SitePackSummary {
   id: string;
@@ -253,15 +253,23 @@ export function toggleBrowserSitePacksHub(
           size: 'sm',
           onClick: () => {
             dispose();
-            const prompt = buildSitePackEvidencePrompt(pack);
+            const label = pack.name || pack.id;
             if (ports.prefillPrompt) {
-              ports.prefillPrompt(prompt);
+              ports.prefillPrompt(buildSitePackEvidencePrompt(pack));
             } else {
               goToWorkspace('chat');
-              const input = doc.getElementById('userInput');
-              if (input instanceof HTMLTextAreaElement) {
-                insertComposerResourceToken(input, prompt);
-              }
+              attachPendingComposerIntent(
+                {
+                  intent: 'browser.site_pack.capture',
+                  params: {
+                    packId: pack.id,
+                    packName: label,
+                    domains: pack.domains,
+                  },
+                  displayLabel: `${t('browserHub.panelTitle')}: ${label}`,
+                },
+                { doc },
+              );
             }
           },
         }, doc);

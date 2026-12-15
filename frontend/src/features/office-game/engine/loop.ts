@@ -44,7 +44,7 @@ export function createGameLoop(ports:GameLoopPorts) {
     if(wake<=0){request();return;}
     // Sleeping worlds resume from a fresh clock: no motion was pending.
     last=undefined;
-    if(Number.isFinite(wake)){metrics.timers++;timer=timers.set(()=>{timer=0;request();},wake);}
+    if(Number.isFinite(wake)){metrics.timers++;timer=timers.set(()=>{timer=0;request();},Math.max(1,Math.ceil(wake)));}
     else metrics.sleeps++;
   }
   function tick(now:number){

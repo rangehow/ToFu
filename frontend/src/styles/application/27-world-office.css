@@ -580,6 +580,85 @@
 .w-stage-ctrl:hover { background: var(--studio-walnut-raised); color: var(--studio-brass-bright); }
 .w-stage-ctrl[aria-pressed="true"] { background: var(--studio-brass); color: var(--studio-ink); }
 
+/* Floating selection action bar when marquee box-select captures office members */
+.w-marquee-bar {
+  position: absolute;
+  left: var(--space-4);
+  bottom: calc(var(--space-4) + 3em);
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: min(44em, calc(100% - var(--space-8)));
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--studio-brass) 45%, var(--world-hairline));
+  border-radius: var(--radius-pill);
+  background: var(--studio-walnut-glass);
+  box-shadow: var(--studio-shadow), var(--studio-bevel);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--studio-cream);
+  font-size: var(--font-size-xs);
+}
+.w-marquee-bar[hidden] { display: none; }
+.w-marquee-count {
+  flex: none;
+  color: var(--studio-brass-bright);
+  font-weight: 700;
+  white-space: nowrap;
+}
+.w-marquee-chips {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  overflow-x: auto;
+  min-width: 0;
+  scrollbar-width: none;
+}
+.w-marquee-chips::-webkit-scrollbar { display: none; }
+.w-marquee-item {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  border: 1px solid var(--world-hairline);
+  border-radius: var(--radius-pill);
+  background: var(--studio-walnut-raised);
+  overflow: hidden;
+}
+.w-marquee-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  background: transparent;
+  color: var(--studio-cream);
+  font: 600 var(--font-size-xs)/1.2 var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.w-marquee-chip:hover { color: var(--studio-brass-bright); }
+.w-marquee-dot {
+  width: 0.55em;
+  height: 0.55em;
+  border-radius: 50%;
+  flex: none;
+}
+.w-marquee-chat, .w-marquee-clear {
+  display: inline-grid;
+  place-items: center;
+  width: 1.9em;
+  height: 1.9em;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--studio-cream-muted);
+  cursor: pointer;
+}
+.w-marquee-chat { border-left: 1px solid var(--world-hairline); }
+.w-marquee-chat:hover, .w-marquee-clear:hover { color: var(--studio-brass-bright); background: var(--world-glass); }
+.w-marquee-clear { border-radius: 50%; flex: none; }
+
 /* Upgraded panel header controls: custom icon, wage pill, segmented [Brief | Session] switch */
 .w-panel-custom-icon {
   display: grid;

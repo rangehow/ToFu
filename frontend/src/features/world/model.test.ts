@@ -69,6 +69,15 @@ describe('office projection on recorded live shapes', () => {
     expect(running.people.get(REPORTER)?.state).toBe('working');
   });
 
+  it('drops revoked non-running assignments so revoked workers do not ghost as waiting', () => {
+    const revokedRunning = { ...assignmentRunning, revoked: true };
+    const idleRevoked = projectOffice(NOW, [tofu({ team: teamPage(reporterIdle), assignments: [revokedRunning] })], labels);
+    expect(idleRevoked.people.has(REPORTER)).toBe(false);
+    // If runtime still actively runs the attempt, keep showing them as working until execution stops.
+    const liveRevoked = projectOffice(NOW, [tofu({ team: teamPage(reporterBusy), assignments: [revokedRunning] })], labels);
+    expect(liveRevoked.people.get(REPORTER)?.state).toBe('working');
+  });
+
   it('names people by recognizable roles and task tags, never by conversation id', () => {
     const office = projectOffice(NOW, [
       tofu(),

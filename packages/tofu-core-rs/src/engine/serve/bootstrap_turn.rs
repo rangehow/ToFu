@@ -1163,38 +1163,36 @@ pub(super) fn build_provider_with_routing_store(
         for (supply_id, rec) in &supply_ledger.entries {
             if rec.status == tofu_resource_fabric::supply::SupplyHealthStatus::Exhausted {
                 if let Some(until_ms) = rec.cooled_until_ms.and_then(|ms| u64::try_from(ms).ok()) {
-                    if until_ms > now_ms {
-                        if supply_id.starts_with("cred:") {
-                            ctx.circuit_breaker.hydrate_quota_exhausted(
-                                supply_id,
-                                until_ms,
-                                rec.detail.as_deref().unwrap_or(""),
+                    if until_ms > now_ms && supply_id.starts_with("cred:") {
+                        ctx.circuit_breaker.hydrate_quota_exhausted(
+                            supply_id,
+                            until_ms,
+                            rec.detail.as_deref().unwrap_or(""),
+                        );
+                        let parts: Vec<&str> = supply_id.splitn(4, ':').collect();
+                        if parts.len() >= 3 && !parts[2].is_empty() {
+                            routing_health.record_unavailable_until(
+                                tofu_model_routing::health::HealthTarget::new(
+                                    "credential",
+                                    parts[2],
+                                    "",
+                                ),
+                                rec.detail.as_deref().unwrap_or("insufficient_quota"),
+                                (until_ms as f64) / 1000.0,
+                                now_s,
                             );
-                            let parts: Vec<&str> = supply_id.splitn(4, ':').collect();
-                            if parts.len() >= 3 && !parts[2].is_empty() {
-                                routing_health.record_unavailable_until(
-                                    tofu_model_routing::health::HealthTarget::new(
-                                        "credential",
-                                        parts[2],
-                                        "",
-                                    ),
-                                    rec.detail.as_deref().unwrap_or("insufficient_quota"),
-                                    (until_ms as f64) / 1000.0,
-                                    now_s,
-                                );
-                            }
-                            if parts.len() == 4 && !parts[3].is_empty() && !parts[1].is_empty() {
-                                routing_health.record_unavailable_until(
-                                    tofu_model_routing::health::HealthTarget::new(
-                                        "subscription_account",
-                                        parts[3],
-                                        parts[1],
-                                    ),
-                                    rec.detail.as_deref().unwrap_or("insufficient_quota"),
-                                    (until_ms as f64) / 1000.0,
-                                    now_s,
-                                );
-                            }
+                        }
+                        if parts.len() == 4 && !parts[3].is_empty() && !parts[1].is_empty() {
+                            routing_health.record_unavailable_until(
+                                tofu_model_routing::health::HealthTarget::new(
+                                    "subscription_account",
+                                    parts[3],
+                                    parts[1],
+                                ),
+                                rec.detail.as_deref().unwrap_or("insufficient_quota"),
+                                (until_ms as f64) / 1000.0,
+                                now_s,
+                            );
                         }
                     }
                 }

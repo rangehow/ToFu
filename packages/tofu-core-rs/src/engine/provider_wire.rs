@@ -1860,11 +1860,12 @@ pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
                     rest = &after_dot[digits..];
                 }
                 let rest_trim = rest.trim_start();
-                let offset_secs = if rest_trim.starts_with('Z') || rest_trim.starts_with('z') {
-                    Some(0i64)
-                } else if rest_trim.len() >= 3 && rest_trim[..3].eq_ignore_ascii_case("UTC") {
-                    Some(0i64)
-                } else if rest_trim.len() >= 3 && rest_trim[..3].eq_ignore_ascii_case("GMT") {
+                let is_utc = rest_trim.starts_with('Z')
+                    || rest_trim.starts_with('z')
+                    || (rest_trim.len() >= 3
+                        && (rest_trim[..3].eq_ignore_ascii_case("UTC")
+                            || rest_trim[..3].eq_ignore_ascii_case("GMT")));
+                let offset_secs = if is_utc {
                     Some(0i64)
                 } else if rest_trim.len() >= 6
                     && matches!(rest_trim.as_bytes()[0], b'+' | b'-')
@@ -8611,8 +8612,12 @@ mod context_overflow_classification_tests {
         assert_eq!(cb.state_for_target(&healthy_sibling), CircuitState::Closed);
 
         // When only exhausted endpoints exist, select_available returns EMPTY (never hammers dead account).
-        assert!(cb.select_available(&[model_a.clone()]).is_empty());
-        assert!(cb.select_available(&[model_b_same_cred.clone()]).is_empty());
+        assert!(cb
+            .select_available(std::slice::from_ref(&model_a))
+            .is_empty());
+        assert!(cb
+            .select_available(std::slice::from_ref(&model_b_same_cred))
+            .is_empty());
 
         // When a healthy sibling exists, select_available selects ONLY the healthy sibling.
         let pair = [model_a.clone(), healthy_sibling.clone()];
@@ -8622,7 +8627,9 @@ mod context_overflow_classification_tests {
 
         // 8 days later: still closed off; at exact reset time: recovers to HalfOpen.
         clock.store(reset_ms - 1, Ordering::SeqCst);
-        assert!(cb.select_available(&[model_a.clone()]).is_empty());
+        assert!(cb
+            .select_available(std::slice::from_ref(&model_a))
+            .is_empty());
         clock.store(reset_ms, Ordering::SeqCst);
         assert_eq!(cb.select_available(&[model_a]).len(), 1);
     }

@@ -36636,6 +36636,129 @@ paths:
       security:
       - bearerAuth: []
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/hub/items/{item_id}/files/import-knowledge:
+    post:
+      operationId: resources_hub_items_files_import_knowledge
+      tags:
+      - capabilities
+      summary: Download a file or sync a folder from a connected cloud drive or mounted storage into the owner's Knowledge Base
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Knowledge Base import receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/public-pages:
+    get:
+      operationId: resources_public_pages_list
+      tags:
+      - capabilities
+      summary: List active revocable public deliverable share links (network/public_page) for the authenticated owner
+      responses:
+        '200':
+          description: Owner public share links
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: resources_public_pages_create
+      tags:
+      - capabilities
+      summary: Publish a report, slide deck, video, or artifact deliverable as a revocable public share link (network/public_page)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: Published public share link receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/resources/public-pages/{token}:
+    delete:
+      operationId: resources_public_pages_delete
+      tags:
+      - capabilities
+      summary: Revoke a published public deliverable share link
+      parameters:
+      - name: token
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Revocation confirmation
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/resources/charter:
     get:
       operationId: resources_charter_get
@@ -70614,6 +70737,215 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/trading/reconcile/plan:
+    get:
+      operationId: getTradingReconcilePlan
+      tags:
+      - trading
+      summary: Derive real-time Target Portfolio vs Actual Holdings reconciliation plan with explained skip gates
+      responses:
+        '200':
+          description: Real-time reconciliation plan
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/trading/reconcile/target:
+    get:
+      operationId: listTradingReconcileTargets
+      tags:
+      - trading
+      summary: List owner-scoped target portfolio allocations and implied cash weight
+      responses:
+        '200':
+          description: Target portfolio allocations
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+    post:
+      operationId: upsertTradingReconcileTarget
+      tags:
+      - trading
+      summary: Create or update a target portfolio allocation proposal or approved weight
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Updated target allocation
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/trading/reconcile/target/{symbol}/approve:
+    post:
+      operationId: approveTradingReconcileTarget
+      tags:
+      - trading
+      summary: Approve a proposed target portfolio weight so it drives daily reconciliation
+      parameters:
+      - name: symbol
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Approved target allocation
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/trading/reconcile/target/{symbol}:
+    delete:
+      operationId: deleteTradingReconcileTarget
+      tags:
+      - trading
+      summary: Delete a target portfolio allocation
+      parameters:
+      - name: symbol
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Deleted target confirmation
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/trading/reconcile/action/{plan_date}/{symbol}/status:
+    post:
+      operationId: recordTradingReconcileActionStatus
+      tags:
+      - trading
+      summary: Record real adoption status (done/skipped/expired) with executed fill price, shares, and slippage
+      parameters:
+      - name: plan_date
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: symbol
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Recorded adoption receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/trading/reconcile/adoption:
+    get:
+      operationId: getTradingReconcileAdoption
+      tags:
+      - trading
+      summary: Read persisted recommendation follow-through rate, mean execution slippage (bps), and recent adoption history
+      responses:
+        '200':
+          description: Adoption and slippage history
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
       security:
       - bearerAuth: [tasks]
       x-tofu-http-response-contract: tofu.api/v4

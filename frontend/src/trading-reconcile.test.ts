@@ -1,8 +1,26 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import tradingCss from '../../plugins/tofu-trading/tofu_trading/static/trading.css?raw';
-import bridgeCss from '../../plugins/tofu-trading/tofu_trading/static/theme-bridge.css?raw';
-import reconcileJs from '../../plugins/tofu-trading/tofu_trading/static/js/trading/reconcile.js?raw';
+
+const { readFileSync } = await vi.importActual<{
+  readFileSync(path: string, encoding: 'utf8'): string;
+}>('node:fs');
+const { cwd } = await vi.importActual<{
+  cwd(): string;
+}>('node:process');
+
+const root = cwd();
+const tradingCss = readFileSync(
+  `${root}/plugins/tofu-trading/tofu_trading/static/trading.css`,
+  'utf8',
+);
+const bridgeCss = readFileSync(
+  `${root}/plugins/tofu-trading/tofu_trading/static/theme-bridge.css`,
+  'utf8',
+);
+const reconcileJs = readFileSync(
+  `${root}/plugins/tofu-trading/tofu_trading/static/js/trading/reconcile.js`,
+  'utf8',
+);
 
 describe('trading plugin theme unification and real-time reconcile UI', () => {
   afterEach(() => {
@@ -11,6 +29,7 @@ describe('trading plugin theme unification and real-time reconcile UI', () => {
   });
 
   it('eliminates isolated dark-only hex/rgba palette literals from trading.css', () => {
+    expect(tradingCss.length).toBeGreaterThan(1000);
     const hexOrRgba = tradingCss.match(/#[0-9a-fA-F]{3,8}|rgba\(/g) ?? [];
     expect(hexOrRgba).toEqual([]);
 

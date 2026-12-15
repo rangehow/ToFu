@@ -197,7 +197,7 @@ async fn list_owner_records(
             break;
         }
     }
-    out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    out.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
     Ok(out)
 }
 
@@ -269,8 +269,11 @@ async fn handle_list(
         Ok(list) => list,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
-    let tunnel = remote_access::hub_summary(routes, owner).await;
-    let base = tunnel.public_url.as_deref();
+    let base_owned = remote_access::hub_summary(routes, owner)
+        .await
+        .ok()
+        .and_then(|t| t.public_url);
+    let base = base_owned.as_deref();
     let shares: Vec<Value> = records.iter().map(|r| r.to_view(base)).collect();
     v4_conditional_read_response(
         method,
@@ -478,11 +481,14 @@ async fn handle_create(
     {
         return v4_storage_problem(method, &err, path, request_id, false);
     }
-    let tunnel = remote_access::hub_summary(routes, owner).await;
+    let public_base = remote_access::hub_summary(routes, owner)
+        .await
+        .ok()
+        .and_then(|t| t.public_url);
     v4_json_response(
         method,
         StatusCode::CREATED,
-        &json!({ "share": record.to_view(tunnel.public_url.as_deref()) }),
+        &json!({ "share": record.to_view(public_base.as_deref()) }),
         request_id,
     )
 }

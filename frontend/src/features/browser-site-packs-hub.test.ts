@@ -18,7 +18,7 @@ function makeSnapshot(connected: boolean): DevicesSnapshot {
     syncedAt: Date.now(),
     restartedAt: null,
     staleSources: [],
-    ceilingReviews: {},
+    ceilingReviews: new Map(),
     sources: {
       nodes: { state: 'ok', value: [] },
       permissions: { state: 'absent' },

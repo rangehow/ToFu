@@ -15,7 +15,7 @@ function makeStore(): DevicesStore {
     syncedAt: Date.now(),
     restartedAt: null,
     staleSources: [],
-    ceilingReviews: {},
+    ceilingReviews: new Map(),
     sources: {
       nodes: { state: 'ok', value: [] },
       permissions: { state: 'absent' },
@@ -42,7 +42,9 @@ function makeStore(): DevicesStore {
       hub: {
         state: 'ok',
         value: {
-          version: 1,
+          schema: 'tofu.resources.hub.v1',
+          rev: 1,
+          sources: {},
           can_manage: true,
           generated_at_ms: Date.now(),
           summary: {

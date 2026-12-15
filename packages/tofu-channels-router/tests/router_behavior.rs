@@ -2071,7 +2071,8 @@ fn watchdog_signals_snapshot_review_quota_patrol_and_storage_fence() {
     assert_eq!(stall_w["stalled"], json!(true));
     let sreason = stall_w["stall_reason"].as_str().unwrap();
     assert!(sreason.contains("1 Worker(s) need it (awaiting_review)"));
-    assert!(sreason.contains("1 stalled in_progress, 2 ready_to_dispatch pending"));
+    assert!(sreason
+        .contains("1 stalled in_progress, 1 unlinked in_progress, 2 ready_to_dispatch pending"));
 
     // channel_health across disabled, not_hosted (bot vs non-bot), unknown, disconnected, connected.
     for (acc, bridge, is_bot, can_send, expected_code) in [

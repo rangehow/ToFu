@@ -393,8 +393,8 @@ async fn handle_plan(
         .map(|h| ActualPosition {
             symbol: h.symbol.trim().to_ascii_uppercase(),
             asset_name: h.asset_name.clone(),
-            shares: h.shares,
-            price: h.buy_price,
+            shares: h.shares.as_f64().unwrap_or(0.0),
+            price: h.buy_price.as_f64().unwrap_or(0.0),
             in_flight_shares: 0.0,
             lot_size: None,
         })
@@ -402,7 +402,7 @@ async fn handle_plan(
 
     let plan = compute_reconcile_plan(
         &plan_date,
-        cash.amount,
+        cash.amount.as_f64().unwrap_or(0.0),
         &positions,
         &targets,
         &completed_today,

@@ -454,13 +454,36 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                     actionable_unreviewed += 1;
                 }
             }
-            let running_workers_for_lead = workers
-                .iter()
-                .filter(|(_, w, _)| {
-                    w["parent_conversation_id"].as_str() == Some(conv_id)
-                        && matches!(w["status"].as_str(), Some("running" | "pending"))
-                })
-                .count();
+            let mut running_workers_for_lead = 0usize;
+            let mut orphaned_workers_for_lead = 0usize;
+            for (_, w, _) in &workers {
+                if w["parent_conversation_id"].as_str() != Some(conv_id) {
+                    continue;
+                }
+                if !matches!(w["status"].as_str(), Some("running" | "pending")) {
+                    continue;
+                }
+                let w_conv = w["worker_conversation_id"].as_str().unwrap_or("");
+                let w_task = w["task_id"].as_str().unwrap_or("");
+                let has_live_job = active_jobs.iter().any(|job| {
+                    let j_task = job["taskId"]
+                        .as_str()
+                        .or_else(|| job["task_id"].as_str())
+                        .unwrap_or("");
+                    let j_conv = job["conversationId"]
+                        .as_str()
+                        .or_else(|| job["conversation_id"].as_str())
+                        .or_else(|| job["payload"]["conversationId"].as_str())
+                        .unwrap_or("");
+                    (!w_task.is_empty() && j_task == w_task)
+                        || (!w_conv.is_empty() && j_conv == w_conv)
+                });
+                if has_live_job {
+                    running_workers_for_lead += 1;
+                } else {
+                    orphaned_workers_for_lead += 1;
+                }
+            }
 
             // Read real `project.coordinator.progress.v1` board to detect stalled
             // `in_progress` / ready tasks when no worker is running.
@@ -488,6 +511,8 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                         "total_tasks": tasks.len(),
                         "in_progress": board_in_progress,
                         "ready": board_ready,
+                        "live_workers": running_workers_for_lead,
+                        "orphaned_workers": orphaned_workers_for_lead,
                     }));
                 }
             }
@@ -503,10 +528,11 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                 .ok()
                 .and_then(|val| val.as_array().map(Vec::len))
                 .unwrap_or(0);
-            let stalled_board =
-                running_workers_for_lead == 0 && (board_in_progress > 0 || board_ready > 0);
+            let stalled_board = orphaned_workers_for_lead > 0
+                || (running_workers_for_lead == 0 && (board_in_progress > 0 || board_ready > 0));
             let stalled = !running
                 && (queued_items > 0
+                    || orphaned_workers_for_lead > 0
                     || (running_workers_for_lead == 0
                         && (actionable_unreviewed > 0 || stalled_board)));
             Some(json!({
@@ -514,6 +540,7 @@ pub(in crate::engine::tools) fn tool_watchdog_snapshot(cc: &CoordinationContext<
                 "conversation_id": conv_id,
                 "running": running,
                 "running_workers": running_workers_for_lead,
+                "orphaned_workers": orphaned_workers_for_lead,
                 "unreviewed_worker_results": actionable_unreviewed,
                 "historical_unreviewed_worker_results": historical_unreviewed,
                 "queued_items": queued_items,

@@ -45,8 +45,8 @@ use super::cost::TurnUsageTotals;
 use super::events::Emitter;
 use super::fallback::{auto_retry_turn, FailureKind, FallbackDecision, FallbackState};
 use super::intent_stall::{
-    delivered_answer, paragraph_separator, stall_decision, StallDecision, StallInputs,
-    ToolResultMeta, ToolRoundOutcome,
+    delivered_answer, is_silent_turn, paragraph_separator, parse_end_turn_reason, stall_decision,
+    StallDecision, StallInputs, ToolResultMeta, ToolRoundOutcome,
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, CompactionWorkerPort, ContextLedgerPort, DurableStore,
@@ -138,6 +138,10 @@ pub struct RuntimeOptions<'a> {
     /// `ProviderRequest`, emitted `Value` event, and raw usage round in
     /// `SessionOutcome` to avoid quadratic heap retention across long Turns.
     pub omit_trace_history: bool,
+    /// Ordered healthy fallback model chain compiled by runtime routing
+    /// (explicit `fallback_model` first, followed by cost-optimal healthy
+    /// owner-authorized alternatives for automatic quota failover).
+    pub fallback_models: Vec<String>,
     /// Composable lifecycle hooks executed around tool calls and round boundaries.
     pub hooks: Vec<Arc<dyn HarnessHook>>,
 }
@@ -200,6 +204,10 @@ pub struct SessionOutcome {
     pub control_errors: Vec<StoreError>,
     pub finish_reason: Option<String>,
     pub content: String,
+    /// Structured `[END_TURN: ...]` declaration captured before display stripping.
+    pub end_turn_reason: Option<String>,
+    /// True when the assistant explicitly settled with bare `[SILENT]`.
+    pub silent: bool,
     pub error_kind: Option<String>,
     pub error_detail: Option<String>,
     /// Total provider requests issued across all rounds (populated even when
@@ -352,14 +360,17 @@ pub fn run_with_runtime(
     runtime: &RuntimeOptions,
     cancel: &CancelToken,
 ) -> SessionOutcome {
-    let fallback = FallbackState::new(
-        config
-            .resumed_accepted_model
-            .as_ref()
-            .unwrap_or(&config.primary_model)
-            .clone(),
-        config.fallback_model.clone().unwrap_or_default(),
-    );
+    let primary = config
+        .resumed_accepted_model
+        .as_ref()
+        .unwrap_or(&config.primary_model)
+        .clone();
+    let mut fallback_chain = Vec::new();
+    if let Some(fb) = config.fallback_model.as_deref().filter(|s| !s.is_empty()) {
+        fallback_chain.push(fb.to_owned());
+    }
+    fallback_chain.extend(runtime.fallback_models.iter().cloned());
+    let fallback = FallbackState::with_fallback_chain(primary, &fallback_chain, false, None);
     let mut state = Loop {
         config,
         ports,
@@ -394,6 +405,8 @@ pub fn run_with_runtime(
             control_errors: Vec::new(),
             finish_reason: None,
             content,
+            end_turn_reason: None,
+            silent: false,
             error_kind: None,
             error_detail: None,
             request_count: 0,
@@ -613,6 +626,9 @@ impl Loop<'_> {
                                 return self.settle_storage_failure(&error);
                             }
                             let answer = format!("{}{text}", self.live_text);
+                            self.trace.end_turn_reason =
+                                parse_end_turn_reason(&answer).map(str::to_owned);
+                            self.trace.silent = is_silent_turn(&answer);
                             self.trace.content = delivered_answer(&answer).into_owned();
                             let publishes_scheduled_retry =
                                 canonical_text_retry && applied_scheduled_request.is_some();
@@ -3416,12 +3432,18 @@ impl Loop<'_> {
     }
 
     fn projection(&self, status: &str) -> Value {
-        json!({
-            "turnId": self.config.turn_id,
-            "attemptId": self.config.attempt_id,
-            "status": status,
-            "content": self.trace.content,
-        })
+        let mut map = serde_json::Map::new();
+        map.insert("turnId".into(), json!(self.config.turn_id));
+        map.insert("attemptId".into(), json!(self.config.attempt_id));
+        map.insert("status".into(), json!(status));
+        map.insert("content".into(), json!(self.trace.content));
+        if let Some(ref reason) = self.trace.end_turn_reason {
+            map.insert("endTurnReason".into(), json!(reason));
+        }
+        if self.trace.silent {
+            map.insert("silent".into(), json!(true));
+        }
+        Value::Object(map)
     }
 
     fn settle_done(&mut self, round: u32, finish_reason: &str) {
@@ -4640,6 +4662,8 @@ mod streaming_delta_tests {
                 control_errors: Vec::new(),
                 finish_reason: None,
                 content: String::new(),
+                end_turn_reason: None,
+                silent: false,
                 error_kind: None,
                 error_detail: None,
                 request_count: 0,

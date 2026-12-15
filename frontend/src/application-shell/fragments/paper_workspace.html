@@ -16,14 +16,14 @@
         </div>
         <!-- Floating selection toolbar (alphaxiv-style) -->
         <div class="paper-selection-bar" id="paperQuoteBtn" style="display:none">
-          <button class="paper-sel-btn" data-tofu-action="_askAboutPaperSelection()" title="Ask AI about this selection">
+          <button class="paper-sel-btn" data-tofu-action="_askAboutPaperSelection()" data-i18n-title="paper.selAskTitle" title="Ask AI about this selection">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            Ask
+            <span data-i18n="paper.selAsk">Ask</span>
           </button>
           <div class="paper-sel-divider"></div>
-          <button class="paper-sel-btn" data-tofu-action="_quotePaperSelection()" title="Quote selection into Q&A input">
+          <button class="paper-sel-btn" data-tofu-action="_quotePaperSelection()" data-i18n-title="paper.selQuoteTitle" title="Quote selection into Q&A input">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V21z"/><path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"/></svg>
-            Quote
+            <span data-i18n="paper.selQuote">Quote</span>
           </button>
         </div>
       </div>
@@ -34,14 +34,14 @@
         <!-- Floating selection toolbar for the GENERATED REPORT — lets a
              confusing report passage become a one-click Q&A question. -->
         <div class="paper-selection-bar" id="paperReportQuoteBtn" style="display:none">
-          <button class="paper-sel-btn" data-tofu-action="_askAboutPaperSelection()" title="Ask AI about this selection">
+          <button class="paper-sel-btn" data-tofu-action="_askAboutPaperSelection()" data-i18n-title="paper.selAskTitle" title="Ask AI about this selection">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            Ask
+            <span data-i18n="paper.selAsk">Ask</span>
           </button>
           <div class="paper-sel-divider"></div>
-          <button class="paper-sel-btn" data-tofu-action="_quotePaperSelection()" title="Quote selection into Q&A input">
+          <button class="paper-sel-btn" data-tofu-action="_quotePaperSelection()" data-i18n-title="paper.selQuoteTitle" title="Quote selection into Q&A input">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V21z"/><path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"/></svg>
-            Quote
+            <span data-i18n="paper.selQuote">Quote</span>
           </button>
           <div class="paper-sel-divider"></div>
           <button class="paper-sel-btn" data-tofu-action="_paperNoteFromSelection()" data-i18n-title="paper.noteFromSelection" title="Save a margin note on this selection">
@@ -94,61 +94,67 @@
         <!-- Report Panel -->
         <div class="paper-tab-panel" data-tab="report" style="display:none">
           <div class="paper-report-toolbar">
-            <div class="paper-report-model-picker" id="paperReportModelPicker">
-              <button class="paper-report-model-btn" data-tofu-action="_togglePaperReportModelDropdown(event)" data-i18n-title="paper.reportSelectModelTitle" title="Select model for report generation">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
-                <span id="paperReportModelLabel" data-i18n="paper.reportSelectModel">Select model</span>
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-              </button>
-              <div class="paper-report-model-dropdown" id="paperReportModelDropdown">
-                <!-- Populated by _populatePaperReportModelDropdown() -->
+            <div class="paper-toolbar-primary">
+              <div class="paper-report-model-picker" id="paperReportModelPicker">
+                <button class="paper-report-model-btn" data-tofu-action="_togglePaperReportModelDropdown(event)" data-i18n-title="paper.reportSelectModelTitle" title="Select model for report generation">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+                  <span id="paperReportModelLabel" data-i18n="paper.reportSelectModel">Select model</span>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="paper-report-model-dropdown" id="paperReportModelDropdown">
+                  <!-- Populated by _populatePaperReportModelDropdown() -->
+                </div>
               </div>
             </div>
-            <!-- EN / 中 segmented control: per-paper report generation language
-                 (persisted). Switching regenerates/loads in the new language
-                 (cached separately per (paper_hash, lang)). -->
-            <!-- Reader comfort: text-size A−/A+ + reading-width cycle. Drives
-                 --reader-font-scale / --reader-measure on the reader container,
-                 persisted to localStorage (see _applyReaderPrefs). -->
-            <div class="paper-reader-settings" role="group" data-i18n-aria-label="paper.readerSettings" aria-label="Reading comfort">
-              <button type="button" class="paper-reader-set-btn paper-reader-set-dec" data-tofu-action="_readerFontStep(-1)" data-i18n-title="paper.readerFontSmaller" title="Smaller text" aria-label="Decrease text size">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <div class="paper-toolbar-actions">
+              <button class="paper-report-btn paper-report-stop-btn" id="paperReportStopBtn" data-tofu-action="_stopPaperReport()" data-i18n-title="paper.reportStop" title="Stop generation" style="display:none">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+                <span data-i18n="paper.reportStop">Stop</span>
               </button>
-              <button type="button" class="paper-reader-set-btn paper-reader-set-inc" data-tofu-action="_readerFontStep(1)" data-i18n-title="paper.readerFontLarger" title="Larger text" aria-label="Increase text size">
-                <span style="font-size:10px;font-weight:700">A</span>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <button class="paper-report-btn" id="paperReportRegenBtn" data-tofu-action="_regeneratePaperReport()" data-i18n-title="paper.reportRegenerate" title="Regenerate">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span data-i18n="paper.reportRegenerate">Regenerate</span>
               </button>
-              <button type="button" class="paper-reader-set-btn paper-reader-set-width" data-tofu-action="_readerWidthCycle()" data-i18n-title="paper.readerWidth" title="Reading width" aria-label="Cycle reading width">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="7 8 3 12 7 16"/><polyline points="17 8 21 12 17 16"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
-                <span class="paper-reader-width-label" data-i18n="paper.readerWidthComfortable">Comfortable</span>
-              </button>
-            </div>
-            <div class="paper-report-lang-toggle" id="reportLangToggle" data-i18n-title="paper.reportLangTitle" title="Report language">
-              <button type="button" class="paper-report-lang-opt" data-lang="en" data-tofu-action="_setReportLang('en','report')">EN</button>
-              <button type="button" class="paper-report-lang-opt" data-lang="zh" data-tofu-action="_setReportLang('zh','report')">中</button>
-            </div>
-            <button class="paper-report-btn paper-report-stop-btn" id="paperReportStopBtn" data-tofu-action="_stopPaperReport()" data-i18n-title="paper.reportStop" title="Stop generation" style="display:none">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
-              <span data-i18n="paper.reportStop">Stop</span>
-            </button>
-            <button class="paper-report-btn" id="paperReportRegenBtn" data-tofu-action="_regeneratePaperReport()" data-i18n-title="paper.reportRegenerate" title="Regenerate">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-              <span data-i18n="paper.reportRegenerate">Regenerate</span>
-            </button>
-            <button class="paper-report-btn" data-tofu-action="_copyPaperReport()" data-i18n-title="paper.reportCopy" title="Copy">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-              <span id="paperReportCopyLabel" data-i18n="paper.reportCopy">Copy</span>
-            </button>
-            <div class="paper-report-export" id="paperReportExportMenu">
-              <button class="paper-report-btn" data-tofu-action="_togglePaperReportExportMenu(event)" data-i18n-title="paper.reportExport" title="Export">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                <span data-i18n="paper.reportExport">Export</span>
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-              </button>
-              <div class="paper-report-export-dropdown" id="paperReportExportDropdown">
-                <button class="paper-report-export-item" data-tofu-action="_exportPaperReport('md')" data-i18n="paper.reportExportMd">Markdown (.md)</button>
-                <button class="paper-report-export-item" data-tofu-action="_exportPaperReport('html')" data-i18n="paper.reportExportHtml">Standalone HTML</button>
-                <button class="paper-report-export-item" data-tofu-action="_exportPaperReport('pdf')" data-i18n="paper.reportExportPdf">Print / Save as PDF</button>
+              <div class="paper-toolbar-popover-wrap" id="paperReportExportMenu">
+                <button type="button" class="paper-report-btn" aria-haspopup="true" aria-expanded="false" aria-controls="paperReportMorePopover" data-tofu-action="_togglePaperToolbarPopover(event,'paperReportMorePopover')" data-i18n-title="paper.toolbarMore" title="Display &amp; actions">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                  <span data-i18n="paper.toolbarMore">Display &amp; actions</span>
+                </button>
+                <div class="paper-toolbar-popover" id="paperReportMorePopover" role="menu">
+                  <div class="paper-toolbar-popover-row">
+                    <span class="paper-toolbar-popover-label" data-i18n="paper.toolbarTextSize">Text &amp; width</span>
+                    <div class="paper-reader-settings" role="group" data-i18n-aria-label="paper.readerSettings" aria-label="Reading comfort">
+                      <button type="button" class="paper-reader-set-btn paper-reader-set-dec" data-tofu-action="_readerFontStep(-1)" data-i18n-title="paper.readerFontSmaller" data-i18n-aria-label="paper.readerFontSmaller" title="Smaller text" aria-label="Smaller text">
+                        <span class="paper-reader-font-glyph" aria-hidden="true">A−</span>
+                      </button>
+                      <button type="button" class="paper-reader-set-btn paper-reader-set-inc" data-tofu-action="_readerFontStep(1)" data-i18n-title="paper.readerFontLarger" data-i18n-aria-label="paper.readerFontLarger" title="Larger text" aria-label="Larger text">
+                        <span class="paper-reader-font-glyph" aria-hidden="true">A+</span>
+                      </button>
+                      <button type="button" class="paper-reader-set-btn paper-reader-set-width" data-tofu-action="_readerWidthCycle()" data-i18n-title="paper.readerWidth" data-i18n-aria-label="paper.readerWidth" title="Reading width" aria-label="Reading width">
+                        <span class="paper-reader-width-label" data-i18n="paper.readerWidthComfortable">Comfortable</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="paper-toolbar-popover-row">
+                    <span class="paper-toolbar-popover-label" data-i18n="paper.toolbarLanguage">Language</span>
+                    <div class="paper-report-lang-toggle" id="reportLangToggle" data-i18n-title="paper.reportLangTitle" title="Report language">
+                      <button type="button" class="paper-report-lang-opt" data-lang="en" data-tofu-action="_setReportLang('en','report')">EN</button>
+                      <button type="button" class="paper-report-lang-opt" data-lang="zh" data-tofu-action="_setReportLang('zh','report')">中</button>
+                    </div>
+                  </div>
+                  <div class="paper-toolbar-popover-divider"></div>
+                  <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_copyPaperReport()" data-i18n-title="paper.reportCopy" title="Copy">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span id="paperReportCopyLabel" data-i18n="paper.reportCopy">Copy</span>
+                  </button>
+                  <div class="paper-toolbar-popover-divider"></div>
+                  <span class="paper-toolbar-popover-label" data-i18n="paper.reportExport">Export</span>
+                  <div id="paperReportExportDropdown">
+                    <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_exportPaperReport('md')" data-i18n="paper.reportExportMd">Markdown (.md)</button>
+                    <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_exportPaperReport('html')" data-i18n="paper.reportExportHtml">Standalone HTML</button>
+                    <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_exportPaperReport('pdf')" data-i18n="paper.reportExportPdf">Print / Save as PDF</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -166,75 +172,81 @@
         <!-- Review Panel — venue-aware peer review, reuses the report engine -->
         <div class="paper-tab-panel" data-tab="review" style="display:none">
           <div class="paper-report-toolbar">
-            <div class="paper-report-model-picker" id="paperReviewVenuePicker">
-              <button class="paper-report-model-btn" data-tofu-action="_toggleReviewVenueDropdown(event)" data-i18n-title="paper.reviewSelectVenueTitle" title="Select target conference">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/><path d="M9 9v.01M9 12v.01M9 15v.01M9 18v.01"/></svg>
-                <span id="paperReviewVenueLabel" data-i18n="paper.reviewSelectVenue">Select venue</span>
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-              </button>
-              <div class="paper-report-model-dropdown" id="paperReviewVenueDropdown">
-                <!-- Populated by _populateReviewVenueDropdown() -->
+            <div class="paper-toolbar-primary">
+              <div class="paper-report-model-picker" id="paperReviewVenuePicker">
+                <button class="paper-report-model-btn" data-tofu-action="_toggleReviewVenueDropdown(event)" data-i18n-title="paper.reviewSelectVenueTitle" title="Select target conference">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/><path d="M9 9v.01M9 12v.01M9 15v.01M9 18v.01"/></svg>
+                  <span id="paperReviewVenueLabel" data-i18n="paper.reviewSelectVenue">Select venue</span>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="paper-report-model-dropdown" id="paperReviewVenueDropdown">
+                  <!-- Populated by _populateReviewVenueDropdown() -->
+                </div>
+              </div>
+              <div class="paper-report-model-picker" id="paperReviewModelPicker">
+                <button class="paper-report-model-btn" data-tofu-action="_togglePaperReviewModelDropdown(event)" data-i18n-title="paper.reportSelectModelTitle" title="Select model for review generation">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+                  <span id="paperReviewModelLabel" data-i18n="paper.reportSelectModel">Select model</span>
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div class="paper-report-model-dropdown" id="paperReviewModelDropdown">
+                  <!-- Populated by _populatePaperReportModelDropdown(reviewView) -->
+                </div>
               </div>
             </div>
-            <div class="paper-report-model-picker" id="paperReviewModelPicker">
-              <button class="paper-report-model-btn" data-tofu-action="_togglePaperReviewModelDropdown(event)" data-i18n-title="paper.reportSelectModelTitle" title="Select model for review generation">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
-                <span id="paperReviewModelLabel" data-i18n="paper.reportSelectModel">Select model</span>
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+            <div class="paper-toolbar-actions">
+              <button class="paper-report-btn paper-report-stop-btn" id="paperReviewStopBtn" data-tofu-action="_stopPaperReview()" data-i18n-title="paper.reportStop" title="Stop generation" style="display:none">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+                <span data-i18n="paper.reportStop">Stop</span>
               </button>
-              <div class="paper-report-model-dropdown" id="paperReviewModelDropdown">
-                <!-- Populated by _populatePaperReportModelDropdown(reviewView) -->
-              </div>
-            </div>
-            <button class="paper-report-btn paper-report-stop-btn" id="paperReviewStopBtn" data-tofu-action="_stopPaperReview()" data-i18n-title="paper.reportStop" title="Stop generation" style="display:none">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
-              <span data-i18n="paper.reportStop">Stop</span>
-            </button>
-            <button class="paper-report-btn" id="paperReviewRegenBtn" data-tofu-action="_regeneratePaperReview()" data-i18n-title="paper.reportRegenerate" title="Regenerate">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-              <span data-i18n="paper.reportRegenerate">Regenerate</span>
-            </button>
-            <!-- Review is generated + cached + exported in English (submission
-                 language). The EN/中 control is a READING toggle: '中' shows an
-                 on-demand translated view (canonical English is never touched),
-                 'EN' restores the original. Always available (both directions),
-                 independent of the app UI language. Managed by
-                 _syncReviewTranslateBtn; per-paper choice persisted. -->
-            <div class="paper-reader-settings" role="group" data-i18n-aria-label="paper.readerSettings" aria-label="Reading comfort">
-              <button type="button" class="paper-reader-set-btn paper-reader-set-dec" data-tofu-action="_readerFontStep(-1)" data-i18n-title="paper.readerFontSmaller" title="Smaller text" aria-label="Decrease text size">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <button class="paper-report-btn" id="paperReviewRegenBtn" data-tofu-action="_regeneratePaperReview()" data-i18n-title="paper.reportRegenerate" title="Regenerate">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                <span data-i18n="paper.reportRegenerate">Regenerate</span>
               </button>
-              <button type="button" class="paper-reader-set-btn paper-reader-set-inc" data-tofu-action="_readerFontStep(1)" data-i18n-title="paper.readerFontLarger" title="Larger text" aria-label="Increase text size">
-                <span style="font-size:10px;font-weight:700">A</span>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              </button>
-              <button type="button" class="paper-reader-set-btn paper-reader-set-width" data-tofu-action="_readerWidthCycle()" data-i18n-title="paper.readerWidth" title="Reading width" aria-label="Cycle reading width">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="7 8 3 12 7 16"/><polyline points="17 8 21 12 17 16"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
-                <span class="paper-reader-width-label" data-i18n="paper.readerWidthComfortable">Comfortable</span>
-              </button>
-            </div>
-            <div class="paper-report-lang-toggle" id="reviewLangToggle" data-i18n-title="paper.reviewTranslateTitle" title="Review reading language">
-              <button type="button" class="paper-report-lang-opt" data-lang="en" data-tofu-action="_setReportLang('en','review')">EN</button>
-              <button type="button" class="paper-report-lang-opt" data-lang="zh" data-tofu-action="_setReportLang('zh','review')">中</button>
-            </div>
-            <button class="paper-report-btn" data-tofu-action="_copyPaperReview()" data-i18n-title="paper.reportCopy" title="Copy">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-              <span id="paperReviewCopyLabel" data-i18n="paper.reportCopy">Copy</span>
-            </button>
-            <button class="paper-report-btn" id="paperReviewAutofillBtn" data-tofu-action="_autofillOpenReview()" data-i18n-title="paper.autofillTitle" title="Auto-fill on the open OpenReview tab (never submits)">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
-              <span data-i18n="paper.autofillBtn">Auto-fill OpenReview</span>
-            </button>
-            <div class="paper-report-export" id="paperReviewExportMenu">
-              <button class="paper-report-btn" data-tofu-action="_togglePaperReviewExportMenu(event)" data-i18n-title="paper.reportExport" title="Export">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                <span data-i18n="paper.reportExport">Export</span>
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
-              </button>
-              <div class="paper-report-export-dropdown" id="paperReviewExportDropdown">
-                <button class="paper-report-export-item" data-tofu-action="_exportPaperReview('md')" data-i18n="paper.reportExportMd">Markdown (.md)</button>
-                <button class="paper-report-export-item" data-tofu-action="_exportPaperReview('html')" data-i18n="paper.reportExportHtml">Standalone HTML</button>
-                <button class="paper-report-export-item" data-tofu-action="_exportPaperReview('pdf')" data-i18n="paper.reportExportPdf">Print / Save as PDF</button>
+              <div class="paper-toolbar-popover-wrap" id="paperReviewExportMenu">
+                <button type="button" class="paper-report-btn" aria-haspopup="true" aria-expanded="false" aria-controls="paperReviewMorePopover" data-tofu-action="_togglePaperToolbarPopover(event,'paperReviewMorePopover')" data-i18n-title="paper.toolbarMore" title="Display &amp; actions">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                  <span data-i18n="paper.toolbarMore">Display &amp; actions</span>
+                </button>
+                <div class="paper-toolbar-popover" id="paperReviewMorePopover" role="menu">
+                  <div class="paper-toolbar-popover-row">
+                    <span class="paper-toolbar-popover-label" data-i18n="paper.toolbarTextSize">Text &amp; width</span>
+                    <div class="paper-reader-settings" role="group" data-i18n-aria-label="paper.readerSettings" aria-label="Reading comfort">
+                      <button type="button" class="paper-reader-set-btn paper-reader-set-dec" data-tofu-action="_readerFontStep(-1)" data-i18n-title="paper.readerFontSmaller" data-i18n-aria-label="paper.readerFontSmaller" title="Smaller text" aria-label="Smaller text">
+                        <span class="paper-reader-font-glyph" aria-hidden="true">A−</span>
+                      </button>
+                      <button type="button" class="paper-reader-set-btn paper-reader-set-inc" data-tofu-action="_readerFontStep(1)" data-i18n-title="paper.readerFontLarger" data-i18n-aria-label="paper.readerFontLarger" title="Larger text" aria-label="Larger text">
+                        <span class="paper-reader-font-glyph" aria-hidden="true">A+</span>
+                      </button>
+                      <button type="button" class="paper-reader-set-btn paper-reader-set-width" data-tofu-action="_readerWidthCycle()" data-i18n-title="paper.readerWidth" data-i18n-aria-label="paper.readerWidth" title="Reading width" aria-label="Reading width">
+                        <span class="paper-reader-width-label" data-i18n="paper.readerWidthComfortable">Comfortable</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="paper-toolbar-popover-row">
+                    <span class="paper-toolbar-popover-label" data-i18n="paper.toolbarLanguage">Language</span>
+                    <div class="paper-report-lang-toggle" id="reviewLangToggle" data-i18n-title="paper.reviewTranslateTitle" title="Review reading language">
+                      <button type="button" class="paper-report-lang-opt" data-lang="en" data-tofu-action="_setReportLang('en','review')">EN</button>
+                      <button type="button" class="paper-report-lang-opt" data-lang="zh" data-tofu-action="_setReportLang('zh','review')">中</button>
+                    </div>
+                  </div>
+                  <div class="paper-toolbar-popover-divider"></div>
+                  <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_copyPaperReview()" data-i18n-title="paper.reportCopy" title="Copy">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                    <span id="paperReviewCopyLabel" data-i18n="paper.reportCopy">Copy</span>
+                  </button>
+                  <button type="button" class="paper-toolbar-popover-item" id="paperReviewAutofillBtn" data-tofu-action="_autofillOpenReview()" data-i18n-title="paper.autofillTitle" title="Auto-fill on the open OpenReview tab (never submits)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+                    <span data-i18n="paper.autofillBtn">Auto-fill OpenReview</span>
+                  </button>
+                  <div class="paper-toolbar-popover-divider"></div>
+                  <span class="paper-toolbar-popover-label" data-i18n="paper.reportExport">Export</span>
+                  <div id="paperReviewExportDropdown">
+                    <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_exportPaperReview('md')" data-i18n="paper.reportExportMd">Markdown (.md)</button>
+                    <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_exportPaperReview('html')" data-i18n="paper.reportExportHtml">Standalone HTML</button>
+                    <button type="button" class="paper-toolbar-popover-item" data-tofu-action="_exportPaperReview('pdf')" data-i18n="paper.reportExportPdf">Print / Save as PDF</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

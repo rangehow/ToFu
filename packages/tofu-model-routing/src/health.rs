@@ -39,7 +39,11 @@ pub fn classify_failure(status_code: Option<i64>, kind: &str) -> &'static str {
     let normalized = kind.to_lowercase();
     if matches!(
         normalized.as_str(),
-        "subscription_quota_exhausted" | "subscription_account_rejected"
+        "subscription_quota_exhausted"
+            | "subscription_account_rejected"
+            | "quota"
+            | "insufficient_quota"
+            | "quota_exhausted"
     ) {
         return "subscription_account";
     }
@@ -212,6 +216,61 @@ impl HealthTable {
                 reason: bounded_reason,
             },
         ));
+    }
+
+    /// Record an upstream-declared exact reset timestamp (e.g. a multi-day
+    /// monthly token-plan quota reset) without truncating it to `ttl_seconds`.
+    pub fn record_unavailable_until(
+        &mut self,
+        target: HealthTarget,
+        reason: &str,
+        unavailable_until: f64,
+        now: f64,
+    ) {
+        if !unavailable_until.is_finite() || unavailable_until <= now {
+            return;
+        }
+        self.prune(now);
+        let prev_failures = if let Some(pos) = self.entries.iter().position(|(t, _)| t == &target) {
+            let (_, prev) = self.entries.remove(pos);
+            let merged_until = prev.unavailable_until.max(unavailable_until);
+            let failures = (prev.failures + 1).min(16);
+            let reason_text = if reason.is_empty() {
+                "quota_exhausted"
+            } else {
+                reason
+            };
+            let bounded_reason: String = reason_text.chars().take(256).collect();
+            self.entries.push((
+                target,
+                HealthEntry {
+                    failures,
+                    unavailable_until: merged_until,
+                    expires_at: merged_until.max(now + self.ttl_seconds),
+                    reason: bounded_reason,
+                },
+            ));
+            self.prune(now);
+            return;
+        } else {
+            0
+        };
+        let reason_text = if reason.is_empty() {
+            "quota_exhausted"
+        } else {
+            reason
+        };
+        let bounded_reason: String = reason_text.chars().take(256).collect();
+        self.entries.push((
+            target,
+            HealthEntry {
+                failures: prev_failures + 1,
+                unavailable_until,
+                expires_at: unavailable_until.max(now + self.ttl_seconds),
+                reason: bounded_reason,
+            },
+        ));
+        self.prune(now);
     }
 
     pub fn record_success(

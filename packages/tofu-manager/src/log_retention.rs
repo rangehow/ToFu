@@ -11,11 +11,15 @@
 //! [`ensure_private_log_file`], [`append_bytes_locked`],
 //! [`copytruncate_if_oversize`]. Dependencies: stdlib, `libc`, [`crate::timing`].
 
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,11 +119,13 @@ pub fn stream_backup_count(name: &str) -> usize {
     stream_backup_count_from_raw(default, raw.as_deref())
 }
 
+#[cfg(unix)]
 fn path_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))
 }
 
+#[cfg(unix)]
 fn open_raw(path: &Path, flags: libc::c_int, mode: u32) -> io::Result<OwnedFd> {
     let c_path = path_cstring(path)?;
     loop {
@@ -141,6 +147,7 @@ fn open_raw(path: &Path, flags: libc::c_int, mode: u32) -> io::Result<OwnedFd> {
     }
 }
 
+#[cfg(unix)]
 fn fstat_raw(fd: RawFd) -> io::Result<libc::stat> {
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstat(fd, &mut info) };
@@ -151,6 +158,7 @@ fn fstat_raw(fd: RawFd) -> io::Result<libc::stat> {
     }
 }
 
+#[cfg(unix)]
 fn fchmod_raw(fd: RawFd, mode: u32) -> io::Result<()> {
     loop {
         let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
@@ -165,6 +173,7 @@ fn fchmod_raw(fd: RawFd, mode: u32) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn flock_best_effort(fd: RawFd, operation: libc::c_int) {
     loop {
         let rc = unsafe { libc::flock(fd, operation) };
@@ -177,14 +186,17 @@ fn flock_best_effort(fd: RawFd, operation: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 struct FlockGuard(RawFd);
 
+#[cfg(unix)]
 impl Drop for FlockGuard {
     fn drop(&mut self) {
         flock_best_effort(self.0, libc::LOCK_UN);
     }
 }
 
+#[cfg(unix)]
 fn lseek_raw(fd: RawFd, offset: u64) -> io::Result<()> {
     let target = i64::try_from(offset)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
@@ -196,6 +208,7 @@ fn lseek_raw(fd: RawFd, offset: u64) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn read_chunk(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
@@ -210,6 +223,7 @@ fn read_chunk(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
+#[cfg(unix)]
 fn write_all_raw(fd: RawFd, mut payload: &[u8], zero_message: &str) -> io::Result<()> {
     while !payload.is_empty() {
         let n = unsafe { libc::write(fd, payload.as_ptr() as *const libc::c_void, payload.len()) };
@@ -228,6 +242,7 @@ fn write_all_raw(fd: RawFd, mut payload: &[u8], zero_message: &str) -> io::Resul
     Ok(())
 }
 
+#[cfg(unix)]
 fn ftruncate_raw(fd: RawFd, size: u64) -> io::Result<()> {
     let target = i64::try_from(size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "size overflow"))?;
@@ -244,6 +259,7 @@ fn ftruncate_raw(fd: RawFd, size: u64) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn fsync_raw(fd: RawFd) -> io::Result<()> {
     loop {
         let rc = unsafe { libc::fsync(fd) };
@@ -261,7 +277,9 @@ fn fsync_raw(fd: RawFd) -> io::Result<()> {
 /// Exact port of `lib.logging_pkg.log_retention.ensure_private_log_directory`.
 pub fn ensure_private_log_directory(path: &Path) -> io::Result<bool> {
     let mut builder = DirBuilder::new();
-    builder.recursive(true).mode(LOG_DIRECTORY_MODE);
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(LOG_DIRECTORY_MODE);
     builder.create(path)?;
 
     let info = fs::symlink_metadata(path)?;
@@ -271,88 +289,148 @@ pub fn ensure_private_log_directory(path: &Path) -> io::Result<bool> {
             path.display()
         )));
     }
-    if (info.mode() & 0o7777) == LOG_DIRECTORY_MODE {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        if (info.mode() & 0o7777) == LOG_DIRECTORY_MODE {
+            return Ok(false);
+        }
+        let fd = open_raw(
+            path,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )?;
+        let opened = fstat_raw(fd.as_raw_fd())?;
+        if (opened.st_dev, opened.st_ino) != (info.dev(), info.ino()) {
+            return Err(io::Error::other(format!(
+                "log root changed while securing it: {}",
+                path.display()
+            )));
+        }
+        fchmod_raw(fd.as_raw_fd(), LOG_DIRECTORY_MODE)?;
+        Ok(true)
     }
-    let fd = open_raw(
-        path,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        0,
-    )?;
-    let opened = fstat_raw(fd.as_raw_fd())?;
-    if (opened.st_dev, opened.st_ino) != (info.dev(), info.ino()) {
-        return Err(io::Error::other(format!(
-            "log root changed while securing it: {}",
-            path.display()
-        )));
+    #[cfg(not(unix))]
+    {
+        Ok(false)
     }
-    fchmod_raw(fd.as_raw_fd(), LOG_DIRECTORY_MODE)?;
-    Ok(true)
 }
 
 /// Exact port of `lib.logging_pkg.log_retention.ensure_private_log_file`.
 pub fn ensure_private_log_file(path: &Path, create: bool) -> io::Result<bool> {
-    let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    if create {
-        flags |= libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
-    } else {
-        flags |= libc::O_RDONLY;
+    #[cfg(unix)]
+    {
+        let mut flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if create {
+            flags |= libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
+        } else {
+            flags |= libc::O_RDONLY;
+        }
+        let fd = open_raw(path, flags, LOG_FILE_MODE)?;
+        let opened = fstat_raw(fd.as_raw_fd())?;
+        if (opened.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(io::Error::other(format!(
+                "log target is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let changed = (opened.st_mode & 0o7777) != LOG_FILE_MODE;
+        if changed {
+            fchmod_raw(fd.as_raw_fd(), LOG_FILE_MODE)?;
+        }
+        Ok(changed)
     }
-    let fd = open_raw(path, flags, LOG_FILE_MODE)?;
-    let opened = fstat_raw(fd.as_raw_fd())?;
-    if (opened.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(io::Error::other(format!(
-            "log target is not a regular file: {}",
-            path.display()
-        )));
+    #[cfg(not(unix))]
+    {
+        if let Ok(info) = fs::symlink_metadata(path) {
+            if info.file_type().is_symlink() || !info.file_type().is_file() {
+                return Err(io::Error::other(format!(
+                    "log target is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            return Ok(false);
+        }
+        if create {
+            let _ = OpenOptions::new().create(true).append(true).open(path)?;
+            Ok(true)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("log target missing: {}", path.display()),
+            ))
+        }
     }
-    let changed = (opened.st_mode & 0o7777) != LOG_FILE_MODE;
-    if changed {
-        fchmod_raw(fd.as_raw_fd(), LOG_FILE_MODE)?;
-    }
-    Ok(changed)
 }
 
 /// Exact port of `lib.logging_pkg.log_retention.append_bytes_locked`.
-pub fn append_bytes_locked(path: &Path, payload: &[u8], mode: u32) -> io::Result<()> {
-    let flags =
-        libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let fd = open_raw(path, flags, mode)?;
-    let opened = fstat_raw(fd.as_raw_fd())?;
-    if (opened.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(io::Error::other(format!(
-            "diagnostic target is not a regular file: {}",
-            path.display()
-        )));
+pub fn append_bytes_locked(path: &Path, payload: &[u8], _mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let flags =
+            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let fd = open_raw(path, flags, _mode)?;
+        let opened = fstat_raw(fd.as_raw_fd())?;
+        if (opened.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(io::Error::other(format!(
+                "diagnostic target is not a regular file: {}",
+                path.display()
+            )));
+        }
+        fchmod_raw(fd.as_raw_fd(), _mode)?;
+        flock_best_effort(fd.as_raw_fd(), libc::LOCK_EX);
+        let _unlock = FlockGuard(fd.as_raw_fd());
+        write_all_raw(
+            fd.as_raw_fd(),
+            payload,
+            "zero-length append to diagnostic log",
+        )
     }
-    fchmod_raw(fd.as_raw_fd(), mode)?;
-    flock_best_effort(fd.as_raw_fd(), libc::LOCK_EX);
-    let _unlock = FlockGuard(fd.as_raw_fd());
-    write_all_raw(
-        fd.as_raw_fd(),
-        payload,
-        "zero-length append to diagnostic log",
-    )
+    #[cfg(windows)]
+    {
+        if let Ok(info) = fs::symlink_metadata(path) {
+            if info.file_type().is_symlink() || !info.file_type().is_file() {
+                return Err(io::Error::other(format!(
+                    "diagnostic target is not a regular file: {}",
+                    path.display()
+                )));
+            }
+        }
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let _ = crate::win32::lock_file_advisory_tail(&file, true, false);
+        let res = file.write_all(payload);
+        let _ = crate::win32::unlock_file_advisory_tail(&file);
+        res
+    }
 }
 
 /// Exact port of `lib.logging_pkg.log_retention.current_day_start`.
 pub fn current_day_start(now: f64) -> i64 {
-    let seconds = now.floor() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&seconds, &mut tm);
-    }
-    tm.tm_hour = 0;
-    tm.tm_min = 0;
-    tm.tm_sec = 0;
-    tm.tm_isdst = -1;
-    unsafe { libc::mktime(&mut tm) as i64 }
+    let seconds = now.floor() as i64;
+    let Some(civil) = crate::timing::local_civil(seconds) else {
+        return 0;
+    };
+    crate::timing::local_epoch_seconds(civil.year, civil.month, civil.day, 0, 0, 0).unwrap_or(0)
 }
 
 fn numbered_backup_path(path: &Path, index: usize) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{index}"));
     PathBuf::from(name)
+}
+
+fn metadata_mtime_secs(info: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        info.mtime()
+    }
+    #[cfg(not(unix))]
+    {
+        info.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
 }
 
 /// Exact port of `lib.logging_pkg.log_retention.numbered_backup_slots`:
@@ -365,7 +443,10 @@ pub fn numbered_backup_slots(path: &Path, backups: usize, now: f64) -> usize {
         let Ok(info) = fs::symlink_metadata(&candidate) else {
             return slots;
         };
-        if info.file_type().is_symlink() || !info.file_type().is_file() || info.mtime() < floor {
+        if info.file_type().is_symlink()
+            || !info.file_type().is_file()
+            || metadata_mtime_secs(&info) < floor
+        {
             return slots;
         }
         slots += 1;
@@ -396,6 +477,7 @@ fn shift_numbered_backups(path: &Path, backups: usize, now: f64) {
 }
 
 /// Exact port of `lib.logging_pkg.log_retention._bounded_complete_tail_range`.
+#[cfg(unix)]
 fn bounded_complete_tail_range(
     source_fd: RawFd,
     file_size: u64,
@@ -472,12 +554,11 @@ fn create_temp_rotation_file(directory: &Path, name: &str) -> io::Result<(fs::Fi
     loop {
         let seq = ROTATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = directory.join(format!(".{name}.rotate-{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(LOG_FILE_MODE)
-            .open(&candidate)
-        {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(LOG_FILE_MODE);
+        match options.open(&candidate) {
             Ok(file) => return Ok((file, candidate)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -489,6 +570,7 @@ fn create_temp_rotation_file(directory: &Path, name: &str) -> io::Result<(fs::Fi
 ///
 /// Returns `Ok(true)` when the file was rotated, `Ok(false)` when no rotation
 /// was needed or a concurrent owner replaced the file.
+#[cfg(unix)]
 pub fn copytruncate_if_oversize(
     path: &Path,
     max_bytes: u64,
@@ -579,6 +661,77 @@ pub fn copytruncate_if_oversize(
     }
 }
 
+#[cfg(not(unix))]
+pub fn copytruncate_if_oversize(
+    path: &Path,
+    max_bytes: u64,
+    backup_count: usize,
+    now: f64,
+) -> io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some(info) = direct_regular_file(path) else {
+        return Ok(false);
+    };
+    let ceiling = max_bytes.max(1);
+    let backups = backup_count.max(1);
+    if info.len() <= ceiling {
+        return Ok(false);
+    }
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "log".to_owned());
+
+    let mut source = OpenOptions::new().read(true).write(true).open(path)?;
+    #[cfg(windows)]
+    let _ = crate::win32::lock_file_advisory_tail(&source, true, false);
+    let res = (|| -> io::Result<bool> {
+        let size = source.metadata()?.len();
+        if size <= ceiling {
+            return Ok(false);
+        }
+        let start = size.saturating_sub(ceiling);
+        source.seek(SeekFrom::Start(start))?;
+        shift_numbered_backups(path, backups, now);
+        let (mut temp_file, temp_path) = create_temp_rotation_file(directory, &file_name)?;
+        let copy_res = (|| -> io::Result<()> {
+            let mut remaining = size.saturating_sub(start);
+            let mut buffer = vec![0u8; (remaining as usize).min(COPY_CHUNK_BYTES)];
+            while remaining > 0 {
+                let want = (remaining as usize).min(buffer.len());
+                let read_len = source.read(&mut buffer[..want])?;
+                if read_len == 0 {
+                    break;
+                }
+                temp_file.write_all(&buffer[..read_len])?;
+                remaining -= read_len as u64;
+            }
+            temp_file.sync_all()?;
+            drop(temp_file);
+            Ok(())
+        })();
+        if let Err(err) = copy_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        let backup = numbered_backup_path(path, 1);
+        if let Err(err) = fs::rename(&temp_path, &backup) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        source.set_len(0)?;
+        source.sync_all()?;
+        Ok(true)
+    })();
+    #[cfg(windows)]
+    let _ = crate::win32::unlock_file_advisory_tail(&source);
+    res
+}
+
 /// Exact port of `LifecycleManager._maintain_process_logs` on the manager's two streams.
 ///
 /// Returns nonfatal warning messages for any stream whose maintenance failed.
@@ -616,6 +769,6 @@ pub fn maintain_manager_logs(logs_dir: &Path) -> Vec<String> {
     failures
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "log_retention_tests.rs"]
 mod tests;

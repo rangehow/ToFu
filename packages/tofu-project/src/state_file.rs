@@ -34,7 +34,6 @@
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -144,7 +143,15 @@ fn corrupt_path(path: &Path) -> PathBuf {
 }
 
 fn sync_directory(directory: &Path) -> io::Result<()> {
-    fs::File::open(directory)?.sync_all()
+    #[cfg(unix)]
+    {
+        fs::File::open(directory)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Ok(())
+    }
 }
 
 /// Replace `path` with `bytes` so that a crash leaves either the previous
@@ -153,11 +160,10 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = parent_of(path);
     fs::create_dir_all(parent)?;
     let temporary = temporary_path(path);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    crate::fs_compat::set_open_mode(&mut opts, 0o600);
+    let mut file = opts.open(&temporary)?;
     let flushed = file
         .write_all(bytes)
         .and_then(|()| file.flush())
@@ -352,11 +358,10 @@ pub fn record(record: &Value) {
     let mut line = record.to_string();
     line.push('\n');
     let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        crate::fs_compat::set_open_mode(&mut opts, 0o600);
+        let mut file = opts.open(&path)?;
         file.write_all(line.as_bytes())?;
         file.sync_all()
     };

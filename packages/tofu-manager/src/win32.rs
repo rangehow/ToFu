@@ -1,0 +1,714 @@
+//! Windows Win32 kernel32 bindings and cross-platform path/process helpers.
+//!
+//! Kept self-contained behind `#[cfg(windows)]` so `tofu-manager` and
+//! `tofu-cli` share one audited Win32 authority for Job Objects
+//! (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), `CREATE_NO_WINDOW`, process
+//! liveness/identity, `LockFileEx`/`UnlockFileEx`, volume/memory queries,
+//! console Ctrl handling, and local/UTC civil time without MSVCRT ABI drift.
+
+use std::path::{Path, PathBuf};
+
+/// Strip the Windows verbatim drive prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) produced by
+/// `std::fs::canonicalize`, leaving all other paths untouched.
+pub fn normalize_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        normalize_windows_verbatim(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Pure helper usable in cross-platform tests on any host OS.
+pub fn normalize_windows_verbatim(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// `std::fs::canonicalize` with Windows `\\?\` verbatim drive normalization.
+pub fn canonical_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalize_path(resolved)
+}
+
+/// Append the platform executable suffix (`.exe` on Windows, empty on Unix)
+/// unless `name` already carries it.
+pub fn exe_name(name: &str) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if suffix.is_empty()
+        || name
+            .get(name.len().saturating_sub(suffix.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    {
+        name.to_owned()
+    } else {
+        format!("{name}{suffix}")
+    }
+}
+
+/// Configure a background/managed child command so Windows never flashes a
+/// console window (`CREATE_NO_WINDOW`). No-op on Unix.
+pub fn configure_background_command(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
+/// Win32 `CREATE_NO_WINDOW` process creation flag.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::process::Child;
+    use std::ptr::{null, null_mut};
+
+    pub type Handle = *mut c_void;
+    pub type Bool = i32;
+
+    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const PROCESS_SET_QUOTA: u32 = 0x0100;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const STILL_ACTIVE: u32 = 259;
+    pub const ERROR_ACCESS_DENIED: i32 = 5;
+    pub const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    pub const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    pub const UNIX_EPOCH_FILETIME_100NS: u64 = 116_444_736_000_000_000;
+    pub const ADVISORY_TAIL_LOCK_OFFSET: u32 = 0x7FFF_FFFF;
+
+    pub const CTRL_C_EVENT: u32 = 0;
+    pub const CTRL_BREAK_EVENT: u32 = 1;
+    pub const CTRL_CLOSE_EVENT: u32 = 2;
+    pub const CTRL_LOGOFF_EVENT: u32 = 5;
+    pub const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct FileTime {
+        pub low: u32,
+        pub high: u32,
+    }
+
+    impl FileTime {
+        pub fn as_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+
+        pub fn from_u64(value: u64) -> Self {
+            Self {
+                low: value as u32,
+                high: (value >> 32) as u32,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct SystemTime {
+        pub year: u16,
+        pub month: u16,
+        pub day_of_week: u16,
+        pub day: u16,
+        pub hour: u16,
+        pub minute: u16,
+        pub second: u16,
+        pub milliseconds: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: Handle,
+    }
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *const c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: i32,
+            info: *const c_void,
+            info_length: u32,
+        ) -> Bool;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> Bool;
+        fn OpenProcess(desired_access: u32, inherit_handle: Bool, process_id: u32) -> Handle;
+        fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> Bool;
+        fn GetProcessTimes(
+            process: Handle,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> Bool;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> Bool;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> Bool;
+        fn CloseHandle(handle: Handle) -> Bool;
+        fn LockFileEx(
+            file: Handle,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> Bool;
+        fn UnlockFileEx(
+            file: Handle,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> Bool;
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> Bool;
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> Bool;
+        fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *mut SystemTime) -> Bool;
+        fn SystemTimeToFileTime(system_time: *const SystemTime, file_time: *mut FileTime) -> Bool;
+        fn SystemTimeToTzSpecificLocalTime(
+            tz_info: *const c_void,
+            universal_time: *const SystemTime,
+            local_time: *mut SystemTime,
+        ) -> Bool;
+        fn TzSpecificLocalTimeToSystemTime(
+            tz_info: *const c_void,
+            local_time: *const SystemTime,
+            universal_time: *mut SystemTime,
+        ) -> Bool;
+        fn SetConsoleCtrlHandler(
+            handler: Option<extern "system" fn(u32) -> Bool>,
+            add: Bool,
+        ) -> Bool;
+    }
+
+    /// An owned Win32 Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Closing or dropping this handle
+    /// guarantees Windows terminates every assigned child and descendant,
+    /// eliminating orphan process trees even if the parent crashes.
+    #[derive(Debug)]
+    pub struct ProcessJob {
+        handle: Handle,
+    }
+
+    // SAFETY: Win32 job object handles are thread-safe kernel handles.
+    unsafe impl Send for ProcessJob {}
+    unsafe impl Sync for ProcessJob {}
+
+    impl ProcessJob {
+        pub fn new() -> io::Result<Self> {
+            // SAFETY: null security attributes and anonymous name create an unshared job.
+            let handle = unsafe { CreateJobObjectW(null(), null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(err);
+            }
+            Ok(Self { handle })
+        }
+
+        pub fn assign_child(&self, child: &Child) -> io::Result<()> {
+            let proc_handle = child.as_raw_handle() as Handle;
+            if proc_handle.is_null() {
+                return Err(io::Error::other("child process handle is null"));
+            }
+            // SAFETY: both handles are valid kernel handles.
+            if unsafe { AssignProcessToJobObject(self.handle, proc_handle) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub fn assign_pid(&self, pid: u32) -> io::Result<()> {
+            // SAFETY: opens process with quota + terminate rights for job assignment.
+            let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if proc_handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let ok = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+            let err = io::Error::last_os_error();
+            unsafe {
+                CloseHandle(proc_handle);
+            }
+            if ok == 0 {
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        pub fn terminate(&self, exit_code: u32) {
+            // SAFETY: `self.handle` is a valid owned job handle.
+            unsafe {
+                TerminateJobObject(self.handle, exit_code);
+            }
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` is owned exclusively by this struct.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = null_mut();
+            }
+        }
+    }
+
+    /// Process-wide Win32 Job Object for managed children owned by this process.
+    pub fn process_job() -> Option<&'static ProcessJob> {
+        static JOB: std::sync::OnceLock<Option<ProcessJob>> = std::sync::OnceLock::new();
+        JOB.get_or_init(|| ProcessJob::new().ok()).as_ref()
+    }
+
+    /// Best-effort assignment of a spawned child into the process-wide Job Object.
+    pub fn assign_to_process_job(child: &Child) {
+        if let Some(job) = process_job() {
+            let _ = job.assign_child(child);
+        }
+    }
+
+    pub fn pid_is_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: queries process exit code via limited-information handle.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+
+    pub fn process_start_ticks(pid: u32) -> Option<i64> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+        i64::try_from(creation.as_u64()).ok().filter(|v| *v > 0)
+    }
+
+    pub fn process_start_epoch(pid: u32) -> Option<f64> {
+        let ticks = process_start_ticks(pid)? as u64;
+        let since_unix = ticks.checked_sub(UNIX_EPOCH_FILETIME_100NS)?;
+        Some(since_unix as f64 / 10_000_000.0)
+    }
+
+    pub fn process_image_path(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut buffer = vec![0u16; 4096];
+        let mut len = buffer.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..len as usize]))
+    }
+
+    pub fn terminate_pid(pid: u32, exit_code: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let ok = unsafe { TerminateProcess(handle, exit_code) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        ok != 0
+    }
+
+    pub fn lock_file_at(
+        file: &File,
+        offset: u32,
+        exclusive: bool,
+        nonblocking: bool,
+    ) -> io::Result<()> {
+        let mut flags = 0u32;
+        if exclusive {
+            flags |= LOCKFILE_EXCLUSIVE_LOCK;
+        }
+        if nonblocking {
+            flags |= LOCKFILE_FAIL_IMMEDIATELY;
+        }
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset,
+            offset_high: 0,
+            event: null_mut(),
+        };
+        // SAFETY: `file` is a valid open Windows file handle; `overlapped` lives across the call.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as Handle,
+                flags,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn unlock_file_at(file: &File, offset: u32) -> io::Result<()> {
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset,
+            offset_high: 0,
+            event: null_mut(),
+        };
+        // SAFETY: `file` is a valid open Windows file handle; `overlapped` lives across the call.
+        let ok = unsafe { UnlockFileEx(file.as_raw_handle() as Handle, 0, 1, 0, &mut overlapped) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn lock_file(file: &File, exclusive: bool, nonblocking: bool) -> io::Result<()> {
+        lock_file_at(file, 0, exclusive, nonblocking)
+    }
+
+    pub fn unlock_file(file: &File) -> io::Result<()> {
+        unlock_file_at(file, 0)
+    }
+
+    pub fn lock_file_advisory_tail(
+        file: &File,
+        exclusive: bool,
+        nonblocking: bool,
+    ) -> io::Result<()> {
+        lock_file_at(file, ADVISORY_TAIL_LOCK_OFFSET, exclusive, nonblocking)
+    }
+
+    pub fn unlock_file_advisory_tail(file: &File) -> io::Result<()> {
+        unlock_file_at(file, ADVISORY_TAIL_LOCK_OFFSET)
+    }
+
+    pub fn disk_capacity_bytes(path: &Path) -> (Option<u64>, Option<u64>) {
+        let mut current = path.to_path_buf();
+        loop {
+            let wide: Vec<u16> = current
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut free_avail = 0u64;
+            let mut total = 0u64;
+            let mut total_free = 0u64;
+            // SAFETY: NUL-terminated UTF-16 path and valid output pointers.
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+            };
+            if ok != 0 {
+                return (Some(total), Some(free_avail));
+            }
+            if !current.pop() {
+                return (None, None);
+            }
+        }
+    }
+
+    pub fn host_memory_bytes() -> (Option<u64>, Option<u64>) {
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        // SAFETY: `status` is initialized with its exact byte size.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return (None, None);
+        }
+        (
+            Some(status.total_phys),
+            Some(status.avail_phys.min(status.total_phys)),
+        )
+    }
+
+    pub fn utc_system_time(epoch_seconds: i64) -> Option<SystemTime> {
+        let ticks = if epoch_seconds >= 0 {
+            UNIX_EPOCH_FILETIME_100NS
+                .checked_add((epoch_seconds as u64).checked_mul(10_000_000)?)?
+        } else {
+            UNIX_EPOCH_FILETIME_100NS
+                .checked_sub(epoch_seconds.unsigned_abs().checked_mul(10_000_000)?)?
+        };
+        let ft = FileTime::from_u64(ticks);
+        let mut st = SystemTime::default();
+        if unsafe { FileTimeToSystemTime(&ft, &mut st) } == 0 {
+            return None;
+        }
+        Some(st)
+    }
+
+    /// Return `(local_system_time, utc_offset_seconds)` for a Unix timestamp.
+    pub fn local_system_time(epoch_seconds: i64) -> Option<(SystemTime, i64)> {
+        let utc_st = utc_system_time(epoch_seconds)?;
+        let mut local_st = SystemTime::default();
+        if unsafe { SystemTimeToTzSpecificLocalTime(null(), &utc_st, &mut local_st) } == 0 {
+            return None;
+        }
+        let mut utc_ft = FileTime::default();
+        let mut local_ft = FileTime::default();
+        let offset = if unsafe { SystemTimeToFileTime(&utc_st, &mut utc_ft) } != 0
+            && unsafe { SystemTimeToFileTime(&local_st, &mut local_ft) } != 0
+        {
+            (local_ft.as_u64() as i128 - utc_ft.as_u64() as i128) / 10_000_000
+        } else {
+            0
+        };
+        Some((local_st, offset as i64))
+    }
+
+    /// Convert a local civil timestamp to Unix epoch seconds (Windows counterpart of `mktime`).
+    pub fn local_to_epoch_seconds(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> Option<i64> {
+        let local_st = SystemTime {
+            year: u16::try_from(year).ok()?,
+            month: u16::try_from(month).ok()?,
+            day_of_week: 0,
+            day: u16::try_from(day).ok()?,
+            hour: u16::try_from(hour).ok()?,
+            minute: u16::try_from(minute).ok()?,
+            second: u16::try_from(second).ok()?,
+            milliseconds: 0,
+        };
+        let mut utc_st = SystemTime::default();
+        if unsafe { TzSpecificLocalTimeToSystemTime(null(), &local_st, &mut utc_st) } == 0 {
+            return None;
+        }
+        let mut utc_ft = FileTime::default();
+        if unsafe { SystemTimeToFileTime(&utc_st, &mut utc_ft) } == 0 {
+            return None;
+        }
+        Some(((utc_ft.as_u64() as i128 - UNIX_EPOCH_FILETIME_100NS as i128) / 10_000_000) as i64)
+    }
+
+    pub fn install_ctrl_handler(handler: extern "system" fn(u32) -> Bool) -> bool {
+        // SAFETY: installs a valid `extern "system"` console control handler.
+        unsafe { SetConsoleCtrlHandler(Some(handler), 1) != 0 }
+    }
+
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut c_void,
+            buffer: *mut u8,
+            buffer_len: u32,
+            flags: u32,
+        ) -> i32;
+    }
+
+    pub fn fill_random_bytes(buf: &mut [u8]) -> io::Result<()> {
+        let len = u32::try_from(buf.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "random buffer too large"))?;
+        // SAFETY: `buf` is valid writable memory of `len` bytes; null algorithm
+        // with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` uses the OS CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+                status as u32
+            )))
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_windows_verbatim_drive_and_unc_paths() {
+        assert_eq!(
+            normalize_windows_verbatim(PathBuf::from(r"\\?\C:\Users\Alice\Tofu")),
+            PathBuf::from(r"C:\Users\Alice\Tofu")
+        );
+        assert_eq!(
+            normalize_windows_verbatim(PathBuf::from(r"\\?\UNC\fileserver\share\Tofu")),
+            PathBuf::from(r"\\fileserver\share\Tofu")
+        );
+        assert_eq!(
+            normalize_windows_verbatim(PathBuf::from("/srv/tofu")),
+            PathBuf::from("/srv/tofu")
+        );
+    }
+
+    #[test]
+    fn exe_name_avoids_duplicate_suffix() {
+        if cfg!(windows) {
+            assert_eq!(exe_name("tofu-server"), "tofu-server.exe");
+            assert_eq!(exe_name("tofu-server.exe"), "tofu-server.exe");
+            assert_eq!(exe_name("TOFU.EXE"), "TOFU.EXE");
+        } else {
+            assert_eq!(exe_name("tofu-server"), "tofu-server");
+        }
+    }
+}

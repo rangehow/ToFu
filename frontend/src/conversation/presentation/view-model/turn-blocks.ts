@@ -37,6 +37,7 @@ import { isDuplicatedInboxDeliveryNote } from '../context-note-grouping';
 import { toolEffectNotice } from '../tool-effect-presentation';
 
 import { selectTerminalPresentationSegments } from './terminal-segment-presentation';
+import { stripAssistantControlTokens } from '../lead-signal-classification';
 import {
   coalesceAdjacentThinkingBlocks,
   coalesceAdjacentSystemNoteBlocks,
@@ -143,6 +144,24 @@ export function selectTurnBlocks(
       turn, segment, index, claims, diagnostics, translationMode,
       translationActivity, richRoundsBySegment,
     );
+
+    if (block.kind === 'text' && turn.actor === 'assistant') {
+      const strippedDisplay = stripAssistantControlTokens(block.displayMarkdown);
+      if (strippedDisplay.isSilent || !strippedDisplay.cleaned.trim()) return [];
+      const strippedRaw = stripAssistantControlTokens(block.markdown);
+      const nextBlock = (strippedDisplay.cleaned !== block.displayMarkdown
+          || strippedRaw.cleaned !== block.markdown)
+        ? {
+          ...block,
+          markdown: strippedRaw.cleaned,
+          displayMarkdown: strippedDisplay.cleaned,
+        }
+        : block;
+      if (nextBlock.deliverable && !settled) {
+        return [{ ...nextBlock, deliverable: false }];
+      }
+      return [nextBlock];
+    }
 
     /* Empty stream placeholders have no visual authority. Live progress is a
      * dedicated block, so retaining blank prose/thinking here only creates an

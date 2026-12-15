@@ -1,14 +1,21 @@
-/** Editor shell and thumbnail projection. Controls come from the shared UI factories. */
+/** Editor shell and thumbnail projection. Controls come from the shared UI factories
+ * and mount inside the unified native `<dialog>` slide-editor shell. */
 import { createButton } from '../../ui';
+import { createSlideEditorDialog } from '../../ui/slide-editor-shell';
 import type { SlidesApi, Translate } from './contracts';
 
-export function createEditorView(doc: Document, t: Translate) {
+export function createEditorView(doc: Document, t: Translate, onRequestClose: () => void = () => {}) {
   const node = (tag: string, className: string, text = '') => {
     const result = doc.createElement(tag); result.className = className; result.textContent = text; return result;
   };
-  const overlay = node('div', 'sled-overlay');
-  const shell = node('div', 'sled-shell'); shell.setAttribute('role', 'dialog'); shell.setAttribute('aria-modal', 'true');
-  shell.setAttribute('aria-label', t('sled.title'));
+  const dialogHandle = createSlideEditorDialog({
+    doc,
+    className: 'sled-overlay',
+    ariaLabel: t('sled.title'),
+    onRequestClose,
+  });
+  const overlay = dialogHandle.dialog;
+  const shell = node('div', 'sled-shell');
   const head = node('div', 'sled-head');
   const title = node('span', 'sled-title', t('sled.title'));
   const indicator = node('span', 'sled-page-indicator');
@@ -24,7 +31,19 @@ export function createEditorView(doc: Document, t: Translate) {
   const frame = doc.createElement('iframe'); frame.className = 'sled-canvas-frame'; frame.title = t('sled.title');
   const side = node('div', 'sled-side'); canvas.append(frame); body.append(rail, canvas, side);
   shell.append(head, body); overlay.append(shell);
-  return { overlay, shell, rail, frame, side, indicator, raw, studioExport, close };
+  return {
+    overlay,
+    openDialog: dialogHandle.open,
+    closeDialog: dialogHandle.close,
+    shell,
+    rail,
+    frame,
+    side,
+    indicator,
+    raw,
+    studioExport,
+    close,
+  };
 }
 export type EditorView = ReturnType<typeof createEditorView>;
 

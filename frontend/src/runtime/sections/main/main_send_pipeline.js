@@ -1088,9 +1088,9 @@ function renderPendingQueueUI(convId) {
   }
   container.classList.remove('queue-removing');
   /* Cancel on the sentinel row = DISARM (not just queue-remove). */
-  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autopilot will take over';
-  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autopilot';
-  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autopilot armed';
+  const apLabel = (typeof t === 'function') ? t('autopilot.pendingTakeover') : 'Autonomous continuation queued';
+  const apCancelTitle = (typeof t === 'function') ? t('autopilot.cancelTakeover') : 'Cancel autonomous continuation';
+  const headerLabel = (typeof t === 'function') ? t('autopilot.armedShort') : 'Autonomous mode armed';
   const rows = sentinels.map(() => `<div class="pending-queue-item pending-queue-autopilot">
     <span class="queue-item-number queue-item-autopilot-icon">${_QUEUE_ICON_AUTOPILOT}</span>
     <span class="queue-item-text">${escapeHtml(apLabel)}</span>

@@ -2743,12 +2743,15 @@ async fn wave5_oauth_accounts_subscriptions_and_local_codex_projection() {
     );
     let oauth_dir = data_dir.join("config").join("oauth");
     std::fs::create_dir_all(&oauth_dir).unwrap();
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(oauth_dir.join("codex.json"))
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(oauth_dir.join("codex.json"))
         .unwrap()
         .write_all(&
         serde_json::to_vec(&json!({

@@ -10,6 +10,7 @@
 use crate::envpolicy::Env;
 use crate::fingerprint::{BinaryFingerprints, BINARY_FINGERPRINTS_FILE};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -22,13 +23,23 @@ pub(crate) fn build_root(project: &Path) -> PathBuf {
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     path.metadata()
-        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .map(|meta| {
+            #[cfg(unix)]
+            {
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                meta.is_file()
+            }
+        })
         .unwrap_or(false)
 }
 
 /// Resolve the serving binary from an explicit override, checkout outputs,
 /// `source_root` outputs, a sibling next to the current executable, or `PATH`.
 pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf> {
+    let bin = crate::win32::exe_name("tofu-server");
     if let Some(raw) = env
         .get(EXPLICIT_ENV)
         .map(|value| value.trim())
@@ -41,21 +52,21 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         // The published release is the serving authority. Checkout outputs are
         // development artifacts that any concurrent build may overwrite, so
         // they are only a fallback when no release has been published.
-        project.join("data/releases/current/tofu-server"),
-        project.join("current/bin/tofu-server"),
-        project.join("bin/tofu-server"),
-        build_root(project).join("current/tofu-server"),
-        project.join("target/release/tofu-server"),
-        project.join("target/debug/tofu-server"),
+        project.join("data/releases/current").join(&bin),
+        project.join("current/bin").join(&bin),
+        project.join("bin").join(&bin),
+        build_root(project).join("current").join(&bin),
+        project.join("target/release").join(&bin),
+        project.join("target/debug").join(&bin),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("tofu-server"));
+            candidates.push(dir.join(&bin));
         }
     }
     candidates.extend([
-        source_root.join("target/release/tofu-server"),
-        source_root.join("target/debug/tofu-server"),
+        source_root.join("target/release").join(&bin),
+        source_root.join("target/debug").join(&bin),
     ]);
     for candidate in candidates {
         if is_executable_file(&candidate) {
@@ -68,7 +79,7 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     for entry in std::env::split_paths(&path_var) {
-        let candidate = entry.join("tofu-server");
+        let candidate = entry.join(&bin);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
@@ -117,21 +128,19 @@ pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Res
     candidate.verify()?;
     let mut fingerprints =
         BinaryFingerprints::load(project.join("data").join(BINARY_FINGERPRINTS_FILE));
-    if fingerprints
-        .sha256(&PathBuf::from(format!("/proc/{pid}/exe")))
-        .ok()
-        .as_ref()
-        != Some(&candidate.sha256)
-    {
+    let running_exe = crate::procfs::executable_path(pid)
+        .ok_or_else(|| format!("Ready server PID {pid} executable path could not be queried"))?;
+    if fingerprints.sha256(&running_exe).ok().as_ref() != Some(&candidate.sha256) {
         return Err(format!(
             "Ready server PID {pid} is not running the prepared executable"
         ));
     }
+    let bin = crate::win32::exe_name("tofu-server");
     let current = build_root(project).join("current");
     fs::create_dir_all(&current).map_err(|error| error.to_string())?;
     let staged = current.join(format!("tofu-server.{}.new", std::process::id()));
     fs::copy(&candidate.binary, &staged).map_err(|error| error.to_string())?;
-    let result = fs::rename(&staged, current.join("tofu-server"));
+    let result = fs::rename(&staged, current.join(&bin));
     if result.is_err() {
         let _ = fs::remove_file(&staged);
     }
@@ -143,6 +152,7 @@ pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Res
 /// An explicit `TOFU_CLI_BINARY` wins, then the checkout's release/debug
 /// outputs, then a sibling next to the manager, then `PATH`.
 pub fn discover_tofu(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf> {
+    let bin = crate::win32::exe_name("tofu");
     if let Some(raw) = env
         .get("TOFU_CLI_BINARY")
         .map(|value| value.trim())
@@ -152,19 +162,19 @@ pub fn discover_tofu(project: &Path, source_root: &Path, env: &Env) -> Option<Pa
         return is_executable_file(&candidate).then_some(candidate);
     }
     let mut candidates = vec![
-        project.join("current/bin/tofu"),
-        project.join("bin/tofu"),
-        project.join("target/release/tofu"),
-        project.join("target/debug/tofu"),
+        project.join("current/bin").join(&bin),
+        project.join("bin").join(&bin),
+        project.join("target/release").join(&bin),
+        project.join("target/debug").join(&bin),
     ];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("tofu"));
+            candidates.push(dir.join(&bin));
         }
     }
     candidates.extend([
-        source_root.join("target/release/tofu"),
-        source_root.join("target/debug/tofu"),
+        source_root.join("target/release").join(&bin),
+        source_root.join("target/debug").join(&bin),
     ]);
     for candidate in candidates {
         if is_executable_file(&candidate) {
@@ -177,7 +187,7 @@ pub fn discover_tofu(project: &Path, source_root: &Path, env: &Env) -> Option<Pa
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     for entry in std::env::split_paths(&path_var) {
-        let candidate = entry.join("tofu");
+        let candidate = entry.join(&bin);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
@@ -288,9 +298,12 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = fs::metadata(path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions).unwrap();
+        #[cfg(unix)]
+        {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
     }
 
     #[test]

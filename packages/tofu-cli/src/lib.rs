@@ -46,6 +46,9 @@ pub mod support_bundle;
 pub mod update;
 pub mod webhooks;
 
+#[cfg(not(unix))]
+use rustix as _;
+
 use crate::ctl::CtlConfig;
 use crate::doctor::DoctorMode;
 use serde_json::{json, Value};
@@ -79,28 +82,30 @@ fn find_root_upward(start: &Path) -> Option<PathBuf> {
 /// Resolve the active Tofu project/repository root deterministically.
 pub fn resolve_project_root(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
-        return std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        return tofu_manager::win32::canonical_path(path);
     }
     if let Ok(env_path) = std::env::var("TOFU_PROJECT_PATH") {
         let trimmed = env_path.trim();
         if !trimmed.is_empty() {
             let path = PathBuf::from(trimmed);
-            return std::fs::canonicalize(&path).unwrap_or(path);
+            return tofu_manager::win32::canonical_path(&path);
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         if let Some(found) = find_root_upward(&cwd) {
-            return std::fs::canonicalize(&found).unwrap_or(found);
+            return tofu_manager::win32::canonical_path(&found);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             if let Some(found) = find_root_upward(parent) {
-                return std::fs::canonicalize(&found).unwrap_or(found);
+                return tofu_manager::win32::canonical_path(&found);
             }
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    std::env::current_dir()
+        .map(tofu_manager::win32::normalize_path)
+        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Read live `<project_root>/VERSION` if present, else the compile-time root `VERSION`.
@@ -118,8 +123,7 @@ pub fn resolve_version(project_root: Option<&Path>) -> String {
 
 /// Build the structured `tofu version --json` payload.
 pub fn build_version_payload(project_root: &Path) -> Value {
-    let canonical =
-        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let canonical = tofu_manager::win32::canonical_path(project_root);
     let version = resolve_version(Some(&canonical));
     let binaries = dispatch::binary_inventory(Some(&canonical));
     let found = binaries
@@ -253,16 +257,25 @@ Dispatched Rust subsystem binaries:
     );
 }
 
+pub(crate) fn strip_exe_suffix(name: &str) -> &str {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+pub(crate) fn basename_cross_platform(argv0: &str) -> &str {
+    argv0
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(argv0)
+}
+
 fn invoked_as_manager(argv0: &str) -> bool {
-    let base = Path::new(argv0)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(argv0);
-    let stem = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base);
-    stem == "tofu-manager"
+    let base = basename_cross_platform(argv0);
+    strip_exe_suffix(base).eq_ignore_ascii_case("tofu-manager")
 }
 
 /// Top-level `tofu` CLI dispatcher.
@@ -372,5 +385,17 @@ mod tests {
         assert!(!looks_like_tofu_root(&legacy_python));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn invoked_as_manager_handles_windows_paths_and_case() {
+        assert!(invoked_as_manager("tofu-manager"));
+        assert!(invoked_as_manager("/usr/local/bin/tofu-manager"));
+        assert!(invoked_as_manager(
+            r"C:\Program Files\Tofu\bin\tofu-manager.exe"
+        ));
+        assert!(invoked_as_manager(r"C:\Tofu\TOFU-MANAGER.EXE"));
+        assert!(!invoked_as_manager(r"C:\Tofu\tofu.exe"));
+        assert!(!invoked_as_manager(r"C:\Tofu\Tofu.exe"));
     }
 }

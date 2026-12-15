@@ -10,7 +10,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,17 +85,13 @@ impl TempDirGuard {
     }
 
     fn new_in(parent: &Path, prefix: &str) -> ProjectResult<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = parent.join(format!("{prefix}{}-{}-{}", std::process::id(), now_ns, seq));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
+        crate::fs_compat::create_dir_private(&dir)
             .map_err(|e| ProjectError::os(format!("cannot create temp dir: {e}")))?;
         Ok(Self(dir))
     }
@@ -640,7 +635,7 @@ fn bridge_deps(top: &Path, checkout: &Path, caller_env: &HashMap<String, String>
             let ignored: HashSet<&str> = stdout.split('\0').filter(|s| !s.is_empty()).collect();
             for (name, source, target) in candidates {
                 if ignored.contains(name) {
-                    let _ = std::os::unix::fs::symlink(&source, &target);
+                    let _ = crate::fs_compat::symlink_auto(&source, &target);
                 }
             }
         }
@@ -3096,15 +3091,17 @@ pub fn sr_prove_git(
 }
 
 fn stat_key(meta: &fs::Metadata) -> (u32, u64, i64, i64, i64, i64, u64, u64) {
+    let (mtime, mtime_nsec) = crate::fs_compat::meta_mtime_parts(meta);
+    let (ctime, ctime_nsec) = crate::fs_compat::meta_ctime_parts(meta);
     (
-        meta.mode(),
-        meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-        meta.ino(),
-        meta.dev(),
+        crate::fs_compat::meta_mode(meta),
+        meta.len(),
+        mtime,
+        mtime_nsec,
+        ctime,
+        ctime_nsec,
+        crate::fs_compat::meta_ino(meta),
+        crate::fs_compat::meta_dev(meta),
     )
 }
 

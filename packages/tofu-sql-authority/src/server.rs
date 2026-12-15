@@ -226,22 +226,9 @@ fn unix_now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
-/// `_StorageTCPServer.process_metrics` from procfs.
+/// `_StorageTCPServer.process_metrics` from procfs (Unix) or Win32 process counters.
 fn process_metrics() -> Value {
-    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
-    let rss = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|text| text.split_whitespace().nth(1).and_then(|pages| pages.parse::<u64>().ok()))
-        .unwrap_or(0)
-        * page;
-    let handles = std::fs::read_dir("/proc/self/fd").map(|entries| entries.count()).unwrap_or(0);
-    let threads = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| line.strip_prefix("Threads:").and_then(|n| n.trim().parse::<u64>().ok()))
-        })
-        .unwrap_or(0);
-    json!({"rss_bytes": rss, "open_fds_or_handles": handles, "threads": threads})
+    crate::platform::process_metrics()
 }
 
 use tofu_bytes_util::constant_time_eq as constant_time_equal;

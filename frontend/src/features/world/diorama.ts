@@ -124,7 +124,32 @@ export function roomLights(layout: OfficeLayout): Light[] {
   return lamps.map(lamp => ({ x: lamp.x + lamp.w / 2, y: lamp.y + lamp.h / 2, r: 44 }));
 }
 
-/** The grade over the whole frame, into its own layer. The office lights stay on at every hour, so the evening
+let lampGlowSprite: HTMLCanvasElement | null = null;
+function getLampGlowSprite(): HTMLCanvasElement | null {
+  if (lampGlowSprite || typeof document === 'undefined') return lampGlowSprite;
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  if (!g) return null;
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255, 214, 150, 1)');
+  grad.addColorStop(1, 'rgba(255, 214, 150, 0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 64);
+  lampGlowSprite = c;
+  return c;
+}
+
+const gradeGradientCache = new WeakMap<Ctx, {
+  key: string;
+  day: CanvasGradient | null;
+  shade: CanvasGradient;
+  leftSide: CanvasGradient;
+  rightSide: CanvasGradient;
+}>();
+
+/** The grade over the floor using cached gradients and a pre-baked lamp glow sprite (zero full-canvas offscreen
+ * buffer and zero per-frame gradient allocations). The office lights stay on at every hour, so the evening
  * only cools and dims the floor a little (owner, 11-17: the night of cut-out light pools read as light pollution),
  * the floor lamps glow softly once it is dark and the sky lends the room a faint tint at dawn, golden hour and dusk.
  * Daylight is a soft wash down from the window wall; the wall and the sides keep their shade. Nothing here is
@@ -132,29 +157,56 @@ export function roomLights(layout: OfficeLayout): Light[] {
 export function drawGrade(ctx: Ctx, layout: OfficeLayout, palette: Palette, grade: Grade, lights: ReadonlyArray<Light>) {
   const { width, height, wall } = layout;
   const rgba = (rgb: string, alpha: number) => `rgba(${rgb}, ${alpha})`;
+  const baseAlpha = ctx.globalAlpha;
   const dim = grade.dark * (palette.daylight ? 0.13 : 0.1);
   if (dim > 0) { ctx.fillStyle = `rgba(22, 28, 64, ${dim})`; ctx.fillRect(0, 0, width, height); }
-  if (grade.dark > 0) {
-    for (const light of lights) {
-      const glow = ctx.createRadialGradient(light.x, light.y, 0, light.x, light.y, light.r);
-      glow.addColorStop(0, `rgba(255, 214, 150, ${0.3 * grade.dark})`); glow.addColorStop(1, 'rgba(255, 214, 150, 0)');
-      ctx.fillStyle = glow; ctx.fillRect(light.x - light.r, light.y - light.r, light.r * 2, light.r * 2);
+  if (grade.dark > 0 && lights.length) {
+    const sprite = getLampGlowSprite();
+    if (sprite) {
+      ctx.globalAlpha = baseAlpha * 0.3 * grade.dark;
+      for (const light of lights) {
+        ctx.drawImage(sprite, light.x - light.r, light.y - light.r, light.r * 2, light.r * 2);
+      }
+      ctx.globalAlpha = baseAlpha;
+    } else {
+      for (const light of lights) {
+        const glow = ctx.createRadialGradient(light.x, light.y, 0, light.x, light.y, light.r);
+        glow.addColorStop(0, `rgba(255, 214, 150, ${0.3 * grade.dark})`); glow.addColorStop(1, 'rgba(255, 214, 150, 0)');
+        ctx.fillStyle = glow; ctx.fillRect(light.x - light.r, light.y - light.r, light.r * 2, light.r * 2);
+      }
     }
   }
-  if (grade.tintAlpha > 0) { ctx.fillStyle = grade.tint; ctx.globalAlpha = grade.tintAlpha; ctx.fillRect(0, 0, width, height); ctx.globalAlpha = 1; }
-  if (grade.sun > 0) {
-    const day = ctx.createLinearGradient(0, wall, 0, wall + 260);
-    day.addColorStop(0, rgba(palette.glow, 0.1 * grade.sun)); day.addColorStop(1, rgba(palette.glow, 0));
-    ctx.fillStyle = day; ctx.fillRect(0, wall, width, 260);
+  if (grade.tintAlpha > 0) {
+    ctx.fillStyle = grade.tint;
+    ctx.globalAlpha = baseAlpha * grade.tintAlpha;
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalAlpha = baseAlpha;
   }
-  const shade = ctx.createLinearGradient(0, wall, 0, wall + 24);
-  shade.addColorStop(0, rgba(palette.shade, 0.2)); shade.addColorStop(1, rgba(palette.shade, 0));
-  ctx.fillStyle = shade; ctx.fillRect(0, wall, width, 24);
-  for (const [from, to] of [[12, 36], [width - 12, width - 36]]) {
-    const side = ctx.createLinearGradient(from, 0, to, 0);
-    side.addColorStop(0, rgba(palette.shade, 0.14)); side.addColorStop(1, rgba(palette.shade, 0));
-    ctx.fillStyle = side; ctx.fillRect(Math.min(from, to), wall, 24, height - wall);
+  const cacheKey = `${width}|${wall}|${palette.glow}|${palette.shade}|${grade.sun}`;
+  let grads = gradeGradientCache.get(ctx);
+  if (!grads || grads.key !== cacheKey) {
+    let day: CanvasGradient | null = null;
+    if (grade.sun > 0) {
+      day = ctx.createLinearGradient(0, wall, 0, wall + 260);
+      day.addColorStop(0, rgba(palette.glow, 0.1 * grade.sun));
+      day.addColorStop(1, rgba(palette.glow, 0));
+    }
+    const shade = ctx.createLinearGradient(0, wall, 0, wall + 24);
+    shade.addColorStop(0, rgba(palette.shade, 0.2));
+    shade.addColorStop(1, rgba(palette.shade, 0));
+    const leftSide = ctx.createLinearGradient(12, 0, 36, 0);
+    leftSide.addColorStop(0, rgba(palette.shade, 0.14));
+    leftSide.addColorStop(1, rgba(palette.shade, 0));
+    const rightSide = ctx.createLinearGradient(width - 12, 0, width - 36, 0);
+    rightSide.addColorStop(0, rgba(palette.shade, 0.14));
+    rightSide.addColorStop(1, rgba(palette.shade, 0));
+    grads = { key: cacheKey, day, shade, leftSide, rightSide };
+    gradeGradientCache.set(ctx, grads);
   }
+  if (grads.day) { ctx.fillStyle = grads.day; ctx.fillRect(0, wall, width, 260); }
+  ctx.fillStyle = grads.shade; ctx.fillRect(0, wall, width, 24);
+  ctx.fillStyle = grads.leftSide; ctx.fillRect(12, wall, 24, height - wall);
+  ctx.fillStyle = grads.rightSide; ctx.fillRect(width - 36, wall, 24, height - wall);
 }
 
 /* ------------------------------------------------------------------ room shell */
@@ -422,7 +474,7 @@ export function drawPiece(ctx: Ctx, atlas: Atlas | null, piece: Piece, color: st
   }
 }
 
-/** The room's wall clock showing the local time (drawn every frame on the back wall at its right end). */
+/** The room's wall clock showing the local hour and minute (minute-resolution so idle rooms need zero sub-minute wakes). */
 export function wallClock(ctx: Ctx, zone: Rect, date: Date, day: boolean) {
   const { fromRight, fromTop, radius: r } = ROOM_CLOCK;
   const cx = zone.x + zone.w - fromRight, cy = zone.y + fromTop;
@@ -431,13 +483,13 @@ export function wallClock(ctx: Ctx, zone: Rect, date: Date, day: boolean) {
   ctx.fillStyle = day ? '#fffaf0' : '#e9e2d2'; ctx.beginPath(); ctx.arc(cx, cy, r - 1.6, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = INK;
   for (let k = 0; k < 12; k += 3) { const a = (k / 12) * Math.PI * 2; ctx.fillRect(cx + Math.sin(a) * (r - 3.2) - 0.6, cy - Math.cos(a) * (r - 3.2) - 0.6, 1.2, 1.2); }
-  const minutes = date.getMinutes() + date.getSeconds() / 60, hours = (date.getHours() % 12) + minutes / 60;
+  const minutes = date.getMinutes(), hours = (date.getHours() % 12) + minutes / 60;
   const hand = (angle: number, length: number, width: number, colour: string) => {
     ctx.strokeStyle = colour; ctx.lineWidth = width; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.sin(angle) * length, cy - Math.cos(angle) * length); ctx.stroke();
   };
   hand((hours / 12) * Math.PI * 2, 4, 1.4, INK);
   hand((minutes / 60) * Math.PI * 2, 6, 1, INK);
-  hand((date.getSeconds() / 60) * Math.PI * 2, 6.4, 0.5, '#c77d3a');
+  ctx.fillStyle = '#c77d3a'; ctx.beginPath(); ctx.arc(cx, cy, 0.9, 0, Math.PI * 2); ctx.fill();
   ctx.lineCap = 'butt';
 }

@@ -1,7 +1,6 @@
 //! Fernet-compatible AES-128-CBC/HMAC-SHA256 bound payload envelopes.
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -20,7 +19,7 @@ fn failure() -> Failure {
 
 fn random<const N: usize>() -> OpResult<[u8; N]> {
     let mut bytes = [0; N];
-    File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes)).map_err(|_| failure())?;
+    crate::platform::fill_os_random(&mut bytes).map_err(|_| failure())?;
     Ok(bytes)
 }
 
@@ -35,14 +34,17 @@ impl Cipher {
         let encoded = if configured.trim().is_empty() {
             let path = data_dir.join("config/.secret_encryption.key");
             fs::create_dir_all(path.parent().expect("key parent")).map_err(|_| failure())?;
-            match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            crate::platform::set_open_mode(&mut opts, 0o600);
+            match opts.open(&path) {
                 Ok(mut file) => {
                     let key = URL_SAFE.encode(random::<32>()?);
                     file.write_all(key.as_bytes()).and_then(|()| file.sync_all()).map_err(|_| failure())?;
                     key
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| failure())?;
+                    crate::platform::set_path_mode(&path, 0o600).map_err(|_| failure())?;
                     fs::read_to_string(path).map_err(|_| failure())?.trim().to_owned()
                 }
                 Err(_) => return Err(failure()),

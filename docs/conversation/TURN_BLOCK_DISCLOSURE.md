@@ -207,6 +207,36 @@ Executable specs: `presentation/view-model/activity-blocks.test.ts` (the
 refusal → fallback → switch-back sequence and every fail-open case) and
 `ui/renderers/activity-block.test.ts` (fact-line dedupe).
 
+## 2d. Internal coordination wakes and silent background turns
+
+Lead conversations (Global Router, Project Leads, Watchdog) receive machine
+wakes (`[Worker Settlement Notice]`, `[Watchdog Notice]`, `[Project report relay]`,
+`[Project question relay]`, `[Project message wake]`, `[Conversation Watch Event]`,
+`[Watchdog Stalled-Lead Resume]`, `[Watchdog Scheduled Recheck]`, `[Restart outcome]`,
+`brain` machine briefs) and produce silent background turns (`settlement.silent`
+or bare `[SILENT]` / tool-only coordinator turns with no owner-facing report).
+
+- **Classifier SSOT**: `frontend/src/conversation/presentation/lead-signal-classification.ts`
+  (`classifyInternalWakeTurn`, `isSilentBackgroundTurn`, `stripAssistantControlTokens`,
+  `isCoordinatorIdleWaitProse`, `humanizeCoordinatorToolName`). Pure and
+  DOM-free; never mutates `TurnRecord` authority.
+- **Internal wakes**: every matched wake turn routes through
+  `renderMachineBriefBlock` (`ui/renderers/machine-brief-block.ts`, dispatched by
+  both `classic-conversation-renderers.ts` and `classic-conversation-renderers-lazy.ts`)
+  as ONE default-collapsed `<details class="conversation-machine-brief__fold">`
+  row with a semantic tone badge (`data-wake-kind` / `data-wake-tone`), a clean
+  human headline (stripping raw JSON payloads and technical IDs), and a lazy
+  "Technical details" body rendered only on toggle. Genuine human turns, verbatim
+  Router forwards (`origin.forwardedFrom`), and standalone Autonomous Mode
+  (`origin.initiator === 'autopilot'`) turns are never folded.
+- **Silent background turns**: `selectTurnBlocks` strips `[END_TURN: ...]` and
+  bare `[SILENT]` from assistant text blocks; `groupedTurnLayout` treats settled
+  silent turns without unresolved calls or tool errors as settled so their tool
+  panel folds by default (`defaultOpen: false`), while `renderTurnHeader` prints
+  a one-line plain-language summary of the tools executed.
+- **Executable specs**: `presentation/lead-signal-classification.test.ts` and
+  `ui/renderers/machine-brief-block.test.ts`.
+
 ## 3. The core invariant and its three mechanisms
 
 **Invariant: a default-collapsed disclosure must NEVER re-open (or snap

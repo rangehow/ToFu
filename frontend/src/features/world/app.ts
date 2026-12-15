@@ -126,7 +126,29 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   const chipCycle = new Map<HudChipKind, number>();
   const canDockChat = typeof shell.openDockedConversation === 'function';
 
-  const scene = createOffice({ open: target => open(target) });
+  let marqueeIds: string[] = [];
+  let marqueeActive = false;
+  let resetViewBtn: HTMLButtonElement | null = null;
+  let marqueeBtn: HTMLButtonElement | null = null;
+  const setMarqueeActive = (next: boolean) => {
+    marqueeActive = next;
+    scene.setMarqueeMode?.(next);
+    if (marqueeBtn) marqueeBtn.setAttribute('aria-pressed', String(next));
+  };
+  const scene = createOffice({
+    open: target => open(target),
+    onViewChange: zoom => {
+      if (!resetViewBtn) return;
+      const pct = Math.round(zoom * 100);
+      resetViewBtn.textContent = pct <= 101 ? '1:1' : `${pct}%`;
+    },
+    onMarqueeChange: (ids, commit) => {
+      marqueeIds = ids;
+      if (commit && marqueeActive) setMarqueeActive(false);
+      renderMarqueeBar();
+    },
+    shortcut: key => handleStageShortcut(key),
+  });
   const hud = createHud({
     classic: () => shell.classic(),
     openEdition: shell.openEdition,
@@ -238,8 +260,11 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   };
   let motionPaused = false;
   makeCtrl('−', t('world.stage.zoomOut'), 'worldZoomOut', () => scene.zoomOut?.());
-  makeCtrl('1:1', t('world.stage.resetView'), 'worldResetView', () => scene.resetView?.());
+  resetViewBtn = makeCtrl('1:1', t('world.stage.resetView'), 'worldResetView', () => scene.resetView?.());
   makeCtrl('+', t('world.stage.zoomIn'), 'worldZoomIn', () => scene.zoomIn?.());
+  marqueeBtn = makeCtrl('', t('world.stage.marquee'), 'worldMarqueeToggle', () => setMarqueeActive(!marqueeActive));
+  marqueeBtn.innerHTML = iconHtml('target');
+  marqueeBtn.setAttribute('aria-pressed', 'false');
   const motionBtn = makeCtrl('', t('world.stage.pauseMotion'), 'worldMotionToggle', () => {
     motionPaused = !motionPaused;
     scene.setMotionPaused?.(motionPaused);
@@ -251,6 +276,99 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   });
   motionBtn.innerHTML = iconHtml('clock');
   motionBtn.setAttribute('aria-pressed', 'false');
+
+  // Compact floating bar shown when marquee box-select captures one or more office members.
+  const marqueeBar = document.createElement('div');
+  marqueeBar.className = 'w-marquee-bar';
+  marqueeBar.setAttribute('role', 'region');
+  marqueeBar.setAttribute('aria-label', t('world.stage.marquee'));
+  marqueeBar.hidden = true;
+
+  function renderMarqueeBar() {
+    if (!office || !marqueeIds.length) {
+      marqueeBar.hidden = true;
+      marqueeBar.replaceChildren();
+      return;
+    }
+    const members = marqueeIds.map(id => office!.people.get(id)).filter((p): p is Person => Boolean(p));
+    if (!members.length) {
+      marqueeBar.hidden = true;
+      marqueeBar.replaceChildren();
+      return;
+    }
+    marqueeBar.hidden = false;
+    const count = document.createElement('span');
+    count.className = 'w-marquee-count';
+    count.textContent = t('world.stage.selectedCount', { count: members.length });
+    const list = document.createElement('div');
+    list.className = 'w-marquee-chips';
+    for (const person of members) {
+      const teamColor = office.teams.find(each => each.key === person.team)?.color || '#d9b25f';
+      const item = document.createElement('div');
+      item.className = 'w-marquee-item';
+      const briefBtn = document.createElement('button');
+      briefBtn.type = 'button';
+      briefBtn.className = 'w-marquee-chip';
+      const dot = document.createElement('i');
+      dot.className = 'w-marquee-dot';
+      dot.style.background = teamColor;
+      const label = document.createElement('span');
+      label.textContent = person.name;
+      briefBtn.append(dot, label);
+      briefBtn.addEventListener('click', () => open({ kind: 'person', id: person.id }));
+      item.append(briefBtn);
+      if (canDockChat) {
+        const chatBtn = document.createElement('button');
+        chatBtn.type = 'button';
+        chatBtn.className = 'w-marquee-chat';
+        chatBtn.innerHTML = iconHtml('messageSquare');
+        chatBtn.title = t('world.panel.openChat');
+        chatBtn.setAttribute('aria-label', `${person.name} · ${t('world.panel.openChat')}`);
+        chatBtn.addEventListener('click', () => openDockedChat(person.id, null));
+        item.append(chatBtn);
+      }
+      list.append(item);
+    }
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'w-marquee-clear';
+    clearBtn.innerHTML = iconHtml('x');
+    clearBtn.title = t('world.stage.clearSelection');
+    clearBtn.setAttribute('aria-label', t('world.stage.clearSelection'));
+    clearBtn.addEventListener('click', () => {
+      marqueeIds = [];
+      scene.clearMarquee?.();
+      renderMarqueeBar();
+    });
+    marqueeBar.replaceChildren(count, list, clearBtn);
+  }
+
+  function handleStageShortcut(key: string): boolean {
+    if (key === 'm' || key === 'M') {
+      setMarqueeActive(!marqueeActive);
+      return true;
+    }
+    if (key === '/') {
+      openDeskDrawer('sessions', 'all');
+      return true;
+    }
+    if (key === 'f' || key === 'F') {
+      if (!office) return false;
+      if (office.attention.decisions.length) handleChipClick('decisions');
+      else if ([...office.people.values()].some(p => p.emphasis === 'exception')) handleChipClick('exceptions');
+      else handleChipClick('working');
+      return true;
+    }
+    if (key >= '1' && key <= '9' && office) {
+      const index = Number(key) - 1;
+      const rooms = office.teams.filter(team => team.kind !== 'watchdog');
+      const team = rooms[index];
+      if (!team) return false;
+      open({ kind: 'person', id: team.lead.id });
+      return true;
+    }
+    return false;
+  }
 
   const empty = document.createElement('div');
   empty.className = 'w-empty';
@@ -305,7 +423,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   factsAction.classList.add('w-loader-action');
   factsAction.dataset.officeFactsAction = '';
   loader.append(loaderTitle, loaderBar, loaderCount);
-  stage.append(scene.element, controls, empty, loader);
+  stage.append(scene.element, marqueeBar, controls, empty, loader);
   root.append(hud.element, stage, panel.head, panel.body, drawer.element);
 
   function schedule() { if (!frame) frame = requestAnimationFrame(render); }
@@ -349,7 +467,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   function identity(person: Person): PanelIdentity {
     const team = office?.teams.find(each => each.key === person.team);
     const tone = person.emphasis || person.state;
+    const isBlocked = !person.emphasis && person.state === 'waiting' && person.assignment?.status === 'blocked';
     const state = t(tone === 'decision' ? 'world.state.asking' : tone === 'exception' ? 'world.state.exception'
+      : isBlocked ? 'world.state.blocked'
       : tone === 'working' ? 'world.state.working' : tone === 'waiting' ? 'world.state.waiting' : 'world.state.idle');
     return {
       team: person.role === 'worker' ? team?.name || '' : '',
@@ -665,6 +785,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }
     drawer.hide();
     activeConvId = personId;
+    if (target.kind === 'person' && target.mode === 'board') panel.expandTasks();
     if (!showBrief(personId, true, 'brief')) return;
     if (target.kind === 'document') panel.body.dataset.document = target.id;
     else delete panel.body.dataset.document;
@@ -857,9 +978,18 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   function onKey(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || !panel.isOpen()) return;
+    if (event.key !== 'Escape') return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (marqueeIds.length || marqueeActive) {
+      marqueeIds = [];
+      setMarqueeActive(false);
+      scene.clearMarquee?.();
+      renderMarqueeBar();
+      event.preventDefault();
+      return;
+    }
+    if (!panel.isOpen()) return;
     closePanel();
     event.preventDefault();
   }

@@ -35,10 +35,11 @@ import {
   type OfficeTower, type RoomRect,
 } from './layout';
 import {
-  INK, SIGNAL, createDaylight, createLayerCache, createLights, drawBubble, drawBurst, drawDoor, drawEnvelope, drawFloorWindow,
-  drawLeadWindow, drawLighting, drawPaper, drawPerson, drawReport, drawScreen, drawSparkle, layerSize, lookFor,
+  INK, SIGNAL, createDaylight, createLayerCache, createLights, drawBubble, drawBurst, drawClockHands, drawDoor, drawEnvelope, drawFloorWindow,
+  drawLeadWindow, drawLighting, drawPaper, drawPerson, drawRackLeds, drawReport, drawScreen, drawSparkle, layerSize, lookFor,
   type BubbleKind, type LayerKind, type Look, type Pose, type PoseKind, type ScreenMode,
 } from './art';
+import type { CharacterModel } from '../office-game/office-character';
 import type { DeskState, LeadState, OfficeDesk, OfficeLead, OfficeProject, OfficeView } from './projection';
 
 /** Walking pace and stride, room units. */
@@ -111,11 +112,21 @@ const DESK_TONE: Record<DeskState, string> = { working: SIGNAL.good, queued: SIG
 const LEAD_TONE: Record<LeadState, string> = { replying: SIGNAL.good, asking: SIGNAL.ask, idle: PALETTE.gold };
 const LOOPING: ReadonlySet<PoseKind> = new Set(['type', 'think', 'wait', 'ask', 'cheer']);
 
-function deskRest(state: DeskState): Rest {
+function workScreenFor(model: CharacterModel): ScreenMode {
+  switch (model) {
+    case 'analyst': return 'chart';
+    case 'writer': return 'doc';
+    case 'researcher': return 'search';
+    case 'reviewer': return 'test';
+    default: return 'code';
+  }
+}
+
+function deskRest(state: DeskState, model: CharacterModel): Rest {
   const seated = (kind: PoseKind, bubble: BubbleKind | '', screen: ScreenMode): Rest =>
     ({ x: FLOOR_SPOTS.chair, seat: 1, facing: 1, kind, bubble, screen, brief: true });
   switch (state) {
-    case 'working': return seated('type', '', 'code');
+    case 'working': return seated('type', '', workScreenFor(model));
     case 'blocked': return seated('think', 'think', 'paused');
     case 'failed': return seated('slump', 'alert', 'error');
     case 'queued': return { x: FLOOR_SPOTS.door, seat: 0, facing: -1, kind: 'wait', bubble: 'wait', screen: 'off', brief: false };
@@ -294,6 +305,7 @@ export function createLeadOfficeScene(ports: {
   function drawLead(ctx: CanvasRenderingContext2D, frame: SceneFrame, scale: number, actor: Actor | undefined) {
     const feet = feetOf(OFFICE_HEIGHT);
     layer(ctx, 'lead', scale, 0, 0);
+    drawClockHands(ctx, 270, 30, daylight.state.minute);
     drawLeadWindow(ctx, leadSky!, daylight.state);
     drawDoor(ctx, feet, 0);
     // The task board: one note per task when they fit, ticked when finished, over the exact progress bar.
@@ -319,6 +331,10 @@ export function createLeadOfficeScene(ports: {
   function drawFloor(ctx: CanvasRenderingContext2D, frame: SceneFrame, scale: number, entry: Entry) {
     const feet = feetOf(FLOOR_HEIGHT), actor = entry.actor;
     layer(ctx, entry.layer, scale, 0, 0);
+    drawClockHands(ctx, 270, 26, daylight.state.minute);
+    if (entry.room.kind === 'desk' && (entry.room.desk.model === 'engineer' || entry.room.desk.model === 'executor')) {
+      drawRackLeds(ctx, feet, entry.room.desk.state === 'working', tickOf(actor, frame));
+    }
     drawFloorWindow(ctx, floorSky!, daylight.state, FLOOR_WINDOW.x, FLOOR_WINDOW.y, FLOOR_WINDOW.width, FLOOR_WINDOW.height);
     drawDoor(ctx, feet, actor ? actor.door : 0);
     drawStation(ctx, frame, scale, actor, feet, false, actor && !actor.beats.length ? actor.rest.screen : 'off');
@@ -434,6 +450,7 @@ export function createLeadOfficeScene(ports: {
   const scene: Scene = {
     get width() { return tower.width; },
     get height() { return tower.height; },
+    opaque: true,
     backdrop() { return undefined; },
     step(dt) {
       if (still) return;
@@ -443,6 +460,8 @@ export function createLeadOfficeScene(ports: {
     draw(frame) {
       const { ctx, painter, pixel, now } = frame;
       const scale = prepare(ctx, frame);
+      ctx.fillStyle = '#2b2018';
+      ctx.fillRect(0, 0, frame.camera.viewWidth, frame.camera.viewHeight);
       frame.world();
       ctx.imageSmoothingEnabled = true;
       for (let index = 0; index < entries.length; index++) {
@@ -473,7 +492,8 @@ export function createLeadOfficeScene(ports: {
         if (actor.beats.length || actor.door > 0) return 0;
         if (LOOPING.has(actor.pose.kind)) looping = true;
       }
-      return looping ? Math.min(minute, BEAT_MS - (now % BEAT_MS)) : minute;
+      const toBeat = BEAT_MS - (now % BEAT_MS) || BEAT_MS;
+      return looping ? Math.min(minute, toBeat) : minute;
     },
     hit(point) {
       const index = roomAt(point, tower);
@@ -545,7 +565,7 @@ export function createLeadOfficeScene(ports: {
       rooms.forEach((room, index) => {
         if (room.kind === 'lead') return;
         const key = roomKey(room);
-        const rest = room.kind === 'desk' ? deskRest(room.desk.state) : projectRest(room.project);
+        const rest = room.kind === 'desk' ? deskRest(room.desk.state, room.desk.model) : projectRest(room.project);
         if (!rest) return;
         keep.add(key);
         const actor = actors.get(key);

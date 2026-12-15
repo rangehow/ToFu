@@ -4,9 +4,12 @@
 //! Replaces `bootstrap_pkg/process` natively inside `tofu`.
 
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::io::{FromRawFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -180,6 +183,7 @@ pub fn is_permanent_error(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+#[cfg(unix)]
 fn create_merged_pipe() -> io::Result<(File, RawFd, RawFd)> {
     let mut fds = [0 as RawFd; 2];
     let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
@@ -208,6 +212,7 @@ fn create_merged_pipe() -> io::Result<(File, RawFd, RawFd)> {
     Ok((reader, write_fd, dup_write))
 }
 
+#[cfg(unix)]
 fn kill_process_group(pid: u32, sig: libc::c_int) {
     if pid > 0 {
         unsafe {
@@ -267,7 +272,7 @@ pub fn run_command(
     timeout_secs: f64,
     env: Option<&BTreeMap<String, String>>,
     stdin_program: Option<&[u8]>,
-    mut emit: Option<&mut dyn FnMut(&str)>,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut emit: Option<&mut dyn FnMut(&str)>,
 ) -> (i32, String) {
     let mut child_env: BTreeMap<String, String> = match env {
         Some(map) => map.clone(),
@@ -279,47 +284,223 @@ pub fn run_command(
         return (2, "a command is required".into());
     };
 
-    let (pipe_reader, write_fd, dup_write_fd) = match create_merged_pipe() {
-        Ok(triple) => triple,
-        Err(err) => {
-            let msg = redact(
-                &format!("Could not start installer command: {err}"),
-                Some(&child_env),
+    #[cfg(not(unix))]
+    {
+        return run_command_non_unix(
+            program,
+            &command[1..],
+            cwd,
+            timeout_secs,
+            &child_env,
+            stdin_program,
+            emit,
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let (pipe_reader, write_fd, dup_write_fd) = match create_merged_pipe() {
+            Ok(triple) => triple,
+            Err(err) => {
+                let msg = redact(
+                    &format!("Could not start installer command: {err}"),
+                    Some(&child_env),
+                );
+                if let Some(cb) = emit.as_mut() {
+                    cb(&msg);
+                }
+                return (127, msg);
+            }
+        };
+
+        let mut cmd = Command::new(program);
+        cmd.args(&command[1..]);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.env_clear();
+        cmd.envs(&child_env);
+        cmd.stdin(if stdin_program.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        cmd.stdout(unsafe { Stdio::from_raw_fd(write_fd) });
+        cmd.stderr(unsafe { Stdio::from_raw_fd(dup_write_fd) });
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let msg = redact(
+                    &format!("Could not start installer command: {err}"),
+                    Some(&child_env),
+                );
+                if let Some(cb) = emit.as_mut() {
+                    cb(&msg);
+                }
+                return (127, msg);
+            }
+        };
+        // Close parent-held write ends of the merged pipe immediately so EOF
+        // arrives as soon as the child process group exits.
+        drop(cmd);
+
+        let pid = child.id();
+        let expired = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let watchdog_expired = expired.clone();
+        let watchdog_done = done.clone();
+        let deadline_dur = Duration::from_secs_f64(timeout_secs.clamp(0.01, 3600.0));
+        let watchdog = std::thread::spawn(move || {
+            let (lock, cvar) = &*watchdog_done;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (finished, _) = cvar
+                .wait_timeout_while(guard, deadline_dur, |&mut finished| !finished)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*finished {
+                watchdog_expired.store(true, Ordering::SeqCst);
+                kill_process_group(pid, libc::SIGTERM);
+                std::thread::sleep(Duration::from_millis(200));
+                kill_process_group(pid, libc::SIGKILL);
+            }
+        });
+
+        let feeder = if let Some(bytes) = stdin_program {
+            let payload = bytes.to_vec();
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&payload);
+                    drop(stdin);
+                })
+            })
+        } else {
+            None
+        };
+
+        let mut output: VecDeque<String> = VecDeque::new();
+        let mut size: usize = 0;
+        let mut streamed: usize = 0;
+        let mut discarding_line = false;
+        let mut reader = BufReader::new(pipe_reader);
+
+        loop {
+            let chunk = match read_bounded_line(&mut reader, LINE_LIMIT) {
+                Ok(c) if !c.is_empty() => c,
+                _ => break,
+            };
+            if discarding_line {
+                discarding_line = !chunk.ends_with(b"\n");
+                continue;
+            }
+            let text = if chunk.len() == LINE_LIMIT && !chunk.ends_with(b"\n") {
+                discarding_line = true;
+                "[installer output line omitted: exceeds 4096 bytes]".to_owned()
+            } else {
+                let decoded = String::from_utf8_lossy(&chunk);
+                let stripped = decoded.trim_end_matches(&['\r', '\n'][..]);
+                redact(stripped, Some(&child_env))
+            };
+            let with_nl = format!("{text}\n");
+            size += with_nl.len();
+            output.push_back(with_nl);
+            while size > OUTPUT_LIMIT {
+                if let Some(popped) = output.pop_front() {
+                    size = size.saturating_sub(popped.len());
+                } else {
+                    break;
+                }
+            }
+            if let Some(cb) = emit.as_mut() {
+                if streamed < STREAM_LIMIT {
+                    cb(&text);
+                    streamed += text.len();
+                    if streamed >= STREAM_LIMIT {
+                        cb("[installer output capped at 2 MiB; diagnostic tail retained]");
+                    }
+                }
+            }
+        }
+
+        let status = child.wait();
+        {
+            let (lock, cvar) = &*done;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cvar.notify_all();
+        }
+        let _ = watchdog.join();
+        if let Some(handle) = feeder {
+            let _ = handle.join();
+        }
+
+        let tail: String = output.into_iter().collect();
+        if expired.load(Ordering::SeqCst) {
+            let message = format!(
+                "Installer command exceeded its {}s deadline (exit 124).",
+                format_timeout(timeout_secs)
             );
             if let Some(cb) = emit.as_mut() {
-                cb(&msg);
+                cb(&message);
             }
-            return (127, msg);
+            let combined = format!("{tail}{message}");
+            return (124, trim_utf8_tail(&combined, OUTPUT_LIMIT));
         }
-    };
 
+        let code = match status {
+            Ok(st) => {
+                if let Some(c) = st.code() {
+                    c
+                } else if let Some(sig) = st.signal() {
+                    -sig
+                } else {
+                    1
+                }
+            }
+            Err(_) => 1,
+        };
+        (code, tail)
+    }
+}
+
+#[cfg(not(unix))]
+fn run_command_non_unix(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout_secs: f64,
+    child_env: &BTreeMap<String, String>,
+    stdin_program: Option<&[u8]>,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut emit: Option<&mut dyn FnMut(&str)>,
+) -> (i32, String) {
     let mut cmd = Command::new(program);
-    cmd.args(&command[1..]);
+    cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
     cmd.env_clear();
-    cmd.envs(&child_env);
+    cmd.envs(child_env);
     cmd.stdin(if stdin_program.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     });
-    cmd.stdout(unsafe { Stdio::from_raw_fd(write_fd) });
-    cmd.stderr(unsafe { Stdio::from_raw_fd(dup_write_fd) });
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    tofu_manager::win32::configure_background_command(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             let msg = redact(
                 &format!("Could not start installer command: {err}"),
-                Some(&child_env),
+                Some(child_env),
             );
             if let Some(cb) = emit.as_mut() {
                 cb(&msg);
@@ -327,16 +508,22 @@ pub fn run_command(
             return (127, msg);
         }
     };
-    // Close parent-held write ends of the merged pipe immediately so EOF
-    // arrives as soon as the child process group exits.
-    drop(cmd);
+
+    #[cfg(windows)]
+    let job = tofu_manager::win32::ProcessJob::new()
+        .ok()
+        .inspect(|job| {
+            let _ = job.assign_child(&child);
+        })
+        .map(Arc::new);
 
     let pid = child.id();
     let expired = Arc::new(AtomicBool::new(false));
     let done = Arc::new((Mutex::new(false), Condvar::new()));
-
     let watchdog_expired = expired.clone();
     let watchdog_done = done.clone();
+    #[cfg(windows)]
+    let watchdog_job = job.clone();
     let deadline_dur = Duration::from_secs_f64(timeout_secs.clamp(0.01, 3600.0));
     let watchdog = std::thread::spawn(move || {
         let (lock, cvar) = &*watchdog_done;
@@ -346,9 +533,16 @@ pub fn run_command(
             .unwrap_or_else(|e| e.into_inner());
         if !*finished {
             watchdog_expired.store(true, Ordering::SeqCst);
-            kill_process_group(pid, libc::SIGTERM);
-            std::thread::sleep(Duration::from_millis(200));
-            kill_process_group(pid, libc::SIGKILL);
+            #[cfg(windows)]
+            {
+                if let Some(ref j) = watchdog_job {
+                    j.terminate(124);
+                } else {
+                    let _ = tofu_manager::win32::terminate_pid(pid, 124);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = pid;
         }
     });
 
@@ -364,17 +558,38 @@ pub fn run_command(
         None
     };
 
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let tx = tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(chunk) = read_bounded_line(&mut reader, LINE_LIMIT) {
+                if chunk.is_empty() || tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx = tx.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            while let Ok(chunk) = read_bounded_line(&mut reader, LINE_LIMIT) {
+                if chunk.is_empty() || tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    drop(tx);
+
     let mut output: VecDeque<String> = VecDeque::new();
     let mut size: usize = 0;
     let mut streamed: usize = 0;
     let mut discarding_line = false;
-    let mut reader = BufReader::new(pipe_reader);
 
-    loop {
-        let chunk = match read_bounded_line(&mut reader, LINE_LIMIT) {
-            Ok(c) if !c.is_empty() => c,
-            _ => break,
-        };
+    for chunk in rx {
         if discarding_line {
             discarding_line = !chunk.ends_with(b"\n");
             continue;
@@ -385,7 +600,7 @@ pub fn run_command(
         } else {
             let decoded = String::from_utf8_lossy(&chunk);
             let stripped = decoded.trim_end_matches(&['\r', '\n'][..]);
-            redact(stripped, Some(&child_env))
+            redact(stripped, Some(child_env))
         };
         let with_nl = format!("{text}\n");
         size += with_nl.len();
@@ -408,6 +623,9 @@ pub fn run_command(
         }
     }
 
+    for reader in readers {
+        let _ = reader.join();
+    }
     let status = child.wait();
     {
         let (lock, cvar) = &*done;
@@ -433,18 +651,7 @@ pub fn run_command(
         return (124, trim_utf8_tail(&combined, OUTPUT_LIMIT));
     }
 
-    let code = match status {
-        Ok(st) => {
-            if let Some(c) = st.code() {
-                c
-            } else if let Some(sig) = st.signal() {
-                -sig
-            } else {
-                1
-            }
-        }
-        Err(_) => 1,
-    };
+    let code = status.ok().and_then(|st| st.code()).unwrap_or(1);
     (code, tail)
 }
 

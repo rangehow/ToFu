@@ -54,9 +54,9 @@ mod task_control;
 mod task_port;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests_deliverables_and_swarm;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests_resident_and_paper;
 
 /// Native owner shared by the composition gate and the task routes.

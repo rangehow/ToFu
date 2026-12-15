@@ -39,9 +39,15 @@ pub fn record_path(project: &Path) -> PathBuf {
 
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
+    #[cfg(unix)]
     let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes));
-    if filled.is_err() {
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok();
+    #[cfg(all(not(unix), feature = "native-network"))]
+    let filled = getrandom::fill(&mut bytes).is_ok();
+    #[cfg(all(not(unix), not(feature = "native-network")))]
+    let filled = false;
+    if !filled {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -117,13 +123,13 @@ impl RelayServer {
         }
         let temp = path.with_extension(format!("json.tmp-{}", std::process::id()));
         {
+            #[cfg(unix)]
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&temp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(&temp)?;
             std::io::Write::write_all(
                 &mut file,
                 pyjson::dumps(&record, pyjson::SPACED).as_bytes(),

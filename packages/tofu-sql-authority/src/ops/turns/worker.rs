@@ -16,6 +16,7 @@ use crate::session::{Row, Session};
 const WORKER_PROCESS_OWNER_PREFIX: &str = "tofu.worker-process/v1:";
 const WORKER_LEASE_MAX_NOW_MS: i64 = 9_223_372_036_854_475_000;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct WorkerProcess {
     boot: String,
     namespace: String,
@@ -54,6 +55,7 @@ fn parse_worker_process(worker_id: &str) -> Option<WorkerProcess> {
     Some(WorkerProcess { boot: boot.into(), namespace: namespace.into(), pid: pid as i32, started: started.into() })
 }
 
+#[cfg(target_os = "linux")]
 fn process_stat(pid: i32) -> Result<(String, String, i64), std::io::Error> {
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stat");
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
@@ -79,6 +81,7 @@ fn process_stat(pid: i32) -> Result<(String, String, i64), std::io::Error> {
 }
 
 /// `process_owner()` boot id and pid namespace of this process.
+#[cfg(target_os = "linux")]
 fn current_owner() -> Option<(String, String)> {
     use std::os::unix::fs::MetadataExt;
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?.trim().to_owned();

@@ -349,14 +349,14 @@
  * current work shows its note; never a progress bar or a count of sessions.
  * Folded, the head is a single line (it wraps only when the pane is too narrow);
  * open, the summary takes its own line under the title. */
-.coordinator-progress { color: var(--text-primary); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
-.coordinator-progress-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); cursor: pointer; list-style: none; min-width: 0; }
+.coordinator-progress { color: var(--text-primary); padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-inline-start: calc(3 * var(--control-edge-inset)) solid var(--accent); border-radius: var(--radius); background: var(--bg-secondary); min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
+.coordinator-progress-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); cursor: pointer; list-style: none; min-width: 0; }
 .coordinator-progress-head::-webkit-details-marker { display: none; }
 .coordinator-progress-title { font-weight: var(--weight-semibold); white-space: nowrap; }
-.coordinator-progress-tally { color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: var(--weight-semibold); }
+.coordinator-progress-tally { display: inline-flex; align-items: center; padding: var(--space-0) var(--space-2); border: var(--control-edge-inset) solid var(--border); border-radius: var(--radius-pill); background: var(--bg-tertiary); color: var(--text-secondary); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.6; }
 .coordinator-progress-updated { margin-inline-start: auto; color: var(--text-tertiary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.coordinator-progress-summary { flex: 1 1 8rem; min-width: 0; color: var(--text-secondary); font-size: var(--font-size-sm); line-height: var(--leading-title); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.coordinator-progress[open] .coordinator-progress-summary { order: 1; flex-basis: 100%; white-space: normal; }
+.coordinator-progress-summary { order: 1; flex: 1 0 100%; min-width: 0; color: var(--text-secondary); font-size: var(--font-size-sm); line-height: var(--leading-title); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.coordinator-progress[open] .coordinator-progress-summary { -webkit-line-clamp: unset; overflow: visible; }
 .coordinator-progress-body { display: flex; flex-direction: column; gap: var(--space-2); padding-block-start: var(--space-2); max-height: min(40vh, 26rem); overflow: auto; overscroll-behavior: contain; }
 .coordinator-progress-content { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
 .coordinator-progress-content:empty { display: none; }
@@ -394,6 +394,10 @@
 .coordinator-progress-task[data-status="completed"] .coordinator-progress-task-status { background: var(--success-bg); border-color: var(--success-border); color: var(--success-text); }
 .coordinator-progress-task[data-status="cancelled"] .coordinator-progress-task-status { color: var(--text-tertiary); }
 .coordinator-progress-task-stalled { flex: none; padding: 0 var(--space-2); border: 1px solid var(--warning-border); border-radius: var(--radius-pill); background: var(--warning-bg); color: var(--warning-text); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.7; white-space: nowrap; }
+.coordinator-progress-task-orphaned { flex: none; padding: 0 var(--space-2); border: 1px solid var(--danger-border, var(--warning-border)); border-radius: var(--radius-pill); background: var(--danger-bg, var(--warning-bg)); color: var(--danger-text, var(--warning-text)); font-size: var(--font-size-xs); font-weight: var(--weight-medium); line-height: 1.7; white-space: nowrap; }
+.coordinator-progress-task[data-orphaned="true"] .coordinator-progress-glyph { color: var(--danger-text, var(--warning-text)); }
+.coordinator-progress-task[data-orphaned="true"] .coordinator-progress-task-status { background: var(--danger-bg, var(--warning-bg)); border-color: var(--danger-border, var(--warning-border)); color: var(--danger-text, var(--warning-text)); }
+.coordinator-progress-task[data-live="true"] .coordinator-progress-task-status { background: var(--accent-subtle); border-color: var(--accent); color: var(--accent); }
 .coordinator-progress-task[data-stalled="true"] .coordinator-progress-glyph { color: var(--warning-text); }
 .coordinator-progress-task[data-stalled="true"] .coordinator-progress-task-title { color: var(--text-secondary); }
 .coordinator-progress-task:is([data-status="waiting"], [data-status="dropped"]) .coordinator-progress-glyph { color: var(--warning-text); }

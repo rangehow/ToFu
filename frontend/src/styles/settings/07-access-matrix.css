@@ -317,7 +317,7 @@
   padding: var(--space-5-5) var(--space-6) var(--space-4-5);
   background: var(--bg-secondary); color: var(--text-primary);
   border: 1px solid var(--border-light); border-radius: var(--radius);
-  box-shadow: 0 16px 48px color-mix(in srgb, var(--text-primary) 55%, transparent);
+  box-shadow: var(--shadow-modal);
   animation: stg-rnp-in 0.16s cubic-bezier(0.2,1,0.3,1);
 }
 @keyframes stg-rnp-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }

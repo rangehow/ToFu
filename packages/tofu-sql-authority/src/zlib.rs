@@ -7,8 +7,10 @@
 //! deflate window 15, memLevel 8, default strategy). The pure-Rust
 //! `miniz_oxide` encoder produces different, equally valid streams.
 
+#[cfg(unix)]
 use std::os::raw::{c_int, c_uchar, c_ulong};
 
+#[cfg(unix)]
 #[link(name = "z")]
 extern "C" {
     fn compress2(
@@ -21,9 +23,11 @@ extern "C" {
     fn compressBound(source_len: c_ulong) -> c_ulong;
 }
 
+#[cfg(unix)]
 const Z_OK: c_int = 0;
 
 /// `zlib.compress(data, level)`.
+#[cfg(unix)]
 pub fn compress(data: &[u8], level: i32) -> Vec<u8> {
     unsafe {
         let mut capacity = compressBound(data.len() as c_ulong);
@@ -33,6 +37,16 @@ pub fn compress(data: &[u8], level: i32) -> Vec<u8> {
         output.truncate(capacity as usize);
         output
     }
+}
+
+/// Pure-Rust RFC 1950 zlib compression on non-Unix platforms (no external `libz`).
+#[cfg(not(unix))]
+pub fn compress(data: &[u8], level: i32) -> Vec<u8> {
+    use std::io::Write;
+    let level = level.clamp(0, 9) as u32;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
+    encoder.write_all(data).expect("zlib in-memory encode");
+    encoder.finish().expect("zlib in-memory finish")
 }
 
 #[cfg(test)]
@@ -50,6 +64,7 @@ mod tests {
 
     /// The digest of CPython 3.12's `zlib.compress(document, 1)` (zlib 1.3.x)
     /// for the same JSON document the Python oracle would store.
+    #[cfg(unix)]
     #[test]
     fn level_one_bytes_equal_cpython_zlib() {
         use sha2::{Digest, Sha256};

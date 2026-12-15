@@ -32,13 +32,10 @@ use tofu_sql_authority::error::StorageError;
 use tofu_sql_authority::lease::ProjectLease;
 use tofu_sql_authority::maintenance;
 use tofu_sql_authority::pg_backend::{self, PgBackend, PgBackendConfig};
+use tofu_sql_authority::platform;
 use tofu_sql_authority::server::{Server, PROTOCOL_VERSION};
 
 static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn request_stop(_signal: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
-}
 
 #[derive(Debug, PartialEq)]
 enum PgMaintenanceAction {
@@ -790,12 +787,9 @@ fn watch_parent(parent_pid: i32) {
         .expect("parent watch thread");
     std::thread::Builder::new()
         .name("storage-ppid-watch".into())
-        .spawn(move || loop {
-            if unsafe { libc::getppid() } != parent_pid {
-                STOP.store(true, Ordering::SeqCst);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+        .spawn(move || {
+            platform::wait_for_parent_exit(parent_pid);
+            STOP.store(true, Ordering::SeqCst);
         })
         .expect("ppid watch thread");
 }
@@ -885,13 +879,10 @@ fn serve(
         }
     };
     let port = listener.local_addr().map(|address| address.port()).unwrap_or(0);
-    unsafe {
-        libc::signal(libc::SIGTERM, request_stop as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, request_stop as *const () as libc::sighandler_t);
-    }
+    platform::install_shutdown_handlers(&STOP);
     if let Some(parent) = environment.parent_pid {
         watch_parent(parent);
-        if unsafe { libc::getppid() } != parent {
+        if !platform::parent_process_alive(parent) {
             startup_error("database_unavailable", "Storage supervisor exited during startup");
             return 2;
         }

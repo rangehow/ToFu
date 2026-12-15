@@ -256,7 +256,11 @@ impl LifecycleManager {
             .current_dir(&self.project)
             .env_clear()
             .envs(&env)
-            .stdin(std::process::Stdio::null())
+            .stdin(if cfg!(windows) {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            })
             .stdout(std::process::Stdio::from(match log.try_clone() {
                 Ok(clone) => clone,
                 Err(error) => {
@@ -270,6 +274,8 @@ impl LifecycleManager {
                 }
             }))
             .stderr(std::process::Stdio::from(log));
+        crate::win32::configure_background_command(&mut command);
+        #[cfg(unix)]
         unsafe {
             use std::os::unix::process::CommandExt;
             command.pre_exec(|| {
@@ -277,7 +283,8 @@ impl LifecycleManager {
                 Ok(())
             });
         }
-        let child = match command.spawn() {
+        #[allow(unused_mut)]
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 return self.replacement_failed(
@@ -290,6 +297,14 @@ impl LifecycleManager {
             }
         };
         let pid = child.id() as i64;
+        #[cfg(windows)]
+        {
+            crate::win32::assign_to_process_job(&child);
+            *self
+                .worker_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = child.stdin.take().map(|stdin| (pid, stdin));
+        }
         if let Some(mut previous) = s.worker_process.replace(child) {
             let returncode = match previous.try_wait() {
                 Ok(Some(status)) => format!(
@@ -335,7 +350,7 @@ impl LifecycleManager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::envpolicy::Env;

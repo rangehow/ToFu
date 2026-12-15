@@ -2,7 +2,7 @@
 dialog.sh-dialog {
   width: min(640px, calc(100vw - var(--space-8)));
   max-height: min(600px, calc(100dvh - var(--space-12)));
-  margin: min(14vh, 112px) auto auto;
+  margin: min(14vh, var(--palette-top-offset)) auto auto;
   padding: var(--space-0);
   border: var(--control-edge-inset) solid var(--border);
   border-radius: var(--s-radius-lg);

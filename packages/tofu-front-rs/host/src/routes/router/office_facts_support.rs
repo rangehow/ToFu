@@ -40,6 +40,22 @@ pub(super) struct OfficeProjection {
     pub(super) alarms: OfficeFactGroup,
     pub(super) board_bindings: BTreeMap<String, i64>,
     pub(super) coordinator_convs: std::collections::BTreeSet<String>,
+    /// Every non-coordinator conversation whose state changes affect the Office
+    /// projection: assigned/known Workers, currently busy conversations, and
+    /// conversations with open decisions or alarms.
+    pub(super) tracked_convs: std::collections::BTreeSet<String>,
+}
+
+impl OfficeProjection {
+    pub(super) fn is_tracked(&self, conv_id: &str) -> bool {
+        self.coordinator_convs.contains(conv_id) || self.tracked_convs.contains(conv_id)
+    }
+
+    pub(super) fn all_tracked_convs(&self) -> impl Iterator<Item = &String> {
+        self.coordinator_convs
+            .iter()
+            .chain(self.tracked_convs.iter())
+    }
 }
 
 pub(super) async fn list_namespace_records(

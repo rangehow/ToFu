@@ -41,12 +41,17 @@ vi.mock('../../api/conversation-sync.generated', () => ({
 
 function pushPort() {
   const handlers = new Map<PushChannel, (frame: PushFrame) => void>();
+  const reconnects = new Set<() => void>();
   const port: PushPort = {
     subscribe(channel, handler) { handlers.set(channel, handler); return () => handlers.delete(channel); },
     connected: () => true,
-    onReconnect: () => () => {},
+    onReconnect(listener) { reconnects.add(listener); return () => reconnects.delete(listener); },
   };
-  return { port, emit: (channel: PushChannel, frame: PushFrame) => handlers.get(channel)?.(frame) };
+  return {
+    port,
+    emit: (channel: PushChannel, frame: PushFrame) => handlers.get(channel)?.(frame),
+    reconnect: () => { for (const fn of reconnects) fn(); },
+  };
 }
 
 async function started() {
@@ -172,6 +177,60 @@ describe('live office reads follow push hints, never a timer', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     await vi.advanceTimersByTimeAsync(0);
     expect(reads.sort()).toEqual(['assignments', 'progress', 'questions', 'reports', 'team']);
+    live.stop();
+  });
+
+  it('matches facts by projectPath, refreshes team pages for unlisted busy workers, and clears stale assignments without assignmentId', async () => {
+    officeSnapshot = async () => stream.snapshot as unknown as RouterOfficeFacts;
+    const { live, push } = await started();
+    // Seed a locally running assignment for a worker so busy:cleared without assignmentId settles it.
+    live.state.teams[0].assignments.value = [{
+      assignmentId: 'asgn-no-id-in-fact',
+      request: { projectPath: PROJECT, coordinatorId: LEAD, recipientId: 'worker-brand-new', brief: 'Task', profile: { mode: 'project', tools: [], readPaths: [], writePaths: [] } },
+      grantRevision: 1, revoked: false, canonicalDelivery: false,
+      execution: { turnId: 't1', attemptId: 'a1', taskId: 'k1', status: 'running', resultRevision: 1, result: {} },
+      review: null,
+    }];
+    const baseSeq = (stream.snapshot as unknown as RouterOfficeFacts).seq;
+    // 1. Busy set carrying only projectPath (no coordinatorId) for an unlisted worker -> matches team via projectPath & refreshes team!
+    push.emit('office', {
+      type: 'office.fact', streamId: (stream.snapshot as unknown as RouterOfficeFacts).streamId, seq: baseSeq + 1,
+      state: 'set', fact: 'busy', key: 'busy:worker-brand-new', conversationId: 'worker-brand-new', projectPath: `${PROJECT}/`,
+    } as unknown as PushFrame);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toContain('team');
+    reads.length = 0;
+
+    // 2. Busy set with neither coordinatorId nor projectPath for a completely unlisted worker -> refreshes team pages instead of dropping!
+    push.emit('office', {
+      type: 'office.fact', streamId: (stream.snapshot as unknown as RouterOfficeFacts).streamId, seq: baseSeq + 2,
+      state: 'set', fact: 'busy', key: 'busy:worker-unplaced', conversationId: 'worker-unplaced',
+    } as unknown as PushFrame);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toContain('team');
+    reads.length = 0;
+
+    // 3. Busy cleared without assignmentId -> reads the matching running assignment row to settle it immediately!
+    push.emit('office', {
+      type: 'office.fact', streamId: (stream.snapshot as unknown as RouterOfficeFacts).streamId, seq: baseSeq + 3,
+      state: 'cleared', fact: 'busy', key: 'busy:worker-brand-new', conversationId: 'worker-brand-new', projectPath: PROJECT,
+    } as unknown as PushFrame);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toContain('row:asgn-no-id-in-fact');
+    live.stop();
+  });
+
+  it('flushes pending coalesced hint timers on reconnect so stale timers do not double-read', async () => {
+    const { live, push } = await started();
+    push.emit('notify', { type: 'conv_changed', convId: REPORTER });
+    // Before the coalesced hint timer fires, a push reconnect occurs.
+    push.reconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    const readsAfterReconnect = reads.length;
+    expect(readsAfterReconnect).toBeGreaterThan(0);
+    // Advancing past CONVERSATION_CATALOG_REFRESH_DELAY_MS must NOT fire the cancelled pre-reconnect hint timer.
+    await vi.advanceTimersByTimeAsync(CONVERSATION_CATALOG_REFRESH_DELAY_MS + 100);
+    expect(reads.length).toBe(readsAfterReconnect);
     live.stop();
   });
 });

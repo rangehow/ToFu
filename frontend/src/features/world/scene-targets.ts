@@ -306,6 +306,25 @@ export function createSceneTargets(ports: WorldScenePorts, layers: SceneLayerSto
         next.push({ id: trophy.id, kind: 'extra', x: shelf[index].x, y: shelf[index].y, w: TROPHY_W, h: TROPHY_H,
           label: `${text.trophy(trophy.title)} · ${detail}`, detail, data: { extra: trophy.id } });
       });
+      // In-room back-wall live mini-Kanban boards: 1-click opens the team Lead's live task board.
+      for (const zone of layout.zones) {
+        const team = teamsByKey.get(zone.key);
+        if (!team?.board?.tasks.length || zone.w < 230) continue;
+        const boardLabel = text.roomBoardLabel
+          ? text.roomBoardLabel(team.name, team.board.done, team.board.total)
+          : `${team.name} · ${text.board(team.board.done, team.board.total)}`;
+        next.push({
+          id: `room-board:${zone.key}`,
+          kind: 'extra',
+          x: zone.x + zone.w - 84,
+          y: zone.y + 7,
+          w: 42,
+          h: 22,
+          label: boardLabel,
+          detail: firstLine(team.board.summary) || `${team.board.done}/${team.board.total}`,
+          data: { extra: 'room-board', team: zone.key, lead: team.lead.id },
+        });
+      }
       // Interactive office facilities (lower hit priority than documents/trophies/people).
       const payRect = payrollWallRect(layout);
       const companyWage = formatWageCny(office.companyWageCny ?? 0);
@@ -338,14 +357,41 @@ export function createSceneTargets(ports: WorldScenePorts, layers: SceneLayerSto
       current: hit.id === selected, data: hit.data }));
   }
 
-  function hitAt(point: { x: number; y: number }): HitBox | null {
+  function liveBoxOf(hit: HitBox, actors?: ReadonlyMap<string, Actor>, layout?: OfficeLayout | null): HitBox {
+    if (hit.kind !== 'person' || !actors || !layout) return hit;
+    const actor = actors.get(hit.id);
+    if (!actor?.walk) return hit;
+    const pose = actorPose(actor, layout, 0, true);
+    if (!pose) return hit;
+    const body = boxOf(pose);
+    return { ...hit, x: body.x, y: body.y, w: body.w, h: body.h };
+  }
+
+  function hitAt(point: { x: number; y: number }, actors?: ReadonlyMap<string, Actor>, layout?: OfficeLayout | null): HitBox | null {
     let best: HitBox | null = null;
-    for (const hit of hits) {
+    for (const raw of hits) {
+      const hit = liveBoxOf(raw, actors, layout);
       if (point.x < hit.x || point.x > hit.x + hit.w || point.y < hit.y || point.y > hit.y + hit.h) continue;
       // Documents/trophies win over people, people win over background facilities; among ties nearer viewer wins.
       if (!best || hitRank(hit.kind) > hitRank(best.kind) || (hitRank(hit.kind) === hitRank(best.kind) && hit.y + hit.h > best.y + best.h)) best = hit;
     }
     return best;
+  }
+
+  function hitsInRect(
+    worldRect: { x: number; y: number; width: number; height: number },
+    actors?: ReadonlyMap<string, Actor>,
+    layout?: OfficeLayout | null,
+  ): string[] {
+    if (worldRect.width <= 1 && worldRect.height <= 1) return [];
+    const rx1 = worldRect.x, ry1 = worldRect.y, rx2 = rx1 + worldRect.width, ry2 = ry1 + worldRect.height;
+    const picked: string[] = [];
+    for (const raw of hits) {
+      if (raw.kind !== 'person') continue;
+      const hit = liveBoxOf(raw, actors, layout);
+      if (hit.x < rx2 && hit.x + hit.w > rx1 && hit.y < ry2 && hit.y + hit.h > ry1) picked.push(hit.id);
+    }
+    return picked;
   }
 
   /** True when a box lies inside the frame the camera shows (insets excluded). */
@@ -368,7 +414,8 @@ export function createSceneTargets(ports: WorldScenePorts, layers: SceneLayerSto
       ports.open({ kind: 'facility', facility: hit.data.facility as OfficeFacility });
     } else if (hit.kind === 'document') ports.open({ kind: 'document', id });
     else if (id === 'pile') ports.open({ kind: 'document', id: hit.data.document });
-    else if (id === 'board' && office.whiteboard) ports.open({ kind: 'person', id: office.whiteboard.owner });
+    else if (id === 'board' && office.whiteboard) ports.open({ kind: 'person', id: office.whiteboard.owner, mode: 'board' });
+    else if (id.startsWith('room-board:') && hit.data.lead) ports.open({ kind: 'person', id: hit.data.lead, mode: 'board' });
     else ports.open({ kind: 'document', id });
   }
 
@@ -387,7 +434,11 @@ export function createSceneTargets(ports: WorldScenePorts, layers: SceneLayerSto
     tagAnchor,
     rebuildTargets,
     hitAt,
-    hitById: (id: string) => hitsById.get(id),
+    hitsInRect,
+    hitById: (id: string, actors?: ReadonlyMap<string, Actor>, layout?: OfficeLayout | null) => {
+      const hit = hitsById.get(id);
+      return hit ? liveBoxOf(hit, actors, layout) : undefined;
+    },
     targetList: () => targetList,
     visible,
     activate,

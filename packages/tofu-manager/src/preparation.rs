@@ -255,6 +255,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("remove dir");
     }
 
+    #[cfg(unix)]
     #[test]
     fn preflight_passes_parts_operation_override_and_adopts_dotenv_pins() {
         use std::os::unix::fs::PermissionsExt;
@@ -358,6 +359,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("remove dir");
     }
 
+    #[cfg(unix)]
     #[test]
     fn preflight_surfaces_failure_decision_and_honors_cancellation() {
         use std::os::unix::fs::PermissionsExt;

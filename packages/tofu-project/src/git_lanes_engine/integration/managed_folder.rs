@@ -17,11 +17,13 @@ use crate::managed_repo_core::{
 };
 use crate::managed_repo_core::{mr_build_manifest, mr_validate_repo_layout};
 use fs2::FileExt;
+#[cfg(unix)]
 use rustix::fs::{linkat, renameat_with, AtFlags, RenameFlags, CWD};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -606,14 +608,28 @@ fn sync_repository(directory: &Path) -> ProjectResult<()> {
 }
 
 fn validate_root_identity(root: &Path, root_handle: &File) -> ProjectResult<()> {
-    let identity = root_handle.metadata().map_err(os_error)?;
-    let current = root.symlink_metadata().map_err(os_error)?;
-    if (identity.dev(), identity.ino()) != (current.dev(), current.ino()) {
-        return Err(ProjectError::workspace_busy(
-            "Managed project folder moved during preparation",
-        ));
+    #[cfg(unix)]
+    {
+        let identity = root_handle.metadata().map_err(os_error)?;
+        let current = root.symlink_metadata().map_err(os_error)?;
+        if (identity.dev(), identity.ino()) != (current.dev(), current.ino()) {
+            return Err(ProjectError::workspace_busy(
+                "Managed project folder moved during preparation",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = root_handle;
+        let current = root.symlink_metadata().map_err(os_error)?;
+        if !current.is_dir() || fs::canonicalize(root).map_err(os_error)? != root {
+            return Err(ProjectError::workspace_busy(
+                "Managed project folder moved during preparation",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn install(
@@ -623,33 +639,64 @@ fn install(
     guide: Option<&Path>,
 ) -> ProjectResult<()> {
     validate_root_identity(root, root_handle)?;
-    let relative = candidate
-        .strip_prefix(root)
-        .map_err(|_| lane_err("Managed repository candidate is outside the project folder"))?;
-    if let Some(guide) = guide {
-        linkat(CWD, guide, root_handle, GUIDANCE, AtFlags::empty())
-            .map_err(|error| os_error(error.into()))?;
-    }
-    if let Err(error) = renameat_with(
-        root_handle,
-        relative,
-        root_handle,
-        ".git",
-        RenameFlags::NOREPLACE,
-    ) {
+    #[cfg(unix)]
+    {
+        let relative = candidate
+            .strip_prefix(root)
+            .map_err(|_| lane_err("Managed repository candidate is outside the project folder"))?;
         if let Some(guide) = guide {
-            let placed = root.join(GUIDANCE);
-            if let (Ok(original), Ok(current)) =
-                (guide.symlink_metadata(), placed.symlink_metadata())
-            {
-                if (original.dev(), original.ino()) == (current.dev(), current.ino()) {
-                    let _ = fs::remove_file(placed);
+            linkat(CWD, guide, root_handle, GUIDANCE, AtFlags::empty())
+                .map_err(|error| os_error(error.into()))?;
+        }
+        if let Err(error) = renameat_with(
+            root_handle,
+            relative,
+            root_handle,
+            ".git",
+            RenameFlags::NOREPLACE,
+        ) {
+            if let Some(guide) = guide {
+                let placed = root.join(GUIDANCE);
+                if let (Ok(original), Ok(current)) =
+                    (guide.symlink_metadata(), placed.symlink_metadata())
+                {
+                    if (original.dev(), original.ino()) == (current.dev(), current.ino()) {
+                        let _ = fs::remove_file(placed);
+                    }
                 }
             }
+            return Err(os_error(error.into()));
         }
-        return Err(os_error(error.into()));
+        root_handle.sync_all().map_err(os_error)
     }
-    root_handle.sync_all().map_err(os_error)
+    #[cfg(not(unix))]
+    {
+        let _relative = candidate
+            .strip_prefix(root)
+            .map_err(|_| lane_err("Managed repository candidate is outside the project folder"))?;
+        let git_target = root.join(".git");
+        if exists(&git_target)? {
+            return Err(os_error(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Git directory already exists",
+            )));
+        }
+        if let Some(guide) = guide {
+            fs::hard_link(guide, root.join(GUIDANCE)).map_err(os_error)?;
+        }
+        if let Err(error) = fs::rename(candidate, &git_target) {
+            if let Some(guide) = guide {
+                let placed = root.join(GUIDANCE);
+                if let (Ok(original), Ok(current)) = (fs::read(guide), fs::read(&placed)) {
+                    if original == current {
+                        let _ = fs::remove_file(placed);
+                    }
+                }
+            }
+            return Err(os_error(error));
+        }
+        Ok(())
+    }
 }
 
 fn existing_repository(

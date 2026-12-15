@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -56,9 +57,13 @@ struct DotenvWitness {
 }
 
 fn dotenv_witness(metadata: &fs::Metadata) -> Option<DotenvWitness> {
+    #[cfg(unix)]
+    let (dev, ino) = (metadata.dev(), metadata.ino());
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
     Some(DotenvWitness {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
+        dev,
+        ino,
         size: metadata.len(),
         modified: metadata.modified().ok()?,
     })
@@ -183,6 +188,7 @@ pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result
         return Err(".env exceeds its size budget".into());
     }
     if encoded == raw && path.exists() {
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         return Ok(());
     }
@@ -196,11 +202,11 @@ pub fn update_dotenv_file(path: &Path, updates: &Env, remove: &[&str]) -> Result
         (crate::timing::now() * 1e6) as u64
     ));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(&encoded)?;
         file.flush()?;
         file.sync_all()?;

@@ -33,6 +33,7 @@ use tokio::io::AsyncReadExt;
 /// `MCP_CONNECT_TIMEOUT`: a handshake that never completes is a crash, not a wait.
 pub const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// `OOM_SCORE_ADJ_MAX`: Tofu-started work is the kernel's first OOM victim.
+#[cfg(unix)]
 const OOM_SCORE_ADJ_MAX: &[u8] = b"1000";
 
 pub struct RmcpSession {
@@ -694,6 +695,7 @@ pub struct OwnedEnvContext {
 
 /// `packages/tofu-core-rs/src/tools_catalog/process_environment.resolve_executable`: `shutil.which` against the
 /// mapping the child receives, made absolute.
+#[cfg(unix)]
 pub fn resolve_executable(command: &str, env: &Env) -> Option<String> {
     let runnable = |path: &str| {
         let p = std::path::Path::new(path);
@@ -716,6 +718,107 @@ pub fn resolve_executable(command: &str, env: &Env) -> Option<String> {
         .map(|dir| crate::pyos::join(dir, command))
         .find(|candidate| runnable(candidate))
         .map(|candidate| crate::vendor::abspath(&candidate))
+}
+
+/// Windows executable discovery against the child's `PATH` and `PATHEXT` (`.exe`/`.cmd`/`.bat`/`.com`).
+#[cfg(not(unix))]
+pub fn resolve_executable(command: &str, env: &Env) -> Option<String> {
+    if command.is_empty() {
+        return None;
+    }
+    let runnable = |path: &std::path::Path| {
+        let text = path.to_string_lossy();
+        path.exists() && crate::vendor::access_x(&text) && !path.is_dir()
+    };
+    let pathext = windows_pathext(env);
+    let lower = command.to_ascii_lowercase();
+    let has_pathext = pathext
+        .iter()
+        .any(|ext| lower.ends_with(&ext.to_ascii_lowercase()));
+
+    if command.contains('/') || command.contains('\\') {
+        let mut candidates = Vec::with_capacity(pathext.len() + 1);
+        if has_pathext {
+            candidates.push(std::path::PathBuf::from(command));
+        }
+        for ext in &pathext {
+            candidates.push(std::path::PathBuf::from(format!("{command}{ext}")));
+        }
+        if !has_pathext {
+            candidates.push(std::path::PathBuf::from(command));
+        }
+        return candidates
+            .into_iter()
+            .find(|candidate| runnable(candidate))
+            .map(|candidate| crate::vendor::abspath(&candidate.to_string_lossy()));
+    }
+
+    let path = env
+        .get("PATH")
+        .or_else(|| {
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+                .map(|(_, value)| value)
+        })
+        .cloned()
+        .unwrap_or_default();
+    if path.is_empty() {
+        return None;
+    }
+    let mut names = Vec::with_capacity(pathext.len() + 1);
+    if has_pathext {
+        names.push(command.to_string());
+    }
+    for ext in &pathext {
+        names.push(format!("{command}{ext}"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for raw_dir in path.split(';') {
+        let dir = raw_dir.trim().trim_matches('"');
+        if dir.is_empty() || !seen.insert(dir.to_ascii_lowercase()) {
+            continue;
+        }
+        let base = std::path::Path::new(dir);
+        for name in &names {
+            let candidate = base.join(name);
+            if runnable(&candidate) {
+                return Some(crate::vendor::abspath(&candidate.to_string_lossy()));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn windows_pathext(env: &Env) -> Vec<String> {
+    let raw = env
+        .get("PATHEXT")
+        .or_else(|| {
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+                .map(|(_, value)| value)
+        })
+        .map(String::as_str)
+        .unwrap_or("");
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_string()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect();
+    if exts.is_empty() {
+        exts = [".exe", ".cmd", ".bat", ".com"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    }
+    exts
 }
 
 struct StderrRing {
@@ -987,6 +1090,7 @@ impl Connector for RmcpConnector {
         })?;
         let mut cmd = tokio::process::Command::new(&resolved);
         cmd.args(&args).env_clear().envs(&env);
+        #[cfg(unix)]
         // SAFETY: the pre-exec hook only performs async-signal-safe open/write/close.
         unsafe {
             cmd.pre_exec(|| {
@@ -1004,7 +1108,17 @@ impl Connector for RmcpConnector {
             });
         }
         let mut wrapped = process_wrap::tokio::CommandWrap::from(cmd);
+        #[cfg(unix)]
         wrapped.wrap(process_wrap::tokio::ProcessSession);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut flags = process_wrap::tokio::CreationFlags(Default::default());
+            flags.0 .0 = CREATE_NO_WINDOW;
+            wrapped.wrap(flags);
+            wrapped.wrap(process_wrap::tokio::JobObject);
+            wrapped.wrap(process_wrap::tokio::KillOnDrop);
+        }
         let (transport, stderr) = rmcp::transport::TokioChildProcess::builder(wrapped)
             .stderr(std::process::Stdio::piped())
             .spawn()

@@ -9,9 +9,8 @@ import {
   EDIT_FAILURE_LIMITS,
   EDIT_FAILURE_TOOL_NAMES,
   knownEditErrorKind,
-  parseEditOutcomeBody,
-  parseEditOutcomeEntries,
-  unwrapEditResultProjection,
+  readStructuredEditOutcomes,
+  unwrapEditResultSummary,
   type EditOutcomeEntry,
 } from './tool-edit-outcome-parsing';
 import {
@@ -179,45 +178,36 @@ export function createWriteResultRenderers(
     const authoritative = authoritativeResultText(round);
     const deferred = record(round._snapshotToolResult);
     const isDeferred = typeof deferred.preview === 'string' && typeof deferred.chars === 'number';
-    const unwrapped = unwrapEditResultProjection(authoritative?.text
-      ?? (isDeferred ? String(deferred.preview) : ''));
+    const entries = readStructuredEditOutcomes(round);
+    const unwrapped = entries.length
+      ? ''
+      : unwrapEditResultSummary(authoritative?.text
+        ?? (isDeferred ? String(deferred.preview) : ''));
     const parseSource = unwrapped.trim();
-    const entries = parseEditOutcomeEntries(parseSource);
-    // A gate/whole-call failure has no [N] outcome lines. Empty metadata
-    // rows must not suppress that retained error or produce empty folds.
-    let wholeCallKind = '';
-    let wholeCallReason = entries.length ? '' : parseSource;
-    const singleMatch = wholeCallReason.match(
-      /^(?:Diff|Insert|Write) failed(?:\s+\[([a-z][a-z0-9-]*)\])?:\s*([\s\S]*)$/,
-    );
-    if (singleMatch) {
-      wholeCallKind = knownEditErrorKind(singleMatch[1] || '');
-      wholeCallReason = singleMatch[2].trim();
-    }
+    // Whole-call failures without structured per-edit outcomes keep their
+    // retained summary verbatim (no client-side `[N] FAIL` regex parsing).
+    const wholeCallKind = '';
+    const wholeCallReason = entries.length ? '' : parseSource;
     const unavailableReason = translate(isDeferred
       ? 'tool.resultDeferred' : 'tool.editFailureUnavailable');
-    // A rendered gate notice already explains the failed call above;
-    // repeating "details were not retained" in every row adds no evidence.
     const gateNoticeHtml = writeGateNoticeHtml(round, resultMetadata);
 
     const editSummaries = Array.isArray(resultMetadata.editSummaries)
       ? resultMetadata.editSummaries.map(record)
       : [];
 
-    // A compacted round loses its raw outcome text; the handler-stamped
-    // per-edit metadata still carries target/status/detail for every edit.
-    // The metadata detail line reuses the same ``path [op] [kind]: message``
-    // shape, so it parses through the same body splitter.
     const fallbackEntries: EditOutcomeEntry[] = editSummaries.map(
       (summary, index) => {
-        const parsed = parseEditOutcomeBody(stringField(summary, 'detail'));
+        const detail = stringField(summary, 'detail').trim();
+        const rawKind = stringField(summary, 'errorKind');
+        const kind = knownEditErrorKind(rawKind) || (stringField(summary, 'status') === 'fail' ? wholeCallKind : '');
         return Object.freeze({
           index: index + 1,
           ok: stringField(summary, 'status') !== 'fail',
-          path: parsed.path || stringField(summary, 'path'),
-          operation: parsed.operation || stringField(summary, 'operation'),
-          kind: parsed.kind || (stringField(summary, 'status') === 'fail' ? wholeCallKind : ''),
-          message: (parsed.message || (stringField(summary, 'status') === 'fail'
+          path: stringField(summary, 'path'),
+          operation: stringField(summary, 'operation'),
+          kind,
+          message: (detail || (stringField(summary, 'status') === 'fail'
             ? wholeCallReason || (gateNoticeHtml ? '' : unavailableReason) : ''))
             .slice(0, EDIT_FAILURE_LIMITS.tooltipChars),
         });
@@ -367,17 +357,12 @@ export function createWriteResultRenderers(
     // retained" row line would only repeat its absence.
     const gateNoticeHtml = writeGateNoticeHtml(round, resultMetadata);
 
-    // Failed edits carry no diff, but the tool still returned a per-edit
-    // `[N] FAIL ...` line to the model. Recover those lines from the
-    // authoritative result text so a failed row stays expandable; compacted
-    // rounds lose the raw text and fall back to the metadata detail.
+    // Read Rust-projected per-edit outcomes directly so failed rows stay
+    // expandable without client-side `[N] FAIL` regex parsing.
     const failureLineByIndex = new Map<number, string>();
-    const authoritative = authoritativeResultText(round);
-    if (authoritative) {
-      for (const entry of parseEditOutcomeEntries(unwrapEditResultProjection(authoritative.text))) {
-        if (!entry.ok && !failureLineByIndex.has(entry.index)) {
-          failureLineByIndex.set(entry.index, entry.body || entry.message);
-        }
+    for (const entry of readStructuredEditOutcomes(round)) {
+      if (!entry.ok && !failureLineByIndex.has(entry.index)) {
+        failureLineByIndex.set(entry.index, entry.body || entry.message);
       }
     }
 

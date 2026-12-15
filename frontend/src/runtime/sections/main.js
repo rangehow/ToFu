@@ -1052,28 +1052,12 @@ function restoreConversationSettingsToComposer(conv, modelEligible) {
   _updateAutoApplyUI();
   // Project attachment is independent from everyday capabilities and Flow.
   if (typeof _applyChatModeUI === 'function') _applyChatModeUI('chat');
-  /* Restore the image gen model + batch count + aspect + resolution from conv settings */
+  /* Restore the image gen model + parameters from conv settings */
   if (conv.imageGenModel) _igSelectedModel = conv.imageGenModel;
   _igSelectedProviderId = conv.imageGenProviderId || '';
-  if (conv.imageGenCount) {
-    _igSelectedCount = conv.imageGenCount;
-    document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', parseInt(b.dataset.count) === _igSelectedCount));
-    const genText = document.querySelector('.ig-gen-text');
-    if (genText) genText.textContent = _igSelectedCount > 1 ? t('main.igBatchGo', { n: _igSelectedCount }) : t('main.igGenerate');
-  }
-  /* Restore aspect ratio selection */
-  if (conv.imageGenAspect) {
-    _igSelectedAspect = conv.imageGenAspect;
-    document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.ar === _igSelectedAspect));
-  }
-  /* Restore resolution selection */
-  if (conv.imageGenResolution) {
-    _igSelectedResolution = conv.imageGenResolution;
-    document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-      b.classList.toggle('active', b.dataset.res === _igSelectedResolution));
-  }
+  if (conv.imageGenCount) _igSelectedCount = conv.imageGenCount;
+  if (conv.imageGenAspect) _igSelectedAspect = conv.imageGenAspect;
+  if (conv.imageGenResolution) _igSelectedResolution = conv.imageGenResolution;
   /* Auto-translate toggle: restore the per-conv frozen value, BUT never pull
    *   a live global-ON down to a conv that was frozen OFF — otherwise opening
    *   an old conversation silently turns the user's global "auto-translate on"
@@ -1134,14 +1118,6 @@ function _resetToolsToDefaults() {
   _igSelectedResolution = '1K';
   _igSelectedCount = 1;
   _igSelectedProviderId = '';
-  document.querySelectorAll('#igAspectBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.ar === '1:1'));
-  document.querySelectorAll('#igResolutionBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', b.dataset.res === '1K'));
-  document.querySelectorAll('#igCountBar .ig-pill').forEach(b =>
-    b.classList.toggle('active', parseInt(b.dataset.count) === 1));
-  const genText = document.querySelector('.ig-gen-text');
-  if (genText) genText.textContent = t('toolbar.generate');
   if (typeof updateSubmenuCounts === 'function') updateSubmenuCounts();
   /* Reflow toolbar after resetting tools (toolbar width may differ). */
   _scheduleReflow();

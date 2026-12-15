@@ -18,7 +18,7 @@
 - `settings-presenters` (`settings.js`, `settings/*.js`, `widgets/*.js`)
 - `paper-reader-presenters` (`paper/report.js`, `paper-reader.js`) & `paper-media-presenters` (`paper/podcast.js`, `paper/video.js`)
 - `orchestration-presenters` (`orchestration*.js` — node graph studio)
-- `project-presenters`, `project-brain`, `myday-presenters`, `knowledge-presenters`, `browser-extension-presenters`, `diagnostics-presenters`, `compaction-viewer-presenters`, `utility-panels` (`update.js`, `timer.js`), `image-generation`, `artifacts`, `cost-popover`, `translation`, `upload`.
+- `project-presenters`, `project-brain`, `myday-presenters`, `knowledge-presenters`, `browser-extension-presenters`, `diagnostics-presenters`, `compaction-viewer-presenters`, `utility-panels` (`update.js`, `timer.js`), `artifacts`, `cost-popover`, `translation`, `upload`. (Legacy `image-generation` was retired in favor of typed `frontend/src/features/media-studio/`.)
 
 ## Migration Rule
 

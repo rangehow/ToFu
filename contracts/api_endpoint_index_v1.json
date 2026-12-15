@@ -17129,6 +17129,83 @@
       ]
     },
     {
+      "method": "GET",
+      "path": "/api/v4/slides/manifest",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Inspect an editable workspace PPTX deck manifest, elements, notes, and theme presets",
+      "tags": [
+        "slides"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/slides.rs",
+      "handler": "slides_manifest",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/slides.rs"
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/slides/page-html",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "summary": "Render a single workspace PPTX slide page to sandboxed HTML+SVG preview",
+      "tags": [
+        "slides"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/slides.rs",
+      "handler": "slides_page_html",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/slides.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/slides/patch",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Apply live edits or zero-LLM theme restyling to a workspace PPTX deck and re-export",
+      "tags": [
+        "slides"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/slides.rs",
+      "handler": "slides_patch",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/slides.rs"
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/slides/to-video",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Deterministically render an editable PPTX deck into a narrated MP4 with subtitles and ducked BGM",
+      "tags": [
+        "slides"
+      ],
+      "scope": "",
+      "public": false,
+      "requiredScopes": null,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/slides.rs",
+      "handler": "slides_to_video",
+      "nativeOwner": [
+        "packages/tofu-front-rs/host/src/routes/slides.rs"
+      ]
+    },
+    {
       "method": "POST",
       "path": "/api/v4/swarm/abort/<task_id>",
       "transport": "http",

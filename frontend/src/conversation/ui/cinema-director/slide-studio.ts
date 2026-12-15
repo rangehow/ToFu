@@ -180,7 +180,7 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="undo" data-studio-undo disabled>${escapeHtml(t("slideStudio.undo"))}</button>`
       + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="redo" data-studio-redo disabled>${escapeHtml(t("slideStudio.redo"))}</button>`
       + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="to-narrated-video" data-studio-to-video>${escapeHtml(t("slideStudio.toVideo"))}</button>`
-      + `<a class="cinema-btn cinema-btn-secondary" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(baseName(deckPath))}">${escapeHtml(t("slideStudio.downloadPptx"))}</a>`
+      + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="download-pptx" data-download-url="${escapeHtml(downloadUrl)}">${escapeHtml(t("slideStudio.downloadPptx"))}</button>`
       + `<button type="button" class="cinema-btn cinema-btn-secondary" data-studio-action="close">${escapeHtml(t("slideStudio.close"))}</button>`
       + `</div></div>`
       + `<div class="slide-studio-theme-bar" data-studio-theme-bar></div>`
@@ -612,6 +612,31 @@ export async function openSlideStudio(opts: SlideStudioOptions): Promise<void> {
       } else {
         void submitTurnIntent(convId, intent);
       }
+      return;
+    }
+    if (action === "download-pptx") {
+      ev.preventDefault();
+      const url = target.dataset.downloadUrl || (api.cinemaFileUrl ? api.cinemaFileUrl(convId, deckPath) : "");
+      if (!url) return;
+      const pages = manifest?.pages?.length || manifest?.slide_count || 1;
+      void import("../../../features/licensing/upgrade-gate").then(({ runStudioExportGate }) =>
+        runStudioExportGate({
+          kind: "slides_pptx",
+          feature: "slides_morph_clean_export",
+          title: manifest?.title || baseName(deckPath),
+          pages,
+          doc,
+          onProceed: () => {
+            const link = doc.createElement("a");
+            link.href = url;
+            link.download = baseName(deckPath);
+            link.rel = "noopener";
+            doc.body.appendChild(link);
+            link.click();
+            link.remove();
+          },
+        }),
+      );
       return;
     }
     if (action === "to-narrated-video") {

@@ -13,7 +13,8 @@
 import { apiTransport } from '../../api/transport';
 import { createEndpointPorts } from '../../api/endpoint-registry/ports';
 import { createMediaEndpoints } from '../../api/endpoint-registry/media';
-import { submitTurnIntent } from '../../conversation/application/turn-intent';
+import { submitTurnIntent, type TypedTurnIntent } from '../../conversation/application/turn-intent';
+import { isTaskPushConnected, subscribeTaskPushReconnect } from '../../core/task-event-transport';
 import { _i18nLang, t } from '../../i18n';
 
 export type MediaStudioApiClient = ReturnType<typeof createMediaEndpoints>;
@@ -61,6 +62,7 @@ export interface MediaStudioRuntimePorts {
   enterCreativeMode?: () => void;
   onJobUpdated?: (job: MediaGenerationJob) => void;
   notify?: (message: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
+  submitIntent?: (convId: string, intent: TypedTurnIntent) => void | Promise<unknown>;
   subscribePush?: (
     channel: string,
     taskId: string,
@@ -117,6 +119,7 @@ export class UnifiedMediaStudioController {
   };
   private pollTimers = new Map<string, ReturnType<typeof setInterval>>();
   private pushUnsubscribe: (() => void) | null = null;
+  private reconnectUnsubscribe: (() => void) | null = null;
   private modelDropdownOpen = false;
   private mountedToolbar: HTMLElement | null = null;
   private galleryOverlay: HTMLElement | null = null;
@@ -339,6 +342,11 @@ export class UnifiedMediaStudioController {
     }
   }
 
+  async cancelActiveJobs(): Promise<void> {
+    const active = this.state.jobs.filter((job) => !isTerminalStatus(job.status));
+    await Promise.all(active.map((job) => this.cancelJob(job.generation_id).catch(() => undefined)));
+  }
+
   remixFromCard(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
     this.ports.enterCreativeMode?.();
     const targetModality: MediaModality = card.modality === 'video' ? 'video' : 'image';
@@ -363,9 +371,8 @@ export class UnifiedMediaStudioController {
   handoffToSlides(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
     const chosen = asset || card.assets[0];
     const refUrl = chosen?.url || '';
-    this.closeGallery();
-    this.ports.exitCreativeMode?.();
-    void submitTurnIntent('', {
+    const convId = this.ports.getActiveConversationId?.() || '';
+    const intent: TypedTurnIntent = {
       intent: 'slides.from_media',
       params: {
         assetUrl: refUrl,
@@ -373,7 +380,13 @@ export class UnifiedMediaStudioController {
         prompt: card.prompt || '',
       },
       displayLabel: '将已生成视觉素材融入演示幻灯片',
-    }).then(() => {
+    };
+    this.closeGallery();
+    this.ports.exitCreativeMode?.();
+    const dispatch = this.ports.submitIntent
+      ? Promise.resolve(this.ports.submitIntent(convId, intent))
+      : submitTurnIntent(convId, intent);
+    void dispatch.then(() => {
       this.ports.notify?.('已发送幻灯片制作意图', 'success');
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -384,9 +397,8 @@ export class UnifiedMediaStudioController {
   handoffToVideo(card: UnifiedMediaCardModel, asset?: UnifiedMediaAssetView): void {
     const chosen = asset || card.assets[0];
     const refUrl = chosen?.url || '';
-    this.closeGallery();
-    this.ports.exitCreativeMode?.();
-    void submitTurnIntent('', {
+    const convId = this.ports.getActiveConversationId?.() || '';
+    const intent: TypedTurnIntent = {
       intent: 'video.from_media',
       params: {
         assetUrl: refUrl,
@@ -395,7 +407,13 @@ export class UnifiedMediaStudioController {
         prompt: card.prompt || '',
       },
       displayLabel: '将已生成素材导入解说视频制作流程',
-    }).then(() => {
+    };
+    this.closeGallery();
+    this.ports.exitCreativeMode?.();
+    const dispatch = this.ports.submitIntent
+      ? Promise.resolve(this.ports.submitIntent(convId, intent))
+      : submitTurnIntent(convId, intent);
+    void dispatch.then(() => {
       this.ports.notify?.('已发送解说视频制作意图', 'success');
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -440,6 +458,8 @@ export class UnifiedMediaStudioController {
     this.pollTimers.clear();
     this.pushUnsubscribe?.();
     this.pushUnsubscribe = null;
+    this.reconnectUnsubscribe?.();
+    this.reconnectUnsubscribe = null;
   }
 
   private syncModelSelectionForModality(modality: MediaModality): void {
@@ -521,10 +541,20 @@ export class UnifiedMediaStudioController {
       }
     });
     if (typeof unsub === 'function') this.pushUnsubscribe = unsub;
+    if (!this.reconnectUnsubscribe) {
+      this.reconnectUnsubscribe = subscribeTaskPushReconnect(() => {
+        if (this.state.jobs.some((job) => !isTerminalStatus(job.status))) {
+          void this.refreshJobs();
+        }
+      });
+    }
   }
 
   private ensureJobPolling(generationId: string): void {
     if (this.pollTimers.has(generationId)) return;
+    // Push-first: when PushHub is connected and subscribed on `media_generation`,
+    // live frames + onReconnect drive progress with zero periodic polling.
+    if (this.pushUnsubscribe && isTaskPushConnected()) return;
     const timer = setInterval(() => {
       void this.api.getGeneration(generationId).then((job: MediaGenerationJob | null) => {
         if (!job) {

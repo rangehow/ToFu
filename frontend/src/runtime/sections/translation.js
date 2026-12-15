@@ -175,7 +175,8 @@ async function _settleTranslationTask(conv, turnId, taskId, result) {
 }
 
 function _translationPushConnected() {
-  return typeof pushIsConnected === 'function' && pushIsConnected() === true;
+  const fn = typeof runtimeScope !== 'undefined' ? runtimeScope.pushIsConnected : undefined;
+  return typeof fn === 'function' && fn() === true;
 }
 
 async function _waitForTranslationSettlement({

@@ -1554,8 +1554,8 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Model shows the reasoning editor only when it declares reasoning support.
   The Settings composition publishes `modelCapabilityLabel` and
   `modelMediaPriceSummary` to the retained supply matrix, which keeps no label
-  map of its own. `frontend/src/features/image/composer-constraints.ts`
-  decides which image composer options a routed Model's `media_profile`
+  map of its own. `frontend/src/features/media-studio/parameter-controls.ts`
+  decides which multimodal composer options a routed Model's parameter schema
   supports.
 - Vendor grouping for model pickers lives in the pure
   `frontend/src/core/model-group.ts` policy. The ESM composition boundary

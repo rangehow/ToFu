@@ -1,6 +1,10 @@
 /**
- * Pure edit-outcome parsing, closed edit-error taxonomy, and repair-kind badge
- * rendering for settled edit tool rounds.
+ * Structured edit-outcome projection reader, display taxonomy, and repair-kind
+ * badge rendering for settled edit tool rounds.
+ *
+ * Raw `[N] OK/FAIL/SKIP` text parsing lives in Rust (`tofu-turn-lifecycle::
+ * structured_projection::parse_edit_outcomes_for_round`) and is delivered on
+ * `round.editOutcomes[]`. This module performs zero text regex parsing.
  */
 
 import { escapeHtmlText } from '../../html-safety';
@@ -16,13 +20,7 @@ export const EDIT_FAILURE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'insert_contents',
 ]);
 
-/* Mirror of the edit-failure taxonomy stamped server-side
-   (packages/tofu-project/src EK_*): every edit-surface failure
-   carries one of these kinds as a bracketed tag on its `[N] FAIL` line. The
-   card renders the tag as a per-category chip so the repair move is visible
-   at a glance; the full model-facing reason stays on the row tooltip and in
-   the expanded detail block. Kinds are closed — an unrecognized bracket
-   stays part of the message rather than minting a chip. */
+/* Closed display map for Rust-stamped `TurnToolEditOutcome.errorKind` chips. */
 export const EDIT_ERROR_KINDS: Readonly<Record<string, Readonly<{
   className: string;
   explanation: string;
@@ -81,11 +79,44 @@ export type EditOutcomeEntry = Readonly<{
   message: string;
 }>;
 
-/* A settled error round carries the sparse model projection
-   (``{"status":"error","summary":"Applied 0/1 edits…"}``), never the internal
-   envelope. Unwrap that one semantic field so outcome lines parse the same
-   as the legacy plain-text form. Anything else stays byte-verbatim. */
-export function unwrapEditResultProjection(text: string): string {
+export function knownEditErrorKind(value: string): string {
+  return Object.prototype.hasOwnProperty.call(EDIT_ERROR_KINDS, value)
+    ? value
+    : '';
+}
+
+/** Read Rust-projected `round.editOutcomes[]` (`TurnToolEditOutcome[]`) directly. */
+export function readStructuredEditOutcomes(round: UnknownRecord): EditOutcomeEntry[] {
+  const raw = round.editOutcomes;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const entries: EditOutcomeEntry[] = [];
+  for (const item of raw.slice(0, EDIT_FAILURE_LIMITS.rows)) {
+    const row = record(item);
+    const index = typeof row.index === 'number' && Number.isFinite(row.index)
+      ? Math.max(0, Math.floor(row.index)) : entries.length + 1;
+    const rawKind = typeof row.errorKind === 'string' ? row.errorKind : '';
+    const kind = knownEditErrorKind(rawKind);
+    const rawMessage = typeof row.message === 'string' ? row.message.trimEnd() : '';
+    const message = rawMessage.length > EDIT_FAILURE_LIMITS.tooltipChars
+      ? `${rawMessage.slice(0, EDIT_FAILURE_LIMITS.tooltipChars)}…`
+      : rawMessage;
+    const rawBody = typeof row.body === 'string' ? row.body.trimEnd() : message;
+    const body = rawBody.slice(0, EDIT_FAILURE_LIMITS.tooltipChars);
+    entries.push(Object.freeze({
+      index,
+      ok: row.ok === true,
+      path: typeof row.path === 'string' ? row.path : '',
+      operation: typeof row.operation === 'string' ? row.operation : '',
+      kind,
+      message,
+      body,
+    }));
+  }
+  return entries;
+}
+
+/** Minimal unwrap for non-batch whole-call JSON error summaries (e.g. workspace-busy). */
+export function unwrapEditResultSummary(text: string): string {
   const trimmed = text.trim();
   if (!trimmed.startsWith('{') || trimmed.length > 200_000) return text;
   try {
@@ -102,114 +133,9 @@ export function unwrapEditResultProjection(text: string): string {
       }
     }
   } catch {
-    // The prefix resembled JSON; verbatim display remains authoritative.
+    // Keep verbatim text when JSON-looking string is not valid JSON.
   }
   return text;
-}
-
-export function knownEditErrorKind(value: string): string {
-  return Object.prototype.hasOwnProperty.call(EDIT_ERROR_KINDS, value)
-    ? value
-    : '';
-}
-
-/** Split a leading ``[kind]`` tag off an outcome body; closed taxonomy. */
-export function splitEditErrorKind(rest: string): Readonly<{
-  kind: string;
-  message: string;
-}> {
-  const match = rest.match(/^\[([a-z][a-z0-9-]*)\]\s*:?\s*([\s\S]*)$/);
-  if (match && knownEditErrorKind(match[1])) {
-    return Object.freeze({ kind: match[1], message: match[2].trim() });
-  }
-  return Object.freeze({ kind: '', message: rest.trim() });
-}
-
-export function parseEditOutcomeBody(body: string): Readonly<{
-  path: string;
-  operation: string;
-  kind: string;
-  message: string;
-}> {
-  // Kind-only, no path: ``[invalid-edit] Missing required field …``.
-  if (body.startsWith('[')) {
-    const tagged = splitEditErrorKind(body);
-    if (tagged.kind) {
-      return Object.freeze({
-        path: '', operation: '', kind: tagged.kind, message: tagged.message,
-      });
-    }
-  }
-  // edit_file shape: ``path [operation] [kind]: message`` (kind optional).
-  const operationMatch = body.match(
-    /^(\S+)\s+\[(replace|insert_after|insert_before)\]\s*([\s\S]*)$/,
-  );
-  if (operationMatch) {
-    const tagged = splitEditErrorKind(operationMatch[3]);
-    return Object.freeze({
-      path: operationMatch[1],
-      operation: operationMatch[2],
-      kind: tagged.kind,
-      message: tagged.message,
-    });
-  }
-  // Legacy batch shape: ``path: message``. The token must look path-like —
-  // a free-text gate refusal (``Refusing to write …``) stays whole.
-  const legacyMatch = body.match(/^(\S+?):\s+([\s\S]*)$/);
-  if (legacyMatch && /[./\\]/.test(legacyMatch[1])) {
-    return Object.freeze({
-      path: legacyMatch[1],
-      operation: '',
-      kind: '',
-      message: legacyMatch[2].trim(),
-    });
-  }
-  return Object.freeze({
-    path: '', operation: '', kind: '', message: body.trim(),
-  });
-}
-
-/* Parse the model-facing batch outcome text into per-edit entries. Lines
-   that do not open a new ``[N] OK/FAIL/SKIP`` marker continue the previous
-   entry's message (multi-line hints such as the "Most similar block"
-   excerpt ride the same failure). */
-export function parseEditOutcomeEntries(text: string): EditOutcomeEntry[] {
-  const entries: Array<{
-    body: string;
-    index: number;
-    ok: boolean;
-    path: string;
-    operation: string;
-    kind: string;
-    message: string;
-  }> = [];
-  for (const line of text.split('\n')) {
-    const head = line.match(/^\[(\d+)\]\s+(OK|FAIL|SKIP)\b\s*:?\s*([\s\S]*)$/);
-    if (head) {
-      const parsed = parseEditOutcomeBody(head[3]);
-      entries.push({
-        body: head[3],
-        index: Number(head[1]),
-        ok: head[2] === 'OK',
-        path: parsed.path,
-        operation: parsed.operation,
-        kind: parsed.kind,
-        message: parsed.message,
-      });
-    } else if (entries.length) {
-      const last = entries[entries.length - 1];
-      last.message = `${last.message}\n${line}`;
-      last.body = `${last.body}\n${line}`;
-    }
-  }
-  return entries.slice(0, EDIT_FAILURE_LIMITS.rows).map((entry) => {
-    let message = entry.message.replace(/\s+$/, '');
-    if (message.length > EDIT_FAILURE_LIMITS.tooltipChars) {
-      message = `${message.slice(0, EDIT_FAILURE_LIMITS.tooltipChars)}…`;
-    }
-    const body = entry.body.replace(/\s+$/, '').slice(0, EDIT_FAILURE_LIMITS.tooltipChars);
-    return Object.freeze({ ...entry, message, body });
-  });
 }
 
 export function renderRepairKindsHtml(value: unknown): string {

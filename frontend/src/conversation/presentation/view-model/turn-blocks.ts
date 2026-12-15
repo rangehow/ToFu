@@ -146,9 +146,10 @@ export function selectTurnBlocks(
     );
 
     if (block.kind === 'text' && turn.actor === 'assistant') {
-      const strippedDisplay = stripAssistantControlTokens(block.displayMarkdown);
+      const control = turn.projection.controlOutcome;
+      const strippedDisplay = stripAssistantControlTokens(block.displayMarkdown, control);
       if (strippedDisplay.isSilent || !strippedDisplay.cleaned.trim()) return [];
-      const strippedRaw = stripAssistantControlTokens(block.markdown);
+      const strippedRaw = stripAssistantControlTokens(block.markdown, control);
       const nextBlock = (strippedDisplay.cleaned !== block.displayMarkdown
           || strippedRaw.cleaned !== block.markdown)
         ? {

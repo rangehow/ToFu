@@ -1,8 +1,24 @@
-/** slides endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
-import type { EndpointPorts } from './contracts';
+/** Unified `/api/v4/slides/*` endpoint facade. */
+import type { EndpointPorts, JsonObject } from './contracts';
 export function createSlidesEndpoints(ports: EndpointPorts) {
   const { request, post, _resolve } = ports;
   const slides = {
+    manifest: (convId: string, filePath: string) =>
+      request('/api/v4/slides/manifest', {
+        method: 'GET',
+        query: { conv_id: convId, path: filePath },
+        onError: 'null',
+      }),
+    workspacePageHtmlUrl: (convId: string, filePath: string, page: number, rev?: number) =>
+      _resolve(
+        `/api/v4/slides/page-html?conv_id=${encodeURIComponent(convId)}`
+        + `&path=${encodeURIComponent(filePath)}&page=${encodeURIComponent(String(page))}`
+        + (rev ? `&v=${encodeURIComponent(String(rev))}` : ''),
+      ),
+    patchDeck: (body: JsonObject) =>
+      post('/api/v4/slides/patch', body),
+    toVideo: (body: JsonObject) =>
+      post('/api/v4/slides/to-video', body, { timeout: 0 }),
     pageFileUrl: (taskId: string, n: number, rev: number)     =>
       _resolve(`/api/v4/slides/${encodeURIComponent(taskId)}/pages/` +
                `${encodeURIComponent(n)}.png` + (rev ? `?v=${encodeURIComponent(rev)}` : '')),

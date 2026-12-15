@@ -79,11 +79,18 @@ describe('stripAssistantControlTokens', () => {
 });
 
 describe('classifyInternalWakeTurn', () => {
-  it('classifies every real coordinator wake format without leaking JSON or IDs', () => {
+  it('reads Rust-projected wakeEvent directly without client regex heuristics', () => {
     const workerDone = makeTurn({
       actor: 'virtual_user',
       projection: {
-        content: '[Worker Settlement Notice]\nstatus=completed assignment_id=asgn-9988 conversation_id=worker-abc\nTitle: Fix login redirect loop\nResult: Merged cleanly.',
+        content: '[Worker Settlement Notice]\nstatus=completed assignment_id=asgn-9988',
+        wakeEvent: {
+          kind: 'worker_settlement',
+          tone: 'success',
+          labelKey: 'conversation.wake.workerCompleted',
+          labelFallback: 'Task completed',
+          summary: 'Fix login redirect loop',
+        },
       },
     });
     expect(classifyInternalWakeTurn(workerDone)).toEqual({
@@ -97,7 +104,14 @@ describe('classifyInternalWakeTurn', () => {
     const workerFailed = makeTurn({
       actor: 'virtual_user',
       projection: {
-        content: '[Worker Settlement Notice]\nstatus=failed assignment_id=asgn-77\nTitle: Build iOS package',
+        content: '[Worker Settlement Notice]',
+        wakeEvent: {
+          kind: 'worker_settlement',
+          tone: 'danger',
+          labelKey: 'conversation.wake.workerFailed',
+          labelFallback: 'Task failed',
+          summary: 'Build iOS package',
+        },
       },
     });
     expect(classifyInternalWakeTurn(workerFailed)?.tone).toBe('danger');
@@ -106,7 +120,14 @@ describe('classifyInternalWakeTurn', () => {
     const watchdogWarn = makeTurn({
       actor: 'virtual_user',
       projection: {
-        content: '[Watchdog Notice · severity=warning]\nDo not call report_to_user unless needed.\nTitle: knowledge-restored lead idle for 25m',
+        content: '[Watchdog Notice · severity=warning]',
+        wakeEvent: {
+          kind: 'watchdog_alert',
+          tone: 'warning',
+          labelKey: 'conversation.wake.watchdogAlert',
+          labelFallback: 'Health alert',
+          summary: 'knowledge-restored lead idle for 25m',
+        },
       },
     });
     expect(classifyInternalWakeTurn(watchdogWarn)).toEqual({
@@ -120,21 +141,33 @@ describe('classifyInternalWakeTurn', () => {
     const watchEvent = makeTurn({
       actor: 'virtual_user',
       projection: {
-        content: '[Conversation Watch Event]\nEvent: waiting_for_user\nSummary: Worker requested approval for migration\nDetails: {"watch_id":"w-123","target_conv_id":"worker-9","status":"paused"}',
+        content: '[Conversation Watch Event]',
+        wakeEvent: {
+          kind: 'watch_event',
+          tone: 'info',
+          labelKey: 'conversation.wake.watchEvent',
+          labelFallback: 'Session update',
+          summary: 'waiting_for_user · Worker requested approval for migration',
+        },
       },
     });
     const classifiedWatch = classifyInternalWakeTurn(watchEvent);
     expect(classifiedWatch?.kind).toBe('watch_event');
     expect(classifiedWatch?.summary).toBe('waiting_for_user · Worker requested approval for migration');
-    expect(classifiedWatch?.summary).not.toContain('watch_id');
-    expect(classifiedWatch?.summary).not.toContain('{');
 
     const reportRelay = makeTurn({
       actor: 'human',
       kind: 'router_report_notice',
       projection: {
         origin: { blockId: 'origin', initiator: 'peer', sourceConversationId: 'coordinator-proj' },
-        content: '[Project report relay]\nProject: ToFu\nKind: delivery\nTitle: Shipped v2 search ranking',
+        content: '[Project report relay]',
+        wakeEvent: {
+          kind: 'project_report',
+          tone: 'success',
+          labelKey: 'conversation.wake.projectReport',
+          labelFallback: 'Project report',
+          summary: 'ToFu · Shipped v2 search ranking',
+        },
       },
     });
     expect(classifyInternalWakeTurn(reportRelay)).toEqual({
@@ -150,6 +183,13 @@ describe('classifyInternalWakeTurn', () => {
       projection: {
         origin: { blockId: 'origin', initiator: 'proactive' },
         content: 'Scheduled Watchdog review: inspect active leads and stalled workers.',
+        wakeEvent: {
+          kind: 'watchdog_check',
+          tone: 'muted',
+          labelKey: 'conversation.wake.watchdogCheck',
+          labelFallback: 'Scheduled check',
+          summary: 'inspect active leads and stalled workers.',
+        },
       },
     });
     expect(classifyInternalWakeTurn(scheduledReview)?.kind).toBe('watchdog_check');
@@ -234,13 +274,19 @@ describe('silent background turns & idle-wait detection', () => {
     expect(layout?.panel?.defaultOpen).toBe(false);
   });
 
-  it('recognizes historical Watchdog idle-wait prose in coordinator chats only', () => {
+  it('reads Rust-projected controlOutcome.idleWait without regex guessing', () => {
     const watchdogIdle = makeTurn({
       conversationId: 'coordinator-watchdog-1',
       actor: 'assistant',
       kind: 'reply',
       projection: {
         content: 'No action taken, nothing pending. [END_TURN: done]',
+        controlOutcome: {
+          silent: false,
+          endTurnReason: 'done',
+          idleWait: true,
+          displayContent: 'No action taken, nothing pending.',
+        },
         segments: [{ type: 'text', blockId: 'text:terminal', text: 'No action taken, nothing pending. [END_TURN: done]', terminal: true, deliverable: true }],
       },
     });

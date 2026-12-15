@@ -53,8 +53,7 @@ const skillsEntries = new Set([
 const paperEntries = new Set(['togglePaperMode']);
 const paperPreviewEntries = new Set(['_paperPreviewReceipts', '_paperPreviewDiscover', '_paperPreviewOpen']);
 const imageEntries = new Set([
-  'enterImageGenMode', 'exitImageGenMode', 'generateImageDirect', 'selectIgAspect',
-  'selectIgCount', 'selectIgModel', 'selectIgResolution', 'toggleIgModelDropdown',
+  'enterImageGenMode', 'exitImageGenMode', 'generateImageDirect',
   '_igCancelGeneration', '_igRetryGenerationTurn',
 ]);
 const projectBrainEntries = new Set([

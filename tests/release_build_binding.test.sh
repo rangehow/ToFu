@@ -411,6 +411,123 @@ assert_equals "$(json_field "$DERIVE_ONE" server.literals.0.file)" "packages/alp
 assert_equals "$(json_field "$DERIVE_ONE" engine.literals.0.file)" "packages/beta/src/main.rs" \
     "case D: the engine's literal comes from the engine's own package"
 
+# ════════════════════════════════════════════════════════════════════════════
+# case E: multicall hardlink (e.g. tofu-engine -> tofu-server) binds to source
+#
+# When a build plan omits a separate `-p ... --bin ...` for a multicall alias
+# and declares it in `multicallLinks`, the verifier resolves the alias through
+# its link source instead of refusing it as an unmapped binary, and still
+# refuses stale bytes at the alias path.
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case E: multicall hardlink resolves through plan.multicallLinks ==\n'
+CASE_E="$(new_fixture caseE)"
+cat > "$CASE_E/project/scripts/deploy_local.sh" <<'PLAN'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--print-build-plan" ]; then
+    cat <<'JSON'
+{
+  "schema": "tofu.build-plan/v1",
+  "provider": "cargo",
+  "profile": "release",
+  "locked": true,
+  "offline": true,
+  "targetDir": "target/release",
+  "command": "cargo build --release --locked --offline -p alpha --bin alpha",
+  "commandArgv": ["cargo", "build", "--release", "--locked", "--offline", "-p", "alpha", "--bin", "alpha"],
+  "generatedPaths": [],
+  "multicallLinks": [
+    {"source": "target/release/alpha", "target": "target/release/alpha-engine"}
+  ],
+  "artifacts": [
+    {"role": "server", "path": "target/release/alpha", "kind": "file"},
+    {"role": "engine", "path": "target/release/alpha-engine", "kind": "file"}
+  ]
+}
+JSON
+    exit 0
+fi
+echo "fixture deploy_local.sh implements --print-build-plan only" >&2
+exit 2
+PLAN
+chmod +x "$CASE_E/project/scripts/deploy_local.sh"
+run_builder "$CASE_E"
+assert_equals "$BUILD_RC" "0" "case E: multicall build succeeds"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
+    "case E: multicall receipt records verified=true"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verification.binaries.1.package)" "alpha" \
+    "case E: multicall alias resolves to link source package"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verification.binaries.1.literalStatus)" "present" \
+    "case E: multicall alias literals are present in its bytes"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verification.failures.length)" "0" \
+    "case E: multicall build has zero failures"
+
+# Replacing only the multicall alias with stale bytes must fail verification.
+rm -f "$CASE_E/project/target/release/alpha-engine"
+{
+    printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000'
+    printf 'the release build cannot name the tree its bytes came from\n'
+} > "$CASE_E/project/target/release/alpha-engine"
+chmod +x "$CASE_E/project/target/release/alpha-engine"
+run_builder "$CASE_E" --no-build
+assert_equals "$BUILD_RC" "7" "case E2: stale bytes at multicall alias exit 7"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "false" \
+    "case E2: stale multicall alias records verified=false"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verification.failures.0.role)" "engine" \
+    "case E2: stale multicall alias fails specifically on engine role"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verification.failures.0.reason)" "literal-absent" \
+    "case E2: stale multicall alias fails with literal-absent"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case F: `tests_*.rs` test-only modules never supply release literals
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case F: tests_*.rs modules are excluded from release literal derivation ==\n'
+CASE_F="$(new_fixture caseF)"
+cat > "$CASE_F/project/packages/alpha/src/tests_extra_coverage.rs" <<'RS'
+#[test]
+fn test_only_prose() {
+    let _ = "this test-only literal lives in a tests_ prefix file and never ships";
+}
+RS
+commit_in "$CASE_F/project" "add tests_*.rs module with test-only prose"
+run_builder "$CASE_F"
+assert_equals "$BUILD_RC" "0" "case F: build succeeds without expecting tests_*.rs literals"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
+    "case F: receipt is verified=true"
+assert_absent "$(derive_json "$CASE_F")" "tests_extra_coverage.rs" \
+    "case F: derive ignores tests_*.rs modules"
+
+# ════════════════════════════════════════════════════════════════════════════
+# case G: merge-commit comments (combined diff `++`) & inline `//` comments
+# ════════════════════════════════════════════════════════════════════════════
+printf '\n== case G: merge-commit comments and trailing line comments are ignored ==\n'
+CASE_G="$(new_fixture caseG)"
+git -C "$CASE_G/project" checkout -q -b topic-comments
+cat >> "$CASE_G/project/packages/alpha/src/main.rs" <<'RS'
+// A normal comment mentioning "never compiled into rodata bytes"
+/// A doc comment mentioning "collapsed into nothing to do at all"
+#[allow(dead_code)]
+fn helper_with_trailing_comment() -> usize {
+    42 // trailing comment mentioning "trailing prose comment never linked"
+}
+RS
+commit_in "$CASE_G/project" "topic adds comments with prose quotes"
+git -C "$CASE_G/project" checkout -q -
+printf '// sibling branch change\n' >> "$CASE_G/project/packages/beta/src/main.rs"
+commit_in "$CASE_G/project" "mainline touches beta so merge is non-fast-forward"
+git -C "$CASE_G/project" -c user.email=test@example.invalid -c user.name=TofuTest \
+    -c commit.gpgsign=false merge --no-ff -q -m "merge topic-comments" topic-comments
+DERIVE_G="$(derive_json "$CASE_G")"
+assert_absent "$DERIVE_G" "never compiled into rodata bytes" \
+    "case G: merge-commit // comment prose is not derived"
+assert_absent "$DERIVE_G" "collapsed into nothing to do at all" \
+    "case G: merge-commit /// doc-comment prose is not derived"
+assert_absent "$DERIVE_G" "trailing prose comment never linked" \
+    "case G: trailing inline // comment prose is not derived"
+run_builder "$CASE_G"
+assert_equals "$BUILD_RC" "0" "case G: build after merge commit with quoted comments succeeds"
+assert_equals "$(receipt_field "$BUILD_RECEIPT" verified)" "true" \
+    "case G: receipt is verified=true"
+
 printf '\n== summary ==\n'
 printf '%s passed, %s failed\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

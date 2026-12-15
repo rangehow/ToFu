@@ -12,6 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -50,6 +51,8 @@ impl std::error::Error for LockError {}
 #[derive(Debug)]
 pub struct InstanceLock {
     path: PathBuf,
+    #[cfg(not(unix))]
+    lock_path: PathBuf,
     file: Option<File>,
     owner: String,
     skipped: bool,
@@ -59,9 +62,13 @@ impl InstanceLock {
     /// Acquire `<data_dir>/.server.lock`.
     pub fn acquire(data_dir: &Path) -> Result<Self, LockError> {
         let path = data_dir.join(INSTANCE_LOCK_FILE);
+        #[cfg(not(unix))]
+        let lock_path = data_dir.join(format!("{INSTANCE_LOCK_FILE}.lck"));
         if skip_requested() {
             return Ok(Self {
                 path,
+                #[cfg(not(unix))]
+                lock_path,
                 file: None,
                 owner: format!("{}@{} (lock skipped)", std::process::id(), hostname()),
                 skipped: true,
@@ -69,36 +76,86 @@ impl InstanceLock {
         }
         std::fs::create_dir_all(data_dir)
             .map_err(|error| LockError::Io(format!("create {}: {error}", data_dir.display())))?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| LockError::Io(format!("open {}: {error}", path.display())))?;
-        if FileExt::try_lock_exclusive(&file).is_err() {
-            let mut prior = String::new();
-            let _ = file.read_to_string(&mut prior);
-            return Err(LockError::Busy {
-                owner: prior.lines().next().unwrap_or("unknown").trim().to_owned(),
-            });
+        #[cfg(unix)]
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|error| LockError::Io(format!("open {}: {error}", path.display())))?;
+            if FileExt::try_lock_exclusive(&file).is_err() {
+                let mut prior = String::new();
+                let _ = file.read_to_string(&mut prior);
+                return Err(LockError::Busy {
+                    owner: prior.lines().next().unwrap_or("unknown").trim().to_owned(),
+                });
+            }
+            let owner = format!("{}@{}", std::process::id(), hostname());
+            file.set_len(0)
+                .map_err(|error| LockError::Io(format!("truncate {}: {error}", path.display())))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| LockError::Io(format!("seek {}: {error}", path.display())))?;
+            file.write_all(format!("{owner}\n").as_bytes())
+                .map_err(|error| LockError::Io(format!("write {}: {error}", path.display())))?;
+            file.flush()
+                .map_err(|error| LockError::Io(format!("flush {}: {error}", path.display())))?;
+            Ok(Self {
+                path,
+                file: Some(file),
+                owner,
+                skipped: false,
+            })
         }
-        let owner = format!("{}@{}", std::process::id(), hostname());
-        file.set_len(0)
-            .map_err(|error| LockError::Io(format!("truncate {}: {error}", path.display())))?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| LockError::Io(format!("seek {}: {error}", path.display())))?;
-        file.write_all(format!("{owner}\n").as_bytes())
-            .map_err(|error| LockError::Io(format!("write {}: {error}", path.display())))?;
-        file.flush()
-            .map_err(|error| LockError::Io(format!("flush {}: {error}", path.display())))?;
-        Ok(Self {
-            path,
-            file: Some(file),
-            owner,
-            skipped: false,
-        })
+        #[cfg(not(unix))]
+        {
+            // On Windows, kernel byte-range locks are mandatory: locking
+            // `.server.lock` directly would prevent `tofu-manager` and
+            // `tofu doctor` from reading the `<pid>@<host>` owner line.
+            // Hold the kernel exclusive lock on a sibling `.server.lock.lck`
+            // sentinel and keep `.server.lock` readable at all times.
+            let lock_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|error| LockError::Io(format!("open {}: {error}", lock_path.display())))?;
+            if FileExt::try_lock_exclusive(&lock_file).is_err() {
+                let prior = std::fs::read_to_string(&path).unwrap_or_default();
+                let owner = prior
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                return Err(LockError::Busy { owner });
+            }
+            let owner = format!("{}@{}", std::process::id(), hostname());
+            let mut identity = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .map_err(|error| LockError::Io(format!("open {}: {error}", path.display())))?;
+            identity
+                .write_all(format!("{owner}\n").as_bytes())
+                .map_err(|error| LockError::Io(format!("write {}: {error}", path.display())))?;
+            identity
+                .flush()
+                .map_err(|error| LockError::Io(format!("flush {}: {error}", path.display())))?;
+            drop(identity);
+            Ok(Self {
+                path,
+                lock_path,
+                file: Some(lock_file),
+                owner,
+                skipped: false,
+            })
+        }
     }
 
     pub fn owner(&self) -> &str {
@@ -121,12 +178,28 @@ impl Drop for InstanceLock {
         }
         // Remove only when this process still owns the identity line; a
         // replacement may already have rewritten it after an unclean exit.
-        let mut current = String::new();
-        if let Some(mut file) = self.file.take() {
-            let _ = file.seek(SeekFrom::Start(0));
-            let _ = file.read_to_string(&mut current);
-            if current.lines().next().map(str::trim) == Some(self.owner.as_str()) {
-                let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        {
+            let mut current = String::new();
+            if let Some(mut file) = self.file.take() {
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.read_to_string(&mut current);
+                if current.lines().next().map(str::trim) == Some(self.owner.as_str()) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(lock_file) = self.file.take() {
+                if let Ok(current) = std::fs::read_to_string(&self.path) {
+                    if current.lines().next().map(str::trim) == Some(self.owner.as_str()) {
+                        let _ = std::fs::remove_file(&self.path);
+                    }
+                }
+                let _ = FileExt::unlock(&lock_file);
+                drop(lock_file);
+                let _ = std::fs::remove_file(&self.lock_path);
             }
         }
     }
@@ -145,6 +218,12 @@ fn hostname() -> String {
         .filter(|value| !value.is_empty())
         .or_else(|| {
             std::env::var("HOSTNAME")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| {
+            std::env::var("COMPUTERNAME")
                 .ok()
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())

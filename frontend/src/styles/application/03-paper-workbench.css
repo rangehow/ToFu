@@ -1,7 +1,9 @@
 /* Paper workbench: a reading spine and a compact Studio shelf. All visual
  * values reuse the shared theme; controls remain owned by the UI kit. */
 .paper-workbench-tabs{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
-.paper-workbench-navigation{flex-shrink:0;overflow-x:auto;scrollbar-width:thin}
+.paper-workbench-navigation{flex-shrink:0;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding:0 var(--space-2);background:var(--surface-panel)}
+.paper-workbench-navigation::-webkit-scrollbar{display:none}
+.paper-workbench-navigation>[role="tab"]{flex:0 0 auto;white-space:nowrap}
 .paper-workbench-tabs>[hidden]{display:none}
 .paper-workbench{overflow-y:auto;padding:var(--space-6);gap:var(--space-6);scrollbar-width:thin}
 .paper-workbench-header{border-bottom:1px solid var(--border);padding-bottom:var(--space-5)}

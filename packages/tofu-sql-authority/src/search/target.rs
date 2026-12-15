@@ -2,7 +2,6 @@
 //! (`_apply_turn_to_session` …) and `LocalSQLiteTurnSearchTarget`, the
 //! host-local disposable SQLite with corruption recovery and demand readers.
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -515,18 +514,23 @@ impl LocalTarget {
     fn prepare_directory(&self) -> Result<(), StartError> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
+        #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&self.directory)?;
         let link = std::fs::symlink_metadata(&self.directory)?;
         if link.file_type().is_symlink() || !self.directory.is_dir() {
             return Err(StartError("StorageError".into()));
         }
-        let info = std::fs::metadata(&self.directory)?;
-        if info.uid() != unsafe { libc::getuid() } {
-            return Err(StartError("StorageError".into()));
-        }
-        if info.mode() & 0o077 != 0 {
-            std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let info = std::fs::metadata(&self.directory)?;
+            if info.uid() != unsafe { libc::getuid() } {
+                return Err(StartError("StorageError".into()));
+            }
+            if info.mode() & 0o077 != 0 {
+                std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))?;
+            }
         }
         Ok(())
     }

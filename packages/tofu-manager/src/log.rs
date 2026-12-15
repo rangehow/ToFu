@@ -30,20 +30,19 @@ impl Level {
 
 /// Python logging's default `asctime`: local `YYYY-MM-DD HH:MM:SS,mmm`.
 pub fn asctime(epoch: f64) -> String {
-    let seconds = epoch.floor() as libc::time_t;
+    let seconds = epoch.floor() as i64;
     let millis = ((epoch - epoch.floor()) * 1000.0).floor() as u32;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&seconds, &mut tm);
-    }
+    let Some(civil) = crate::timing::local_civil(seconds) else {
+        return format!("1970-01-01 00:00:00,{:03}", millis.min(999));
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02},{:03}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
+        civil.year,
+        civil.month,
+        civil.day,
+        civil.hour,
+        civil.minute,
+        civil.second,
         millis.min(999)
     )
 }

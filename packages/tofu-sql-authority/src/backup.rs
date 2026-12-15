@@ -6,7 +6,6 @@ pub(crate) mod policy;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Failure, OpResult, StorageError};
+use crate::platform;
 use crate::session::Session;
 
 fn io(error: std::io::Error) -> Failure {
@@ -35,7 +35,7 @@ fn appended(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn sync_directory(path: &Path) -> OpResult<()> {
-    File::open(path).map_err(io)?.sync_all().map_err(io)
+    platform::sync_directory(path).map_err(io)
 }
 
 pub(crate) fn sync_file(path: &Path) -> OpResult<()> {
@@ -63,6 +63,7 @@ pub(crate) fn write_json(path: &Path, value: &Value) -> OpResult<()> {
     file.write_all(&crate::json::dumps_sorted(value)).map_err(io)?;
     file.write_all(b"\n").map_err(io)?;
     file.sync_all().map_err(io)?;
+    drop(file);
     fs::rename(replacement, path).map_err(io)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     sync_directory(parent)
@@ -80,27 +81,13 @@ pub(crate) fn checksum(path: &Path, at: Instant) -> OpResult<String> {
         }
         digest.update(&buffer[..count]);
     })();
-    unsafe {
-        libc::posix_fadvise(input.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
-    }
+    platform::advise_dontneed(&input);
     result
 }
 
 pub(crate) fn timestamps() -> (String, String) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("wall clock");
-    let seconds = now.as_secs() as libc::time_t;
-    let mut utc = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // gmtime_r writes only caller-owned memory and strftime receives fixed formats.
-    unsafe {
-        libc::gmtime_r(&seconds, utc.as_mut_ptr());
-        let utc = utc.assume_init();
-        let format = |pattern: &[u8]| {
-            let mut bytes = [0u8; 64];
-            let len = libc::strftime(bytes.as_mut_ptr().cast(), bytes.len(), pattern.as_ptr().cast(), &utc);
-            String::from_utf8_lossy(&bytes[..len]).into_owned()
-        };
-        (format(b"%Y%m%dT%H%M%SZ\0"), format!("{}.{:06}+00:00", format(b"%Y-%m-%dT%H:%M:%S\0"), now.subsec_micros()))
-    }
+    platform::format_utc_timestamps(now)
 }
 
 struct ManifestLock(Option<File>);
@@ -111,9 +98,7 @@ impl ManifestLock {
         // json_store.locked_path also degrades on filesystems without flock;
         // the caller's backup lock still excludes concurrent local jobs.
         if let Some(file) = &file {
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_EX);
-            }
+            let _ = platform::lock_exclusive(file);
         }
         Ok(Self(file))
     }
@@ -122,9 +107,7 @@ impl ManifestLock {
 impl Drop for ManifestLock {
     fn drop(&mut self) {
         if let Some(file) = &self.0 {
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-            }
+            platform::unlock_file(file);
         }
     }
 }

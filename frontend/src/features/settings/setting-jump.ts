@@ -23,14 +23,17 @@
 
 import { featureRegistry } from '../../feature-registry';
 import { t } from '../../i18n';
+import { goToWorkspace } from '../../application-shell/page-host';
 
 export interface SettingJumpTarget {
-  /** Settings tab id — matches [data-tab] in the settings modal shell. */
+  /** Primary Settings navigation tab id — matches [data-tab] in the settings modal shell. */
   readonly tab: string;
+  /** Segmented sub-tab inside a consolidated hub (hub-tabs.ts), e.g. `api`, `models`, `preset`, `oauth`. */
+  readonly subTab?: string;
   /** A chat platform: its collapsible section of the 消息平台 tab, expanded by
    * the jump (messaging-platforms.ts). */
   readonly platform?: string;
-  /** Element id of the control in static/settings_panels/<tab>.html.
+  /** Element id of the control in static/settings_panels/<subTab ?? tab>.html.
    * Omitted for tab-level targets: the jump ends at the tab switch (dynamic
    * panel content like provider cards has no stable anchor). */
   readonly elementId?: string;
@@ -41,30 +44,35 @@ export interface SettingJumpTarget {
  * markup by setting-jump.test.ts. Only static controls qualify — dynamically
  * rendered content (provider cards, model catalog) has no stable anchor. */
 export const SETTING_JUMP_TARGETS: Readonly<Record<string, SettingJumpTarget>> = Object.freeze({
-  /* ── Tab-level targets ── */
+  /* ── Top-level hub & tab targets ── */
   'general': { tab: 'general' },
-  'edition': { tab: 'edition' },
-  'preset': { tab: 'preset' },
-  'api': { tab: 'api' },
-  'models': { tab: 'models' },
-  'oauth': { tab: 'oauth' },
-  'subscriptions': { tab: 'oauth' },
-  'search': { tab: 'search' },
-  'translate': { tab: 'translate' },
-  'speech': { tab: 'speech' },
-  'knowledge': { tab: 'knowledge' },
-  'network': { tab: 'network' },
-  'database': { tab: 'database' },
-  'devices': { tab: 'devices' },
-  'device-defaults': { tab: 'devices' },
-  'preferences': { tab: 'preferences' },
-  'skills': { tab: 'skills' },
-  'tools': { tab: 'tools' },
-  'mcp': { tab: 'mcp' },
-  'experiments': { tab: 'experiments' },
-  'advanced': { tab: 'advanced' },
+  'models-hub': { tab: 'models-hub' },
+  'capabilities': { tab: 'capabilities' },
+  'extensions': { tab: 'extensions' },
+  'connections': { tab: 'connections' },
   'messaging': { tab: 'messaging' },
   'channels': { tab: 'messaging' },
+  'preferences': { tab: 'preferences' },
+  'system': { tab: 'system' },
+  'experiments': { tab: 'experiments' },
+  /* ── Consolidated hub sub-tab targets ── */
+  'edition': { tab: 'system', subTab: 'edition' },
+  'preset': { tab: 'models-hub', subTab: 'preset' },
+  'api': { tab: 'models-hub', subTab: 'api' },
+  'models': { tab: 'models-hub', subTab: 'models' },
+  'oauth': { tab: 'models-hub', subTab: 'oauth' },
+  'subscriptions': { tab: 'models-hub', subTab: 'oauth' },
+  'search': { tab: 'capabilities', subTab: 'search' },
+  'translate': { tab: 'capabilities', subTab: 'translate' },
+  'speech': { tab: 'capabilities', subTab: 'speech' },
+  'network': { tab: 'connections', subTab: 'network' },
+  'database': { tab: 'system', subTab: 'database' },
+  'devices': { tab: 'connections', subTab: 'devices' },
+  'device-defaults': { tab: 'connections', subTab: 'devices' },
+  'skills': { tab: 'extensions', subTab: 'skills' },
+  'tools': { tab: 'extensions', subTab: 'tools' },
+  'mcp': { tab: 'extensions', subTab: 'mcp' },
+  'advanced': { tab: 'system', subTab: 'advanced' },
   /* ── Chat platforms: sections of the 消息平台 tab ── */
   'feishu': { tab: 'messaging', platform: 'feishu' },
   'dx': { tab: 'messaging', platform: 'dx' },
@@ -81,22 +89,22 @@ export const SETTING_JUMP_TARGETS: Readonly<Record<string, SettingJumpTarget>> =
   'debug-mode': { tab: 'general', elementId: 'settingDebugMode' },
   'trading': { tab: 'general', elementId: 'settingTradingEnabled' },
   'pptx-translate': { tab: 'general', elementId: 'settingPptxTranslateEnabled' },
-  'default-model': { tab: 'preset', elementId: 'settingDefaultModel' },
-  'fallback-model': { tab: 'preset', elementId: 'settingFallbackModel' },
-  'skip-domains': { tab: 'search', elementId: 'settingSkipDomains' },
-  'mt-enabled': { tab: 'translate', elementId: 'settingMtEnabled' },
-  'mt-provider': { tab: 'translate', elementId: 'settingMtProvider' },
-  'mt-api-url': { tab: 'translate', elementId: 'settingMtApiUrl' },
-  'mt-api-key': { tab: 'translate', elementId: 'settingMtApiKey' },
-  'mt-app-id': { tab: 'translate', elementId: 'settingMtAppId' },
-  'stt-enabled': { tab: 'speech', elementId: 'settingSttEnabled' },
-  'stt-provider': { tab: 'speech', elementId: 'settingSttProvider' },
-  'tool-search': { tab: 'advanced', elementId: 'settingToolSearch' },
-  'responses-reasoning': { tab: 'advanced', elementId: 'settingResponsesReasoning' },
-  'responses-transport': { tab: 'advanced', elementId: 'settingResponsesTransport' },
-  'responses-verbosity': { tab: 'advanced', elementId: 'settingResponsesVerbosity' },
-  'programmatic-calling': { tab: 'advanced', elementId: 'settingProgrammaticCalling' },
-  'pricing': { tab: 'advanced', elementId: 'settingPricing' },
+  'default-model': { tab: 'models-hub', subTab: 'preset', elementId: 'settingDefaultModel' },
+  'fallback-model': { tab: 'models-hub', subTab: 'preset', elementId: 'settingFallbackModel' },
+  'skip-domains': { tab: 'capabilities', subTab: 'search', elementId: 'settingSkipDomains' },
+  'mt-enabled': { tab: 'capabilities', subTab: 'translate', elementId: 'settingMtEnabled' },
+  'mt-provider': { tab: 'capabilities', subTab: 'translate', elementId: 'settingMtProvider' },
+  'mt-api-url': { tab: 'capabilities', subTab: 'translate', elementId: 'settingMtApiUrl' },
+  'mt-api-key': { tab: 'capabilities', subTab: 'translate', elementId: 'settingMtApiKey' },
+  'mt-app-id': { tab: 'capabilities', subTab: 'translate', elementId: 'settingMtAppId' },
+  'stt-enabled': { tab: 'capabilities', subTab: 'speech', elementId: 'settingSttEnabled' },
+  'stt-provider': { tab: 'capabilities', subTab: 'speech', elementId: 'settingSttProvider' },
+  'tool-search': { tab: 'system', subTab: 'advanced', elementId: 'settingToolSearch' },
+  'responses-reasoning': { tab: 'system', subTab: 'advanced', elementId: 'settingResponsesReasoning' },
+  'responses-transport': { tab: 'system', subTab: 'advanced', elementId: 'settingResponsesTransport' },
+  'responses-verbosity': { tab: 'system', subTab: 'advanced', elementId: 'settingResponsesVerbosity' },
+  'programmatic-calling': { tab: 'system', subTab: 'advanced', elementId: 'settingProgrammaticCalling' },
+  'pricing': { tab: 'system', subTab: 'advanced', elementId: 'settingPricing' },
 });
 
 const FLASH_CLASS = 'setting-jump-flash';
@@ -117,6 +125,13 @@ export function resolveSettingJumpTarget(key: unknown): SettingJumpTarget | null
 }
 
 export function jumpToSetting(key: unknown): void {
+  // Knowledge Studio moved to a first-class workspace (`#/knowledge`); honor historical `setting:knowledge` links.
+  if (key === 'knowledge') {
+    const closeSettings = (featureRegistry as unknown as { closeSettings?: () => void }).closeSettings;
+    if (document.getElementById('settingsModal')?.classList.contains('open')) closeSettings?.();
+    goToWorkspace('knowledge');
+    return;
+  }
   const bridge = featureRegistry as unknown as SettingJumpBridge;
   const target = resolveSettingJumpTarget(key);
   if (!target) {
@@ -129,8 +144,8 @@ export function jumpToSetting(key: unknown): void {
    * unsaved edits — so only pay for it when the modal is actually closed. */
   const modal = document.getElementById('settingsModal');
   if (!modal?.classList.contains('open')) bridge.openSettings?.();
-  /* A platform id opens the 消息平台 tab with that section expanded. */
-  bridge.switchSettingsTab?.(target.platform ?? target.tab);
+  /* A platform or sub-tab id opens the parent hub with that child active. */
+  bridge.switchSettingsTab?.(target.platform ?? target.subTab ?? target.tab);
   /* Tab-level target: the tab switch IS the landing — panel content is
    * rendered on demand and has no stable anchor to flash. */
   if (!target.elementId) return;

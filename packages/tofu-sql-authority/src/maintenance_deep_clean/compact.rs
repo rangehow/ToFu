@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fs::{self};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Instant;
 
@@ -411,8 +410,8 @@ pub fn offline_compact(
 pub fn retire_rollback(project_root: &Path, basename: &str) -> Result<Value, StorageError> {
     let data_dir = project_root.join("data");
     let live = data_dir.join("tofu.db");
-    let live_meta = match fs::symlink_metadata(&live) {
-        Ok(m) if m.file_type().is_file() => m,
+    let live_id = match fs::symlink_metadata(&live) {
+        Ok(m) if m.file_type().is_file() => crate::platform::symlink_file_identity(&live).map_err(io_err)?,
         _ => {
             return Err(StorageError::new(
                 "database_unavailable",
@@ -425,7 +424,8 @@ pub fn retire_rollback(project_root: &Path, basename: &str) -> Result<Value, Sto
     let outcome = (|| -> Result<Value, StorageError> {
         let target = policy::resolve_rollback_artifact(&data_dir, basename)?;
         let target_meta = fs::metadata(&target).map_err(io_err)?;
-        if (live_meta.dev(), live_meta.ino()) == (target_meta.dev(), target_meta.ino()) {
+        let target_id = crate::platform::file_identity(&target).map_err(io_err)?;
+        if live_id == target_id {
             return Err(StorageError::new("database_integrity", "rollback target aliases the live authority"));
         }
         if appended(&target, "-wal").exists() || appended(&target, "-shm").exists() {

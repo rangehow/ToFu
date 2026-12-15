@@ -52,3 +52,4 @@ pub mod server_binary;
 mod source_identity;
 pub mod timing;
 pub mod toml_lite;
+pub mod win32;

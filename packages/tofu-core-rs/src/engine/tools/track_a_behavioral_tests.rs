@@ -5,8 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, PipeWriter};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -48,7 +47,7 @@ fn temp_dir(label: &str) -> PathBuf {
 
 struct IsolatedTofuDb {
     _root: PathBuf,
-    lease: Option<UnixStream>,
+    lease: Option<PipeWriter>,
     worker: Option<JoinHandle<()>>,
     port: u16,
     owner_id: u64,
@@ -66,8 +65,8 @@ impl IsolatedTofuDb {
             &mut AUTH_SECRET.to_vec(),
         )
         .unwrap();
-        let (lease, reader) = UnixStream::pair().unwrap();
-        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let (reader, lease) = std::io::pipe().unwrap();
+        let (ready, mut writer) = std::io::pipe().unwrap();
         let worker = thread::spawn(move || {
             serve_supervised(config, reader, &mut writer).unwrap();
         });
@@ -4337,10 +4336,7 @@ fn swarm_registry_manage_agents_stop_land_and_cleanup_lifecycle() {
         .with_storage(Arc::clone(&client), "conv-swarm-mgmt")
         .with_data_root(root.clone())
         .with_session_role(SessionRole::ProjectCoordinatorL1);
-    #[cfg(target_os = "linux")]
-    {
-        port.swarm_sessions = Some(Arc::clone(&swarms));
-    }
+    port.swarm_sessions = Some(Arc::clone(&swarms));
 
     // 1. Live `stop` of pending `coder-2` cancels its token without aborting `coder-1`.
     let (e, stop_out) = call_tool(

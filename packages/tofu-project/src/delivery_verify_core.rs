@@ -15,7 +15,6 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -117,10 +116,7 @@ fn realpath_like(p: &Path) -> PathBuf {
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    let Ok(meta) = fs::metadata(p) else {
-        return false;
-    };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    crate::fs_compat::is_executable_file(p)
 }
 
 use tofu_bytes_util::sha256_hex_str as sha256_hex;
@@ -211,7 +207,7 @@ pub fn ps_ensure_shim_dir(workspace: &str, path_env: &str) -> Value {
             if let Err(e) = fs::write(&path, &body) {
                 return json!({"shim_dir": Value::Null, "error": e.to_string()});
             }
-            if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o755)) {
+            if let Err(e) = crate::fs_compat::set_permissions_mode(&path, 0o755) {
                 return json!({"shim_dir": Value::Null, "error": e.to_string()});
             }
         }
@@ -281,11 +277,22 @@ pub fn ps_wrap_bwrap(
             let cache_p = realpath_like(Path::new(raw_cache));
             let private = fs::symlink_metadata(&cache_p)
                 .map(|m| {
-                    cache_p.is_absolute()
-                        && m.file_type().is_dir()
-                        && !m.file_type().is_symlink()
-                        && m.uid() == current_uid
-                        && (m.permissions().mode() & 0o077) == 0
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        cache_p.is_absolute()
+                            && m.file_type().is_dir()
+                            && !m.file_type().is_symlink()
+                            && m.uid() == current_uid
+                            && (m.permissions().mode() & 0o077) == 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = current_uid;
+                        cache_p.is_absolute()
+                            && m.file_type().is_dir()
+                            && !m.file_type().is_symlink()
+                    }
                 })
                 .unwrap_or(false);
             if private {
@@ -1589,18 +1596,18 @@ pub fn tdd_hold_observation_stats(
                 return Err(ProjectError::os(format!("lstat {}: {e}", file.display())));
             }
             Ok(meta) => {
-                let mtime_ns = meta.mtime() * 1_000_000_000 + meta.mtime_nsec();
-                let ctime_ns = meta.ctime() * 1_000_000_000 + meta.ctime_nsec();
+                let mtime_ns = crate::fs_compat::meta_mtime_ns(&meta);
+                let ctime_ns = crate::fs_compat::meta_ctime_ns(&meta);
                 if mtime_ns.max(ctime_ns) >= racy_from_ns {
                     return Ok(Value::Null);
                 }
                 identities.push(json!([
-                    meta.mode(),
-                    meta.size(),
+                    crate::fs_compat::meta_mode(&meta),
+                    meta.len(),
                     mtime_ns,
                     ctime_ns,
-                    meta.ino(),
-                    meta.dev(),
+                    crate::fs_compat::meta_ino(&meta),
+                    crate::fs_compat::meta_dev(&meta),
                 ]));
             }
         }
@@ -1724,7 +1731,7 @@ pub fn lv_bridge_deps(top: &str, root: &str) -> ProjectResult<()> {
             }
         }
         if fs::symlink_metadata(&target).is_err() {
-            symlink(&source, &target).map_err(|e| {
+            crate::fs_compat::symlink_auto(&source, &target).map_err(|e| {
                 ProjectError::os(format!(
                     "symlink {} -> {}: {e}",
                     target.display(),

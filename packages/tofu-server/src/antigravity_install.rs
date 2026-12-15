@@ -4,13 +4,13 @@ use std::{
     fs::{self, File, OpenOptions},
     future::Future,
     io::{self, BufReader, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
     time::Duration,
 };
 
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -115,12 +115,18 @@ fn prepare_at(
 ) -> InstallResult<Preparation> {
     fs::create_dir_all(bin).map_err(|_| "install_failed")?;
     // The destination, not the process's data root, determines the shared lock.
-    let lock = OpenOptions::new()
+    let mut lock_opts = OpenOptions::new();
+    lock_opts
         .read(true)
         .write(true)
         .create(true)
-        .truncate(false)
-        .mode(0o600)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock = lock_opts
         .open(bin.join(".tofu-antigravity-install.lock"))
         .map_err(|_| "install_failed")?;
     fs2::FileExt::lock_exclusive(&lock).map_err(|_| "install_failed")?;
@@ -247,10 +253,14 @@ fn publish(payload: &Path, staging: &Staging, compressed: bool) -> InstallResult
         return Err("install_failed");
     }
     staged.flush().map_err(|_| "install_failed")?;
-    staged
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o700))
-        .map_err(|_| "install_failed")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|_| "install_failed")?;
+    }
     staged.as_file().sync_all().map_err(|_| "install_failed")?;
     fs::hard_link(staged.path(), target).map_err(|error| match error.kind() {
         io::ErrorKind::AlreadyExists => "destination_exists",
@@ -258,6 +268,7 @@ fn publish(payload: &Path, staging: &Staging, compressed: bool) -> InstallResult
     })
 }
 
+#[cfg(unix)]
 fn copy_executable(input: File, staged: &mut NamedTempFile) -> InstallResult<()> {
     let mut archive = tar::Archive::new(GzDecoder::new(BufReader::new(input)));
     let mut found = false;
@@ -275,5 +286,10 @@ fn copy_executable(input: File, staged: &mut NamedTempFile) -> InstallResult<()>
     found.then_some(()).ok_or("archive_invalid")
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+fn copy_executable(_input: File, _staged: &mut NamedTempFile) -> InstallResult<()> {
+    Err("archive_invalid")
+}
+
+#[cfg(all(test, unix))]
 mod tests;

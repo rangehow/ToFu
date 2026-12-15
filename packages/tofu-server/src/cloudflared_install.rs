@@ -19,8 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
 use flate2::read::GzDecoder;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use tar::Archive;
 use tempfile::TempDir;
 use tofu_front_host::routes::remote_access::{cloudflared_release_download, find_binary};
@@ -417,6 +419,14 @@ fn validate_artifact_bytes(bytes: &[u8], is_tgz: bool) -> Result<(), String> {
         }
         return Ok(());
     }
+    #[cfg(windows)]
+    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
+        return Err(
+            "Downloaded cloudflared file is not a valid Windows executable. Check if a captive portal or proxy intercepted GitHub Releases."
+                .to_owned(),
+        );
+    }
+    #[cfg(not(windows))]
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         return Err(
             "Downloaded cloudflared file is not a valid ELF executable. Check if a captive portal or proxy intercepted GitHub Releases."
@@ -426,6 +436,7 @@ fn validate_artifact_bytes(bytes: &[u8], is_tgz: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn extract_cloudflared_from_tgz(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let gz = GzDecoder::new(bytes);
     let mut archive = Archive::new(gz);
@@ -453,6 +464,11 @@ fn extract_cloudflared_from_tgz(bytes: &[u8], dest: &Path) -> Result<(), String>
         }
     }
     Err("cloudflared executable not found inside release archive.".to_owned())
+}
+
+#[cfg(not(unix))]
+fn extract_cloudflared_from_tgz(_bytes: &[u8], _dest: &Path) -> Result<(), String> {
+    Err("tgz cloudflared extraction is not supported on this platform.".to_owned())
 }
 
 #[cfg(test)]

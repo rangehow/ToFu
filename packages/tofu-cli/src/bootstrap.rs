@@ -6,6 +6,7 @@ use serde_json::json;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,6 +23,7 @@ const STDERR_TAIL_BYTES: usize = 65536;
 static ACTIVE_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn forward_signal_to_child(sig: libc::c_int) {
     let pid = ACTIVE_CHILD_PID.load(Ordering::SeqCst);
     if pid > 0 {
@@ -33,6 +35,26 @@ extern "C" fn forward_signal_to_child(sig: libc::c_int) {
     }
 }
 
+#[cfg(windows)]
+extern "system" fn on_windows_ctrl(ctrl_type: u32) -> tofu_manager::win32::Bool {
+    if matches!(
+        ctrl_type,
+        tofu_manager::win32::CTRL_C_EVENT
+            | tofu_manager::win32::CTRL_BREAK_EVENT
+            | tofu_manager::win32::CTRL_CLOSE_EVENT
+            | tofu_manager::win32::CTRL_LOGOFF_EVENT
+            | tofu_manager::win32::CTRL_SHUTDOWN_EVENT
+    ) {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        let pid = ACTIVE_CHILD_PID.load(Ordering::SeqCst);
+        if pid > 0 {
+            let _ = tofu_manager::win32::terminate_pid(pid as u32, 1);
+        }
+        return 1;
+    }
+    0
+}
+
 /// True when the serving process died from SIGKILL (`-9` or shell-style `137`).
 pub fn is_external_kill(rc: i32) -> bool {
     rc == -9 || rc == 137
@@ -41,20 +63,14 @@ pub fn is_external_kill(rc: i32) -> bool {
 fn format_local_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as libc::time_t)
+        .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut tm);
-    }
+    let Some(c) = tofu_manager::timing::local_civil(secs) else {
+        return "1970-01-01 00:00:00".to_owned();
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+        c.year, c.month, c.day, c.hour, c.minute, c.second
     )
 }
 
@@ -192,21 +208,25 @@ pub fn try_start_server(
     });
 
     ACTIVE_CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
-    let prev_int = unsafe {
-        libc::signal(
-            libc::SIGINT,
-            forward_signal_to_child as *const () as libc::sighandler_t,
+    #[cfg(unix)]
+    let (prev_int, prev_term) = unsafe {
+        (
+            libc::signal(
+                libc::SIGINT,
+                forward_signal_to_child as *const () as libc::sighandler_t,
+            ),
+            libc::signal(
+                libc::SIGTERM,
+                forward_signal_to_child as *const () as libc::sighandler_t,
+            ),
         )
     };
-    let prev_term = unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            forward_signal_to_child as *const () as libc::sighandler_t,
-        )
-    };
+    #[cfg(windows)]
+    tofu_manager::win32::install_ctrl_handler(on_windows_ctrl);
 
     let status = child.wait();
     ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, prev_int);
         libc::signal(libc::SIGTERM, prev_term);
@@ -220,10 +240,15 @@ pub fn try_start_server(
         Ok(st) => {
             if let Some(c) = st.code() {
                 c
-            } else if let Some(sig) = st.signal() {
-                -sig
             } else {
-                1
+                #[cfg(unix)]
+                {
+                    st.signal().map(|sig| -sig).unwrap_or(1)
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
             }
         }
         Err(_) => 1,
@@ -252,18 +277,21 @@ fn keep_alive_until_interrupt(
     }
     eprintln!("[bootstrap] Status page still running. Press Ctrl+C to exit.");
     INTERRUPTED.store(false, Ordering::SeqCst);
-    let prev_int = unsafe {
-        libc::signal(
-            libc::SIGINT,
-            forward_signal_to_child as *const () as libc::sighandler_t,
+    #[cfg(unix)]
+    let (prev_int, prev_term) = unsafe {
+        (
+            libc::signal(
+                libc::SIGINT,
+                forward_signal_to_child as *const () as libc::sighandler_t,
+            ),
+            libc::signal(
+                libc::SIGTERM,
+                forward_signal_to_child as *const () as libc::sighandler_t,
+            ),
         )
     };
-    let prev_term = unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            forward_signal_to_child as *const () as libc::sighandler_t,
-        )
-    };
+    #[cfg(windows)]
+    tofu_manager::win32::install_ctrl_handler(on_windows_ctrl);
     let mut should_restart = false;
     while !INTERRUPTED.load(Ordering::SeqCst) {
         if restart_requested.swap(false, Ordering::SeqCst) {
@@ -273,6 +301,7 @@ fn keep_alive_until_interrupt(
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, prev_int);
         libc::signal(libc::SIGTERM, prev_term);
@@ -474,6 +503,7 @@ mod tests {
 
     #[test]
     fn watchdog_log_is_written_privately() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("tofu-cli-watchdog-test-{}", std::process::id()));
@@ -482,6 +512,7 @@ mod tests {
         log_external_kill(&dir, -9);
         let wlog = dir.join("logs/watchdog.log");
         assert!(wlog.is_file());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&wlog).unwrap().permissions().mode() & 0o777,
             0o600

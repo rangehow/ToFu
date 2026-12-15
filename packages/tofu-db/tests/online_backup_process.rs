@@ -13,6 +13,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -626,7 +627,11 @@ fn restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up() {
     // no opportunity to flush through its normal shutdown path.
     let child = daemon.child.as_mut().unwrap();
     child.kill().unwrap();
-    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let status = child.wait().unwrap();
+    #[cfg(unix)]
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    #[cfg(not(unix))]
+    assert!(!status.success());
     daemon.child.take();
     drop(client);
 

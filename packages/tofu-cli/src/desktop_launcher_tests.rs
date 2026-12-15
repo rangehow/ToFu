@@ -4,8 +4,56 @@ use super::*;
 fn desktop_names_are_detected_without_capturing_the_cli() {
     assert!(invoked_as_desktop("/opt/Tofu/Tofu"));
     assert!(invoked_as_desktop("tofu-desktop"));
+    assert!(invoked_as_desktop(r"C:\Program Files\Tofu\Tofu.exe"));
+    assert!(invoked_as_desktop(r"C:\Tofu\Tofu.EXE"));
+    assert!(invoked_as_desktop(r"C:\Tofu\TOFU-DESKTOP.EXE"));
     assert!(!invoked_as_desktop("/usr/local/bin/tofu"));
     assert!(!invoked_as_desktop("tofu.exe"));
+    assert!(!invoked_as_desktop(r"C:\Tofu\bin\tofu.exe"));
+}
+
+#[test]
+fn single_instance_lock_publishes_url_and_blocks_second_launcher() {
+    let root = std::env::temp_dir().join(format!(
+        "tofu-desktop-instance-lock-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create root");
+
+    let first = match try_acquire_desktop_instance(&root).expect("first acquire") {
+        DesktopInstanceState::Acquired(lock) => lock,
+        DesktopInstanceState::AlreadyRunning { .. } => panic!("expected first acquire"),
+    };
+    first.publish_url("http://127.0.0.1:15000");
+
+    match try_acquire_desktop_instance(&root).expect("second acquire") {
+        DesktopInstanceState::AlreadyRunning { url } => {
+            assert_eq!(url.as_deref(), Some("http://127.0.0.1:15000"));
+        }
+        DesktopInstanceState::Acquired(_) => panic!("second acquire should see lock busy"),
+    }
+
+    assert_eq!(
+        parse_loopback_url_addr("http://127.0.0.1:15000"),
+        Some(SocketAddr::from(([127, 0, 0, 1], 15000)))
+    );
+    assert_eq!(
+        parse_loopback_url_addr("http://localhost:15000/chat"),
+        Some(SocketAddr::from(([127, 0, 0, 1], 15000)))
+    );
+    assert_eq!(parse_loopback_url_addr("https://example.com:443"), None);
+
+    drop(first);
+    assert!(!root.join("data/.desktop-launcher.url").exists());
+    match try_acquire_desktop_instance(&root).expect("re-acquire after drop") {
+        DesktopInstanceState::Acquired(_) => {}
+        DesktopInstanceState::AlreadyRunning { .. } => {
+            panic!("lock should be released after drop")
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]

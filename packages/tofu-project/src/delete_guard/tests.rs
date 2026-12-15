@@ -162,7 +162,7 @@ fn delete_guard_enforces_workspace_containment_symlink_escape_and_git_metadata()
     std::fs::create_dir_all(ws.join("sub/cache")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let escape_link = ws.join("sub/escape");
-    std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+    crate::fs_compat::symlink_auto(&outside, &escape_link).unwrap();
 
     let ws_str = ws.to_string_lossy().into_owned();
     let outside_str = outside.to_string_lossy().into_owned();

@@ -8,17 +8,11 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use crate::error::{ProjectError, ProjectResult};
-
-// Use OS-native flags from `rustix` so Linux x86_64/aarch64 and macOS/BSD all
-// get the exact kernel `O_NOFOLLOW | O_NONBLOCK` constants without `unsafe`.
-const O_NOFOLLOW: i32 = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
-const O_NONBLOCK: i32 = rustix::fs::OFlags::NONBLOCK.bits() as i32;
 
 const UNDO_KIND: &str = "undo-payload-v1";
 const UNDO_FIELDS: [&str; 2] = ["originalContent", "reversePatch"];
@@ -175,21 +169,19 @@ pub fn up_read_payload(session_dir: &str, reference: &Value) -> ProjectResult<Va
     let dir = Path::new(session_dir).join("undo-payloads-v1");
     let dir_meta = fs::symlink_metadata(&dir)
         .map_err(|e| ProjectError::os(format!("undo dir {}: {e}", dir.display())))?;
-    if (dir_meta.mode() & 0o170000) != 0o040000 {
+    if (crate::fs_compat::meta_mode(&dir_meta) & 0o170000) != 0o040000 {
         return Err(ProjectError::os(
             "undo payload directory is not a real directory",
         ));
     }
     let pack_path = dir.join(format!("{pack}.pack"));
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&pack_path)
+    let mut f = crate::fs_compat::open_regular_nofollow(&pack_path)
         .map_err(|e| ProjectError::os(format!("open pack {pack}: {e}")))?;
     let info = f
         .metadata()
         .map_err(|e| ProjectError::os(format!("fstat pack {pack}: {e}")))?;
-    if (info.mode() & 0o170000) != 0o100000 || info.size() < offset.saturating_add(bytes_len as u64)
+    if (crate::fs_compat::meta_mode(&info) & 0o170000) != 0o100000
+        || info.len() < offset.saturating_add(bytes_len as u64)
     {
         return Err(ProjectError::value("Undo payload size/type mismatch"));
     }
@@ -360,8 +352,8 @@ pub fn up_scan_orphan_candidates(
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
-        if (meta.mode() & 0o170000) == 0o100000 {
-            let mtime = meta.mtime() as f64 + (meta.mtime_nsec() as f64 / 1_000_000_000.0);
+        if (crate::fs_compat::meta_mode(&meta) & 0o170000) == 0o100000 {
+            let mtime = crate::fs_compat::meta_mtime_secs_f64(&meta);
             if now_s - mtime >= min_age_s {
                 candidates.push(name);
             }

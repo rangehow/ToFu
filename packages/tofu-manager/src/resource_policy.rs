@@ -18,8 +18,10 @@ use crate::datapaths;
 use crate::envpolicy::{self, Env};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -329,6 +331,7 @@ fn cgroup_file_paths(controller: &str, filename: &str, fallbacks: &[&str]) -> Ve
     resolved
 }
 
+#[cfg(unix)]
 fn sysconf_bytes(page_name: libc::c_int) -> Option<u64> {
     // SAFETY: sysconf takes integer constants and has no pointer preconditions.
     let pages = unsafe { libc::sysconf(page_name) };
@@ -340,34 +343,41 @@ fn sysconf_bytes(page_name: libc::c_int) -> Option<u64> {
 }
 
 fn host_memory_bytes() -> (Option<u64>, Option<u64>) {
-    let mut total: Option<u64> = None;
-    let mut available: Option<u64> = None;
-    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            let Some((name, raw_value)) = line.split_once(':') else {
-                continue;
-            };
-            if name != "MemTotal" && name != "MemAvailable" {
-                continue;
-            }
-            if let Some(kb) = raw_value
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                if let Some(bytes) = kb.checked_mul(1024) {
-                    if name == "MemTotal" {
-                        total = Some(bytes);
-                    } else {
-                        available = Some(bytes);
+    #[cfg(unix)]
+    {
+        let mut total: Option<u64> = None;
+        let mut available: Option<u64> = None;
+        if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                let Some((name, raw_value)) = line.split_once(':') else {
+                    continue;
+                };
+                if name != "MemTotal" && name != "MemAvailable" {
+                    continue;
+                }
+                if let Some(kb) = raw_value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    if let Some(bytes) = kb.checked_mul(1024) {
+                        if name == "MemTotal" {
+                            total = Some(bytes);
+                        } else {
+                            available = Some(bytes);
+                        }
                     }
                 }
             }
         }
+        total = total.or_else(|| sysconf_bytes(libc::_SC_PHYS_PAGES));
+        available = available.or_else(|| sysconf_bytes(libc::_SC_AVPHYS_PAGES));
+        (total, available)
     }
-    total = total.or_else(|| sysconf_bytes(libc::_SC_PHYS_PAGES));
-    available = available.or_else(|| sysconf_bytes(libc::_SC_AVPHYS_PAGES));
-    (total, available)
+    #[cfg(windows)]
+    {
+        crate::win32::host_memory_bytes()
+    }
 }
 
 fn cgroup_memory_bytes() -> (Option<u64>, Option<u64>) {
@@ -398,38 +408,45 @@ fn cgroup_memory_bytes() -> (Option<u64>, Option<u64>) {
 }
 
 pub fn disk_capacity_bytes(volume_path: &Path) -> (Option<u64>, Option<u64>) {
-    let mut current = volume_path.to_path_buf();
-    loop {
-        if let Ok(raw) = CString::new(current.as_os_str().as_bytes()) {
-            // SAFETY: zeroed statvfs is valid out-parameter for libc::statvfs.
-            let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
-            // SAFETY: raw is a valid NUL-terminated path, info is valid pointer.
-            if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } == 0 {
-                let frsize = if info.f_frsize > 0 {
-                    info.f_frsize as u128
-                } else {
-                    info.f_bsize as u128
-                };
-                let total = (info.f_blocks as u128).saturating_mul(frsize);
-                let free = (info.f_bavail as u128).saturating_mul(frsize);
-                return (u64::try_from(total).ok(), u64::try_from(free).ok());
-            }
-            let err = std::io::Error::last_os_error().raw_os_error();
-            if err != Some(libc::ENOENT) && err != Some(libc::ENOTDIR) {
+    #[cfg(unix)]
+    {
+        let mut current = volume_path.to_path_buf();
+        loop {
+            if let Ok(raw) = CString::new(current.as_os_str().as_bytes()) {
+                // SAFETY: zeroed statvfs is valid out-parameter for libc::statvfs.
+                let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+                // SAFETY: raw is a valid NUL-terminated path, info is valid pointer.
+                if unsafe { libc::statvfs(raw.as_ptr(), &mut info) } == 0 {
+                    let frsize = if info.f_frsize > 0 {
+                        info.f_frsize as u128
+                    } else {
+                        info.f_bsize as u128
+                    };
+                    let total = (info.f_blocks as u128).saturating_mul(frsize);
+                    let free = (info.f_bavail as u128).saturating_mul(frsize);
+                    return (u64::try_from(total).ok(), u64::try_from(free).ok());
+                }
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err != Some(libc::ENOENT) && err != Some(libc::ENOTDIR) {
+                    return (None, None);
+                }
+            } else {
                 return (None, None);
             }
-        } else {
-            return (None, None);
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            current = parent.to_path_buf();
         }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
+        (None, None)
     }
-    (None, None)
+    #[cfg(windows)]
+    {
+        crate::win32::disk_capacity_bytes(volume_path)
+    }
 }
 
 fn combine_memory_and_disk(

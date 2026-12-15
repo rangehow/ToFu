@@ -40,7 +40,7 @@
   min-width: 120px;
 }
 .tools-inv-family-count {
-  padding: 2px var(--space-2);
+  padding: var(--space-0-5) var(--space-2);
   border-radius: var(--radius-pill);
   background: var(--s-cream);
   font-size: var(--font-size-xs);
@@ -60,12 +60,12 @@
 .tools-inv-tool { padding: var(--space-1) var(--space-1); }
 .tools-inv-tool-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .tools-inv-tool-name { font-size: var(--font-size-sm); font-weight: var(--weight-semibold); color: var(--s-ink); font-family: var(--font-mono); }
-.tools-inv-tool-desc { font-size: var(--font-size-xs); color: var(--s-ink-soft); line-height: 1.5; margin-top: 2px; }
-.tools-inv-tool-req { font-size: var(--font-size-xs); color: var(--text-tertiary); margin-top: 2px; }
+.tools-inv-tool-desc { font-size: var(--font-size-xs); color: var(--s-ink-soft); line-height: 1.5; margin-top: var(--space-0-5); }
+.tools-inv-tool-req { font-size: var(--font-size-xs); color: var(--text-tertiary); margin-top: var(--space-0-5); }
 .tools-inv-tool-req code {
   font-size: var(--font-size-xs);
   font-family: var(--font-mono);
-  padding: 1px var(--space-1);
+  padding: var(--control-edge-inset) var(--space-1);
   border-radius: var(--radius-xs);
   background: var(--s-cream);
 }
@@ -75,7 +75,7 @@
   align-items: center;
   font-size: var(--font-size-xs);
   font-weight: var(--weight-semibold);
-  padding: 1px var(--space-2);
+  padding: var(--control-edge-inset) var(--space-2);
   border: 1px solid var(--s-line);
   border-radius: var(--radius-pill);
   line-height: 1.4;

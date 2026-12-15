@@ -3,11 +3,11 @@
 //! walkers (`packages/tofu-project/src`).
 
 use regex::{Regex, RegexBuilder};
+#[cfg(unix)]
 use rustix::fs::{open, statat, AtFlags, Mode, OFlags};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -710,6 +710,7 @@ pub fn scan_directory_entries(
 ) -> Result<(Vec<Value>, bool, usize), String> {
     let ignore_set: HashSet<&str> = ignore_dirs.iter().map(String::as_str).collect();
     let rd = fs::read_dir(target).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let dir_fd = open(
         target,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -750,7 +751,8 @@ pub fn scan_directory_entries(
         }
         let path = entry.path();
         let (size, modified) = if is_file || include_dir_stat || include_non_regular {
-            if let Some(ref dfd) = dir_fd {
+            #[cfg(unix)]
+            let fast = if let Some(ref dfd) = dir_fd {
                 let Ok(st) = statat(dfd, &raw_name, AtFlags::SYMLINK_NOFOLLOW) else {
                     continue;
                 };
@@ -764,7 +766,15 @@ pub fn scan_directory_entries(
                 } else {
                     Value::Null
                 };
-                (sz, mtime)
+                Some((sz, mtime))
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let fast: Option<(Value, Value)> = None;
+
+            if let Some(pair) = fast {
+                pair
             } else {
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
@@ -772,7 +782,7 @@ pub fn scan_directory_entries(
                 let sz = if is_dir {
                     Value::Null
                 } else {
-                    json!(meta.size())
+                    json!(meta.len())
                 };
                 let mtime = meta
                     .modified()
@@ -1034,6 +1044,7 @@ pub fn fallback_find(
         let mut child_dirs = Vec::new();
         match fs::read_dir(&root) {
             Ok(rd) => {
+                #[cfg(unix)]
                 let dir_fd = open(
                     &root,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -1133,16 +1144,25 @@ pub fn fallback_find(
                     if !gi_patterns.is_empty() && gitignore_match(&rel, false, &gi_patterns) {
                         continue;
                     }
-                    let size = if let Some(ref dfd) = dir_fd {
+                    #[cfg(unix)]
+                    let size_fast = if let Some(ref dfd) = dir_fd {
                         let Ok(st) = statat(dfd, &raw_name, AtFlags::SYMLINK_NOFOLLOW) else {
                             continue;
                         };
-                        u64::try_from(st.st_size).unwrap_or(0)
+                        Some(u64::try_from(st.st_size).unwrap_or(0))
+                    } else {
+                        None
+                    };
+                    #[cfg(not(unix))]
+                    let size_fast: Option<u64> = None;
+
+                    let size = if let Some(sz) = size_fast {
+                        sz
                     } else {
                         let Ok(meta) = fs::symlink_metadata(root.join(&raw_name)) else {
                             continue;
                         };
-                        meta.size()
+                        meta.len()
                     };
                     matches.push(json!([rel, size]));
                     if matches.len() >= cap {

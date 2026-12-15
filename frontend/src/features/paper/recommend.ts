@@ -401,11 +401,11 @@ export function recCardInnerHtml(card: RecommendCard, index: number): string {
 }
 
 export function recSkeletonInnerHtml(): string {
-  return '<div class="paper-result-num paper-rec-sk-num"></div>'
+  return '<div class="paper-result-num ui-skeleton paper-rec-sk-num"></div>'
     + '<div class="paper-result-body">'
-    + '<div class="paper-rec-sk-line paper-rec-sk-title"></div>'
-    + '<div class="paper-rec-sk-line paper-rec-sk-why"></div>'
-    + '<div class="paper-rec-sk-line paper-rec-sk-meta"></div></div>';
+    + '<div class="ui-skeleton ui-skeleton--text paper-rec-sk-title"></div>'
+    + '<div class="ui-skeleton ui-skeleton--text paper-rec-sk-why"></div>'
+    + '<div class="ui-skeleton ui-skeleton--text paper-rec-sk-meta"></div></div>';
 }
 
 export function recCorrectionHtml(

@@ -12,11 +12,12 @@
 # - Maintains `target/release/` compatibility links to `bin/` so desktop
 #   launchers and legacy invocations resolve seamlessly.
 #
-# Usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] <stage-dir> <version>
+# Usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] <stage-dir> <version>
 set -euo pipefail
 
 PROFILE="release"
 BIN_DIR=""
+EXE_SUFFIX_OVERRIDE=""
 POSITIONAL=()
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
@@ -26,6 +27,10 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --bin-dir)
       BIN_DIR="${2:?--bin-dir requires a directory}"
+      shift 2
+      ;;
+    --exe-suffix)
+      EXE_SUFFIX_OVERRIDE="${2:?--exe-suffix requires a suffix (e.g. .exe)}"
       shift 2
       ;;
     -h|--help)
@@ -40,7 +45,7 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 if [[ "${#POSITIONAL[@]}" -ne 2 ]]; then
-  echo "usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] <stage-dir> <version>" >&2
+  echo "usage: scripts/stage_native_bundle.sh [--profile release|dist] [--bin-dir DIR] [--exe-suffix .exe] <stage-dir> <version>" >&2
   exit 2
 fi
 
@@ -62,9 +67,23 @@ if [[ -z "$BIN_DIR" ]]; then
 fi
 
 EXE_SUFFIX=""
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
-esac
+if [[ -n "$EXE_SUFFIX_OVERRIDE" ]]; then
+  EXE_SUFFIX="$EXE_SUFFIX_OVERRIDE"
+else
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=".exe" ;;
+  esac
+  if [[ -z "$EXE_SUFFIX" && -f "${BIN_DIR}/tofu.exe" && ! -f "${BIN_DIR}/tofu" ]]; then
+    EXE_SUFFIX=".exe"
+  fi
+fi
+
+# Assert the checkout's frontend bundle before staging (AGENTS.md: the frontend
+# bundle is an artifact, never an assumption).
+SRC_FRONTEND_DIGEST=""
+if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/scripts/frontend_bundle_digest.mjs" ]]; then
+  SRC_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$ROOT" --quiet)"
+fi
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/target/release" "$STAGE/contracts" "$STAGE/static/vite"
@@ -73,9 +92,16 @@ mkdir -p "$STAGE/bin" "$STAGE/target/release" "$STAGE/contracts" "$STAGE/static/
 for file in index.html LICENSE; do
   [[ -f "$file" ]] && cp -a "$file" "$STAGE/"
 done
-for contract in \
+for required_contract in \
   contracts/storage_v2.json \
-  contracts/native_storage_connection_v2.json \
+  contracts/native_storage_connection_v2.json; do
+  [[ -f "$required_contract" ]] || {
+    echo "missing required contract: $required_contract" >&2
+    exit 1
+  }
+  cp -a "$required_contract" "$STAGE/$required_contract"
+done
+for contract in \
   contracts/tofudb_ir_v1.json \
   contracts/release_signing_public_v1.json; do
   if [[ -f "$contract" ]]; then
@@ -137,6 +163,21 @@ else
   [[ -d "static/vite/assets" ]] && cp -a "static/vite/assets" "$STAGE/static/vite/"
 fi
 
+# Re-measure the staged frontend bundle and assert exact digest parity with the checkout.
+if [[ -n "$SRC_FRONTEND_DIGEST" ]]; then
+  STAGED_FRONTEND_DIGEST="$(node "$ROOT/scripts/frontend_bundle_digest.mjs" --project "$STAGE" --quiet)"
+  node - "$SRC_FRONTEND_DIGEST" "$STAGED_FRONTEND_DIGEST" <<'NODE'
+const src = JSON.parse(process.argv[2]);
+const staged = JSON.parse(process.argv[3]);
+if (src.manifestSha256 !== staged.manifestSha256 || src.treeSha256 !== staged.treeSha256) {
+  console.error(
+    `staged frontend bundle digest mismatch: checkout=(${src.manifestSha256}, ${src.treeSha256}) staged=(${staged.manifestSha256}, ${staged.treeSha256})`
+  );
+  process.exit(30);
+}
+NODE
+fi
+
 strip_debug() {
   local file="$1"
   [[ -z "$EXE_SUFFIX" ]] || return 0
@@ -179,11 +220,30 @@ stage_binary tofu-sql-authority
 stage_binary tofu-overleaf-mcp
 stage_binary tofu-node
 
-# Multicall aliases: hardlinked to tofu-server / tofu (0 extra archive bytes!).
-stage_multicall_alias tofu-manager tofu
+# Prefer standalone `tofu-manager` when built in BIN_DIR; fall back to the
+# `tofu` multicall alias (which embeds the identical in-process manager).
+if [[ -f "${BIN_DIR}/tofu-manager${EXE_SUFFIX}" ]]; then
+  stage_binary tofu-manager
+else
+  stage_multicall_alias tofu-manager tofu
+fi
+
+# Multicall aliases: hardlinked to tofu-server (0 extra archive bytes on
+# hardlink-capable filesystems, automatic copy fallback elsewhere).
 stage_multicall_alias tofu-engine tofu-server
 stage_multicall_alias tofu-mcp-host tofu-server
 stage_multicall_alias tofu-project-cli tofu-server
+
+# Windows portable UX helpers (Quick Start README + Desktop/Start Menu shortcut script).
+if [[ "$EXE_SUFFIX" == ".exe" ]]; then
+  for win_asset in \
+    desktop/windows/README-Windows.txt \
+    desktop/windows/Create-Tofu-Shortcut.ps1; do
+    if [[ -f "$win_asset" ]]; then
+      cp -a "$win_asset" "$STAGE/$(basename "$win_asset")"
+    fi
+  done
+fi
 
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"
 touch "$STAGE/.tofu-prebuilt"

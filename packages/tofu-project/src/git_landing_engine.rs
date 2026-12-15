@@ -10,7 +10,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,7 +63,7 @@ impl TempDirGuard {
         for _ in 0..64 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = base.join(format!("{prefix}{pid}-{seq}"));
-            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            match crate::fs_compat::create_dir_private(&candidate) {
                 Ok(()) => return Ok(Self(candidate)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {

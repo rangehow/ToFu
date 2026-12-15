@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1394,12 +1393,10 @@ impl DeliveryHarness {
     }
 
     fn state_lock(&self) -> ProjectResult<StateLease> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(self.common.join("tofu-delivery-state.lock"))?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        crate::fs_compat::set_open_mode(&mut opts, 0o600);
+        let file = opts.open(self.common.join("tofu-delivery-state.lock"))?;
         FileExt::lock_exclusive(&file)?;
         Ok(StateLease(file))
     }

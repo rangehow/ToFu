@@ -9,6 +9,7 @@
 use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -146,7 +147,18 @@ pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn candidate_binary_name(name: &str) -> String {
+    tofu_manager::win32::exe_name(name)
 }
 
 /// Deterministic binary resolution with injectable roots/PATH for unit testing.
@@ -172,6 +184,8 @@ pub fn resolve_binary_with(
         }
     };
 
+    let bin_name = candidate_binary_name(spec.binary);
+
     if spec.binary == "tofu-manager" {
         if let Some(explicit) = manager_override {
             if let Some(found) = check(explicit.to_path_buf(), "env") {
@@ -181,25 +195,22 @@ pub fn resolve_binary_with(
     }
 
     if let Some(dir) = exe_dir {
-        if let Some(found) = check(dir.join(spec.binary), "sibling") {
+        if let Some(found) = check(dir.join(&bin_name), "sibling") {
             return Ok(found);
         }
     }
 
     if let Some(root) = project_root {
-        if let Some(found) = check(root.join("current/bin").join(spec.binary), "release-slot") {
+        if let Some(found) = check(root.join("current/bin").join(&bin_name), "release-slot") {
             return Ok(found);
         }
-        if let Some(found) = check(root.join("bin").join(spec.binary), "release-bin") {
+        if let Some(found) = check(root.join("bin").join(&bin_name), "release-bin") {
             return Ok(found);
         }
-        if let Some(found) = check(
-            root.join("target/release").join(spec.binary),
-            "repo-release",
-        ) {
+        if let Some(found) = check(root.join("target/release").join(&bin_name), "repo-release") {
             return Ok(found);
         }
-        if let Some(found) = check(root.join("target/debug").join(spec.binary), "repo-debug") {
+        if let Some(found) = check(root.join("target/debug").join(&bin_name), "repo-debug") {
             return Ok(found);
         }
     }
@@ -209,7 +220,7 @@ pub fn resolve_binary_with(
             if entry.as_os_str().is_empty() {
                 continue;
             }
-            let candidate = entry.join(spec.binary);
+            let candidate = entry.join(&bin_name);
             if is_executable_file(&candidate) {
                 return Ok(ResolvedBinary {
                     path: candidate,
@@ -266,11 +277,23 @@ pub fn exec_dispatched(
     exec_path(&resolved.path, forwarded_args)
 }
 
-/// Execute `binary` in place via Unix `CommandExt::exec`.
+/// Execute `binary` in place via Unix `CommandExt::exec`, or spawn and
+/// forward its exit code on non-Unix platforms.
 pub fn exec_path(binary: &Path, forwarded_args: &[String]) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    let err = Command::new(binary).args(forwarded_args).exec();
-    Err(format!("failed to exec {}: {err}", binary.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(binary).args(forwarded_args).exec();
+        Err(format!("failed to exec {}: {err}", binary.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(binary)
+            .args(forwarded_args)
+            .status()
+            .map_err(|err| format!("failed to launch {}: {err}", binary.display()))?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
 
 /// Structured inventory of `tofu` itself plus every Tofu Rust binary.
@@ -333,6 +356,7 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

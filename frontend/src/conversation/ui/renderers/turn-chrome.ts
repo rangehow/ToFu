@@ -29,14 +29,19 @@ import {
   timestampPresentation,
 } from './localized-copy';
 import { coordinatorReportKind } from '../../presentation/view-model/report-placement';
+import {
+  classifyInternalWakeTurn,
+  isSilentBackgroundTurn,
+  summarizeSilentBackgroundTurn,
+} from '../../presentation/lead-signal-classification';
 
 function initiatorRoleLabel(
   origin: ConversationTurnViewModel['metadata']['origin'],
 ): string {
   const initiator = origin?.initiator;
   const initiatedLabels: Partial<Record<NonNullable<typeof initiator>, string>> = {
-    autopilot: 'Autopilot', proactive: 'Proactive Agent', timer: 'Timer',
-    brain: 'Project Brain', peer: 'Peer', operator: 'Operator',
+    autopilot: 'Autonomous', proactive: 'Scheduled check', timer: 'Timer',
+    brain: 'Lead dispatch', peer: 'Coordination', operator: 'Operator',
     swarm: 'Auto-continued', channel: 'Channel',
   };
   return initiator ? initiatedLabels[initiator] ?? '' : '';
@@ -47,7 +52,7 @@ function defaultRoleLabel(turn: ConversationTurnViewModel): string {
   if (initiatedLabel) return initiatedLabel;
   const labels: Record<ConversationTurnViewModel['actor'], string> = {
     human: 'You', assistant: 'Agent', planner: 'Planner', critic: 'Critic',
-    virtual_user: 'Autopilot',
+    virtual_user: 'System sync',
   };
   return labels[turn.actor];
 }
@@ -146,7 +151,23 @@ export function renderTurnHeader(
     time.setAttribute('aria-label', presentation.exact);
   }
   const badge = orchestrationBadge(turn, ports, node.ownerDocument);
-  node.replaceChildren(role, time, ...(badge ? [badge] : []));
+  const silentSummary = isSilentBackgroundTurn(turn)
+    ? (() => {
+      const chip = node.ownerDocument.createElement('span');
+      chip.className = 'conversation-silent-summary';
+      chip.textContent = summarizeSilentBackgroundTurn(
+        turn,
+        (key, fallback, args) => textFor(ports, key, fallback, args),
+      );
+      return chip;
+    })()
+    : null;
+  node.replaceChildren(
+    role,
+    time,
+    ...(silentSummary ? [silentSummary] : []),
+    ...(badge ? [badge] : []),
+  );
   appendTaskTimePresentations(node, turn);
 }
 
@@ -229,6 +250,16 @@ export function renderTurnFooter(
     node.replaceChildren();
     resetManagedHtml(node);
     node.hidden = true;
+    return;
+  }
+  const quietInternalTurn = classifyInternalWakeTurn(turn) !== null
+    || isSilentBackgroundTurn(turn);
+  if (quietInternalTurn) {
+    node.replaceChildren();
+    resetManagedHtml(node);
+    const failedTag = translationFailedTag(node.ownerDocument, turn, ports);
+    if (failedTag) node.appendChild(failedTag);
+    node.hidden = !failedTag;
     return;
   }
   if (ports.renderTurnFooterHtml) {

@@ -10,14 +10,15 @@
  */
 import type { ConversationTurnViewModel } from '../../presentation/conversation-view-model';
 import type { TextBlockViewModel } from '../../presentation/view-model/types';
+import { classifyInternalWakeTurn } from '../../presentation/lead-signal-classification';
 import type { ClassicConversationRendererPorts } from './ports';
 import { renderTextBlock } from './text-blocks';
-import { directClassChild, setStableText } from './stable-dom';
+import { directClassChild, setStableData, setStableText } from './stable-dom';
 import { textFor } from './localized-copy';
 import { disclosureChevron } from './icons';
 
 export function isMachineBrief(turn: ConversationTurnViewModel | undefined): turn is ConversationTurnViewModel {
-  return turn?.actor === 'virtual_user' && turn.metadata.origin?.initiator === 'brain';
+  return classifyInternalWakeTurn(turn) !== null;
 }
 
 function firstLine(markdown: string): string {
@@ -39,6 +40,10 @@ export function renderMachineBriefBlock(
 ): void {
   const document = node.ownerDocument;
   node.className = 'conversation-block conversation-machine-brief';
+  const markdown = block.displayMarkdown ?? block.markdown;
+  const wake = classifyInternalWakeTurn(turn, markdown);
+  setStableData(node, 'wakeKind', wake?.kind ?? 'machine_brief');
+  setStableData(node, 'wakeTone', wake?.tone ?? 'muted');
   let fold = directClassChild<HTMLDetailsElement>(node, 'conversation-machine-brief__fold');
   if (!fold) {
     node.replaceChildren();
@@ -50,7 +55,9 @@ export function renderMachineBriefBlock(
     label.className = 'conversation-machine-brief__label';
     const preview = document.createElement('span');
     preview.className = 'conversation-machine-brief__preview';
-    head.append(label, preview, disclosureChevron(document, 'conversation-machine-brief__chevron'));
+    const detailsHint = document.createElement('span');
+    detailsHint.className = 'conversation-machine-brief__details-hint';
+    head.append(label, preview, detailsHint, disclosureChevron(document, 'conversation-machine-brief__chevron'));
     const body = document.createElement('div');
     body.className = 'conversation-machine-brief__body';
     fold.append(head, body);
@@ -65,9 +72,24 @@ export function renderMachineBriefBlock(
     });
   }
   const head = fold.firstElementChild as HTMLElement;
-  const [label, preview] = Array.from(head.children) as [HTMLElement, HTMLElement];
-  setStableText(label, textFor(ports, 'conversation.machineBrief.label', 'Automatic instruction'));
-  setStableText(preview, firstLine(block.displayMarkdown ?? block.markdown));
+  const label = directClassChild<HTMLElement>(head, 'conversation-machine-brief__label')!;
+  const preview = directClassChild<HTMLElement>(head, 'conversation-machine-brief__preview')!;
+  const detailsHint = directClassChild<HTMLElement>(head, 'conversation-machine-brief__details-hint');
+  setStableText(
+    label,
+    textFor(
+      ports,
+      wake?.labelKey ?? 'conversation.machineBrief.label',
+      wake?.labelFallback ?? 'Automatic instruction',
+    ),
+  );
+  setStableText(preview, wake?.summary || firstLine(markdown));
+  if (detailsHint) {
+    setStableText(
+      detailsHint,
+      textFor(ports, 'conversation.wake.techDetails', 'Technical details'),
+    );
+  }
   const state = briefStates.get(node);
   const next: BriefState = { block, rendered: state?.rendered ?? null };
   briefStates.set(node, next);

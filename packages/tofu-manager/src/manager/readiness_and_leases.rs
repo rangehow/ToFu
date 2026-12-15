@@ -203,6 +203,7 @@ impl LifecycleManager {
             Warning,
             "reaping orphaned storage sidecar pid={pid} that survived its worker"
         );
+        #[cfg(unix)]
         for (signal, wait, name) in [
             (libc::SIGTERM, DEFAULT_ORPHAN_SIDECAR_REAP_WAIT, "SIGTERM"),
             (libc::SIGKILL, 3.0, "SIGKILL"),
@@ -225,6 +226,22 @@ impl LifecycleManager {
                     mlog!(
                         Info,
                         "orphaned storage sidecar pid={pid} released its lease after {name}"
+                    );
+                    return current;
+                }
+                sleep(DEFAULT_STORAGE_LEASE_POLL_INTERVAL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::win32::terminate_pid(pid as u32, 1);
+            let deadline = Deadline::after(DEFAULT_ORPHAN_SIDECAR_REAP_WAIT);
+            while !deadline.expired() {
+                let current = self.active_storage_lease(s);
+                if !current.truthy("held") {
+                    mlog!(
+                        Info,
+                        "orphaned storage sidecar pid={pid} released its lease after TerminateProcess"
                     );
                     return current;
                 }

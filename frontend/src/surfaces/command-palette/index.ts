@@ -1,11 +1,13 @@
 /**
- * Unified Command Palette (⌘K) — lazy declarative lit-html surface.
+ * Unified Command Palette (⌘K / Ctrl+K) — lazy declarative lit-html surface.
  *
- * Responsibility: instant fuzzy command/conversation/project/mode/settings
- * navigation inside a native `<dialog>` top-layer shell. Zero startup bundle
- * weight; loaded on demand when the user invokes ⌘K or clicks the command trigger.
+ * Responsibility: instant fuzzy command, model, conversation, project, mode,
+ * workspace, and settings navigation inside a native `<dialog>` top-layer shell.
+ * Fully localized across all 7 UI languages via `t()` and platform-aware shortcuts.
  */
 import './surface.css';
+import { formatShortcut, isMacPlatform } from '../../core/platform-shortcut';
+import { t, _i18nLang, type Translator } from '../../i18n';
 import { defineSurface, type SurfaceHandle } from '../runtime';
 import {
   renderCommandPaletteView,
@@ -16,10 +18,37 @@ import {
 
 export type { CommandEntry } from './view';
 
+export interface CommandPaletteModelRecord {
+  readonly model_id: string;
+  readonly display_name?: string;
+  readonly provider_name?: string;
+  readonly creator_name?: string;
+  readonly availability?: string;
+}
+
+export interface CommandPaletteConversationRecord {
+  readonly id: string;
+  readonly title?: string;
+  readonly folderId?: string | null;
+  readonly updatedAt?: number | string | null;
+  readonly createdAt?: number | string | null;
+}
+
+export interface CommandPaletteFolderRecord {
+  readonly id: string;
+  readonly name: string;
+}
+
 export interface CommandPaletteHostPorts {
   readonly document?: Document;
   readonly lang?: () => string;
+  readonly translate?: Translator;
+  readonly isMac?: boolean;
   readonly getEntries?: () => CommandEntry[];
+  readonly getModels?: () => readonly CommandPaletteModelRecord[];
+  readonly getActiveModelId?: () => string;
+  readonly getConversations?: () => readonly CommandPaletteConversationRecord[];
+  readonly getFolders?: () => readonly CommandPaletteFolderRecord[];
   readonly invokeAction?: (name: string, ...args: unknown[]) => void;
   readonly onClose?: () => void;
 }
@@ -32,17 +61,14 @@ export function scoreCommand(entry: CommandEntry, rawQuery: string): number {
   if (titleLower === q) return 100;
   if (titleLower.startsWith(q)) return 80;
   if (titleLower.includes(q)) return 60;
-  // Acronym / word-initial match on title (e.g. "drd" -> "Diff Review Drawer", "nc" -> "New Chat")
   const words = titleLower.split(/[\s\-_/:→()]+/).filter(Boolean);
   if (q.length >= 2 && words.length >= q.length) {
     const initials = words.map((w) => w[0]).join('');
     if (initials.startsWith(q)) return 50;
   }
   if (hay.includes(q)) return 40;
-  // Ordered token subsequence match across space-separated terms
   const tokens = q.split(/\s+/).filter(Boolean);
   if (tokens.length > 1 && tokens.every((tok) => hay.includes(tok))) return 30;
-  // Lightweight fuzzy subsequence on title
   let qi = 0;
   for (let i = 0; i < titleLower.length && qi < q.length; i += 1) {
     if (titleLower[i] === q[qi]) qi += 1;
@@ -70,112 +96,173 @@ function fallbackInvoke(name: string, ...args: unknown[]): void {
   if (typeof fn === 'function') (fn as (...a: unknown[]) => unknown)(...args);
 }
 
+function formatConversationTimestamp(raw: number | string | null | undefined, lang: string): string {
+  if (raw == null || raw === '') return '';
+  const ts = typeof raw === 'number' ? (raw < 1e12 ? raw * 1000 : raw) : Date.parse(String(raw));
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const date = new Date(ts);
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear()
+    && date.getMonth() === now.getMonth()
+    && date.getDate() === now.getDate();
+  try {
+    return new Intl.DateTimeFormat(lang || 'en', sameDay
+      ? { hour: '2-digit', minute: '2-digit' }
+      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function readRuntimeModels(): readonly CommandPaletteModelRecord[] {
+  return [];
+}
+
+function readActiveModelId(): string {
+  return '';
+}
+
+function readRuntimeConversations(): readonly CommandPaletteConversationRecord[] {
+  return [];
+}
+
+function readRuntimeFolders(): readonly CommandPaletteFolderRecord[] {
+  return [];
+}
+
+export interface CollectDefaultCommandsOptions {
+  readonly translate?: Translator;
+  readonly isMac?: boolean;
+  readonly models?: readonly CommandPaletteModelRecord[];
+  readonly activeModelId?: string;
+  readonly conversations?: readonly CommandPaletteConversationRecord[];
+  readonly folders?: readonly CommandPaletteFolderRecord[];
+}
+
 export function collectDefaultCommands(
   doc: Document,
   lang: string,
   invokeRuntimeAction: (name: string, ...args: unknown[]) => void = fallbackInvoke,
+  options: CollectDefaultCommandsOptions = {},
 ): CommandEntry[] {
-  const isZh = lang === 'zh';
+  const tr = options.translate ?? t;
+  const mac = options.isMac ?? isMacPlatform();
+  const kbd = (tokens: readonly string[]) => formatShortcut(tokens, mac);
   const activeTheme = doc.documentElement?.dataset?.theme || 'dark';
-  const themeSubtitle = (id: string) => (
-    activeTheme === id ? (isZh ? '当前激活' : 'Active') : undefined
-  );
+  const themeSubtitle = (id: string) => (activeTheme === id ? tr('cp.active') : undefined);
+
   const entries: CommandEntry[] = [
     {
       id: 'act-new-chat',
       group: 'actions',
-      title: isZh ? '新建对话' : 'New Chat',
-      subtitle: isZh ? '开始一个全新会话' : 'Start a fresh conversation',
+      title: tr('cp.actNewChat'),
+      subtitle: tr('cp.actNewChatSub'),
       keywords: 'new chat conversation 新建 对话',
-      shortcut: '⌘N',
       run: () => invokeRuntimeAction('newChat'),
     },
     {
       id: 'act-sidebar-search',
       group: 'actions',
-      title: isZh ? '全文搜索历史对话' : 'Search Conversation Transcripts',
-      subtitle: isZh ? '按关键词搜索全部消息内容' : 'Full-text search across all turns',
+      title: tr('cp.actSearch'),
+      subtitle: tr('cp.actSearchSub'),
       keywords: 'search transcript history 搜索 历史',
-      shortcut: '⌘⇧F',
+      shortcut: kbd(['Mod', 'Shift', 'F']),
       run: () => invokeRuntimeAction('toggleSidebarSearch'),
     },
     {
       id: 'act-open-settings',
       group: 'actions',
-      title: isZh ? '打开设置' : 'Open Settings',
-      subtitle: isZh ? '模型、服务商、MCP、网络与偏好' : 'Models, providers, MCP, network & preferences',
+      title: tr('cp.actSettings'),
+      subtitle: tr('cp.actSettingsSub'),
       keywords: 'settings preferences config 设置 配置',
-      shortcut: '⌘,',
+      shortcut: kbd(['Mod', ',']),
       run: () => invokeRuntimeAction('openSettings'),
     },
     {
       id: 'act-toggle-sidebar',
       group: 'actions',
-      title: isZh ? '切换侧边栏显示' : 'Toggle Sidebar',
+      title: tr('cp.actSidebar'),
       keywords: 'sidebar collapse expand 侧边栏 折叠',
-      shortcut: '⌘B',
+      shortcut: kbd(['Mod', 'B']),
       run: () => invokeRuntimeAction('toggleSidebar'),
     },
     {
       id: 'act-toggle-conv-dock',
       group: 'actions',
-      title: isZh ? '切换右侧对话驾驶舱' : 'Toggle Session Context Dock',
-      subtitle: isZh ? '查看模型遥测、上下文水位、任务进度、交付物与工作区溯源' : 'Telemetry, context meter, live tasks, deliverables & workspace context',
+      title: tr('cp.actConvDock'),
+      subtitle: tr('cp.actConvDockSub'),
       keywords: 'context dock right sidebar telemetry deliverables inspector 右侧 侧边栏 驾驶舱 上下文 交付物 遥测',
-      shortcut: '⌘\\',
+      shortcut: kbd(['Mod', '\\']),
       run: () => invokeRuntimeAction('toggleConversationDock'),
     },
     {
       id: 'act-diff-review-drawer',
       group: 'actions',
-      title: isZh ? '打开变更文件审查抽屉' : 'Open Files Changed Review Drawer',
-      subtitle: isZh ? '按文件树浏览词级高亮 Diff、展开上下文与一键复制路径' : 'Review word-level diffs, filter changed files & copy paths',
+      title: tr('cp.actDiffDrawer'),
+      subtitle: tr('cp.actDiffDrawerSub'),
       keywords: 'diff review drawer files changed patch git 差异 变更 文件 审查 抽屉',
-      shortcut: '⌘⇧D',
+      shortcut: kbd(['Mod', 'Shift', 'D']),
       run: () => invokeRuntimeAction('openDiffReviewDrawer'),
     },
     {
       id: 'act-compact-context',
       group: 'actions',
-      title: isZh ? '立即压缩上下文' : 'Compact Conversation Context',
-      subtitle: isZh ? '整理较早对话历史以释放上下文余量' : 'Summarize older history to reclaim context headroom',
+      title: tr('cp.actCompact'),
+      subtitle: tr('cp.actCompactSub'),
       keywords: 'compact context summarize memory headroom 压缩 上下文 摘要',
       run: () => invokeRuntimeAction('runManualCompaction'),
     },
     {
       id: 'act-project',
       group: 'actions',
-      title: isZh ? '绑定或管理项目工作区' : 'Attach / Manage Project Workspace',
-      subtitle: isZh ? '打开 Project Co-Pilot 工作区配置' : 'Open Project Co-Pilot workspace panel',
+      title: tr('cp.actProject'),
+      subtitle: tr('cp.actProjectSub'),
       keywords: 'project workspace folder repo 项目 工作区 目录',
       run: () => invokeRuntimeAction('openProjectModal'),
     },
     {
       id: 'act-memory',
       group: 'actions',
-      title: isZh ? '打开记忆库 (Memory)' : 'Open Memory',
-      subtitle: isZh ? '查看与编辑长期偏好和项目记忆' : 'Inspect and edit persistent agent memories',
+      title: tr('cp.actMemory'),
+      subtitle: tr('cp.actMemorySub'),
       keywords: 'memory skills 记忆 技能',
       run: () => invokeRuntimeAction('openMemoryModal'),
     },
     {
+      id: 'act-knowledge',
+      group: 'actions',
+      title: tr('cp.actKnowledge'),
+      subtitle: tr('cp.actKnowledgeSub'),
+      keywords: 'knowledge studio base docs rag index 知识库 文档 资料 检索',
+      run: () => invokeRuntimeAction('openKnowledgeBase'),
+    },
+    {
       id: 'act-paper',
       group: 'actions',
-      title: isZh ? '切换到论文阅读' : 'Switch to Paper Reader',
-      keywords: 'paper pdf arxiv 论文 阅读',
+      title: tr('cp.actPaper'),
+      subtitle: tr('cp.actPaperSub'),
+      keywords: 'paper studio pdf arxiv report review 论文 精读 研报 审稿',
       run: () => invokeRuntimeAction('togglePaperMode'),
+    },
+    {
+      id: 'act-media-studio',
+      group: 'actions',
+      title: tr('cp.actMediaStudio'),
+      subtitle: tr('cp.actMediaStudioSub'),
+      keywords: 'media studio image visual canvas generate 媒体 生图 视觉 创作',
+      run: () => invokeRuntimeAction('enterImageGenMode'),
     },
     {
       id: 'act-myday',
       group: 'actions',
-      title: isZh ? '打开我的一天 (My Day)' : 'Open My Day',
+      title: tr('cp.actMyDay'),
       keywords: 'myday daily report tasks 我的一天 日报',
       run: () => invokeRuntimeAction('openDailyReport'),
     },
     {
       id: 'act-office-world',
       group: 'actions',
-      title: isZh ? '切换到办公室 (Office World)' : 'Switch to Office World',
+      title: tr('cp.actOffice'),
       keywords: 'world office agents team 办公室 世界 智能体',
       run: () => {
         if (typeof window !== 'undefined') window.location.hash = '#/world';
@@ -184,32 +271,40 @@ export function collectDefaultCommands(
     {
       id: 'act-remote-access',
       group: 'actions',
-      title: isZh ? '公网穿透与手机扫码连接' : 'Public Tunnel & Mobile QR Connect',
-      subtitle: isZh ? '开启加密 HTTPS 公网地址，生成手机免密登录二维码' : 'Start an encrypted HTTPS tunnel and generate a one-scan mobile login QR',
+      title: tr('cp.actRemoteAccess'),
+      subtitle: tr('cp.actRemoteAccessSub'),
       keywords: 'remote access tunnel cloudflare tailscale frp mobile phone qr scan public 公网 穿透 隧道 手机 扫码 二维码 连接',
       run: () => invokeRuntimeAction('openRemoteAccess'),
     },
     {
       id: 'act-devices',
       group: 'actions',
-      title: isZh ? '打开资源中心 (节点 / 算力 / Colab / 云盘)' : 'Open Resource Hub (Nodes, Compute, Colab, Drives)',
-      subtitle: isZh ? '统一查看节点、GPU、Gemini Colab、网络代理与云盘存储' : 'Unified view of nodes, GPUs, Colab, network & cloud drives',
+      title: tr('cp.actResources'),
+      subtitle: tr('cp.actResourcesSub'),
       keywords: 'resources devices nodes compute gpu colab gemini drive webdav s3 proxy browser 资源 中心 节点 算力 云盘 网盘 网络 设备',
       run: () => invokeRuntimeAction('openResources'),
     },
     {
+      id: 'act-debug-inspector',
+      group: 'actions',
+      title: tr('cp.actDebugInspector'),
+      subtitle: tr('cp.actDebugInspectorSub'),
+      keywords: 'debug trace inspector request log payload 调试 诊断 请求 日志',
+      run: () => invokeRuntimeAction('toggleDebug'),
+    },
+    {
       id: 'act-shortcuts',
       group: 'actions',
-      title: isZh ? '查看键盘快捷键' : 'Keyboard Shortcuts',
-      subtitle: isZh ? '浏览全部高频快捷键' : 'View all keyboard shortcuts',
+      title: tr('cp.actShortcuts'),
+      subtitle: tr('cp.actShortcutsSub'),
       keywords: 'shortcuts keyboard help keys 快捷键 帮助',
-      shortcut: '⌘/',
+      shortcut: kbd(['Mod', '/']),
       run: () => invokeRuntimeAction('openShortcutsHelp'),
     },
     {
       id: 'act-theme-tofu',
       group: 'actions',
-      title: isZh ? '切换主题：豆腐 (Tofu)' : 'Theme: Tofu Paper',
+      title: tr('cp.themeTofu'),
       subtitle: themeSubtitle('tofu'),
       keywords: 'theme tofu warm sepia 主题 豆腐',
       run: () => invokeRuntimeAction('selectTheme', 'tofu'),
@@ -217,7 +312,7 @@ export function collectDefaultCommands(
     {
       id: 'act-theme-dark',
       group: 'actions',
-      title: isZh ? '切换主题：暗色 (Dark)' : 'Theme: Warm Charcoal Dark',
+      title: tr('cp.themeDark'),
       subtitle: themeSubtitle('dark'),
       keywords: 'theme dark night 主题 暗色 深色',
       run: () => invokeRuntimeAction('selectTheme', 'dark'),
@@ -225,7 +320,7 @@ export function collectDefaultCommands(
     {
       id: 'act-theme-light',
       group: 'actions',
-      title: isZh ? '切换主题：亮色 (Light)' : 'Theme: Editorial Light',
+      title: tr('cp.themeLight'),
       subtitle: themeSubtitle('light'),
       keywords: 'theme light day 主题 亮色 浅色',
       run: () => invokeRuntimeAction('selectTheme', 'light'),
@@ -233,39 +328,61 @@ export function collectDefaultCommands(
     {
       id: 'act-effort-low',
       group: 'modes',
-      title: isZh ? '推理深度：低 (Low)' : 'Reasoning Effort: Low',
+      title: tr('cp.effortLow'),
       keywords: 'thinking reasoning depth effort low 推理 深度 低',
       run: () => invokeRuntimeAction('selectThinkingDepth', 'low'),
     },
     {
       id: 'act-effort-medium',
       group: 'modes',
-      title: isZh ? '推理深度：中 (Medium)' : 'Reasoning Effort: Medium',
+      title: tr('cp.effortMedium'),
       keywords: 'thinking reasoning depth effort medium 推理 深度 中',
       run: () => invokeRuntimeAction('selectThinkingDepth', 'medium'),
     },
     {
       id: 'act-effort-high',
       group: 'modes',
-      title: isZh ? '推理深度：高 (High)' : 'Reasoning Effort: High',
+      title: tr('cp.effortHigh'),
       keywords: 'thinking reasoning depth effort high 推理 深度 高',
       run: () => invokeRuntimeAction('selectThinkingDepth', 'high'),
     },
     {
       id: 'act-effort-max',
       group: 'modes',
-      title: isZh ? '推理深度：极深 (Max)' : 'Reasoning Effort: Max',
+      title: tr('cp.effortMax'),
       keywords: 'thinking reasoning depth effort max 推理 深度 最大 极深',
       run: () => invokeRuntimeAction('selectThinkingDepth', 'max'),
     },
   ];
 
+  // Instant model switching across all connected chat models
+  const models = options.models ?? readRuntimeModels();
+  const activeModelId = options.activeModelId ?? readActiveModelId();
+  const seenModels = new Set<string>();
+  for (const model of models) {
+    if (!model?.model_id || seenModels.has(model.model_id)) continue;
+    seenModels.add(model.model_id);
+    const label = model.display_name || model.model_id;
+    const provider = model.provider_name || model.creator_name || '';
+    const isCurrent = activeModelId === model.model_id;
+    entries.push({
+      id: `model-${model.model_id}`,
+      group: 'models',
+      title: label,
+      subtitle: isCurrent
+        ? tr('cp.active')
+        : (provider ? tr('cp.switchModelSub', { provider }) : model.model_id),
+      keywords: `model switch ${model.model_id} ${label} ${provider} 模型 切换`,
+      run: () => invokeRuntimeAction('selectModel', model.model_id),
+    });
+  }
+
   // Agent execution modes present in DOM
   const modeSelectors: ReadonlyArray<[string, string, string, string]> = [
-    ['agentModeStandard', isZh ? '常规模式' : 'Standard Mode', isZh ? '直接回复与工具调用' : 'Direct response and tools', 'standard chat 常规'],
-    ['delegateModeToggle', isZh ? '委派模式 (Delegate)' : 'Delegate Mode', isZh ? '主智能体规划调度，子智能体执行' : 'Lead plans, sub-agents execute', 'delegate swarm 委派 子智能体'],
-    ['planModeToggle', isZh ? '计划模式 (Plan)' : 'Plan Mode', isZh ? '只读探索，确认后再修改' : 'Read-only exploration before editing', 'plan readonly 计划 只读'],
-    ['autopilotToggle', isZh ? '目标模式 (Autopilot)' : 'Autopilot Goal Mode', isZh ? '围绕目标持续自主推进' : 'Autonomous multi-step goal execution', 'autopilot goal 目标 自动'],
+    ['agentModeStandard', tr('cp.modeStandard'), tr('cp.modeStandardSub'), 'standard chat 常规'],
+    ['delegateModeToggle', tr('cp.modeDelegate'), tr('cp.modeDelegateSub'), 'delegate swarm 委派 子智能体'],
+    ['planModeToggle', tr('cp.modePlan'), tr('cp.modePlanSub'), 'plan readonly 计划 只读'],
+    ['autopilotToggle', tr('cp.modeAutopilot'), tr('cp.modeAutopilotSub'), 'autopilot autonomous goal 目标 自主 推进 自动'],
   ];
   for (const [id, title, subtitle, keywords] of modeSelectors) {
     const btn = doc.getElementById(id);
@@ -280,18 +397,53 @@ export function collectDefaultCommands(
     });
   }
 
-  // Recent conversations currently mounted in the sidebar
+  // Full conversation catalog search (with folder name + timestamp instead of bare convId)
+  const folders = options.folders ?? readRuntimeFolders();
+  const folderById = new Map<string, string>();
+  for (const f of folders) {
+    if (f?.id && f?.name) folderById.set(f.id, f.name);
+  }
+  const conversations = options.conversations ?? readRuntimeConversations();
+  const seenConvs = new Set<string>();
+  const sortedConvs = conversations.slice().sort((a, b) => {
+    const ta = Number(a.updatedAt ?? a.createdAt ?? 0);
+    const tb = Number(b.updatedAt ?? b.createdAt ?? 0);
+    return tb - ta;
+  });
+  for (const conv of sortedConvs) {
+    if (!conv?.id || seenConvs.has(conv.id)) continue;
+    seenConvs.add(conv.id);
+    const title = String(conv.title || '').trim();
+    if (!title) continue;
+    const folderName = (conv.folderId && folderById.get(conv.folderId)) || tr('cp.convUnfiled');
+    const timeStr = formatConversationTimestamp(conv.updatedAt ?? conv.createdAt, lang);
+    const subtitle = timeStr ? `${folderName} · ${timeStr}` : folderName;
+    entries.push({
+      id: `conv-${conv.id}`,
+      group: 'conversations',
+      title,
+      subtitle,
+      keywords: `conversation chat ${folderName} ${title}`,
+      run: () => invokeRuntimeAction('loadConversation', conv.id),
+    });
+  }
+  // Fallback: include any mounted sidebar DOM conversations not already in the in-memory list
   const convNodes = Array.from(doc.querySelectorAll<HTMLElement>('#convList .conv-item[data-conv-id]'));
   for (const node of convNodes) {
     const convId = node.dataset.convId;
+    if (!convId || seenConvs.has(convId)) continue;
     const title = (node.querySelector('.conv-title, .conv-item-title')?.textContent || node.textContent || '').trim();
-    if (!convId || !title) continue;
+    if (!title) continue;
+    seenConvs.add(convId);
+    const folderName = (node.dataset.folderId && folderById.get(node.dataset.folderId)) || tr('cp.convUnfiled');
+    const domTime = (node.querySelector('.conv-time, .conv-item-time')?.textContent || '').trim();
+    const subtitle = domTime ? `${folderName} · ${domTime}` : folderName;
     entries.push({
       id: `conv-${convId}`,
       group: 'conversations',
       title,
-      subtitle: convId,
-      keywords: `conversation chat ${convId}`,
+      subtitle,
+      keywords: `conversation chat ${folderName} ${title}`,
       run: () => invokeRuntimeAction('loadConversation', convId),
     });
   }
@@ -305,7 +457,7 @@ export function collectDefaultCommands(
       id: `folder-${node.dataset.folderId || name}`,
       group: 'projects',
       title: name,
-      subtitle: isZh ? '切换项目视图' : 'Switch project workspace',
+      subtitle: tr('cp.switchProjectSub'),
       keywords: `project folder workspace 项目 ${name}`,
       run: () => node.click(),
     });
@@ -320,7 +472,7 @@ export function collectDefaultCommands(
     entries.push({
       id: `settings-${tabId}`,
       group: 'settings',
-      title: `${isZh ? '设置' : 'Settings'} → ${label}`,
+      title: tr('cp.settingsPrefix', { label }),
       keywords: `settings ${tabId} ${label} 设置`,
       run: () => {
         invokeRuntimeAction('openSettings');
@@ -373,15 +525,24 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
     return closeCommandPalette;
   }
 
-  const lang = ports.lang?.() ?? (doc.documentElement.lang?.startsWith('en') ? 'en' : 'zh');
+  const lang = ports.lang?.() ?? _i18nLang ?? (doc.documentElement.lang || 'zh');
+  const tr = ports.translate ?? t;
+  const mac = ports.isMac ?? isMacPlatform();
   const allEntries = ports.getEntries
     ? ports.getEntries()
-    : collectDefaultCommands(doc, lang, ports.invokeAction ?? fallbackInvoke);
+    : collectDefaultCommands(doc, lang, ports.invokeAction ?? fallbackInvoke, {
+        translate: tr,
+        isMac: mac,
+        models: ports.getModels?.(),
+        activeModelId: ports.getActiveModelId?.(),
+        conversations: ports.getConversations?.(),
+        folders: ports.getFolders?.(),
+      });
 
   const dialog = doc.createElement('dialog');
   dialog.id = 'commandPaletteDialog';
   dialog.className = 'cp-dialog';
-  dialog.setAttribute('aria-label', lang === 'zh' ? '命令面板' : 'Command Palette');
+  dialog.setAttribute('aria-label', tr('cp.ariaLabel'));
   doc.body.appendChild(dialog);
   activeDialog = dialog;
 
@@ -393,7 +554,7 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
   }
   const availableGroups: Array<'all' | CommandGroup> = [
     'all',
-    ...(['actions', 'modes', 'conversations', 'projects', 'settings'] as const)
+    ...(['actions', 'models', 'modes', 'conversations', 'projects', 'settings'] as const)
       .filter((g) => (groupCounts.get(g) ?? 0) > 0),
   ];
 
@@ -417,6 +578,8 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
       availableGroups,
       totalCount: allEntries.length,
       lang,
+      translate: tr,
+      isMac: mac,
       onSelectGroup: (group) => {
         activeGroup = group;
         items = computeItems();
@@ -496,6 +659,8 @@ export function openCommandPalette(ports: CommandPaletteHostPorts = {}): () => v
     availableGroups,
     totalCount: allEntries.length,
     lang,
+    translate: tr,
+    isMac: mac,
     onSelectGroup: () => {},
     onQueryInput: () => {},
     onKeyDown: () => {},

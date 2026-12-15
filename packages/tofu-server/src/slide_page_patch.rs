@@ -3,12 +3,14 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use fs2::FileExt;
+#[cfg(target_os = "linux")]
 use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags, CWD};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
-    fs::{self, DirBuilder, File, Permissions},
+    fs::{self, File, Permissions},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -32,11 +34,27 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
     if workdir != request.workdir.canonicalize()? || deck.file_name() != Some("deck".as_ref()) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    #[cfg(target_os = "linux")]
     let lock = File::from(open(
         workdir.join(".deck-edit.lock"),
         OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )?);
+    #[cfg(not(target_os = "linux"))]
+    let lock = {
+        let lock_path = workdir.join(".deck-edit.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?
+    };
     FileExt::lock_exclusive(&lock)?;
 
     let job_path = workdir.join("job.json");
@@ -164,20 +182,39 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
     sync_directories(&staged)?;
 
     let current_deck = fs::symlink_metadata(&deck)?;
+    #[cfg(unix)]
+    let deck_changed =
+        (current_deck.dev(), current_deck.ino()) != (live_deck.dev(), live_deck.ino());
+    #[cfg(not(unix))]
+    let deck_changed = current_deck.modified().ok() != live_deck.modified().ok();
     if owned_job(&job_path, request.owner_user_id)? != job_witness
         || !current_deck.is_dir()
-        || (current_deck.dev(), current_deck.ino()) != (live_deck.dev(), live_deck.ino())
+        || deck_changed
     {
         return Ok(rejected(
             "slide deck changed while the edit was prepared",
             &change["changes"],
         ));
     }
-    fs::set_permissions(&output, output_permissions)?;
+    if let Some(perms) = output_permissions {
+        fs::set_permissions(&output, perms)?;
+    }
     File::open(&output)?.sync_all()?;
-    renameat_with(CWD, &staged, CWD, &deck, RenameFlags::EXCHANGE)?;
-    File::open(transaction.path())?.sync_all()?;
-    File::open(workdir)?.sync_all()?;
+    #[cfg(target_os = "linux")]
+    {
+        renameat_with(CWD, &staged, CWD, &deck, RenameFlags::EXCHANGE)?;
+        File::open(transaction.path())?.sync_all()?;
+        File::open(workdir)?.sync_all()?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let backup = transaction.path().join("previous");
+        fs::rename(&deck, &backup)?;
+        if let Err(err) = fs::rename(&staged, &deck) {
+            let _ = fs::rename(&backup, &deck);
+            return Err(err);
+        }
+    }
     Ok(json!({"ok":true,"changes":change["changes"],"errors":[],"layout_checked":false}))
 }
 
@@ -205,24 +242,42 @@ fn path_text(path: &Path) -> io::Result<&str> {
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let permissions = publication_permissions(path)?;
     atomic_write_bytes(path, bytes).map_err(io::Error::other)?;
-    fs::set_permissions(path, permissions)?;
+    if let Some(permissions) = permissions {
+        fs::set_permissions(path, permissions)?;
+    }
     File::open(path)?.sync_all()
 }
 
-fn publication_permissions(path: &Path) -> io::Result<Permissions> {
+fn publication_permissions(path: &Path) -> io::Result<Option<Permissions>> {
     match fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.permissions()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Permissions::from_mode(0o600)),
+        Ok(metadata) => Ok(Some(metadata.permissions())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                Ok(Some(Permissions::from_mode(0o600)))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(None)
+            }
+        }
         Err(error) => Err(error),
     }
 }
 
 fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
-    let permissions = fs::metadata(source)?.permissions();
-    DirBuilder::new()
-        .mode(permissions.mode() & 0o7777)
-        .create(dest)?;
-    fs::set_permissions(dest, permissions)?;
+    #[cfg(unix)]
+    {
+        let permissions = fs::metadata(source)?.permissions();
+        fs::DirBuilder::new()
+            .mode(permissions.mode() & 0o7777)
+            .create(dest)?;
+        fs::set_permissions(dest, permissions)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dest)?;
+    }
     for item in fs::read_dir(source)? {
         let item = item?;
         let path = dest.join(item.file_name());
@@ -230,7 +285,14 @@ fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
         if kind.is_dir() {
             clone_deck(&item.path(), &path)?;
         } else if kind.is_file() {
+            #[cfg(unix)]
             fs::hard_link(item.path(), path)?;
+            #[cfg(not(unix))]
+            {
+                if fs::hard_link(item.path(), &path).is_err() {
+                    fs::copy(item.path(), &path)?;
+                }
+            }
         } else {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -239,13 +301,21 @@ fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 fn sync_directories(root: &Path) -> io::Result<()> {
-    for item in fs::read_dir(root)? {
-        let item = item?;
-        if item.file_type()?.is_dir() {
-            sync_directories(&item.path())?;
+    #[cfg(unix)]
+    {
+        for item in fs::read_dir(root)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                sync_directories(&item.path())?;
+            }
         }
+        File::open(root)?.sync_all()
     }
-    File::open(root)?.sync_all()
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Ok(())
+    }
 }
 
 fn editable_pptx(deck: &Path) -> io::Result<Option<PathBuf>> {
@@ -306,7 +376,7 @@ fn snapshot_deck(deck: &Path, sources: &[PathBuf], page: u32) -> io::Result<()> 
     write_synced(&index, &serde_json::to_vec(&entries)?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

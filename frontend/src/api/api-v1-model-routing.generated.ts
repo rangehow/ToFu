@@ -126,6 +126,8 @@ export type ModelRoutingModel = {
   "display_name": string;
   "capabilities": ModelRoutingCapabilities;
   "context_window": number;
+  "max_output_tokens"?: number;
+  "metadata_provenance"?: "official_catalog" | "upstream_reported" | "owner_override" | "unverified";
   "quality_rank": number;
   "list_pricing"?: ModelRoutingPricing;
   "official_pricing"?: ModelRoutingPricing;
@@ -245,6 +247,9 @@ export type ModelRoutingOffering = {
   "free_tier"?: boolean;
   "capabilities": ModelRoutingCapabilities;
   "context_window": number;
+  "max_output_tokens"?: number;
+  "metadata_provenance"?: "official_catalog" | "upstream_reported" | "owner_override" | "unverified";
+  "upstream_display_name"?: string;
   "actual_pricing"?: ModelRoutingPricing;
   "catalog_context_window"?: number;
   "catalog_capabilities"?: ModelRoutingCapabilities;

@@ -3133,6 +3133,7 @@ dependencies = [
  "tofu-core-utils",
  "tofu-manager",
  "tofu-memory",
+ "tofu-model-routing",
  "ureq",
  "webpki-roots 1.0.12",
 ]

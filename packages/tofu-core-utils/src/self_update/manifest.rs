@@ -634,14 +634,29 @@ impl ReleaseSigningKeypair {
         key_id_for_public_bytes(&self.public_key_bytes())
     }
 
-    pub fn sign_manifest_bytes(&self, manifest_bytes: &[u8]) -> ReleaseSignature {
-        let input = signing_input(manifest_bytes);
-        let sig = self.keypair.sign(&input);
+    pub fn sign_domain_bytes(
+        &self,
+        domain_prefix: &[u8],
+        payload: &[u8],
+        format: &str,
+    ) -> ReleaseSignature {
+        let mut msg = Vec::with_capacity(domain_prefix.len() + payload.len());
+        msg.extend_from_slice(domain_prefix);
+        msg.extend_from_slice(payload);
+        let sig = self.keypair.sign(&msg);
         ReleaseSignature {
-            format: RELEASE_SIGNATURE_FORMAT.to_owned(),
+            format: format.to_owned(),
             key_id: self.key_id(),
             signature: URL_SAFE_NO_PAD.encode(sig.as_ref()),
         }
+    }
+
+    pub fn sign_manifest_bytes(&self, manifest_bytes: &[u8]) -> ReleaseSignature {
+        self.sign_domain_bytes(
+            SIGNATURE_DOMAIN_PREFIX,
+            manifest_bytes,
+            RELEASE_SIGNATURE_FORMAT,
+        )
     }
 }
 
@@ -651,13 +666,6 @@ pub fn key_id_for_public_bytes(public_bytes: &[u8; 32]) -> String {
     hasher.update(public_bytes);
     let digest = hasher.finalize();
     hex::encode(&digest[..8])
-}
-
-fn signing_input(manifest_bytes: &[u8]) -> Vec<u8> {
-    let mut msg = Vec::with_capacity(SIGNATURE_DOMAIN_PREFIX.len() + manifest_bytes.len());
-    msg.extend_from_slice(SIGNATURE_DOMAIN_PREFIX);
-    msg.extend_from_slice(manifest_bytes);
-    msg
 }
 
 impl TrustedReleaseKeys {
@@ -776,20 +784,19 @@ impl TrustedReleaseKeys {
         }
     }
 
-    /// Verify `signature_bytes` (JSON `tofu.release-signature/v1`) over the exact
-    /// raw `manifest_bytes`. Fails closed on untrusted keys, malformed envelopes,
-    /// or tampered manifest bytes.
-    pub fn verify_manifest(
+    /// Verify a domain-separated Ed25519 signature envelope over `payload`.
+    /// Fails closed on mismatched format, untrusted key_id, malformed signature
+    /// encoding, or tampered payload bytes.
+    pub fn verify_domain_signature(
         &self,
-        manifest_bytes: &[u8],
-        signature_bytes: &[u8],
+        domain_prefix: &[u8],
+        payload: &[u8],
+        expected_format: &str,
+        sig_doc: &ReleaseSignature,
     ) -> Result<String, ReleaseError> {
-        let sig_doc: ReleaseSignature = serde_json::from_slice(signature_bytes).map_err(|err| {
-            ReleaseError::InvalidSignature(format!("malformed signature JSON: {err}"))
-        })?;
-        if sig_doc.format != RELEASE_SIGNATURE_FORMAT {
+        if sig_doc.format != expected_format {
             return Err(ReleaseError::InvalidSignature(format!(
-                "unsupported signature format {:?}",
+                "unsupported signature format {:?} (expected {expected_format:?})",
                 sig_doc.format
             )));
         }
@@ -812,7 +819,9 @@ impl TrustedReleaseKeys {
                 sig_doc.key_id
             )));
         }
-        let msg = signing_input(manifest_bytes);
+        let mut msg = Vec::with_capacity(domain_prefix.len() + payload.len());
+        msg.extend_from_slice(domain_prefix);
+        msg.extend_from_slice(payload);
         for key in candidate_keys {
             let verifier = UnparsedPublicKey::new(&signature::ED25519, &key.public_bytes);
             if verifier.verify(&msg, &sig_raw).is_ok() {
@@ -820,8 +829,27 @@ impl TrustedReleaseKeys {
             }
         }
         Err(ReleaseError::InvalidSignature(
-            "Ed25519 signature verification failed over release manifest".to_owned(),
+            "Ed25519 signature verification failed".to_owned(),
         ))
+    }
+
+    /// Verify `signature_bytes` (JSON `tofu.release-signature/v1`) over the exact
+    /// raw `manifest_bytes`. Fails closed on untrusted keys, malformed envelopes,
+    /// or tampered manifest bytes.
+    pub fn verify_manifest(
+        &self,
+        manifest_bytes: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<String, ReleaseError> {
+        let sig_doc: ReleaseSignature = serde_json::from_slice(signature_bytes).map_err(|err| {
+            ReleaseError::InvalidSignature(format!("malformed signature JSON: {err}"))
+        })?;
+        self.verify_domain_signature(
+            SIGNATURE_DOMAIN_PREFIX,
+            manifest_bytes,
+            RELEASE_SIGNATURE_FORMAT,
+            &sig_doc,
+        )
     }
 }
 

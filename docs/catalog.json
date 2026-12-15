@@ -235,6 +235,9 @@
       "path": "contracts/model_routing_v2.schema.json"
     },
     {
+      "path": "contracts/model_catalog_bundle_v1.schema.json"
+    },
+    {
       "path": "contracts/llm_request_evidence_v1.schema.json",
       "description": "Bounded per-attempt LLM request/cache-exchange receipt shared by native producers.",
       "doc": "docs/modules/llm_io.md"

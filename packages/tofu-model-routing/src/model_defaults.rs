@@ -164,6 +164,31 @@ impl ModelDefaultsTable {
             None
         }
     }
+
+    /// Overlay an authoritative `inference_profile` entry from an active signed
+    /// cloud model catalog bundle without mutating static files on disk.
+    pub fn insert_overlay_exact(&mut self, creator_id: &str, model_id: &str, profile: Value) {
+        if creator_id.trim().is_empty() || model_id.trim().is_empty() {
+            return;
+        }
+        let Ok(validated) = validate_inference_profile(&profile, "overlay.inference_profile")
+        else {
+            return;
+        };
+        let key = (creator_id.to_owned(), model_id.to_owned());
+        let sp = spelling_identity(creator_id, model_id);
+        let twins = self.spelling.entry(sp).or_default();
+        if !twins.contains(&key) {
+            twins.push(key.clone());
+        }
+        self.exact.insert(
+            key,
+            ModelDefaultsEntry {
+                profile: Value::Object(validated),
+                previous: Vec::new(),
+            },
+        );
+    }
 }
 
 /// Apply declared model defaults onto `model` in place without overriding owner edits.

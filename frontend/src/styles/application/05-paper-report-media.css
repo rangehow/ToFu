@@ -144,6 +144,7 @@
 .ps-dd-provider-tag{max-width:112px;padding:var(--space-0-5) var(--space-1-5);border:1px dashed var(--border-light);border-radius:5px;color:var(--text-tertiary);font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ps-dd-model-badge{padding:var(--space-0-5) var(--space-1);border:1px solid var(--border-light);border-radius:5px;font-size:9px;line-height:1.1;white-space:nowrap;flex-shrink:0}
 .ps-dd-model-badge--free{border-color:var(--success-border);background:var(--success-bg);color:var(--success-text);font-weight:600}
+.ps-dd-model-badge--upstream{border-color:var(--info-border,var(--border-light));background:var(--info-bg,transparent);color:var(--info-text,var(--text-secondary));font-weight:500}
 .ps-dd-model-badge--unreg{border-style:dashed;color:var(--text-tertiary)}
 .preset-dropdown-item[data-value="off"] .ps-dd-label{color:var(--text-tertiary)}
 .preset-dropdown-item[data-value="qwen"] .ps-dd-label{color:var(--brand-qwen)}

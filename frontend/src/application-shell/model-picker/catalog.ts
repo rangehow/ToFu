@@ -1,5 +1,6 @@
 /** Owner-routing aggregate → model-first display rows. One capability union per model; pending offerings remain provider-scoped. */
 import type { ModelRoutingDocument, ReasoningControls } from '../../api/api-v1-model-routing.generated';
+import type { MetadataProvenance } from '../../api/model-catalog-bundle.generated';
 import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
 import { t } from '../../i18n';
 import type { ExternalRuntimeCatalogEntry, PickerModel } from './types';
@@ -85,13 +86,16 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     const isLocalCli = localCliAccessIds.has(access.provider_access_id)
       || provider.provider_id.startsWith('local_cli:');
     const isFree = Boolean(offering.free_tier) || freeOfferings.has(offering.offering_id);
+    const offeringProv = (offering as { metadata_provenance?: MetadataProvenance }).metadata_provenance;
+    const upstreamDisplayName = (offering as { upstream_display_name?: string }).upstream_display_name;
     if (!model) {
       const modelId = offering.pending_model_id || '';
-      pending.push({ model_id: modelId, creator_id: '', creator_name: '',
+      pending.push({ model_id: modelId, display_name: upstreamDisplayName || '', creator_id: '', creator_name: '',
         availability: availability.get(selectionKey('', modelId, provider.provider_id, offering.offering_id)),
         offering_id: offering.offering_id, provider_id: provider.provider_id, provider_name: name,
         capabilities: offering.capabilities || [], thinking_default: (offering.capabilities || []).includes('thinking'),
         brand, routing_v2: true, pending_identity: true, unregistered: true,
+        metadata_provenance: offeringProv,
         free_tier: isFree, is_local_cli: isLocalCli });
       continue;
     }
@@ -100,12 +104,16 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     if (!entry) {
       const creator = creators.get(model.creator_id);
       const unregistered = Boolean(model.registration_state && model.registration_state !== 'ready');
+      const modelProv = (model as { metadata_provenance?: MetadataProvenance }).metadata_provenance
+        ?? (unregistered ? offeringProv : 'official_catalog');
       entry = { capabilities: new Set(), row: { model_id: model.model_id, display_name: model.display_name || '', creator_id: model.creator_id,
         creator_name: creator?.name || model.creator_id, offering_id: '', provider_id: '', provider_name: '自动服务商',
         availability: availability.get(selectionKey(model.creator_id, model.model_id, '', '')),
         provider_options: [], brand: model.creator_id || '', routing_v2: true, pending_identity: false,
-        unregistered, free_tier: false, is_local_cli: false } };
+        unregistered, metadata_provenance: modelProv, free_tier: false, is_local_cli: false } };
       automatic.set(key, entry);
+    } else if (entry.row.unregistered && entry.row.metadata_provenance !== 'upstream_reported' && offeringProv === 'upstream_reported') {
+      entry.row.metadata_provenance = 'upstream_reported';
     }
     for (const capability of offering.capabilities || []) entry.capabilities.add(capability);
     entry.row.provider_options!.push({ provider_id: provider.provider_id, provider_name: name,

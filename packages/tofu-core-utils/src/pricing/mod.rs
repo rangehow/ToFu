@@ -8,9 +8,10 @@
 mod tables;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::cost_engine;
 
@@ -21,9 +22,140 @@ pub use tables::{canonical_model_id, fold_dated_model_id, model_lookup_keys};
 pub const PRICING_TABLES_JSON: &str = include_str!("pricing_tables.json");
 pub const DEFAULT_USD_CNY_RATE: f64 = 7.24;
 
+#[derive(Clone, Debug)]
+struct PricingCacheState {
+    tables: Arc<Value>,
+    /// Case-insensitive index (`model_id.to_ascii_lowercase() -> exact key in model_pricing`).
+    model_pricing_lower: BTreeMap<String, String>,
+    digest: [u8; 32],
+    overlay_version: Option<String>,
+}
+
+fn build_lower_index(tables: &Value) -> BTreeMap<String, String> {
+    let mut index = BTreeMap::new();
+    if let Some(mp) = tables.get("model_pricing").and_then(Value::as_object) {
+        for key in mp.keys() {
+            index
+                .entry(key.to_ascii_lowercase())
+                .or_insert_with(|| key.clone());
+        }
+    }
+    index
+}
+
+fn compute_tables_digest(tables: &Value, overlay_version: Option<&str>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(PRICING_TABLES_JSON.as_bytes());
+    if let Some(ver) = overlay_version {
+        hasher.update(b"\0overlay:");
+        hasher.update(ver.as_bytes());
+        hasher.update(b"\0");
+        if let Ok(bytes) = serde_json::to_vec(tables) {
+            hasher.update(&bytes);
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn builtin_state() -> PricingCacheState {
+    let tables = Arc::new(pricing_tables().clone());
+    let model_pricing_lower = build_lower_index(&tables);
+    let digest = compute_tables_digest(&tables, None);
+    PricingCacheState {
+        tables,
+        model_pricing_lower,
+        digest,
+        overlay_version: None,
+    }
+}
+
+fn pricing_overlay_lock() -> &'static RwLock<PricingCacheState> {
+    static LOCK: OnceLock<RwLock<PricingCacheState>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(builtin_state()))
+}
+
 pub fn pricing_tables() -> &'static Value {
     static TABLES: OnceLock<Value> = OnceLock::new();
     TABLES.get_or_init(|| serde_json::from_str(PRICING_TABLES_JSON).unwrap_or_else(|_| json!({})))
+}
+
+/// Active pricing tables: compiled-in `pricing_tables.json` merged with any
+/// verified cloud catalog overlay installed at runtime.
+pub fn effective_pricing_tables() -> Arc<Value> {
+    let guard = pricing_overlay_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(&guard.tables)
+}
+
+/// SHA-256 fingerprint of the active (built-in + cloud overlay) pricing tables.
+pub fn effective_pricing_tables_digest() -> [u8; 32] {
+    let guard = pricing_overlay_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.digest
+}
+
+pub fn active_pricing_overlay_version() -> Option<String> {
+    let guard = pricing_overlay_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.overlay_version.clone()
+}
+
+/// Atomically merge verified cloud catalog `pricing_tables` on top of the
+/// compiled-in `pricing_tables.json`. Zero-restart hot swap.
+pub fn install_pricing_overlay(catalog_version: &str, overlay_tables: &Value) {
+    let mut merged = pricing_tables().clone();
+    if let (Some(base_obj), Some(over_obj)) = (merged.as_object_mut(), overlay_tables.as_object()) {
+        for section in ["model_pricing", "provider_pricing", "qwen_pricing_cny"] {
+            let Some(over_sec) = over_obj.get(section).and_then(Value::as_object) else {
+                continue;
+            };
+            if over_sec.is_empty() {
+                continue;
+            }
+            let target = base_obj
+                .entry(section.to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(target_map) = target.as_object_mut() {
+                for (k, v) in over_sec {
+                    if section == "provider_pricing" {
+                        if let (Some(existing_p), Some(over_p)) = (
+                            target_map.get_mut(k).and_then(Value::as_object_mut),
+                            v.as_object(),
+                        ) {
+                            for (mk, mv) in over_p {
+                                existing_p.insert(mk.clone(), mv.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    target_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let tables = Arc::new(merged);
+    let model_pricing_lower = build_lower_index(&tables);
+    let digest = compute_tables_digest(&tables, Some(catalog_version));
+    let mut guard = pricing_overlay_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = PricingCacheState {
+        tables,
+        model_pricing_lower,
+        digest,
+        overlay_version: Some(catalog_version.to_owned()),
+    };
+}
+
+/// Reset the hot-reloaded pricing overlay back to the compiled-in tables.
+pub fn clear_pricing_overlay() {
+    let mut guard = pricing_overlay_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = builtin_state();
 }
 
 pub fn default_pricing_data() -> Map<String, Value> {
@@ -68,36 +200,78 @@ pub fn is_free_tier_model_id(model_id: &str) -> bool {
 
 fn lookup_table_entry<'a>(
     table: &'a Map<String, Value>,
+    lower_index: &BTreeMap<String, String>,
     candidate: &str,
 ) -> Option<&'a Map<String, Value>> {
+    let try_one = |key: &str| -> Option<&'a Map<String, Value>> {
+        if let Some(row) = table.get(key).and_then(Value::as_object) {
+            return Some(row);
+        }
+        let lower = key.to_ascii_lowercase();
+        if let Some(exact) = lower_index.get(&lower) {
+            if let Some(row) = table.get(exact).and_then(Value::as_object) {
+                return Some(row);
+            }
+        }
+        None
+    };
     let canonical = canonical_model_id(candidate);
-    if let Some(row) = table.get(canonical).and_then(Value::as_object) {
+    if let Some(row) = try_one(canonical) {
         return Some(row);
     }
     let folded = fold_dated_model_id(canonical);
     if folded != canonical {
-        if let Some(row) = table.get(folded).and_then(Value::as_object) {
+        if let Some(row) = try_one(folded) {
             return Some(row);
         }
     }
     None
 }
 
+/// Owned pricing lookup consulting the active (built-in + cloud hot-update overlay)
+/// pricing tables with case-insensitive matching, ISO/MMDD date folding, and
+/// provider/resource prefix stripping (`openai/`, `anthropic/`, `models/`, etc.).
+pub fn pricing_for_model_owned(model_id: &str) -> Option<Map<String, Value>> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let guard = pricing_overlay_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let table = guard.tables.get("model_pricing")?.as_object()?;
+    if let Some(row) = lookup_table_entry(table, &guard.model_pricing_lower, trimmed) {
+        return Some(row.clone());
+    }
+    if !is_free_tier_model_id(trimmed) {
+        if let Some((_, suffix)) = trimmed.rsplit_once('/') {
+            if !suffix.is_empty() {
+                if let Some(row) = lookup_table_entry(table, &guard.model_pricing_lower, suffix) {
+                    return Some(row.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn pricing_for_model(model_id: &str) -> Option<&'static Map<String, Value>> {
+    static STATIC_LOWER: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    let lower_index = STATIC_LOWER.get_or_init(|| build_lower_index(pricing_tables()));
     let trimmed = model_id.trim();
     if trimmed.is_empty() {
         return None;
     }
     let table = pricing_tables().get("model_pricing")?.as_object()?;
-    if let Some(row) = lookup_table_entry(table, trimmed) {
+    if let Some(row) = lookup_table_entry(table, lower_index, trimmed) {
         return Some(row);
     }
     // Support provider-prefixed model ids such as `anthropic/claude-opus-4.8`
     // or `deepseek/deepseek-v4.1-flash-1017` without masking free-tier suffixes.
     if !is_free_tier_model_id(trimmed) {
-        if let Some((_, suffix)) = trimmed.split_once('/') {
+        if let Some((_, suffix)) = trimmed.rsplit_once('/') {
             if !suffix.is_empty() {
-                if let Some(row) = lookup_table_entry(table, suffix) {
+                if let Some(row) = lookup_table_entry(table, lower_index, suffix) {
                     return Some(row);
                 }
             }
@@ -107,10 +281,8 @@ pub fn pricing_for_model(model_id: &str) -> Option<&'static Map<String, Value>> 
 }
 
 fn legacy_context_tiers(model_id: &str) -> Vec<Value> {
-    let Some(qwen_table) = pricing_tables()
-        .get("qwen_pricing_cny")
-        .and_then(Value::as_object)
-    else {
+    let tables = effective_pricing_tables();
+    let Some(qwen_table) = tables.get("qwen_pricing_cny").and_then(Value::as_object) else {
         return Vec::new();
     };
     let lookup_id = model_id
@@ -260,7 +432,7 @@ fn normalize_pricing(model_id: &str, info: Option<&Map<String, Value>>) -> Map<S
 }
 
 pub fn build_rate_card() -> Value {
-    let tables = pricing_tables();
+    let tables = effective_pricing_tables();
     let model_table = tables.get("model_pricing").and_then(Value::as_object);
     let qwen_table = tables.get("qwen_pricing_cny").and_then(Value::as_object);
     let provider_table = tables.get("provider_pricing").and_then(Value::as_object);
@@ -420,8 +592,9 @@ pub fn lookup_pricing(
 ) -> Option<Map<String, Value>> {
     let mut info: Option<Map<String, Value>> = None;
     let mut source = "";
+    let tables = effective_pricing_tables();
     if let Some(pid) = provider_id.filter(|s| !s.is_empty()) {
-        if let Some(row) = pricing_tables()
+        if let Some(row) = tables
             .get("provider_pricing")
             .and_then(Value::as_object)
             .and_then(|pt| pt.get(pid))
@@ -434,8 +607,8 @@ pub fn lookup_pricing(
         }
     }
     if info.is_none() {
-        if let Some(row) = pricing_for_model(model_id) {
-            info = Some(row.clone());
+        if let Some(row) = pricing_for_model_owned(model_id) {
+            info = Some(row);
             source = "model_table";
         }
     }
@@ -451,7 +624,7 @@ pub fn lookup_pricing(
     }
     if info.is_none() && !legacy_context_tiers(model_id).is_empty() {
         info = Some(Map::new());
-        let in_qwen = pricing_tables()
+        let in_qwen = tables
             .get("qwen_pricing_cny")
             .and_then(Value::as_object)
             .is_some_and(|q| q.contains_key(model_id));
@@ -688,5 +861,85 @@ mod tests {
         assert_eq!(free_cost["pricingSource"], json!("free_tier"));
         assert_eq!(free_cost["costUsd"], json!(0.0));
         assert_eq!(free_cost["costCny"], json!(0.0));
+    }
+
+    #[test]
+    fn gpt_6_3_astra_case_insensitive_and_iso_dated_pricing_lookup_and_hot_overlay() {
+        let astra = pricing_for_model_owned("openai/gpt-6.3-astra").expect("gpt-6.3-astra pricing");
+        assert_eq!(astra["input"], json!(8.0));
+        assert_eq!(astra["output"], json!(40.0));
+        assert_eq!(astra["cacheReadMul"], json!(0.05));
+        assert_eq!(astra["cacheWriteMul"], json!(1.25));
+
+        let pdata = default_pricing_data();
+        let std_usage: Map<String, Value> = serde_json::from_value(json!({
+            "input_tokens": 100_000,
+            "output_tokens": 10_000,
+            "cache_read_input_tokens": 0,
+        }))
+        .unwrap();
+        let std_cost =
+            compute_model_cost(&std_usage, "gpt-6.3-astra", None, &pdata, 0.0, false).unwrap();
+        assert_eq!(std_cost["pricingSource"], json!("model_table"));
+        // 0.1M * $8 + 0.01M * $40 = $0.80 + $0.40 = $1.20
+        assert!((std_cost["costUsd"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+
+        let long_usage: Map<String, Value> = serde_json::from_value(json!({
+            "input_tokens": 300_000,
+            "output_tokens": 10_000,
+        }))
+        .unwrap();
+        let long_cost =
+            compute_model_cost(&long_usage, "gpt-6.3-astra", None, &pdata, 0.0, false).unwrap();
+        // >272k tier: 0.3M * $16 + 0.01M * $60 = $4.80 + $0.60 = $5.40
+        assert!((long_cost["costUsd"].as_f64().unwrap() - 5.4).abs() < 1e-6);
+
+        // Case-insensitive lookup fixes MiniMax-M3.1-Flash / MiniMax-M4 under lowercase wire ids.
+        assert!(pricing_for_model_owned("minimax/minimax-m3.1-flash").is_some());
+        assert!(pricing_for_model_owned("minimax-m4").is_some());
+        // ISO date folding fixes gpt-5.4-2026-03-05 -> gpt-5.4 pricing lookup.
+        assert!(pricing_for_model_owned("gpt-5.4-2026-03-05").is_some());
+        // Newly verified models present.
+        for id in [
+            "gemini-4-neon",
+            "glm-5.4",
+            "hy4-flash",
+            "step-5",
+            "muse-ember-1.1",
+        ] {
+            assert!(
+                pricing_for_model_owned(id).is_some(),
+                "expected verified pricing row for {id}"
+            );
+        }
+
+        // Hot-swap cloud overlay installs new pricing row without restart and updates digest.
+        let before_digest = effective_pricing_tables_digest();
+        assert!(pricing_for_model_owned("gpt-99-cloud-test").is_none());
+        install_pricing_overlay(
+            "2026.12.15.test",
+            &json!({
+                "model_pricing": {
+                    "gpt-99-cloud-test": {
+                        "name": "GPT-99 Cloud Test",
+                        "input": 3.0,
+                        "output": 12.0,
+                        "cacheReadMul": 0.1
+                    }
+                }
+            }),
+        );
+        let after_digest = effective_pricing_tables_digest();
+        assert_ne!(before_digest, after_digest);
+        assert_eq!(
+            active_pricing_overlay_version().as_deref(),
+            Some("2026.12.15.test")
+        );
+        let cloud_row =
+            pricing_for_model_owned("openai/gpt-99-cloud-test").expect("cloud pricing row");
+        assert_eq!(cloud_row["input"], json!(3.0));
+        clear_pricing_overlay();
+        assert!(pricing_for_model_owned("gpt-99-cloud-test").is_none());
+        assert_eq!(effective_pricing_tables_digest(), before_digest);
     }
 }

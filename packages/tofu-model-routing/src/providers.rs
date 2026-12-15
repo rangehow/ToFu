@@ -11,6 +11,7 @@ use crate::error::RoutingError;
 use crate::inference::profile_from_metadata;
 use crate::json_util::{as_exact_i64, as_plain_object, py_text_or_empty, sha256_hex};
 use crate::offering::discovery_context_budget_val;
+use crate::upstream_metadata::extract_upstream_model_metadata;
 
 pub const DISCOVERY_RETAINED_MODEL_COUNT: usize = 512;
 
@@ -304,15 +305,46 @@ pub fn build_discovered_provider_bundle(
             continue;
         }
         let rpm = robj.get("rpm").and_then(as_exact_i64).filter(|&v| v >= 0);
-        let prof = Value::Object(profile_from_metadata(raw, "provider_catalog")?);
-        let caps = clean_capabilities_for_model(&mid, robj.get("capabilities"));
+        let upstream = extract_upstream_model_metadata(raw);
+        let prof = match profile_from_metadata(raw, "provider_catalog")? {
+            map if !map.is_empty() => Value::Object(map),
+            _ => upstream
+                .as_ref()
+                .and_then(|u| u.inference_profile.clone())
+                .unwrap_or_else(|| json!({})),
+        };
+        let caps = if robj.get("capabilities").is_some_and(|v| !v.is_null()) {
+            clean_capabilities_for_model(&mid, robj.get("capabilities"))
+        } else if let Some(u) = upstream.as_ref() {
+            u.capabilities.clone()
+        } else {
+            clean_capabilities_for_model(&mid, None)
+        };
+        let ctx_val = upstream
+            .as_ref()
+            .and_then(|u| u.context_window)
+            .map(Value::from)
+            .unwrap_or_else(|| discovery_context_budget_val(raw));
+        let max_output_tokens = upstream.as_ref().and_then(|u| u.max_output_tokens);
+        let actual_pricing = upstream.as_ref().and_then(|u| u.actual_pricing.clone());
+        let upstream_display_name = upstream.as_ref().and_then(|u| u.display_name.clone());
+        let free_tier = upstream.as_ref().is_some_and(|u| u.free_tier);
+        let provenance = upstream
+            .as_ref()
+            .map(|u| u.provenance())
+            .unwrap_or("unverified");
         normalized_models.insert(
             mid,
             json!({
                 "capabilities": caps,
                 "inherited_model_fields": robj.get("inherited_model_fields").cloned().unwrap_or_else(|| json!([])),
                 "inference_profile": prof,
-                "context_window": discovery_context_budget_val(raw),
+                "context_window": ctx_val,
+                "max_output_tokens": max_output_tokens,
+                "actual_pricing": actual_pricing,
+                "upstream_display_name": upstream_display_name,
+                "free_tier": free_tier,
+                "metadata_provenance": provenance,
                 "rpm": rpm,
             }),
         );
@@ -337,7 +369,7 @@ pub fn build_discovered_provider_bundle(
         if let Some(rpm) = facts.get("rpm").and_then(as_exact_i64) {
             rpm_values.push(rpm);
         }
-        offerings.push(json!({
+        let mut offering = json!({
             "offering_id": offering_id,
             "provider_access_id": access_id,
             "identity_state": "pending_identity",
@@ -348,9 +380,34 @@ pub fn build_discovered_provider_bundle(
             "inherited_model_fields": facts["inherited_model_fields"],
             "inference_profile": facts["inference_profile"],
             "context_window": facts["context_window"],
+            "metadata_provenance": facts["metadata_provenance"],
             "priority": priority,
-        }));
-        deployments.push(json!({
+        });
+        if let Some(oobj) = offering.as_object_mut() {
+            if let Some(mot) = facts.get("max_output_tokens").and_then(as_exact_i64) {
+                if mot > 0 {
+                    oobj.insert("max_output_tokens".into(), Value::from(mot));
+                }
+            }
+            if let Some(ap) = facts.get("actual_pricing").filter(|v| v.is_object()) {
+                oobj.insert("actual_pricing".into(), ap.clone());
+            }
+            if let Some(udn) = facts
+                .get("upstream_display_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                oobj.insert(
+                    "upstream_display_name".into(),
+                    Value::String(udn.to_owned()),
+                );
+            }
+            if facts.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                oobj.insert("free_tier".into(), Value::Bool(true));
+            }
+        }
+        offerings.push(offering);
+        let mut deployment = json!({
             "deployment_id": prefixed_stable_id("byo", "deployment", &[&norm_pid, &norm_url, mid]),
             "offering_id": offering_id,
             "connection_id": connection_id,
@@ -358,7 +415,18 @@ pub fn build_discovered_provider_bundle(
             "identity_confidence": "pending",
             "probe_status": "unprobed",
             "priority": priority,
-        }));
+        });
+        if let Some(dobj) = deployment.as_object_mut() {
+            if let Some(mot) = facts.get("max_output_tokens").and_then(as_exact_i64) {
+                if mot > 0 {
+                    dobj.insert("max_output_tokens".into(), Value::from(mot));
+                }
+            }
+            if facts.get("free_tier").and_then(Value::as_bool) == Some(true) {
+                dobj.insert("free_tier".into(), Value::Bool(true));
+            }
+        }
+        deployments.push(deployment);
     }
 
     let quota_policy = match rpm_values.into_iter().min() {

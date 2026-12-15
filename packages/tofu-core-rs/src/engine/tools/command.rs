@@ -108,13 +108,7 @@ pub(crate) fn evaluate_static_command_guards(
         let diag = tofu_project::git_guard::command_diagnostics(command, true);
         if diag.get("classification").and_then(Value::as_str) == Some("tree_destroying") {
             let refusal = tofu_project::git_guard::format_refusal(command, &[], None, true);
-            let payload = json!({
-                "kind": "git_guard",
-                "classification": "tree_destroying",
-                "message": refusal,
-                "diagnostics": diag,
-            });
-            return Some(payload.to_string());
+            return Some(format!("Error (git_guard): {refusal}"));
         }
     }
 
@@ -163,12 +157,11 @@ fn try_readonly_shell_fast_path(
             names.push(name);
         }
         names.sort();
-        let mut body = format!("$ {command}\n");
-        if !names.is_empty() {
-            body.push_str(&names.join("\n"));
-            body.push('\n');
-        }
-        body.push_str("[exit code: 0]");
+        let body = if names.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", names.join("\n"))
+        };
         return Some(ToolRun::Finished {
             output: body,
             is_error: false,
@@ -259,14 +252,13 @@ fn try_readonly_shell_fast_path(
         if let Some(limit) = head_limit {
             entries.truncate(limit);
         }
-        let mut body = format!("$ {command}\n");
+        let mut body = String::new();
         if count_only {
             body.push_str(&format!("{}\n", entries.len()));
         } else if !entries.is_empty() {
             body.push_str(&entries.join("\n"));
             body.push('\n');
         }
-        body.push_str("[exit code: 0]");
         return Some(ToolRun::Finished {
             output: body,
             is_error: false,
@@ -798,33 +790,54 @@ impl CommandOutcome {
         self.timed_out || self.cancelled || self.error_kind.is_some() || self.exit_code != Some(0)
     }
 
-    pub fn format_tool_output(&self, command: &str) -> String {
+    pub fn format_tool_output(&self, _command: &str) -> String {
         if self.backgrounded {
             let bg_id = self.background_command_id.as_deref().unwrap_or("");
             let pid = self.pid.unwrap_or(0);
-            return format!("$ {command}\n[backgrounded: command_id={bg_id} pid={pid}]");
+            return format!("[backgrounded: command_id={bg_id} pid={pid}]");
         }
-        let mut out = format!("$ {command}\n");
         let clean_stdout = normalize_command_stream(&self.stdout);
         let clean_stderr = normalize_command_stream(&self.stderr);
+        let mut out = String::with_capacity(clean_stdout.len() + clean_stderr.len() + 48);
         out.push_str(&clean_stdout);
-        out.push_str(&clean_stderr);
-        if !out.ends_with('\n') {
+        if !clean_stdout.is_empty() && !clean_stderr.is_empty() && !clean_stdout.ends_with('\n') {
             out.push('\n');
         }
-        match self.exit_code {
-            None if self.cancelled => out.push_str("[exit status unavailable]"),
-            code => out.push_str(&format!("[exit code: {}]", code.unwrap_or(-1))),
+        out.push_str(&clean_stderr);
+
+        let is_clean_zero = self.exit_code == Some(0)
+            && !self.timed_out
+            && !self.cancelled
+            && self.signal.is_none()
+            && self.error_kind.is_none();
+        if is_clean_zero {
+            return out;
         }
-        if self.timed_out || self.cancelled || self.signal.is_some() || self.error_kind.is_some() {
-            let meta = json!({
-                "timed_out": self.timed_out,
-                "cancelled": self.cancelled,
-                "exit_code": self.exit_code,
-                "signal": self.signal,
-                "error_kind": self.error_kind,
-            });
-            out.push_str(&format!("\n[outcome: {meta}]"));
+
+        let mut status_lines: Vec<String> = Vec::new();
+        if self.timed_out {
+            status_lines.push("[Command timed out]".to_owned());
+        }
+        if self.cancelled {
+            status_lines.push("[Command cancelled]".to_owned());
+        }
+        if let Some(sig) = self.signal {
+            status_lines.push(format!("[Terminated by signal {sig}]"));
+        }
+        match self.exit_code {
+            None if self.cancelled => status_lines.push("[exit status unavailable]".to_owned()),
+            Some(0) => {}
+            Some(code) => status_lines.push(format!("[exit code: {code}]")),
+            None if !self.timed_out && self.signal.is_none() => {
+                status_lines.push("[exit code: -1]".to_owned());
+            }
+            None => {}
+        }
+        if !status_lines.is_empty() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&status_lines.join("\n"));
         }
         out
     }
@@ -1118,45 +1131,112 @@ pub(super) struct CommandInputEvents<'a> {
     pub(super) publish: &'a dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>>,
 }
 
-fn spawn_pipe_drainer<R: Read + Send + 'static>(
+/// Drain a child stdout/stderr pipe to EOF using a tail-preserving ring buffer
+/// bounded at `max_capture_bytes`. When output exceeds `max_capture_bytes`,
+/// the complete stream is lazily spilled to `spill_path` (when supplied) so
+/// compilation errors and test failure summaries at the tail are NEVER lost,
+/// and the model can inspect earlier sections with `read_file`.
+fn spawn_pipe_drainer_with_spill<R: Read + Send + 'static>(
     mut reader: R,
     preview: Option<Arc<Mutex<String>>>,
     on_eof: Option<Arc<ForegroundWake>>,
+    max_capture_bytes: usize,
+    spill_path: Option<PathBuf>,
+    stream_label: &'static str,
 ) -> JoinHandle<String> {
     thread::spawn(move || {
-        let mut captured = Vec::new();
+        use std::collections::VecDeque;
+        use std::io::Write;
+
+        let cap = max_capture_bytes.max(1);
+        let mut ring: VecDeque<u8> = VecDeque::new();
+        let mut total_bytes: usize = 0;
         let mut truncated = false;
+        let mut spill_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+        let mut spilled_to: Option<PathBuf> = None;
         let mut buf = [0u8; 4096];
+
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    let chunk = &buf[..n];
                     if let Some(preview) = &preview {
                         *preview.lock().unwrap_or_else(|e| e.into_inner()) =
-                            String::from_utf8_lossy(&buf[..n]).into_owned();
+                            String::from_utf8_lossy(chunk).into_owned();
                     }
-                    if captured.len() < MAX_CAPTURE_BYTES {
-                        let take = (MAX_CAPTURE_BYTES - captured.len()).min(n);
-                        captured.extend_from_slice(&buf[..take]);
-                        if take < n {
-                            truncated = true;
-                        }
-                    } else {
+                    total_bytes = total_bytes.saturating_add(n);
+                    if !truncated && total_bytes > cap {
                         truncated = true;
+                        if let Some(path) = spill_path.as_ref() {
+                            if let Some(parent) = path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            if let Ok(file) = std::fs::File::create(path) {
+                                let mut writer = std::io::BufWriter::new(file);
+                                let (a, b) = ring.as_slices();
+                                let ok = writer.write_all(a).is_ok()
+                                    && writer.write_all(b).is_ok()
+                                    && writer.write_all(chunk).is_ok();
+                                if ok {
+                                    spill_writer = Some(writer);
+                                    spilled_to = Some(path.clone());
+                                }
+                            }
+                        }
+                    } else if let Some(writer) = spill_writer.as_mut() {
+                        let _ = writer.write_all(chunk);
+                    }
+
+                    // Tail-preserving ring update: retain the last `cap` bytes.
+                    if n >= cap {
+                        ring.clear();
+                        ring.extend(&chunk[n - cap..]);
+                    } else {
+                        let overflow = ring.len().saturating_add(n).saturating_sub(cap);
+                        if overflow > 0 {
+                            ring.drain(..overflow);
+                        }
+                        ring.extend(chunk);
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
+        if let Some(mut writer) = spill_writer {
+            let _ = writer.flush();
+        }
         if let Some(wake) = on_eof {
             wake.notify_pipe_closed();
         }
-        let mut text = String::from_utf8_lossy(&captured).into_owned();
+
+        // Advance past any split leading UTF-8 continuation bytes after tail trim.
         if truncated {
-            text.push_str("\n[output truncated]");
+            while let Some(&b) = ring.front() {
+                if (b & 0b1100_0000) == 0b1000_0000 {
+                    ring.pop_front();
+                } else {
+                    break;
+                }
+            }
         }
-        text
+        let tail_bytes: Vec<u8> = ring.into_iter().collect();
+        let tail_text = String::from_utf8_lossy(&tail_bytes).into_owned();
+        if !truncated {
+            return tail_text;
+        }
+        let omitted = total_bytes.saturating_sub(tail_bytes.len());
+        if let Some(path) = spilled_to {
+            format!(
+                "[... {omitted} bytes truncated ({total_bytes} bytes total); full {stream_label} saved to {} (use read_file with start_line/end_line) — showing tail ...]\n{tail_text}",
+                path.display()
+            )
+        } else {
+            format!(
+                "[... {omitted} bytes truncated ({total_bytes} bytes total) — showing tail ...]\n{tail_text}"
+            )
+        }
     })
 }
 
@@ -1792,13 +1872,50 @@ fn execute_prepared_command_with_background(
     let mut pipes_expected: u8 = 0;
     let stdout_preview = stdout_prompt.clone();
     let stderr_preview = stderr_prompt.clone();
+    let spill_base = spec
+        .extra_env
+        .get("TMPDIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let safe_call: String = spec
+        .tool_call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let spill_tag = if safe_call.is_empty() {
+        format!("pid_{pid}")
+    } else {
+        format!("{safe_call}_{pid}")
+    };
     let stdout_handle = child.stdout.take().map(|pipe| {
         pipes_expected += 1;
-        spawn_pipe_drainer(pipe, stdout_preview, pipe_eof_wake.clone())
+        spawn_pipe_drainer_with_spill(
+            pipe,
+            stdout_preview,
+            pipe_eof_wake.clone(),
+            MAX_CAPTURE_BYTES,
+            Some(spill_base.join(format!("cmd_{spill_tag}_stdout.log"))),
+            "stdout",
+        )
     });
     let stderr_handle = child.stderr.take().map(|pipe| {
         pipes_expected += 1;
-        spawn_pipe_drainer(pipe, stderr_preview, pipe_eof_wake)
+        spawn_pipe_drainer_with_spill(
+            pipe,
+            stderr_preview,
+            pipe_eof_wake,
+            MAX_CAPTURE_BYTES,
+            Some(spill_base.join(format!("cmd_{spill_tag}_stderr.log"))),
+            "stderr",
+        )
     });
     if let Some(delivery) = background {
         return delivery.track(spec, cancel, child, stdout_handle, stderr_handle, services);
@@ -2672,10 +2789,10 @@ pub(super) fn tool_run_command_with_background(
         }
     }
     if directly_backgrounded && outcome.backgrounded {
-        let pending = json!({"exitCode":"background","commandId":outcome.background_command_id});
-        output.push_str(&format!("\n[outcome: {pending}]"));
+        // Background receipt `[backgrounded: command_id=... pid=...]` is already
+        // emitted cleanly by `format_tool_output`; no redundant JSON footer.
     }
-    if outcome.cancelled {
+    if outcome.cancelled && !output.contains("[Command cancelled]") {
         output.push_str("\n[Command interrupted by user]");
     }
     ToolRun::Finished {
@@ -2706,9 +2823,14 @@ mod tests {
         let ToolRun::RefusedBeforeEntry { reason } = run else {
             panic!("background command entered without a completion destination: {run:?}");
         };
-        let refusal: Value = serde_json::from_str(&reason).unwrap();
-        assert_eq!(refusal["error"], "no_saved_conversation");
-        assert!(refusal["nextAction"].is_string());
+        assert!(
+            reason.contains("no_saved_conversation"),
+            "expected no_saved_conversation refusal, got {reason}"
+        );
+        assert!(
+            !reason.trim_start().starts_with('{'),
+            "tool refusal should be concise semantic text, not raw JSON: {reason}"
+        );
     }
 
     #[test]
@@ -2798,8 +2920,14 @@ mod tests {
         let ToolRun::RefusedBeforeEntry { reason } = run else {
             panic!("expected git_guard refusal, got {run:?}");
         };
-        let payload: Value = serde_json::from_str(&reason).expect("structured git_guard JSON");
-        assert_eq!(payload["kind"], "git_guard");
+        assert!(
+            reason.contains("git_guard"),
+            "expected git_guard semantic refusal, got {reason}"
+        );
+        assert!(
+            !reason.trim_start().starts_with('{'),
+            "git_guard refusal should be clean semantic text, not raw JSON: {reason}"
+        );
 
         // 4. Safe `ls` fast-path runs without spawning a shell and returns sorted files
         std::fs::write(dir.join("beta.txt"), "b").unwrap();

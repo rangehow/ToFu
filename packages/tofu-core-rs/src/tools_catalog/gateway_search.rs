@@ -275,6 +275,15 @@ fn compact_arguments_schema(schema: &Value, include_descriptions: bool, depth: u
     Value::Object(out)
 }
 
+fn wants_ptc_program_manual(qlower: &str) -> bool {
+    matches!(
+        qlower,
+        "execute" | "javascript" | "js" | "program" | "ptc" | "execute_program"
+    ) || qlower.contains("javascript")
+        || qlower.contains("programmatic")
+        || qlower.contains("ptc")
+}
+
 fn compact_contract_errors(value: Option<&Value>) -> Vec<Value> {
     let Some(arr) = value.and_then(Value::as_array) else {
         return Vec::new();
@@ -609,6 +618,12 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         );
         out.insert("next_cursor".into(), Value::Null);
         out.insert("total".into(), Value::Number(0.into()));
+        if wants_ptc_program_manual(&qlower) {
+            out.insert(
+                "program_manual".into(),
+                Value::String(crate::tools_catalog::gateway_schema::PTC_PROGRAM_MANUAL.to_owned()),
+            );
+        }
         if !missing_name.is_empty() {
             out.insert("missing_name".into(), Value::String(missing_name.clone()));
         }
@@ -913,6 +928,12 @@ pub fn search_executable_catalog(req: &SearchRequest<'_>) -> Value {
         "execute_with".into(),
         Value::String(req.execution_gateway.to_string()),
     );
+    if wants_ptc_program_manual(&qlower) {
+        out.insert(
+            "program_manual".into(),
+            Value::String(crate::tools_catalog::gateway_schema::PTC_PROGRAM_MANUAL.to_owned()),
+        );
+    }
     out.insert(
         "next_cursor".into(),
         if next_offset < scored.len() {

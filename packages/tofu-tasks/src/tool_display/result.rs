@@ -395,7 +395,7 @@ fn format_command_result(
     if output.contains("[Command timed out]") {
         timed_out = true;
     }
-    if output.contains("[Command interrupted by") {
+    if output.contains("[Command interrupted by") || output.contains("[Command cancelled]") {
         interrupted = true;
     }
     if exit_code.is_none() {

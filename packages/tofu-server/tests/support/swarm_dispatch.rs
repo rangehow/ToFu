@@ -418,7 +418,7 @@ fn assert_archived_tool_scope(
     let config = root.join("archive-tool-storage.json");
     std::fs::write(&config, connection.to_string()).unwrap();
     let client = Arc::new(StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap());
-    let invoke = |conversation: &str, args: Value| {
+    let invoke_raw = |conversation: &str, args: Value| {
         let tools =
             ProductionToolPort::new(root.to_path_buf(), 1, "archived-swarm-read", None, None)
                 .with_storage(Arc::clone(&client), conversation);
@@ -430,12 +430,16 @@ fn assert_archived_tool_scope(
             },
             &CancelToken::new(),
         ) {
-            ToolRun::Finished { output, is_error } => (
-                serde_json::from_str::<Value>(&output).unwrap_or_else(|_| panic!("{output}")),
-                is_error,
-            ),
+            ToolRun::Finished { output, is_error } => (output, is_error),
             outcome => panic!("unexpected tool outcome: {outcome:?}"),
         }
+    };
+    let invoke = |conversation: &str, args: Value| {
+        let (output, is_error) = invoke_raw(conversation, args);
+        (
+            serde_json::from_str::<Value>(&output).unwrap_or_else(|_| panic!("{output}")),
+            is_error,
+        )
     };
     let input = |run: &str| json!({"swarm_run_id":run,"agent_id":"native-agent"});
     let (old, old_error) = invoke(CONVERSATION, input(first));
@@ -448,13 +452,18 @@ fn assert_archived_tool_scope(
     assert_eq!(new["swarm_run_id"], second);
     assert_eq!(new["final_answer"], latest_answer);
 
-    let (wrong_scope, wrong_scope_error) = invoke("another-owned-conversation", input(first));
+    let (wrong_scope, wrong_scope_error) = invoke_raw("another-owned-conversation", input(first));
     assert!(wrong_scope_error);
-    assert_eq!(wrong_scope["error_code"], "result_not_found");
-    assert!(wrong_scope["final_answer"].is_null());
-    let (missing, missing_error) = invoke(CONVERSATION, input("absent-run"));
+    assert!(
+        wrong_scope.contains("result_not_found") && !wrong_scope.trim_start().starts_with('{'),
+        "expected concise semantic result_not_found error, got {wrong_scope}"
+    );
+    let (missing, missing_error) = invoke_raw(CONVERSATION, input("absent-run"));
     assert!(missing_error);
-    assert_eq!(missing["error_code"], "result_not_found");
+    assert!(
+        missing.contains("result_not_found") && !missing.trim_start().starts_with('{'),
+        "expected concise semantic result_not_found error, got {missing}"
+    );
     let (batch, batch_error) = invoke(
         CONVERSATION,
         json!({"swarm_run_id":first,"agent_ids":["native-agent","other-agent"]}),

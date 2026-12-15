@@ -684,6 +684,52 @@ pub fn lookup_pricing(
     Some(resolved)
 }
 
+/// Minimum prompt-token threshold above which a provider pricing-tier cliff is
+/// eligible to lower automatic compaction (`MICRO_HOT_TAIL_TOKENS` in
+/// `docs/CONTEXT_BUDGET_POLICY.md`, preventing compaction thrash on legacy
+/// 16K/32K bands smaller than the live tool tail).
+pub const MIN_PRICING_CLIFF_THRESHOLD_TOKENS: u64 = 48_000;
+
+/// Return the first external provider pricing-tier boundary (`maxPromptTokens`)
+/// where exceeding that prompt size strictly increases the per-token input or
+/// output rate, and the boundary sits strictly above
+/// [`MIN_PRICING_CLIFF_THRESHOLD_TOKENS`].
+///
+/// Flat-priced models (including 1M flat-rate models such as
+/// `deepseek-v4.1-flash`, `claude-opus-5.5`, `kimi-k3.1-pro`, `gemini-*`)
+/// return `None` so they retain their full physical context window.
+/// Tiered models return their exact declared cliff (e.g. `Some(272_000)` for
+/// `gpt-6.1-terra` / `gpt-6.2-sol`, `Some(200_000)` for `muse-ember-1.0`).
+pub fn first_pricing_increase_boundary(model_id: &str, provider_id: Option<&str>) -> Option<u64> {
+    if model_id.trim().is_empty() {
+        return None;
+    }
+    let resolved = lookup_pricing(model_id, provider_id, 0, 0.0)?;
+    let tiers = resolved.get("contextTiers").and_then(Value::as_array)?;
+    if tiers.len() < 2 {
+        return None;
+    }
+    for pair in tiers.windows(2) {
+        let low = &pair[0];
+        let high = &pair[1];
+        let boundary = low
+            .get("maxPromptTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if boundary <= MIN_PRICING_CLIFF_THRESHOLD_TOKENS {
+            continue;
+        }
+        let low_in = low.get("input").and_then(Value::as_f64).unwrap_or(0.0);
+        let high_in = high.get("input").and_then(Value::as_f64).unwrap_or(0.0);
+        let low_out = low.get("output").and_then(Value::as_f64).unwrap_or(0.0);
+        let high_out = high.get("output").and_then(Value::as_f64).unwrap_or(0.0);
+        if high_in > low_in + f64::EPSILON || high_out > low_out + f64::EPSILON {
+            return Some(boundary);
+        }
+    }
+    None
+}
+
 /// Compute authoritative USD/CNY cost breakdown for one usage object using
 /// `pricing_tables` + `cost_engine::compute_cost`.
 ///

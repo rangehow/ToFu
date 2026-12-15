@@ -396,11 +396,34 @@ fn restoration_appends_only_when_the_current_list_is_not_visible() {
 
 #[test]
 fn cost_guards_cap_long_context_price_cliff_and_dispatch_coordinators() {
-    let regular_1m = AdmissionBudget::resolve_with_cost_guards(1_000_000, 16_000, false);
+    // Flat-priced 1M models (no pricing-tier cliff) enjoy their full 1M window.
+    let flat_1m = AdmissionBudget::resolve_for_model(
+        1_000_000,
+        16_000,
+        false,
+        Some("deepseek-v4.1-flash"),
+        None,
+    );
     assert!(
-        regular_1m.hard_ceiling <= 272_000,
-        "1M regular session must compact before 272K long-context cliff, got {}",
-        regular_1m.hard_ceiling
+        flat_1m.hard_ceiling > 700_000,
+        "flat 1M model must not be mis-locked at 272K, got {}",
+        flat_1m.hard_ceiling
+    );
+    // Models with a real 272K pricing-tier jump (`gpt-6.1-terra`) stay guarded below 272K.
+    let tiered_1m =
+        AdmissionBudget::resolve_for_model(1_000_000, 16_000, false, Some("gpt-6.1-terra"), None);
+    assert!(
+        tiered_1m.hard_ceiling <= 272_000,
+        "tiered 1M model must compact before its 272K pricing cliff, got {}",
+        tiered_1m.hard_ceiling
+    );
+    // Models with a real 200K pricing-tier jump (`muse-ember-1.0`) stay guarded below 200K.
+    let tiered_200k =
+        AdmissionBudget::resolve_for_model(1_000_000, 16_000, false, Some("muse-ember-1.0"), None);
+    assert!(
+        tiered_200k.hard_ceiling <= 200_000,
+        "200K-cliff model must compact before 200K cliff, got {}",
+        tiered_200k.hard_ceiling
     );
     let coord_1m = AdmissionBudget::resolve_with_cost_guards(1_000_000, 16_000, true);
     assert!(
@@ -414,8 +437,8 @@ fn cost_guards_cap_long_context_price_cliff_and_dispatch_coordinators() {
         AdmissionBudget::resolve(128_000, 8_000),
         "models already below 180K keep their natural physical budget"
     );
-    // 1M-window model whose max_output_tokens (384K) exceeds the 272K input
-    // pricing cliff must NOT collapse hard_ceiling to 1 (ToolSchemaFloor).
+    // 1M-window model whose max_output_tokens (384K) exceeds the 180K coordinator
+    // cap must NOT collapse hard_ceiling to 1 (ToolSchemaFloor).
     let large_output_coord = AdmissionBudget::resolve_with_cost_guards(1_000_000, 384_000, true);
     assert!(
         large_output_coord.hard_ceiling >= 150_000 && large_output_coord.hard_ceiling <= 180_000,

@@ -263,13 +263,26 @@ pub(super) fn run_with_live(
             Err(error) => return storage_err_run(NAME, error),
         }
     }
-    let value = if batch {
-        json!({"status":"ok","results":results})
-    } else {
-        results.remove(0)
-    };
+    if !batch {
+        let single = results.remove(0);
+        if single["status"] == "error" && single["error_code"] == "result_not_found" {
+            let agent = single["agent_id"].as_str().unwrap_or("");
+            let swarm_run = single["swarm_run_id"].as_str().unwrap_or(run);
+            return ToolRun::Finished {
+                is_error: true,
+                output: format!(
+                    "Error (result_not_found): Agent {agent:?} not found in swarm run {swarm_run:?}."
+                ),
+            };
+        }
+        return ToolRun::Finished {
+            is_error: single["status"] == "error",
+            output: single.to_string(),
+        };
+    }
+    let value = json!({"status":"ok","results":results});
     ToolRun::Finished {
-        is_error: value["status"] == "error",
+        is_error: false,
         output: value.to_string(),
     }
 }

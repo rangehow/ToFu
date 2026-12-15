@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Map, Value};
 use tofu_channels_router::router::role_policy::WATCHDOG_ROLE;
@@ -108,6 +108,144 @@ impl SurfaceProfile {
     pub fn emits_evidence_handles(self) -> bool {
         matches!(self, Self::InteractiveWeb | Self::ChannelText)
     }
+}
+
+/// Explicit tool-exposure policy port (Design Principle 4: vary capability
+/// surfaces via policy ports, not duplicate agent loops).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    /// `pi`-grade minimal coding surface: strictly 4 core primitives
+    /// (`read_file`, `write_file`, `edit_file`, `run_command` without
+    /// `workspace_candidates`), zero search gateway, zero deliverable/swarm/web
+    /// bloat. Wire footprint <= 2.2 KB (~550 tokens).
+    MinimalCoding,
+    /// Lean coding surface with workspace search: 6 primitives
+    /// (`read_file`, `write_file`, `edit_file`, `run_command`, `glob`,
+    /// `grep_search`). Wire footprint <= 2.9 KB (~725 tokens).
+    CodingWithSearch,
+    /// Full interactive/orchestration ToFu surface with lean hot core and
+    /// on-demand deferred capability families via `search_tools` + `execute`.
+    #[default]
+    Full,
+}
+
+impl ToolProfile {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "minimal_coding" | "minimal-coding" | "pi" => Some(Self::MinimalCoding),
+            "coding" | "coding_with_search" | "coding-with-search" => Some(Self::CodingWithSearch),
+            "full" | "default" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn from_config(config: &Map<String, Value>) -> Self {
+        Self::from_config_with_default(config, Self::Full)
+    }
+
+    pub fn from_config_with_default(config: &Map<String, Value>, default: Self) -> Self {
+        let explicit = config
+            .get("toolProfile")
+            .or_else(|| config.get("tool_profile"))
+            .or_else(|| config.get("profile"))
+            .or_else(|| config.get("tools").and_then(|t| t.get("profile")))
+            .and_then(Value::as_str)
+            .and_then(Self::parse);
+        explicit.unwrap_or(default)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MinimalCoding => "minimal",
+            Self::CodingWithSearch => "coding",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn is_lean_coding(self) -> bool {
+        matches!(self, Self::MinimalCoding | Self::CodingWithSearch)
+    }
+}
+
+/// Ultra-lean (<1k token) coding agent system prompt inspired by `pi` for
+/// headless coding sessions (`SessionRole::Unspecified` + `SurfaceProfile::Headless`).
+/// Strictly static and byte-immutable across every turn of a session.
+pub const MINIMAL_HEADLESS_CODING_PROMPT: &str = "\
+You are an expert software engineering agent operating directly in the workspace.
+- Inspect code before editing (`read_file` with ranges for large files); make minimal, exact edits (`edit_file` or `write_file`) and verify changes with targeted `run_command` builds/tests.
+- Keep tool calls focused and parallel when read-only; prefer direct commands (`rg`/`git grep`, `cargo test`, etc.) over broad directory dumps.
+- When command output is truncated to a scratch file, inspect the specific lines needed with `read_file`.
+- Never fabricate file contents, command outputs, or passing checks. Finish concisely with exact changed files and verification evidence.";
+
+/// Whether `config` explicitly enables multi-node workspace placement
+/// (`workspace_candidates` parameter on `run_command`).
+pub fn has_multi_node_resources_in_config(config: &Map<String, Value>) -> bool {
+    config
+        .get("_hasMultiNodeResources")
+        .or_else(|| config.get("hasMultiNodeResources"))
+        .or_else(|| config.get("has_multi_node_resources"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether a Turn should mount the 60-tool deliverable suite (`cinema_*`,
+/// `slides_*`, `paper_*`, `produce_report`) into its deferred searchable catalog.
+///
+/// Ordinary headless / coding-workspace sessions do NOT unconditionally load
+/// cinema/slides/paper tools (avoiding forced `search_gateway_active` + `execute`
+/// overhead on pure coding turns) unless explicitly requested or on an
+/// interactive web/orchestration surface.
+pub fn should_enable_deliverables(
+    role: SessionRole,
+    config: &Map<String, Value>,
+    surface: SurfaceProfile,
+    has_project_workspace: bool,
+    profile: ToolProfile,
+) -> bool {
+    if profile.is_lean_coding() || role == SessionRole::Watchdog {
+        return false;
+    }
+    if let Some(explicit) = config
+        .get("deliverablesEnabled")
+        .or_else(|| config.get("deliverables_enabled"))
+        .and_then(Value::as_bool)
+    {
+        return explicit;
+    }
+    match role {
+        SessionRole::GlobalRouterL0
+        | SessionRole::AttendedCoordinator
+        | SessionRole::ProjectCoordinatorL1 => true,
+        SessionRole::TaskWorkerL2 => {
+            config.contains_key("deliverableTask")
+                || config.contains_key("deliverable_task")
+                || config
+                    .get("taskKind")
+                    .or_else(|| config.get("task_kind"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| {
+                        matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "paper" | "slides" | "cinema" | "video" | "report" | "deliverable"
+                        )
+                    })
+        }
+        SessionRole::Unspecified => surface.is_interactive_web() && !has_project_workspace,
+        SessionRole::Watchdog => false,
+    }
+}
+
+/// Whether `config` indicates a coding workspace or explicit lean coding profile.
+fn has_coding_context(config: &Map<String, Value>) -> bool {
+    ToolProfile::from_config(config).is_lean_coding()
+        || config
+            .get("workspace")
+            .or_else(|| config.get("projectPath"))
+            .or_else(|| config.get("project_path"))
+            .or_else(|| config.get("workingDir"))
+            .or_else(|| config.get("working_dir"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Compact, byte-stable static presentation guide appended ONLY on
@@ -295,12 +433,28 @@ const WORKER_RESOURCE_DOCTRINE: &str = "\
 # Resource Utilization (Workers)\n\
 Call `resource_brief` for external GPU compute (`resource_execute`), cloud storage (`resource_storage`), or network exits (`search_tools` discovers resource tools). Report concise `resource_request` blockers to your Coordinator if an ungranted owner resource is needed.";
 
-/// Assemble the authoritative system prompt for a Turn, combining role policy,
-/// custom `systemPrompt` / `systemPromptMode`, and optional owner memories.
+fn system_prompt_block_enabled(config: &Map<String, Value>, block_id: &str) -> bool {
+    config
+        .get("systemPromptBlocks")
+        .or_else(|| config.get("system_prompt_blocks"))
+        .and_then(Value::as_object)
+        .and_then(|blocks| blocks.get(block_id))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Assemble the Layer-1 KV-cache-immutable system prompt for a Turn, combining
+/// static role policy, optional minimal headless coding guidance, custom
+/// `systemPrompt` / `systemPromptMode`, and optional owner memories.
+///
+/// Volatile per-turn coordination lines (`Turn {tid}`, `steer_id={sid}`) are
+/// intentionally excluded here and emitted via [`compose_coordination_turn_note`]
+/// into Layer-4 `tail_notes` so Layer-1 `Role::System` stays strictly byte-identical
+/// across consecutive turns of the same session.
 pub fn compose_system_prompt(
     role: SessionRole,
     config: &Map<String, Value>,
-    turn: Option<&Value>,
+    _turn: Option<&Value>,
     owner_memories: &[Value],
 ) -> Option<String> {
     let custom = config
@@ -315,6 +469,7 @@ pub fn compose_system_prompt(
         .and_then(Value::as_str)
         .unwrap_or("append");
 
+    let surface = SurfaceProfile::resolve(role, config);
     let mut sections: Vec<String> = Vec::new();
     match role {
         SessionRole::GlobalRouterL0 => {
@@ -322,24 +477,12 @@ pub fn compose_system_prompt(
             sections.push(ROUTER_ROLE_ADDENDUM_LEAN.to_owned());
             sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
             sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
-            if let Some(turn_val) = turn {
-                let req = coordination_request_lines(turn_val, true);
-                if !req.trim().is_empty() {
-                    sections.push(req.trim().to_owned());
-                }
-            }
         }
         SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => {
             sections.push(COORDINATOR_ROLE_GUIDANCE_LEAN.to_owned());
             sections.push(COORDINATOR_QUESTION_DISCIPLINE_LEAN.to_owned());
             sections.push(COORDINATOR_DELIVERABLES_NOTE.to_owned());
             sections.push(COORDINATOR_RESOURCE_DOCTRINE.to_owned());
-            if let Some(turn_val) = turn {
-                let req = coordination_request_lines(turn_val, false);
-                if !req.trim().is_empty() {
-                    sections.push(req.trim().to_owned());
-                }
-            }
         }
         SessionRole::Watchdog => {
             sections.push(WATCHDOG_ROLE.to_owned());
@@ -367,10 +510,17 @@ pub fn compose_system_prompt(
             sections.push(WORKER_DELIVERABLES_NOTE.to_owned());
             sections.push(WORKER_RESOURCE_DOCTRINE.to_owned());
         }
-        SessionRole::Unspecified => {}
+        SessionRole::Unspecified => {
+            if surface.is_headless()
+                && mode != "replace"
+                && has_coding_context(config)
+                && system_prompt_block_enabled(config, "coding_base")
+            {
+                sections.push(MINIMAL_HEADLESS_CODING_PROMPT.to_owned());
+            }
+        }
     }
 
-    let surface = SurfaceProfile::resolve(role, config);
     if mode == "replace" {
         if let Some(c) = custom {
             if role == SessionRole::Unspecified {
@@ -383,6 +533,7 @@ pub fn compose_system_prompt(
             sections.push(c.to_owned());
         }
         if surface.is_interactive_web()
+            && system_prompt_block_enabled(config, "presentation")
             && matches!(
                 role,
                 SessionRole::Unspecified | SessionRole::AttendedCoordinator
@@ -431,26 +582,87 @@ pub fn compose_system_prompt(
     }
 }
 
+/// Build volatile per-turn coordination request lines (`Turn {tid}`,
+/// `steer_id={sid}`) for Layer-4 `tail_notes`, keeping Layer-1 `Role::System`
+/// strictly immutable across turns so Router L0 and Coordinators retain 100%
+/// cross-turn KV-cache prefix hits.
+pub fn compose_coordination_turn_note(role: SessionRole, turn: Option<&Value>) -> Option<String> {
+    let turn_val = turn.filter(|v| !v.is_null())?;
+    let is_router = match role {
+        SessionRole::GlobalRouterL0 => true,
+        SessionRole::AttendedCoordinator | SessionRole::ProjectCoordinatorL1 => false,
+        _ => return None,
+    };
+    let req = coordination_request_lines(turn_val, is_router);
+    let trimmed = req.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Build the `run_command` OpenAI function schema, pruning the 383 B
+/// `workspace_candidates` multi-node parameter when no multi-node placement
+/// resources are attached.
+pub fn run_command_specification(include_workspace_candidates: bool) -> Value {
+    let mut props = Map::new();
+    props.insert("command".into(), json!({"type": "string"}));
+    props.insert("cwd".into(), json!({"type": "string"}));
+    if include_workspace_candidates {
+        props.insert("workspace".into(), json!({"type": "string"}));
+        props.insert(
+            "workspace_candidates".into(),
+            tofu_resource_fabric::placement_advice::WorkspaceCandidates::schema(
+                "Select a workspace before dispatching; omit workspace and cwd.",
+            ),
+        );
+        props.insert(
+            "runtimes".into(),
+            json!({"type": "array", "items": {"type": "string"}}),
+        );
+        props.insert(
+            "services".into(),
+            json!({"type": "object", "additionalProperties": {"type": "string"}}),
+        );
+    }
+    props.insert(
+        "timeout_seconds".into(),
+        json!({"type": "number", "minimum": 1}),
+    );
+    props.insert("background".into(), json!({"type": "boolean"}));
+    fn_spec(
+        "run_command",
+        if include_workspace_candidates {
+            "Execute a shell command in the workspace (set background=true for async commands managed via poll/kill)."
+        } else {
+            "Execute a shell command in the workspace."
+        },
+        json!({
+            "type": "object",
+            "properties": Value::Object(props),
+            "required": ["command"]
+        }),
+    )
+}
+
 /// Borrow the memoized static table of token-lean, provider-universal OpenAI
 /// function-tool specifications for every built-in, coordination, router,
 /// watchdog, channel, DAG, memory, artifact, and scheduler tool implemented
-/// in `tofu-core-rs` (built once per process via `OnceLock`).
-pub fn all_tool_specifications_ref() -> &'static HashMap<String, Value> {
-    static SPECS: std::sync::OnceLock<HashMap<String, Value>> = std::sync::OnceLock::new();
+/// in `tofu-core-rs` (built once per process via `OnceLock` in deterministic
+/// `BTreeMap` key order).
+pub fn all_tool_specifications_ref() -> &'static BTreeMap<String, Value> {
+    static SPECS: std::sync::OnceLock<BTreeMap<String, Value>> = std::sync::OnceLock::new();
     SPECS.get_or_init(build_all_tool_specifications)
 }
 
 /// Token-lean, provider-universal OpenAI function-tool specifications for every
 /// built-in, coordination, router, watchdog, channel, DAG, memory, artifact,
-/// and scheduler tool implemented in `tofu-core-rs`.
-pub fn all_tool_specifications() -> HashMap<String, Value> {
+/// and scheduler tool implemented in `tofu-core-rs` (deterministic `BTreeMap`).
+pub fn all_tool_specifications() -> BTreeMap<String, Value> {
     all_tool_specifications_ref().clone()
 }
 
 const STATIC_TOOL_SPECS_JSON: &str = include_str!("tool_specifications.json");
 
-fn build_all_tool_specifications() -> HashMap<String, Value> {
-    let mut specs: HashMap<String, Value> = serde_json::from_str(STATIC_TOOL_SPECS_JSON)
+fn build_all_tool_specifications() -> BTreeMap<String, Value> {
+    let mut specs: BTreeMap<String, Value> = serde_json::from_str(STATIC_TOOL_SPECS_JSON)
         .expect("valid static tool_specifications.json");
     let mut add = |name: &str, description: &str, parameters: Value| {
         specs.insert(name.to_owned(), fn_spec(name, description, parameters));
@@ -534,36 +746,17 @@ fn build_all_tool_specifications() -> HashMap<String, Value> {
         "List files and directories in the workspace or a registered tofu://workspace/ directory.",
         super::search::list_files_schema(),
     );
-    add(
-        "run_command",
-        "Execute a shell command in the workspace (set background=true for async commands managed via poll/kill).",
-        json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"},
-                "cwd": {"type": "string"},
-                "workspace": {"type": "string"},
-                "workspace_candidates": tofu_resource_fabric::placement_advice::WorkspaceCandidates::schema(
-                    "Select a workspace before dispatching; omit workspace and cwd."
-                ),
-                "runtimes": {"type": "array", "items": {"type": "string"}},
-                "services": {"type": "object", "additionalProperties": {"type": "string"}},
-                "timeout_seconds": {"type": "number", "minimum": 1},
-                "background": {"type": "boolean"}
-            },
-            "required": ["command"]
-        }),
+    drop(add);
+    specs.insert("run_command".to_owned(), run_command_specification(true));
+    specs.insert(
+        super::resource_brief::NAME.to_owned(),
+        super::resource_brief::specification(),
     );
     let report_spec = super::coordinator_report::specification(true);
-    add(
-        super::coordinator_report::NAME,
-        report_spec["function"]["description"].as_str().unwrap_or(
-            "Publish a concise project report to the owner in this Coordinator conversation.",
-        ),
-        report_spec["function"]["parameters"].clone(),
+    specs.insert(
+        super::coordinator_report::NAME.to_owned(),
+        report_spec.clone(),
     );
-
-    drop(add);
     for (name, spec) in super::browser::specifications() {
         specs.entry(name.to_owned()).or_insert(spec);
     }
@@ -733,7 +926,7 @@ pub struct ToolSurfaceOptions<'a> {
     pub mcp_tools: &'a [Value],
 }
 
-fn push_unique(specs: &mut Vec<Value>, catalog: &HashMap<String, Value>, names: &[&str]) {
+fn push_unique(specs: &mut Vec<Value>, catalog: &BTreeMap<String, Value>, names: &[&str]) {
     let mut existing: HashSet<String> = specs
         .iter()
         .filter_map(|s| s["function"]["name"].as_str().map(str::to_owned))
@@ -747,6 +940,42 @@ fn push_unique(specs: &mut Vec<Value>, catalog: &HashMap<String, Value>, names: 
             specs.push(spec.clone());
         }
     }
+}
+
+fn upsert_tool_spec(specs: &mut Vec<Value>, spec: Value) {
+    let Some(name) = spec["function"]["name"].as_str() else {
+        return;
+    };
+    if let Some(slot) = specs
+        .iter_mut()
+        .find(|existing| existing["function"]["name"].as_str() == Some(name))
+    {
+        *slot = spec;
+    } else {
+        specs.push(spec);
+    }
+}
+
+/// Secondary tools that are eagerly useful in non-coding / coordination turns
+/// but should defer behind `search_tools` + `execute` during ordinary coding
+/// turns (`SessionRole::Unspecified` with a coding workspace) so Round-0 wire
+/// schemas stay lean without losing any capability.
+pub fn should_defer_coding_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "spawn_agents"
+            | "manage_agents"
+            | "poll"
+            | "web_search"
+            | "web_fetch"
+            | "fetch_url"
+            | "resource_brief"
+            | "conversations_snapshot"
+            | "conversation_tail"
+            | "conversation_intervene"
+            | "conversation_create"
+            | "conversation_watch"
+    )
 }
 
 /// Whether a dynamically injected capability tool (browser automation, heavy
@@ -787,6 +1016,23 @@ pub fn should_defer_injected_tool(name: &str) -> bool {
 /// [`deferred_role_tool_specs`] so they stay searchable via `search_tools` +
 /// `execute` with zero Round-0 wire bloat.
 pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_>) {
+    let profile = ToolProfile::from_config(opts.config);
+    advertise_role_tools_with_profile(
+        specs,
+        opts,
+        profile,
+        has_multi_node_resources_in_config(opts.config),
+    );
+}
+
+/// Explicit policy-port entry point for advertising tools under a chosen
+/// [`ToolProfile`] and multi-node placement capability flag.
+pub fn advertise_role_tools_with_profile(
+    specs: &mut Vec<Value>,
+    opts: &ToolSurfaceOptions<'_>,
+    profile: ToolProfile,
+    has_multi_node_resources: bool,
+) {
     let catalog = all_tool_specifications_ref();
     let disabled = disabled_tool_set(opts.config);
     let code_exec = bool_toggle(opts.config, "codeExecEnabled", "code_exec_enabled", true);
@@ -797,6 +1043,35 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         "human_guidance_enabled",
         true,
     );
+
+    if opts.role == SessionRole::Unspecified && profile.is_lean_coding() {
+        let allowed: &[&str] = match profile {
+            ToolProfile::MinimalCoding => &["read_file", "write_file", "edit_file", "run_command"],
+            ToolProfile::CodingWithSearch => &[
+                "read_file",
+                "write_file",
+                "edit_file",
+                "run_command",
+                "glob",
+                "grep_search",
+            ],
+            ToolProfile::Full => unreachable!(),
+        };
+        specs.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_some_and(|name| allowed.contains(&name))
+        });
+        push_unique(specs, catalog, &["read_file", "write_file", "edit_file"]);
+        if profile == ToolProfile::CodingWithSearch {
+            push_unique(specs, catalog, &["glob", "grep_search"]);
+        }
+        if code_exec {
+            upsert_tool_spec(specs, run_command_specification(has_multi_node_resources));
+        }
+        apply_final_tool_filters(specs, opts.role, opts.config, &disabled);
+        return;
+    }
 
     match opts.role {
         SessionRole::GlobalRouterL0 => {
@@ -953,19 +1228,22 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
                     ],
                 );
                 if code_exec {
-                    push_unique(specs, catalog, &["run_command"]);
+                    upsert_tool_spec(specs, run_command_specification(has_multi_node_resources));
                 }
             }
             if memory_on {
                 push_unique(specs, catalog, &["search_memories"]);
             }
-            // First-class multi-conversation supervision: expose the 5 lean
-            // primitives to ordinary conversations without heavy coordinator bloat.
-            push_unique(
-                specs,
-                catalog,
-                &tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES,
-            );
+            // First-class multi-conversation supervision: keep eager on general
+            // non-coding conversations; on coding workspaces defer behind
+            // `search_tools` + `execute` to keep coding Round-0 schemas lean.
+            if !opts.has_project_workspace {
+                push_unique(
+                    specs,
+                    catalog,
+                    &tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES,
+                );
+            }
             if opts.conversation_input_allowed && human_on {
                 push_unique(specs, catalog, &["ask_human"]);
             }
@@ -986,6 +1264,14 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
         }
     }
 
+    if !has_multi_node_resources
+        && specs
+            .iter()
+            .any(|s| s["function"]["name"].as_str() == Some("run_command"))
+    {
+        upsert_tool_spec(specs, run_command_specification(false));
+    }
+
     if opts.ledger_active {
         push_unique(specs, catalog, &["recall_span", "rule_board"]);
     }
@@ -998,6 +1284,11 @@ pub fn advertise_role_tools(specs: &mut Vec<Value>, opts: &ToolSurfaceOptions<'_
 /// `search_tools` + `execute` on Round 0 while remaining 100% discoverable and
 /// executable.
 pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
+    if opts.role == SessionRole::Unspecified
+        && ToolProfile::from_config(opts.config).is_lean_coding()
+    {
+        return Vec::new();
+    }
     let catalog = all_tool_specifications_ref();
     let disabled = disabled_tool_set(opts.config);
     let memory_on = bool_toggle(opts.config, "memoryEnabled", "memory_enabled", true);
@@ -1128,6 +1419,11 @@ pub fn deferred_role_tool_specs(opts: &ToolSurfaceOptions<'_>) -> Vec<Value> {
                         "read_artifact",
                         "list_artifacts",
                     ],
+                );
+                push_unique(
+                    &mut specs,
+                    catalog,
+                    &tofu_contracts::conversation_supervision::SUPERVISION_TOOL_NAMES,
                 );
             }
             if memory_on {
@@ -1410,17 +1706,37 @@ pub fn reconcile_turn_tool_surface_with_deferred(
 
     let disabled_rules = disabled_tool_rules(config);
     let plan_mode = bool_toggle(config, "planMode", "plan_mode", false);
+    let profile = ToolProfile::from_config(config);
     let tool_search_mode = config
         .get("toolSearchMode")
         .or_else(|| config.get("tool_search_mode"))
+        .or_else(|| {
+            config
+                .get("tools")
+                .and_then(|t| t.get("toolSearch").or_else(|| t.get("tool_search")))
+        })
         .and_then(Value::as_str)
         .unwrap_or("local");
     let ptc_mode = config
         .get("programmaticToolCalling")
         .or_else(|| config.get("programmatic_tool_calling"))
+        .or_else(|| {
+            config.get("tools").and_then(|t| {
+                t.get("programmaticCalling")
+                    .or_else(|| t.get("programmatic_calling"))
+            })
+        })
         .and_then(Value::as_str)
         .unwrap_or("auto");
     let ptc_enabled = !ptc_mode.eq_ignore_ascii_case("off");
+
+    let current_role = SessionRole::resolve_from_config(config, None, owner_user_id);
+    let is_coding_workspace = current_role == SessionRole::Unspecified
+        && !profile.is_lean_coding()
+        && (has_coding_context(config)
+            || (existing_names.contains("edit_file")
+                && existing_names.contains("write_file")
+                && existing_names.contains("run_command")));
 
     let compaction_boundary = compaction_epoch.to_string();
     let valid_prev_baseline = previous_baseline.and_then(|raw| {
@@ -1440,7 +1756,6 @@ pub fn reconcile_turn_tool_surface_with_deferred(
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        let current_role = SessionRole::resolve_from_config(config, None, owner_user_id);
         let role_anchor_missing = match current_role {
             SessionRole::GlobalRouterL0 => {
                 !prev_names.contains("route_to_project")
@@ -1480,16 +1795,16 @@ pub fn reconcile_turn_tool_surface_with_deferred(
             .is_some_and(|n| n.starts_with("mcp__"))
     });
     let has_deferrable_injected = authority_specs.iter().any(|s| {
-        s["function"]["name"]
-            .as_str()
-            .is_some_and(should_defer_injected_tool)
+        s["function"]["name"].as_str().is_some_and(|n| {
+            should_defer_injected_tool(n) || (is_coding_workspace && should_defer_coding_tool(n))
+        })
     });
     let search_gateway_active = !tool_search_mode.eq_ignore_ascii_case("off")
-        && (has_mcp
-            || !deferred_names.is_empty()
-            || has_deferrable_injected
-            || authority_specs.len() >= gateway_schema::LOCAL_TOOL_SEARCH_MIN_FUNCTIONS
-            || prev_has_gateway);
+        && !(profile.is_lean_coding()
+            && !has_mcp
+            && deferred_names.is_empty()
+            && !prev_has_gateway)
+        && (has_mcp || !deferred_names.is_empty() || has_deferrable_injected || prev_has_gateway);
 
     let mut namespace_by_name = Map::new();
     let mut discovery_policy_by_name = Map::new();
@@ -1505,7 +1820,8 @@ pub fn reconcile_turn_tool_surface_with_deferred(
         let defer_via_search = search_gateway_active
             && (name.starts_with("mcp__")
                 || deferred_names.contains(name)
-                || should_defer_injected_tool(name));
+                || should_defer_injected_tool(name)
+                || (is_coding_workspace && should_defer_coding_tool(name)));
         if defer_via_search {
             discovery_policy_by_name.insert(name.to_owned(), Value::String("searchable".into()));
         } else {
@@ -2870,7 +3186,7 @@ mod tests {
 
     #[test]
     fn static_tool_specifications_are_well_formed_and_disjoint() {
-        let static_specs: HashMap<String, Value> =
+        let static_specs: BTreeMap<String, Value> =
             serde_json::from_str(STATIC_TOOL_SPECS_JSON).expect("parse tool_specifications.json");
         assert!(!static_specs.is_empty());
 

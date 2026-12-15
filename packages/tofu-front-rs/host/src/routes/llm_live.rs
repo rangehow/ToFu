@@ -1491,6 +1491,18 @@ async fn handle_chat_completions(
     let max_tokens = obj.get("max_tokens").and_then(Value::as_u64);
     let system_prompt = obj.get("system").and_then(Value::as_str);
     let tools = obj.get("tools");
+    let config_obj = obj
+        .get("config")
+        .or_else(|| obj.get("capabilities"))
+        .and_then(Value::as_object);
+    let agentic_workspace = extract_headless_workspace(&obj, config_obj);
+    let agentic_profile = extract_headless_profile(&obj, config_obj);
+    let builtin_tool_names = extract_builtin_tool_names(tools);
+    let wants_agentic_runner = !stream
+        && agentic_workspace.is_some()
+        && (agentic_profile.is_some()
+            || tools.and_then(Value::as_str) == Some("*")
+            || builtin_tool_names.is_some());
 
     let tenant = tenant_id_str(Some(ctx));
     let structured = match structured_chat_selection(&obj) {
@@ -1516,6 +1528,98 @@ async fn handle_chat_completions(
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let completion_id = format!("chatcmpl-{task_id}");
+
+    if wants_agentic_runner {
+        if let Some(execution) = routes.task_execution().cloned() {
+            let workspace = agentic_workspace.unwrap_or_default();
+            let profile = agentic_profile.unwrap_or_else(|| "minimal".to_owned());
+            let run_req = super::execution::HeadlessAgentRunRequest {
+                task_id: task_id.clone(),
+                conversation_id: conv_id.clone().unwrap_or_else(|| task_id.clone()),
+                workspace,
+                profile,
+                model_id: target.model_id.clone(),
+                wire_model: target.wire_model.clone(),
+                provider_id: target.provider_id.clone(),
+                base_url: target.base_url.clone(),
+                api_key: target.api_key.clone(),
+                protocol: target.protocol.clone(),
+                extra_headers: target.extra_headers.clone(),
+                messages: messages.clone(),
+                system_prompt: system_prompt.map(str::to_owned),
+                temperature,
+                max_tokens,
+                allowed_tool_names: builtin_tool_names,
+                trajectory_mode: obj
+                    .get("trajectory")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_owned(),
+            };
+            let run_res =
+                crate::spawn_blocking(move || execution.run_headless_agent(owner_id, &run_req))
+                    .await
+                    .map_err(|_| {
+                        super::execution::TaskExecutionFailure::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "headless_agent_panicked",
+                            "Headless agent execution failed",
+                            "Headless agent worker panicked",
+                        )
+                    })
+                    .and_then(|r| r);
+            match run_res {
+                Ok(agent_out) => {
+                    let content = agent_out
+                        .get("output")
+                        .or_else(|| agent_out.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let finish_reason = agent_out
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("stop")
+                        .to_owned();
+                    let usage = agent_out.get("usage").cloned().unwrap_or_else(|| json!({}));
+                    let mut resp_body = json!({
+                        "id": completion_id,
+                        "object": "chat.completion",
+                        "created": now_seconds() as i64,
+                        "model": target.model_id,
+                        "provider_id": target.provider_id,
+                        "task_id": task_id,
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": content },
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": usage,
+                    });
+                    if let Some(traj) = agent_out.get("trajectory") {
+                        resp_body["trajectory"] = traj.clone();
+                    }
+                    let mut http_resp =
+                        v4_json_response(method, StatusCode::OK, &resp_body, request_id);
+                    if let Ok(hv) = HeaderValue::from_str(&task_id) {
+                        http_resp.headers_mut().insert(X_TOFU_TASK_ID, hv);
+                    }
+                    return http_resp;
+                }
+                Err(err) => {
+                    return super::v4_problem(
+                        method,
+                        err.status,
+                        &err.code,
+                        &err.title,
+                        &err.detail,
+                        path,
+                        request_id,
+                    );
+                }
+            }
+        }
+    }
     let journal_mode = if conv_id.as_deref().is_none_or(str::is_empty)
         && routes.route_store().bound_sqlite_owner().is_some()
     {
@@ -1868,10 +1972,10 @@ async fn handle_agent_run(
         .get("trajectory")
         .and_then(Value::as_str)
         .unwrap_or("none");
-    if !matches!(trajectory, "none" | "summary" | "full") {
+    if !matches!(trajectory, "none" | "summary" | "full" | "atif") {
         return v4_bad_request(
             method,
-            "trajectory must be one of: none, summary, full",
+            "trajectory must be one of: none, summary, full, atif",
             path,
             request_id,
         );
@@ -1881,6 +1985,10 @@ async fn handle_agent_run(
         .get("config")
         .or_else(|| obj.get("capabilities"))
         .and_then(Value::as_object);
+    let headless_workspace = extract_headless_workspace(&obj, config_obj);
+    let headless_profile = extract_headless_profile(&obj, config_obj);
+    let builtin_tool_names = extract_builtin_tool_names(obj.get("tools"));
+    let builtin_tools_star = obj.get("tools").and_then(Value::as_str) == Some("*");
     let requested_model = obj
         .get("model")
         .and_then(Value::as_str)
@@ -1919,6 +2027,170 @@ async fn handle_agent_run(
             .as_array()
             .is_some_and(|rows| rows.iter().any(Value::is_object))
     });
+    let wants_builtin_agent_runner = client_tools.is_none()
+        && (headless_workspace.is_some()
+            || headless_profile.is_some()
+            || builtin_tool_names.is_some()
+            || builtin_tools_star);
+    if wants_builtin_agent_runner {
+        let preferred_provider = obj
+            .get("routing")
+            .and_then(|routing| routing["preferred_provider_id"].as_str())
+            .or(preferred_provider);
+        let tenant = tenant_id_str(Some(ctx));
+        let target = if obj.get("model").is_some_and(Value::is_object) {
+            let selection = match structured_chat_selection(&obj) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => {
+                    return v4_bad_request(
+                        method,
+                        "Expected a structured model selection.",
+                        path,
+                        request_id,
+                    )
+                }
+                Err(message) => return v4_bad_request(method, message, path, request_id),
+            };
+            match super::http_client::resolve_owner_chat_target(
+                routes,
+                owner_id,
+                &tenant,
+                requested_model,
+                preferred_provider,
+                Some(&selection),
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
+            }
+        } else {
+            match resolve_owner_provider_target(
+                routes,
+                owner_id,
+                &tenant,
+                requested_model,
+                preferred_provider,
+                "chat",
+            )
+            .await
+            {
+                Ok(t) => t,
+                Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
+            }
+        };
+        let Some(execution) = routes.task_execution().cloned() else {
+            return v4_service_unavailable(
+                method,
+                "Headless agent execution is unavailable.",
+                path,
+                request_id,
+            );
+        };
+        let task_id = format!(
+            "agent_{}",
+            random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
+        );
+        let workspace =
+            headless_workspace.unwrap_or_else(|| routes.data_dir().to_string_lossy().into_owned());
+        let profile = headless_profile.unwrap_or_else(|| "minimal".to_owned());
+        let run_req = super::execution::HeadlessAgentRunRequest {
+            task_id: task_id.clone(),
+            conversation_id: conv_id.clone().unwrap_or_else(|| task_id.clone()),
+            workspace,
+            profile,
+            model_id: target.model_id.clone(),
+            wire_model: target.wire_model.clone(),
+            provider_id: target.provider_id.clone(),
+            base_url: target.base_url.clone(),
+            api_key: target.api_key.clone(),
+            protocol: target.protocol.clone(),
+            extra_headers: target.extra_headers.clone(),
+            messages: messages.clone(),
+            system_prompt: system_prompt.map(str::to_owned),
+            temperature,
+            max_tokens,
+            allowed_tool_names: builtin_tool_names,
+            trajectory_mode: trajectory.to_owned(),
+        };
+        let mut journal = match persist_task_upsert(
+            &routes.store_arc(),
+            owner_id,
+            &task_id,
+            conv_id.as_deref(),
+            &target.model_id,
+            &messages,
+            Some(&target.provider_id),
+            None,
+        )
+        .await
+        {
+            Ok(journal) => journal,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        if is_async {
+            crate::spawn_task(async move {
+                let res =
+                    crate::spawn_blocking(move || execution.run_headless_agent(owner_id, &run_req))
+                        .await;
+                let (status, details) = match res {
+                    Ok(Ok(val)) => {
+                        let st = if val["status"].as_str() == Some("done") {
+                            "done"
+                        } else {
+                            "error"
+                        };
+                        (st, val)
+                    }
+                    Ok(Err(err)) => ("error", json!({"error": err.detail})),
+                    Err(_) => ("error", json!({"error": "headless agent task panicked"})),
+                };
+                let _ = journal.checkpoint(status, details).await;
+            });
+            return client_task::accepted(method, &task_id, request_id);
+        }
+        let run_res =
+            crate::spawn_blocking(move || execution.run_headless_agent(owner_id, &run_req))
+                .await
+                .map_err(|_| {
+                    super::execution::TaskExecutionFailure::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "headless_agent_panicked",
+                        "Headless agent execution failed",
+                        "Headless agent worker panicked",
+                    )
+                })
+                .and_then(|r| r);
+        match run_res {
+            Ok(val) => {
+                let st = if val["status"].as_str() == Some("done") {
+                    "done"
+                } else {
+                    "error"
+                };
+                let _ = journal.checkpoint(st, val.clone()).await;
+                let mut http_resp = v4_json_response(method, StatusCode::OK, &val, request_id);
+                if let Ok(hv) = HeaderValue::from_str(&task_id) {
+                    http_resp.headers_mut().insert(X_TOFU_TASK_ID, hv);
+                }
+                return http_resp;
+            }
+            Err(err) => {
+                let _ = journal
+                    .checkpoint("error", json!({"error": err.detail}))
+                    .await;
+                return super::v4_problem(
+                    method,
+                    err.status,
+                    &err.code,
+                    &err.title,
+                    &err.detail,
+                    path,
+                    request_id,
+                );
+            }
+        }
+    }
     if client_tools.is_some() && !is_async && !stream {
         return v4_bad_request(
             method,
@@ -2359,18 +2631,22 @@ async fn handle_agent_run(
     out.insert("task_id".to_owned(), Value::String(task_id.clone()));
     out.insert("status".to_owned(), Value::String("done".to_owned()));
     out.insert("output".to_owned(), Value::String(content.clone()));
-    out.insert("content".to_owned(), Value::String(content));
-    out.insert("model".to_owned(), Value::String(target.model_id));
+    out.insert("content".to_owned(), Value::String(content.clone()));
+    out.insert("model".to_owned(), Value::String(target.model_id.clone()));
     out.insert("provider_id".to_owned(), Value::String(target.provider_id));
     out.insert("finish_reason".to_owned(), Value::String(finish_reason));
-    out.insert("usage".to_owned(), usage);
+    out.insert("usage".to_owned(), usage.clone());
     if trajectory != "none" {
         out.insert(
             "trajectory".to_owned(),
-            json!({
-                "mode": trajectory,
-                "steps": [{ "round": 1, "role": "assistant" }],
-            }),
+            build_direct_trajectory(
+                trajectory,
+                &task_id,
+                &target.model_id,
+                &messages,
+                &content,
+                &usage,
+            ),
         );
     }
     let mut http_resp = v4_json_response(method, StatusCode::OK, &Value::Object(out), request_id);
@@ -2378,6 +2654,141 @@ async fn handle_agent_run(
         http_resp.headers_mut().insert(X_TOFU_TASK_ID, hv);
     }
     http_resp
+}
+
+fn extract_headless_workspace(
+    obj: &Map<String, Value>,
+    config: Option<&Map<String, Value>>,
+) -> Option<String> {
+    let pick = |m: &Map<String, Value>| {
+        m.get("workspace")
+            .or_else(|| m.get("projectPath"))
+            .or_else(|| m.get("project_path"))
+            .or_else(|| m.get("workingDir"))
+            .or_else(|| m.get("working_dir"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    pick(obj).or_else(|| config.and_then(pick))
+}
+
+fn extract_headless_profile(
+    obj: &Map<String, Value>,
+    config: Option<&Map<String, Value>>,
+) -> Option<String> {
+    let pick = |m: &Map<String, Value>| {
+        m.get("profile")
+            .or_else(|| m.get("toolProfile"))
+            .or_else(|| m.get("tool_profile"))
+            .or_else(|| m.get("tools").and_then(|t| t.get("profile")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    pick(obj).or_else(|| config.and_then(pick))
+}
+
+fn extract_builtin_tool_names(tools: Option<&Value>) -> Option<Vec<String>> {
+    let arr = tools.and_then(Value::as_array)?;
+    if arr.is_empty() || !arr.iter().all(Value::is_string) {
+        return None;
+    }
+    let names: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("custom__"))
+        .map(str::to_owned)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+fn build_direct_trajectory(
+    mode: &str,
+    session_id: &str,
+    model: &str,
+    messages: &[Value],
+    assistant_content: &str,
+    usage: &Value,
+) -> Value {
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match mode {
+        "atif" => {
+            let mut steps = Vec::with_capacity(messages.len() + 1);
+            let mut step_id = 1u64;
+            for msg in messages {
+                let role = msg["role"].as_str().unwrap_or("user");
+                let source = match role {
+                    "system" => "system",
+                    "assistant" => "agent",
+                    _ => "user",
+                };
+                steps.push(json!({
+                    "step_id": step_id,
+                    "source": source,
+                    "message": msg["content"].as_str().unwrap_or(""),
+                }));
+                step_id += 1;
+            }
+            steps.push(json!({
+                "step_id": step_id,
+                "source": "agent",
+                "model_name": model,
+                "message": assistant_content,
+                "metrics": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                },
+            }));
+            json!({
+                "schema_version": "ATIF-v1.2",
+                "session_id": session_id,
+                "agent": {
+                    "name": "tofu",
+                    "model_name": model,
+                },
+                "steps": steps,
+                "final_metrics": {
+                    "total_prompt_tokens": prompt_tokens,
+                    "total_completion_tokens": completion_tokens,
+                    "total_steps": steps.len(),
+                },
+            })
+        }
+        "full" => {
+            let mut all_msgs = messages.to_vec();
+            all_msgs.push(json!({"role": "assistant", "content": assistant_content}));
+            json!({
+                "mode": "full",
+                "rounds": 1,
+                "messages": all_msgs,
+                "usage": usage,
+            })
+        }
+        _ => json!({
+            "mode": mode,
+            "rounds": 1,
+            "steps": [{
+                "round": 1,
+                "role": "assistant",
+                "content_chars": assistant_content.len(),
+                "tool_calls": [],
+            }],
+            "usage": usage,
+        }),
+    }
 }
 
 pub(super) fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {

@@ -202,11 +202,12 @@ pub struct ProductionToolPort {
     pub disclosed_tools: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ptc_enabled: bool,
     pub enforce_read_before_edit: bool,
-    read_files_seen: Mutex<fs_ops::ReadFileTracker>,
+    read_files_seen: Arc<Mutex<fs_ops::ReadFileTracker>>,
     compaction_epoch: AtomicU64,
     seen_agents_md: Mutex<std::collections::HashSet<PathBuf>>,
     pub extra_workspace_roots: Vec<PathBuf>,
     pub read_only_roots: Vec<PathBuf>,
+    tool_output_scratch_dir: Option<PathBuf>,
     scratch: Option<ScratchBinding>,
     scratch_lease: OnceLock<Result<ScratchLease, String>>,
     #[cfg(unix)]
@@ -297,11 +298,12 @@ impl ProductionToolPort {
             disclosed_tools: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ptc_enabled: true,
             enforce_read_before_edit: false,
-            read_files_seen: Mutex::new(fs_ops::ReadFileTracker::default()),
+            read_files_seen: Arc::new(Mutex::new(fs_ops::ReadFileTracker::default())),
             compaction_epoch: AtomicU64::new(0),
             seen_agents_md: Mutex::new(std::collections::HashSet::new()),
             extra_workspace_roots: Vec::new(),
             read_only_roots: Vec::new(),
+            tool_output_scratch_dir: None,
             scratch: None,
             scratch_lease: OnceLock::new(),
             #[cfg(unix)]
@@ -543,8 +545,110 @@ impl ProductionToolPort {
         roots
     }
 
+    /// Share a session-scoped [`fs_ops::ReadFileTracker`] across multiple turns
+    /// (e.g. `tofu chat` REPL) so `read_before_edit` never forgets files read in
+    /// earlier turns of the same session.
+    pub fn with_shared_read_tracker(
+        mut self,
+        tracker: Arc<Mutex<fs_ops::ReadFileTracker>>,
+    ) -> Self {
+        self.read_files_seen = tracker;
+        self
+    }
+
+    /// Authorize an explicit session scratch directory for `run_command` spill
+    /// files and L1 tool-output offloading so `read_file` can inspect them.
+    pub fn with_tool_output_scratch_dir(mut self, dir: PathBuf) -> Self {
+        self.tool_output_scratch_dir = Some(dir);
+        self
+    }
+
+    /// Return the active session scratch directory if managed scratch or an
+    /// explicit tool-output scratch directory is bound.
+    pub fn session_scratch_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.tool_output_scratch_dir {
+            return Some(dir.clone());
+        }
+        if let Some(Ok(lease)) = self.scratch_lease.get() {
+            return Some(lease.path().to_path_buf());
+        }
+        if let Ok(Some(env)) = self.scratch_environment() {
+            return env.first().map(|(_, p)| PathBuf::from(p));
+        }
+        None
+    }
+
+    /// Seed session-scoped `read_before_edit` state from prior conversation
+    /// history so Turn 2+ remembers every file already read, written, or edited
+    /// earlier in the session.
+    pub fn seed_read_paths_from_messages(&self, messages: &[crate::engine::types::Message]) {
+        use crate::engine::types::Role;
+
+        let mut errored_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for msg in messages {
+            let trimmed = msg.content.trim_start();
+            let looks_error = trimmed.starts_with("Error") || trimmed.starts_with("[Error");
+            if msg.role == Role::Tool && looks_error {
+                if let Some(id) = msg.tool_call_id.as_deref() {
+                    errored_ids.insert(id);
+                }
+            }
+        }
+        let mut seen = self
+            .read_files_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for msg in messages {
+            if msg.role != Role::Assistant {
+                continue;
+            }
+            for call in &msg.tool_calls {
+                if errored_ids.contains(call.id.as_str()) {
+                    continue;
+                }
+                if !matches!(
+                    call.name.as_str(),
+                    "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit"
+                ) {
+                    continue;
+                }
+                let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+                    continue;
+                };
+                match call.name.as_str() {
+                    "read_file" | "read_files" => {
+                        let root =
+                            self.read_root_for_path(args.get("path").and_then(Value::as_str));
+                        for p in fs_ops::collect_read_paths(root, &args) {
+                            seen.mark_path_seen(p);
+                        }
+                    }
+                    "write_file" => {
+                        if let Some(rel) = args
+                            .get("path")
+                            .or_else(|| args.get("Path"))
+                            .and_then(Value::as_str)
+                        {
+                            if let Ok(resolved) =
+                                fs_ops::resolve_confined_path(&self.workspace, rel)
+                            {
+                                seen.mark_path_seen(resolved);
+                            }
+                        }
+                    }
+                    "edit_file" | "multi_edit" => {
+                        for (_, resolved) in fs_ops::collect_edit_paths(&self.workspace, &args) {
+                            seen.mark_path_seen(resolved);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// Resolve which approved root owns a read path (primary workspace, extra
-    /// `projectPaths`, or `readOnlyPaths`).
+    /// `projectPaths`, `readOnlyPaths`, or the session's own scratch dir).
     fn read_root_for_path(&self, raw_path: Option<&str>) -> &std::path::Path {
         if let Some(raw) = raw_path {
             let p = std::path::Path::new(raw);
@@ -553,6 +657,7 @@ impl ProductionToolPort {
                     .extra_workspace_roots
                     .iter()
                     .chain(self.read_only_roots.iter())
+                    .chain(self.tool_output_scratch_dir.iter())
                 {
                     if let Ok(canon_root) = std::fs::canonicalize(root) {
                         if p.starts_with(&canon_root) || p.starts_with(root) {
@@ -560,6 +665,16 @@ impl ProductionToolPort {
                         }
                     } else if p.starts_with(root) {
                         return root.as_path();
+                    }
+                }
+                if let Some(Ok(lease)) = self.scratch_lease.get() {
+                    let sroot = lease.path();
+                    if let Ok(canon_root) = std::fs::canonicalize(sroot) {
+                        if p.starts_with(&canon_root) || p.starts_with(sroot) {
+                            return sroot;
+                        }
+                    } else if p.starts_with(sroot) {
+                        return sroot;
                     }
                 }
             }
@@ -1691,12 +1806,10 @@ impl ProductionToolPort {
         }
         if self.plan_mode_soft_revoked.contains(&call.name) {
             return Some(ToolRun::RefusedBeforeEntry {
-                reason: json!({
-                    "code": "plan_mode_soft_revoked",
-                    "tool": call.name,
-                    "message": format!("Tool {:?} is revoked while Plan Mode is active; inspect read-only files and present a plan instead.", call.name),
-                })
-                .to_string(),
+                reason: format!(
+                    "Error (plan_mode_soft_revoked): Tool {:?} is revoked while Plan Mode is active; inspect read-only files and present a plan instead.",
+                    call.name
+                ),
             });
         }
         let tool_ns = if let Some(rest) = call.name.strip_prefix("mcp__") {
@@ -1710,23 +1823,18 @@ impl ProductionToolPort {
             &self.disabled_rules,
         ) {
             return Some(ToolRun::RefusedBeforeEntry {
-                reason: json!({
-                    "code": "disabled_by_user",
-                    "tool": call.name,
-                    "rule": rule,
-                    "message": format!("Tool {:?} is disabled for this conversation (matched rule {:?}).", call.name, rule),
-                })
-                .to_string(),
+                reason: format!(
+                    "Error (disabled_by_user): Tool {:?} is disabled for this conversation (matched rule {:?}).",
+                    call.name, rule
+                ),
             });
         }
         if self.disabled_tools.contains(&call.name) {
             return Some(ToolRun::RefusedBeforeEntry {
-                reason: json!({
-                    "code": "disabled_by_user",
-                    "tool": call.name,
-                    "message": format!("tool {:?} is disabled for this Turn", call.name),
-                })
-                .to_string(),
+                reason: format!(
+                    "Error (disabled_by_user): Tool {:?} is disabled for this Turn.",
+                    call.name
+                ),
             });
         }
         if self.session_role.is_coordination_role() && surface::is_direct_execution_tool(&call.name)
@@ -2259,7 +2367,7 @@ impl ProductionToolPort {
                             if !seen.contains_path(resolved) {
                                 return ToolRun::Finished {
                                     output: format!(
-                                        "Error editing {rel}: read {rel} with read_file/read_files before editing it so your target matches current file contents."
+                                        "Error editing {rel}: read {rel} with read_file before editing it so your target matches current file contents."
                                     ),
                                     is_error: true,
                                 };
@@ -2501,7 +2609,11 @@ impl ProductionToolPort {
                         None
                     };
                     let scratch_env = match self.scratch_environment() {
-                        Ok(env) => env,
+                        Ok(Some(env)) => Some(env),
+                        Ok(None) => self.tool_output_scratch_dir.as_ref().map(|dir| {
+                            let s = dir.to_string_lossy().into_owned();
+                            [("TMPDIR", s.clone()), ("TMP", s.clone()), ("TEMP", s)]
+                        }),
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
                     };
                     command::tool_run_command_with_background(

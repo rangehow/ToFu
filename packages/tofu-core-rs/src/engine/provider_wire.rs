@@ -6692,9 +6692,13 @@ struct GeminiCachedEntry {
 
 /// Process-local exact-expiration cache of active Gemini explicit
 /// `cachedContents` resources keyed by SHA-256 over `(model, systemInstruction,
-/// tools, archived_prefix)`.
+/// tools, archived_prefix)`, plus `(endpoint, model, prefix_key)` negative
+/// failure memoization so failing `POST cachedContents` calls never stall
+/// subsequent rounds synchronously.
 pub struct GeminiExplicitCacheRegistry {
     entries: Mutex<HashMap<String, GeminiCachedEntry>>,
+    failed_creates: Mutex<std::collections::HashSet<(String, String, String)>>,
+    in_flight: Mutex<std::collections::HashSet<(String, String, String)>>,
     allow_custom_host: bool,
 }
 
@@ -6706,6 +6710,8 @@ impl GeminiExplicitCacheRegistry {
         GLOBAL.get_or_init(|| {
             Arc::new(Self {
                 entries: Mutex::new(HashMap::new()),
+                failed_creates: Mutex::new(std::collections::HashSet::new()),
+                in_flight: Mutex::new(std::collections::HashSet::new()),
                 allow_custom_host: false,
             })
         })
@@ -6715,12 +6721,42 @@ impl GeminiExplicitCacheRegistry {
     pub fn for_test() -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(HashMap::new()),
+            failed_creates: Mutex::new(std::collections::HashSet::new()),
+            in_flight: Mutex::new(std::collections::HashSet::new()),
             allow_custom_host: true,
         })
     }
 
     fn allows_host(&self, base_url: &str) -> bool {
         self.allow_custom_host || is_official_gemini_api_host(base_url)
+    }
+
+    pub fn is_create_failed(&self, endpoint: &str, model: &str, prefix_key: &str) -> bool {
+        self.failed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(endpoint.to_owned(), model.to_owned(), prefix_key.to_owned()))
+    }
+
+    pub fn record_create_failure(&self, endpoint: &str, model: &str, prefix_key: &str) {
+        self.failed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((endpoint.to_owned(), model.to_owned(), prefix_key.to_owned()));
+    }
+
+    fn try_begin_create(&self, key: &(String, String, String)) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+    }
+
+    fn finish_create(&self, key: &(String, String, String)) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 
     pub fn get_live(&self, key: &str, now: SystemTime) -> Option<String> {
@@ -6987,45 +7023,66 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let cache_name = match registry.get_live(&prefix.cache_key, now) {
             Some(existing) => existing,
             None => {
-                let create_url = wire::gemini_cached_contents_url(&target.base_url);
-                let create_req = SealedRequest {
-                    url: create_url,
-                    headers: prepared.sealed.headers.clone(),
-                    payload: prefix.create_body,
-                    tool_names: Vec::new(),
-                };
-                let create_trace = format!("{attempt_trace}-gcache");
-                let mut stream =
-                    match self
+                let fail_key = (
+                    target.base_url.clone(),
+                    target.wire_model_id.clone(),
+                    prefix.cache_key.clone(),
+                );
+                if registry.is_create_failed(&fail_key.0, &fail_key.1, &fail_key.2) {
+                    return None;
+                }
+                if !registry.try_begin_create(&fail_key) {
+                    // Single-flight: another request is already creating this
+                    // exact cache prefix; proceed uncached without stampeding.
+                    return None;
+                }
+                let result = (|| -> Option<String> {
+                    let create_url = wire::gemini_cached_contents_url(&target.base_url);
+                    let create_req = SealedRequest {
+                        url: create_url,
+                        headers: prepared.sealed.headers.clone(),
+                        payload: prefix.create_body,
+                        tool_names: Vec::new(),
+                    };
+                    let create_trace = format!("{attempt_trace}-gcache");
+                    let mut stream = self
                         .transport
                         .open_stream(&create_req, &create_trace, cancel)
-                    {
-                        Ok(s) => s,
-                        Err(_) => return None,
-                    };
-                if stream.status != 200 {
-                    return None;
+                        .ok()?;
+                    if stream.status != 200 {
+                        return None;
+                    }
+                    let mut body = Vec::new();
+                    if stream.reader.read_to_end(&mut body).is_err() {
+                        return None;
+                    }
+                    let created: Value = serde_json::from_slice(&body).ok()?;
+                    let name = created
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_owned();
+                    let expire_time = created
+                        .get("expireTime")
+                        .and_then(Value::as_str)
+                        .and_then(parse_rfc3339_system_time)?;
+                    if SystemTime::now() >= expire_time {
+                        return None;
+                    }
+                    registry.insert(prefix.cache_key.clone(), name.clone(), expire_time);
+                    Some(name)
+                })();
+                registry.finish_create(&fail_key);
+                match result {
+                    Some(name) => name,
+                    None => {
+                        if !cancel.is_cancelled() {
+                            registry.record_create_failure(&fail_key.0, &fail_key.1, &fail_key.2);
+                        }
+                        return None;
+                    }
                 }
-                let mut body = Vec::new();
-                if stream.reader.read_to_end(&mut body).is_err() {
-                    return None;
-                }
-                let created: Value = serde_json::from_slice(&body).ok()?;
-                let name = created
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?
-                    .to_owned();
-                let expire_time = created
-                    .get("expireTime")
-                    .and_then(Value::as_str)
-                    .and_then(parse_rfc3339_system_time)?;
-                if SystemTime::now() >= expire_time {
-                    return None;
-                }
-                registry.insert(prefix.cache_key.clone(), name.clone(), expire_time);
-                name
             }
         };
 
@@ -8833,5 +8890,144 @@ mod context_overflow_classification_tests {
             "must short-circuit in 0ms without touching the dead account"
         );
         assert_eq!(bailian_hits2.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn gemini_explicit_cache_memoizes_creation_failure_across_rounds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CacheCountingTransport {
+            cache_create_hits: Arc<AtomicUsize>,
+            generate_hits: Arc<AtomicUsize>,
+        }
+
+        impl StreamingTransportPort for CacheCountingTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                if request.url.contains("cachedContents") {
+                    self.cache_create_hits.fetch_add(1, Ordering::SeqCst);
+                    return Ok(StreamingHttpBody {
+                        status: 400,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(
+                            br#"{"error":{"code":400,"message":"cache unsupported"}}"#.to_vec(),
+                        )),
+                    });
+                }
+                self.generate_hits.fetch_add(1, Ordering::SeqCst);
+                let sse = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+                Ok(StreamingHttpBody {
+                    status: 200,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let cache_hits = Arc::new(AtomicUsize::new(0));
+        let gen_hits = Arc::new(AtomicUsize::new(0));
+        let mut routes = HashMap::new();
+        routes.insert(
+            "gemini-2.5-pro".into(),
+            vec![WireEndpointTarget {
+                provider_id: "google".into(),
+                protocol: Protocol::Gemini,
+                base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+                api_key: "test-key".into(),
+                wire_model_id: "gemini-2.5-pro".into(),
+                credential_id: "default".into(),
+                ..WireEndpointTarget::default()
+            }],
+        );
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: CacheCountingTransport {
+                cache_create_hits: Arc::clone(&cache_hits),
+                generate_hits: Arc::clone(&gen_hits),
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "gcache-test".into(),
+            working_dir: String::new(),
+            trace_id: "gc-1".into(),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: None,
+            wire_extras: None,
+            oauth_manager: None,
+        };
+
+        // Prefix > 4096 estimated tokens (20 KB) so Gemini explicit cache triggers.
+        let large_sys = "You are a coding assistant.\n".repeat(800);
+        let mut sys_msg = Message::text(super::super::types::Role::System, large_sys);
+        sys_msg.cache_breakpoint = true;
+        let req1 = ProviderRequest::new(
+            "gemini-2.5-pro".into(),
+            vec![
+                sys_msg.clone(),
+                Message::text(super::super::types::Role::User, "round 1"),
+            ],
+            1,
+            false,
+        );
+        let req2 = ProviderRequest::new(
+            "gemini-2.5-pro".into(),
+            vec![
+                sys_msg,
+                Message::text(super::super::types::Role::User, "round 2"),
+            ],
+            2,
+            false,
+        );
+        let registry = GeminiExplicitCacheRegistry::for_test();
+        let cancel = CancelToken::new();
+
+        let (out1, _) = provider.stream_with_policy(
+            &req1,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &registry,
+        );
+        assert!(
+            matches!(out1, ProviderOutcome::Completed { .. }),
+            "{out1:?}"
+        );
+        assert_eq!(cache_hits.load(Ordering::SeqCst), 1);
+
+        // Round 2 with the exact same (endpoint, model, prefix_key) must NOT retry
+        // the failed `cachedContents` POST.
+        let (out2, _) = provider.stream_with_policy(
+            &req2,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &registry,
+        );
+        assert!(
+            matches!(out2, ProviderOutcome::Completed { .. }),
+            "{out2:?}"
+        );
+        assert_eq!(
+            cache_hits.load(Ordering::SeqCst),
+            1,
+            "failed Gemini cachedContents POST must be memoized across rounds"
+        );
+        assert_eq!(gen_hits.load(Ordering::SeqCst), 2);
     }
 }

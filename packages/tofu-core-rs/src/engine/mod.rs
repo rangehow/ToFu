@@ -26,6 +26,7 @@
 //! crate, and the storage.v2 client through `ports::DurableStore`.
 
 pub mod abort;
+pub mod agent_runner;
 pub mod cancel;
 pub mod cancel_cause;
 pub mod checkpoint;
@@ -37,7 +38,9 @@ pub mod cost;
 pub mod events;
 pub mod evidence_ledger;
 pub mod fallback;
+pub mod headless_cli;
 pub mod intent_stall;
+pub mod jsonl_session;
 pub mod ledger_runtime;
 pub mod limits;
 pub mod memory_index;

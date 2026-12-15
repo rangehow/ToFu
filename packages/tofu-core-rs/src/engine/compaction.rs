@@ -109,22 +109,21 @@ impl AdmissionBudget {
         }
     }
 
-    /// Resolve dispatch budget with the 272K long-context pricing-tier cliff
-    /// guard and optional 180K dispatch-only coordinator ceiling.
+    /// Resolve dispatch budget guarded ONLY by an explicit external provider
+    /// pricing-tier cliff (`first_pricing_increase_boundary`) and optional 180K
+    /// dispatch-only coordinator ceiling.
     ///
-    /// Physical capacity (`context_window - output_tokens`) is resolved against
-    /// the model's real `context_window` first; the 272K pricing-tier cliff and
-    /// 180K coordinator cap then bound the *prompt/input* ceiling so models
-    /// whose `max_output_tokens` exceeds 272K on a 1M window (e.g. 384K output
-    /// on a 1M context window) never collapse `hard_ceiling` to 1.
-    pub fn resolve_with_cost_guards(
+    /// Flat-priced 1M models (`pricing_cliff_tokens == None`, e.g.
+    /// `deepseek-v4.1-flash`, `claude-opus-5.5`) retain their full physical
+    /// context window without being mis-locked to 272K.
+    pub fn resolve_with_pricing_cliff(
         context_window: u64,
         output_tokens: u64,
         is_dispatch_coordinator: bool,
+        pricing_cliff_tokens: Option<u64>,
     ) -> Self {
         let mut budget = Self::resolve(context_window, output_tokens);
-        let cliff = super::ledger_runtime::LONG_CONTEXT_PRICE_CLIFF_TOKENS;
-        if context_window > cliff {
+        if let Some(cliff) = pricing_cliff_tokens.filter(|&c| c > 0 && context_window > c) {
             let cliff_safety = window_safety(cliff);
             budget.window_safety = budget.window_safety.min(cliff_safety);
             budget.hard_ceiling = budget.hard_ceiling.min(cliff_safety.max(1));
@@ -135,6 +134,44 @@ impl AdmissionBudget {
             budget.window_safety = budget.window_safety.min(cap);
         }
         budget
+    }
+
+    /// Resolve dispatch budget for a concrete `(model_id, provider_id)` pair by
+    /// consulting `tofu_core_utils::pricing::first_pricing_increase_boundary`.
+    pub fn resolve_for_model(
+        context_window: u64,
+        output_tokens: u64,
+        is_dispatch_coordinator: bool,
+        model_id: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Self {
+        let cliff = model_id
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .and_then(|m| {
+                tofu_core_utils::pricing::first_pricing_increase_boundary(m, provider_id)
+            });
+        Self::resolve_with_pricing_cliff(
+            context_window,
+            output_tokens,
+            is_dispatch_coordinator,
+            cliff,
+        )
+    }
+
+    /// Resolve dispatch budget with coordinator cap (without falsely locking
+    /// flat-rate >272K models when no model pricing cliff was supplied).
+    pub fn resolve_with_cost_guards(
+        context_window: u64,
+        output_tokens: u64,
+        is_dispatch_coordinator: bool,
+    ) -> Self {
+        Self::resolve_with_pricing_cliff(
+            context_window,
+            output_tokens,
+            is_dispatch_coordinator,
+            None,
+        )
     }
 }
 

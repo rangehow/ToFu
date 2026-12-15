@@ -20,11 +20,7 @@ use crate::engine::types::ToolRun;
 
 pub(super) fn missing_destination() -> ToolRun {
     ToolRun::RefusedBeforeEntry {
-        reason: json!({
-            "error":"no_saved_conversation",
-            "message":"Background command completion requires a Turn in its own saved conversation.",
-            "nextAction":"Run the command without background:true."
-        }).to_string(),
+        reason: "Error (no_saved_conversation): Background command completion requires a Turn in its own saved conversation. Run the command without background:true.".into(),
     }
 }
 
@@ -120,11 +116,7 @@ pub(super) fn poll(
         .collect();
     if !review_loop_ids.is_empty() && review_loop_ids.len() != requested_ids.len() {
         return ToolRun::Finished {
-            output: json!({
-                "error": "mixed_poll_ids",
-                "message": "Do not mix review-loop-* IDs with Worker assignment IDs in one poll call; poll review loops on their own.",
-            })
-            .to_string(),
+            output: "Error (mixed_poll_ids): Do not mix review-loop-* IDs with Worker assignment IDs in one poll call; poll review loops on their own.".into(),
             is_error: true,
         };
     }
@@ -1819,8 +1811,14 @@ mod tests {
         let ToolRun::RefusedBeforeEntry { reason } = missing_destination() else {
             panic!("missing_destination must refuse before entry");
         };
-        let parsed: Value = serde_json::from_str(&reason).unwrap();
-        assert_eq!(parsed["error"], "no_saved_conversation");
+        assert!(
+            reason.contains("no_saved_conversation"),
+            "expected no_saved_conversation semantic refusal, got {reason}"
+        );
+        assert!(
+            !reason.trim_start().starts_with('{'),
+            "missing_destination should emit semantic text, not raw JSON: {reason}"
+        );
 
         let outcome = CommandOutcome {
             exit_code: Some(0),

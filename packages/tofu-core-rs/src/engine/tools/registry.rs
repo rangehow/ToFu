@@ -86,6 +86,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "git_status"
         | "git_diff"
         | "git_log"
+        | "workspace_diff"
         | "project_info"
         // Web read-only
         | "web_search"
@@ -104,6 +105,9 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "browser_get_history"
         | "browser_preview_page"
         | "browser_research_page"
+        | "browser_console"
+        | "browser_network"
+        | "browser_html"
         // Storage read-only
         | "search_memories"
         | "recall_memory"
@@ -147,6 +151,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "skills_read"
         | "paper_search"
         | "paper_read"
+        | "paper_review"
         | "paper_cite"
         | "paper_cite_audit"
         | "paper_citation_audit"

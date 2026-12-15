@@ -184,6 +184,7 @@ pub fn resolve_span_render_mode(
 pub fn effective_span_tokens(meta: &FrameMeta, group_id: TurnGroupId, span: &SpanHeader) -> u32 {
     match resolve_span_render_mode(meta, group_id, span.seq_no) {
         SpanRenderMode::MicroReceipt => MICRO_RECEIPT_TOKEN_COST,
+        SpanRenderMode::Tombstone { .. } if span.lineage_key == LineageKey::TurnContext => 0,
         SpanRenderMode::Tombstone { .. } => TOMBSTONE_TOKEN_COST,
         SpanRenderMode::L1Stub => span.l1_token_cost,
         SpanRenderMode::L0Verbatim => span.raw_token_cost,
@@ -228,6 +229,24 @@ pub struct ReconcileOutcome {
     pub era_rollup_ticket: Option<EraRollupTicket>,
 }
 
+fn tombstone_superseded_turn_contexts(meta: &mut FrameMeta, active_groups: &[TurnGroupSummary]) {
+    let mut newest_turn_context: Option<SeqNo> = None;
+    for group in active_groups.iter().rev() {
+        for span in group.spans.iter().rev() {
+            if span.lineage_key != LineageKey::TurnContext {
+                continue;
+            }
+            if let Some(newer_seq) = newest_turn_context {
+                meta.pinned_tombstones
+                    .entry(span.seq_no)
+                    .or_insert(newer_seq);
+            } else {
+                newest_turn_context = Some(span.seq_no);
+            }
+        }
+    }
+}
+
 fn freeze_tombstones_before(
     meta: &mut FrameMeta,
     active_groups: &[TurnGroupSummary],
@@ -243,8 +262,9 @@ fn freeze_tombstones_before(
                 // Net-savings guard: a short successful receipt keeps its own
                 // (cheaper) bytes instead of a 24-token tombstone. `or_insert`
                 // freezes the target once; a later re-read never rewrites it.
-                if group.group_id < upper_exclusive_group
-                    && span.l1_token_cost > TOMBSTONE_TOKEN_COST
+                if span.lineage_key == LineageKey::TurnContext
+                    || (group.group_id < upper_exclusive_group
+                        && span.l1_token_cost > TOMBSTONE_TOKEN_COST)
                 {
                     meta.pinned_tombstones
                         .entry(span.seq_no)
@@ -443,6 +463,10 @@ pub fn reconcile_watermarks_on_commit(
     if meta.saved_l0_start_group.0 == 0 {
         meta.saved_l0_start_group = all_unprojected_groups[0].group_id;
     }
+
+    // 0. Ephemeral `<system_turn_context>` spans are tombstoned immediately
+    //    when a newer turn context arrives so they never accumulate in L0/L1.
+    tombstone_superseded_turn_contexts(meta, all_unprojected_groups);
 
     // 1. A single oversized latest group degrades its largest spans in place.
     if let Some(last_group) = all_unprojected_groups.last() {

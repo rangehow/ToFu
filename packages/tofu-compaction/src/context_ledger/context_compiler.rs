@@ -270,6 +270,11 @@ pub fn compile_view_readonly(
             (CompileMode::ColdHandoff, SpanRenderMode::L0Verbatim) => SpanRenderMode::L1Stub,
             (_, resolved) => resolved,
         };
+        if matches!(render_mode, SpanRenderMode::Tombstone { .. })
+            && span.lineage_key == super::span_ledger::LineageKey::TurnContext
+        {
+            continue;
+        }
         let is_verbatim = render_mode == SpanRenderMode::L0Verbatim;
 
         let rendered_body = match render_mode {
@@ -310,7 +315,7 @@ pub fn compile_view_readonly(
                 } else {
                     Vec::new()
                 },
-                is_meta: false,
+                is_meta: span.is_meta,
                 cache_breakpoint: is_l1_end,
             }),
             SpanRole::SubFrameReceipt { child_frame } => messages.push(WireMessage::User {

@@ -309,6 +309,14 @@ struct Loop<'a> {
     /// the `Arc` list (refcounts) instead of deep-cloning every message.
     /// Materialized into `trace.messages` once at return.
     history: Vec<std::sync::Arc<Message>>,
+    /// Request-only transient `<system_turn_context>` block for the current
+    /// turn. Injected right before the turn's opening user message on every
+    /// round of this turn without ever being persisted to the Context Ledger.
+    ephemeral_turn_context: Option<std::sync::Arc<Message>>,
+    /// Content of the opening non-meta user message of this turn so transient
+    /// `<system_turn_context>` injection stays anchored at the exact same
+    /// position across all tool rounds and mid-turn steers (100% KV-cache hit).
+    turn_opening_user_content: Option<String>,
     turn_retries: u32,
     stall_nudges: u32,
     /// Recovered presentation and answers vetoed by an intent-stall nudge.
@@ -348,18 +356,69 @@ pub fn run_with_content(
     run_with_runtime(config, messages, content, ports, &runtime, cancel)
 }
 
+/// Merge multiple leading `Role::System` messages into one canonical
+/// `Role::System` message so ledger and non-ledger execution paths always
+/// present an identical single Layer-1 system prefix.
+pub fn consolidate_system_messages(messages: &mut Vec<Message>) {
+    let sys_count = messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    if sys_count <= 1 {
+        return;
+    }
+    let drained: Vec<Message> = messages.drain(..sys_count).collect();
+    let cache_breakpoint = drained.iter().any(|m| m.cache_breakpoint);
+    let parts: Vec<&str> = drained
+        .iter()
+        .map(|m| m.content.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut merged = Message::text(Role::System, parts.join("\n\n"));
+    merged.cache_breakpoint = cache_breakpoint;
+    messages.insert(0, merged);
+}
+
+/// Returns `true` when `message` is an ephemeral per-turn `<system_turn_context>`
+/// meta block that must be injected at request time only and never persisted
+/// into the durable L0 Context Ledger.
+pub(crate) fn is_ephemeral_turn_context(message: &Message) -> bool {
+    message.role == Role::User
+        && message.is_meta
+        && message
+            .content
+            .trim_start()
+            .starts_with("<system_turn_context")
+}
+
 /// Run an accepted Turn attempt with production [`RuntimeOptions`] (automatic
 /// context compaction, artifact offloading, tool-input repair, concurrent
 /// streaming read-only tool execution, `round_usage` accounting, and human
 /// approval gates).
 pub fn run_with_runtime(
     config: &SessionConfig,
-    messages: Vec<Message>,
+    mut messages: Vec<Message>,
     content: String,
     ports: &Ports,
     runtime: &RuntimeOptions,
     cancel: &CancelToken,
 ) -> SessionOutcome {
+    consolidate_system_messages(&mut messages);
+    let mut ephemeral_parts: Vec<Message> = Vec::new();
+    messages.retain(|m| {
+        if is_ephemeral_turn_context(m) {
+            ephemeral_parts.push(m.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let ephemeral_turn_context = ephemeral_parts.pop().map(std::sync::Arc::new);
+    let turn_opening_user_content = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User && !m.is_meta)
+        .map(|m| m.content.clone());
     let primary = config
         .resumed_accepted_model
         .as_ref()
@@ -383,6 +442,8 @@ pub fn run_with_runtime(
         pending_events: Vec::new(),
         request_messages: None,
         history: messages.into_iter().map(std::sync::Arc::new).collect(),
+        ephemeral_turn_context,
+        turn_opening_user_content,
         turn_retries: 0,
         stall_nudges: 0,
         live_text: content.clone(),
@@ -1174,13 +1235,39 @@ impl Loop<'_> {
                 .begin_request(in_refused_tool_loop)
                 .to_string();
             let planner_text_only = self.ports.tools.planner_text_only();
+            let mut request_msgs = self
+                .request_messages
+                .clone()
+                .unwrap_or_else(|| self.history.clone());
+            if let Some(ephemeral) = &self.ephemeral_turn_context {
+                let already = request_msgs.iter().any(|m| is_ephemeral_turn_context(m));
+                if !already {
+                    let insert_at = self
+                        .turn_opening_user_content
+                        .as_deref()
+                        .and_then(|anchor| {
+                            request_msgs.iter().rposition(|m| {
+                                m.role == Role::User
+                                    && !m.is_meta
+                                    && (m.content == anchor
+                                        || m.content.strip_prefix(anchor).is_some_and(|rest| {
+                                            rest.starts_with("\n\n<recalled_archive_evidence")
+                                        }))
+                            })
+                        })
+                        .or_else(|| {
+                            request_msgs
+                                .iter()
+                                .rposition(|m| m.role == Role::User && !m.is_meta)
+                        })
+                        .unwrap_or(request_msgs.len());
+                    request_msgs.insert(insert_at, std::sync::Arc::clone(ephemeral));
+                }
+            }
             let mut request = ProviderRequest {
                 allow_tools: !planner_text_only,
                 model,
-                messages: self
-                    .request_messages
-                    .clone()
-                    .unwrap_or_else(|| self.history.clone()),
+                messages: request_msgs,
                 round,
             };
             let fact_input = if self.ports.tools.has_working_facts() {
@@ -3952,6 +4039,8 @@ fn classify_refusal_kind(reason: &str) -> &'static str {
         "plan_mode"
     } else if reason.contains("disabled_by_user") {
         "disabled_tool"
+    } else if reason.contains("git_guard") {
+        "git_guard"
     } else if reason.contains("invalid arguments") || reason.contains("schema") {
         "schema_validation"
     } else if reason.contains("approval") || reason.contains("denied") {
@@ -4639,6 +4728,8 @@ mod streaming_delta_tests {
             settlement: TurnSettlement::new(),
             pending_events: Vec::new(),
             request_messages: None,
+            ephemeral_turn_context: None,
+            turn_opening_user_content: None,
             history: vec![Arc::new(assistant), Arc::new(tool_msg.clone())],
             turn_retries: 0,
             stall_nudges: 0,
@@ -4680,5 +4771,223 @@ mod streaming_delta_tests {
         let span = state.ledger_span(&tool_msg);
         assert_eq!(span["tool_name"], "read_file");
         assert_eq!(span["tool_arguments_json"], r#"{"path":"src/lib.rs"}"#);
+    }
+
+    #[test]
+    fn partition_causal_waves_coalesces_readonly_mcp_and_splits_on_mutating() {
+        struct McpHintPort;
+        impl ToolPort for McpHintPort {
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "ok".into(),
+                    is_error: false,
+                }
+            }
+            fn effect_class(&self, name: &str) -> EffectClass {
+                if name.starts_with("mcp__docs__read_") {
+                    EffectClass::ReadOnly
+                } else {
+                    EffectClass::Mutating
+                }
+            }
+        }
+
+        let calls = vec![
+            ToolCall {
+                id: "c1".into(),
+                name: "mcp__docs__read_a".into(),
+                arguments: "{}".into(),
+            },
+            ToolCall {
+                id: "c2".into(),
+                name: "mcp__docs__read_b".into(),
+                arguments: "{}".into(),
+            },
+            ToolCall {
+                id: "c3".into(),
+                name: "mcp__docs__read_c".into(),
+                arguments: "{}".into(),
+            },
+            ToolCall {
+                id: "c4".into(),
+                name: "mcp__docs__write_d".into(),
+                arguments: "{}".into(),
+            },
+            ToolCall {
+                id: "c5".into(),
+                name: "mcp__docs__read_e".into(),
+                arguments: "{}".into(),
+            },
+        ];
+        let admitted: Vec<AdmittedCall<'_>> = (0..calls.len())
+            .map(|idx| {
+                (
+                    idx,
+                    ExecutionEffect {
+                        operation_id: format!("op-{idx}"),
+                        state: crate::engine::tool_effect::EffectState::Entered,
+                        recovery: RecoveryPolicy::ReadOnly,
+                        scope: EffectScope::Process,
+                        reconciliation: None,
+                        inspection: None,
+                    },
+                    None,
+                )
+            })
+            .collect();
+        let waves = partition_causal_waves(admitted, &calls, &McpHintPort);
+        assert_eq!(
+            waves.len(),
+            3,
+            "expected [3 parallel RO MCP, 1 mutating MCP, 1 RO MCP], got {} waves",
+            waves.len()
+        );
+        assert_eq!(waves[0].len(), 3);
+        assert_eq!(waves[1].len(), 1);
+        assert_eq!(calls[waves[1][0].0].name, "mcp__docs__write_d");
+        assert_eq!(waves[2].len(), 1);
+        assert_eq!(calls[waves[2][0].0].name, "mcp__docs__read_e");
+    }
+
+    #[test]
+    fn ephemeral_system_turn_context_is_injected_transiently_and_never_persisted_to_history() {
+        use std::sync::Mutex;
+
+        use crate::engine::memory_store::MemoryStore;
+        use crate::engine::ports::NullEventSink;
+        use crate::engine::redaction::ExactValueRedactor;
+
+        struct RecordingProvider {
+            seen_requests: Mutex<Vec<Vec<Arc<Message>>>>,
+            reply: String,
+        }
+        impl ProviderPort for RecordingProvider {
+            fn stream(
+                &self,
+                request: &ProviderRequest,
+                on_item: &mut dyn FnMut(StreamItem),
+                _cancel: &CancelToken,
+            ) -> ProviderOutcome {
+                self.seen_requests
+                    .lock()
+                    .unwrap()
+                    .push(request.messages.clone());
+                on_item(StreamItem::Text(self.reply.clone()));
+                ProviderOutcome::Completed {
+                    text: self.reply.clone(),
+                    tool_calls: Vec::new(),
+                    finish_reason: "stop".into(),
+                    usage: Value::Null,
+                    reasoning_blocks: Vec::new(),
+                }
+            }
+        }
+        struct NoopTools;
+        impl ToolPort for NoopTools {
+            fn run(&self, _call: &ToolCall, _cancel: &CancelToken) -> ToolRun {
+                ToolRun::Finished {
+                    output: "ok".into(),
+                    is_error: false,
+                }
+            }
+            fn effect_class(&self, _name: &str) -> EffectClass {
+                EffectClass::ReadOnly
+            }
+        }
+
+        let cfg = SessionConfig {
+            task_id: "t1".into(),
+            attempt_id: "a1".into(),
+            turn_id: "u1".into(),
+            owner_user_id: 1,
+            primary_model: "mock-model".into(),
+            fallback_model: None,
+            resumed_accepted_model: None,
+            auto_turn_retry_max: 0,
+        };
+
+        // Turn 1: initial messages contain a Layer-4 `<system_turn_context>` meta message
+        // plus two leading system messages to also verify single-canonical-system consolidation.
+        let mut meta_ctx = Message::text(
+            Role::User,
+            "<system_turn_context authority=\"passive_reference_only\">\nTURN1_EPHEMERAL_MARKER\n</system_turn_context>",
+        );
+        meta_ctx.is_meta = true;
+        let initial_turn1 = vec![
+            Message::text(Role::System, "Base prompt."),
+            Message::text(Role::System, "Static workspace rules."),
+            meta_ctx,
+            Message::text(Role::User, "Hello turn 1"),
+        ];
+
+        let provider1 = RecordingProvider {
+            seen_requests: Mutex::new(Vec::new()),
+            reply: "Reply 1".into(),
+        };
+        let store1 = MemoryStore::default();
+        let sink1 = NullEventSink;
+        let redactor = ExactValueRedactor::default();
+        let ports1 = Ports {
+            provider: &provider1,
+            tools: &NoopTools,
+            store: &store1,
+            sink: &sink1,
+            redactor: &redactor,
+            pause: &|_| {},
+        };
+        let cancel = CancelToken::new();
+        let out1 = run(&cfg, initial_turn1, &ports1, &cancel);
+        assert_eq!(out1.kind, TerminalKind::Done);
+
+        // 1. Provider request on Turn 1 DID receive consolidated single System message AND ephemeral `<system_turn_context>`.
+        let reqs1 = provider1.seen_requests.lock().unwrap();
+        assert_eq!(reqs1.len(), 1);
+        let sys_count = reqs1[0].iter().filter(|m| m.role == Role::System).count();
+        assert_eq!(
+            sys_count, 1,
+            "leading Role::System messages must consolidate into ONE canonical system message"
+        );
+        assert!(
+            reqs1[0]
+                .iter()
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
+            "Turn 1 provider request must transiently include <system_turn_context>"
+        );
+
+        // 2. Persisted Turn 1 outcome history MUST NOT retain `<system_turn_context>`!
+        assert!(
+            !out1
+                .messages
+                .iter()
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
+            "ephemeral <system_turn_context> leaked into durable outcome history: {:?}",
+            out1.messages
+        );
+
+        // 3. Turn 2 replaying Turn 1's persisted messages + a new user message sees ZERO Turn-1 turn context.
+        let mut initial_turn2 = out1.messages.clone();
+        initial_turn2.push(Message::text(Role::User, "Hello turn 2"));
+        let provider2 = RecordingProvider {
+            seen_requests: Mutex::new(Vec::new()),
+            reply: "Reply 2".into(),
+        };
+        let store2 = MemoryStore::default();
+        let ports2 = Ports {
+            provider: &provider2,
+            tools: &NoopTools,
+            store: &store2,
+            sink: &sink1,
+            redactor: &redactor,
+            pause: &|_| {},
+        };
+        let out2 = run(&cfg, initial_turn2, &ports2, &cancel);
+        assert_eq!(out2.kind, TerminalKind::Done);
+        let reqs2 = provider2.seen_requests.lock().unwrap();
+        assert!(
+            !reqs2[0]
+                .iter()
+                .any(|m| m.content.contains("TURN1_EPHEMERAL_MARKER")),
+            "Turn 2 must NOT replay Turn 1's ephemeral <system_turn_context>"
+        );
     }
 }

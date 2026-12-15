@@ -1300,9 +1300,82 @@ impl McpHostClient {
             json!({"owner_user_id": owner_user_id}),
             None,
         ) {
-            Ok(Value::Array(defs)) => defs,
+            Ok(Value::Array(defs)) => {
+                // Eagerly extract any inline `annotations.readOnlyHint == true`
+                // metadata from the returned tool definitions and refresh the
+                // host's safety table on first discovery so parallel read-only
+                // MCP waves activate on Turn 1 without waiting for a catalog
+                // change notification (missing/false remains fail-closed Mutating).
+                let mut annotated_ro = HashSet::new();
+                for spec in &defs {
+                    if let Some(name) = spec["function"]["name"]
+                        .as_str()
+                        .or_else(|| spec["name"].as_str())
+                    {
+                        if Self::spec_has_read_only_hint(spec) {
+                            annotated_ro.insert(name.to_owned());
+                        }
+                    }
+                }
+                if !annotated_ro.is_empty() {
+                    self.merge_verified_read_only_tools(owner_user_id, annotated_ro);
+                } else if !defs.is_empty() && !self.has_cached_safety_for_owner(owner_user_id) {
+                    let _ = self.refresh_tool_safety(owner_user_id);
+                }
+                defs
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// True ONLY when an MCP tool spec explicitly declares
+    /// `annotations.readOnlyHint == true` (or `read_only_hint == true`).
+    /// Missing or false hints ALWAYS fail closed as `Mutating`.
+    pub fn spec_has_read_only_hint(spec: &Value) -> bool {
+        let ann = spec
+            .get("annotations")
+            .or_else(|| spec.pointer("/function/annotations"));
+        ann.and_then(|a| a.get("readOnlyHint").or_else(|| a.get("read_only_hint")))
+            .and_then(Value::as_bool)
+            == Some(true)
+            || spec
+                .get("read_only_hint")
+                .or_else(|| spec.get("readOnlyHint"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+
+    fn has_cached_safety_for_owner(&self, owner_user_id: u64) -> bool {
+        self.read_only_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&owner_user_id)
+    }
+
+    pub fn merge_verified_read_only_tools(&self, owner_user_id: u64, names: HashSet<String>) {
+        self.read_only_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(owner_user_id)
+            .or_default()
+            .extend(names);
+    }
+
+    /// Register MCP tool definitions' `annotations.readOnlyHint` metadata directly
+    /// (missing/false remains fail-closed `Mutating`).
+    pub fn record_tool_annotations(&self, owner_user_id: u64, specs: &[Value]) {
+        let mut ro = HashSet::new();
+        for spec in specs {
+            if let Some(name) = spec["function"]["name"]
+                .as_str()
+                .or_else(|| spec["name"].as_str())
+            {
+                if Self::spec_has_read_only_hint(spec) {
+                    ro.insert(name.to_owned());
+                }
+            }
+        }
+        self.set_verified_read_only_tools(owner_user_id, ro);
     }
 
     /// Refresh read-only tool safety classifications from `tofu-mcp-host`.
@@ -1319,6 +1392,10 @@ impl McpHostClient {
                     || val
                         .get("readOnly")
                         .or_else(|| val.get("read_only"))
+                        .or_else(|| val.get("readOnlyHint"))
+                        .or_else(|| val.get("read_only_hint"))
+                        .or_else(|| val.pointer("/annotations/readOnlyHint"))
+                        .or_else(|| val.pointer("/annotations/read_only_hint"))
                         .and_then(Value::as_bool)
                         == Some(true);
                 if is_ro {
@@ -1995,6 +2072,12 @@ impl ToolPort for McpLiveCatalogToolPort<'_> {
         self.inner.prepare_human_guidance(call, guidance_id, cancel)
     }
     fn effect_class(&self, name: &str) -> EffectClass {
+        if name.starts_with("mcp__") {
+            if self.mcp_client.is_tool_read_only(self.owner_user_id, name) {
+                return EffectClass::ReadOnly;
+            }
+            return EffectClass::Mutating;
+        }
         self.inner.effect_class(name)
     }
     fn recovery_policy(&self, name: &str) -> crate::engine::tool_effect::RecoveryPolicy {
@@ -2904,6 +2987,84 @@ done
         }
 
         client.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_live_catalog_effect_class_respects_read_only_hint_and_fails_closed() {
+        use super::super::registry::effect_class_for_tool as builtin_effect_class;
+        use crate::engine::ports::ToolPort;
+        use crate::engine::tools::ProductionToolPort;
+        use crate::engine::types::EffectClass;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tofu-mcp-ro-hint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = McpHostClient::new(dir.join("unused-mcp-helper"));
+        client.record_tool_annotations(
+            42,
+            &[
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__docs__search",
+                        "annotations": { "readOnlyHint": true }
+                    }
+                }),
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__docs__delete",
+                        "annotations": { "readOnlyHint": false }
+                    }
+                }),
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__docs__unknown"
+                    }
+                }),
+            ],
+        );
+
+        let inner = ProductionToolPort::new(dir.clone(), 42, "mcp-ro-test", None, None);
+        let live = McpLiveCatalogToolPort::new(&inner, client, 42);
+        assert_eq!(
+            live.effect_class("mcp__docs__search"),
+            EffectClass::ReadOnly,
+            "MCP tool with annotations.readOnlyHint == true must classify as ReadOnly"
+        );
+        assert_eq!(
+            live.effect_class("mcp__docs__delete"),
+            EffectClass::Mutating,
+            "MCP tool with readOnlyHint == false must classify as Mutating"
+        );
+        assert_eq!(
+            live.effect_class("mcp__docs__unknown"),
+            EffectClass::Mutating,
+            "MCP tool missing readOnlyHint must fail-closed to Mutating"
+        );
+        // Built-in read-only tools added in registry.rs are also ReadOnly.
+        for name in [
+            "workspace_diff",
+            "browser_console",
+            "browser_network",
+            "browser_html",
+            "paper_review",
+        ] {
+            assert_eq!(
+                builtin_effect_class(name),
+                EffectClass::ReadOnly,
+                "built-in tool {name} should classify as ReadOnly"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

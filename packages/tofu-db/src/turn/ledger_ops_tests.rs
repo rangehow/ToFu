@@ -22,6 +22,7 @@ fn user(text: &str) -> IncomingSpan {
     IncomingSpan {
         role: SpanRole::User,
         content_text: text.to_owned(),
+        is_meta: false,
         images: Vec::new(),
         videos: Vec::new(),
         reasoning_blocks: Vec::new(),
@@ -35,6 +36,7 @@ fn assistant(text: &str) -> IncomingSpan {
     IncomingSpan {
         role: SpanRole::Assistant,
         content_text: text.to_owned(),
+        is_meta: false,
         images: Vec::new(),
         videos: Vec::new(),
         reasoning_blocks: Vec::new(),
@@ -52,6 +54,7 @@ fn tool_result(tool_name: &str, arguments: &str, content: &str, is_error: bool) 
             is_error,
         },
         content_text: content.to_owned(),
+        is_meta: false,
         images: Vec::new(),
         videos: Vec::new(),
         reasoning_blocks: Vec::new(),

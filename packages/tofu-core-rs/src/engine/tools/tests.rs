@@ -283,7 +283,9 @@ fn read_files_accepts_local_and_registered_ranges_in_one_call() {
     assert_eq!(
         output,
         ToolRun::Finished {
-            output: format!("=== local.txt ===\nlocal\n=== {uri} ===\n   2\tsecond\n"),
+            output: format!(
+                "=== local.txt ===\n   1\tlocal\n[Showing lines 1-1 of 1]\n=== {uri} ===\n   2\tsecond\n[Showing lines 2-2 of 3]"
+            ),
             is_error: false,
         },
     );
@@ -619,8 +621,10 @@ fn run_command_routes_a_registered_directory_through_home() {
     for call in [call, named] {
         assert!(
             matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }
-            if output.starts_with("$ pwd\nNode: paired\n")
-                && output.contains("/srv/project/subdir") && output.ends_with("[exit code: 0]"))
+            if output.starts_with("Node: paired\n")
+                && output.contains("/srv/project/subdir")
+                && !output.starts_with("$ pwd")
+                && !output.contains("[exit code: 0]"))
         );
     }
     peer.join().unwrap();

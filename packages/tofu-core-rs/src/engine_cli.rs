@@ -280,6 +280,8 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
                 }
             }
         }
+        Some("run") => crate::engine::headless_cli::run_headless_cli(&args[1..]),
+        Some("chat") => crate::engine::headless_cli::run_chat_cli(&args[1..]),
         Some("serve") => {
             let config = match parse_serve_args(&args[1..]) {
                 Ok(parsed) => parsed,
@@ -298,7 +300,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve [--storage-config FILE] [--data-root ROOT] [--control-file FILE] [--state-file FILE] [--service-id ID] [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD] [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL] [--mcp-host-bin PATH] [--search-cli-bin PATH] [--search-endpoint URL] [--worker-id ID]"
+                "usage: tofu-engine run [OPTIONS] [PROMPT] | tofu-engine chat [OPTIONS] | tofu-engine parity | tofu-engine process-recovery --storage-config FILE --data-root ROOT | tofu-engine serve [--storage-config FILE] [--data-root ROOT] [--control-file FILE] [--state-file FILE] [--service-id ID] [--manager-pid PID] [--manager-start TICKS] [--manager-fd FD] [--lease-fd FD] [--provider-base-url URL] [--proxy-url URL] [--mcp-host-bin PATH] [--search-cli-bin PATH] [--search-endpoint URL] [--worker-id ID]"
             );
             ExitCode::from(2)
         }

@@ -513,6 +513,115 @@ async fn read_turns(store: &Arc<dyn ApiStoragePort>, owner_id: i64, conv_id: &st
         .0
 }
 
+async fn read_conv_docs_batch(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    conv_ids: &[String],
+    include_messages: bool,
+) -> Vec<Option<Value>> {
+    if conv_ids.is_empty() {
+        return Vec::new();
+    }
+    let payloads: Vec<Map<String, Value>> = conv_ids
+        .iter()
+        .map(|conv_id| {
+            let mut payload = Map::new();
+            payload.insert("conv_id".into(), json!(conv_id));
+            payload.insert("user_id".into(), json!(owner_id));
+            payload.insert("derive_messages".into(), json!(include_messages));
+            payload
+        })
+        .collect();
+    crate::routes::storage_port::port_query_many_results_async(store, "conversation.get", payloads)
+        .await
+        .into_iter()
+        .map(|res| res.ok().filter(|val| !val.is_null()))
+        .collect()
+}
+
+/// Pipelined batch `turn.sync.snapshot` read for a set of conversations, falling
+/// back individually to `read_tail_turns` only for entries that hit a resource
+/// bound refusal, error, or empty non-zero response.
+async fn read_tail_turns_batch(
+    store: &Arc<dyn ApiStoragePort>,
+    owner_id: i64,
+    conv_ids: &[String],
+    tail_turns: usize,
+) -> Vec<(Vec<Value>, Option<usize>)> {
+    if conv_ids.is_empty() {
+        return Vec::new();
+    }
+    let cur_limit = tail_turns.clamp(1, 256);
+    let payloads: Vec<Map<String, Value>> = conv_ids
+        .iter()
+        .map(|conv_id| {
+            let mut payload = Map::new();
+            payload.insert("conversation_id".into(), json!(conv_id));
+            payload.insert("user_id".into(), json!(owner_id));
+            payload.insert("turn_limit".into(), json!(cur_limit));
+            payload
+        })
+        .collect();
+    let raw_results = crate::routes::storage_port::port_query_many_results_async(
+        store,
+        "turn.sync.snapshot",
+        payloads,
+    )
+    .await;
+
+    let mut out: Vec<Option<(Vec<Value>, Option<usize>)>> = Vec::with_capacity(conv_ids.len());
+    let mut fallback_indices: Vec<usize> = Vec::new();
+    for (idx, res) in raw_results.into_iter().enumerate() {
+        match res {
+            Ok(Value::Object(obj)) => {
+                let turns = obj
+                    .get("turns")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let total = obj
+                    .get("turnWindow")
+                    .and_then(|w| w.get("totalTurns"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                if !turns.is_empty() || total == Some(0) {
+                    out.push(Some((turns, total)));
+                } else {
+                    out.push(None);
+                    fallback_indices.push(idx);
+                }
+            }
+            Ok(Value::Null) => {
+                out.push(Some((Vec::new(), Some(0))));
+            }
+            _ => {
+                out.push(None);
+                fallback_indices.push(idx);
+            }
+        }
+    }
+
+    if !fallback_indices.is_empty() {
+        let fb_futs = fallback_indices.iter().map(|&idx| {
+            let store = Arc::clone(store);
+            let cid = conv_ids[idx].clone();
+            async move {
+                (
+                    idx,
+                    read_tail_turns(&store, owner_id, &cid, tail_turns).await,
+                )
+            }
+        });
+        for (idx, resolved) in futures_util::future::join_all(fb_futs).await {
+            out[idx] = Some(resolved);
+        }
+    }
+
+    out.into_iter()
+        .map(|slot| slot.unwrap_or_else(|| (Vec::new(), None)))
+        .collect()
+}
+
 async fn read_conv_doc(
     store: &Arc<dyn ApiStoragePort>,
     owner_id: i64,
@@ -803,6 +912,39 @@ async fn build_single_snapshot_item(
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?;
+    let (turns, total_turns_opt) = read_tail_turns(store, owner_id, conv_id, tail_turns).await;
+    build_single_snapshot_item_with_turns(
+        owner_id,
+        caller_conv_id,
+        meta_row,
+        active_jobs,
+        active_bg,
+        decision_questions,
+        has_undrained_queue,
+        now_ms,
+        turns,
+        total_turns_opt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_snapshot_item_with_turns(
+    owner_id: i64,
+    caller_conv_id: Option<&str>,
+    meta_row: &Value,
+    active_jobs: &[Value],
+    active_bg: &[Value],
+    decision_questions: &[PendingQuestion],
+    has_undrained_queue: bool,
+    now_ms: u64,
+    turns: Vec<Value>,
+    total_turns_opt: Option<usize>,
+) -> Option<(Value, Vec<Value>, Option<usize>)> {
+    let meta = meta_row.get("metadata").unwrap_or(meta_row);
+    let conv_id = meta
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
     let title = meta
         .get("title")
         .and_then(Value::as_str)
@@ -836,7 +978,7 @@ async fn build_single_snapshot_item(
         .or_else(|| meta.get("updatedAt"))
         .and_then(Value::as_u64);
 
-    let (turns, total_turns_opt) = read_tail_turns(store, owner_id, conv_id, tail_turns).await;
+    let _ = owner_id;
     let latest_reply_turn = turns
         .iter()
         .rev()
@@ -1051,19 +1193,24 @@ async fn build_snapshot_data(
         .map(normalize_project_path)
         .filter(|s| !s.is_empty());
 
-    let all_jobs = list_active_jobs(store, owner_id, None).await;
+    // Run all 4 independent supervision pre-fetches concurrently.
+    let (all_jobs, decision_qs_map, queued_convs, bg_by_conv) = tokio::join!(
+        list_active_jobs(store, owner_id, None),
+        collect_decision_questions(store, owner_id),
+        list_queued_conversations(store, owner_id),
+        async {
+            match routes {
+                Some(r) => collect_bg_commands(r, owner_id).await,
+                None => HashMap::new(),
+            }
+        }
+    );
     let mut jobs_by_conv: HashMap<String, Vec<Value>> = HashMap::new();
     for job in all_jobs {
         if let Some(cid) = job_conv_id(&job) {
             jobs_by_conv.entry(cid.to_owned()).or_default().push(job);
         }
     }
-    let decision_qs_map = collect_decision_questions(store, owner_id).await;
-    let queued_convs = list_queued_conversations(store, owner_id).await;
-    let bg_by_conv = match routes {
-        Some(r) => collect_bg_commands(r, owner_id).await,
-        None => HashMap::new(),
-    };
 
     let row_matches_filters = |row: &Value| -> Option<String> {
         let meta = row.get("metadata").unwrap_or(row);
@@ -1103,8 +1250,8 @@ async fn build_snapshot_data(
     let mut sig_pairs = Vec::new();
     let mut evaluated_ids: HashSet<String> = HashSet::new();
 
-    // Helper closure to evaluate a batch of metadata rows concurrently using
-    // bounded 2-turn tail reads instead of sequential full-history `turn.list`.
+    // Helper closure to evaluate a batch of metadata rows via ONE pipelined
+    // `query_many("turn.sync.snapshot", ...)` batch instead of per-conversation RPCs.
     let evaluate_batch = |batch: Vec<Value>| {
         let store = Arc::clone(store);
         let jobs_by_conv = &jobs_by_conv;
@@ -1112,40 +1259,45 @@ async fn build_snapshot_data(
         let decision_qs_map = &decision_qs_map;
         let queued_convs = &queued_convs;
         async move {
-            let futs = batch.into_iter().map(|row| {
-                let store = Arc::clone(&store);
-                let cid = row
-                    .get("metadata")
-                    .unwrap_or(&row)
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let jobs = jobs_by_conv.get(&cid).cloned().unwrap_or_default();
-                let bg = bg_by_conv.get(&cid).cloned().unwrap_or_default();
-                let dec_qs: Vec<PendingQuestion> = decision_qs_map
-                    .get(&cid)
-                    .map(|list| list.iter().map(|(q, _, _, _)| q.clone()).collect())
-                    .unwrap_or_default();
-                let queued = queued_convs.contains(&cid);
-                async move {
-                    let built = build_single_snapshot_item(
-                        &store,
+            let batch_ids: Vec<String> = batch
+                .iter()
+                .map(|row| {
+                    row.get("metadata")
+                        .unwrap_or(row)
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect();
+            let batch_tails = read_tail_turns_batch(&store, owner_id, &batch_ids, 2).await;
+            batch
+                .into_iter()
+                .zip(batch_ids)
+                .zip(batch_tails)
+                .map(|((row, cid), (turns, total_turns_opt))| {
+                    let jobs = jobs_by_conv.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+                    let bg = bg_by_conv.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
+                    let dec_qs: Vec<PendingQuestion> = decision_qs_map
+                        .get(&cid)
+                        .map(|list| list.iter().map(|(q, _, _, _)| q.clone()).collect())
+                        .unwrap_or_default();
+                    let queued = queued_convs.contains(&cid);
+                    let built = build_single_snapshot_item_with_turns(
                         owner_id,
                         caller_conv_id,
                         &row,
-                        &jobs,
-                        &bg,
+                        jobs,
+                        bg,
                         &dec_qs,
                         queued,
                         now_ms,
-                        2,
-                    )
-                    .await;
+                        turns,
+                        total_turns_opt,
+                    );
                     (cid, built.map(|(item, _, _)| item))
-                }
-            });
-            futures_util::future::join_all(futs).await
+                })
+                .collect::<Vec<_>>()
         }
     };
 
@@ -1184,16 +1336,7 @@ async fn build_snapshot_data(
                 unique_ids.push(trimmed.to_owned());
             }
         }
-        let doc_futs = unique_ids.into_iter().map(|cid| {
-            let store = Arc::clone(store);
-            async move {
-                read_conv_doc(&store, owner_id, &cid, false)
-                    .await
-                    .ok()
-                    .flatten()
-            }
-        });
-        let batch: Vec<Value> = futures_util::future::join_all(doc_futs)
+        let batch: Vec<Value> = read_conv_docs_batch(store, owner_id, &unique_ids, false)
             .await
             .into_iter()
             .flatten()
@@ -1201,9 +1344,10 @@ async fn build_snapshot_data(
         let results = evaluate_batch(batch).await;
         accept_results(results, &mut items, &mut counts, &mut sig_pairs);
     } else {
-        // Fast path for `active_only` / non-idle queries: evaluate known active
-        // candidates (active jobs, active background commands, queued turns,
-        // blocking pending questions) concurrently before paging the catalog.
+        // Fast path for `active_only` / non-idle queries: evaluate the exact
+        // active candidate set (active jobs, active background commands, queued
+        // turns, blocking pending questions) in two pipelined `query_many`
+        // batches (`conversation.get` + `turn.sync.snapshot`).
         let needs_active_priority =
             active_only || (!states.is_empty() && !states.contains(&RunState::Idle));
         if needs_active_priority {
@@ -1233,16 +1377,7 @@ async fn build_snapshot_data(
                 }
             }
             if !priority_ids.is_empty() {
-                let doc_futs = priority_ids.into_iter().map(|cid| {
-                    let store = Arc::clone(store);
-                    async move {
-                        read_conv_doc(&store, owner_id, &cid, false)
-                            .await
-                            .ok()
-                            .flatten()
-                    }
-                });
-                let batch: Vec<Value> = futures_util::future::join_all(doc_futs)
+                let batch: Vec<Value> = read_conv_docs_batch(store, owner_id, &priority_ids, false)
                     .await
                     .into_iter()
                     .flatten()
@@ -1255,9 +1390,19 @@ async fn build_snapshot_data(
             }
         }
 
+        // Exact-active direct return: when `active_only=true` (and the caller
+        // did not explicitly ask for terminal historical states like `failed` or
+        // `stalled`), return the exact active candidate set directly instead of
+        // falling back to a full historical catalog scan of every idle thread.
+        let needs_historical_catalog_scan = if active_only {
+            states.contains(&RunState::Failed) || states.contains(&RunState::Stalled)
+        } else {
+            true
+        };
+
         let page_limit = limit.min(MAX_CATALOG_PAGE);
         let mut cursor: Option<(u64, String)> = None;
-        while items.len() < limit {
+        while needs_historical_catalog_scan && items.len() < limit {
             let mut payload = Map::new();
             payload.insert("user_id".into(), json!(owner_id));
             payload.insert("catalog_page".into(), json!(true));
@@ -1435,19 +1580,18 @@ pub(super) async fn handle_conversation_tail(
     let include_tool_details = query_param_bool(query, "include_tool_details", false);
     let caller_conv_id = header_str(headers, HEADER_CALLER_CONV_ID);
 
-    let active_jobs = list_active_jobs(&store, owner_id, Some(conv_id)).await;
-    let dec_qs: Vec<PendingQuestion> = collect_decision_questions(&store, owner_id)
-        .await
+    let (active_jobs, mut dec_map, queued_set, mut bg_map) = tokio::join!(
+        list_active_jobs(&store, owner_id, Some(conv_id)),
+        collect_decision_questions(&store, owner_id),
+        list_queued_conversations(&store, owner_id),
+        collect_bg_commands(routes, owner_id),
+    );
+    let dec_qs: Vec<PendingQuestion> = dec_map
         .remove(conv_id)
         .map(|list| list.into_iter().map(|(q, _, _, _)| q).collect())
         .unwrap_or_default();
-    let queued = list_queued_conversations(&store, owner_id)
-        .await
-        .contains(conv_id);
-    let active_bg = collect_bg_commands(routes, owner_id)
-        .await
-        .remove(conv_id)
-        .unwrap_or_default();
+    let queued = queued_set.contains(conv_id);
+    let active_bg = bg_map.remove(conv_id).unwrap_or_default();
 
     let (snap, turns, total_turns_opt) = build_single_snapshot_item(
         &store,

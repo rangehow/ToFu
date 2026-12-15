@@ -198,6 +198,7 @@ pub(super) fn unmarked_epoch(
         suspects_next: None,
         temp_candidate_next: None,
         segment_dead_next: BTreeMap::new(),
+        segment_dead_bits_next: BTreeMap::new(),
         unlinked_loose: Vec::new(),
         confirmed_temp: None,
         rewrite_victims: Vec::new(),

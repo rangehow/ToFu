@@ -3,6 +3,139 @@
 use super::*;
 
 const OWNER_MEMORY_NAMESPACE: &str = "owner_memory_v1";
+const RECORD_LIST_PROTOCOL_MAX_PAGE: usize = 1000;
+const MEMORY_TEMPORAL_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const MEMORY_TEMPORAL_BOOST_WEIGHT: f64 = 0.25;
+const MEMORY_GRADUATION_RECURRENCE_THRESHOLD: u64 = 3;
+
+#[inline]
+fn owner_memory_storage_prefix(owner_id: i64) -> String {
+    format!("{owner_id}:")
+}
+
+#[inline]
+fn owner_memory_storage_key(owner_id: i64, memory_id: &str) -> String {
+    format!("{owner_id}:{memory_id}")
+}
+
+#[derive(Clone, Debug)]
+struct FrontEmbeddingConfig {
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+}
+
+fn load_front_embedding_config(data_dir: &Path) -> Option<FrontEmbeddingConfig> {
+    let candidates = [
+        data_dir.join("config").join("server_config.json"),
+        data_dir.join("server_config.json"),
+    ];
+    for path in &candidates {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let nested = val.get("embeddings").or_else(|| val.get("embedding"));
+        let model = val
+            .get("embedding_model")
+            .or_else(|| val.get("embeddingModel"))
+            .or_else(|| nested.and_then(|n| n.get("model")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let base_url = val
+            .get("embedding_base_url")
+            .or_else(|| val.get("embeddingBaseUrl"))
+            .or_else(|| nested.and_then(|n| n.get("base_url").or_else(|| n.get("baseUrl"))))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let api_key = val
+            .get("embedding_api_key")
+            .or_else(|| val.get("embeddingApiKey"))
+            .or_else(|| nested.and_then(|n| n.get("api_key").or_else(|| n.get("apiKey"))))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let (Some(model), Some(base_url)) = (model, base_url) {
+            return Some(FrontEmbeddingConfig {
+                base_url: base_url.trim_end_matches('/').to_owned(),
+                model: model.to_owned(),
+                api_key,
+            });
+        }
+    }
+    None
+}
+
+/// Fetches an optional dense embedding via the shared async `http_client::request_bytes`
+/// (`docs/NETWORK.md`). Fails open to `None` immediately when unconfigured or unreachable.
+pub(crate) async fn fetch_front_embedding_if_configured(
+    data_dir: &Path,
+    text: &str,
+) -> Option<Vec<f32>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cfg = load_front_embedding_config(data_dir)?;
+    let full_url = if cfg.base_url.ends_with("/embeddings") {
+        cfg.base_url.clone()
+    } else {
+        format!("{}/embeddings", cfg.base_url.trim_end_matches('/'))
+    };
+    let clipped: String = trimmed.chars().take(8_000).collect();
+    let payload = json!({
+        "model": cfg.model,
+        "input": clipped,
+    })
+    .to_string()
+    .into_bytes();
+    let mut headers = vec![
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+        ("Accept".to_owned(), "application/json".to_owned()),
+    ];
+    if let Some(ref key) = cfg.api_key {
+        headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
+    }
+    let resp = crate::routes::http_client::request_bytes(
+        "POST",
+        &full_url,
+        &headers,
+        Some(payload),
+        3,
+        false,
+        4 * 1024 * 1024,
+    )
+    .await
+    .ok()?;
+    if !(200..300).contains(&resp.status) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&resp.body).ok()?;
+    let arr = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|first| first.get("embedding"))
+        .or_else(|| parsed.get("embedding"))
+        .and_then(Value::as_array)?;
+    if arr.is_empty() || arr.len() > 8192 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let v = item.as_f64()? as f32;
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
 
 fn normalize_storage_memory_for_api(
     owner_id: i64,
@@ -19,10 +152,20 @@ fn normalize_storage_memory_for_api(
     if scope_filter != "all" && rec_scope != scope_filter {
         return None;
     }
+    let raw_key = row.get("key").and_then(Value::as_str).unwrap_or("");
+    let prefix = owner_memory_storage_prefix(owner_id);
+    let stripped_key = raw_key
+        .strip_prefix(&prefix)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_key);
     let id = val
         .get("id")
         .and_then(Value::as_str)
-        .or_else(|| row.get("key").and_then(Value::as_str))
+        .or(if stripped_key.is_empty() {
+            None
+        } else {
+            Some(stripped_key)
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let mut obj = Map::new();
@@ -78,6 +221,8 @@ fn normalize_storage_memory_for_api(
     for extra in [
         "recurrence_count",
         "graduation_proposal",
+        "promoted_to",
+        "promoted_at_ms",
         "valid_from_ms",
         "invalidated_at_ms",
         "superseded_by",
@@ -101,25 +246,65 @@ async fn fetch_storage_owner_memories(
     scope_filter: &str,
     summary: bool,
 ) -> Vec<Value> {
-    let mut payload = Map::new();
-    payload.insert(
-        "namespace".to_owned(),
-        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
-    );
-    payload.insert("include_value".to_owned(), Value::Bool(true));
-    payload.insert("limit".to_owned(), json!(1000));
-    let Ok(raw) = routes.query("record.list", payload).await else {
-        return Vec::new();
-    };
-    let rows = raw
-        .as_array()
-        .or_else(|| raw.get("items").and_then(Value::as_array))
-        .or_else(|| raw.get("records").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
-    rows.iter()
-        .filter_map(|row| normalize_storage_memory_for_api(owner_id, row, scope_filter, summary))
-        .collect()
+    let prefix = owner_memory_storage_prefix(owner_id);
+    let mut after_key: Option<String> = None;
+    let mut results = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    // Paginate strictly under the owner prefix (`"{owner_id}:"`) so shared SQL tables
+    // never perform an unprefixed cross-owner full table scan.
+    loop {
+        let mut payload = Map::new();
+        payload.insert(
+            "namespace".to_owned(),
+            Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+        );
+        payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
+        payload.insert("include_value".to_owned(), Value::Bool(true));
+        payload.insert("limit".to_owned(), json!(RECORD_LIST_PROTOCOL_MAX_PAGE));
+        if let Some(ref cursor) = after_key {
+            payload.insert("after_key".to_owned(), Value::String(cursor.clone()));
+        }
+        let Ok(raw) = routes.query("record.list", payload).await else {
+            break;
+        };
+        let rows = raw
+            .as_array()
+            .or_else(|| raw.get("items").and_then(Value::as_array))
+            .or_else(|| raw.get("records").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        let page_len = rows.len();
+        let mut last_key: Option<String> = None;
+        for row in &rows {
+            if let Some(k) = row.get("key").and_then(Value::as_str) {
+                last_key = Some(k.to_owned());
+            }
+            if let Some(mem) =
+                normalize_storage_memory_for_api(owner_id, row, scope_filter, summary)
+            {
+                let id = mem
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if id.is_empty() || seen_ids.insert(id) {
+                    results.push(mem);
+                }
+            }
+        }
+        if page_len < RECORD_LIST_PROTOCOL_MAX_PAGE {
+            break;
+        }
+        let Some(next) = last_key else {
+            break;
+        };
+        if after_key.as_deref() == Some(next.as_str()) {
+            break;
+        }
+        after_key = Some(next);
+    }
+    results
 }
 
 async fn fetch_storage_owner_memory_by_id(
@@ -127,19 +312,26 @@ async fn fetch_storage_owner_memory_by_id(
     owner_id: i64,
     memory_id: &str,
 ) -> Option<(u64, Value)> {
-    let mut payload = Map::new();
-    payload.insert(
-        "namespace".to_owned(),
-        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
-    );
-    payload.insert("key".to_owned(), Value::String(memory_id.to_owned()));
-    let row = routes.query("record.get", payload).await.ok()?;
-    if row.is_null() {
-        return None;
+    let prefixed_key = owner_memory_storage_key(owner_id, memory_id);
+    for candidate_key in [prefixed_key.as_str(), memory_id] {
+        let mut payload = Map::new();
+        payload.insert(
+            "namespace".to_owned(),
+            Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+        );
+        payload.insert("key".to_owned(), Value::String(candidate_key.to_owned()));
+        if let Ok(row) = routes.query("record.get", payload).await {
+            if !row.is_null() {
+                let version = row.get("version").and_then(Value::as_u64).unwrap_or(1);
+                if let Some(normalized) =
+                    normalize_storage_memory_for_api(owner_id, &row, "all", false)
+                {
+                    return Some((version, normalized));
+                }
+            }
+        }
     }
-    let version = row.get("version").and_then(Value::as_u64).unwrap_or(1);
-    let normalized = normalize_storage_memory_for_api(owner_id, &row, "all", false)?;
-    Some((version, normalized))
+    None
 }
 
 async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: &Value) {
@@ -154,6 +346,7 @@ async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: 
     else {
         return;
     };
+    let storage_key = owner_memory_storage_key(owner_id, id);
     let mut existing_version = 0u64;
     let mut existing_val = Map::new();
     let mut get_p = Map::new();
@@ -161,7 +354,7 @@ async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: 
         "namespace".to_owned(),
         Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
     );
-    get_p.insert("key".to_owned(), Value::String(id.to_owned()));
+    get_p.insert("key".to_owned(), Value::String(storage_key.clone()));
     if let Ok(row) = routes.query("record.get", get_p).await {
         if !row.is_null() {
             existing_version = row.get("version").and_then(Value::as_u64).unwrap_or(0);
@@ -200,7 +393,7 @@ async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: 
         "namespace".to_owned(),
         Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
     );
-    put_p.insert("key".to_owned(), Value::String(id.to_owned()));
+    put_p.insert("key".to_owned(), Value::String(storage_key));
     put_p.insert("value".to_owned(), Value::Object(existing_val));
     if existing_version > 0 {
         put_p.insert("expected_version".to_owned(), json!(existing_version));
@@ -210,18 +403,21 @@ async fn mirror_memory_to_storage(routes: &NativeRoutes, owner_id: i64, record: 
 }
 
 async fn mirror_memory_delete_from_storage(routes: &NativeRoutes, owner_id: i64, memory_id: &str) {
-    let mut del_p = Map::new();
-    del_p.insert(
-        "namespace".to_owned(),
-        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
-    );
-    del_p.insert("key".to_owned(), Value::String(memory_id.to_owned()));
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(1_700_000_000_000);
-    let cmd_id = format!("front-mem-del:{owner_id}:{memory_id}:{now_ms}");
-    let _ = routes.command("record.delete", del_p, Some(cmd_id)).await;
+    let prefixed_key = owner_memory_storage_key(owner_id, memory_id);
+    for (idx, candidate_key) in [prefixed_key.as_str(), memory_id].into_iter().enumerate() {
+        let mut del_p = Map::new();
+        del_p.insert(
+            "namespace".to_owned(),
+            Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+        );
+        del_p.insert("key".to_owned(), Value::String(candidate_key.to_owned()));
+        let cmd_id = format!("front-mem-del:{owner_id}:{memory_id}:{idx}:{now_ms}");
+        let _ = routes.command("record.delete", del_p, Some(cmd_id)).await;
+    }
 }
 
 pub(super) async fn handle_list_memories(
@@ -1789,6 +1985,615 @@ pub(super) async fn handle_clear_memories(
         method,
         StatusCode::OK,
         &result,
+        request_id,
+    ))
+}
+
+fn sanitize_slug_ascii(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if matches!(ch, '_' | '-' | ' ' | '.') && !prev_sep && !out.is_empty() {
+            out.push('-');
+            prev_sep = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_', '.']).to_owned();
+    if trimmed.is_empty() {
+        format!("promoted-{}", &sha256_hex(raw.as_bytes())[..8])
+    } else {
+        trimmed
+    }
+}
+
+/// `GET /api/v4/memory/search` — persistent BM25+HNSW+RRF+TemporalBoost hybrid
+/// search over `owner_memory_v1` merged with cached flat `.md` experience memories.
+pub(super) async fn handle_search_memories(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let q = query_param(query, "q")
+        .or_else(|| query_param(query, "query"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if q.chars().count() > 2_048 {
+        return Some(v4_bad_request(
+            method,
+            "query exceeds 2,048 characters",
+            path,
+            request_id,
+        ));
+    }
+    let scope_raw = query_param(query, "scope").unwrap_or_else(|| "all".to_owned());
+    let scope_filter = match scope_raw.trim() {
+        "" | "all" => None,
+        "global" => Some("global"),
+        "project" => Some("project"),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "scope must be 'all', 'global', or 'project'",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let tag_filter = query_param(query, "tag")
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    let limit = query_param(query, "limit")
+        .or_else(|| query_param(query, "top_k"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 100))
+        .unwrap_or(20);
+
+    if q.is_empty() {
+        return Some(v4_conditional_read_response(
+            method,
+            headers,
+            &json!({
+                "query": "",
+                "mode": "empty",
+                "count": 0,
+                "memories": [],
+                "hits": [],
+            }),
+            request_id,
+        ));
+    }
+
+    let data_dir = routes.data_dir();
+    let raw_project_path = query_param(query, "project_path");
+    let project_root = routes.project_root();
+    let now_ms = now_millis().max(0) as u64;
+
+    let query_embedding = fetch_front_embedding_if_configured(&data_dir, &q).await;
+    let fetch_limit = if tag_filter.is_some() {
+        limit.saturating_mul(4).clamp(limit, 200)
+    } else {
+        limit
+    };
+    let mut rpc_payload = Map::new();
+    rpc_payload.insert("user_id".to_owned(), json!(owner_id));
+    rpc_payload.insert(
+        "namespace".to_owned(),
+        Value::String(OWNER_MEMORY_NAMESPACE.to_owned()),
+    );
+    rpc_payload.insert("query".to_owned(), Value::String(q.clone()));
+    if let Some(ref emb) = query_embedding {
+        rpc_payload.insert("embedding".to_owned(), json!(emb));
+    }
+    if let Some(scope) = scope_filter {
+        rpc_payload.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    rpc_payload.insert("limit".to_owned(), json!(fetch_limit));
+    rpc_payload.insert("include_records".to_owned(), Value::Bool(true));
+    rpc_payload.insert(
+        "temporal_boost".to_owned(),
+        json!({
+            "reference_time_ms": now_ms,
+            "half_life_ms": MEMORY_TEMPORAL_HALF_LIFE_MS,
+            "weight": MEMORY_TEMPORAL_BOOST_WEIGHT,
+        }),
+    );
+
+    let (mut mode, storage_hits) = match routes.query("hybrid_index.search", rpc_payload).await {
+        Ok(val) => {
+            let m = val
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("bm25")
+                .to_owned();
+            let hits = val
+                .get("hits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            (m, hits)
+        }
+        Err(err) if err.code == "database_unsupported" => ("bm25".to_owned(), Vec::new()),
+        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    };
+
+    let mut ranked: Vec<(f64, Value)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for hit in storage_hits {
+        let Some(rec) = hit.get("record") else {
+            continue;
+        };
+        let row_wrap = json!({
+            "key": hit.get("key").cloned().unwrap_or(Value::Null),
+            "value": rec,
+            "version": hit.get("version").cloned().unwrap_or_else(|| json!(1)),
+        });
+        let Some(mut normalized) = normalize_storage_memory_for_api(
+            owner_id,
+            &row_wrap,
+            scope_filter.unwrap_or("all"),
+            false,
+        ) else {
+            continue;
+        };
+        if normalized.get("enabled").and_then(Value::as_bool) == Some(false)
+            || normalized.get("status").and_then(Value::as_str) != Some("active")
+        {
+            continue;
+        }
+        if let Some(ref want_tag) = tag_filter {
+            let has_tag = normalized
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .any(|t| t.eq_ignore_ascii_case(want_tag))
+                });
+            if !has_tag {
+                continue;
+            }
+        }
+        let id = normalized
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !id.is_empty() && !seen_ids.insert(id) {
+            continue;
+        }
+        let score = hit.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.insert("score".to_owned(), json!(score));
+            if let Some(v) = hit.get("bm25_score").filter(|v| !v.is_null()) {
+                obj.insert("bm25_score".to_owned(), v.clone());
+            }
+            if let Some(v) = hit.get("vector_score").filter(|v| !v.is_null()) {
+                obj.insert("vector_score".to_owned(), v.clone());
+            }
+            if let Some(v) = hit.get("matched_terms") {
+                obj.insert("matched_terms".to_owned(), v.clone());
+            }
+        }
+        ranked.push((score, normalized));
+    }
+
+    // Merge unmirrored flat disk `.md` memories (cached via exact stat stamps).
+    let scope_for_disk = scope_filter.unwrap_or("all").to_owned();
+    let q_for_disk = q.clone();
+    let tag_for_disk = tag_filter.clone();
+    if let Ok(Some(flat_rows)) = crate::spawn_blocking(move || {
+        let project_path = resolve_project_path_from(raw_project_path, project_root);
+        scan_flat_memories(&data_dir, &project_path, &scope_for_disk, false, false)
+    })
+    .await
+    {
+        let mut eligible: Vec<Value> = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        for mem in flat_rows {
+            let id = mem.get("id").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() && seen_ids.contains(id) {
+                continue;
+            }
+            if mem.get("enabled").and_then(Value::as_bool) == Some(false)
+                || mem
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active")
+                    != "active"
+            {
+                continue;
+            }
+            if let Some(ref want_tag) = tag_for_disk {
+                let has_tag = mem
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| t.eq_ignore_ascii_case(want_tag))
+                    });
+                if !has_tag {
+                    continue;
+                }
+            }
+            let name = mem.get("name").and_then(Value::as_str).unwrap_or("");
+            let desc = mem.get("description").and_then(Value::as_str).unwrap_or("");
+            let body = mem.get("body").and_then(Value::as_str).unwrap_or("");
+            texts.push(format!("{name}\n{desc}\n{body}"));
+            eligible.push(mem);
+        }
+        if !eligible.is_empty() {
+            let q_tokens = crate::routes::agents::memory_tokenize(&q_for_disk);
+            let bm25_hits = crate::routes::agents::bm25_rank(&q_tokens, &texts);
+            for (idx, bm25_score) in bm25_hits.into_iter().take(limit) {
+                if bm25_score <= 0.0 {
+                    continue;
+                }
+                let mut mem = eligible[idx].clone();
+                let id = mem
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if !id.is_empty() && !seen_ids.insert(id) {
+                    continue;
+                }
+                let rrf_like = 1.0 / (60.0 + (ranked.len() + 1) as f64);
+                if let Some(obj) = mem.as_object_mut() {
+                    obj.insert("score".to_owned(), json!(rrf_like));
+                    obj.insert("bm25_score".to_owned(), json!(bm25_score));
+                }
+                ranked.push((rrf_like, mem));
+            }
+        }
+    }
+
+    if ranked.is_empty() && mode == "empty" {
+        mode = "bm25".to_owned();
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.truncate(limit);
+    let memories: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+
+    Some(v4_conditional_read_response(
+        method,
+        headers,
+        &json!({
+            "query": q,
+            "mode": mode,
+            "count": memories.len(),
+            "memories": memories,
+            "hits": memories,
+        }),
+        request_id,
+    ))
+}
+
+/// `POST /api/v4/memory/{memory_id}/promote` — one-click graduation of a 3× recurring
+/// experience memory into a durable Skill (`SKILL.md`), My Context `work_rule`, or
+/// repo-native `.tofu/memory/RULES.md` `project_rule`.
+pub(super) async fn handle_promote_memory(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    memory_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    if !validate_memory_id(memory_id) {
+        return Some(v4_not_found(method, "Memory not found", path, request_id));
+    }
+    let parsed = match parse_json_body(
+        body,
+        headers,
+        false,
+        true,
+        Some(&[
+            "target",
+            "project_path",
+            "force",
+            "name",
+            "condition",
+            "action",
+            "scope",
+        ]),
+    ) {
+        Ok(m) => m,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+    let target = match parsed.get("target").and_then(Value::as_str).map(str::trim) {
+        Some(t @ ("skill" | "work_rule" | "project_rule")) => t.to_owned(),
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "target must be one of 'skill', 'work_rule', or 'project_rule'",
+                path,
+                request_id,
+            ));
+        }
+    };
+    let force = parsed
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let custom_name = parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let custom_condition = parsed
+        .get("condition")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let custom_action = parsed
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let skill_scope = parsed
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "global" | "project"))
+        .unwrap_or("global")
+        .to_owned();
+    let raw_project_path = parsed
+        .get("project_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| query_param(query, "project_path"));
+
+    // 1. Locate memory in storage (`owner_memory_v1`) first, then flat `.md` fallback.
+    let mut memory_val = fetch_storage_owner_memory_by_id(routes, owner_id, memory_id)
+        .await
+        .map(|(_, v)| v);
+    let data_dir = routes.data_dir();
+    let project_root = routes.project_root();
+    if memory_val.is_none() {
+        let data_dir_c = data_dir.clone();
+        let raw_proj_c = raw_project_path.clone();
+        let proj_root_c = project_root.clone();
+        let id_c = memory_id.to_owned();
+        if let Ok(found) = crate::spawn_blocking(move || {
+            let project_path = resolve_project_path_from(raw_proj_c, proj_root_c);
+            let candidates = [
+                (
+                    data_dir_c
+                        .join("memories")
+                        .join("global")
+                        .join(format!("{id_c}.md")),
+                    "global",
+                ),
+                (
+                    project_path
+                        .join(".tofu")
+                        .join("memories")
+                        .join(format!("{id_c}.md")),
+                    "project",
+                ),
+            ];
+            for (filepath, scope) in candidates {
+                if filepath.exists() {
+                    if let FlatFileOutcome::Ok { record, .. } =
+                        read_flat_memory_file(&filepath, scope, true, false)
+                    {
+                        return Some(record);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        {
+            memory_val = found;
+        }
+    }
+    let Some(mut mem) = memory_val else {
+        return Some(v4_not_found(method, "Memory not found", path, request_id));
+    };
+
+    let recurrence_count = mem
+        .get("recurrence_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    if recurrence_count < MEMORY_GRADUATION_RECURRENCE_THRESHOLD && !force {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "recurrence_threshold_not_met",
+            &format!(
+                "Memory '{memory_id}' has recurrence_count={recurrence_count} (requires >= {MEMORY_GRADUATION_RECURRENCE_THRESHOLD}; pass force=true to promote anyway)"
+            ),
+            path,
+            request_id,
+        ));
+    }
+
+    let mem_name = custom_name
+        .or_else(|| {
+            mem.get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| memory_id.to_owned());
+    let mem_desc = mem
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let mem_body = mem
+        .get("body")
+        .or_else(|| mem.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let effective_action = custom_action.unwrap_or_else(|| {
+        if !mem_body.is_empty() {
+            mem_body.clone()
+        } else if !mem_desc.is_empty() {
+            mem_desc.clone()
+        } else {
+            mem_name.clone()
+        }
+    });
+    let effective_condition = custom_condition.unwrap_or_else(|| {
+        if !mem_desc.is_empty() {
+            format!("When working on {mem_name} ({mem_desc})")
+        } else {
+            format!("When working on {mem_name}")
+        }
+    });
+
+    let target_c = target.clone();
+    let id_c = memory_id.to_owned();
+    let data_dir_c = data_dir.clone();
+    let raw_proj_c = raw_project_path.clone();
+    let proj_root_c = project_root.clone();
+    let mem_name_c = mem_name.clone();
+    let mem_desc_c = mem_desc.clone();
+    let mem_body_c = if mem_body.is_empty() {
+        effective_action.clone()
+    } else {
+        mem_body.clone()
+    };
+
+    let promoted_result: Result<Value, String> = match crate::spawn_blocking(move || {
+        match target_c.as_str() {
+            "skill" => {
+                let skill_id = sanitize_slug_ascii(&mem_name_c, 64);
+                let project_path = resolve_project_path_from(raw_proj_c, proj_root_c);
+                let skill_dir = if skill_scope == "project" {
+                    project_path.join(".tofu").join("skills").join(&skill_id)
+                } else {
+                    data_dir_c
+                        .join("skills")
+                        .join("users")
+                        .join(owner_id.to_string())
+                        .join(&skill_id)
+                };
+                let skill_file = skill_dir.join("SKILL.md");
+                let desc_line = if mem_desc_c.is_empty() {
+                    mem_name_c.clone()
+                } else {
+                    mem_desc_c.clone()
+                };
+                let yaml_name = serde_json::to_string(&mem_name_c).unwrap_or_else(|_| "\"skill\"".into());
+                let yaml_desc = serde_json::to_string(&desc_line).unwrap_or_else(|_| "\"\"".into());
+                let content = format!(
+                    "---\nname: {yaml_name}\ndescription: {yaml_desc}\npromoted_from_memory: {id_c}\nrecurrence_count: {recurrence_count}\n---\n\n# {mem_name_c}\n\n{mem_body_c}\n"
+                );
+                write_text_file_atomic(&skill_file, &content, false)
+                    .map_err(|e| format!("Failed to write SKILL.md: {e}"))?;
+                Ok(json!({
+                    "kind": "skill",
+                    "id": skill_id,
+                    "scope": skill_scope,
+                    "path": skill_file.to_string_lossy(),
+                }))
+            }
+            "work_rule" => {
+                let item = crate::routes::user_context::add_promoted_work_rule(
+                    &data_dir_c,
+                    owner_id,
+                    &effective_condition,
+                    &effective_action,
+                )?;
+                Ok(json!({
+                    "kind": "work_rule",
+                    "item": item,
+                }))
+            }
+            "project_rule" => {
+                let project_path = resolve_project_path_from(raw_proj_c, proj_root_c);
+                let rule_key = sanitize_slug_ascii(&mem_name_c, 60);
+                let rule_value: String = effective_action.chars().take(1_000).collect();
+                let store = tofu_memory::project_memory::ProjectMemoryStore::new(&project_path);
+                let rules = store
+                    .mutate_rule(
+                        &rule_key,
+                        Some(&rule_value),
+                        tofu_memory::project_memory::ActorClass::Owner,
+                        None,
+                    )
+                    .map_err(|e| format!("Failed to write project rule: {e}"))?;
+                Ok(json!({
+                    "kind": "project_rule",
+                    "key": rule_key,
+                    "value": rule_value,
+                    "rules_count": rules.len(),
+                    "project_path": project_path.to_string_lossy(),
+                }))
+            }
+            _ => Err("Unsupported promotion target".to_owned()),
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => Err(format!("Promotion worker failed: {err}")),
+    };
+
+    let artifact = match promoted_result {
+        Ok(val) => val,
+        Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
+    };
+
+    let now_ms = now_millis().max(0) as u64;
+    if let Some(obj) = mem.as_object_mut() {
+        obj.insert(
+            "promoted_to".to_owned(),
+            json!({
+                "target": target,
+                "artifact": artifact,
+                "promoted_at_ms": now_ms,
+            }),
+        );
+        obj.insert("promoted_at_ms".to_owned(), json!(now_ms));
+        obj.remove("graduation_proposal");
+    }
+    mirror_memory_to_storage(routes, owner_id, &mem).await;
+
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "promoted": true,
+            "memory_id": memory_id,
+            "target": target,
+            "recurrence_count": recurrence_count,
+            "artifact": artifact,
+            "memory": mem,
+        }),
         request_id,
     ))
 }

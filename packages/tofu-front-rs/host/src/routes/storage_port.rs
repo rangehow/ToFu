@@ -117,6 +117,22 @@ pub trait ApiStoragePort: Send + Sync {
             .collect()
     }
 
+    fn query_many_results(
+        &self,
+        operation: &str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Vec<Result<Value, RouteStorageError>> {
+        if let Ok(values) = self.query_many(operation, payloads.clone()) {
+            if values.len() == payloads.len() {
+                return values.into_iter().map(Ok).collect();
+            }
+        }
+        payloads
+            .iter()
+            .map(|payload| self.query(operation, payload))
+            .collect()
+    }
+
     fn command(
         &self,
         operation: &str,
@@ -140,6 +156,17 @@ pub trait ApiStoragePort: Send + Sync {
         _operation: &'a str,
         _payloads: &'a [Map<String, Value>],
     ) -> Option<StorageFuture<'a, Vec<Value>>> {
+        None
+    }
+
+    /// Optional native async pipelined batch read path returning per-item results
+    /// so one item error (such as `database_not_found`) never poisons siblings.
+    fn query_many_results_async<'a>(
+        &'a self,
+        _operation: &'a str,
+        _payloads: &'a [Map<String, Value>],
+    ) -> Option<Pin<Box<dyn Future<Output = Vec<Result<Value, RouteStorageError>>> + Send + 'a>>>
+    {
         None
     }
 
@@ -176,6 +203,43 @@ pub(crate) async fn port_query_async(
                 None,
             )
         })?
+}
+
+/// Execute a pipelined batch of queries against an [`ApiStoragePort`],
+/// returning per-item results so individual item failures do not abort siblings.
+pub(crate) async fn port_query_many_results_async(
+    store: &Arc<dyn ApiStoragePort>,
+    operation: &'static str,
+    payloads: Vec<Map<String, Value>>,
+) -> Vec<Result<Value, RouteStorageError>> {
+    if payloads.is_empty() {
+        return Vec::new();
+    }
+    if let Some(fut) = store.query_many_results_async(operation, &payloads) {
+        return fut.await;
+    }
+    if let Some(fut) = store.query_many_async(operation, &payloads) {
+        if let Ok(values) = fut.await {
+            if values.len() == payloads.len() {
+                return values.into_iter().map(Ok).collect();
+            }
+        }
+    }
+    let count = payloads.len();
+    let store = Arc::clone(store);
+    match crate::spawn_blocking(move || store.query_many_results(operation, payloads)).await {
+        Ok(results) => results,
+        Err(error) => {
+            let err = RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            );
+            (0..count).map(|_| Err(err.clone())).collect()
+        }
+    }
 }
 
 /// Execute one command against an [`ApiStoragePort`] via its native async path
@@ -251,6 +315,22 @@ impl ApiStoragePort for StorageV2ApiPort {
             .collect()
     }
 
+    fn query_many_results(
+        &self,
+        operation: &str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Vec<Result<Value, RouteStorageError>> {
+        let requests: Vec<_> = payloads
+            .into_iter()
+            .map(|payload| (operation.to_owned(), Some(payload)))
+            .collect();
+        self.client
+            .query_many(&requests, None)
+            .into_iter()
+            .map(|result| result.map_err(RouteStorageError::from_storage_error))
+            .collect()
+    }
+
     fn command(
         &self,
         operation: &str,
@@ -280,6 +360,26 @@ impl ApiStoragePort for StorageV2ApiPort {
         operation: &'a str,
         payloads: &'a [Map<String, Value>],
     ) -> Option<StorageFuture<'a, Vec<Value>>> {
+        Some(Box::pin(async move {
+            let requests: Vec<_> = payloads
+                .iter()
+                .map(|payload| (operation.to_owned(), Some(payload.clone())))
+                .collect();
+            self.client
+                .query_many_async(&requests, None)
+                .await
+                .into_iter()
+                .map(|result| result.map_err(RouteStorageError::from_storage_error))
+                .collect()
+        }))
+    }
+
+    fn query_many_results_async<'a>(
+        &'a self,
+        operation: &'a str,
+        payloads: &'a [Map<String, Value>],
+    ) -> Option<Pin<Box<dyn Future<Output = Vec<Result<Value, RouteStorageError>>> + Send + 'a>>>
+    {
         Some(Box::pin(async move {
             let requests: Vec<_> = payloads
                 .iter()
@@ -353,6 +453,14 @@ impl RouteStore {
                     None,
                 )
             })?
+    }
+
+    pub(super) async fn query_many_results(
+        &self,
+        operation: &'static str,
+        payloads: Vec<Map<String, Value>>,
+    ) -> Vec<Result<Value, RouteStorageError>> {
+        port_query_many_results_async(&self.0, operation, payloads).await
     }
 
     pub(super) async fn command(

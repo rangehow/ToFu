@@ -2,9 +2,9 @@
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
-pub const STORAGE_OPERATION_COUNT: usize = 393;
+pub const STORAGE_OPERATION_COUNT: usize = 394;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "c03855e9e1a2b45acd364d0eeabaec24629745fc6bc2f2d3a36cbb2d534046f6";
+    "4c74ab4baafdd8877100d1977dfafc919fc1f546f043999fc697288cace7ec35";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -810,6 +810,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
         domain: "workflows",
         kind: StorageOperationKind::Command,
         receipt_required: true,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "hybrid_index.search",
+        domain: "core",
+        kind: StorageOperationKind::Query,
+        receipt_required: false,
         receipt_when_true: None,
         transaction_timeout_millis: None,
         owner_scope: StorageOwnerScope::HandlerEnforced,

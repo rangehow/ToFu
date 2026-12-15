@@ -259,12 +259,16 @@ fn search_request_validation_bounds_tokens_and_limits() {
         tokens: vec!["alpha".to_owned()],
         document_id: String::new(),
         limit: 80,
+        query: None,
+        embedding: None,
     };
     assert_eq!(request.validate().unwrap(), 21);
     let request = KnowledgeRequest::SearchCandidates {
         tokens: vec!["a".repeat(200)],
         document_id: String::new(),
         limit: 80,
+        query: None,
+        embedding: None,
     };
     let oversized_token = request.validate().unwrap_err();
     assert_eq!(oversized_token.kind(), std::io::ErrorKind::InvalidInput);
@@ -276,8 +280,130 @@ fn search_request_validation_bounds_tokens_and_limits() {
         tokens: vec!["alpha".to_owned()],
         document_id: String::new(),
         limit: 0,
+        query: None,
+        embedding: None,
     };
     let zero_limit = request.validate().unwrap_err();
     assert_eq!(zero_limit.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(zero_limit.to_string(), "invalid knowledge search request");
+}
+
+#[test]
+fn knowledge_search_candidates_uses_persistent_bm25_hnsw_and_respects_scope_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = AuthorityDatabase::initialize(dir.path()).unwrap();
+
+    let make_doc =
+        |id: &str, name: &str, content: &str, emb: Vec<f32>, scope: &str, sha_char: &str| {
+            validate_document(&serde_json::json!({
+                "id": id,
+                "sha256": sha_char.repeat(64),
+                "name": name,
+                "stored_name": format!("{id}.md"),
+                "kind": "markdown",
+                "size_bytes": content.len(),
+                "method": "markdown",
+                "warnings_json": "[]",
+                "text_chars": content.len(),
+                "chunk_count": 1,
+                "pages": 1,
+                "scope": scope,
+                "media_metadata_json": "{}",
+                "created_at": 1700000000.0,
+                "updated_at": 1700000000.0,
+                "assets": [],
+                "chunks": [{
+                    "ordinal": 0,
+                    "section": "Design",
+                    "location": "L1",
+                    "content": content,
+                    "search_text": content.to_lowercase(),
+                    "embedding": emb,
+                }],
+            }))
+            .unwrap()
+        };
+
+    let mut wtx = db.begin(1, 7).unwrap();
+    let d1 = make_doc(
+        "kdoc-1",
+        "COW Location Table",
+        "Copy-on-write segment tombstoning avoids O(N) rewrites across 119M catalog entries.",
+        vec![0.99, 0.01, 0.0, 0.0],
+        "library",
+        "a",
+    );
+    let d2 = make_doc(
+        "kdoc-2",
+        "CSS Theme Guide",
+        "Typography and color palette spacing for dashboard headers.",
+        vec![0.0, 1.0, 0.0, 0.0],
+        "library",
+        "b",
+    );
+    document_create(&db, &mut wtx, &d1, 1_760_000_000_000).unwrap();
+    document_create(&db, &mut wtx, &d2, 1_760_000_000_000).unwrap();
+    db.commit(wtx).unwrap();
+
+    // Hybrid search with query + embedding must return kdoc-1 with real bm25_score < 0 & vector_score > 0.9.
+    let mut rtx = db.begin(1, 7).unwrap();
+    let raw = execute(
+        &db,
+        &mut rtx,
+        &KnowledgeRequest::SearchCandidates {
+            tokens: vec!["tombstoning".to_owned()],
+            document_id: String::new(),
+            limit: 10,
+            query: Some("tombstoning catalog entries".to_owned()),
+            embedding: Some(vec![0.98, 0.02, 0.0, 0.0]),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap();
+    assert!(!rows.is_empty());
+    assert_eq!(rows[0]["document_id"], "kdoc-1");
+    assert!(
+        rows[0]["bm25_score"].as_f64().unwrap() < 0.0,
+        "expected negative SQLite-convention BM25 score, got {}",
+        rows[0]["bm25_score"]
+    );
+    assert!(rows[0]["vector_score"].as_f64().unwrap() > 0.9);
+    assert!(rows[0]["hybrid_score"].as_f64().unwrap() > 0.0);
+
+    // Patching scope from library -> attachment must exclude kdoc-1 from unscoped library search!
+    let mut ptx = db.begin(1, 7).unwrap();
+    execute(
+        &db,
+        &mut ptx,
+        &KnowledgeRequest::DocumentPatch {
+            document_id: "kdoc-1".to_owned(),
+            expected_scope_and_digest: None,
+            scope: Some("attachment".to_owned()),
+            media_metadata_json: None,
+            now_unix_ms: 1_760_000_010_000,
+        },
+    )
+    .unwrap();
+    db.commit(ptx).unwrap();
+
+    let mut rtx2 = db.begin(1, 7).unwrap();
+    let raw2 = execute(
+        &db,
+        &mut rtx2,
+        &KnowledgeRequest::SearchCandidates {
+            tokens: vec!["tombstoning".to_owned()],
+            document_id: String::new(),
+            limit: 10,
+            query: Some("tombstoning".to_owned()),
+            embedding: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let rows2: Vec<serde_json::Value> = serde_json::from_slice(&raw2).unwrap();
+    assert!(
+        rows2.iter().all(|r| r["document_id"] != "kdoc-1"),
+        "attachment-scoped doc must not leak into library search: {rows2:?}"
+    );
 }

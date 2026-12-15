@@ -1588,14 +1588,43 @@ fn knowledge_catalog(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 
 fn knowledge_search_candidates(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
-    let Some(Value::Array(raw_tokens)) = payload.get("tokens") else {
-        return Err(protocol_error("Invalid knowledge search tokens"));
+    let raw_tokens = match payload.get("tokens") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => Some(arr),
+        Some(_) => return Err(protocol_error("Invalid knowledge search tokens")),
     };
+    let query_text = match payload.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = strip(s);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return Err(protocol_error("Invalid knowledge search query")),
+    };
+    if raw_tokens.is_none() && query_text.is_none() {
+        return Err(protocol_error("Invalid knowledge search tokens"));
+    }
     let mut tokens = Vec::new();
-    for value in raw_tokens.iter().take(32) {
-        match value {
-            Value::String(token) if !token.is_empty() && char_len(token) <= 128 => tokens.push(casefold(token)),
-            _ => return Err(protocol_error("Invalid knowledge search token")),
+    if let Some(raw_tokens) = raw_tokens {
+        for value in raw_tokens.iter().take(32) {
+            match value {
+                Value::String(token) if !token.is_empty() && char_len(token) <= 128 => tokens.push(casefold(token)),
+                _ => return Err(protocol_error("Invalid knowledge search token")),
+            }
+        }
+    }
+    if tokens.is_empty() {
+        if let Some(ref q) = query_text {
+            for part in q.split_whitespace().take(32) {
+                let folded = casefold(part);
+                if !folded.is_empty() && char_len(&folded) <= 128 {
+                    tokens.push(folded);
+                }
+            }
         }
     }
     if tokens.is_empty() {

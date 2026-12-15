@@ -4955,17 +4955,13 @@ impl BlockStore {
             live_segments: vec![true; table.segments().len()].into(),
         });
         drop(published);
-        if let Some(replaced) = replaced {
-            // Park the replaced table as the derivation spare: the next
-            // derivation writes into its allocation once no reader holds
-            // it (`Arc::try_unwrap` in `advance_catalog_locations`), so the
-            // published table and its spare alternate between two
-            // allocations instead of mapping a fresh one per publication
-            // (docs/TOFUDB_BLOCK_READ_PATH.md). The previous spare, if any,
-            // is released here outside the catalog lock.
-            if let Ok(mut retired) = self.retired_catalog_locations.lock() {
-                *retired = Some(replaced.table);
-            }
+        // Drop the replaced location table immediately outside the catalog
+        // lock instead of permanently parking a second ~1.9 GiB copy in RAM:
+        // COW tombstoned `CatalogLocationTable` derivations share untouched
+        // runs zero-copy via `Arc` and never need a parked spare copy.
+        drop(replaced);
+        if let Ok(mut retired) = self.retired_catalog_locations.lock() {
+            *retired = None;
         }
         if publication != installed {
             self.notify_catalog_location_wake();

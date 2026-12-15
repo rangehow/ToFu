@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use super::bindings::*;
-use super::PAGE_ROWS;
+use super::RECORD_LIST_PROTOCOL_MAX_PAGE;
 
 pub(super) struct OfficeFactGroup {
     pub(super) facts: BTreeMap<String, Value>,
@@ -63,7 +63,10 @@ pub(super) async fn list_namespace_records(
         payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
         payload.insert("prefix".to_owned(), Value::String(prefix.to_owned()));
         payload.insert("after_key".to_owned(), Value::String(after_key.clone()));
-        payload.insert("limit".to_owned(), Value::from(PAGE_ROWS as i64));
+        payload.insert(
+            "limit".to_owned(),
+            Value::from(RECORD_LIST_PROTOCOL_MAX_PAGE as i64),
+        );
         payload.insert("user_id".to_owned(), Value::from(owner_id));
         let raw = routes.query("record.list", payload).await?;
         let rows = match raw {
@@ -87,7 +90,7 @@ pub(super) async fn list_namespace_records(
             }
             out.push(row);
         }
-        if count < PAGE_ROWS || last_key.is_empty() || last_key == after_key {
+        if count < RECORD_LIST_PROTOCOL_MAX_PAGE || last_key.is_empty() || last_key == after_key {
             break;
         }
         after_key = last_key;

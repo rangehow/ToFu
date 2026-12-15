@@ -1,5 +1,4 @@
 use crate::routes::{is_strict_int, normalize_project_path, NativeRoutes, RouteStorageError};
-use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -7,7 +6,7 @@ use super::bindings::*;
 use super::office_facts_support::*;
 use super::proactive_questions::*;
 use super::watchdog_review::*;
-use super::PAGE_ROWS;
+use super::RECORD_LIST_PROTOCOL_MAX_PAGE;
 
 fn is_running_job_status(job: &Value) -> bool {
     let Some(status) = job
@@ -119,21 +118,25 @@ pub(super) async fn read_office_facts(
         let mut all_rows: Vec<Value> = Vec::new();
         let mut after_key = String::new();
         loop {
-            let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
-            let has_more = rows.len() > PAGE_ROWS;
-            let next_after = if has_more {
-                rows[PAGE_ROWS - 1]["key"]
-                    .as_str()
-                    .expect("validated binding key")
-                    .to_owned()
-            } else {
-                String::new()
-            };
-            all_rows.extend(rows.into_iter().take(PAGE_ROWS));
-            if !has_more {
+            let rows = coordination_binding_page_with_limit(
+                routes,
+                owner_id,
+                &after_key,
+                RECORD_LIST_PROTOCOL_MAX_PAGE,
+            )
+            .await?;
+            let count = rows.len();
+            let last_key = rows
+                .last()
+                .and_then(|row| row["key"].as_str())
+                .unwrap_or("")
+                .to_owned();
+            all_rows.extend(rows);
+            if count < RECORD_LIST_PROTOCOL_MAX_PAGE || last_key.is_empty() || last_key == after_key
+            {
                 break;
             }
-            after_key = next_after;
+            after_key = last_key;
         }
         let mut wd_conv = String::new();
         let mut project_rows: Vec<(String, &Value)> = Vec::new();
@@ -177,35 +180,48 @@ pub(super) async fn read_office_facts(
             .iter()
             .map(|binding| binding.project_path.clone())
             .collect();
-        let (heads_and_reports, batched_assignments) = tokio::join!(
-            join_all(available_bindings.into_iter().map(|binding| async move {
-                let (head_res, report_res) = tokio::join!(
-                    crate::routes::projects::read_progress_head(
-                        routes,
-                        owner_id,
-                        &binding.project_path,
-                        &binding.conversation_id,
-                        binding.revision,
-                    ),
-                    crate::routes::projects::coordinator_report_metadata(
-                        routes, owner_id, &binding,
-                    ),
-                );
-                (binding, head_res, report_res)
-            })),
+        let (batched_heads, batched_reports, batched_assignments) = tokio::join!(
+            crate::routes::projects::read_progress_heads_batch(
+                routes,
+                owner_id,
+                &available_bindings,
+            ),
+            crate::routes::projects::coordinator_report_metadata_batch(
+                routes,
+                owner_id,
+                &available_bindings,
+            ),
             read_project_dispatch_assignments_for_office_batch(routes, owner_id, &project_paths),
         );
-        let project_results: Vec<_> = heads_and_reports
+        let project_results: Vec<_> = available_bindings
             .into_iter()
+            .zip(batched_heads)
+            .zip(batched_reports)
             .zip(batched_assignments)
-            .map(|((binding, head_res, report_res), assignments_res)| {
+            .map(|(((binding, head_res), report_res), assignments_res)| {
                 (binding, head_res, report_res, assignments_res)
             })
             .collect();
         Ok::<_, RouteStorageError>((wd_conv, unavailable_convs, had_binding_err, project_results))
     };
 
-    let (projects_res, worker_rows_res, busy_jobs_res, questions_res, live_sigs, contract_sigs) = tokio::join!(
+    let bg_activity_fut = async {
+        let execution = routes.task_execution().cloned()?;
+        crate::spawn_blocking(move || execution.background_activity(owner_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+
+    let (
+        projects_res,
+        worker_rows_res,
+        busy_jobs_res,
+        questions_res,
+        live_sigs,
+        contract_sigs,
+        bg_activity,
+    ) = tokio::join!(
         projects_fut,
         list_namespace_records(routes, owner_id, WORKER_ASSIGNMENT_NAMESPACE, ""),
         routes.query("worker_job.active.list", busy_q),
@@ -217,6 +233,7 @@ pub(super) async fn read_office_facts(
             WATCHDOG_OPEN_SIGNALS_NAMESPACE,
             &owner_prefix,
         ),
+        bg_activity_fut,
     );
     let (wd_conv, unavailable_convs, had_binding_err, project_results) = projects_res?;
     if !wd_conv.is_empty() {
@@ -521,68 +538,64 @@ pub(super) async fn read_office_facts(
                 running.insert(conv_id.to_owned(), Value::String(task_id.to_owned()));
             }
             // Also include live in-process background commands & actively running
-            // swarms so Office `busy` reflects real background/swarm work.
-            if let Some(execution) = routes.task_execution().cloned() {
-                if let Ok(Ok(activity)) =
-                    crate::spawn_blocking(move || execution.background_activity(owner_id)).await
-                {
-                    if let Some(arr) = activity.get("backgroundCommands").and_then(Value::as_array)
-                    {
-                        for bg in arr {
-                            if !is_running_bg_command(bg) {
-                                continue;
-                            }
-                            let cid = bg
-                                .get("conversation_id")
-                                .or_else(|| bg.get("conversationId"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let cmd_id = bg
-                                .get("command_id")
-                                .or_else(|| bg.get("commandId"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("bg");
-                            if !cid.is_empty() && !running.contains_key(cid) {
-                                tracked_convs.insert(cid.to_owned());
-                                let key = format!("bg:{cmd_id}");
-                                attach_placement(
-                                    &mut placements,
-                                    &leads_by_conv,
-                                    &placements_by_conv,
-                                    cid,
-                                    &key,
-                                );
-                                running.insert(cid.to_owned(), Value::String(key));
-                            }
+            // swarms so Office `busy` reflects real background/swarm work
+            // (already fetched concurrently in the top-level join).
+            if let Some(activity) = bg_activity {
+                if let Some(arr) = activity.get("backgroundCommands").and_then(Value::as_array) {
+                    for bg in arr {
+                        if !is_running_bg_command(bg) {
+                            continue;
+                        }
+                        let cid = bg
+                            .get("conversation_id")
+                            .or_else(|| bg.get("conversationId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let cmd_id = bg
+                            .get("command_id")
+                            .or_else(|| bg.get("commandId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("bg");
+                        if !cid.is_empty() && !running.contains_key(cid) {
+                            tracked_convs.insert(cid.to_owned());
+                            let key = format!("bg:{cmd_id}");
+                            attach_placement(
+                                &mut placements,
+                                &leads_by_conv,
+                                &placements_by_conv,
+                                cid,
+                                &key,
+                            );
+                            running.insert(cid.to_owned(), Value::String(key));
                         }
                     }
-                    if let Some(arr) = activity.get("swarms").and_then(Value::as_array) {
-                        for sw in arr {
-                            if !is_running_swarm(sw) {
-                                continue;
-                            }
-                            let cid = sw
-                                .get("conversation_id")
-                                .or_else(|| sw.get("conversationId"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let tid = sw
-                                .get("task_id")
-                                .or_else(|| sw.get("taskId"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("swarm");
-                            if !cid.is_empty() && !running.contains_key(cid) {
-                                tracked_convs.insert(cid.to_owned());
-                                let key = format!("swarm:{tid}");
-                                attach_placement(
-                                    &mut placements,
-                                    &leads_by_conv,
-                                    &placements_by_conv,
-                                    cid,
-                                    &key,
-                                );
-                                running.insert(cid.to_owned(), Value::String(key));
-                            }
+                }
+                if let Some(arr) = activity.get("swarms").and_then(Value::as_array) {
+                    for sw in arr {
+                        if !is_running_swarm(sw) {
+                            continue;
+                        }
+                        let cid = sw
+                            .get("conversation_id")
+                            .or_else(|| sw.get("conversationId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let tid = sw
+                            .get("task_id")
+                            .or_else(|| sw.get("taskId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("swarm");
+                        if !cid.is_empty() && !running.contains_key(cid) {
+                            tracked_convs.insert(cid.to_owned());
+                            let key = format!("swarm:{tid}");
+                            attach_placement(
+                                &mut placements,
+                                &leads_by_conv,
+                                &placements_by_conv,
+                                cid,
+                                &key,
+                            );
+                            running.insert(cid.to_owned(), Value::String(key));
                         }
                     }
                 }

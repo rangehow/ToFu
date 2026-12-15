@@ -324,13 +324,17 @@ fn score_row(
         0.0
     };
     let bm25 = (-value_as_f64(row.get("bm25_score"))).max(0.0);
+    let vector_score = value_as_f64(row.get("vector_score")).clamp(0.0, 1.0);
+    let rrf_score = value_as_f64(row.get("rrf_score")).max(0.0);
 
     let evidence_score = (bm25 * 1_000_000.0).ln_1p()
         + coverage * 4.0
         + phrase * 4.0
         + (meta_hits as f64) * 0.9
         + semantic_coverage * 1.8
-        + (semantic_meta_hits as f64) * 0.25;
+        + (semantic_meta_hits as f64) * 0.25
+        + vector_score * 5.0
+        + (rrf_score * 60.0);
 
     let has_assets = row
         .get("assets")

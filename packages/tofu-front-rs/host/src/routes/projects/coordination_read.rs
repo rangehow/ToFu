@@ -289,74 +289,189 @@ pub(in crate::routes) async fn coordinator_report_metadata(
     read_coordinator_report_view(routes, owner, &binding, false).await
 }
 
-pub(in crate::routes) async fn coordinator_report_summary(
+/// Pipelined batch metadata read for Office facts: fetches all report heads in
+/// one `query_many("record.get", ...)` round-trip and all referenced turn
+/// headers in one `query_many("turn.get", ...)` round-trip without redundant
+/// binding rechecks.
+pub(in crate::routes) async fn coordinator_report_metadata_batch(
     routes: &NativeRoutes,
     owner: i64,
-    binding: &super::super::router::CoordinationBinding,
-) -> Result<Value, ProjectRouteError> {
-    let report = coordinator_report_metadata(routes, owner, binding).await?;
-    let latest = &report["latest"];
-    if latest.is_null() {
-        return Ok(Value::Null);
+    bindings: &[super::super::router::CoordinationBinding],
+) -> Vec<Result<Value, ProjectRouteError>> {
+    if bindings.is_empty() {
+        return Vec::new();
     }
-    let title = latest["title"]
-        .as_str()
-        .ok_or_else(|| integrity_err("Invalid Coordinator report title"))?;
-    let created_at = latest["createdAt"]
-        .as_i64()
-        .ok_or_else(|| integrity_err("Invalid Coordinator report creation time"))?;
-    Ok(json!({
-        "turnId":latest["turnId"],"kind":latest["kind"],"title":title,
-        "createdAt":created_at,"unread":report["unread"],
-    }))
+    let mut head_indices = Vec::new();
+    let mut head_payloads = Vec::new();
+    for (idx, binding) in bindings.iter().enumerate() {
+        if binding.availability == "available" {
+            let mut hp = Map::new();
+            hp.insert(
+                "namespace".to_owned(),
+                Value::String(REPORT_HEAD_NAMESPACE.to_owned()),
+            );
+            hp.insert(
+                "key".to_owned(),
+                Value::String(report_head_key(owner, &binding.project_path)),
+            );
+            hp.insert("user_id".to_owned(), Value::from(owner));
+            head_indices.push(idx);
+            head_payloads.push(hp);
+        }
+    }
+    let head_results = routes.query_many_results("record.get", head_payloads).await;
+
+    let mut out: Vec<Option<Result<Value, ProjectRouteError>>> =
+        (0..bindings.len()).map(|_| None).collect();
+    for (idx, binding) in bindings.iter().enumerate() {
+        if binding.availability != "available" {
+            out[idx] = Some(Ok(empty_report_view(
+                &binding.project_path,
+                &binding.conversation_id,
+                binding.revision,
+            )));
+        }
+    }
+
+    struct PendingTurn {
+        idx: usize,
+        pointer: Map<String, Value>,
+        pointer_ordinal: i64,
+        read_ordinal: i64,
+        pointer_kind: String,
+    }
+    let mut pending_turns = Vec::new();
+    let mut turn_payloads = Vec::new();
+
+    for (idx, raw_res) in head_indices.into_iter().zip(head_results) {
+        let binding = &bindings[idx];
+        let raw = match raw_res {
+            Ok(v) => v,
+            Err(err) => {
+                out[idx] = Some(Err(err.into()));
+                continue;
+            }
+        };
+        match parse_report_head_for_binding(
+            owner,
+            &binding.project_path,
+            &binding.conversation_id,
+            binding.revision,
+            &raw,
+        ) {
+            Ok(None) => {
+                out[idx] = Some(Ok(empty_report_view(
+                    &binding.project_path,
+                    &binding.conversation_id,
+                    binding.revision,
+                )));
+            }
+            Ok(Some(parsed)) => {
+                let mut turn_payload = Map::new();
+                turn_payload.insert(
+                    "conversation_id".to_owned(),
+                    Value::String(binding.conversation_id.clone()),
+                );
+                turn_payload.insert("turn_id".to_owned(), Value::String(parsed.turn_id));
+                turn_payload.insert("user_id".to_owned(), Value::from(owner));
+                turn_payload.insert("include_projection".to_owned(), Value::Bool(false));
+                turn_payloads.push(turn_payload);
+                pending_turns.push(PendingTurn {
+                    idx,
+                    pointer: parsed.pointer,
+                    pointer_ordinal: parsed.pointer_ordinal,
+                    read_ordinal: parsed.read_ordinal,
+                    pointer_kind: parsed.pointer_kind,
+                });
+            }
+            Err(err) => {
+                out[idx] = Some(Err(err));
+            }
+        }
+    }
+
+    if !turn_payloads.is_empty() {
+        let turn_results = routes.query_many_results("turn.get", turn_payloads).await;
+        for (pending, turn_res) in pending_turns.into_iter().zip(turn_results) {
+            let binding = &bindings[pending.idx];
+            let turn_raw = match turn_res {
+                Ok(val) => Some(val),
+                Err(err) if err.code == "database_not_found" => None,
+                Err(err) => {
+                    out[pending.idx] = Some(Err(err.into()));
+                    continue;
+                }
+            };
+            out[pending.idx] = Some(finalize_report_view(
+                &binding.project_path,
+                &binding.conversation_id,
+                binding.revision,
+                pending.pointer,
+                pending.pointer_ordinal,
+                pending.read_ordinal,
+                &pending.pointer_kind,
+                turn_raw.as_ref(),
+                false,
+            ));
+        }
+    }
+
+    out.into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| {
+                let b = &bindings[idx];
+                Ok(empty_report_view(
+                    &b.project_path,
+                    &b.conversation_id,
+                    b.revision,
+                ))
+            })
+        })
+        .collect()
 }
 
-async fn read_coordinator_report_view(
-    routes: &NativeRoutes,
-    owner: i64,
-    binding: &CoordinationBinding,
-    include_content: bool,
-) -> Result<Value, ProjectRouteError> {
-    let project = &binding.project_path;
+struct ParsedReportHead {
+    pointer: Map<String, Value>,
+    pointer_ordinal: i64,
+    read_ordinal: i64,
+    turn_id: String,
+    pointer_kind: String,
+}
+
+fn empty_report_view(project: &str, conversation_id: &str, revision: i64) -> Value {
     let mut result = Map::new();
-    result.insert("projectPath".to_owned(), Value::String(project.clone()));
+    result.insert("projectPath".to_owned(), Value::String(project.to_owned()));
     result.insert(
         "conversationId".to_owned(),
-        Value::String(binding.conversation_id.clone()),
+        Value::String(conversation_id.to_owned()),
     );
-    result.insert("bindingRevision".to_owned(), Value::from(binding.revision));
+    result.insert("bindingRevision".to_owned(), Value::from(revision));
     result.insert("latest".to_owned(), Value::Null);
     result.insert("unread".to_owned(), Value::Bool(false));
+    Value::Object(result)
+}
 
-    if binding.availability != "available" {
-        return Ok(Value::Object(result));
-    }
-
-    let mut head_payload = Map::new();
-    head_payload.insert(
-        "namespace".to_owned(),
-        Value::String(REPORT_HEAD_NAMESPACE.to_owned()),
-    );
-    head_payload.insert(
-        "key".to_owned(),
-        Value::String(report_head_key(owner, project)),
-    );
-    head_payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", head_payload).await?;
+fn parse_report_head_for_binding(
+    owner: i64,
+    project: &str,
+    conversation_id: &str,
+    revision: i64,
+    raw: &Value,
+) -> Result<Option<ParsedReportHead>, ProjectRouteError> {
     if raw.is_null() {
-        return Ok(Value::Object(result));
+        return Ok(None);
     }
     let Some(row) = raw.as_object() else {
         return Err(integrity_err("Invalid Coordinator report record").into());
     };
-    let Some(version) = row
+    let Some(_version) = row
         .get("version")
         .and_then(Value::as_i64)
         .filter(|v| *v >= 1)
     else {
         return Err(integrity_err("Invalid Coordinator report record").into());
     };
-    let _ = version;
     let Some(head) = row.get("value").and_then(Value::as_object) else {
         return Err(integrity_err("Invalid Coordinator report record").into());
     };
@@ -364,7 +479,7 @@ async fn read_coordinator_report_view(
         return Err(integrity_err("Invalid Coordinator report record").into());
     };
     if scope.get("owner").and_then(Value::as_i64) != Some(owner)
-        || scope.get("projectPath").and_then(Value::as_str) != Some(project.as_str())
+        || scope.get("projectPath").and_then(Value::as_str) != Some(project)
     {
         return Err(integrity_err("Invalid Coordinator report record").into());
     }
@@ -380,63 +495,58 @@ async fn read_coordinator_report_view(
     if read_ordinal > pointer_ordinal {
         return Err(integrity_err("Invalid Coordinator report record").into());
     }
-
-    // Check scope matches current binding.
-    if scope.get("coordinatorId").and_then(Value::as_str) != Some(binding.conversation_id.as_str())
-        || scope.get("bindingRevision").and_then(Value::as_i64) != Some(binding.revision)
+    if scope.get("coordinatorId").and_then(Value::as_str) != Some(conversation_id)
+        || scope.get("bindingRevision").and_then(Value::as_i64) != Some(revision)
     {
-        return Ok(Value::Object(result));
+        return Ok(None);
     }
-
     let Some(turn_id) = pointer.get("turnId").and_then(Value::as_str) else {
         return Err(integrity_err("Invalid Coordinator report record").into());
     };
     let Some(pointer_kind) = pointer.get("kind").and_then(Value::as_str) else {
         return Err(integrity_err("Invalid Coordinator report record").into());
     };
+    Ok(Some(ParsedReportHead {
+        pointer: pointer.clone(),
+        pointer_ordinal,
+        read_ordinal,
+        turn_id: turn_id.to_owned(),
+        pointer_kind: pointer_kind.to_owned(),
+    }))
+}
 
-    let mut turn_payload = Map::new();
-    turn_payload.insert(
-        "conversation_id".to_owned(),
-        Value::String(binding.conversation_id.clone()),
-    );
-    turn_payload.insert("turn_id".to_owned(), Value::String(turn_id.to_owned()));
-    turn_payload.insert("user_id".to_owned(), Value::from(owner));
-    if !include_content {
-        turn_payload.insert("include_projection".to_owned(), Value::Bool(false));
-    }
-    let turn_raw = match routes.query("turn.get", turn_payload).await {
-        Ok(val) => Some(val),
-        Err(err) if err.code == "database_not_found" => None,
-        Err(err) => return Err(err.into()),
+#[allow(clippy::too_many_arguments)]
+fn finalize_report_view(
+    project: &str,
+    conversation_id: &str,
+    revision: i64,
+    pointer: Map<String, Value>,
+    pointer_ordinal: i64,
+    read_ordinal: i64,
+    pointer_kind: &str,
+    turn_raw: Option<&Value>,
+    include_content: bool,
+) -> Result<Value, ProjectRouteError> {
+    let mut result = match empty_report_view(project, conversation_id, revision) {
+        Value::Object(map) => map,
+        _ => unreachable!(),
     };
-
-    // Re-check binding scope (matches Python `self._scope(scope)`).
-    let recheck = read_coordination_binding(routes, owner, project).await?;
-    if recheck.availability != "available"
-        || recheck.conversation_id != binding.conversation_id
-        || recheck.revision != binding.revision
-    {
-        return Err(ProjectRouteError::Forbidden);
-    }
-
-    let Some(turn) = turn_raw.as_ref().and_then(Value::as_object) else {
+    let Some(turn) = turn_raw.and_then(Value::as_object) else {
         return Ok(Value::Object(result));
     };
     let expected_kind = format!("coordinator_report.{pointer_kind}");
-    if turn.get("conversationId").and_then(Value::as_str) != Some(binding.conversation_id.as_str())
+    if turn.get("conversationId").and_then(Value::as_str) != Some(conversation_id)
         || turn.get("actor").and_then(Value::as_str) != Some("assistant")
         || turn.get("ordinal").and_then(Value::as_i64) != Some(pointer_ordinal)
         || turn.get("kind").and_then(Value::as_str) != Some(expected_kind.as_str())
     {
         return Err(integrity_err("Coordinator report message is unavailable").into());
     }
-
     result.insert(
         "unread".to_owned(),
         Value::Bool(pointer_ordinal > read_ordinal),
     );
-    let mut latest = pointer.clone();
+    let mut latest = pointer;
     if !include_content {
         result.insert("latest".to_owned(), Value::Object(latest));
         return Ok(Value::Object(result));
@@ -470,6 +580,98 @@ async fn read_coordinator_report_view(
 
     result.insert("latest".to_owned(), Value::Object(latest));
     Ok(Value::Object(result))
+}
+
+pub(in crate::routes) async fn coordinator_report_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+    binding: &super::super::router::CoordinationBinding,
+) -> Result<Value, ProjectRouteError> {
+    let report = coordinator_report_metadata(routes, owner, binding).await?;
+    let latest = &report["latest"];
+    if latest.is_null() {
+        return Ok(Value::Null);
+    }
+    let title = latest["title"]
+        .as_str()
+        .ok_or_else(|| integrity_err("Invalid Coordinator report title"))?;
+    let created_at = latest["createdAt"]
+        .as_i64()
+        .ok_or_else(|| integrity_err("Invalid Coordinator report creation time"))?;
+    Ok(json!({
+        "turnId":latest["turnId"],"kind":latest["kind"],"title":title,
+        "createdAt":created_at,"unread":report["unread"],
+    }))
+}
+
+async fn read_coordinator_report_view(
+    routes: &NativeRoutes,
+    owner: i64,
+    binding: &CoordinationBinding,
+    include_content: bool,
+) -> Result<Value, ProjectRouteError> {
+    let project = &binding.project_path;
+    if binding.availability != "available" {
+        return Ok(empty_report_view(
+            project,
+            &binding.conversation_id,
+            binding.revision,
+        ));
+    }
+
+    let mut head_payload = Map::new();
+    head_payload.insert(
+        "namespace".to_owned(),
+        Value::String(REPORT_HEAD_NAMESPACE.to_owned()),
+    );
+    head_payload.insert(
+        "key".to_owned(),
+        Value::String(report_head_key(owner, project)),
+    );
+    head_payload.insert("user_id".to_owned(), Value::from(owner));
+    let raw = routes.query("record.get", head_payload).await?;
+    let Some(parsed) = parse_report_head_for_binding(
+        owner,
+        project,
+        &binding.conversation_id,
+        binding.revision,
+        &raw,
+    )?
+    else {
+        return Ok(empty_report_view(
+            project,
+            &binding.conversation_id,
+            binding.revision,
+        ));
+    };
+
+    let mut turn_payload = Map::new();
+    turn_payload.insert(
+        "conversation_id".to_owned(),
+        Value::String(binding.conversation_id.clone()),
+    );
+    turn_payload.insert("turn_id".to_owned(), Value::String(parsed.turn_id));
+    turn_payload.insert("user_id".to_owned(), Value::from(owner));
+    if !include_content {
+        turn_payload.insert("include_projection".to_owned(), Value::Bool(false));
+    }
+    let turn_raw = match routes.query("turn.get", turn_payload).await {
+        Ok(val) => Some(val),
+        Err(err) if err.code == "database_not_found" => None,
+        Err(err) => return Err(err.into()),
+    };
+
+    finalize_report_view(
+        project,
+        &binding.conversation_id,
+        binding.revision,
+        parsed.pointer,
+        parsed.pointer_ordinal,
+        parsed.read_ordinal,
+        &parsed.pointer_kind,
+        turn_raw.as_ref(),
+        include_content,
+    )
 }
 
 pub(super) fn mailbox_key(owner: i64, project: &str, recipient: &str) -> String {

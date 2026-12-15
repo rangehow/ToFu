@@ -2311,3 +2311,430 @@ pub fn task_results_recover_running(session: &Session<'_>, payload: &Payload) ->
     }
     Ok(json!({"recovered": recovered, "scanned": scanned, "nextKey": after_key, "remaining": !exhausted}))
 }
+
+fn hybrid_tokenize_sql(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(buf.to_lowercase());
+            buf.clear();
+        }
+    };
+    let mut cjk_chars: Vec<char> = Vec::new();
+    let flush_cjk = |cjk: &mut Vec<char>, out: &mut Vec<String>| {
+        if cjk.is_empty() {
+            return;
+        }
+        if cjk.len() == 1 {
+            out.push(cjk[0].to_string());
+        } else {
+            for w in cjk.windows(2) {
+                let mut s = String::with_capacity(8);
+                s.push(w[0]);
+                s.push(w[1]);
+                out.push(s);
+            }
+            for &ch in cjk.iter() {
+                out.push(ch.to_string());
+            }
+        }
+        cjk.clear();
+    };
+    for ch in text.chars() {
+        let is_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3400}'..='\u{4DBF}').contains(&ch)
+            || ('\u{3040}'..='\u{30FF}').contains(&ch)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&ch);
+        if is_cjk {
+            flush(&mut current, &mut tokens);
+            cjk_chars.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk(&mut cjk_chars, &mut tokens);
+            if ch.is_uppercase() && current.chars().last().is_some_and(char::is_lowercase) {
+                flush(&mut current, &mut tokens);
+            }
+            current.push(ch);
+        } else {
+            flush(&mut current, &mut tokens);
+            flush_cjk(&mut cjk_chars, &mut tokens);
+        }
+    }
+    flush(&mut current, &mut tokens);
+    flush_cjk(&mut cjk_chars, &mut tokens);
+    tokens
+}
+
+fn cosine_similarity_sql(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 0.0 || !denom.is_finite() {
+        return None;
+    }
+    Some((dot / denom) as f32)
+}
+
+/// `hybrid_index.search` — SQL-authority BM25 + cosine + RRF + TemporalBoost search
+/// over owner-scoped versioned records (mirroring TofuDB's persistent `harness_index_v1`).
+pub fn hybrid_index_search(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let owner_id = match payload.get("user_id") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(integer(payload, "user_id", None, Some(1), None)? as u64),
+    };
+    let namespace = match payload.get("namespace") {
+        None | Some(Value::Null) => "owner_memory_v1".to_owned(),
+        Some(Value::String(ns)) if !ns.is_empty() && char_len(ns) <= 128 => ns.clone(),
+        Some(_) => return protocol("Invalid hybrid_index.search namespace"),
+    };
+    let query_text = match payload.get("query").or_else(|| payload.get("text")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if char_len(s) <= 4096 => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search query"),
+    };
+    let query_embedding = match payload.get("embedding") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.is_empty() => None,
+        Some(Value::Array(arr)) if arr.len() <= 8192 => {
+            let mut vec = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(v) = item.as_f64().map(|n| n as f32).filter(|v| v.is_finite()) else {
+                    return protocol("Invalid hybrid_index.search embedding");
+                };
+                vec.push(v);
+            }
+            Some(vec)
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search embedding"),
+    };
+    let scope_filter = match payload.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if char_len(s) <= 256 => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search scope"),
+    };
+    let limit = integer(payload, "limit", Some(20), Some(1), Some(1000))? as usize;
+    let rrf_k = match payload.get("rrf_k") {
+        None | Some(Value::Null) => 60.0_f64,
+        Some(v) => match v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+            Some(n) => n,
+            None => return protocol("Invalid hybrid_index.search rrf_k"),
+        },
+    };
+    let include_records = match payload.get("include_records") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return protocol("include_records must be boolean"),
+    };
+    let temporal_boost = match payload.get("temporal_boost") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(tb)) => {
+            let ref_ms = tb.get("reference_time_ms").and_then(Value::as_u64).unwrap_or_else(|| now_ms().max(0) as u64);
+            let Some(half_life_ms) = tb.get("half_life_ms").and_then(Value::as_u64) else {
+                return protocol("Invalid hybrid_index.search temporal_boost.half_life_ms");
+            };
+            let Some(weight) = tb.get("weight").and_then(Value::as_f64).filter(|w| w.is_finite() && *w >= 0.0) else {
+                return protocol("Invalid hybrid_index.search temporal_boost.weight");
+            };
+            Some((ref_ms, half_life_ms, weight))
+        }
+        Some(_) => return protocol("Invalid hybrid_index.search temporal_boost"),
+    };
+
+    if query_text.is_none() && query_embedding.is_none() {
+        return Ok(json!({"mode": "empty", "count": 0, "hits": []}));
+    }
+
+    let owner_prefix = owner_id.map(|id| format!("{id}:"));
+    let rows = if let Some(prefix) = &owner_prefix {
+        // Scope to owner-prefixed keys AND any legacy unprefixed rows belonging to this owner.
+        session.fetch_all(
+            "SELECT record_key, value_json, version, updated_at_ms FROM storage_records \
+             WHERE namespace = ? AND (substr(record_key, 1, ?) = ? OR instr(record_key, ':') = 0) \
+             ORDER BY record_key",
+            &params![&namespace, prefix.len() as i64, prefix],
+        )?
+    } else {
+        session.fetch_all(
+            "SELECT record_key, value_json, version, updated_at_ms FROM storage_records \
+             WHERE namespace = ? ORDER BY record_key",
+            &params![&namespace],
+        )?
+    };
+
+    struct SqlDoc {
+        doc_id: String,
+        key: String,
+        scope: String,
+        tags: Vec<String>,
+        tokens: Vec<String>,
+        embedding: Option<Vec<f32>>,
+        created_at_ms: u64,
+        record: Value,
+        version: i64,
+        updated_at_ms: i64,
+    }
+
+    let mut docs = Vec::new();
+    for row in rows {
+        let key = column_str(row.get("record_key"));
+        let version = row.int("version")?;
+        let updated_at_ms = row.int("updated_at_ms")?;
+        let Ok(record) = load(row.get("value_json")) else { continue };
+        let Some(obj) = record.as_object() else { continue };
+        if namespace == "owner_memory_v1" {
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false)
+                || matches!(
+                    obj.get("status").and_then(Value::as_str),
+                    Some("superseded" | "disproved" | "archived" | "deleted" | "inactive")
+                )
+                || obj.get("invalidated_at_ms").and_then(Value::as_u64).is_some()
+            {
+                continue;
+            }
+            if let Some(uid) = owner_id {
+                if let Some(rec_owner) = obj.get("owner_user_id").and_then(Value::as_u64) {
+                    if rec_owner != uid {
+                        continue;
+                    }
+                }
+            }
+        }
+        let scope = obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("global")
+            .to_owned();
+        if let Some(ref wanted_scope) = scope_filter {
+            if scope != *wanted_scope {
+                continue;
+            }
+        }
+        let mut parts = Vec::new();
+        for field in ["name", "title", "description", "body", "content"] {
+            if let Some(s) = obj.get(field).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(s.to_owned());
+            }
+        }
+        let mut tags = Vec::new();
+        if let Some(arr) = obj.get("tags").and_then(Value::as_array) {
+            for t in arr {
+                if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    tags.push(s.to_owned());
+                }
+            }
+        }
+        if !tags.is_empty() {
+            parts.push(tags.join(" "));
+        }
+        let text = parts.join("\n");
+        let tokens = hybrid_tokenize_sql(&text);
+        let embedding = obj.get("embedding").and_then(Value::as_array).filter(|a| !a.is_empty()).and_then(|arr| {
+            let mut v = Vec::with_capacity(arr.len());
+            for x in arr {
+                let f = x.as_f64()? as f32;
+                if !f.is_finite() {
+                    return None;
+                }
+                v.push(f);
+            }
+            Some(v)
+        });
+        let stripped_key =
+            owner_prefix.as_deref().and_then(|p| key.strip_prefix(p)).filter(|rest| !rest.is_empty()).unwrap_or(&key);
+        let doc_id = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(stripped_key).to_owned();
+        let created_at_ms = obj
+            .get("updated_at_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| obj.get("created_at_ms").and_then(Value::as_u64))
+            .unwrap_or(updated_at_ms.max(0) as u64);
+        docs.push(SqlDoc {
+            doc_id,
+            key,
+            scope,
+            tags,
+            tokens,
+            embedding,
+            created_at_ms,
+            record,
+            version,
+            updated_at_ms,
+        });
+    }
+
+    if docs.is_empty() {
+        let mode = match (query_text.is_some(), query_embedding.is_some()) {
+            (true, true) => "hybrid",
+            (false, true) => "vector",
+            (true, false) => "bm25",
+            (false, false) => "empty",
+        };
+        return Ok(json!({"mode": mode, "count": 0, "hits": []}));
+    }
+
+    // BM25 ranking leg
+    let q_terms: Vec<String> = query_text
+        .as_deref()
+        .map(|q| {
+            let mut seen = BTreeSet::new();
+            hybrid_tokenize_sql(q).into_iter().filter(|t| seen.insert(t.clone())).collect()
+        })
+        .unwrap_or_default();
+    let mut bm25_scored: Vec<(usize, f64, Vec<String>)> = Vec::new();
+    if !q_terms.is_empty() {
+        let n = docs.len() as f64;
+        let avgdl = (docs.iter().map(|d| d.tokens.len()).sum::<usize>() as f64 / n).max(1.0);
+        let mut df: BTreeMap<&str, usize> = BTreeMap::new();
+        for term in &q_terms {
+            let count = docs.iter().filter(|d| d.tokens.iter().any(|t| t == term)).count();
+            df.insert(term.as_str(), count);
+        }
+        let k1 = 1.2_f64;
+        let b = 0.75_f64;
+        for (idx, doc) in docs.iter().enumerate() {
+            let dl = doc.tokens.len() as f64;
+            let mut score = 0.0_f64;
+            let mut matched = Vec::new();
+            for term in &q_terms {
+                let tf = doc.tokens.iter().filter(|t| *t == term).count() as f64;
+                if tf <= 0.0 {
+                    continue;
+                }
+                matched.push(term.clone());
+                let doc_freq = *df.get(term.as_str()).unwrap_or(&0) as f64;
+                let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
+                score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl)));
+            }
+            if score > 0.0 {
+                bm25_scored.push((idx, score, matched));
+            }
+        }
+        bm25_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| docs[a.0].doc_id.cmp(&docs[b.0].doc_id)));
+    }
+
+    // Vector cosine similarity leg
+    let mut vec_scored: Vec<(usize, f32)> = Vec::new();
+    let mut used_vector = false;
+    if let Some(ref qemb) = query_embedding {
+        for (idx, doc) in docs.iter().enumerate() {
+            if let Some(ref demb) = doc.embedding {
+                if let Some(sim) = cosine_similarity_sql(qemb, demb) {
+                    used_vector = true;
+                    vec_scored.push((idx, sim));
+                }
+            }
+        }
+        vec_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| docs[a.0].doc_id.cmp(&docs[b.0].doc_id)));
+    }
+
+    let mut bm25_map: BTreeMap<usize, (usize, f64, Vec<String>)> = BTreeMap::new();
+    for (rank0, (idx, score, matched)) in bm25_scored.into_iter().enumerate() {
+        bm25_map.insert(idx, (rank0 + 1, score, matched));
+    }
+    let mut vec_map: BTreeMap<usize, (usize, f32)> = BTreeMap::new();
+    for (rank0, (idx, sim)) in vec_scored.into_iter().enumerate() {
+        vec_map.insert(idx, (rank0 + 1, sim));
+    }
+
+    let mut candidate_indices: BTreeSet<usize> = BTreeSet::new();
+    candidate_indices.extend(bm25_map.keys().copied());
+    candidate_indices.extend(vec_map.keys().copied());
+
+    let mut ranked: Vec<(usize, f64, f64)> = Vec::with_capacity(candidate_indices.len());
+    for idx in candidate_indices {
+        let mut rrf = 0.0_f64;
+        if let Some((r, _, _)) = bm25_map.get(&idx) {
+            rrf += 1.0 / (rrf_k + *r as f64);
+        }
+        if let Some((r, _)) = vec_map.get(&idx) {
+            rrf += 1.0 / (rrf_k + *r as f64);
+        }
+        let score = if let Some((ref_ms, half_life_ms, weight)) = temporal_boost {
+            if half_life_ms > 0 && weight > 0.0 {
+                let age_ms = ref_ms.saturating_sub(docs[idx].created_at_ms) as f64;
+                rrf * (1.0 + weight * 0.5_f64.powf(age_ms / half_life_ms as f64))
+            } else {
+                rrf
+            }
+        } else {
+            rrf
+        };
+        ranked.push((idx, score, rrf));
+    }
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| docs[a.0].doc_id.cmp(&docs[b.0].doc_id)));
+    ranked.truncate(limit);
+
+    let mode = match (query_text.is_some(), used_vector) {
+        (true, true) => "hybrid",
+        (false, true) => "vector",
+        (true, false) => "bm25",
+        (false, false) => "empty",
+    };
+
+    let mut hits = Vec::with_capacity(ranked.len());
+    for (idx, score, rrf) in ranked {
+        let doc = &docs[idx];
+        let bm25_info = bm25_map.get(&idx);
+        let vec_info = vec_map.get(&idx);
+        let mut entry = Map::new();
+        entry.insert("doc_id".into(), Value::String(doc.doc_id.clone()));
+        entry.insert("key".into(), Value::String(doc.key.clone()));
+        entry.insert("score".into(), json!(score));
+        entry.insert("rrf_score".into(), json!(rrf));
+        entry.insert("bm25_score".into(), json!(bm25_info.map(|b| b.1)));
+        entry.insert("bm25_rank".into(), json!(bm25_info.map(|b| b.0)));
+        entry.insert("vector_score".into(), json!(vec_info.map(|v| v.1)));
+        entry.insert("vector_distance".into(), json!(vec_info.map(|v| 1.0_f32 - v.1)));
+        entry.insert("vector_rank".into(), json!(vec_info.map(|v| v.0)));
+        entry.insert("matched_terms".into(), json!(bm25_info.map(|b| b.2.clone()).unwrap_or_default()));
+        entry.insert("namespace".into(), Value::String(doc.scope.clone()));
+        entry.insert(
+            "metadata".into(),
+            json!({
+                "key": doc.key,
+                "scope": doc.scope,
+                "tags": doc.tags,
+                "updated_at_ms": doc.created_at_ms,
+            }),
+        );
+        entry.insert("created_at_ms".into(), json!(doc.created_at_ms));
+        if include_records {
+            entry.insert("record".into(), doc.record.clone());
+            entry.insert("version".into(), json!(doc.version));
+            entry.insert("updated_at_ms".into(), json!(doc.updated_at_ms));
+        }
+        hits.push(Value::Object(entry));
+    }
+
+    Ok(json!({
+        "mode": mode,
+        "count": hits.len(),
+        "hits": hits,
+    }))
+}

@@ -13,16 +13,15 @@
 //! conversations are never rescanned.
 
 use super::{
-    coordination_binding_page, normalize_project_path, router_home_location, watchdog_location,
-    PAGE_ROWS,
+    coordination_binding_page_with_limit, normalize_project_path, router_home_location,
+    watchdog_location, RECORD_LIST_PROTOCOL_MAX_PAGE,
 };
 use crate::auth::AuthContext;
 use crate::routes::oauth_accounts::TURN_USAGE_BATCH_SIZE;
 use crate::routes::{
     civil_from_unix_secs, local_now, local_utc_offset_seconds, pricing, query_param,
-    require_owner_id, sha256_hex, unix_secs_from_civil, v4_bad_request,
-    v4_conditional_read_response, v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes,
-    RouteStorageError,
+    require_owner_id, unix_secs_from_civil, v4_bad_request, v4_conditional_read_response,
+    v4_storage_problem, v4_unauthorized, CivilDateTime, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
@@ -288,21 +287,51 @@ pub(in crate::routes) async fn list_month_day_projections(
     Some(out)
 }
 
-/// Persist a validated daily projection via `record.put` with CAS `expected_version`.
-/// Skips silently if encoded JSON exceeds `MAX_LEGACY_DOCUMENT_BYTES` (8 MiB)
-/// and ignores `database_conflict` cleanly since the next read reconciles stamps.
-pub(in crate::routes) async fn save_persisted_day_projection(
-    routes: &NativeRoutes,
+/// Streaming `io::Write` sink that counts encoded JSON bytes and computes
+/// SHA-256 in a single pass without allocating a multi-MB `Vec<u8>` buffer.
+struct CountingSha256 {
+    hasher: sha2::Sha256,
+    len: usize,
+}
+
+impl CountingSha256 {
+    fn new() -> Self {
+        Self {
+            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+            len: 0,
+        }
+    }
+
+    fn finish_hex16(self) -> (usize, String) {
+        let full = hex::encode(sha2::Digest::finalize(self.hasher));
+        (self.len, full[..16].to_owned())
+    }
+}
+
+impl std::io::Write for CountingSha256 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        sha2::Digest::update(&mut self.hasher, buf);
+        self.len = self.len.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn prepare_persisted_projection_put(
     doc: &PersistedDayProjection,
     expected_version: i64,
-) -> Option<i64> {
-    let encoded_bytes = serde_json::to_vec(doc).ok()?;
-    if encoded_bytes.len() > MAX_PERSISTED_PROJECTION_BYTES {
+) -> Option<(Map<String, Value>, String)> {
+    let value = serde_json::to_value(doc).ok()?;
+    let mut counter = CountingSha256::new();
+    serde_json::to_writer(&mut counter, &value).ok()?;
+    let (encoded_len, digest) = counter.finish_hex16();
+    if encoded_len > MAX_PERSISTED_PROJECTION_BYTES {
         return None;
     }
-    let value = serde_json::to_value(doc).ok()?;
     let key = day_projection_key(doc.owner_id, &doc.date);
-    let digest = &sha256_hex(&encoded_bytes)[..16];
     let cmd_id = format!("payroll-proj:{key}:{expected_version}:{digest}");
     let mut put_payload = Map::new();
     put_payload.insert(
@@ -313,9 +342,43 @@ pub(in crate::routes) async fn save_persisted_day_projection(
     put_payload.insert("user_id".to_owned(), Value::from(doc.owner_id));
     put_payload.insert("value".to_owned(), value);
     put_payload.insert("expected_version".to_owned(), Value::from(expected_version));
+    Some((put_payload, cmd_id))
+}
+
+/// Persist a validated daily projection via `record.put` with CAS `expected_version`.
+/// Skips silently if encoded JSON exceeds `MAX_LEGACY_DOCUMENT_BYTES` (8 MiB)
+/// and ignores `database_conflict` cleanly since the next read reconciles stamps.
+pub(in crate::routes) async fn save_persisted_day_projection(
+    routes: &NativeRoutes,
+    doc: &PersistedDayProjection,
+    expected_version: i64,
+) -> Option<i64> {
+    let (put_payload, cmd_id) = prepare_persisted_projection_put(doc, expected_version)?;
     match routes
         .command("record.put", put_payload, Some(cmd_id))
         .await
+    {
+        Ok(stored) => stored
+            .get("version")
+            .and_then(Value::as_i64)
+            .or(Some(expected_version + 1)),
+        Err(_) => None,
+    }
+}
+
+async fn save_persisted_day_projection_via_store(
+    store: &Arc<dyn crate::routes::ApiStoragePort>,
+    doc: &PersistedDayProjection,
+    expected_version: i64,
+) -> Option<i64> {
+    let (put_payload, cmd_id) = prepare_persisted_projection_put(doc, expected_version)?;
+    match crate::routes::storage_port::port_command_async(
+        store,
+        "record.put",
+        put_payload,
+        Some(cmd_id),
+    )
+    .await
     {
         Ok(stored) => stored
             .get("version")
@@ -348,12 +411,35 @@ struct OwnerPayrollState {
 #[derive(Default)]
 pub(in crate::routes) struct OfficePayrollCache {
     gates: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<OwnerPayrollState>>>>,
+    pending_persists: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl OfficePayrollCache {
     fn owner_gate(&self, owner: i64) -> Arc<tokio::sync::Mutex<OwnerPayrollState>> {
         let mut guard = self.gates.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(guard.entry(owner).or_default())
+    }
+
+    fn track_persist(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut guard = self
+            .pending_persists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    pub(in crate::routes) async fn flush_pending(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self
+                .pending_persists
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
     }
 }
 
@@ -823,8 +909,21 @@ async fn load_binding_directory(
     };
     let mut after_key = String::new();
     loop {
-        let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
-        for row in rows.iter().take(PAGE_ROWS) {
+        let rows = coordination_binding_page_with_limit(
+            routes,
+            owner_id,
+            &after_key,
+            RECORD_LIST_PROTOCOL_MAX_PAGE,
+        )
+        .await?;
+        let count = rows.len();
+        let last_key = rows
+            .last()
+            .and_then(|row| row.get("key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        for row in &rows {
             let Some(val) = row.get("value").and_then(Value::as_object) else {
                 continue;
             };
@@ -847,13 +946,10 @@ async fn load_binding_directory(
                 dir.by_coordinator.insert(conv_id.to_owned(), project);
             }
         }
-        if rows.len() <= PAGE_ROWS {
+        if count < RECORD_LIST_PROTOCOL_MAX_PAGE || last_key.is_empty() || last_key == after_key {
             break;
         }
-        let Some(last_key) = rows[PAGE_ROWS - 1].get("key").and_then(Value::as_str) else {
-            break;
-        };
-        after_key = last_key.to_owned();
+        after_key = last_key;
     }
     Ok(dir)
 }
@@ -1241,64 +1337,73 @@ async fn read_office_payroll(
     let any_miss = !misses.is_empty();
 
     let mut partial = false;
-    for chunk in misses.chunks(TURN_USAGE_BATCH_SIZE) {
-        let payloads: Vec<Map<String, Value>> =
-            chunk.iter().map(|(_, _, _, req)| req.clone()).collect();
-        match routes.query_many("conversation.turn_usage", payloads).await {
-            Ok(projections) => {
-                for ((attr, stamp, fallback_model, _), projection) in chunk.iter().zip(projections)
-                {
-                    let proj_settings = projection
-                        .pointer("/metadata/settings")
-                        .and_then(Value::as_object);
-                    let conv_model = proj_settings
-                        .and_then(|s| non_empty_str(s, &["model", "preset"]))
-                        .unwrap_or(fallback_model.as_str());
-                    let turns = projection
-                        .get("turns")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let totals =
-                        compile_turns_day_cost(turns, conv_model, &pricing_data, usd_to_cny);
-                    if let Some(stamp) = stamp {
-                        date_cache
-                            .entries
-                            .insert(attr.conv_id.clone(), (*stamp, totals.clone()));
-                        any_entry_changed = true;
-                    }
-                    if !totals.is_empty() {
-                        resolved.push((
-                            ConvAttribution {
-                                conv_id: attr.conv_id.clone(),
-                                title: attr.title.clone(),
-                                dept_key: attr.dept_key.clone(),
-                                dept_kind: attr.dept_kind,
-                                coordinator_id: attr.coordinator_id.clone(),
-                                is_lead: attr.is_lead,
-                            },
-                            totals,
-                        ));
+    if !misses.is_empty() {
+        let chunk_results =
+            futures_util::future::join_all(misses.chunks(TURN_USAGE_BATCH_SIZE).map(|chunk| {
+                let payloads: Vec<Map<String, Value>> =
+                    chunk.iter().map(|(_, _, _, req)| req.clone()).collect();
+                routes.query_many("conversation.turn_usage", payloads)
+            }))
+            .await;
+        for (chunk, chunk_res) in misses.chunks(TURN_USAGE_BATCH_SIZE).zip(chunk_results) {
+            match chunk_res {
+                Ok(projections) => {
+                    for ((attr, stamp, fallback_model, _), projection) in
+                        chunk.iter().zip(projections)
+                    {
+                        let proj_settings = projection
+                            .pointer("/metadata/settings")
+                            .and_then(Value::as_object);
+                        let conv_model = proj_settings
+                            .and_then(|s| non_empty_str(s, &["model", "preset"]))
+                            .unwrap_or(fallback_model.as_str());
+                        let turns = projection
+                            .get("turns")
+                            .and_then(Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let totals =
+                            compile_turns_day_cost(turns, conv_model, &pricing_data, usd_to_cny);
+                        if let Some(stamp) = stamp {
+                            date_cache
+                                .entries
+                                .insert(attr.conv_id.clone(), (*stamp, totals.clone()));
+                            any_entry_changed = true;
+                        }
+                        if !totals.is_empty() {
+                            resolved.push((
+                                ConvAttribution {
+                                    conv_id: attr.conv_id.clone(),
+                                    title: attr.title.clone(),
+                                    dept_key: attr.dept_key.clone(),
+                                    dept_kind: attr.dept_kind,
+                                    coordinator_id: attr.coordinator_id.clone(),
+                                    is_lead: attr.is_lead,
+                                },
+                                totals,
+                            ));
+                        }
                     }
                 }
+                Err(err)
+                    if err.code == "deadline_elapsed"
+                        || err.code.contains("timeout")
+                        || err.retryable =>
+                {
+                    partial = true;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err)
-                if err.code == "deadline_elapsed"
-                    || err.code.contains("timeout")
-                    || err.retryable =>
-            {
-                partial = true;
-                break;
-            }
-            Err(err) => return Err(err),
         }
     }
 
-    // Persist exact-invalidation daily projection to durable storage when complete
-    // and anything changed or no durable projection existed yet.
-    if !partial && (any_miss || any_entry_changed || any_pruned || !date_cache.had_persisted_record)
+    // Build exact-invalidation daily projection snapshot and flush asynchronously
+    // off the GET read path after releasing the per-owner mutex so WAL sync never
+    // stalls the HTTP response.
+    let persist_job = if !partial
+        && (any_miss || any_entry_changed || any_pruned || !date_cache.had_persisted_record)
     {
-        if let Some(expected_ver) = date_cache.persisted_version {
+        date_cache.persisted_version.map(|expected_ver| {
             let entries: BTreeMap<String, PersistedConvEntry> = date_cache
                 .entries
                 .iter()
@@ -1323,14 +1428,31 @@ async fn read_office_payroll(
                 pricing_hash,
                 entries,
             };
-            if let Some(new_ver) = save_persisted_day_projection(routes, &doc, expected_ver).await {
-                date_cache.persisted_version = Some(new_ver);
-                date_cache.had_persisted_record = true;
-            }
-        }
-    }
+            (doc, expected_ver)
+        })
+    } else {
+        None
+    };
 
     drop(cache);
+
+    if let Some((doc, expected_ver)) = persist_job {
+        let store = routes.store_arc();
+        let gate_bg = Arc::clone(&gate);
+        let date_owned = doc.date.clone();
+        let handle = crate::spawn_task(async move {
+            if let Some(new_ver) =
+                save_persisted_day_projection_via_store(&store, &doc, expected_ver).await
+            {
+                let mut state = gate_bg.lock().await;
+                if let Some(day_state) = state.by_date.get_mut(&date_owned) {
+                    day_state.persisted_version = Some(new_ver);
+                    day_state.had_persisted_record = true;
+                }
+            }
+        });
+        routes.office_payroll_cache.track_persist(handle);
+    }
 
     let mut company = ConvDayTotals::default();
     let mut active_conversations: i64 = 0;
@@ -1943,6 +2065,7 @@ mod tests {
         let cold_tu = store.turn_usage_items.load(Ordering::SeqCst);
         let cold_rpcs = store.rpc_round_trips.load(Ordering::SeqCst);
         assert_eq!(res1["company"]["activeConversations"], 350);
+        routes_1.flush_office_payroll_persistence().await;
 
         // Phase 2: Cold AFTER RESTART (new NativeRoutes with empty in-memory cache, same durable store)
         let routes_2 = NativeRoutes::with_store(store.clone());

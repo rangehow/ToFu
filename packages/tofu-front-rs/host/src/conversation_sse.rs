@@ -1343,6 +1343,7 @@ pub struct ConversationSse {
     broker: Arc<ConversationWakeBroker>,
     config: ConversationSseConfig,
     watch_started: AtomicBool,
+    watch_connected: Arc<AtomicBool>,
     watch_stop: Arc<AtomicBool>,
     watch_cancellation: Arc<Cancellation>,
 }
@@ -1368,6 +1369,7 @@ impl ConversationSse {
             broker: ConversationWakeBroker::new(),
             config,
             watch_started: AtomicBool::new(false),
+            watch_connected: Arc::new(AtomicBool::new(false)),
             watch_stop: Arc::new(AtomicBool::new(false)),
             watch_cancellation: Arc::new(Cancellation::new()),
         })
@@ -1385,12 +1387,19 @@ impl ConversationSse {
         &self.config.server_boot_id
     }
 
+    /// True once the storage commit-watch loop has completed at least one live
+    /// watch exchange and has not disconnected or errored since.
+    pub(crate) fn is_watch_connected(&self) -> bool {
+        self.watch_connected.load(Ordering::Acquire)
+    }
+
     pub(crate) fn ensure_watch_started(&self) {
         if self.watch_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let store = Arc::clone(&self.store);
         let broker = Arc::clone(&self.broker);
+        let connected = Arc::clone(&self.watch_connected);
         let stop = Arc::clone(&self.watch_stop);
         let cancellation = Arc::clone(&self.watch_cancellation);
         let interval = self.config.heartbeat_interval;
@@ -1423,26 +1432,31 @@ impl ConversationSse {
                 match outcome {
                     Ok(None) => {
                         // Store does not expose a commit-watch loop (e.g. test mock).
+                        connected.store(false, Ordering::Release);
                         return;
                     }
                     Ok(Some(Ok(response))) => {
                         if stop.load(Ordering::Acquire) {
+                            connected.store(false, Ordering::Release);
                             return;
                         }
                         if let Some((next_cursor, scopes)) =
                             parse_watch_response(&cursor, &response)
                         {
+                            connected.store(true, Ordering::Release);
                             if let Some(invalidation) = scopes {
                                 broker.committed_scopes(invalidation.as_deref());
                             }
                             cursor = next_cursor;
                         } else {
+                            connected.store(false, Ordering::Release);
                             cursor = Value::Null;
                             broker.committed_scopes(None);
                             tokio::time::sleep(backoff).await;
                         }
                     }
                     Ok(Some(Err(_))) | Err(_) => {
+                        connected.store(false, Ordering::Release);
                         if stop.load(Ordering::Acquire) {
                             return;
                         }

@@ -670,6 +670,150 @@ pub(crate) fn read_persisted_positions(
     Ok(selected)
 }
 
+/// Off-lock pre-validated, pre-framed, and pre-hashed stream segments ready
+/// for O(1) publication under the global authority lock once the expected
+/// sequence fence matches `committed_event_count + 1`.
+pub(crate) struct PreEncodedStreamAppend {
+    key: StreamKey,
+    expected_next_sequence: u64,
+    segments: Vec<(SegmentReference, crate::block::PreparedBlockPayload)>,
+    commit_record: Vec<u8>,
+    block_ids: Vec<BlockId>,
+    event_count: u32,
+    last_sequence: u64,
+    segment_count: u16,
+}
+
+/// Validates, partitions, encodes, and BLAKE3-hashes all stream segments for
+/// an append completely outside the global authority mutex.
+pub(crate) fn preencode_stream_append(
+    key: &StreamKey,
+    expected_next_sequence: u64,
+    events: &[StreamEvent],
+) -> io::Result<PreEncodedStreamAppend> {
+    if expected_next_sequence == 0 {
+        return Err(invalid_data("stream sequence overflow"));
+    }
+    if events.is_empty() || u32::try_from(events.len()).is_err() {
+        return Err(invalid_input("stream append event count is invalid"));
+    }
+    let _append_bytes = events.iter().try_fold(0_usize, |total, event| {
+        event.validate()?;
+        total
+            .checked_add(event.encoded_len())
+            .ok_or_else(|| invalid_input("stream append byte count overflow"))
+    })?;
+    expected_next_sequence
+        .checked_add(events.len() as u64)
+        .ok_or_else(|| invalid_input("stream append would exhaust its cursor space"))?;
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut first_sequence = expected_next_sequence;
+    while start < events.len() {
+        let mut used = segment_header_len(key);
+        let mut end = start;
+        while end < events.len() && used + events[end].encoded_len() <= SEGMENT_TARGET_BYTES {
+            used += events[end].encoded_len();
+            end += 1;
+        }
+        if end == start {
+            return Err(invalid_input("stream event cannot fit in one segment"));
+        }
+        let segment_events = &events[start..end];
+        let encoded = {
+            let _encode =
+                crate::request_profile::Probe::new(crate::request_profile::STREAM_SEGMENT_ENCODE);
+            encode_segment(key, first_sequence, segment_events)?
+        };
+        let prepared =
+            crate::block::PreparedBlockSource::capture_shared(std::sync::Arc::new(encoded))?;
+        let block_id = prepared.id();
+        let reference = SegmentReference {
+            block_id,
+            event_count: segment_events.len() as u32,
+            minimum_created_at_ms: segment_events
+                .iter()
+                .map(|event| event.created_at_ms)
+                .min()
+                .unwrap(),
+            maximum_created_at_ms: segment_events
+                .iter()
+                .map(|event| event.created_at_ms)
+                .max()
+                .unwrap(),
+        };
+        segments.push((reference, prepared));
+        first_sequence = first_sequence
+            .checked_add(segment_events.len() as u64)
+            .ok_or_else(|| invalid_data("stream sequence overflow"))?;
+        start = end;
+    }
+    let event_count = events.len() as u32;
+    let last_sequence = expected_next_sequence
+        .checked_add(event_count as u64 - 1)
+        .ok_or_else(|| invalid_input("stream append would exhaust its cursor space"))?;
+    let segment_count = u16::try_from(segments.len())
+        .map_err(|_| invalid_input("stream append creates too many segments"))?;
+    let refs: Vec<SegmentReference> = segments.iter().map(|(r, _)| r.clone()).collect();
+    let block_ids = refs.iter().map(|segment| segment.block_id).collect();
+    let commit = StreamCommit {
+        key: key.clone(),
+        first_sequence: expected_next_sequence,
+        event_count,
+        segments: refs,
+    };
+    let commit_record = commit.encode()?;
+    Ok(PreEncodedStreamAppend {
+        key: key.clone(),
+        expected_next_sequence,
+        segments,
+        commit_record,
+        block_ids,
+        event_count,
+        last_sequence,
+        segment_count,
+    })
+}
+
+/// Publishes an already-encoded and pre-hashed stream append under the global
+/// authority mutex after checking the expected sequence fence in O(1).
+pub(crate) fn publish_preencoded_append(
+    engine: &Engine,
+    committed_event_count: u64,
+    preencoded: PreEncodedStreamAppend,
+) -> io::Result<PreparedStreamAppend> {
+    let actual_next_sequence = committed_event_count
+        .checked_add(1)
+        .ok_or_else(|| invalid_data("stream sequence overflow"))?;
+    if preencoded.expected_next_sequence != actual_next_sequence {
+        return Err(conflict("stream expected-position witness changed"));
+    }
+    let mut segment_refs = Vec::with_capacity(preencoded.segments.len());
+    for (reference, payload) in preencoded.segments {
+        let bytes = payload.byte_len();
+        {
+            let _publish = crate::request_profile::Probe::new(
+                crate::request_profile::STREAM_SEGMENT_FRESH_PUBLISH,
+            );
+            engine.write_block_fresh_prepared(&payload)?;
+        }
+        crate::request_profile::work(crate::request_profile::Work::FreshStreamSegments, 1);
+        crate::request_profile::work(crate::request_profile::Work::FreshStreamBytes, bytes as u64);
+        segment_refs.push(reference);
+    }
+    Ok(PreparedStreamAppend {
+        expected_engine_sequence: engine.state().durable_sequence,
+        key: preencoded.key,
+        first_sequence: actual_next_sequence,
+        last_sequence: preencoded.last_sequence,
+        event_count: preencoded.event_count,
+        segment_count: preencoded.segment_count,
+        segments: segment_refs,
+        block_ids: preencoded.block_ids,
+        commit_record: preencoded.commit_record,
+    })
+}
+
 pub(crate) fn prepare_persisted_append(
     engine: &Engine,
     key: &StreamKey,

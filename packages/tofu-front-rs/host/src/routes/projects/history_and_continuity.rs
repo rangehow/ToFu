@@ -543,6 +543,29 @@ pub(in crate::routes) async fn coordinator_progress_summary(
     Ok(Some(summary))
 }
 
+fn extract_scoped_progress_head(
+    raw: &Value,
+    owner: i64,
+    project: &str,
+    conversation: &str,
+    revision: i64,
+) -> Option<Map<String, Value>> {
+    raw.as_object()
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_object)
+        .filter(|val| {
+            val.get("scope")
+                .and_then(Value::as_object)
+                .is_some_and(|s| {
+                    s.get("owner").and_then(is_strict_int) == Some(owner)
+                        && s.get("projectPath").and_then(Value::as_str) == Some(project)
+                        && s.get("coordinatorId").and_then(Value::as_str) == Some(conversation)
+                        && s.get("bindingRevision").and_then(is_strict_int) == Some(revision)
+                })
+        })
+        .cloned()
+}
+
 pub(in crate::routes) async fn read_progress_head(
     routes: &NativeRoutes,
     owner: i64,
@@ -559,22 +582,58 @@ pub(in crate::routes) async fn read_progress_head(
     gp.insert("key".to_owned(), Value::String(key));
     gp.insert("user_id".to_owned(), Value::from(owner));
     let raw = routes.query("record.get", gp).await?;
-    let head = raw
-        .as_object()
-        .and_then(|r| r.get("value"))
-        .and_then(Value::as_object)
-        .filter(|val| {
-            val.get("scope")
-                .and_then(Value::as_object)
-                .is_some_and(|s| {
-                    s.get("owner").and_then(is_strict_int) == Some(owner)
-                        && s.get("projectPath").and_then(Value::as_str) == Some(project)
-                        && s.get("coordinatorId").and_then(Value::as_str) == Some(conversation)
-                        && s.get("bindingRevision").and_then(is_strict_int) == Some(revision)
-                })
+    Ok(extract_scoped_progress_head(
+        &raw,
+        owner,
+        project,
+        conversation,
+        revision,
+    ))
+}
+
+/// Pipelined batch `record.get` for Coordinator progress heads across all bound projects.
+pub(in crate::routes) async fn read_progress_heads_batch(
+    routes: &NativeRoutes,
+    owner: i64,
+    bindings: &[super::super::router::CoordinationBinding],
+) -> Vec<Result<Option<Map<String, Value>>, ProjectRouteError>> {
+    if bindings.is_empty() {
+        return Vec::new();
+    }
+    let payloads: Vec<Map<String, Value>> = bindings
+        .iter()
+        .map(|binding| {
+            let mut gp = Map::new();
+            gp.insert(
+                "namespace".to_owned(),
+                Value::String(PROGRESS_HEAD_NAMESPACE.to_owned()),
+            );
+            gp.insert(
+                "key".to_owned(),
+                Value::String(progress_head_key(owner, &binding.project_path)),
+            );
+            gp.insert("user_id".to_owned(), Value::from(owner));
+            gp
         })
-        .cloned();
-    Ok(head)
+        .collect();
+    routes
+        .query_many_results("record.get", payloads)
+        .await
+        .into_iter()
+        .zip(bindings.iter())
+        .map(|(res, binding)| {
+            res.map(|raw| {
+                extract_scoped_progress_head(
+                    &raw,
+                    owner,
+                    &binding.project_path,
+                    &binding.conversation_id,
+                    binding.revision,
+                )
+            })
+            .map_err(ProjectRouteError::from)
+        })
+        .collect()
 }
 
 fn build_task_history_entry(

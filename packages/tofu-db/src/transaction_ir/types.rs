@@ -1114,6 +1114,10 @@ pub enum TransactionIrStep {
         logical_key: String,
         slot: usize,
     },
+    HybridIndexSearch {
+        request: crate::hybrid_index::HybridSearchRequest,
+        slot: usize,
+    },
     VersionedDocumentList {
         include_value: bool,
         start: EntityKey,

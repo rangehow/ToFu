@@ -38,7 +38,9 @@ pub(super) use projects_plugins::{
     compile_log_aggregate, compile_plugin, compile_project_brain, compile_project_relink,
     compile_recent_project,
 };
-pub(super) use record::{compile_record, record_composite_key, record_key};
+pub(super) use record::{
+    compile_hybrid_index_search, compile_record, record_composite_key, record_key,
+};
 pub(super) use research::compile_research;
 pub(super) use scheduler::compile_scheduler;
 pub(crate) use scheduler::scheduler_create_document;

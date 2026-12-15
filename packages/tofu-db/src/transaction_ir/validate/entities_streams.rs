@@ -24,6 +24,7 @@ pub(super) fn validate_step(
         | TransactionIrStep::ToolResultArtifactPrune { slot, .. }
         | TransactionIrStep::EntityRead { slot, .. }
         | TransactionIrStep::VersionedDocumentGet { slot, .. }
+        | TransactionIrStep::HybridIndexSearch { slot, .. }
         | TransactionIrStep::VersionedDocumentList { slot, .. }
         | TransactionIrStep::VersionedDocumentDelete { slot, .. }
         | TransactionIrStep::IndexedStreamList { slot, .. }
@@ -305,6 +306,7 @@ pub(super) fn validate_step(
             logical_key,
             ..
         } => namespace.len() + logical_key.len(),
+        TransactionIrStep::HybridIndexSearch { request, .. } => request.validate()?,
         TransactionIrStep::VersionedDocumentDelete {
             namespace,
             logical_key,

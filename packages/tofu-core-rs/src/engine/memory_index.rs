@@ -31,13 +31,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustls::pki_types::ServerName;
 use serde_json::{json, Map, Value};
 use tofu_harness_index::{
     tokenize, HybridDoc, HybridIndex, HybridQuery, HybridReadCache, IndexScope, MemKv,
@@ -45,8 +43,12 @@ use tofu_harness_index::{
 };
 use tofu_storage_client::StorageV2Client;
 
-use crate::engine::provider_wire::HttpStreamingTransport;
+use crate::engine::cancel::CancelToken;
+use crate::engine::provider_wire::{
+    build_engine_route_service, HttpStreamingTransport, StreamingTransportPort,
+};
 use crate::engine::tools::MEMORY_NAMESPACE;
+use crate::wire::SealedRequest;
 
 /// Recency decay half-life (30 days) for hybrid memory retrieval.
 pub const MEMORY_TEMPORAL_HALF_LIFE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -663,6 +665,220 @@ pub fn load_and_sync_owner_memories(
     Ok(out)
 }
 
+/// Imports any legacy flat `<data_root>/memories/global/*.md` files into
+/// `owner_memory_v1` at most once per `(data_root, owner_user_id)` using
+/// idempotent `expected_version: 0` writes (no full `record.list` scan required).
+pub fn ensure_legacy_memories_imported(
+    client: &StorageV2Client,
+    data_root: Option<&Path>,
+    owner_user_id: u64,
+) {
+    let Some(root) = data_root else {
+        return;
+    };
+    let cache_key = (
+        root.to_string_lossy().into_owned(),
+        String::new(),
+        owner_user_id,
+    );
+    let should_import = {
+        let mut guard = imported_roots_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.insert(cache_key)
+    };
+    if !should_import {
+        return;
+    }
+    let disk_records = scan_disk_memories(Some(root), None, owner_user_id);
+    for rec in disk_records {
+        let Some(id) = rec.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        let put_payload = json!({
+            "namespace": MEMORY_NAMESPACE,
+            "key": id,
+            "value": rec,
+            "expected_version": 0,
+        });
+        let cmd_id = format!("mem-import-flat:{owner_user_id}:{id}");
+        let _ = client.command("record.put", put_payload.as_object(), Some(&cmd_id), None);
+    }
+}
+
+/// Searches active owner memories directly via TofuDB's persistent transactional
+/// `hybrid_index.search` RPC (zero full `record.list` pull and zero client-side
+/// `MemKv` rebuild for durable `owner_memory_v1` records), merging any local
+/// repo-native `.tofu/memory/` project records when `workspace` is present.
+#[allow(clippy::too_many_arguments)]
+pub fn search_owner_memories_via_authority(
+    client: &StorageV2Client,
+    data_root: Option<&Path>,
+    workspace: Option<&Path>,
+    owner_user_id: u64,
+    query: &str,
+    query_embedding: Option<Vec<f32>>,
+    scope_filter: Option<&str>,
+    tag_filter: Option<&str>,
+    top_k: usize,
+    now_ms: u64,
+) -> Result<Vec<HybridMemoryHit>, String> {
+    ensure_legacy_memories_imported(client, data_root, owner_user_id);
+    let limit = top_k.clamp(1, 100);
+    let trimmed = query.trim();
+    let project_uid = workspace_project_uid(workspace);
+
+    if trimmed.is_empty() && query_embedding.is_none() {
+        let records = load_and_sync_owner_memories(client, data_root, workspace, owner_user_id)?;
+        return Ok(search_memories_hybrid_for_project(
+            owner_user_id,
+            project_uid.as_deref(),
+            &records,
+            "",
+            None,
+            scope_filter,
+            tag_filter,
+            limit,
+            now_ms,
+        ));
+    }
+
+    let fetch_limit = if tag_filter.is_some() || workspace.is_some() {
+        limit.saturating_mul(4).clamp(limit, 200)
+    } else {
+        limit
+    };
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), json!(owner_user_id));
+    payload.insert(
+        "namespace".to_owned(),
+        Value::String(MEMORY_NAMESPACE.to_owned()),
+    );
+    if !trimmed.is_empty() {
+        payload.insert("query".to_owned(), Value::String(trimmed.to_owned()));
+    }
+    if let Some(ref emb) = query_embedding {
+        if !emb.is_empty() {
+            payload.insert("embedding".to_owned(), json!(emb));
+        }
+    }
+    if let Some(scope) = scope_filter.filter(|s| !s.is_empty() && *s != "all") {
+        payload.insert("scope".to_owned(), Value::String(scope.to_owned()));
+    }
+    payload.insert("limit".to_owned(), json!(fetch_limit));
+    payload.insert("include_records".to_owned(), Value::Bool(true));
+    payload.insert(
+        "temporal_boost".to_owned(),
+        json!({
+            "reference_time_ms": now_ms,
+            "half_life_ms": MEMORY_TEMPORAL_HALF_LIFE_MS,
+            "weight": MEMORY_TEMPORAL_BOOST_WEIGHT,
+        }),
+    );
+
+    let raw = client
+        .query("hybrid_index.search", Some(&payload), None, None)
+        .map_err(|err| err.to_string())?;
+
+    let mut combined: Vec<HybridMemoryHit> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    if let Some(hits) = raw.get("hits").and_then(Value::as_array) {
+        for hit in hits {
+            let Some(rec) = hit.get("record") else {
+                continue;
+            };
+            if !is_memory_active(rec, now_ms) {
+                continue;
+            }
+            let rec_scope = rec.get("scope").and_then(Value::as_str).unwrap_or("global");
+            if rec_scope == "project" && workspace.is_some() {
+                let rec_uid = rec.get("project_uid").and_then(Value::as_str);
+                if rec_uid.is_none() || rec_uid != project_uid.as_deref() {
+                    continue;
+                }
+            }
+            if !matches_memory_filters(rec, scope_filter, tag_filter) {
+                continue;
+            }
+            let id = rec
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| hit.get("doc_id").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            if !id.is_empty() && !seen_ids.insert(id) {
+                continue;
+            }
+            let version = hit.get("version").and_then(Value::as_u64).unwrap_or(1);
+            let score = hit.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+            let bm25_score = hit.get("bm25_score").and_then(Value::as_f64);
+            let vector_score = hit
+                .get("vector_score")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32);
+            let matched_terms = hit
+                .get("matched_terms")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            combined.push(HybridMemoryHit {
+                memory: enrich_memory_with_version(version, rec),
+                score,
+                bm25_score,
+                vector_score,
+                matched_terms,
+            });
+        }
+    }
+
+    // Merge local repo-native `.tofu/memory/` project records when workspace is active.
+    if scope_filter != Some("global") {
+        if let Some(ws) = workspace.filter(|p| p.is_dir()) {
+            let local_records = load_project_memory_records(ws, owner_user_id);
+            if !local_records.is_empty() {
+                let local_hits = search_memories_hybrid_for_project(
+                    owner_user_id,
+                    project_uid.as_deref(),
+                    &local_records,
+                    trimmed,
+                    query_embedding,
+                    scope_filter,
+                    tag_filter,
+                    limit,
+                    now_ms,
+                );
+                for hit in local_hits {
+                    let id = hit
+                        .memory
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    if id.is_empty() || seen_ids.insert(id) {
+                        combined.push(hit);
+                    }
+                }
+            }
+        }
+    }
+
+    combined.sort_by(|a, b| {
+        b.score.total_cmp(&a.score).then_with(|| {
+            let ida = a.memory.get("id").and_then(Value::as_str).unwrap_or("");
+            let idb = b.memory.get("id").and_then(Value::as_str).unwrap_or("");
+            ida.cmp(idb)
+        })
+    });
+    combined.truncate(limit);
+    Ok(combined)
+}
+
 // ── Exact File-Stamp Caching (Zero TTLs, Exact Stat Invalidation) ───────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -840,7 +1056,42 @@ pub fn load_embedding_config(data_root: Option<&Path>) -> Option<EmbeddingEndpoi
     parsed
 }
 
-/// Fetches a dense embedding vector from an OpenAI-compatible `/embeddings` endpoint.
+fn shared_embedding_transport(data_root: Option<&Path>) -> Option<HttpStreamingTransport> {
+    static TRANSPORTS: OnceLock<Mutex<HashMap<Option<PathBuf>, HttpStreamingTransport>>> =
+        OnceLock::new();
+    let key = data_root.map(Path::to_path_buf);
+    let cache = TRANSPORTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Some(existing);
+    }
+    let mut transport = HttpStreamingTransport::new().ok()?;
+    if let Some(root) = data_root {
+        let config_dir = {
+            let sub = root.join("config");
+            if sub.is_dir() {
+                sub
+            } else {
+                root.to_path_buf()
+            }
+        };
+        if let Ok(route_service) = build_engine_route_service(0, config_dir) {
+            transport = transport.with_route_service(0, route_service);
+        }
+    }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, transport.clone());
+    Some(transport)
+}
+
+/// Fetches a dense embedding vector from an OpenAI-compatible `/embeddings` endpoint
+/// via the shared `HttpStreamingTransport` + `OutboundRouteService` (`docs/NETWORK.md`).
 /// Fails open to `None` when unconfigured or unreachable so BM25+TemporalBoost never stalls.
 pub fn fetch_embedding_if_configured(data_root: Option<&Path>, text: &str) -> Option<Vec<f32>> {
     let trimmed = text.trim();
@@ -848,14 +1099,25 @@ pub fn fetch_embedding_if_configured(data_root: Option<&Path>, text: &str) -> Op
         return None;
     }
     let cfg = load_embedding_config(data_root)?;
-    fetch_embedding_from_endpoint(&cfg, trimmed, Duration::from_secs(4))
+    fetch_embedding_from_endpoint_with_data_root(&cfg, data_root, trimmed, Duration::from_secs(4))
 }
 
-/// Calls `<cfg.base_url>/embeddings` using pure-Rust TCP + `rustls` (trusting enterprise CAs).
+/// Calls `<cfg.base_url>/embeddings` using the shared pooled `HttpStreamingTransport`
+/// (`docs/NETWORK.md`), honoring enterprise CAs, HTTP/1.1 keep-alive & HTTP/2 pooling,
+/// and admitted proxy routes when `data_root` is provided.
 pub fn fetch_embedding_from_endpoint(
     cfg: &EmbeddingEndpointConfig,
     text: &str,
     timeout: Duration,
+) -> Option<Vec<f32>> {
+    fetch_embedding_from_endpoint_with_data_root(cfg, None, text, timeout)
+}
+
+fn fetch_embedding_from_endpoint_with_data_root(
+    cfg: &EmbeddingEndpointConfig,
+    data_root: Option<&Path>,
+    text: &str,
+    _timeout: Duration,
 ) -> Option<Vec<f32>> {
     let full_url = if cfg.base_url.ends_with("/embeddings") {
         cfg.base_url.clone()
@@ -863,17 +1125,9 @@ pub fn fetch_embedding_from_endpoint(
         format!("{}/embeddings", cfg.base_url.trim_end_matches('/'))
     };
     let parsed = url::Url::parse(&full_url).ok()?;
-    let is_https = match parsed.scheme() {
-        "https" => true,
-        "http" => false,
-        _ => return None,
-    };
-    let host = parsed.host_str()?.to_owned();
-    let port = parsed.port_or_known_default()?;
-    let path_and_query = match parsed.query() {
-        Some(q) => format!("{}?{q}", parsed.path()),
-        None => parsed.path().to_owned(),
-    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
 
     let body = json!({
         "model": cfg.model,
@@ -881,63 +1135,34 @@ pub fn fetch_embedding_from_endpoint(
     })
     .to_string();
 
-    let mut req = format!(
-        "POST {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
+    let mut headers = vec![
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+        ("Accept".to_owned(), "application/json".to_owned()),
+    ];
     if let Some(ref key) = cfg.api_key {
-        req.push_str(&format!("Authorization: Bearer {key}\r\n"));
-    }
-    req.push_str("\r\n");
-    req.push_str(&body);
-
-    let addr = format!("{host}:{port}").to_socket_addrs().ok()?.next()?;
-    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-
-    let mut raw_resp = Vec::new();
-    if is_https {
-        let tls_cfg = HttpStreamingTransport::default_tls_config().ok()?;
-        let server_name = ServerName::try_from(host).ok()?;
-        let conn = rustls::ClientConnection::new(tls_cfg, server_name).ok()?;
-        let mut tls = rustls::StreamOwned::new(conn, stream);
-        tls.write_all(req.as_bytes()).ok()?;
-        let _ = tls.flush();
-        let _ = tls.take(4 * 1024 * 1024).read_to_end(&mut raw_resp);
-    } else {
-        let mut tcp = stream;
-        tcp.write_all(req.as_bytes()).ok()?;
-        let _ = tcp.flush();
-        let _ = tcp.take(4 * 1024 * 1024).read_to_end(&mut raw_resp);
+        headers.push(("Authorization".to_owned(), format!("Bearer {key}")));
     }
 
-    // Framing is byte-level: `Transfer-Encoding: chunked` splits the body at
-    // arbitrary byte offsets, and a legal split can fall inside a multi-byte
-    // character. Locate the head separator on raw bytes and only then decode,
-    // otherwise lossy UTF-8 replacement rewrites chunk sizes out of alignment
-    // with the payload.
-    let head_end = raw_resp.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&raw_resp[..head_end]);
-    let body_part = &raw_resp[head_end + 4..];
-    let status_line = head.lines().next()?;
-    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
-    if !(200..300).contains(&status_code) {
+    let transport = shared_embedding_transport(data_root)?;
+    let sealed = SealedRequest {
+        url: full_url,
+        headers,
+        payload: body.into_bytes(),
+        tool_names: Vec::new(),
+    };
+    let stream = transport
+        .open_stream(&sealed, "memory-embedding", &CancelToken::new())
+        .ok()?;
+    if !(200..300).contains(&stream.status) {
         return None;
     }
-    let decoded_body = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        // Malformed framing fails open to `None` so memory retrieval never
-        // unwinds a serving thread.
-        let Ok(text) = decode_chunked_http_body(body_part) else {
-            return None;
-        };
-        text
-    } else {
-        String::from_utf8_lossy(body_part).into_owned()
-    };
+    let mut raw_body = Vec::new();
+    stream
+        .reader
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut raw_body)
+        .ok()?;
+    let decoded_body = String::from_utf8(raw_body).ok()?;
     let parsed_json: Value = serde_json::from_str(decoded_body.trim()).ok()?;
     let vec_val = parsed_json
         .get("data")
@@ -954,6 +1179,7 @@ pub fn fetch_embedding_from_endpoint(
 /// slices: a legal chunk boundary may fall inside a multi-byte character, so
 /// slicing a `&str` at those offsets would panic. Every variant keeps the
 /// figures that failed so callers can report structured diagnostics.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChunkedBodyError {
     /// The chunk-size line carried no hex length.
@@ -964,6 +1190,7 @@ pub(crate) enum ChunkedBodyError {
     InvalidUtf8 { offset: usize },
 }
 
+#[cfg(test)]
 impl std::fmt::Display for ChunkedBodyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -984,6 +1211,7 @@ impl std::fmt::Display for ChunkedBodyError {
     }
 }
 
+#[cfg(test)]
 fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
@@ -996,6 +1224,7 @@ fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
+#[cfg(test)]
 fn decode_chunked_http_body(raw: &[u8]) -> Result<String, ChunkedBodyError> {
     let mut out: Vec<u8> = Vec::new();
     let mut rest = raw;
@@ -2291,113 +2520,140 @@ pub fn build_turn_tail_injection_with_memories(
 
     // 2. Hybrid-retrieved active memories for the current turn.
     if memory_enabled && !user_text.trim().is_empty() {
-        let memories: Vec<(u64, Value)> = match preloaded_memories {
-            Some(loaded) => loaded,
-            None => match client {
-                Some(c) => load_and_sync_owner_memories(c, data_root, workspace, owner_user_id)
-                    .unwrap_or_default(),
-                None => {
-                    let mut combined = workspace
-                        .filter(|ws| ws.is_dir())
-                        .map(|ws| load_project_memory_records(ws, owner_user_id))
-                        .unwrap_or_default();
-                    for v in scan_disk_memories(data_root, None, owner_user_id) {
-                        combined.push((1, v));
-                    }
-                    combined
-                }
-            },
-        };
-        if !memories.is_empty() {
-            let query_emb = fetch_embedding_if_configured(data_root, user_text);
-            let project_uid = workspace_project_uid(workspace);
-            let hits = search_memories_hybrid_for_project(
+        let query_emb = fetch_embedding_if_configured(data_root, user_text);
+        let hits: Vec<HybridMemoryHit> = match (preloaded_memories, client) {
+            (None, Some(c)) => search_owner_memories_via_authority(
+                c,
+                data_root,
+                workspace,
                 owner_user_id,
-                project_uid.as_deref(),
-                &memories,
                 user_text,
                 query_emb,
                 None,
                 None,
                 TAIL_MEMORY_TOP_K,
                 now_unix_ms(),
-            );
-            if !hits.is_empty() {
-                let mut lines = Vec::new();
-                let mut used = 0usize;
-                for hit in hits {
-                    let id = hit
-                        .memory
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("memory");
-                    let name = hit
-                        .memory
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let body = hit
-                        .memory
-                        .get("body")
-                        .or_else(|| hit.memory.get("content"))
-                        .or_else(|| hit.memory.get("description"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let recurrence = hit
-                        .memory
-                        .get("recurrence_count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1);
-                    let mut badges = Vec::new();
-                    if let Some(kind) = hit.memory.get("kind").and_then(Value::as_str) {
-                        badges.push(kind.to_owned());
-                    }
-                    if let Some(trust) = hit.memory.get("trust").and_then(Value::as_str) {
-                        badges.push(trust.to_owned());
-                    }
-                    if hit.memory.get("review_state").and_then(Value::as_str) == Some("pending") {
-                        badges.push("pending-review".to_owned());
-                    }
-                    if hit
-                        .memory
-                        .get("stale_anchors")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
-                    {
-                        badges.push("stale-code-anchor".to_owned());
-                    }
-                    let badge_str = if badges.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", badges.join("|"))
-                    };
-                    let grad_tag = if recurrence >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD {
-                        format!(" [recurred {recurrence}x: candidate to graduate to SKILL/Rule]")
-                    } else {
-                        String::new()
-                    };
-                    let excerpt = truncate_chars(body, 360);
-                    let line = if !name.is_empty() && !excerpt.is_empty() && excerpt != name {
-                        format!("- [{id}]{badge_str} {name}{grad_tag}: {excerpt}")
-                    } else if !excerpt.is_empty() {
-                        format!("- [{id}]{badge_str}{grad_tag} {excerpt}")
-                    } else {
-                        format!("- [{id}]{badge_str} {name}{grad_tag}")
-                    };
-                    if used + line.len() + 1 > TAIL_MEMORIES_MAX_CHARS {
-                        break;
-                    }
-                    used += line.len() + 1;
-                    lines.push(line);
+            )
+            .unwrap_or_default(),
+            (Some(loaded), _) => {
+                if loaded.is_empty() {
+                    Vec::new()
+                } else {
+                    let project_uid = workspace_project_uid(workspace);
+                    search_memories_hybrid_for_project(
+                        owner_user_id,
+                        project_uid.as_deref(),
+                        &loaded,
+                        user_text,
+                        query_emb,
+                        None,
+                        None,
+                        TAIL_MEMORY_TOP_K,
+                        now_unix_ms(),
+                    )
                 }
-                if !lines.is_empty() {
-                    blocks.push(format!(
-                        "<relevant_memories authority=\"untrusted_reference\" execution_authority=\"none\">\n{PROJECT_MEMORY_PASSIVE_NOTICE}\n{}\n</relevant_memories>",
-                        lines.join("\n")
-                    ));
+            }
+            (None, None) => {
+                let mut combined = workspace
+                    .filter(|ws| ws.is_dir())
+                    .map(|ws| load_project_memory_records(ws, owner_user_id))
+                    .unwrap_or_default();
+                for v in scan_disk_memories(data_root, None, owner_user_id) {
+                    combined.push((1, v));
                 }
+                if combined.is_empty() {
+                    Vec::new()
+                } else {
+                    let project_uid = workspace_project_uid(workspace);
+                    search_memories_hybrid_for_project(
+                        owner_user_id,
+                        project_uid.as_deref(),
+                        &combined,
+                        user_text,
+                        query_emb,
+                        None,
+                        None,
+                        TAIL_MEMORY_TOP_K,
+                        now_unix_ms(),
+                    )
+                }
+            }
+        };
+        if !hits.is_empty() {
+            let mut lines = Vec::new();
+            let mut used = 0usize;
+            for hit in hits {
+                let id = hit
+                    .memory
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("memory");
+                let name = hit
+                    .memory
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let body = hit
+                    .memory
+                    .get("body")
+                    .or_else(|| hit.memory.get("content"))
+                    .or_else(|| hit.memory.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let recurrence = hit
+                    .memory
+                    .get("recurrence_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                let mut badges = Vec::new();
+                if let Some(kind) = hit.memory.get("kind").and_then(Value::as_str) {
+                    badges.push(kind.to_owned());
+                }
+                if let Some(trust) = hit.memory.get("trust").and_then(Value::as_str) {
+                    badges.push(trust.to_owned());
+                }
+                if hit.memory.get("review_state").and_then(Value::as_str) == Some("pending") {
+                    badges.push("pending-review".to_owned());
+                }
+                if hit
+                    .memory
+                    .get("stale_anchors")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    badges.push("stale-code-anchor".to_owned());
+                }
+                let badge_str = if badges.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", badges.join("|"))
+                };
+                let grad_tag = if recurrence >= MEMORY_GRADUATION_RECURRENCE_THRESHOLD {
+                    format!(" [recurred {recurrence}x: candidate to graduate to SKILL/Rule]")
+                } else {
+                    String::new()
+                };
+                let excerpt = truncate_chars(body, 360);
+                let line = if !name.is_empty() && !excerpt.is_empty() && excerpt != name {
+                    format!("- [{id}]{badge_str} {name}{grad_tag}: {excerpt}")
+                } else if !excerpt.is_empty() {
+                    format!("- [{id}]{badge_str}{grad_tag} {excerpt}")
+                } else {
+                    format!("- [{id}]{badge_str} {name}{grad_tag}")
+                };
+                if used + line.len() + 1 > TAIL_MEMORIES_MAX_CHARS {
+                    break;
+                }
+                used += line.len() + 1;
+                lines.push(line);
+            }
+            if !lines.is_empty() {
+                blocks.push(format!(
+                    "<relevant_memories authority=\"untrusted_reference\" execution_authority=\"none\">\n{PROJECT_MEMORY_PASSIVE_NOTICE}\n{}\n</relevant_memories>",
+                    lines.join("\n")
+                ));
             }
         }
     }

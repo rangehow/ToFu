@@ -64,15 +64,16 @@ use compile_conversation::{
 use compile_domains::{
     compile_artifact, compile_automation_run, compile_billing, compile_browser_site_observation,
     compile_coordinator_report, compile_credential, compile_daily_cost,
-    compile_integration_workspace, compile_invocation, compile_knowledge, compile_log_aggregate,
-    compile_model_continuation, compile_model_routing, compile_orchestration, compile_paper,
-    compile_paper_artifact, compile_paper_build_artifact, compile_paper_document,
-    compile_paper_library, compile_paper_podcast, compile_plugin, compile_project_brain,
-    compile_project_relink, compile_provider, compile_queue, compile_rate_limit,
-    compile_raw_archive, compile_receipt_prune, compile_recent_project, compile_record,
-    compile_research, compile_router_report_notice, compile_scheduler, compile_swarm,
-    compile_system, compile_task_result, compile_tenant_user, compile_timer, compile_worker_job,
-    record_composite_key, record_key, validate_desktop_response, worker_job_now,
+    compile_hybrid_index_search, compile_integration_workspace, compile_invocation,
+    compile_knowledge, compile_log_aggregate, compile_model_continuation, compile_model_routing,
+    compile_orchestration, compile_paper, compile_paper_artifact, compile_paper_build_artifact,
+    compile_paper_document, compile_paper_library, compile_paper_podcast, compile_plugin,
+    compile_project_brain, compile_project_relink, compile_provider, compile_queue,
+    compile_rate_limit, compile_raw_archive, compile_receipt_prune, compile_recent_project,
+    compile_record, compile_research, compile_router_report_notice, compile_scheduler,
+    compile_swarm, compile_system, compile_task_result, compile_tenant_user, compile_timer,
+    compile_worker_job, record_composite_key, record_key, validate_desktop_response,
+    worker_job_now,
 };
 pub(crate) use compile_domains::{
     scheduler_create_document, timer_poll_document, worker_job_request_digest,
@@ -358,6 +359,8 @@ fn compile_admitted_transaction(
         compile_router_report_notice(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("project.dispatch.") {
         project_dispatch::compile(admitted, now_unix_ms)?
+    } else if admitted.operation.name == "hybrid_index.search" {
+        compile_hybrid_index_search(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("record.") {
         compile_record(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("orchestration.")
@@ -473,6 +476,7 @@ fn is_parallel_safe(ir: &TransactionIr) -> bool {
                 | TransactionIrStep::EntityPut { .. }
                 | TransactionIrStep::EntityDelete { .. }
                 | TransactionIrStep::VersionedDocumentGet { .. }
+                | TransactionIrStep::HybridIndexSearch { .. }
                 | TransactionIrStep::VersionedDocumentList { .. }
                 | TransactionIrStep::DeviceNodeWitness { .. }
                 | TransactionIrStep::VersionedDocumentPut { .. }

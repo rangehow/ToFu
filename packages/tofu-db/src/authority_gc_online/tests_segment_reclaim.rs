@@ -1170,3 +1170,87 @@ fn consolidation_victims_stay_readable_through_handles_held_across_the_publicati
     let database = reopen(&vfs);
     assert_catalog_resolves(&vfs, &database, &packed);
 }
+
+/// Regression test for Bug #1 & Bug #2 in `online_gc`:
+/// When new blocks inside an already partially-dead payload segment become dead
+/// between Epoch 1 and Epoch 2 (continuous live traffic), monotonic bitset
+/// intersection confirms the previously-dead subset instead of resetting
+/// confirmation to 0 bytes, and `found_work` remains true so the collector does
+/// not back off to 1 hour.
+#[test]
+fn monotonic_segment_dead_bits_confirms_growing_dead_set_across_epochs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut authority = AuthorityDatabase::initialize(dir.path()).unwrap();
+    // Write 4 large values and pack their payload blocks into a single payload segment.
+    let keys: Vec<EntityKey> = (0..4u32)
+        .map(|i| EntityKey::new(7, 11, "record", format!("grow-dead-{i}").as_bytes()).unwrap())
+        .collect();
+    let mut tx = authority.begin(7, 11).unwrap();
+    for (i, k) in keys.iter().enumerate() {
+        authority
+            .entity_put(&mut tx, k.clone(), vec![(i as u8) + 1; 4096])
+            .unwrap();
+    }
+    authority.commit(tx).unwrap();
+    authority.merge_entity_overlay_fully().unwrap();
+    authority.checkpoint_wal_window().unwrap();
+
+    // Also add 3 orphan blocks and pack them together with a live block into one segment so we
+    // test monotonic dead-set growth strictly inside a single payload segment.
+    let mut orphan_ids = Vec::new();
+    for i in 0..3u8 {
+        let id = authority
+            .write_orphan_block_for_test(&vec![0xA0 + i; 4096])
+            .unwrap();
+        orphan_ids.push(id);
+    }
+    let live_blob = authority
+        .write_orphan_block_for_test(&vec![0xFF; 4096])
+        .unwrap();
+    let mut all_ids = orphan_ids.clone();
+    all_ids.push(live_blob);
+    authority.compact_payload_blocks_for_test(&all_ids).unwrap();
+
+    let db = Arc::new(Mutex::new(authority));
+    let mut budget = test_budget();
+    budget.maximum_victim_bytes = 64 * 1024 * 1024;
+    budget.maximum_blocks_per_round = 10_000;
+    let mut collector = OnlineGarbageCollector::new(budget);
+
+    // Delete keys[0] and keys[1] before Epoch 1 -> Epoch 1 observes dead set D1.
+    {
+        let mut guard = db.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard.entity_delete(&mut tx, keys[0].clone()).unwrap();
+        guard.entity_delete(&mut tx, keys[1].clone()).unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+        guard.checkpoint_wal_window().unwrap();
+    }
+    let e1 = collector.run_epoch(&db, &AtomicBool::new(false)).unwrap();
+    assert_eq!(e1, OnlineGarbageCollectionOutcome::EpochComplete);
+    assert_eq!(
+        collector.idle_interval, collector.min_epoch_interval,
+        "Epoch 1 observed pending segment dead work (Bug #2: found_work must stay true, no 1h backoff)"
+    );
+
+    // Delete keys[2] BEFORE Epoch 2 -> dead set grows (D1 ⊂ D2)!
+    // Monotonic bitset intersection must confirm D1 ∩ D2 instead of resetting to 0 bytes.
+    {
+        let mut guard = db.lock().unwrap();
+        let mut tx = guard.begin(7, 11).unwrap();
+        guard.entity_delete(&mut tx, keys[2].clone()).unwrap();
+        guard.commit(tx).unwrap();
+        guard.merge_entity_overlay_fully().unwrap();
+        guard.checkpoint_wal_window().unwrap();
+    }
+    let e2 = collector.run_epoch(&db, &AtomicBool::new(false)).unwrap();
+    assert_eq!(e2, OnlineGarbageCollectionOutcome::EpochComplete);
+    let m = metrics(&collector);
+    assert!(
+        m.total_reclaimed_blocks > 0 || m.total_reclaimed_bytes > 0,
+        "Epoch 2 must confirm intersection D1 ∩ D2 even as D2 grows: metrics={m:?}"
+    );
+    // Live key[3] must still read back with exact bytes!
+    assert_live_value(&db, &keys[3], &vec![4u8; 4096]);
+}

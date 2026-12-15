@@ -695,6 +695,84 @@ fn collect_package_ids(dir: &Path, seen_ids: &mut HashSet<String>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FlatFileStamp {
+    exists: bool,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+impl FlatFileStamp {
+    fn of(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Self {
+                        exists: true,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        len: meta.len(),
+                        mtime_sec: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let (mtime_sec, mtime_nsec) = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                        .unwrap_or((0, 0));
+                    Self {
+                        exists: true,
+                        dev: 0,
+                        ino: 0,
+                        len: meta.len(),
+                        mtime_sec,
+                        mtime_nsec,
+                    }
+                }
+            }
+            Err(_) => Self {
+                exists: false,
+                dev: 0,
+                ino: 0,
+                len: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FlatMemoryScanCacheKey {
+    data_dir: PathBuf,
+    project_path: PathBuf,
+    scope_filter: String,
+    summary: bool,
+    include_filepath: bool,
+}
+
+#[derive(Clone)]
+struct FlatMemoryScanCacheEntry {
+    watched: Vec<(PathBuf, FlatFileStamp)>,
+    memories: Vec<Value>,
+}
+
+fn flat_memory_scan_cache(
+) -> &'static Mutex<HashMap<FlatMemoryScanCacheKey, FlatMemoryScanCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<FlatMemoryScanCacheKey, FlatMemoryScanCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(super) fn scan_flat_memories(
     data_dir: &Path,
     project_path: &Path,
@@ -702,10 +780,39 @@ pub(super) fn scan_flat_memories(
     summary: bool,
     include_filepath: bool,
 ) -> Option<Vec<Value>> {
+    let cache_key = FlatMemoryScanCacheKey {
+        data_dir: data_dir.to_path_buf(),
+        project_path: project_path.to_path_buf(),
+        scope_filter: scope_filter.to_owned(),
+        summary,
+        include_filepath,
+    };
+    if let Some(cached) = {
+        let guard = flat_memory_scan_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(&cache_key).cloned()
+    } {
+        if cached
+            .watched
+            .iter()
+            .all(|(path, expected)| FlatFileStamp::of(path) == *expected)
+        {
+            return Some(cached.memories);
+        }
+    }
+
     run_storage_migrations(data_dir, project_path);
+    let mut watched: Vec<(PathBuf, FlatFileStamp)> = Vec::new();
+    let global_skills_dir = data_dir.join("skills").join("global");
+    watched.push((
+        global_skills_dir.clone(),
+        FlatFileStamp::of(&global_skills_dir),
+    ));
+
     let mut seen_ids: HashSet<String> = HashSet::new();
     // Precedence 1: server global skills packages claim their IDs first.
-    collect_package_ids(&data_dir.join("skills").join("global"), &mut seen_ids);
+    collect_package_ids(&global_skills_dir, &mut seen_ids);
 
     let mut memories: Vec<Value> = Vec::new();
     let dirs: [(PathBuf, &str); 2] = [
@@ -713,6 +820,7 @@ pub(super) fn scan_flat_memories(
         (project_path.join(".tofu").join("memories"), "project"),
     ];
     for (dir, store_scope) in dirs {
+        watched.push((dir.clone(), FlatFileStamp::of(&dir)));
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -727,6 +835,7 @@ pub(super) fn scan_flat_memories(
                 continue;
             }
             let filepath = dir.join(&name);
+            watched.push((filepath.clone(), FlatFileStamp::of(&filepath)));
             let id = name.trim_end_matches(".md");
             if seen_ids.contains(id) {
                 continue;
@@ -747,6 +856,16 @@ pub(super) fn scan_flat_memories(
             }
         }
     }
+    flat_memory_scan_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            cache_key,
+            FlatMemoryScanCacheEntry {
+                watched,
+                memories: memories.clone(),
+            },
+        );
     Some(memories)
 }
 
@@ -885,6 +1004,10 @@ pub(in crate::routes) fn memory_fs_mutex() -> &'static Mutex<()> {
 }
 
 pub(super) fn invalidate_memory_listing_snapshot(data_dir: &Path, directory: &Path, scope: &str) {
+    flat_memory_scan_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
     let canonical = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
     let material = format!("{}\0{}", canonical.to_string_lossy(), scope);
     let stem = &sha256_hex(material.as_bytes())[..32];

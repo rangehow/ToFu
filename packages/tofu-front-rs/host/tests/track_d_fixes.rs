@@ -329,6 +329,43 @@ impl ApiStoragePort for TrackDStore {
                     .collect();
                 Ok(Value::Array(rows))
             }
+            "hybrid_index.search" => {
+                let ns = payload
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("owner_memory_v1");
+                let q = payload
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                let guard = self.records.lock().unwrap();
+                let mut hits = Vec::new();
+                for ((rns, rkey), (val, ver)) in guard.iter() {
+                    if rns != ns {
+                        continue;
+                    }
+                    let hay = val.to_string().to_lowercase();
+                    if q.is_empty() || hay.contains(&q) {
+                        let doc_id = val
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(rkey)
+                            .to_owned();
+                        hits.push(json!({
+                            "doc_id": doc_id,
+                            "key": rkey,
+                            "score": 0.9,
+                            "rrf_score": 0.03,
+                            "bm25_score": 2.5,
+                            "matched_terms": [q],
+                            "record": val,
+                            "version": ver,
+                        }));
+                    }
+                }
+                Ok(json!({ "mode": "bm25", "count": hits.len(), "hits": hits }))
+            }
             "conversation.turn_usage" => {
                 let conv_id = payload["conv_id"].as_str().unwrap_or("");
                 Ok(json!({
@@ -1786,4 +1823,172 @@ async fn health_mobile_apk_qr_token_and_remote_access_mobile_link() {
         .as_str()
         .unwrap()
         .starts_with("http://my-mac.tailnet.ts.net:15000/?token=tofu_admin_"));
+}
+
+#[tokio::test]
+async fn memory_search_and_3x_promote_to_skill_work_rule_and_project_rule() {
+    let store = TrackDStore::new();
+    let host = start_host(store.clone()).await;
+
+    // 1. Seed a memory with recurrence_count = 2 (below 3x graduation gate) and one with 3.
+    store.records.lock().unwrap().insert(
+        ("owner_memory_v1".to_owned(), "1:mem-low".to_owned()),
+        (
+            json!({
+                "id": "mem-low",
+                "owner_user_id": 1,
+                "name": "Early Pattern",
+                "description": "Seen twice",
+                "body": "Run cargo fmt before landing",
+                "scope": "global",
+                "tags": ["rust"],
+                "enabled": true,
+                "status": "active",
+                "recurrence_count": 2,
+            }),
+            1,
+        ),
+    );
+    store.records.lock().unwrap().insert(
+        ("owner_memory_v1".to_owned(), "1:mem-grad".to_owned()),
+        (
+            json!({
+                "id": "mem-grad",
+                "owner_user_id": 1,
+                "name": "Isolated Worktree Landing",
+                "description": "Always use tofu-project-cli land",
+                "body": "Never reset shared checkout; verify in isolated worktree then land.",
+                "scope": "global",
+                "tags": ["git", "workflow"],
+                "enabled": true,
+                "status": "active",
+                "recurrence_count": 3,
+                "graduation_proposal": "Recurred 3x",
+            }),
+            1,
+        ),
+    );
+
+    // 2. GET /api/v4/memory/search with empty query returns clean 200.
+    let empty_search = send(
+        host.addr,
+        "GET",
+        "/api/v4/memory/search",
+        &[AUTH_ADMIN],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        empty_search.status,
+        200,
+        "empty search: {}",
+        empty_search.text()
+    );
+    assert_eq!(empty_search.json()["data"]["count"], 0);
+
+    // 2b. GET /api/v4/memory/search?q=worktree returns matching memory via hybrid_index.search.
+    let hit_search = send(
+        host.addr,
+        "GET",
+        "/api/v4/memory/search?q=worktree",
+        &[AUTH_ADMIN],
+        b"",
+    )
+    .await;
+    assert_eq!(hit_search.status, 200, "hit search: {}", hit_search.text());
+    assert_eq!(hit_search.json()["data"]["count"], 1);
+    assert_eq!(hit_search.json()["data"]["memories"][0]["id"], "mem-grad");
+
+    // 3. POST promote with invalid target -> 400.
+    let bad_target = send(
+        host.addr,
+        "POST",
+        "/api/v4/memory/mem-grad/promote",
+        &[AUTH_ADMIN, JSON_CT],
+        br#"{"target":"invalid"}"#,
+    )
+    .await;
+    assert_eq!(bad_target.status, 400);
+
+    // 4. POST promote on recurrence_count=2 without force -> 409 Conflict.
+    let too_early = send(
+        host.addr,
+        "POST",
+        "/api/v4/memory/mem-low/promote",
+        &[AUTH_ADMIN, JSON_CT],
+        br#"{"target":"skill"}"#,
+    )
+    .await;
+    assert_eq!(
+        too_early.status,
+        409,
+        "expected 409 below 3x: {}",
+        too_early.text()
+    );
+
+    // 5. POST promote on recurrence_count=3 -> skill (writes SKILL.md).
+    let promo_skill = send(
+        host.addr,
+        "POST",
+        "/api/v4/memory/mem-grad/promote",
+        &[AUTH_ADMIN, JSON_CT],
+        br#"{"target":"skill"}"#,
+    )
+    .await;
+    assert_eq!(
+        promo_skill.status,
+        200,
+        "promote skill: {}",
+        promo_skill.text()
+    );
+    let skill_path = promo_skill.json()["data"]["artifact"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let skill_md = std::fs::read_to_string(&skill_path).expect("SKILL.md written");
+    assert!(skill_md.contains("Isolated Worktree Landing"));
+    assert!(skill_md.contains("tofu-project-cli land"));
+
+    // 6. POST promote -> work_rule (writes durable My Context work_rule).
+    let promo_rule = send(
+        host.addr,
+        "POST",
+        "/api/v4/memory/mem-grad/promote",
+        &[AUTH_ADMIN, JSON_CT],
+        br#"{"target":"work_rule"}"#,
+    )
+    .await;
+    assert_eq!(
+        promo_rule.status,
+        200,
+        "promote work_rule: {}",
+        promo_rule.text()
+    );
+    assert_eq!(promo_rule.json()["data"]["artifact"]["kind"], "work_rule");
+    assert_eq!(
+        promo_rule.json()["data"]["artifact"]["item"]["type"],
+        "work_rule"
+    );
+
+    // 7. POST promote -> project_rule (writes .tofu/memory/RULES.md).
+    let proj_dir = tempfile::tempdir().unwrap();
+    let promo_proj = send(
+        host.addr,
+        "POST",
+        "/api/v4/memory/mem-grad/promote",
+        &[AUTH_ADMIN, JSON_CT],
+        &serde_json::to_vec(&json!({
+            "target": "project_rule",
+            "project_path": proj_dir.path().to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        promo_proj.status,
+        200,
+        "promote project_rule: {}",
+        promo_proj.text()
+    );
+    assert!(proj_dir.path().join(".tofu/memory/RULES.md").is_file());
 }

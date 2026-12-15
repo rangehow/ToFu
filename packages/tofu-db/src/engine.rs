@@ -2962,7 +2962,7 @@ impl Engine {
         let retired_segment = self
             .blocks
             .payload_segment_store()?
-            .open_segment(segment_id)?;
+            .open_segment_cached(segment_id)?;
         let all_block_ids = retired_segment.block_ids().collect::<Vec<_>>();
         let mut retained_ids = live_block_ids.to_vec();
         retained_ids.sort_unstable();
@@ -3131,7 +3131,7 @@ impl Engine {
         let retired_segment = self
             .blocks
             .payload_segment_store()?
-            .open_segment(segment_id)?;
+            .open_segment_cached(segment_id)?;
         let all_block_ids = retired_segment.block_ids().collect::<Vec<_>>();
         let mut retained_ids = retained_ids.to_vec();
         retained_ids.sort_unstable();
@@ -3990,6 +3990,17 @@ impl Engine {
         })
     }
 
+    /// O(1) peek under lock: if foreground commits appended new WAL bytes
+    /// after `prestage_rotation_handover` finished, returns the barrier and
+    /// target length so the rotation driver can drop the authority lock and
+    /// await the WAL fsync off-mutex before entering `rotation.prepare`.
+    pub(crate) fn rotation_handover_unsynced_wal(&self) -> Option<(crate::wal::WalBarrier, u64)> {
+        if self.state.sealed_log.is_some() || self.wal.unsynced_bytes() == 0 {
+            return None;
+        }
+        Some((self.wal_barrier.clone()?, self.wal.len()))
+    }
+
     /// Opens the in-flight rotation's online-GC window (rule S9), seeded with
     /// the staged history segments the snapshot took out of engine state.
     fn open_rotation_gc_window(&mut self, staged_history: &[HistorySegmentReference]) {
@@ -4031,13 +4042,16 @@ impl Engine {
     /// no transaction bytes are copied to it.
     #[cfg(test)]
     fn seal_wal_for_checkpoint(&mut self) -> io::Result<()> {
-        self.seal_wal_for_checkpoint_with_prestaged(None)
+        if let Some(mut predecessor) = self.seal_wal_for_checkpoint_with_prestaged(None)? {
+            predecessor.trim_preallocated_tail()?;
+        }
+        Ok(())
     }
 
     fn seal_wal_for_checkpoint_with_prestaged(
         &mut self,
         prestaged: Option<PreStagedWal>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<ActiveLog>> {
         let _stage = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_ROTATION_GENERATION_HANDOVER,
         );
@@ -4047,15 +4061,15 @@ impl Engine {
         // The handover changes no engine state before its CONTROL publication
         // succeeds (a successor file it created is reused by the retry), so a
         // missed barrier deadline before publication abandons it without
-        // latching. Sync pending WAL bytes once before trimming and publish
-        // CONTROL once with the combined handover state (subsuming any dirty
-        // CONTROL fields carried in `self.state`).
+        // latching. Sync pending WAL bytes once before publishing CONTROL;
+        // trimming the sealed predecessor's preallocated zero-tail runs
+        // off-mutex after the swap so `set_len` + `fsync` never holds the
+        // global authority lock.
         if let Err(error) = self.wal.sync_pending() {
             let error = abandon_if_uncovered("WAL generation handover", error);
             self.latch_unless_abandoned(&error);
             return Err(error);
         }
-        self.wal.trim_preallocated_tail()?;
         let generation = self
             .state
             .active_log_generation
@@ -4099,10 +4113,10 @@ impl Engine {
         if let Some(barrier) = &self.wal_barrier {
             successor.attach_barrier(barrier);
         }
-        self.wal = successor;
+        let predecessor = std::mem::replace(&mut self.wal, successor);
         self.state = next;
         self.control_dirty = false;
-        Ok(())
+        Ok(Some(predecessor))
     }
 
     fn prepare_rotation_checkpoint_inner(
@@ -4139,10 +4153,13 @@ impl Engine {
             .map_or(self.state.checkpoint_hash, |reference| {
                 reference.terminal_hash
             });
-        if self.rotation_driver_attached && self.state.sealed_log.is_none() {
-            let _hold = crate::authority_watch::AuthorityHoldTimer::probe("rotation.handover");
-            self.seal_wal_for_checkpoint_with_prestaged(prestaged)?;
-        }
+        let sealed_predecessor_wal =
+            if self.rotation_driver_attached && self.state.sealed_log.is_none() {
+                let _hold = crate::authority_watch::AuthorityHoldTimer::probe("rotation.handover");
+                self.seal_wal_for_checkpoint_with_prestaged(prestaged)?
+            } else {
+                None
+            };
         let covered = Arc::new(std::mem::take(&mut self.committed));
         self.rotation_read_batches.push(Arc::clone(&covered));
         Ok(RotationCheckpointPreparation::Ready(Box::new(
@@ -4168,6 +4185,7 @@ impl Engine {
                 vfs: Arc::clone(&self.vfs),
                 sealed_log: self.state.sealed_log.clone(),
                 next_active_log_generation,
+                sealed_predecessor_wal,
             },
         )))
     }
@@ -4292,6 +4310,7 @@ impl Engine {
             payload_index_root_id,
             payload_routing,
             indexed_payload_ids,
+            preencoded_manifest: _,
         } = outcome;
         let mut segments = history_manifest_segments;
         segments.extend(new_references);
@@ -4444,6 +4463,7 @@ impl Engine {
             payload_index_root_id,
             payload_routing,
             indexed_payload_ids,
+            preencoded_manifest: _,
         } = outcome;
         let mut segments = snapshot.history_manifest_segments;
         segments.extend(new_references);
@@ -5150,6 +5170,20 @@ pub(crate) struct PreparedRotationCheckpoint {
     vfs: Arc<dyn crate::vfs::Vfs>,
     next_active_log_generation: u64,
     sealed_log: Option<crate::control::SealedLog>,
+    /// Sealed predecessor WAL detached under `rotation.prepare` so its
+    /// preallocated zero-tail is trimmed off-mutex before segment encoding.
+    sealed_predecessor_wal: Option<ActiveLog>,
+}
+
+impl PreparedRotationCheckpoint {
+    /// Trims any unused preallocated zero-tail from the sealed predecessor WAL
+    /// outside the authority mutex. Idempotent; no-op once already trimmed.
+    pub(crate) fn trim_sealed_predecessor_wal(&mut self) -> io::Result<()> {
+        if let Some(mut predecessor) = self.sealed_predecessor_wal.take() {
+            predecessor.trim_preallocated_tail()?;
+        }
+        Ok(())
+    }
 }
 
 /// Pre-create the next-generation WAL file off the authority mutex. The
@@ -5332,6 +5366,10 @@ pub(crate) struct RotationSegmentOutcome {
     payload_index_root_id: Option<BlockId>,
     payload_routing: Option<crate::history_payload::RoutingRoot>,
     indexed_payload_ids: BTreeSet<BlockId>,
+    /// Pre-encoded `HistoryManifest`, its encoded pages, and root `BlockId`
+    /// computed off-mutex in Phase 2 so `prepare_rotation_publication` skips
+    /// manifest segment cloning and BLAKE3 page encoding under the lock.
+    preencoded_manifest: Option<Box<(HistoryManifest, Vec<Vec<u8>>, BlockId)>>,
 }
 
 /// Phase 2 of the mutex-free rotation checkpoint: encode the covered prefix
@@ -5407,11 +5445,30 @@ pub(crate) fn encode_rotation_segments(
         .as_ref()
         .map(|root| snapshot.blocks.put_loose(&root.encode()?))
         .transpose()?;
+    let preencoded_manifest = if let Some(sealed) = snapshot.sealed_log.as_ref() {
+        let mut segments =
+            Vec::with_capacity(snapshot.history_manifest_segments.len() + new_references.len());
+        segments.extend_from_slice(&snapshot.history_manifest_segments);
+        segments.extend(new_references.iter().cloned());
+        let mut manifest = HistoryManifest {
+            manifest_page_ids: Vec::new(),
+            checkpoint_sequence: sealed.terminal_sequence,
+            checkpoint_hash: sealed.terminal_hash,
+            payload_index_root_id,
+            segments,
+        };
+        let manifest_pages = manifest.encode_pages()?;
+        let manifest_id = BlockId::for_payload(manifest_pages.last().unwrap());
+        Some(Box::new((manifest, manifest_pages, manifest_id)))
+    } else {
+        None
+    };
     Ok(RotationSegmentOutcome {
         new_references,
         payload_index_root_id,
         payload_routing,
         indexed_payload_ids,
+        preencoded_manifest,
     })
 }
 

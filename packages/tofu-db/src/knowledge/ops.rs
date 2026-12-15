@@ -135,6 +135,8 @@ pub enum KnowledgeRequest {
         tokens: Vec<String>,
         document_id: String,
         limit: u64,
+        query: Option<String>,
+        embedding: Option<Vec<f32>>,
     },
     OwnerClear,
 }
@@ -365,8 +367,12 @@ impl KnowledgeRequest {
                 tokens,
                 document_id,
                 limit,
+                query,
+                embedding,
             } => {
-                if tokens.is_empty()
+                let has_query = query.as_deref().is_some_and(|q| !q.trim().is_empty());
+                let has_embedding = embedding.as_ref().is_some_and(|e| !e.is_empty());
+                if (tokens.is_empty() && !has_query && !has_embedding)
                     || tokens.len() > MAX_KNOWLEDGE_SEARCH_TOKENS
                     || !(1..=MAX_KNOWLEDGE_PAGE_ROWS as u64).contains(limit)
                     || document_id.chars().count() > MAX_KNOWLEDGE_DOCUMENT_ID_CHARACTERS
@@ -383,6 +389,28 @@ impl KnowledgeRequest {
                             "knowledge search byte overflow",
                         )
                     })?;
+                }
+                if let Some(q) = query {
+                    if q.chars().count() > 4096 {
+                        return Err(invalid_input("invalid knowledge search query"));
+                    }
+                    bytes = bytes.checked_add(q.len()).ok_or_else(|| {
+                        crate::resource_exhaustion::accounting_overflow(
+                            "knowledge search byte overflow",
+                        )
+                    })?;
+                }
+                if let Some(emb) = embedding {
+                    if emb.len() > 8192 || !emb.iter().all(|v| v.is_finite()) {
+                        return Err(invalid_input("invalid knowledge search embedding"));
+                    }
+                    bytes = bytes
+                        .checked_add(emb.len().saturating_mul(4))
+                        .ok_or_else(|| {
+                            crate::resource_exhaustion::accounting_overflow(
+                                "knowledge search byte overflow",
+                            )
+                        })?;
                 }
                 bytes
             }
@@ -599,6 +627,7 @@ fn document_patch(
     let mut assets = list_document_assets(database, transaction, document_id)?;
     let contribution_before = contribution(&record.scope, &assets);
 
+    let old_scope = record.scope.clone();
     if let Some(scope) = scope {
         record.scope = scope.to_owned();
     }
@@ -649,6 +678,50 @@ fn document_patch(
     }
 
     write_document_record(database, transaction, &record, now_unix_ms)?;
+    if old_scope != record.scope {
+        let chunk_prefix = document_raw(&record.id)?;
+        let chunk_rows = scan_prefix(
+            database,
+            transaction,
+            KNOWLEDGE_CHUNK_DOCUMENT_NAMESPACE,
+            &chunk_prefix,
+            MAX_KNOWLEDGE_CHUNKS_PER_DOCUMENT,
+        )?;
+        let mut docs = Vec::with_capacity(chunk_rows.len());
+        let created_at_ms = (record.updated_at.max(0.0) * 1000.0) as u64;
+        let doc_scoped = is_scoped(&record.scope);
+        for (chunk_key, _) in chunk_rows {
+            let (chunk_document_id, chunk_ordinal) = parse_chunk_key(chunk_key.key_bytes())?;
+            if let Some(chunk) =
+                read_chunk_record(database, transaction, &chunk_document_id, chunk_ordinal)?
+            {
+                let hybrid_text = format!(
+                    "{}\n{}\n{}\n{}",
+                    record.name, chunk.section, chunk.content, chunk.search_text
+                );
+                if !hybrid_text.trim().is_empty() {
+                    docs.push(tofu_harness_index::HybridDoc {
+                        id: crate::hybrid_index::knowledge_chunk_doc_id(&record.id, chunk.ordinal),
+                        text: hybrid_text,
+                        embedding: chunk.embedding.clone(),
+                        namespace: record.scope.clone(),
+                        metadata: json!({
+                            "document_id": record.id,
+                            "ordinal": chunk.ordinal,
+                            "scoped": doc_scoped,
+                        }),
+                        created_at_ms,
+                    });
+                }
+            }
+        }
+        crate::hybrid_index::sync_knowledge_chunks_upsert(
+            database,
+            transaction,
+            transaction.owner_user_id(),
+            &docs,
+        )?;
+    }
     let contribution_after = contribution(&record.scope, &assets);
     adjust_owner_index(
         database,
@@ -1258,6 +1331,33 @@ fn asset_update(
                 &chunk,
                 now_unix_ms,
             )?;
+            let hybrid_text = format!(
+                "{}\n{}\n{}\n{}",
+                document.name, chunk.section, chunk.content, chunk.search_text
+            );
+            if !hybrid_text.trim().is_empty() {
+                let doc = tofu_harness_index::HybridDoc {
+                    id: crate::hybrid_index::knowledge_chunk_doc_id(
+                        &chunk_document_id,
+                        chunk.ordinal,
+                    ),
+                    text: hybrid_text,
+                    embedding: chunk.embedding.clone(),
+                    namespace: document.scope.clone(),
+                    metadata: json!({
+                        "document_id": chunk_document_id,
+                        "ordinal": chunk.ordinal,
+                        "scoped": is_scoped(&document.scope),
+                    }),
+                    created_at_ms: (document.updated_at.max(0.0) * 1000.0) as u64,
+                };
+                crate::hybrid_index::sync_knowledge_chunks_upsert(
+                    database,
+                    transaction,
+                    transaction.owner_user_id(),
+                    &[doc],
+                )?;
+            }
         }
     }
     encode_response(&json!({
@@ -1492,7 +1592,161 @@ fn search_candidates(
     tokens: &[String],
     document_id: &str,
     limit: u64,
+    query: Option<&str>,
+    embedding: Option<&[f32]>,
 ) -> io::Result<Vec<u8>> {
+    let query_text = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if tokens.is_empty() {
+                None
+            } else {
+                Some(tokens.join(" "))
+            }
+        });
+    let query_embedding = embedding.filter(|e| !e.is_empty()).map(|e| e.to_vec());
+    if query_text.is_none() && query_embedding.is_none() {
+        return encode_response(&Value::Array(Vec::new()));
+    }
+
+    // 1. Primary path: persistent transactional `tofu-harness-index` BM25+HNSW
+    //    hybrid index (`knowledge_chunks_v1`), accelerated by `HybridReadCache`.
+    let mut metadata_eq = std::collections::BTreeMap::new();
+    if !document_id.is_empty() {
+        metadata_eq.insert(
+            "document_id".to_owned(),
+            Value::String(document_id.to_owned()),
+        );
+    } else {
+        metadata_eq.insert("scoped".to_owned(), Value::Bool(true));
+    }
+    let hybrid_query = tofu_harness_index::HybridQuery {
+        text: query_text.clone(),
+        embedding: query_embedding,
+        namespace: None,
+        metadata_eq,
+        limit: limit as usize,
+        ..tofu_harness_index::HybridQuery::default()
+    };
+    let owner_user_id = transaction.owner_user_id();
+    let hybrid_hits = match crate::hybrid_index::search_documents(
+        database,
+        transaction,
+        owner_user_id,
+        crate::hybrid_index::KNOWLEDGE_CHUNKS_NAMESPACE,
+        &hybrid_query,
+    ) {
+        Ok(hits) => hits,
+        Err(
+            tofu_harness_index::IndexError::DimensionMismatch { .. }
+            | tofu_harness_index::IndexError::InvalidVector(_),
+        ) if hybrid_query.text.is_some() => {
+            let mut text_only = hybrid_query;
+            text_only.embedding = None;
+            crate::hybrid_index::search_documents(
+                database,
+                transaction,
+                owner_user_id,
+                crate::hybrid_index::KNOWLEDGE_CHUNKS_NAMESPACE,
+                &text_only,
+            )
+            .unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    };
+
+    if !hybrid_hits.is_empty() {
+        let mut document_cache: HashMap<String, Option<DocumentRecord>> = HashMap::new();
+        let mut rows = Vec::with_capacity(hybrid_hits.len());
+        for hit in hybrid_hits {
+            let Some(candidate_doc_id) = hit
+                .metadata
+                .get("document_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| hit.doc_id.rsplit_once(':').map(|(d, _)| d.to_owned()))
+            else {
+                continue;
+            };
+            let Some(chunk_ordinal) =
+                hit.metadata
+                    .get("ordinal")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        hit.doc_id
+                            .rsplit_once(':')
+                            .and_then(|(_, ord)| ord.parse::<u64>().ok())
+                    })
+            else {
+                continue;
+            };
+            if !document_id.is_empty() && candidate_doc_id != document_id {
+                continue;
+            }
+            let document = match document_cache.get(&candidate_doc_id) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let loaded = read_document_record(database, transaction, &candidate_doc_id)?;
+                    document_cache.insert(candidate_doc_id.clone(), loaded.clone());
+                    loaded
+                }
+            };
+            let Some(document) = document else {
+                continue;
+            };
+            if document_id.is_empty() && !is_scoped(&document.scope) {
+                continue;
+            }
+            let Some(chunk) =
+                read_chunk_record(database, transaction, &document.id, chunk_ordinal)?
+            else {
+                continue;
+            };
+            let next = read_chunk_record(database, transaction, &document.id, chunk_ordinal + 1)?;
+            let refs = list_chunk_refs(database, transaction, &document.id, chunk_ordinal)?;
+            let mut assets = Vec::with_capacity(refs.len());
+            for reference in refs {
+                if let Some(asset) = read_asset_record(database, transaction, &reference.id)? {
+                    assets.push(asset_json(&asset));
+                }
+            }
+            let matched_terms = if !hit.matched_terms.is_empty() {
+                hit.matched_terms.len() as u64
+            } else {
+                tokens
+                    .iter()
+                    .filter(|t| chunk.terms.iter().any(|ct| ct == *t))
+                    .count() as u64
+            };
+            // Negative BM25 convention mirrors SQLite FTS5 (`(-bm25_score).max(0.0)`
+            // in `tofu-knowledge-studio` and `routes/knowledge.rs`).
+            let bm25_score = hit.bm25_score.map(|s| -s.max(0.0)).unwrap_or(0.0);
+            rows.push(json!({
+                "document_id": document.id,
+                "name": document.name,
+                "kind": document.kind,
+                "ordinal": chunk_ordinal,
+                "section": chunk.section,
+                "location": chunk.location,
+                "content": chunk.content,
+                "next_content": next.as_ref().map_or("", |chunk| chunk.content.as_str()),
+                "next_section": next.as_ref().map_or("", |chunk| chunk.section.as_str()),
+                "assets": assets,
+                "matched_terms": matched_terms,
+                "bm25_score": bm25_score,
+                "vector_score": hit.vector_score,
+                "rrf_score": hit.rrf_score,
+                "hybrid_score": hit.score,
+            }));
+        }
+        if !rows.is_empty() {
+            return encode_response(&Value::Array(rows));
+        }
+    }
+
+    // 2. Fallback for legacy pre-index documents stored only in `KNOWLEDGE_TERM_NAMESPACE`.
     if tokens.is_empty() {
         return encode_response(&Value::Array(Vec::new()));
     }
@@ -1782,7 +2036,18 @@ pub(crate) fn execute(
             tokens,
             document_id,
             limit,
-        } => search_candidates(database, transaction, tokens, document_id, *limit).map(Some),
+            query,
+            embedding,
+        } => search_candidates(
+            database,
+            transaction,
+            tokens,
+            document_id,
+            *limit,
+            query.as_deref(),
+            embedding.as_deref(),
+        )
+        .map(Some),
         KnowledgeRequest::OwnerClear => owner_clear(database, transaction).map(Some),
     }
 }

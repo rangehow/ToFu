@@ -10,10 +10,330 @@
 //! The response grows with priced Turns, never with transcript bytes; the
 //! stored `usage` and `apiRounds` are only read.
 use super::*;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 /// Projection fields that attribute a Turn's usage to a model and provider.
 const USAGE_ATTRIBUTION_FIELDS: [&str; 5] =
     ["model", "preset", "effort", "provider_id", "providerId"];
+
+/// Receipt fields retained per `apiRounds` entry by `usage_row`.
+const API_ROUND_RECEIPT_FIELDS: [&str; 13] = [
+    "usageReceiptId",
+    "taskId",
+    "sourceRound",
+    "round",
+    "model",
+    "provider_id",
+    "providerId",
+    "accountId",
+    "subscriptionProvider",
+    "requestTimestampMs",
+    "pricingEvidence",
+    "usage",
+    "cost",
+];
+
+/// Selective usage-only Turn extract decoded directly from validated JSON bytes
+/// without constructing `serde_json::Value` trees for multi-MB `segments`,
+/// `toolRounds`, `thinking`, `timingTrace`, or `content` bodies.
+struct UsageTurnExtract {
+    created_at: u64,
+    has_projection_head: bool,
+    projection: Option<Map<String, Value>>,
+}
+
+struct UsageTurnSeed {
+    include_content_chars: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for UsageTurnSeed {
+    type Value = UsageTurnExtract;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UsageTurnSeed {
+    type Value = UsageTurnExtract;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a Turn document object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut created_at: u64 = 0;
+        let mut has_projection_head = false;
+        let mut projection: Option<Map<String, Value>> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "createdAt" => {
+                    let val = map.next_value::<Value>()?;
+                    created_at = val.as_u64().unwrap_or(0);
+                }
+                "_projectionHead" => {
+                    let val = map.next_value::<Value>()?;
+                    if !val.is_null() {
+                        has_projection_head = true;
+                    }
+                }
+                "projection" => {
+                    projection = map.next_value_seed(UsageProjectionOptionSeed {
+                        include_content_chars: self.include_content_chars,
+                    })?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(UsageTurnExtract {
+            created_at,
+            has_projection_head,
+            projection,
+        })
+    }
+}
+
+struct UsageProjectionOptionSeed {
+    include_content_chars: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for UsageProjectionOptionSeed {
+    type Value = Option<Map<String, Value>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UsageProjectionOptionSeed {
+    type Value = Option<Map<String, Value>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a Turn projection object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut proj = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "timestamp" | "usage" | "model" | "preset" | "effort" | "provider_id"
+                | "providerId" => {
+                    proj.insert(key, map.next_value::<Value>()?);
+                }
+                "apiRounds" => {
+                    let rounds = map.next_value_seed(UsageApiRoundsSeed)?;
+                    if let Some(arr) = rounds {
+                        proj.insert("apiRounds".to_owned(), Value::Array(arr));
+                    }
+                }
+                "content" if self.include_content_chars > 0 => {
+                    let val = map.next_value::<Value>()?;
+                    if let Some(s) = val.as_str() {
+                        let clipped: String = s.chars().take(self.include_content_chars).collect();
+                        proj.insert("content".to_owned(), Value::String(clipped));
+                    }
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Some(proj))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct UsageApiRoundsSeed;
+
+impl<'de> DeserializeSeed<'de> for UsageApiRoundsSeed {
+    type Value = Option<Vec<Value>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UsageApiRoundsSeed {
+    type Value = Option<Vec<Value>>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an apiRounds array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut rounds = Vec::new();
+        while let Some(item) = seq.next_element_seed(UsageApiRoundItemSeed)? {
+            rounds.push(item);
+        }
+        Ok(Some(rounds))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct UsageApiRoundItemSeed;
+
+impl<'de> DeserializeSeed<'de> for UsageApiRoundItemSeed {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UsageApiRoundItemSeed {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("an apiRounds element")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut obj = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if API_ROUND_RECEIPT_FIELDS.contains(&key.as_str()) {
+                obj.insert(key, map.next_value::<Value>()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(Value::from(v))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Value::Array(Vec::new()))
+    }
+}
+
+/// Extract ONLY usage-relevant fields from a stored Turn document.
+///
+/// For settled Turns (no `_projectionHead`), parses raw bytes with a selective
+/// `IgnoredAny` visitor so multi-MB `segments`, `toolRounds`, `thinking`,
+/// `timingTrace`, and `content` bodies are skipped without allocating `Value`
+/// DOM trees. Live Turns with `_projectionHead` fall back to `materialize_turn`
+/// to reconstruct their active projection head cleanly.
+fn read_turn_usage_extract(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    stored: &[u8],
+    include_content_chars: usize,
+) -> io::Result<(u64, Map<String, Value>)> {
+    let (_, bytes) = crate::versioned_document::materialize_stored_document_bounded(
+        database,
+        transaction.tenant_id(),
+        transaction.owner_user_id(),
+        stored,
+        DOCUMENT_IDENTITY,
+        crate::generated_tofudb_ir::MAX_TURN_SNAPSHOT_BYTES,
+    )?;
+    let mut de = serde_json::Deserializer::from_slice(&bytes);
+    let extract = UsageTurnSeed {
+        include_content_chars,
+    }
+    .deserialize(&mut de)
+    .map_err(|_| invalid_data("turn document is malformed"))?;
+    de.end()
+        .map_err(|_| invalid_data("turn document is malformed"))?;
+    if !extract.has_projection_head {
+        let projection = extract
+            .projection
+            .ok_or_else(|| invalid_data("turn projection is malformed"))?;
+        return Ok((extract.created_at, projection));
+    }
+    // Live unsettled Turn with a `_projectionHead` patch chain: materialize full head.
+    let mut turn = materialize_turn(database, transaction, stored)?;
+    let created_at = turn.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+    let projection = turn
+        .remove("projection")
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .ok_or_else(|| invalid_data("turn projection is malformed"))?;
+    Ok((created_at, projection))
+}
 
 pub(crate) struct MainLaneUsage {
     pub message_count: u64,
@@ -125,21 +445,15 @@ fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "turn usage read deadline elapsed")
 }
 
-/// Push the usage row of one materialized Turn when its time is in the window.
-fn push_turn_row(
+/// Push the usage row of one extracted Turn when its time is in the window.
+fn push_extracted_turn_row(
     rows: &mut Vec<Value>,
-    turn: &Map<String, Value>,
+    created_at: u64,
+    projection: &Map<String, Value>,
     index: u64,
     window: (i64, i64),
 ) -> io::Result<()> {
-    let projection = turn
-        .get("projection")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid_data("turn projection is malformed"))?;
-    let time = effective_activity_timestamp(
-        projection.get("timestamp"),
-        turn.get("createdAt").and_then(Value::as_u64).unwrap_or(0),
-    );
+    let time = effective_activity_timestamp(projection.get("timestamp"), created_at);
     // Zero is "no usable time": the caller places such a row by position.
     if time != 0 && !in_window(time, window) {
         return Ok(());
@@ -249,8 +563,9 @@ fn legacy_rows(
             if deadline_elapsed() {
                 return Err(timed_out());
             }
-            let turn = materialize_turn(database, transaction, &stored)?;
-            push_turn_row(rows, &turn, position, window)?;
+            let (created_at, projection) =
+                read_turn_usage_extract(database, transaction, &stored, 0)?;
+            push_extracted_turn_row(rows, created_at, &projection, position, window)?;
             position += 1;
         }
         if entry_count < INDEX_PAGE_ROWS {
@@ -306,12 +621,9 @@ pub(crate) fn main_lane(
     let title_fallback = if title_fallback_characters == 0 {
         String::new()
     } else {
-        let turn = materialize_turn(database, transaction, &first)?;
-        let projection = turn
-            .get("projection")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid_data("turn projection is malformed"))?;
-        content_prefix(projection, title_fallback_characters)
+        let (_, projection) =
+            read_turn_usage_extract(database, transaction, &first, title_fallback_characters)?;
+        content_prefix(&projection, title_fallback_characters)
     };
     let mut rows = Vec::new();
     // A lane without a maintained count predates the index: read it exactly.
@@ -339,8 +651,9 @@ pub(crate) fn main_lane(
                         &lane_index_key(transaction, conversation_id, "main", ordinal)?,
                     )?
                     .ok_or_else(|| invalid_data("Turn activity index has no lane entry"))?;
-                let turn = materialize_turn(database, transaction, &stored)?;
-                push_turn_row(&mut rows, &turn, index, window)?;
+                let (created_at, projection) =
+                    read_turn_usage_extract(database, transaction, &stored, 0)?;
+                push_extracted_turn_row(&mut rows, created_at, &projection, index, window)?;
             }
             lane_count
         }
@@ -509,6 +822,191 @@ mod tests {
         assert_eq!(
             read(&database).err().map(|error| error.kind()),
             Some(io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn usage_extract_skips_heavy_segments_and_matches_materialize_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut write = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        crate::conversation_header::create(
+            &database,
+            &mut write,
+            &crate::conversation_header::CreateRequest {
+                conversation_id: "heavy-usage-conv".to_owned(),
+                title: "Heavy Turn".to_owned(),
+                settings_json: b"{}".to_vec(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                committed_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let heavy_segments: Vec<Value> = (0..100)
+            .map(|i| json!({"type": "text", "text": format!("seg-{i}-{}", "z".repeat(4096))}))
+            .collect();
+        let heavy_rounds: Vec<Value> = (0..20)
+            .map(|i| json!({"round": i, "tool": "shell", "output": "a".repeat(8192)}))
+            .collect();
+        let proj = json!({
+            "content": "y".repeat(65_536),
+            "thinking": "t".repeat(32_768),
+            "segments": heavy_segments,
+            "toolRounds": heavy_rounds,
+            "timestamp": 250,
+            "model": "claude-opus-4-6",
+            "providerId": "anthropic",
+            "usage": {"prompt_tokens": 12345, "completion_tokens": 678},
+            "apiRounds": [
+                {"round": 1, "model": "claude-opus-4-6", "usageReceiptId": "rcpt-1", "usage": {"prompt_tokens": 12345}, "cost": {"costUsd": 0.42}, "rawDump": "x".repeat(4096)}
+            ],
+        });
+        append_settled(
+            &database,
+            &mut write,
+            &AppendSettledRequest {
+                conversation_id: "heavy-usage-conv".to_owned(),
+                actor: "assistant".to_owned(),
+                status: "completed".to_owned(),
+                projection_json: serde_json::to_vec(&proj).unwrap(),
+                projection_timestamp: None,
+                settlement_json: b"{}".to_vec(),
+                lane_id: "main".to_owned(),
+                command_id: "heavy-cmd-1".to_owned(),
+                kind: "fixture".to_owned(),
+                run_id: String::new(),
+                turn_id: "heavy-turn-1".to_owned(),
+                attempt_id: None,
+                created_at_ms: 250,
+                committed_at_ms: 250,
+                defaults: TurnDefaults {
+                    allow_create: false,
+                    title: String::new(),
+                    settings_json: b"{}".to_vec(),
+                    created_at_ms: 250,
+                },
+            },
+        )
+        .unwrap();
+        database.commit(write).unwrap();
+
+        let mut tx = database.begin(7, 11).unwrap();
+        let key = lane_index_key(&tx, "heavy-usage-conv", "main", 0).unwrap();
+        let stored = database.entity_get(&mut tx, &key).unwrap().unwrap();
+        let full = materialize_turn(&database, &mut tx, &stored).unwrap();
+        let (created_fast, extracted) =
+            read_turn_usage_extract(&database, &mut tx, &stored, 0).unwrap();
+        assert_eq!(
+            created_fast,
+            full.get("createdAt").and_then(Value::as_u64).unwrap_or(0)
+        );
+        assert_eq!(extracted.get("timestamp"), Some(&json!(250)));
+        assert_eq!(
+            extracted.get("model").and_then(Value::as_str),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            extracted.get("providerId").and_then(Value::as_str),
+            Some("anthropic")
+        );
+        assert_eq!(
+            extracted.get("usage"),
+            Some(&json!({"prompt_tokens": 12345, "completion_tokens": 678}))
+        );
+        let rounds = extracted
+            .get("apiRounds")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0]["usageReceiptId"], "rcpt-1");
+        assert!(rounds[0].get("rawDump").is_none());
+        assert!(extracted.get("segments").is_none());
+        assert!(extracted.get("toolRounds").is_none());
+    }
+
+    #[test]
+    #[ignore = "explicit release benchmark: read_turn_usage_extract vs full materialize_turn on multi-MB turn"]
+    fn bench_usage_extract_vs_materialize_multimb_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut write = database.begin_with_identity_claim_scopes(7, 11).unwrap();
+        crate::conversation_header::create(
+            &database,
+            &mut write,
+            &crate::conversation_header::CreateRequest {
+                conversation_id: "bench-heavy-conv".to_owned(),
+                title: "Heavy Bench".to_owned(),
+                settings_json: b"{}".to_vec(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                committed_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let heavy_segments: Vec<Value> = (0..250)
+            .map(|i| json!({"type": "text", "id": format!("s-{i}"), "text": "b".repeat(8192)}))
+            .collect();
+        let proj = json!({
+            "content": "c".repeat(262_144),
+            "segments": heavy_segments,
+            "timestamp": 500,
+            "model": "claude-opus-4-6",
+            "providerId": "anthropic",
+            "usage": {"prompt_tokens": 50_000, "completion_tokens": 2_000},
+            "apiRounds": [{"round": 1, "usageReceiptId": "r-1", "cost": {"costUsd": 1.25}}],
+        });
+        let raw_bytes = serde_json::to_vec(&proj).unwrap();
+        let raw_len = raw_bytes.len();
+        append_settled(
+            &database,
+            &mut write,
+            &AppendSettledRequest {
+                conversation_id: "bench-heavy-conv".to_owned(),
+                actor: "assistant".to_owned(),
+                status: "completed".to_owned(),
+                projection_json: raw_bytes,
+                projection_timestamp: None,
+                settlement_json: b"{}".to_vec(),
+                lane_id: "main".to_owned(),
+                command_id: "heavy-bench-cmd".to_owned(),
+                kind: "fixture".to_owned(),
+                run_id: String::new(),
+                turn_id: "heavy-bench-turn".to_owned(),
+                attempt_id: None,
+                created_at_ms: 500,
+                committed_at_ms: 500,
+                defaults: TurnDefaults {
+                    allow_create: false,
+                    title: String::new(),
+                    settings_json: b"{}".to_vec(),
+                    created_at_ms: 500,
+                },
+            },
+        )
+        .unwrap();
+        database.commit(write).unwrap();
+
+        let mut tx = database.begin(7, 11).unwrap();
+        let key = lane_index_key(&tx, "bench-heavy-conv", "main", 0).unwrap();
+        let stored = database.entity_get(&mut tx, &key).unwrap().unwrap();
+        let iters = 50usize;
+        let t_full = std::time::Instant::now();
+        for _ in 0..iters {
+            let full = materialize_turn(&database, &mut tx, &stored).unwrap();
+            std::hint::black_box(full);
+        }
+        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t_fast = std::time::Instant::now();
+        for _ in 0..iters {
+            let fast = read_turn_usage_extract(&database, &mut tx, &stored, 0).unwrap();
+            std::hint::black_box(fast);
+        }
+        let fast_ms = t_fast.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!(
+            "BENCH_USAGE_EXTRACT_MULTIMB payload_bytes={raw_len} materialize_turn_ms={full_ms:.3} usage_extract_ms={fast_ms:.3} speedup={:.2}x",
+            full_ms / fast_ms.max(0.001)
         );
     }
 }

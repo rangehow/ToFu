@@ -810,6 +810,7 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "goal.run.latest",
     "goal.run.start",
     "goal.run.transition",
+    "hybrid_index.search",
     "integration.event.record",
     "integration.status",
     "integration.workspace.claim_next",

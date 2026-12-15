@@ -91,6 +91,7 @@ impl ApiStoragePort for Wave7MockStore {
                     None => Ok(Value::Null),
                 }
             }
+            "hybrid_index.search" => Ok(json!({ "mode": "bm25", "count": 0, "hits": [] })),
             "record.list" => {
                 let ns = payload
                     .get("namespace")

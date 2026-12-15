@@ -1483,10 +1483,12 @@ impl PayloadSegmentStore {
     }
 
     pub fn set_open_segment_cache_budget_bytes(&self, budget_bytes: usize) -> io::Result<()> {
-        self.open_cache
+        let mut cache = self
+            .open_cache
             .write()
-            .map_err(|_| io::Error::other("open segment cache lock was poisoned"))?
-            .budget_bytes = budget_bytes;
+            .map_err(|_| io::Error::other("open segment cache lock was poisoned"))?;
+        cache.budget_bytes = budget_bytes;
+        cache.evict_to_budget();
         Ok(())
     }
 
@@ -1929,8 +1931,6 @@ const LOCATION_POSITION_BITS: u32 = 16;
 const LOCATION_ORDINAL_BITS: u32 = 12;
 const LOCATION_PREFIX_MASK: u64 = u64::MAX << (LOCATION_ORDINAL_BITS + LOCATION_POSITION_BITS);
 const LOCATION_ORDINAL_MASK: u64 = ((1 << LOCATION_ORDINAL_BITS) - 1) << LOCATION_POSITION_BITS;
-/// The most entries one table can hold: every ordinal at every position.
-const MAX_LOCATION_ENTRIES: usize = 1 << (LOCATION_ORDINAL_BITS + LOCATION_POSITION_BITS);
 const _: () = assert!(MAX_SEGMENT_BLOCKS <= 1 << LOCATION_POSITION_BITS);
 const _: () = assert!(crate::payload_manifest::MAX_PAYLOAD_SEGMENTS <= 1 << LOCATION_ORDINAL_BITS);
 
@@ -1960,17 +1960,60 @@ impl LocationRun {
     }
 }
 
-/// Multi-run logarithmic (Bentley-Saxe) catalog location index.
+/// One positioned run inside [`CatalogLocationTable`].
 ///
-/// Pure segment additions share every untouched [`LocationRun`] zero-copy via
-/// `Arc` and only sort the newly added segment(s), merging trailing runs when
-/// `runs[k - 1].entries.len() <= runs[k].entries.len()` (at most
-/// `ceil(log2(blocks))` runs, zero tuning parameters). Segment drops rebuild
-/// only the affected run(s), reusing retired spare allocations when available.
+/// Immutable `run` arrays are shared zero-copy across catalog publications via
+/// `Arc`. When a segment leaves a large run, `live_map` tombstones only that
+/// segment's local ordinal (a few KiB) instead of linearly copying 100M+ entries
+/// until binary half-life (`live_blocks * 2 <= run.entries.len()`) triggers
+/// one exact compaction pass.
+#[derive(Clone)]
+struct PositionedRun {
+    base_ordinal: usize,
+    run: Arc<LocationRun>,
+    /// `None` when 100% of `run.segments` are live (table ordinal =
+    /// `base_ordinal + local_ordinal`). `Some(map)` maps each local segment
+    /// ordinal to `Some(table_ordinal)` if live or `None` if retired.
+    live_map: Option<Box<[Option<u16>]>>,
+}
+
+impl PositionedRun {
+    fn is_local_live(&self, local_ordinal: usize) -> bool {
+        match &self.live_map {
+            None => true,
+            Some(map) => map.get(local_ordinal).and_then(|v| *v).is_some(),
+        }
+    }
+
+    fn map_bytes(&self) -> usize {
+        self.live_map
+            .as_ref()
+            .map_or(0, |map| map.len() * std::mem::size_of::<Option<u16>>())
+    }
+}
+
+struct DraftRun {
+    run: Arc<LocationRun>,
+    keep_mask: Option<Vec<bool>>,
+    live_blocks: usize,
+}
+
+/// Multi-run logarithmic (Bentley-Saxe) catalog location index with COW
+/// segment-level tombstoning.
+///
+/// - Pure segment additions share every untouched [`LocationRun`] zero-copy via
+///   `Arc` and only sort the newly added segment(s).
+/// - Segment drops/replacements tombstone only the affected segment ordinal in a
+///   tiny per-run map (O(segments), zero entry copies, zero minor page faults)
+///   while >50% of the run's entries remain live, compacting a run only at
+///   exact binary half-life (`live_blocks * 2 <= entries.len()`).
+/// - Trailing runs merge when `runs[k - 1].live_blocks <= runs[k].live_blocks`
+///   (at most `ceil(log2(blocks))` runs, stripping tombstones during merges,
+///   zero tuning hyperparameters).
 #[derive(Clone)]
 pub(crate) struct CatalogLocationTable {
     segments: Vec<crate::payload_manifest::PayloadSegmentReference>,
-    runs: Vec<(usize, Arc<LocationRun>)>,
+    runs: Vec<PositionedRun>,
     located_blocks: usize,
     unindexed_segments: usize,
 }
@@ -1986,14 +2029,15 @@ impl CatalogLocationTable {
         let runs = if segments.is_empty() && entries.is_empty() {
             Vec::new()
         } else {
-            vec![(
-                0,
-                Arc::new(LocationRun {
+            vec![PositionedRun {
+                base_ordinal: 0,
+                run: Arc::new(LocationRun {
                     segments: segments.clone(),
                     entries,
                     byte_starts,
                 }),
-            )]
+                live_map: None,
+            }]
         };
         Self {
             segments,
@@ -2003,16 +2047,46 @@ impl CatalogLocationTable {
         }
     }
 
-    fn from_runs(runs: Vec<Arc<LocationRun>>, unindexed_segments: usize) -> Self {
-        let total_segments: usize = runs.iter().map(|run| run.segments.len()).sum();
+    fn from_draft_runs(drafts: Vec<DraftRun>, unindexed_segments: usize) -> Self {
+        let total_segments: usize = drafts
+            .iter()
+            .map(|draft| match &draft.keep_mask {
+                None => draft.run.segments.len(),
+                Some(mask) => mask.iter().filter(|&&live| live).count(),
+            })
+            .sum();
         let mut segments = Vec::with_capacity(total_segments);
-        let mut positioned = Vec::with_capacity(runs.len());
+        let mut positioned = Vec::with_capacity(drafts.len());
         let mut located_blocks = 0usize;
-        for run in runs {
-            let base = segments.len();
-            segments.extend_from_slice(&run.segments);
-            located_blocks += run.entries.len();
-            positioned.push((base, run));
+        for draft in drafts {
+            located_blocks += draft.live_blocks;
+            match draft.keep_mask {
+                None => {
+                    let base_ordinal = segments.len();
+                    segments.extend_from_slice(&draft.run.segments);
+                    positioned.push(PositionedRun {
+                        base_ordinal,
+                        run: draft.run,
+                        live_map: None,
+                    });
+                }
+                Some(mask) => {
+                    let mut live_map = vec![None::<u16>; draft.run.segments.len()];
+                    for (local, (seg, &is_live)) in draft.run.segments.iter().zip(&mask).enumerate()
+                    {
+                        if is_live {
+                            let table_ordinal = segments.len() as u16;
+                            segments.push(*seg);
+                            live_map[local] = Some(table_ordinal);
+                        }
+                    }
+                    positioned.push(PositionedRun {
+                        base_ordinal: 0,
+                        run: draft.run,
+                        live_map: Some(live_map.into_boxed_slice()),
+                    });
+                }
+            }
         }
         Self {
             segments,
@@ -2048,17 +2122,21 @@ impl CatalogLocationTable {
     > + '_ {
         let prefix = Self::prefix(block_id);
         let leading = usize::from(block_id.0[0]);
-        self.runs.iter().flat_map(move |(base_ordinal, run)| {
-            let base = *base_ordinal;
-            let run_slice = &run.entries[run.byte_starts[leading]..run.byte_starts[leading + 1]];
+        self.runs.iter().flat_map(move |pr| {
+            let run_slice =
+                &pr.run.entries[pr.run.byte_starts[leading]..pr.run.byte_starts[leading + 1]];
             let start = run_slice.partition_point(|entry| entry & LOCATION_PREFIX_MASK < prefix);
             run_slice[start..]
                 .iter()
                 .take_while(move |entry| *entry & LOCATION_PREFIX_MASK == prefix)
-                .map(move |entry| {
+                .filter_map(move |entry| {
                     let local_ordinal = Self::ordinal(*entry);
+                    let table_ordinal = match &pr.live_map {
+                        None => pr.base_ordinal + local_ordinal,
+                        Some(map) => usize::from((*map.get(local_ordinal)?)?),
+                    };
                     let position = (entry & ((1 << LOCATION_POSITION_BITS) - 1)) as u32;
-                    (base + local_ordinal, &run.segments[local_ordinal], position)
+                    Some((table_ordinal, &self.segments[table_ordinal], position))
                 })
         })
     }
@@ -2079,7 +2157,7 @@ impl CatalogLocationTable {
     pub(crate) fn resident_bytes(&self) -> usize {
         self.runs
             .iter()
-            .map(|(_, run)| run.resident_bytes())
+            .map(|pr| pr.run.resident_bytes() + pr.map_bytes())
             .sum::<usize>()
             + self.segments.capacity()
                 * std::mem::size_of::<crate::payload_manifest::PayloadSegmentReference>()
@@ -2090,14 +2168,12 @@ impl CatalogLocationTable {
     pub(crate) fn entries_allocation_for_test(&self) -> usize {
         self.runs
             .first()
-            .map_or(0, |(_, run)| run.entries.as_ptr() as usize)
+            .map_or(0, |pr| pr.run.entries.as_ptr() as usize)
     }
 
     #[cfg(test)]
     pub(crate) fn entries_capacity_for_test(&self) -> usize {
-        self.runs
-            .first()
-            .map_or(0, |(_, run)| run.entries.capacity())
+        self.runs.first().map_or(0, |pr| pr.run.entries.capacity())
     }
 
     #[cfg(test)]
@@ -2111,13 +2187,17 @@ impl CatalogLocationTable {
     pub(crate) fn located_entries_for_test(&self) -> BTreeSet<(u64, Uuid, u64)> {
         self.runs
             .iter()
-            .flat_map(|(_, run)| {
-                run.entries.iter().map(|entry| {
-                    (
+            .flat_map(|pr| {
+                pr.run.entries.iter().filter_map(move |entry| {
+                    let local_ordinal = Self::ordinal(*entry);
+                    if !pr.is_local_live(local_ordinal) {
+                        return None;
+                    }
+                    Some((
                         entry & LOCATION_PREFIX_MASK,
-                        run.segments[Self::ordinal(*entry)].segment_id,
+                        pr.run.segments[local_ordinal].segment_id,
                         entry & ((1 << LOCATION_POSITION_BITS) - 1),
-                    )
+                    ))
                 })
             })
             .collect()
@@ -2129,14 +2209,22 @@ impl CatalogLocationTable {
     pub(crate) fn misplace_for_test(&mut self, block_id: BlockId) -> usize {
         let prefix = Self::prefix(block_id);
         let mut misplaced = 0;
-        for (_, run_arc) in &mut self.runs {
-            let run = Arc::make_mut(run_arc);
+        for pr in &mut self.runs {
+            let run = Arc::make_mut(&mut pr.run);
             for entry in run
                 .entries
                 .iter_mut()
                 .filter(|entry| **entry & LOCATION_PREFIX_MASK == prefix)
             {
-                let count = u64::from(run.segments[Self::ordinal(*entry)].block_count);
+                let local_ordinal = Self::ordinal(*entry);
+                let live = match &pr.live_map {
+                    None => true,
+                    Some(map) => map.get(local_ordinal).and_then(|v| *v).is_some(),
+                };
+                if !live {
+                    continue;
+                }
+                let count = u64::from(run.segments[local_ordinal].block_count);
                 let position = *entry & ((1 << LOCATION_POSITION_BITS) - 1);
                 *entry = (*entry & !((1 << LOCATION_POSITION_BITS) - 1)) | ((position + 1) % count);
                 misplaced += 1;
@@ -2149,66 +2237,97 @@ impl CatalogLocationTable {
 fn take_spare_entries(spare_buffers: &mut Vec<Vec<u64>>, needed: usize) -> Vec<u64> {
     if let Some(pos) = spare_buffers
         .iter()
-        .position(|buf| buf.capacity() >= needed)
+        .position(|buf| buf.capacity() >= needed && buf.capacity() <= needed.saturating_mul(2))
     {
         let mut buf = spare_buffers.swap_remove(pos);
         buf.clear();
         return buf;
     }
-    if let Some(largest_pos) = spare_buffers
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, buf)| buf.capacity())
-        .map(|(i, _)| i)
-    {
-        let old = spare_buffers.swap_remove(largest_pos);
-        let doubled = old.capacity().saturating_mul(2).min(MAX_LOCATION_ENTRIES);
-        drop(old);
-        return Vec::with_capacity(needed.max(doubled));
-    }
     Vec::with_capacity(needed)
 }
 
 fn merge_location_runs(
-    left: &LocationRun,
-    right: &LocationRun,
+    left: &DraftRun,
+    right: &DraftRun,
     spare_buffers: &mut Vec<Vec<u64>>,
-) -> Arc<LocationRun> {
-    let mut segments = Vec::with_capacity(left.segments.len() + right.segments.len());
-    segments.extend_from_slice(&left.segments);
-    segments.extend_from_slice(&right.segments);
-    let right_offset = left.segments.len() as u64;
-    let needed = left.entries.len() + right.entries.len();
-    let mut entries = take_spare_entries(spare_buffers, needed);
-    let mut li = 0usize;
-    let mut ri = 0usize;
-    while li < left.entries.len() && ri < right.entries.len() {
-        let le = left.entries[li];
-        let re_raw = right.entries[ri];
-        if (le & LOCATION_PREFIX_MASK) <= (re_raw & LOCATION_PREFIX_MASK) {
-            entries.push(le);
-            li += 1;
-        } else {
-            let ordinal = CatalogLocationTable::ordinal(re_raw) as u64 + right_offset;
-            entries.push((re_raw & !LOCATION_ORDINAL_MASK) | (ordinal << LOCATION_POSITION_BITS));
-            ri += 1;
+) -> DraftRun {
+    let mut segments = Vec::with_capacity(left.run.segments.len() + right.run.segments.len());
+    let mut left_renum = vec![None::<u64>; left.run.segments.len()];
+    for (local, seg) in left.run.segments.iter().enumerate() {
+        let live = left
+            .keep_mask
+            .as_ref()
+            .is_none_or(|mask| mask.get(local).copied().unwrap_or(false));
+        if live {
+            left_renum[local] = Some(segments.len() as u64);
+            segments.push(*seg);
         }
     }
-    if li < left.entries.len() {
-        entries.extend_from_slice(&left.entries[li..]);
+    let mut right_renum = vec![None::<u64>; right.run.segments.len()];
+    for (local, seg) in right.run.segments.iter().enumerate() {
+        let live = right
+            .keep_mask
+            .as_ref()
+            .is_none_or(|mask| mask.get(local).copied().unwrap_or(false));
+        if live {
+            right_renum[local] = Some(segments.len() as u64);
+            segments.push(*seg);
+        }
     }
-    while ri < right.entries.len() {
-        let re_raw = right.entries[ri];
-        let ordinal = CatalogLocationTable::ordinal(re_raw) as u64 + right_offset;
-        entries.push((re_raw & !LOCATION_ORDINAL_MASK) | (ordinal << LOCATION_POSITION_BITS));
-        ri += 1;
+    let needed = left.live_blocks + right.live_blocks;
+    let mut entries = take_spare_entries(spare_buffers, needed);
+    let left_entries = &left.run.entries;
+    let right_entries = &right.run.entries;
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    let next_live =
+        |slice: &[u64], mut idx: usize, renum: &[Option<u64>]| -> Option<(usize, u64)> {
+            while idx < slice.len() {
+                let raw = slice[idx];
+                if let Some(ord) = renum[CatalogLocationTable::ordinal(raw)] {
+                    return Some((
+                        idx,
+                        (raw & !LOCATION_ORDINAL_MASK) | (ord << LOCATION_POSITION_BITS),
+                    ));
+                }
+                idx += 1;
+            }
+            None
+        };
+    let mut l_cur = next_live(left_entries, li, &left_renum);
+    let mut r_cur = next_live(right_entries, ri, &right_renum);
+    while let (Some((l_idx, le)), Some((r_idx, re))) = (l_cur, r_cur) {
+        if (le & LOCATION_PREFIX_MASK) <= (re & LOCATION_PREFIX_MASK) {
+            entries.push(le);
+            li = l_idx + 1;
+            l_cur = next_live(left_entries, li, &left_renum);
+        } else {
+            entries.push(re);
+            ri = r_idx + 1;
+            r_cur = next_live(right_entries, ri, &right_renum);
+        }
     }
+    while let Some((l_idx, le)) = l_cur {
+        entries.push(le);
+        li = l_idx + 1;
+        l_cur = next_live(left_entries, li, &left_renum);
+    }
+    while let Some((r_idx, re)) = r_cur {
+        entries.push(re);
+        ri = r_idx + 1;
+        r_cur = next_live(right_entries, ri, &right_renum);
+    }
+    let live_blocks = entries.len();
     let byte_starts = location_byte_starts(&entries);
-    Arc::new(LocationRun {
-        segments,
-        entries,
-        byte_starts,
-    })
+    DraftRun {
+        run: Arc::new(LocationRun {
+            segments,
+            entries,
+            byte_starts,
+        }),
+        keep_mask: None,
+        live_blocks,
+    }
 }
 
 impl PayloadSegmentStore {
@@ -2321,51 +2440,70 @@ impl PayloadSegmentStore {
             .iter()
             .map(|reference| (reference.segment_id, reference))
             .collect();
-        // Recover unshared entry allocations from the retired spare table for
-        // any run rebuild or merge; shared untouched runs stay untouched via Arc.
+        // Recover unshared entry allocations from any retired spare table for
+        // run compactions or merges; untouched or COW-tombstoned runs share
+        // their immutable `Arc<LocationRun>` zero-copy.
         let mut spare_buffers: Vec<Vec<u64>> = spare
             .into_iter()
             .flat_map(|table| table.runs.into_iter())
-            .filter_map(|(_, run)| Arc::try_unwrap(run).ok().map(|r| r.entries))
+            .filter_map(|pr| Arc::try_unwrap(pr.run).ok().map(|r| r.entries))
             .collect();
         spare_buffers.sort_unstable_by_key(Vec::capacity);
 
-        let mut kept_runs: Vec<Arc<LocationRun>> = Vec::with_capacity(previous.runs.len() + 1);
+        let mut kept_runs: Vec<DraftRun> = Vec::with_capacity(previous.runs.len() + 1);
         let mut kept: HashSet<Uuid> = HashSet::with_capacity(catalog.len());
 
-        for (_, prev_run) in &previous.runs {
-            let all_unchanged = prev_run.segments.iter().all(|reference| {
-                named
-                    .get(&reference.segment_id)
-                    .is_some_and(|current| *current == reference)
-            });
-            if all_unchanged {
-                for reference in &prev_run.segments {
+        for prev_pr in &previous.runs {
+            let prev_run = &prev_pr.run;
+            let mut mask = vec![false; prev_run.segments.len()];
+            let mut live_seg_count = 0usize;
+            let mut live_blocks = 0usize;
+            for (ordinal, reference) in prev_run.segments.iter().enumerate() {
+                if prev_pr.is_local_live(ordinal)
+                    && named
+                        .get(&reference.segment_id)
+                        .is_some_and(|current| *current == reference)
+                {
+                    mask[ordinal] = true;
+                    live_seg_count += 1;
+                    live_blocks += reference.block_count as usize;
                     kept.insert(reference.segment_id);
                 }
-                kept_runs.push(Arc::clone(prev_run));
+            }
+            if live_seg_count == 0 {
                 continue;
             }
-            let mut segments = Vec::with_capacity(prev_run.segments.len());
+            if live_seg_count == prev_run.segments.len() {
+                kept_runs.push(DraftRun {
+                    run: Arc::clone(prev_run),
+                    keep_mask: None,
+                    live_blocks: prev_run.entries.len(),
+                });
+                continue;
+            }
+            // Binary half-life COW tombstoning: while strictly >50% of this
+            // run's entries remain live, share `Arc<LocationRun>` zero-copy and
+            // record only the live segment bitmask (O(segments) vs O(entries)).
+            if live_blocks.saturating_mul(2) > prev_run.entries.len() {
+                kept_runs.push(DraftRun {
+                    run: Arc::clone(prev_run),
+                    keep_mask: Some(mask),
+                    live_blocks,
+                });
+                continue;
+            }
+            // Binary half-life reached (<=50% live): compact this run once into
+            // an exact-sized allocation, reclaiming >=50% of its memory.
+            let mut segments = Vec::with_capacity(live_seg_count);
             let mut renumbered = vec![None; prev_run.segments.len()];
-            for (ordinal, reference) in prev_run.segments.iter().enumerate() {
-                if named
-                    .get(&reference.segment_id)
-                    .is_some_and(|current| *current == reference)
-                {
+            for (ordinal, (reference, &is_live)) in prev_run.segments.iter().zip(&mask).enumerate()
+            {
+                if is_live {
                     renumbered[ordinal] = Some(segments.len() as u64);
-                    kept.insert(reference.segment_id);
                     segments.push(*reference);
                 }
             }
-            if segments.is_empty() {
-                continue;
-            }
-            let needed: usize = segments
-                .iter()
-                .map(|reference| reference.block_count as usize)
-                .sum();
-            let mut entries = take_spare_entries(&mut spare_buffers, needed);
+            let mut entries = take_spare_entries(&mut spare_buffers, live_blocks);
             for entry in &prev_run.entries {
                 let Some(ordinal) = renumbered[CatalogLocationTable::ordinal(*entry)] else {
                     continue;
@@ -2373,12 +2511,17 @@ impl PayloadSegmentStore {
                 entries
                     .push((entry & !LOCATION_ORDINAL_MASK) | (ordinal << LOCATION_POSITION_BITS));
             }
+            let compacted_blocks = entries.len();
             let byte_starts = location_byte_starts(&entries);
-            kept_runs.push(Arc::new(LocationRun {
-                segments,
-                entries,
-                byte_starts,
-            }));
+            kept_runs.push(DraftRun {
+                run: Arc::new(LocationRun {
+                    segments,
+                    entries,
+                    byte_starts,
+                }),
+                keep_mask: None,
+                live_blocks: compacted_blocks,
+            });
         }
 
         let mut added_segments = Vec::new();
@@ -2396,30 +2539,36 @@ impl PayloadSegmentStore {
         }
         if !added_segments.is_empty() {
             added_entries.sort_unstable();
+            let added_blocks = added_entries.len();
             let byte_starts = location_byte_starts(&added_entries);
-            kept_runs.push(Arc::new(LocationRun {
-                segments: added_segments,
-                entries: added_entries,
-                byte_starts,
-            }));
+            kept_runs.push(DraftRun {
+                run: Arc::new(LocationRun {
+                    segments: added_segments,
+                    entries: added_entries,
+                    byte_starts,
+                }),
+                keep_mask: None,
+                live_blocks: added_blocks,
+            });
         }
 
-        // Maintain Bentley-Saxe strictly descending run sizes (`prev > next`),
-        // keeping lookup strictly O(log N) runs with zero tuning parameters.
-        kept_runs.sort_by_key(|a| std::cmp::Reverse(a.entries.len()));
-        let mut compacted: Vec<Arc<LocationRun>> = Vec::with_capacity(kept_runs.len());
+        // Maintain Bentley-Saxe strictly descending live run sizes
+        // (`prev > next`), keeping lookup strictly O(log N) runs and stripping
+        // tombstones during merges with zero tuning parameters.
+        kept_runs.sort_by_key(|a| std::cmp::Reverse(a.live_blocks));
+        let mut compacted: Vec<DraftRun> = Vec::with_capacity(kept_runs.len());
         for run in kept_runs {
             compacted.push(run);
             while compacted.len() >= 2
-                && compacted[compacted.len() - 2].entries.len()
-                    <= compacted[compacted.len() - 1].entries.len()
+                && compacted[compacted.len() - 2].live_blocks
+                    <= compacted[compacted.len() - 1].live_blocks
             {
                 let right = compacted.pop().unwrap();
                 let left = compacted.pop().unwrap();
                 compacted.push(merge_location_runs(&left, &right, &mut spare_buffers));
             }
         }
-        Ok(CatalogLocationTable::from_runs(
+        Ok(CatalogLocationTable::from_draft_runs(
             compacted,
             unindexed_segments,
         ))
@@ -2540,6 +2689,25 @@ impl PayloadSegmentStore {
                 })
             }
         }
+    }
+
+    /// Returns the sorted `(block_ids, stored_lengths)` of `reference` using
+    /// one verified-index pass: reuses the open-segment cache when resident
+    /// (zero disk I/O, zero CRC32C/BLAKE3, zero Bloom filter) and verifies
+    /// once without constructing a throwaway Bloom filter when cold.
+    pub(crate) fn verified_index_block_ids_and_lengths(
+        &self,
+        reference: &crate::payload_manifest::PayloadSegmentReference,
+    ) -> io::Result<(Vec<BlockId>, Vec<u32>)> {
+        self.with_verified_index(reference, |index| {
+            let mut ids = Vec::with_capacity(index.len());
+            let mut lens = Vec::with_capacity(index.len());
+            for entry in index {
+                ids.push(entry.block_id);
+                lens.push(entry.stored_len() as u32);
+            }
+            (ids, lens)
+        })
     }
 
     fn with_verified_index<R>(

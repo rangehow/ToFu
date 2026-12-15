@@ -1089,7 +1089,8 @@ impl TodayTokenCostAcc {
             );
         }
 
-        let Some(model_table) = pricing::pricing_tables()
+        let effective_tables = pricing::effective_pricing_tables();
+        let Some(model_table) = effective_tables
             .get("model_pricing")
             .and_then(Value::as_object)
         else {

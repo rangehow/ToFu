@@ -1401,6 +1401,21 @@ pub fn canonical_model_id(model_id: &str) -> &str {
 }
 
 pub fn fold_dated_model_id(model_id: &str) -> &str {
+    // Support ISO `-YYYY-MM-DD` snapshots (e.g. `gpt-5.4-2026-03-05`, `o3-2025-04-16`).
+    let bytes = model_id.as_bytes();
+    if bytes.len() > 11 {
+        let split = bytes.len() - 11;
+        let tail = &bytes[split..];
+        if tail[0] == b'-'
+            && tail[5] == b'-'
+            && tail[8] == b'-'
+            && tail[1..5].iter().all(u8::is_ascii_digit)
+            && tail[6..8].iter().all(u8::is_ascii_digit)
+            && tail[9..11].iter().all(u8::is_ascii_digit)
+        {
+            return &model_id[..split];
+        }
+    }
     match model_id.rsplit_once('-') {
         Some((prefix, suffix))
             if (suffix.len() == 4 || suffix.len() == 8)

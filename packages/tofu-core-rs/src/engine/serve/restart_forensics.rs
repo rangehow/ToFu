@@ -31,8 +31,8 @@
 //! is gone, by the one fact it can observe:
 //!
 //! * the run declared a shutdown intent → it stopped because it was asked to
-//!   ([`settle_shutdown_intent_run`], `clean` / `"stopped_for_restart"` or
-//!   `"shutdown_intent_drain_timeout"`);
+//!   ([`settle_shutdown_intent_run`], `clean` / `"stopped_for_restart"`); an old
+//!   record may still carry the retired `"shutdown_intent_drain_timeout"`;
 //! * it declared nothing → it vanished with no evidence
 //!   ([`settle_vanished_run`], reason `"vanished_no_exit_evidence"`).
 //!
@@ -49,13 +49,14 @@
 
 use super::*;
 
-/// The recorded `lastRun.reason` of a stop that was asked for and whose drain
-/// never finished inside the budget it ran under.
+/// The legacy `lastRun.reason` older builds wrote for a stop whose drain ran past
+/// the wall-clock budget those builds had.
 ///
-/// It is deliberately **`clean`**, not a crash: the process ended because
-/// someone stopped it. What went wrong is that the drain did not complete, which
-/// is a hang signature the separate
-/// [`super::DRAIN_TIMEOUT_REPEAT_GUARD`] guard counts — never this module.
+/// Nothing derives it any more — the drain has no budget to blow, it ends on the
+/// observable quiescent state (`engine::restart_drain`) — but records written by
+/// those builds still carry it, so the readers keep recognizing it. It stays
+/// deliberately **`clean`**, not a crash: the process ended because someone
+/// stopped it.
 pub(super) const DRAIN_TIMEOUT_REASON: &str = "shutdown_intent_drain_timeout";
 
 /// Captured Rust panic evidence (message + source location).
@@ -293,28 +294,28 @@ pub(super) fn settle_vanished_run(record: &Value, finished_at_ms: u64) -> Value 
 ///
 /// The process stopped because it was asked to (a planned restart, an owner
 /// stop, a supervisor stop), which is not a crash and must never count toward
-/// the restart-storm guard. `drain_budget_ms` is the drain budget the
-/// environment configures (`TOFU_RESTART_DRAIN_MAX_WAIT_S`, 5 s by default, 30 s
-/// ceiling), which is the only way the successor can tell apart a stop that
-/// landed inside its drain window (`"stopped_for_restart"`) from one that blew
-/// the deadline (`"shutdown_intent_drain_timeout"`). Both are `clean`: the run
-/// ended on purpose, only how long the drain was allowed differs.
-pub(super) fn settle_shutdown_intent_run(
-    record: &Value,
-    finished_at_ms: u64,
-    drain_budget_ms: u64,
-) -> Value {
+/// the restart-storm guard.
+///
+/// There is no drain deadline to compare against, and none is needed: the drain
+/// ends on the observable quiescent state of the live set
+/// (`engine::restart_drain`), and a process that reached it writes its drain record
+/// before it exits ([`record_clean_shutdown_history`]). So the successor decides
+/// from evidence alone:
+///
+/// * the record carries the drain the predecessor observed → `"stopped_for_restart"`;
+/// * it declared the intent and left no drain record → it vanished mid-drain,
+///   which stays `clean` (someone stopped it) under
+///   [`DRAIN_TIMEOUT_REASON`], the hang signature the restart-storm guard counts.
+pub(super) fn settle_shutdown_intent_run(record: &Value, finished_at_ms: u64) -> Value {
     let mut settled = record.as_object().cloned().unwrap_or_default();
-    let requested_at_ms = settled.get("shutdownRequestedAtMs").and_then(Value::as_u64);
-    let drain_timed_out = requested_at_ms
-        .is_some_and(|requested| finished_at_ms.saturating_sub(requested) > drain_budget_ms);
+    let drain_reached_its_end = settled.get("drain").is_some();
     settled.insert("verdict".into(), json!("clean"));
     settled.insert(
         "reason".into(),
-        json!(if drain_timed_out {
-            DRAIN_TIMEOUT_REASON
-        } else {
+        json!(if drain_reached_its_end {
             "stopped_for_restart"
+        } else {
+            DRAIN_TIMEOUT_REASON
         }),
     );
     settled.insert("finishedAtMs".into(), json!(finished_at_ms));
@@ -381,9 +382,10 @@ pub(super) fn record_exit_evidence(
 /// Record that this run was **asked** to shut down: called on the
 /// signal-watcher thread the moment SIGTERM/SIGINT arrives.
 ///
-/// This is an intent, not an outcome. The process is still alive and may drain
-/// for seconds (`TOFU_RESTART_DRAIN_MAX_WAIT_S`, 5 s by default), so the record
-/// keeps the placeholder flags (`inFlight`, `placeholder`) and adds
+/// This is an intent, not an outcome. The process is still alive and still
+/// draining — for as long as the live set needs to reach its quiescent state, with
+/// no budget (`engine::restart_drain`) — so the record keeps the placeholder flags
+/// (`inFlight`, `placeholder`) and adds
 /// `shuttingDown: true` + `intent: <signal token>` — and deliberately writes NO
 /// `verdict` and NO `finishedAtMs`, because stamping `crash` here made every
 /// planned restart read as a crash for the whole drain window (health readers,
@@ -525,10 +527,14 @@ mod forensics_tests {
             "intent": "sigterm",
             "shutdownRequestedAtMs": 10_000u64,
             "observedBy": "self",
+            // The predecessor recorded the drain it reached the end of before it
+            // exited: this is the evidence a successor reads, not a duration.
+            "drain": {"verdict": "planned", "forceSettledAttempts": []},
         });
 
-        // A stop that lands inside the drain budget: named as a planned stop.
-        let settled = settle_shutdown_intent_run(&record, 12_000, 5_000);
+        // A stop whose process is gone after a declared intent, with the drain it
+        // observed on record: a planned stop.
+        let settled = settle_shutdown_intent_run(&record, 12_000);
         assert_eq!(settled["verdict"], json!("clean"), "{settled}");
         assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
         assert_eq!(settled["intent"], json!("sigterm"), "{settled}");
@@ -541,19 +547,38 @@ mod forensics_tests {
         assert!(settled.get("shuttingDown").is_none(), "{settled}");
         assert!(!is_boot_placeholder(&settled), "{settled}");
 
-        // A drain that blew its deadline is still a planned stop, and says so.
-        let timed_out = settle_shutdown_intent_run(&record, 50_000, 5_000);
-        assert_eq!(timed_out["verdict"], json!("clean"), "{timed_out}");
+        // However long the predecessor took, the successor records the same
+        // landed planned stop: the drain has no deadline to compare against, only
+        // the record of the drain it reached the end of.
+        let late = settle_shutdown_intent_run(&record, 50_000);
+        assert_eq!(late["verdict"], json!("clean"), "{late}");
+        assert_eq!(late["reason"], json!("stopped_for_restart"), "{late}");
+        assert_ne!(late["reason"], json!(DRAIN_TIMEOUT_REASON), "{late}");
+        assert_eq!(late["drain"]["verdict"], json!("planned"), "{late}");
+
+        // An intent with no drain record: the process vanished mid-drain. Still
+        // clean (someone stopped it), and still the hang signature the guard
+        // counts — decided by the missing record, never by elapsed time.
+        let mut abandoned = record.as_object().cloned().unwrap();
+        abandoned.remove("drain");
+        let vanished = settle_shutdown_intent_run(&Value::Object(abandoned), 50_000);
+        assert_eq!(vanished["verdict"], json!("clean"), "{vanished}");
         assert_eq!(
-            timed_out["reason"],
-            json!("shutdown_intent_drain_timeout"),
-            "{timed_out}"
+            vanished["reason"],
+            json!(DRAIN_TIMEOUT_REASON),
+            "{vanished}"
         );
 
-        // An intent marker with no request timestamp cannot claim a completed
-        // drain: it stays a planned stop with the neutral reason, never a crash.
-        let undated = json!({"pid": 778, "startedAtMs": 5_000u64, "shuttingDown": true});
-        let settled = settle_shutdown_intent_run(&undated, 90_000_000, 5_000);
+        // An intent marker with no request timestamp decides nothing either way:
+        // what the successor reads is the drain record, so the stop still settles
+        // as the neutral planned stop, never a crash.
+        let undated = json!({
+            "pid": 778,
+            "startedAtMs": 5_000u64,
+            "shuttingDown": true,
+            "drain": {"verdict": "planned"},
+        });
+        let settled = settle_shutdown_intent_run(&undated, 90_000_000);
         assert_eq!(settled["verdict"], json!("clean"), "{settled}");
         assert_eq!(settled["reason"], json!("stopped_for_restart"), "{settled}");
     }
@@ -871,7 +896,7 @@ mod forensics_tests {
 
         // The clean shutdown that finishes the drain overwrites the marker, so
         // the restart-storm guard still sees an ordinary clean stop.
-        record_clean_shutdown_history(&dir, 555, started, "server_shutdown");
+        record_clean_shutdown_history(&dir, 555, started, "server_shutdown", None);
         let clean = history_reason(&dir);
         assert_eq!(clean["verdict"], json!("clean"));
         assert_eq!(clean["reason"], json!("server_shutdown"));

@@ -70,12 +70,12 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-business-domains` | `automations`, `billing`, `conv_ref`, `error`, `myday`, `schema` |
 | `tofu-bytes-util` | `zip` |
 | `tofu-channels-router` | `channels`, `error`, `router`, `util` |
-| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `conv`, `ctl`, … |
+| `tofu-cli` | `approval`, `bootstrap`, `bootstrap_install`, `bootstrap_providers`, `bootstrap_status`, `bounded_exec`, `catalog_bundle`, `conv`, … |
 | `tofu-compaction` | `anchor`, `common`, `context_ledger`, `continuity`, `evidence`, `handoff`, `history`, `layer2_helpers`, … |
 | `tofu-contracts` | `acceptance_records`, `account_patch`, `account_read`, `assignment_publication`, `automation_agent`, `automation_flow`, `continuation_policy`, `conversation_dispatch`, … |
 | `tofu-conversation-sync` | `broker_state`, `command_policy`, `dispatch_contract`, `execution_identity`, `schema_validation`, `settings_policy`, `tool_results`, `turn_image`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `engine_cli`, `family`, `pyjson`, `reasoning`, `round`, … |
-| `tofu-core-utils` | `artifacts`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, `json_store`, … |
+| `tofu-core-utils` | `artifacts`, `catalog_bundle`, `cost_engine`, `cost_experiments`, `design_sys`, `error`, `experiments`, `git_checkpoint`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
 | `tofu-front-host` | `auth`, `auth_mode`, `authz`, `conversation_sse`, `credential`, `desktop_domain`, `frontend_bundle`, `licensing`, … |
 | `tofu-harness-index` | `bm25`, `cache`, `hybrid`, `kv`, `tokenizer`, `vector` |
@@ -84,7 +84,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-mcp` | `bridge`, `browser_credentials`, `callback`, `coerce`, `connector_guidance`, `errors`, `health_probe`, `host`, … |
 | `tofu-media-studio` | `common`, `motion`, `slides` |
 | `tofu-memory` | `contracts`, `frontmatter`, `fs_util`, `project_memory`, `redact`, `storage`, `working_facts` |
-| `tofu-model-routing` | `candidate`, `catalog`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, `domain`, `envelope`, … |
+| `tofu-model-routing` | `candidate`, `catalog`, `catalog_overlay`, `cli_catalog`, `controls`, `creator_identity`, `display_names`, `domain`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
 | `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_native`, `error`, `flow_manager`, `json_util`, … |
 | `tofu-orchestration` | `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, `lifecycle`, … |

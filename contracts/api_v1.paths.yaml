@@ -84374,6 +84374,119 @@ paths:
       - bearerAuth:
         - providers
       x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/model-routing/catalog/status:
+    get:
+      operationId: api_v1_providers_v4_model_catalog_status_get
+      tags:
+      - providers
+      summary: Inspect active cloud model catalog hot-update status
+      description: ''
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - providers
+      x-tofu-http-response-contract: tofu.api/v4
+  /api/v4/model-routing/catalog/sync:
+    post:
+      operationId: api_v1_providers_v4_model_catalog_sync_post
+      tags:
+      - providers
+      summary: Hot-update signed cloud model catalog and reconcile owner routing
+      description: ''
+      parameters: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok:
+                        type: boolean
+                        const: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth:
+        - providers
+      x-tofu-http-response-contract: tofu.api/v4
   /api/v4/model-routing/credentials/{credential_id}/secret:
     put:
       operationId: api_v1_providers_v4_replace_credential_secret_16_put

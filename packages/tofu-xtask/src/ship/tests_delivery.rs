@@ -206,6 +206,11 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         "bytes": 128,
         "entryChunk": "assets/index.js"
     });
+    let binding = ByteBindingProof {
+        verified: true,
+        literals_checked: 12,
+        verification_scope: "own".into(),
+    };
     let prov = build_provenance_json(
         "1111111111111111111111111111111111111111",
         "2222222222222222222222222222222222222222",
@@ -215,10 +220,14 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         &sql,
         Some(&mgr),
         &fe_info,
+        &binding,
     )
     .unwrap();
     assert_eq!(prov["command"], "cargo build --release");
     assert_eq!(prov["sourceMovedDuringBuild"], true);
+    assert_eq!(prov["verified"], true);
+    assert_eq!(prov["literalsChecked"], 12);
+    assert_eq!(prov["verificationScope"], "own");
     assert_eq!(prov["artifacts"].as_array().unwrap().len(), 5);
     assert_eq!(prov["frontend"]["entryChunk"], "assets/index.js");
 
@@ -231,6 +240,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         &sql,
         None,
         &fe_info,
+        &binding,
     )
     .unwrap();
     assert_eq!(
@@ -238,6 +248,7 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
         "tofu-xtask ship (reused verified binaries)"
     );
     assert_eq!(reused_prov["sourceMovedDuringBuild"], false);
+    assert_eq!(reused_prov["verified"], true);
     assert_eq!(reused_prov["artifacts"].as_array().unwrap().len(), 4);
 
     // prune_old_releases keeps current + up to 3 newest 64-hex dirs and ignores non-hex dirs
@@ -450,4 +461,202 @@ fn provenance_prune_verify_cmds_scripts_and_cli_parsing_behave_deterministically
     )
     .unwrap();
     assert_eq!(plan_text_exit, ExitCode::SUCCESS);
+}
+
+#[test]
+fn verify_release_bytes_and_provenance_gate_honest_and_stale_artifacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let srv = root.join("tofu-server");
+    let eng = root.join("tofu-engine");
+    let sql = root.join("tofu-sql-authority");
+    let mgr = root.join("tofu-manager");
+    fs::write(&srv, b"same-multicall-bytes").unwrap();
+    fs::write(&eng, b"same-multicall-bytes").unwrap();
+    fs::write(&sql, b"sql-bytes").unwrap();
+    fs::write(&mgr, b"mgr-bytes").unwrap();
+
+    let srv_sha = sha256_file(&srv).unwrap();
+    let eng_sha = sha256_file(&eng).unwrap();
+    let multicall_plan = build_verify_plan_json(&srv, &srv_sha, &eng, &eng_sha, &sql, Some(&mgr));
+    assert_eq!(
+        multicall_plan["multicallLinks"].as_array().unwrap().len(),
+        1
+    );
+    let multicall_argv: Vec<&str> = multicall_plan["commandArgv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !multicall_argv.contains(&"tofu-core-rs"),
+        "multicall engine must resolve via multicallLinks rather than standalone tofu-core-rs"
+    );
+
+    let standalone_plan = build_verify_plan_json(&srv, &srv_sha, &eng, &"9".repeat(64), &sql, None);
+    assert!(standalone_plan["multicallLinks"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let standalone_argv: Vec<&str> = standalone_plan["commandArgv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(standalone_argv.contains(&"tofu-core-rs"));
+    assert_eq!(standalone_plan["artifacts"].as_array().unwrap().len(), 3);
+
+    // Stub verifier: honest pass
+    let ok_script = root.join("verify_ok.cjs");
+    fs::write(
+        &ok_script,
+        r#"process.stdout.write(JSON.stringify({
+  verified: true,
+  workspacePresent: true,
+  binaries: [
+    { role: "server", literalScope: "own", literals: [{ literal: "a" }, { literal: "b" }, { literal: "c" }] },
+    { role: "engine", literalScope: "own", literals: [{ literal: "a" }, { literal: "b" }, { literal: "c" }] }
+  ],
+  failures: []
+}));"#,
+    )
+    .unwrap();
+    let rev = "a".repeat(40);
+    let proof = verify_release_bytes(root, &ok_script, &rev, &multicall_plan, root).unwrap();
+    assert_eq!(
+        proof,
+        ByteBindingProof {
+            verified: true,
+            literals_checked: 6,
+            verification_scope: "own".into(),
+        }
+    );
+
+    // Stub verifier: stale binary refusal names role & reason
+    let stale_script = root.join("verify_stale.cjs");
+    fs::write(
+        &stale_script,
+        r#"process.stdout.write(JSON.stringify({
+  verified: false,
+  workspacePresent: true,
+  binaries: [],
+  failures: [{ role: "server", reason: "literal-absent", detail: "missing newest literal" }]
+})); process.exit(7);"#,
+    )
+    .unwrap();
+    let err = verify_release_bytes(root, &stale_script, &rev, &multicall_plan, root).unwrap_err();
+    assert!(err.contains("build-literals-unverified"), "{err}");
+    assert!(
+        err.contains("server (literal-absent): missing newest literal"),
+        "{err}"
+    );
+
+    // Stub verifier: fail closed when workspacePresent=true but 0 literals checked
+    let empty_script = root.join("verify_empty.cjs");
+    fs::write(
+        &empty_script,
+        r#"process.stdout.write(JSON.stringify({
+  verified: true,
+  workspacePresent: true,
+  binaries: [{ role: "server", literalScope: "own", literals: [] }],
+  failures: []
+}));"#,
+    )
+    .unwrap();
+    let empty_err =
+        verify_release_bytes(root, &empty_script, &rev, &multicall_plan, root).unwrap_err();
+    assert!(empty_err.contains("checked 0 literals"), "{empty_err}");
+
+    // End-to-end contract check with the real scripts/deploy_receipt.sh provenance gate.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let receipt_script = repo_root.join("scripts/deploy_receipt.sh");
+    let slot_dir = root.join("slot");
+    fs::create_dir_all(&slot_dir).unwrap();
+    run_script_checked(
+        repo_root,
+        &receipt_script,
+        &[
+            "begin".into(),
+            "--release-dir".into(),
+            slot_dir.to_string_lossy().into_owned(),
+            "--revision".into(),
+            rev.clone(),
+            "--server-sha".into(),
+            srv_sha.clone(),
+        ],
+        &[],
+        root,
+    )
+    .unwrap();
+    let fe_info = json!({
+        "manifestSha256": "c".repeat(64),
+        "treeSha256": "d".repeat(64),
+        "files": 1,
+        "entries": 1,
+        "bytes": 64,
+        "entryChunk": "assets/main.js"
+    });
+    let unverified_prov = build_provenance_json(
+        &rev,
+        &rev,
+        &["build".into(), "--release".into()],
+        &srv,
+        &eng,
+        &sql,
+        Some(&mgr),
+        &fe_info,
+        &ByteBindingProof {
+            verified: false,
+            literals_checked: 0,
+            verification_scope: "own".into(),
+        },
+    )
+    .unwrap();
+    let unverified_err = run_script_checked(
+        repo_root,
+        &receipt_script,
+        &[
+            "provenance".into(),
+            "--release-dir".into(),
+            slot_dir.to_string_lossy().into_owned(),
+        ],
+        &[("DEPLOY_RECEIPT_BUILD", &unverified_prov.to_string())],
+        root,
+    )
+    .unwrap_err();
+    assert!(
+        unverified_err.contains("build-literals-unverified"),
+        "{unverified_err}"
+    );
+
+    let verified_prov = build_provenance_json(
+        &rev,
+        &rev,
+        &["build".into(), "--release".into()],
+        &srv,
+        &eng,
+        &sql,
+        Some(&mgr),
+        &fe_info,
+        &proof,
+    )
+    .unwrap();
+    run_script_checked(
+        repo_root,
+        &receipt_script,
+        &[
+            "provenance".into(),
+            "--release-dir".into(),
+            slot_dir.to_string_lossy().into_owned(),
+        ],
+        &[("DEPLOY_RECEIPT_BUILD", &verified_prov.to_string())],
+        root,
+    )
+    .unwrap();
 }

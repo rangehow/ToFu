@@ -41,10 +41,12 @@ interface ModelCatalogModel {
   display_name?: string;
   capabilities?: string[];
   context_window?: unknown;
+  max_output_tokens?: unknown;
   quality_rank?: unknown;
   release_date?: string;
   registration_state?: 'pending_metadata' | 'pending_validation' | 'ready' | 'disabled';
   registration_issues?: string[];
+  metadata_provenance?: string;
   list_pricing?: ModelCatalogPricing;
   official_pricing?: ModelCatalogPricing;
   media_pricing?: ModelRoutingMediaPricing;
@@ -157,10 +159,12 @@ function renderModelCatalogTab(): void {
         display_name: model.display_name,
         capabilities: (model.capabilities || []).slice(),
         context_window: model.context_window,
+        max_output_tokens: model.max_output_tokens ?? undefined,
         inference_profile: model.inference_profile,
         quality_rank: model.quality_rank,
         release_date: model.release_date || undefined,
         registration_state: model.registration_state, registration_issues: model.registration_issues,
+        metadata_provenance: model.metadata_provenance || undefined,
         list_pricing: copyPricing(pricing),
         official_pricing: copyPricing(official),
         // Media facts are Model facts (registered, else the maintained

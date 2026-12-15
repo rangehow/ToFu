@@ -10,7 +10,6 @@ use crate::auth::AuthContext;
 use crate::auth_mode::AuthMode;
 use crate::routes::fernet::{mark_model_routing_secrets_changed, seal_bound_secret, secret_hint};
 use crate::routes::http_client::request_bytes;
-use crate::routes::pricing::pricing_for_model;
 use crate::routes::{
     now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str,
     update_json_file_atomic, v4_bad_request, v4_conditional_read_response, v4_internal_error,
@@ -343,7 +342,7 @@ fn project_openrouter_block(
         }
         let mid = obj.get("model_id").and_then(Value::as_str).unwrap_or("");
         let leaf = mid.rsplit('/').next().unwrap_or(mid);
-        if !mid.is_empty() && pricing_for_model(leaf).is_some() {
+        if !mid.is_empty() && tofu_core_utils::pricing::pricing_for_model_owned(leaf).is_some() {
             covered_creators.insert(creator.to_owned());
         }
     }

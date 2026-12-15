@@ -464,8 +464,25 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let overlay = crate::catalog_overlay::active_catalog_overlay();
+    let info_state = crate::model_info::ModelInfoState::default();
     for ((creator_id, model_id), group) in &groups {
         if existing_models.contains_key(&(creator_id.clone(), model_id.clone())) {
+            continue;
+        }
+        if let Some(ov_model) = overlay
+            .as_ref()
+            .and_then(|ov| ov.lookup_model(creator_id, model_id))
+            .and_then(as_plain_object)
+        {
+            let mut row = ov_model.clone();
+            row.remove("release_date");
+            row.insert(
+                "metadata_provenance".into(),
+                Value::String("official_catalog".into()),
+            );
+            existing_models.insert((creator_id.clone(), model_id.clone()), row.clone());
+            models.push(Value::Object(row));
             continue;
         }
         let has_effort = group.entries.iter().any(|e| e.effort.is_some());
@@ -474,14 +491,22 @@ pub fn reconcile_local_cli_catalog(document: &Value, input: &CliCatalogInput) ->
         } else {
             json!(["text"])
         };
+        let known_ctx =
+            crate::model_info::op_static_context_profile(&info_state, &json!({"model": model_id}))
+                .ok()
+                .filter(|p| p.get("exact").and_then(Value::as_bool) == Some(true))
+                .and_then(|p| p.get("window").and_then(as_exact_i64))
+                .filter(|&w| w > 0)
+                .unwrap_or(DEFAULT_CLI_CONTEXT_WINDOW);
         let row = json!({
             "creator_id": creator_id,
             "model_id": model_id,
             "display_name": group.display_name,
             "capabilities": caps,
-            "context_window": DEFAULT_CLI_CONTEXT_WINDOW,
+            "context_window": known_ctx,
             "quality_rank": 0.5,
             "registration_state": "pending_metadata",
+            "metadata_provenance": if has_effort { "upstream_reported" } else { "unverified" },
         });
         if let Some(mobj) = row.as_object() {
             existing_models.insert((creator_id.clone(), model_id.clone()), mobj.clone());

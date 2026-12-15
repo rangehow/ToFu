@@ -128,6 +128,7 @@ const NAMESPACE_FAMILIES: &[(&str, &str)] = &[
     ("tencent", "tencent"),
     ("zhipu", "zhipu"),
     ("zai", "zhipu"),
+    ("z-ai", "zhipu"),
     ("zai-org", "zhipu"),
     ("klingai", "kuaishou"),
     ("kuaishou", "kuaishou"),
@@ -139,16 +140,26 @@ const NAMESPACE_FAMILIES: &[(&str, &str)] = &[
     ("stepfun", "stepfun"),
     ("stepfun-ai", "stepfun"),
     ("openbmb", "openbmb"),
+    ("meituan", "meituan"),
+    ("xiaomi", "xiaomi"),
+    ("inclusionai", "bailing"),
+    ("bailing", "bailing"),
+    ("thinkingmachines", "thinkingmachines"),
 ];
 
 const RELAY_PUBLISHERS: &[&str] = &[
     "aimlapi",
+    "antigravity",
     "anyscale",
     "atlascloud",
+    "aws",
+    "azure",
     "baseten",
+    "bedrock",
     "cerebras",
     "chutes",
     "cloudflare",
+    "codex",
     "deepinfra",
     "featherless",
     "fireworks",
@@ -156,6 +167,7 @@ const RELAY_PUBLISHERS: &[&str] = &[
     "friendli",
     "gmi",
     "gmicloud",
+    "google-vertex",
     "groq",
     "huggingface",
     "hyperbolic",
@@ -165,6 +177,8 @@ const RELAY_PUBLISHERS: &[&str] = &[
     "modelscope",
     "nebius",
     "novita",
+    "opencode",
+    "opencode-go",
     "openpipe",
     "openrouter",
     "parasail",
@@ -174,6 +188,7 @@ const RELAY_PUBLISHERS: &[&str] = &[
     "siliconflow",
     "together",
     "togetherai",
+    "vertex",
     "workers-ai",
     "zai",
 ];
@@ -190,7 +205,7 @@ fn namespace_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:anthropic|openai|xai|x-ai|meta|google|deepseek(?:-ai)?|mistral(?:ai)?|cohere|ai21|amazon|qwen|minimax(?:ai)?|moonshot(?:ai)?|nvidia|microsoft|bytedance|tencent|zhipu|zai(?:-org)?|alibaba|baai|ibm|openbmb|snowflake|liquid|upstage|stepfun(?:-ai)?|allenai|nous(?:research)?|teknium|stability(?:ai)?)[./]",
+            r"(?i)^(?:anthropic|openai|xai|x-ai|meta|google|deepseek(?:-ai)?|mistral(?:ai)?|cohere|ai21|amazon|qwen|minimax(?:ai)?|moonshot(?:ai)?|nvidia|microsoft|bytedance|tencent|zhipu|z-?ai(?:-org)?|alibaba|baai|ibm|openbmb|snowflake|liquid|upstage|stepfun(?:-ai)?|allenai|nous(?:research)?|teknium|stability(?:ai)?|meituan|xiaomi|inclusionai|bailing|thinkingmachines|klingai|kuaishou|runwayml|pixverse|lumalabs)[./]",
         )
         .unwrap()
     })
@@ -401,6 +416,58 @@ pub fn strip_routing_decoration(model_id: &str) -> String {
 
 pub fn has_regional_prefix(model_id: &str) -> bool {
     strip_regional_prefix_once(model_id.trim()).1
+}
+
+/// Strip non-identity supply-channel tier suffixes (`:free`, `-free`, `:beta`,
+/// `:extended`, `:thinking`, `:exacto`, `-contributor-free`, `-contributor`)
+/// while preserving official dated snapshots and preview suffixes.
+pub fn strip_channel_tier_suffix(model_id: &str) -> &str {
+    let mut cur = model_id.trim();
+    loop {
+        let lower = cur.to_ascii_lowercase();
+        let mut changed = false;
+        for suffix in [
+            "-contributor-free",
+            "-contributor",
+            ":free",
+            "-free",
+            ":beta",
+            ":extended",
+            ":thinking",
+            ":exacto",
+        ] {
+            if lower.ends_with(suffix) && cur.len() > suffix.len() {
+                let candidate = &cur[..cur.len() - suffix.len()];
+                if !candidate.is_empty() {
+                    cur = candidate;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            return cur;
+        }
+    }
+}
+
+/// Split a trailing CLI/provider reasoning-effort suffix (`-minimal`, `-low`,
+/// `-medium`, `-high`, `-xhigh`, `-max`, `-ultra`). Callers must only bind the
+/// returned base when it uniquely matches a known official Model, never blindly
+/// collapsing arbitrary model names (such as `qwen3-max`).
+pub fn strip_effort_suffix(model_id: &str) -> Option<(&str, &str)> {
+    let trimmed = model_id.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for effort in ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+        let suffix = format!("-{effort}");
+        if lower.ends_with(&suffix) && trimmed.len() > suffix.len() {
+            let base = &trimmed[..trimmed.len() - suffix.len()];
+            if !base.is_empty() {
+                return Some((base, effort));
+            }
+        }
+    }
+    None
 }
 
 pub fn canonical_key(model_id: &str) -> String {

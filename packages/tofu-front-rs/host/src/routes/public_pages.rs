@@ -31,7 +31,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-const PUBLIC_PAGES_NAMESPACE: &str = "resource_public_page_v1";
+use tofu_storage_client::contract::PUBLIC_PAGES_NAMESPACE;
 const PUBLIC_PAGES_API_PATH: &str = "/api/v4/resources/public-pages";
 const PUBLIC_PAGES_API_PREFIX: &str = "/api/v4/resources/public-pages/";
 const PUBLIC_VIEW_PREFIX: &str = "/public/pages/";

@@ -331,6 +331,9 @@ pub fn contract() -> &'static Contract {
 /// Owner-scoped native paper build task records.
 pub use tofu_contracts::paper_build_viewer::TASK_NAMESPACE as PAPER_BUILD_TASK_NAMESPACE;
 
+/// Owner-scoped revocable public deliverable share links (`network/public_page`).
+pub const PUBLIC_PAGES_NAMESPACE: &str = "resource_public_page_v1";
+
 pub const ENVIRONMENT_GET: &str = "plugin.tofu.environments.get";
 pub const ENVIRONMENT_PUT: &str = "plugin.tofu.environments.put";
 

@@ -124,13 +124,12 @@ pub(super) fn router_read_scope(
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
 
-const PUBLIC_PAGES_NAMESPACE: &str = "tofu.public_pages.v1";
-
 pub(super) fn resource_record_kind(
     owner: u64,
     operation: &str,
     payload: &Map<String, Value>,
 ) -> Option<&'static str> {
+    use crate::contract::PUBLIC_PAGES_NAMESPACE;
     use tofu_contracts::desktop_pairing::{lower_hex, node_id};
 
     if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
@@ -361,7 +360,7 @@ impl SqlSession {
             operation,
             "record.get" | "record.list" | "record.put" | "record.delete"
         ) && (payload.get("namespace").and_then(Value::as_str)
-            == Some(PUBLIC_PAGES_NAMESPACE)
+            == Some(crate::contract::PUBLIC_PAGES_NAMESPACE)
             || [
                 "config",
                 "native_manifest",

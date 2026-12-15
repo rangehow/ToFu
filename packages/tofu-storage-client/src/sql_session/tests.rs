@@ -400,7 +400,7 @@ fn older_sql_sidecars_do_not_receive_owner_dependent_claims() {
 fn public_pages_records_enforce_owner_and_hex_key_scope_on_sql_sidecar() {
     use super::desktop_and_knowledge::resource_record_kind;
 
-    let ns = "tofu.public_pages.v1";
+    let ns = crate::contract::PUBLIC_PAGES_NAMESPACE;
     let secret = "0123456789abcdef0123456789abcdef";
     let own_key = format!("7:{secret}");
 

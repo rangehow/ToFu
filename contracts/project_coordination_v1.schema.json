@@ -867,7 +867,7 @@
               "assignmentId": {"type": "string"},
               "conversationId": {"type": "string"},
               "taskKeys": {"type": "array", "items": {"type": "string"}},
-              "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "unknown"]}
+              "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "orphaned", "unknown"]}
             }
           }
         }
@@ -881,11 +881,13 @@
       "properties": {
         "taskKey": {"$ref": "#/$defs/progressHistoryKey"},
         "status": {"$ref": "#/$defs/progressTask/properties/status"},
-        "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "unknown", "ready_to_dispatch", "waiting", "limit", "idle", "unverified", "completed", "cancelled"]},
+        "phase": {"enum": ["queued", "active", "awaiting_review", "awaiting_delivery", "delivered", "held", "ended", "orphaned", "unknown", "ready_to_dispatch", "waiting", "limit", "idle", "unverified", "completed", "cancelled"]},
         "assignmentId": {"type": "string"},
         "conversationId": {"type": "string"},
         "source": {"enum": ["board_key", "active_dispatch", "history"], "description": "How the linked assignment was found: the assignment's frozen request.boardTaskKeys, this row's typed active_dispatch blocker, or the task history's lastAssignmentId. Absent when no assignment is linked."},
-        "lastEvidenceAt": {"type": "integer", "minimum": 0, "description": "Epoch milliseconds of the newest Attempt/Turn event of the linked assignment; absent when no live evidence is linked."}
+        "lastEvidenceAt": {"type": "integer", "minimum": 0, "description": "Epoch milliseconds of the newest Attempt/Turn event of the linked assignment; absent when no live evidence is linked."},
+        "live": {"type": "boolean", "description": "True only when a live worker job or active turn backs this board row at read time."},
+        "failureReason": {"type": "string", "maxLength": 256, "description": "Structured failure or orphan reason (e.g. quota_exhausted, restarted, no_live_worker, assignment_not_found) when no live worker backs the row."}
       }
     },
     "progressState": {
@@ -901,7 +903,9 @@
         "board": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/progressBoard"}]},
         "idleTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows nothing is doing: they name no active dispatch, no dependency, and no concrete next action (a generic or absent one). Derived at read time from the board and the Worker phases of this request; omitted when that evidence could not be read. Continuation marks them idle; nothing is deleted or restatused for them."},
         "progressEvidence": {"type": "array", "items": {"$ref": "#/$defs/progressEvidenceRow"}, "description": "Read-time evidence for every board task, in board order: the linked Worker assignment and phase, and lastEvidenceAt from its Attempt/Turn events. Omitted when the board head moved during the read or the projection is unavailable. Hydrated dispatch fields (conversationId, receipt phase, lastEvidenceAt) need the same owning chat-scoped principal as workEvidence; without it a linked row keeps the link and reads phase=unknown."},
-        "stalledTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows positively proved stalled (phase ready_to_dispatch, ended, or delivered): no Worker runs and the row needs a dispatch, completion, or cancellation. They stay in_progress; unknown or unverified rows are never included."},
+        "stalledTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows positively proved stalled (phase ready_to_dispatch, ended, delivered, or orphaned): no live Worker runs and the row needs a dispatch, completion, or cancellation. They stay in_progress; unknown or unverified rows are never included."},
+        "orphanedTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows whose linked Worker assignment has no live Worker job or was lost (phase orphaned)."},
+        "liveWorkerCount": {"type": "integer", "minimum": 0, "description": "Count of distinct live Worker jobs currently executing work for this project."},
         "unverifiedTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of in-progress rows whose phase is unverified: no assignment is linked and the row states no typed wait, so nothing proves a Worker runs. Unknown ownership, not a claim that the work is idle."},
         "translation": {"$ref": "#/$defs/progressTranslation"},
         "taskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "History identity of each board task, in board order (progressHead.taskKeys; for a head written before task history, each title's first identity). The browser matches a task's deliverables by it."}

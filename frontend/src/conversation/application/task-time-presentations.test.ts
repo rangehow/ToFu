@@ -57,3 +57,25 @@ it('reuses settled attempt presentations across warm conversation revisits witho
   expect(loads).toBe(2);
   loader.dispose();
 });
+
+it('preserves settled attempt cache across viewport scroll-window shifts without refetching', async () => {
+  let loads = 0;
+  const loader = createTaskTimePresentations({
+    load: async () => {
+      loads += 1;
+      return { items: [], nextCursor: '' };
+    },
+    changed: () => {},
+  });
+  loader.refresh('conv-scroll', ['att-1', 'att-2']);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(loads).toBe(2);
+  // Scroll away (att-1 leaves viewport, att-3 enters) and scroll back (att-1 re-enters).
+  loader.refresh('conv-scroll', ['att-2', 'att-3']);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(loads).toBe(3);
+  loader.refresh('conv-scroll', ['att-1', 'att-2']);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(loads).toBe(3);
+  loader.dispose();
+});

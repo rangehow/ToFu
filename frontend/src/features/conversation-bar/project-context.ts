@@ -153,7 +153,11 @@ export function createProjectContext(ports: {
       return;
     }
     const names = roots.map(root => shortName(root.path));
-    let fitted = fitProjectLocationNames(names, nameSlot(), measureLabel, overflowReserve);
+    // Single-root projects never overflow; avoid eager nameSlot() getBoundingClientRect
+    // and getComputedStyle reads on every ResizeObserver pass.
+    let fitted = names.length === 1
+      ? { label: names[0], overflow: 0 }
+      : fitProjectLocationNames(names, nameSlot(), measureLabel, overflowReserve);
     // Chrome the slot math cannot see (strip padding, sibling margins,
     // container-query restyles) can leave the label wider than the share flex
     // actually grants. Refit against the granted width; never let CSS ellipsize

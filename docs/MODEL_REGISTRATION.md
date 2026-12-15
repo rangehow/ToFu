@@ -274,6 +274,41 @@ official Model facts. A changed provider response is compared with the last-good
 snapshot, and a parse failure preserves the snapshot. Detection runs on the
 existing scheduler owner; no second polling loop is added.
 
+## Exact-reset quota circuit-breaking and cross-model failover (2026-12-15)
+
+- **Problem.** Upstream monthly/daily token-plan exhaustion (such as Aliyun Bailian
+  `HTTP 429` with `code: "insufficient_quota"` and `"The quota will reset at 12-24 16:00:00 UTC."`)
+  was misclassified as a transient rate limit, clamped to short probe windows, scoped
+  only to a single `(provider, model)` endpoint instead of the shared credential, and
+  retried in a loop without failing over to healthy sibling credentials or owner-authorized
+  healthy alternative models. `GET /api/v4/dispatch/model-health` also returned an empty map.
+- **Decision.**
+  1. Classify `HTTP 429` carrying quota-exhaustion markers (`insufficient_quota`,
+     `quota_exhausted`, `token-plan ... exhausted`) as `QuotaExhausted` in
+     `packages/tofu-resource-fabric/src/supply.rs`, `packages/tofu-model-routing/src/health.rs`,
+     `packages/tofu-core-rs/src/engine/provider_wire.rs`, and `fallback.rs`.
+  2. Parse exact upstream reset timestamps (RFC-3339, HTTP `Retry-After`, and yearless
+     `MM-DD HH:MM:SS UTC` with year rollover) and persist them without artificial TTL
+     clamping via `SupplyHealthLedger::record_quota_exhausted_until` and
+     `HealthTable::record_unavailable_until`.
+  3. Circuit-break both endpoint and credential scopes (`credential_scope_key`,
+     `credential_supply_id`) in `ProviderCircuitBreaker` (hydrated on engine boot and
+     updated live via `QuotaExhaustedObserver`), switch same-turn to any healthy sibling
+     credential/provider for the same model, and short-circuit in 0 ms when all targets
+     for a model are quota-exhausted.
+  4. When all supplies for a model are exhausted, `compile_cost_optimal_fallbacks` in
+     `packages/tofu-model-routing/src/traversal.rs` compiles an ordered owner-authorized
+     healthy cross-model failover chain (skipping exhausted providers/credentials, ranking
+     by capability/quality/cost/channel tier) into `bootstrap_turn.rs` -> `FallbackState`
+     with truthful fallback attribution (`fallback_kind = "quota"`).
+  5. Project real owner-scoped `SupplyHealthLedger` state (including exact `cooledUntilMs`)
+     from `GET /api/v4/dispatch/model-health` in `packages/tofu-front-rs/host/src/routes/dispatch.rs`.
+- **Alternatives considered.** Using a fixed backoff constant (e.g. 1 h or 24 h cap)
+  was rejected under Standing Principle 5 (zero tuning hyperparameters — the upstream
+  reset timestamp is an external protocol fact and must be honored verbatim). Silent
+  failover to unauthorized providers or unattributed model swaps was rejected under
+  Standing Principle 1 and catalog truthfulness rules.
+
 ## Verification
 
 ```sh

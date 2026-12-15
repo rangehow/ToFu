@@ -1618,11 +1618,13 @@ where
     (retry_after_secs, meta)
 }
 
-/// Extract an exact protocol reset timestamp (unix ms) from a 429 JSON error body
-/// across Codex/OpenAI (`resets_at`, `resets_in_seconds`), Anthropic, and Gemini
-/// (`error.details[].retryDelay`). Returns `None` when no exact protocol timestamp exists.
+/// Extract an exact protocol reset timestamp (unix ms) from a 429/402/403 error body
+/// across Codex/OpenAI (`resets_at`, `resets_in_seconds`), Anthropic, Gemini
+/// (`error.details[].retryDelay`), and upstream prose reset messages (e.g. Bailian
+/// Token Plan `"Your token-plan 1-month quota has been exhausted. The quota will
+/// reset at 12-24 16:00:00 UTC."`, ISO-8601 timestamps, or relative `"reset in Nh/Nm/Ns"`).
+/// Returns `None` when no exact upstream reset time exists.
 pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> {
-    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
     let mut best: Option<u64> = None;
     let mut observe = |candidate: Option<u64>| {
         if let Some(ms) = candidate {
@@ -1680,12 +1682,322 @@ pub fn parse_rate_limit_reset_from_body(body: &str, now_ms: u64) -> Option<u64> 
                 }
             }
         }
+        for text_key in ["message", "detail", "error_description"] {
+            if let Some(text) = obj.get(text_key).and_then(Value::as_str) {
+                observe(parse_reset_timestamp_from_text(text, now_ms));
+            }
+        }
     };
 
-    if let Some(root) = parsed.as_object() {
-        check_obj(root, &mut observe);
-        if let Some(err) = root.get("error").and_then(Value::as_object) {
-            check_obj(err, &mut observe);
+    let trimmed = body.trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(root) = parsed.as_object() {
+            check_obj(root, &mut observe);
+            if let Some(err) = root.get("error").and_then(Value::as_object) {
+                check_obj(err, &mut observe);
+            }
+        }
+    } else {
+        observe(parse_reset_timestamp_from_text(trimmed, now_ms));
+    }
+    best
+}
+
+/// Deterministically classify an HTTP error as upstream quota exhaustion (monthly/daily
+/// plan quota exhausted, billing hard limit, credit balance depleted) as opposed to a
+/// short-lived burst rate limit.
+pub fn is_quota_exhausted_http_error(status: u16, detail: &str) -> bool {
+    if status == 402 {
+        return true;
+    }
+    if !matches!(status, 429 | 403) {
+        return false;
+    }
+    let trimmed = detail.trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        let check_codes = |obj: &serde_json::Map<String, Value>| -> bool {
+            for key in ["code", "type", "error_code"] {
+                if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+                    let lower = raw.to_ascii_lowercase();
+                    if matches!(
+                        lower.as_str(),
+                        "insufficient_quota"
+                            | "quota_exhausted"
+                            | "billing_hard_limit_reached"
+                            | "usage_limit_reached"
+                            | "token_plan_exhausted"
+                            | "allocation_quota_exceeded"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        if let Some(root) = parsed.as_object() {
+            if check_codes(root) {
+                return true;
+            }
+            if let Some(err) = root.get("error").and_then(Value::as_object) {
+                if check_codes(err) {
+                    return true;
+                }
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("insufficient_quota")
+        || lower.contains("quota_exhausted")
+        || lower.contains("quota has been exhausted")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("billing_hard_limit")
+        || lower.contains("credit balance is too low")
+        || (lower.contains("token-plan") && lower.contains("exhaust"))
+        || (lower.contains("monthly quota") && lower.contains("exhaust"))
+        || (lower.contains("daily quota") && lower.contains("exhaust"))
+        || (lower.contains("quota") && lower.contains("will reset at"))
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn utc_components_to_ms(
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    offset_secs: i64,
+) -> Option<u64> {
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_secs)?;
+    if secs < 0 {
+        return None;
+    }
+    (secs as u64).checked_mul(1000)
+}
+
+fn next_utc_midnight_ms(now_ms: u64) -> u64 {
+    const DAY_MS: u64 = 86_400_000;
+    ((now_ms / DAY_MS) + 1).saturating_mul(DAY_MS)
+}
+
+/// Extract an exact upstream-declared reset timestamp from error prose such as:
+/// - `"The quota will reset at 12-24 16:00:00 UTC."` (yearless UTC date-time)
+/// - `"reset at 2026-12-24 16:00:00 UTC"` / `"2026-12-24T16:00:00Z"` / `"2026-12-24T24:00:00+08:00"`
+/// - `"try again in 15 minutes"` / `"resets in 2 hours"` / `"retry in 45s"`
+pub fn parse_reset_timestamp_from_text(text: &str, now_ms: u64) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut best: Option<u64> = None;
+    let observe = |best: &mut Option<u64>, candidate: Option<u64>| {
+        if let Some(ms) = candidate {
+            if ms > now_ms {
+                *best = Some(best.map_or(ms, |p| p.max(ms)));
+            }
+        }
+    };
+
+    // 1. Scan for full `YYYY-MM-DD[T ]HH:MM:SS` (with optional `.frac`, `Z`, `±HH:MM`, or ` UTC`).
+    let mut i = 0;
+    while i + 19 <= len {
+        if bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+            && matches!(bytes[i + 4], b'-' | b'/')
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6].is_ascii_digit()
+            && matches!(bytes[i + 7], b'-' | b'/')
+            && bytes[i + 8].is_ascii_digit()
+            && bytes[i + 9].is_ascii_digit()
+            && matches!(bytes[i + 10], b'T' | b't' | b' ')
+            && bytes[i + 11].is_ascii_digit()
+            && bytes[i + 12].is_ascii_digit()
+            && bytes[i + 13] == b':'
+            && bytes[i + 14].is_ascii_digit()
+            && bytes[i + 15].is_ascii_digit()
+            && bytes[i + 16] == b':'
+            && bytes[i + 17].is_ascii_digit()
+            && bytes[i + 18].is_ascii_digit()
+        {
+            let year = text[i..i + 4].parse::<i64>().ok();
+            let month = text[i + 5..i + 7].parse::<u32>().ok();
+            let day = text[i + 8..i + 10].parse::<u32>().ok();
+            let hour = text[i + 11..i + 13].parse::<u32>().ok();
+            let minute = text[i + 14..i + 16].parse::<u32>().ok();
+            let second = text[i + 17..i + 19].parse::<u32>().ok();
+            if let (Some(y), Some(m), Some(d), Some(hh), Some(mm), Some(ss)) =
+                (year, month, day, hour, minute, second)
+            {
+                let mut rest = &text[i + 19..];
+                if let Some(after_dot) = rest.strip_prefix('.') {
+                    let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    rest = &after_dot[digits..];
+                }
+                let rest_trim = rest.trim_start();
+                let offset_secs = if rest_trim.starts_with('Z') || rest_trim.starts_with('z') {
+                    Some(0i64)
+                } else if rest_trim.len() >= 3 && rest_trim[..3].eq_ignore_ascii_case("UTC") {
+                    Some(0i64)
+                } else if rest_trim.len() >= 3 && rest_trim[..3].eq_ignore_ascii_case("GMT") {
+                    Some(0i64)
+                } else if rest_trim.len() >= 6
+                    && matches!(rest_trim.as_bytes()[0], b'+' | b'-')
+                    && rest_trim.as_bytes()[3] == b':'
+                {
+                    let sign = if rest_trim.as_bytes()[0] == b'+' {
+                        1i64
+                    } else {
+                        -1i64
+                    };
+                    match (
+                        rest_trim[1..3].parse::<i64>(),
+                        rest_trim[4..6].parse::<i64>(),
+                    ) {
+                        (Ok(oh), Ok(om)) if oh <= 23 && om <= 59 => {
+                            Some(sign * (oh * 3600 + om * 60))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(off) = offset_secs {
+                    observe(&mut best, utc_components_to_ms(y, m, d, hh, mm, ss, off));
+                    i += 19;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Scan for yearless UTC date-times such as `12-24 16:00:00 UTC` or `12/24 16:00:00 UTC`
+    //    (Bailian Token Plan's exact format). Avoid matching the tail of a `YYYY-MM-DD` date.
+    let (now_year, _, _) = civil_from_days((now_ms / 86_400_000) as i64);
+    let mut j = 0;
+    while j + 14 <= len {
+        let preceded_by_year = j >= 5
+            && matches!(bytes[j - 1], b'-' | b'/')
+            && bytes[j - 2].is_ascii_digit()
+            && bytes[j - 3].is_ascii_digit();
+        let preceded_by_digit = j > 0 && bytes[j - 1].is_ascii_digit();
+        if !preceded_by_year
+            && !preceded_by_digit
+            && bytes[j].is_ascii_digit()
+            && bytes[j + 1].is_ascii_digit()
+            && matches!(bytes[j + 2], b'-' | b'/')
+            && bytes[j + 3].is_ascii_digit()
+            && bytes[j + 4].is_ascii_digit()
+            && matches!(bytes[j + 5], b' ' | b'T' | b't')
+            && bytes[j + 6].is_ascii_digit()
+            && bytes[j + 7].is_ascii_digit()
+            && bytes[j + 8] == b':'
+            && bytes[j + 9].is_ascii_digit()
+            && bytes[j + 10].is_ascii_digit()
+            && bytes[j + 11] == b':'
+            && bytes[j + 12].is_ascii_digit()
+            && bytes[j + 13].is_ascii_digit()
+        {
+            let rest = text[j + 14..].trim_start();
+            let is_utc = rest.starts_with('Z')
+                || rest.starts_with('z')
+                || (rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("UTC"))
+                || (rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("GMT"));
+            if is_utc {
+                if let (Ok(m), Ok(d), Ok(hh), Ok(mm), Ok(ss)) = (
+                    text[j..j + 2].parse::<u32>(),
+                    text[j + 3..j + 5].parse::<u32>(),
+                    text[j + 6..j + 8].parse::<u32>(),
+                    text[j + 9..j + 11].parse::<u32>(),
+                    text[j + 12..j + 14].parse::<u32>(),
+                ) {
+                    // Resolve deterministically in `now_year`, advancing up to 4 years
+                    // (for Feb 29 leap-day safety) until strictly greater than `now_ms`.
+                    for year_offset in 0..=4 {
+                        if let Some(ms) =
+                            utc_components_to_ms(now_year + year_offset, m, d, hh, mm, ss, 0)
+                        {
+                            if ms > now_ms {
+                                observe(&mut best, Some(ms));
+                                break;
+                            }
+                        }
+                    }
+                    j += 14;
+                    continue;
+                }
+            }
+        }
+        j += 1;
+    }
+
+    if best.is_some() {
+        return best;
+    }
+
+    // 3. Relative prose reset durations (`reset in 2 hours`, `try again in 30 minutes`).
+    let lower = text.to_ascii_lowercase();
+    for needle in ["reset in ", "resets in ", "try again in ", "retry in "] {
+        if let Some(pos) = lower.find(needle) {
+            let tail = lower[pos + needle.len()..].trim_start();
+            let num_len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'.')
+                .count();
+            if num_len > 0 {
+                if let Ok(val) = tail[..num_len].parse::<f64>() {
+                    if val.is_finite() && val > 0.0 {
+                        let unit = tail[num_len..].trim_start();
+                        let mult_ms: Option<f64> =
+                            if unit.starts_with("day") || unit.starts_with('d') {
+                                Some(86_400_000.0)
+                            } else if unit.starts_with("hour")
+                                || unit.starts_with("hr")
+                                || unit.starts_with('h')
+                            {
+                                Some(3_600_000.0)
+                            } else if unit.starts_with("min") || unit.starts_with('m') {
+                                Some(60_000.0)
+                            } else if unit.starts_with("sec") || unit.starts_with('s') {
+                                Some(1_000.0)
+                            } else {
+                                None
+                            };
+                        if let Some(mult) = mult_ms {
+                            observe(
+                                &mut best,
+                                Some(now_ms.saturating_add((val * mult).ceil() as u64)),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     best
@@ -5468,6 +5780,22 @@ impl WireEndpointTarget {
         }
     }
 
+    /// Credential/account-scoped circuit key shared across every model served by
+    /// the same upstream credential/account (e.g. a Bailian Token Plan key whose
+    /// monthly quota applies across all models on that credential). Matches
+    /// `tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id`.
+    pub fn credential_scope_key(&self) -> String {
+        if self.credential_id.is_empty() && self.account_id.is_empty() {
+            String::new()
+        } else {
+            tofu_resource_fabric::supply::SupplyHealthLedger::credential_supply_id(
+                &self.provider_id,
+                &self.credential_id,
+                &self.account_id,
+            )
+        }
+    }
+
     fn is_codex_endpoint(&self) -> bool {
         self.base_url
             .to_ascii_lowercase()
@@ -5547,24 +5875,36 @@ struct EndpointCircuit {
     opened_at_ms: Option<u64>,
     last_failure_ms: u64,
     /// Exact protocol rate-limit/quota reset timestamp (unix ms) returned by upstream
-    /// (`Retry-After`, `x-codex-*-reset-*`, `anthropic-ratelimit-*`, 429 `resets_at`).
+    /// (`Retry-After`, `x-codex-*-reset-*`, `anthropic-ratelimit-*`, 429 `resets_at`,
+    /// or body reset prose like `"12-24 16:00:00 UTC"`).
     /// Never populated from client-invented magic constants (AGENTS.md Principle 5).
     exact_reset_until_ms: Option<u64>,
+    /// True when upstream explicitly declared quota exhaustion (`402` or
+    /// `insufficient_quota`); such circuits are never probed before their reset.
+    quota_exhausted: bool,
+    /// Bounded upstream failure detail recorded when quota exhausted.
+    exhausted_detail: Option<String>,
     /// Latest observed upstream quota snapshot for this endpoint/account.
     quota: Option<UpstreamQuotaSnapshot>,
 }
+
+/// Callback invoked whenever a credential/endpoint trips due to upstream quota
+/// exhaustion, allowing the host to persist exact `cooled_until_ms` into the
+/// owner's durable `SupplyHealthLedger`.
+pub type QuotaExhaustedObserver = Arc<dyn Fn(&WireEndpointTarget, u64, &str) + Send + Sync>;
 
 /// Thread-safe per-endpoint circuit breaker, exact-reset quota pool, and per-lineage
 /// sticky affinity coordinator shared across Turns in `tofu-engine serve`.
 ///
 /// Design invariants:
 /// - Opens an endpoint after `failure_threshold` consecutive transient 5xx/dropped
-///   failures, OR immediately until the upstream's **exact protocol reset timestamp**
-///   when a 429 or 100%-exhausted quota header reports a reset time (zero magic
-///   cooldown constants, AGENTS.md Principle 5).
+///   failures, OR immediately (across both endpoint and credential/account scope)
+///   until the upstream's **exact protocol reset timestamp** when a 429/402/403
+///   quota exhaustion or 100%-exhausted quota header reports a reset time (zero
+///   magic cooldown constants, AGENTS.md Principle 5).
 /// - Keeps each conversation (`lineage`) sticky to its healthy account to maximize
 ///   upstream KV Prompt Cache hit rate, failing over in 0 ms to the next healthy
-///   account when the sticky account cools down or returns 429/401.
+///   account when the sticky account cools down or returns 429/401/402.
 /// - Tracks the latest `x-codex-turn-state` per `(lineage, endpoint_key)`.
 pub struct ProviderCircuitBreaker {
     failure_threshold: u32,
@@ -5573,6 +5913,7 @@ pub struct ProviderCircuitBreaker {
     lineage_affinity: Mutex<HashMap<String, String>>,
     codex_turn_states: Mutex<HashMap<(String, String), String>>,
     clock_ms: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    quota_observer: Mutex<Option<QuotaExhaustedObserver>>,
 }
 
 impl ProviderCircuitBreaker {
@@ -5584,6 +5925,7 @@ impl ProviderCircuitBreaker {
             lineage_affinity: Mutex::new(HashMap::new()),
             codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: None,
+            quota_observer: Mutex::new(None),
         })
     }
 
@@ -5599,7 +5941,17 @@ impl ProviderCircuitBreaker {
             lineage_affinity: Mutex::new(HashMap::new()),
             codex_turn_states: Mutex::new(HashMap::new()),
             clock_ms: Some(clock_ms),
+            quota_observer: Mutex::new(None),
         })
+    }
+
+    /// Attach or replace a host observer notified when any target hits upstream
+    /// quota exhaustion (used to persist into owner-scoped `SupplyHealthLedger`).
+    pub fn set_quota_observer(&self, observer: Option<QuotaExhaustedObserver>) {
+        *self
+            .quota_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = observer;
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -5632,9 +5984,160 @@ impl ProviderCircuitBreaker {
         }
     }
 
+    /// Combined circuit state for one target checking both its model-endpoint key
+    /// and its shared credential/account scope key.
+    pub fn state_for_target(&self, target: &WireEndpointTarget) -> CircuitState {
+        let ep_state = self.state(&target.endpoint_key());
+        if ep_state == CircuitState::Open {
+            return CircuitState::Open;
+        }
+        let cred_key = target.credential_scope_key();
+        if !cred_key.is_empty() {
+            let cred_state = self.state(&cred_key);
+            if cred_state == CircuitState::Open {
+                return CircuitState::Open;
+            }
+            if ep_state == CircuitState::HalfOpen || cred_state == CircuitState::HalfOpen {
+                return CircuitState::HalfOpen;
+            }
+        }
+        ep_state
+    }
+
+    /// If the target (or its credential/account scope) is currently open due to
+    /// exact-reset quota exhaustion, returns `(reset_until_ms, detail)`.
+    pub fn target_quota_exhausted_until(
+        &self,
+        target: &WireEndpointTarget,
+    ) -> Option<(u64, Option<String>)> {
+        let now = self.now_ms();
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(u64, Option<String>)> = None;
+        let cred_key = target.credential_scope_key();
+        for key in [target.endpoint_key(), cred_key] {
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(entry) = map.get(&key) {
+                if let Some(reset) = entry.exact_reset_until_ms.filter(|&ms| ms > now) {
+                    if entry.quota_exhausted && best.as_ref().is_none_or(|(prev, _)| reset > *prev)
+                    {
+                        best = Some((reset, entry.exhausted_detail.clone()));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Hydrate an active exact-reset quota exhaustion from durable storage
+    /// (`SupplyHealthLedger`) so process restarts preserve multi-day resets.
+    pub fn hydrate_quota_exhausted(
+        &self,
+        credential_scope_key: &str,
+        reset_until_ms: u64,
+        detail: &str,
+    ) {
+        let now = self.now_ms();
+        if credential_scope_key.is_empty() || reset_until_ms <= now {
+            return;
+        }
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(credential_scope_key.to_owned())
+            .or_insert(EndpointCircuit {
+                consecutive_failures: 1,
+                opened_at_ms: Some(now),
+                last_failure_ms: now,
+                exact_reset_until_ms: Some(reset_until_ms),
+                quota_exhausted: true,
+                exhausted_detail: None,
+                quota: None,
+            });
+        entry.quota_exhausted = true;
+        entry.exact_reset_until_ms = Some(
+            entry
+                .exact_reset_until_ms
+                .map_or(reset_until_ms, |prev| prev.max(reset_until_ms)),
+        );
+        if !detail.is_empty() {
+            entry.exhausted_detail = Some(detail.chars().take(400).collect());
+        }
+    }
+
+    /// Record upstream quota exhaustion (`402` or `429/403 insufficient_quota`) on
+    /// BOTH the endpoint key and the shared credential/account scope key until
+    /// the exact upstream reset timestamp (falling back to UTC midnight only
+    /// when upstream omits a reset time). Notifies any attached durable observer.
+    pub fn record_quota_exhausted(
+        &self,
+        target: &WireEndpointTarget,
+        exact_reset_at_ms: Option<u64>,
+        detail: &str,
+        quota: Option<UpstreamQuotaSnapshot>,
+    ) -> u64 {
+        let now = self.now_ms();
+        let reset_until = exact_reset_at_ms
+            .filter(|&ms| ms > now)
+            .unwrap_or_else(|| next_utc_midnight_ms(now));
+        let bounded_detail: String = detail.trim().chars().take(400).collect();
+        let ep_key = target.endpoint_key();
+        let cred_key = target.credential_scope_key();
+        {
+            let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            for key in [ep_key, cred_key] {
+                if key.is_empty() {
+                    continue;
+                }
+                let entry = map.entry(key).or_insert(EndpointCircuit {
+                    consecutive_failures: 0,
+                    opened_at_ms: Some(now),
+                    last_failure_ms: now,
+                    exact_reset_until_ms: None,
+                    quota_exhausted: true,
+                    exhausted_detail: None,
+                    quota: None,
+                });
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                entry.opened_at_ms = Some(now);
+                entry.last_failure_ms = now;
+                entry.quota_exhausted = true;
+                entry.exact_reset_until_ms = Some(
+                    entry
+                        .exact_reset_until_ms
+                        .map_or(reset_until, |prev| prev.max(reset_until)),
+                );
+                if !bounded_detail.is_empty() {
+                    entry.exhausted_detail = Some(bounded_detail.clone());
+                }
+                if quota.is_some() {
+                    entry.quota = quota.clone();
+                }
+            }
+        }
+        let observer = self
+            .quota_observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(obs) = observer {
+            obs(target, reset_until, &bounded_detail);
+        }
+        reset_until
+    }
+
     pub fn record_success(&self, endpoint_key: &str) {
         let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(endpoint_key);
+    }
+
+    pub fn record_success_for_target(&self, target: &WireEndpointTarget) {
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&target.endpoint_key());
+        let cred_key = target.credential_scope_key();
+        if !cred_key.is_empty() {
+            map.remove(&cred_key);
+        }
     }
 
     /// Record a successful response along with sticky lineage affinity (for
@@ -5682,6 +6185,8 @@ impl ProviderCircuitBreaker {
                     opened_at_ms: None,
                     last_failure_ms: 0,
                     exact_reset_until_ms: exact_reset,
+                    quota_exhausted: exact_reset.is_some(),
+                    exhausted_detail: None,
                     quota: Some(quota.clone()),
                 },
             );
@@ -5723,6 +6228,8 @@ impl ProviderCircuitBreaker {
                     opened_at_ms: None,
                     last_failure_ms: now,
                     exact_reset_until_ms: None,
+                    quota_exhausted: false,
+                    exhausted_detail: None,
                     quota: None,
                 });
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -5762,6 +6269,8 @@ impl ProviderCircuitBreaker {
                 opened_at_ms: None,
                 last_failure_ms: now,
                 exact_reset_until_ms: None,
+                quota_exhausted: false,
+                exhausted_detail: None,
                 quota: None,
             });
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -5798,12 +6307,31 @@ impl ProviderCircuitBreaker {
         let mut available: Vec<(usize, &'a WireEndpointTarget)> = targets
             .iter()
             .enumerate()
-            .filter(|(_, t)| self.state(&t.endpoint_key()) != CircuitState::Open)
+            .filter(|(_, t)| self.state_for_target(t) != CircuitState::Open)
             .collect();
         if available.is_empty() {
+            let now = self.now_ms();
             let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
-            let soonest = targets
-                .iter()
+            let is_hard_exhausted = |t: &WireEndpointTarget| -> bool {
+                let cred_key = t.credential_scope_key();
+                [t.endpoint_key(), cred_key].into_iter().any(|k| {
+                    !k.is_empty()
+                        && map.get(&k).is_some_and(|e| {
+                            e.quota_exhausted
+                                && e.exact_reset_until_ms.is_some_and(|reset| reset > now)
+                        })
+                })
+            };
+            // Never dispatch into endpoints whose upstream explicitly declared
+            // quota exhaustion with a future reset timestamp: fail fast so
+            // cross-model failover engages immediately with zero wasted wire calls.
+            let non_exhausted: Vec<&WireEndpointTarget> =
+                targets.iter().filter(|t| !is_hard_exhausted(t)).collect();
+            if non_exhausted.is_empty() {
+                return Vec::new();
+            }
+            let soonest = non_exhausted
+                .into_iter()
                 .min_by_key(|t| {
                     let entry = map.get(&t.endpoint_key());
                     let reset = entry
@@ -5812,7 +6340,7 @@ impl ProviderCircuitBreaker {
                     let last = entry.map(|c| c.last_failure_ms).unwrap_or(0);
                     (reset, last)
                 })
-                .expect("targets non-empty");
+                .expect("non_exhausted non-empty");
             return vec![soonest];
         }
         if available.len() > 1 {
@@ -6735,6 +7263,37 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 Some(cb) => cb.select_available_for_lineage(targets, &lineage_model_key),
                 None => targets.iter().collect(),
             };
+            if candidate_targets.is_empty() {
+                if let Some(ref cb) = self.circuit_breaker {
+                    let earliest = targets
+                        .iter()
+                        .filter_map(|t| cb.target_quota_exhausted_until(t))
+                        .min_by_key(|(reset_ms, _)| *reset_ms);
+                    if let Some((reset_ms, prev_detail)) = earliest {
+                        let detail_json = serde_json::json!({
+                            "error": {
+                                "type": "insufficient_quota",
+                                "code": "insufficient_quota",
+                                "resets_at": reset_ms / 1000,
+                                "message": prev_detail.unwrap_or_else(|| format!(
+                                    "All configured supplies for model `{}` are quota-exhausted until unix_ms={reset_ms}.",
+                                    request.model
+                                )),
+                            }
+                        })
+                        .to_string();
+                        return (
+                            ProviderOutcome::HttpError {
+                                status: 429,
+                                partial_text: String::new(),
+                                detail: detail_json,
+                            },
+                            total_attempts,
+                        );
+                    }
+                }
+                break;
+            }
             let total_candidates = candidate_targets.len();
 
             for (cand_idx, base_target) in candidate_targets.into_iter().enumerate() {
@@ -7140,6 +7699,49 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                 } if self.transport.allows_response_retry()
                                     && !emitted_any
                                     && partial_text.is_empty()
+                                    && is_quota_exhausted_http_error(*status, detail) =>
+                                {
+                                    let now_ms = self
+                                        .circuit_breaker
+                                        .as_ref()
+                                        .map(|cb| cb.now_ms())
+                                        .unwrap_or_else(current_unix_ms);
+                                    let body_reset_ms =
+                                        parse_rate_limit_reset_from_body(detail, now_ms);
+                                    let exact_reset_ms = [
+                                        response_meta.retry_after_at_ms,
+                                        response_meta
+                                            .quota
+                                            .as_ref()
+                                            .and_then(|q| q.exhausted_reset_at_ms),
+                                        body_reset_ms,
+                                    ]
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|&ms| ms > now_ms)
+                                    .max();
+                                    if let Some(ref cb) = self.circuit_breaker {
+                                        cb.record_quota_exhausted(
+                                            target,
+                                            exact_reset_ms,
+                                            detail,
+                                            response_meta.quota.clone(),
+                                        );
+                                    }
+                                    // Do NOT set `had_transient = true`: never retry a
+                                    // quota-exhausted endpoint on pass 1..N; immediately
+                                    // advance to the next healthy sibling credential/provider
+                                    // in the same pass, or fail fast to cross-model failover.
+                                    last_outcome = Some(report.outcome);
+                                    break;
+                                }
+                                ProviderOutcome::HttpError {
+                                    status,
+                                    partial_text,
+                                    detail,
+                                } if self.transport.allows_response_retry()
+                                    && !emitted_any
+                                    && partial_text.is_empty()
                                     && is_transient_http_status(*status) =>
                                 {
                                     let now_ms = self
@@ -7197,6 +7799,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                                         || !target.subscription_provider.is_empty();
                                     let projected_quota =
                                         if let Some(ref cb) = self.circuit_breaker {
+                                            let cred_key = target.credential_scope_key();
+                                            if !cred_key.is_empty() {
+                                                cb.record_success(&cred_key);
+                                            }
                                             cb.record_success_with_telemetry(
                                                 &ep_key,
                                                 &self.lineage,
@@ -7920,5 +8526,305 @@ mod context_overflow_classification_tests {
             .unwrap();
         let body_unsup: Value = serde_json::from_slice(&prep_unsup.sealed.payload).unwrap();
         assert!(body_unsup.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn parses_bailian_yearless_utc_quota_reset_and_classifies_quota_exhaustion() {
+        let now_ms = utc_components_to_ms(2026, 12, 15, 6, 40, 0, 0).unwrap();
+        let expected_reset = utc_components_to_ms(2026, 12, 24, 16, 0, 0, 0).unwrap();
+        let bailian = r#"{"error":{"message":"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.","id":"28cd1b96-2fc6-9f10-95ce-d71343b54fd0","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        assert!(is_quota_exhausted_http_error(429, bailian));
+        assert!(!is_quota_exhausted_http_error(
+            429,
+            r#"{"error":{"message":"Rate limit reached: too many requests per minute","type":"rate_limit_error"}}"#
+        ));
+        assert_eq!(
+            parse_rate_limit_reset_from_body(bailian, now_ms),
+            Some(expected_reset)
+        );
+        // Year rollover: if today is Dec 25, 2026, "12-24 16:00:00 UTC" resolves to 2027-12-24.
+        let after_dec24 = utc_components_to_ms(2026, 12, 25, 0, 0, 0, 0).unwrap();
+        let expected_next_year = utc_components_to_ms(2027, 12, 24, 16, 0, 0, 0).unwrap();
+        assert_eq!(
+            parse_rate_limit_reset_from_body(bailian, after_dec24),
+            Some(expected_next_year)
+        );
+        // Full ISO-8601 inside prose message.
+        let iso_msg =
+            r#"{"error":{"message":"Monthly quota exhausted, resets at 2026-12-31 23:59:59 UTC"}}"#;
+        assert_eq!(
+            parse_rate_limit_reset_from_body(iso_msg, now_ms),
+            utc_components_to_ms(2026, 12, 31, 23, 59, 59, 0)
+        );
+    }
+
+    #[test]
+    fn quota_exhaustion_trips_shared_credential_across_models_and_never_probes_before_reset() {
+        let now_ms = utc_components_to_ms(2026, 12, 15, 6, 40, 0, 0).unwrap();
+        let reset_ms = utc_components_to_ms(2026, 12, 24, 16, 0, 0, 0).unwrap();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(now_ms));
+        let clock_read = Arc::clone(&clock);
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || clock_read.load(Ordering::SeqCst)),
+        );
+        let model_a = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1".into(),
+            wire_model_id: "deepseek-v4.1-flash-1017".into(),
+            provider_id: "bailian_token_plan".into(),
+            credential_id: "byo-credential-1".into(),
+            account_id: "bailian_token_plan:byo-credential-1".into(),
+            ..WireEndpointTarget::default()
+        };
+        let model_b_same_cred = WireEndpointTarget {
+            wire_model_id: "qwen4-max".into(),
+            ..model_a.clone()
+        };
+        let healthy_sibling = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            wire_model_id: "deepseek-v4.1-flash".into(),
+            provider_id: "opencode_go".into(),
+            credential_id: "cred-opencode-1".into(),
+            account_id: String::new(),
+            ..WireEndpointTarget::default()
+        };
+
+        let observed = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let obs_clone = Arc::clone(&observed);
+        cb.set_quota_observer(Some(Arc::new(move |t, until, _| {
+            obs_clone
+                .lock()
+                .unwrap()
+                .push((t.credential_scope_key(), until));
+        })));
+
+        cb.record_quota_exhausted(&model_a, Some(reset_ms), "insufficient_quota", None);
+        assert_eq!(observed.lock().unwrap().len(), 1);
+        assert_eq!(observed.lock().unwrap()[0].1, reset_ms);
+
+        // Model A and Model B sharing the exhausted credential are both immediately Open.
+        assert_eq!(cb.state_for_target(&model_a), CircuitState::Open);
+        assert_eq!(cb.state_for_target(&model_b_same_cred), CircuitState::Open);
+        assert_eq!(cb.state_for_target(&healthy_sibling), CircuitState::Closed);
+
+        // When only exhausted endpoints exist, select_available returns EMPTY (never hammers dead account).
+        assert!(cb.select_available(&[model_a.clone()]).is_empty());
+        assert!(cb.select_available(&[model_b_same_cred.clone()]).is_empty());
+
+        // When a healthy sibling exists, select_available selects ONLY the healthy sibling.
+        let pair = [model_a.clone(), healthy_sibling.clone()];
+        let picked = cb.select_available(&pair);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].provider_id, "opencode_go");
+
+        // 8 days later: still closed off; at exact reset time: recovers to HalfOpen.
+        clock.store(reset_ms - 1, Ordering::SeqCst);
+        assert!(cb.select_available(&[model_a.clone()]).is_empty());
+        clock.store(reset_ms, Ordering::SeqCst);
+        assert_eq!(cb.select_available(&[model_a]).len(), 1);
+    }
+
+    #[test]
+    fn resilient_provider_switches_same_turn_on_quota_exhausted_and_zero_retries_when_all_exhausted(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ScriptedTransport {
+            calls: Arc<Mutex<Vec<String>>>,
+            bailian_hits: Arc<AtomicUsize>,
+            succeed_on_sibling: bool,
+        }
+        impl StreamingTransportPort for ScriptedTransport {
+            fn open_stream(
+                &self,
+                request: &SealedRequest,
+                _trace_id: &str,
+                _cancel: &CancelToken,
+            ) -> Result<StreamingHttpBody, TransportFailure> {
+                self.calls.lock().unwrap().push(request.url.clone());
+                if request.url.contains("aliyuncs.com") {
+                    self.bailian_hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"message":"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+                    return Ok(StreamingHttpBody {
+                        status: 429,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(body.as_bytes().to_vec())),
+                    });
+                }
+                if self.succeed_on_sibling {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok-from-sibling\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    return Ok(StreamingHttpBody {
+                        status: 200,
+                        retry_after_secs: None,
+                        response_meta: UpstreamResponseMeta::default(),
+                        reader: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+                    });
+                }
+                let body = r#"{"error":{"message":"quota_exhausted","code":"insufficient_quota"}}"#;
+                Ok(StreamingHttpBody {
+                    status: 429,
+                    retry_after_secs: None,
+                    response_meta: UpstreamResponseMeta::default(),
+                    reader: Box::new(std::io::Cursor::new(body.as_bytes().to_vec())),
+                })
+            }
+        }
+
+        let now_ms = utc_components_to_ms(2026, 12, 15, 6, 40, 0, 0).unwrap();
+        let cb = ProviderCircuitBreaker::with_clock(
+            3,
+            Duration::from_secs(30),
+            Arc::new(move || now_ms),
+        );
+        let bailian = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1".into(),
+            api_key: "sk-bailian".into(),
+            wire_model_id: "deepseek-v4.1-flash-1017".into(),
+            provider_id: "bailian_token_plan".into(),
+            credential_id: "cred-bailian".into(),
+            account_id: "bailian_token_plan:cred-bailian".into(),
+            max_tokens: 256,
+            ..WireEndpointTarget::default()
+        };
+        let sibling = WireEndpointTarget {
+            protocol: Protocol::OpenAi,
+            base_url: "https://opencode.ai/inference/go/openai/v1".into(),
+            api_key: "sk-opencode".into(),
+            wire_model_id: "deepseek-v4.1-flash".into(),
+            provider_id: "opencode_go".into(),
+            credential_id: "cred-opencode".into(),
+            account_id: String::new(),
+            max_tokens: 256,
+            ..WireEndpointTarget::default()
+        };
+
+        // Case 1: healthy sibling succeeds in SAME turn with 1 Bailian hit + 1 sibling hit.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let bailian_hits = Arc::new(AtomicUsize::new(0));
+        let mut routes = HashMap::new();
+        routes.insert(
+            "deepseek-v4.1-flash-1017".into(),
+            vec![bailian.clone(), sibling],
+        );
+        let provider = ResilientStreamingProvider {
+            routes,
+            transport: ScriptedTransport {
+                calls: Arc::clone(&calls),
+                bailian_hits: Arc::clone(&bailian_hits),
+                succeed_on_sibling: true,
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "watchdog-1".into(),
+            working_dir: String::new(),
+            trace_id: "t1".into(),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: Some(Arc::clone(&cb)),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let req = ProviderRequest::new(
+            "deepseek-v4.1-flash-1017".into(),
+            vec![Message::text(super::super::types::Role::User, "ping")],
+            1,
+            false,
+        );
+        let cancel = CancelToken::new();
+        let gemini_cache = GeminiExplicitCacheRegistry::for_test();
+        let (out1, attempts1) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &gemini_cache,
+        );
+        assert!(
+            matches!(out1, ProviderOutcome::Completed { ref text, .. } if text == "ok-from-sibling")
+        );
+        assert_eq!(attempts1, 2);
+        assert_eq!(bailian_hits.load(Ordering::SeqCst), 1);
+
+        // Next turn skips Bailian in 0ms (still only 1 total Bailian hit!).
+        let (out2, attempts2) = provider.stream_with_policy(
+            &req,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &gemini_cache,
+        );
+        assert!(matches!(out2, ProviderOutcome::Completed { .. }));
+        assert_eq!(attempts2, 1);
+        assert_eq!(bailian_hits.load(Ordering::SeqCst), 1);
+
+        // Case 2: model with ONLY the exhausted Bailian target fails fast with 0 wire calls!
+        let calls2 = Arc::new(Mutex::new(Vec::new()));
+        let bailian_hits2 = Arc::new(AtomicUsize::new(0));
+        let mut routes2 = HashMap::new();
+        routes2.insert(
+            "qwen4-max".into(),
+            vec![WireEndpointTarget {
+                wire_model_id: "qwen4-max".into(),
+                ..bailian
+            }],
+        );
+        let provider2 = ResilientStreamingProvider {
+            routes: routes2,
+            transport: ScriptedTransport {
+                calls: Arc::clone(&calls2),
+                bailian_hits: Arc::clone(&bailian_hits2),
+                succeed_on_sibling: false,
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: "watchdog-2".into(),
+            working_dir: String::new(),
+            trace_id: "t2".into(),
+            sleep_fn: Some(Arc::new(|_, _| true)),
+            circuit_breaker: Some(Arc::clone(&cb)),
+            wire_extras: None,
+            oauth_manager: None,
+        };
+        let req2 = ProviderRequest::new(
+            "qwen4-max".into(),
+            vec![Message::text(super::super::types::Role::User, "ping")],
+            1,
+            false,
+        );
+        let (out3, attempts3) = provider2.stream_with_policy(
+            &req2,
+            &mut |_| {},
+            &cancel,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &gemini_cache,
+        );
+        assert!(
+            matches!(out3, ProviderOutcome::HttpError { status: 429, ref detail, .. } if is_quota_exhausted_http_error(429, detail))
+        );
+        assert_eq!(
+            attempts3, 0,
+            "must short-circuit in 0ms without touching the dead account"
+        );
+        assert_eq!(bailian_hits2.load(Ordering::SeqCst), 0);
     }
 }

@@ -7,10 +7,29 @@ export interface ChromeGeometryPorts {
 }
 export function installChromeGeometry(scope: LifecycleScope, document: Document, ports: ChromeGeometryPorts): void {
   let frame = 0;
+  let postPaintTimer: ReturnType<typeof setTimeout> | null = null;
+  scope.add(() => {
+    if (postPaintTimer !== null) {
+      clearTimeout(postPaintTimer);
+      postPaintTimer = null;
+    }
+  });
   const chat = document.getElementById('chatContainer');
   if (chat) scope.listen(chat, 'scroll', () => {
-    if (!frame) frame = scope.frame(() => {
-      frame = 0; ports.updateActiveTurn(); ports.updateScrollButton();
+    if (frame || postPaintTimer !== null) return;
+    // Run scroll-geometry reads in the task immediately after the current
+    // animation frame paints, rather than inside the same rAF callback right
+    // after surface-residency DOM writes (which forces a full synchronous
+    // Blink style recalc + layout before paint).
+    frame = scope.frame(() => {
+      frame = 0;
+      if (scope.signal.aborted) return;
+      postPaintTimer = setTimeout(() => {
+        postPaintTimer = null;
+        if (scope.signal.aborted) return;
+        ports.updateActiveTurn();
+        ports.updateScrollButton();
+      }, 0);
     });
   }, { passive: true });
   const area = document.querySelector<HTMLElement>('.input-area');

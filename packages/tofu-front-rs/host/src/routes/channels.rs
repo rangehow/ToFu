@@ -1824,11 +1824,10 @@ async fn handle_retry_outbox(
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             },
             Err(err) => {
-                let code = if err.code.is_empty() {
-                    "invalid_state"
-                } else {
-                    err.code.as_str()
-                };
+                let code = err
+                    .code()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("invalid_state");
                 return channel_error(method, code, &err.message, path, request_id);
             }
         }

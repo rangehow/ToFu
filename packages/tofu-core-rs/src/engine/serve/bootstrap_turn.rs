@@ -1012,13 +1012,13 @@ pub(super) fn build_provider_with_routing_store(
         .or_else(|| attempt_config.get("max_tokens"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)
-        .unwrap_or(4096);
+        .unwrap_or_else(|| super::super::agent_runner::default_turn_max_tokens(attempt_config));
     let temperature = attempt_config.get("temperature").and_then(Value::as_f64);
     let tools = attempt_config
         .get("tools")
         .and_then(Value::as_array)
         .cloned();
-    let reasoning = super::super::tools::surface::resolve_reasoning_config(attempt_config);
+    let mut reasoning = super::super::tools::surface::resolve_reasoning_config(attempt_config);
 
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
     let mut context = ResidentRouteContext::default();
@@ -1058,13 +1058,24 @@ pub(super) fn build_provider_with_routing_store(
             .iter()
             .map(|&(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
+        let explicit_effort = attempt_config
+            .get("reasoningEffort")
+            .or_else(|| attempt_config.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .and_then(super::super::agent_runner::parse_reasoning_effort);
+        let standalone_profile = explicit_effort.map(|eff| {
+            let (reasoning_arg, profile) =
+                super::super::agent_runner::build_standalone_reasoning_payload(eff);
+            reasoning = Some(reasoning_arg);
+            profile
+        });
         let make_target = |m: &str| WireEndpointTarget {
             wire_model_id: m.to_owned(),
             base_url: base_url.clone(),
             api_key: api_key.clone(),
             protocol,
             extra_headers: default_headers.clone(),
-            inference_profile: None,
+            inference_profile: standalone_profile.clone(),
             max_tokens: default_max_tokens,
             provider_id: vendor.as_str().to_owned(),
             ..WireEndpointTarget::default()

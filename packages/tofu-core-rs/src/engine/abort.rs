@@ -76,6 +76,8 @@ pub const AWAITING_USER_ACTION: &str = "awaiting_user_action";
 /// activity row all read this one table.
 pub const ABORT_CAUSES: &[(&str, AbortCause)] = &[
     ("user_abort", PERSON),
+    ("sigterm", PERSON),
+    ("sigint", PERSON),
     (STOPPED_ELSEWHERE, PERSON),
     ("send_abort_race", PERSON),
     ("conversation_deleted", PERSON),
@@ -423,6 +425,8 @@ mod tests {
             | "superseded_by_human"
             | "real_message_preempts_vu"
             | "user_abort"
+            | "sigterm"
+            | "sigint"
             | "coordinator_cancel"
             | "superseded"
             | "user_stop"
@@ -518,8 +522,9 @@ mod tests {
         let names: HashSet<&str> = ABORT_CAUSES.iter().map(|(n, _)| *n).collect();
         assert_eq!(names.len(), ABORT_CAUSES.len());
         // 23 rows of the pre-existing vocabulary plus the 5 cancellation
-        // causes of `engine::cancel_cause`.
-        assert_eq!(ABORT_CAUSES.len(), 28);
+        // causes of `engine::cancel_cause` plus 2 POSIX headless signals
+        // (`sigterm`, `sigint`).
+        assert_eq!(ABORT_CAUSES.len(), 30);
     }
 
     /// Row "an unknown reason reads as a person's Stop and logs ERROR once";

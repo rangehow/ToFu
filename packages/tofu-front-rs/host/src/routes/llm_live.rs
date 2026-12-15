@@ -1602,6 +1602,20 @@ async fn handle_chat_completions(
         if let Some(execution) = routes.task_execution().cloned() {
             let workspace = agentic_workspace.unwrap_or_default();
             let profile = agentic_profile.unwrap_or_else(|| "minimal".to_owned());
+            let reasoning_effort = obj
+                .get("reasoning_effort")
+                .or_else(|| obj.get("reasoningEffort"))
+                .or_else(|| obj.get("reasoning").and_then(|v| v.get("effort")))
+                .or_else(|| {
+                    obj.get("config").and_then(|c| {
+                        c.get("reasoningEffort")
+                            .or_else(|| c.get("reasoning_effort"))
+                    })
+                })
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let run_req = super::execution::HeadlessAgentRunRequest {
                 task_id: task_id.clone(),
                 conversation_id: conv_id.clone().unwrap_or_else(|| task_id.clone()),
@@ -1616,6 +1630,7 @@ async fn handle_chat_completions(
                 extra_headers: target.extra_headers.clone(),
                 messages: messages.clone(),
                 system_prompt: system_prompt.map(str::to_owned),
+                reasoning_effort,
                 temperature,
                 max_tokens,
                 allowed_tool_names: builtin_tool_names,
@@ -2163,6 +2178,20 @@ async fn handle_agent_run(
         let workspace =
             headless_workspace.unwrap_or_else(|| routes.data_dir().to_string_lossy().into_owned());
         let profile = headless_profile.unwrap_or_else(|| "minimal".to_owned());
+        let reasoning_effort = obj
+            .get("reasoning_effort")
+            .or_else(|| obj.get("reasoningEffort"))
+            .or_else(|| obj.get("reasoning").and_then(|v| v.get("effort")))
+            .or_else(|| {
+                obj.get("config").and_then(|c| {
+                    c.get("reasoningEffort")
+                        .or_else(|| c.get("reasoning_effort"))
+                })
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let run_req = super::execution::HeadlessAgentRunRequest {
             task_id: task_id.clone(),
             conversation_id: conv_id.clone().unwrap_or_else(|| task_id.clone()),
@@ -2177,6 +2206,7 @@ async fn handle_agent_run(
             extra_headers: target.extra_headers.clone(),
             messages: messages.clone(),
             system_prompt: system_prompt.map(str::to_owned),
+            reasoning_effort,
             temperature,
             max_tokens,
             allowed_tool_names: builtin_tool_names,
@@ -2816,16 +2846,19 @@ fn build_direct_trajectory(
                 "source": "agent",
                 "model_name": model,
                 "message": assistant_content,
+                "llm_call_count": 1,
                 "metrics": {
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                 },
             }));
             json!({
-                "schema_version": "ATIF-v1.2",
+                "schema_version": "ATIF-v1.7",
                 "session_id": session_id,
+                "trajectory_id": session_id,
                 "agent": {
                     "name": "tofu",
+                    "version": env!("CARGO_PKG_VERSION"),
                     "model_name": model,
                 },
                 "steps": steps,

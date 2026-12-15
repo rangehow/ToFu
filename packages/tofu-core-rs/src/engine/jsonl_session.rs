@@ -1,12 +1,13 @@
-//! Append-only JSONL tree session persistence and ATIF-v1.2 trajectory export
+//! Append-only JSONL tree session persistence and ATIF-v1.7 trajectory export
 //! for headless `tofu run` / `tofu chat` and `/api/v4/agent/run`.
 //!
 //! - **JSONL tree session**: `pi`-inspired append-only log where each node
 //!   points at its `parent_id`, supporting lossless resume (`--resume`),
 //!   branching (`/tree`, `/clear`), model switches (`/model`), and in-place
 //!   compaction summaries (`/compact`) with zero database dependency.
-//! - **ATIF-v1.2 trajectory**: Harbor / Terminal-Bench 4.1 Agent Trajectory
-//!   Interchange Format exported directly from `SessionOutcome` + message history.
+//! - **ATIF-v1.7 trajectory**: Harbor (`0.28.0+`) / Terminal-Bench strict Agent
+//!   Trajectory Interchange Format exported directly from `SessionOutcome` +
+//!   message history, with atomic rename flush on normal exit and `SIGTERM`/`SIGINT`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -17,10 +18,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::cost::{estimate_raw_usage_cost_usd, extract_usage_counts};
 use super::session::SessionOutcome;
+use super::settlement::TerminalKind;
 use super::types::{Message, ReasoningBlock, Role, ToolCall};
 
-pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v1.2";
+pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v1.7";
 
 pub fn utc_rfc3339_now() -> String {
     let dur = SystemTime::now()
@@ -592,8 +595,23 @@ impl JsonlTreeSession {
     }
 }
 
-/// Export an ATIF-v1.2 (Harbor / Terminal-Bench 4.1) trajectory JSON document
-/// from a completed `SessionOutcome` and conversation messages.
+/// Optional metadata attached to an exported Harbor `ATIF-v1.7` trajectory.
+#[derive(Debug, Clone, Default)]
+pub struct AtifExportOptions<'a> {
+    /// Explicit CLI/API reasoning effort (e.g. `"low"`, `"medium"`, `"off"`).
+    pub reasoning_effort: Option<&'a str>,
+    /// Explicit terminal exit reason (e.g. `"completed"`, `"sigterm"`, `"sigint"`, `"error"`).
+    pub exit_reason: Option<&'a str>,
+    /// Whether execution was interrupted before normal completion (e.g. `SIGTERM`/`SIGINT`).
+    pub interrupted: bool,
+    /// Optional explicit ATIF-v1.7 `trajectory_id` (defaults to `session_id`).
+    pub trajectory_id: Option<&'a str>,
+    /// Optional human-readable trajectory notes.
+    pub notes: Option<&'a str>,
+}
+
+/// Export a strict Harbor `ATIF-v1.7` trajectory JSON document from a
+/// `SessionOutcome` and conversation messages (default options).
 pub fn export_atif_trajectory(
     session_id: &str,
     model_name: &str,
@@ -601,9 +619,56 @@ pub fn export_atif_trajectory(
     cwd: Option<&Path>,
     outcome: &SessionOutcome,
 ) -> Value {
+    export_atif_trajectory_with_options(
+        session_id,
+        model_name,
+        profile,
+        cwd,
+        outcome,
+        &AtifExportOptions::default(),
+    )
+}
+
+/// Export a strict Harbor `0.28.0+` `ATIF-v1.7` trajectory JSON document
+/// (conforming to Pydantic `extra = "forbid"` on every model) from a
+/// `SessionOutcome` — including partial trajectories flushed on `SIGTERM`/`SIGINT`.
+pub fn export_atif_trajectory_with_options(
+    session_id: &str,
+    model_name: &str,
+    profile: &str,
+    cwd: Option<&Path>,
+    outcome: &SessionOutcome,
+    opts: &AtifExportOptions<'_>,
+) -> Value {
     let mut steps: Vec<Value> = Vec::new();
     let mut step_id: u64 = 1;
     let now_ts = utc_rfc3339_now();
+
+    let interrupted = opts.interrupted
+        || matches!(outcome.kind, TerminalKind::Aborted)
+        || outcome.finish_reason.as_deref() == Some("aborted");
+    let errored = !interrupted
+        && (matches!(outcome.kind, TerminalKind::Error)
+            || outcome.error_kind.is_some()
+            || outcome.finish_reason.as_deref() == Some("error"));
+    let terminal_kind_str = if interrupted {
+        "aborted"
+    } else if errored {
+        "error"
+    } else {
+        "done"
+    };
+    let exit_reason = opts.exit_reason.unwrap_or(if interrupted {
+        outcome.finish_reason.as_deref().unwrap_or("aborted")
+    } else if errored {
+        outcome
+            .error_kind
+            .as_deref()
+            .or(outcome.finish_reason.as_deref())
+            .unwrap_or("error")
+    } else {
+        "completed"
+    });
 
     // Index tool results by `tool_call_id` so each assistant tool-calling step
     // pairs cleanly with its `observation.results[]`.
@@ -646,6 +711,10 @@ pub fn export_atif_trajectory(
                 step.insert("timestamp".into(), json!(now_ts));
                 step.insert("source".into(), json!("agent"));
                 step.insert("model_name".into(), json!(model_name));
+                step.insert("llm_call_count".into(), json!(1));
+                if let Some(eff) = opts.reasoning_effort {
+                    step.insert("reasoning_effort".into(), json!(eff));
+                }
                 step.insert("message".into(), json!(msg.content));
                 let reasoning: String = msg
                     .reasoning_blocks
@@ -668,10 +737,12 @@ pub fn export_atif_trajectory(
                             "arguments": parsed_args,
                         }));
                         if let Some((out_text, is_err)) = tool_outputs.get(tc.id.as_str()) {
+                            // Harbor ATIF-v1.7 `ObservationResult` has `extra="forbid"` and
+                            // only permits `{source_call_id, content, subagent_trajectory_ref, extra}`.
                             obs_results.push(json!({
                                 "source_call_id": tc.id,
                                 "content": out_text,
-                                "is_error": is_err,
+                                "extra": { "is_error": is_err },
                             }));
                         }
                     }
@@ -681,27 +752,34 @@ pub fn export_atif_trajectory(
                     }
                 }
                 if let Some(round_usage) = outcome.usage_rounds.get(usage_idx) {
+                    let counts = extract_usage_counts(round_usage);
+                    let round_cost = estimate_raw_usage_cost_usd(model_name, round_usage);
                     let mut metrics = Map::new();
-                    if let Some(p) = round_usage
-                        .get("prompt_tokens")
-                        .or_else(|| round_usage.get("input_tokens"))
-                        .and_then(Value::as_u64)
-                    {
-                        metrics.insert("prompt_tokens".into(), json!(p));
+                    if counts.input_tokens > 0 {
+                        metrics.insert("prompt_tokens".into(), json!(counts.input_tokens));
                     }
-                    if let Some(c) = round_usage
-                        .get("completion_tokens")
-                        .or_else(|| round_usage.get("output_tokens"))
-                        .and_then(Value::as_u64)
-                    {
-                        metrics.insert("completion_tokens".into(), json!(c));
+                    if counts.output_tokens > 0 {
+                        metrics.insert("completion_tokens".into(), json!(counts.output_tokens));
                     }
-                    if let Some(cr) = round_usage
-                        .get("cached_tokens")
-                        .or_else(|| round_usage.get("cache_read_input_tokens"))
-                        .and_then(Value::as_u64)
-                    {
-                        metrics.insert("cached_tokens".into(), json!(cr));
+                    if counts.cache_read_tokens > 0 {
+                        metrics.insert("cached_tokens".into(), json!(counts.cache_read_tokens));
+                    }
+                    if round_cost > 0.0 {
+                        metrics.insert("cost_usd".into(), json!(round_cost));
+                    }
+                    let mut metrics_extra = Map::new();
+                    if counts.thinking_tokens > 0 {
+                        metrics_extra
+                            .insert("reasoning_tokens".into(), json!(counts.thinking_tokens));
+                    }
+                    if counts.cache_write_tokens > 0 {
+                        metrics_extra.insert(
+                            "cache_creation_tokens".into(),
+                            json!(counts.cache_write_tokens),
+                        );
+                    }
+                    if !metrics_extra.is_empty() {
+                        metrics.insert("extra".into(), Value::Object(metrics_extra));
                     }
                     if !metrics.is_empty() {
                         step.insert("metrics".into(), Value::Object(metrics));
@@ -717,30 +795,140 @@ pub fn export_atif_trajectory(
         }
     }
 
+    // Harbor ATIF-v1.7 enforces `steps` with `min_length=1`.
+    if steps.is_empty() {
+        steps.push(json!({
+            "step_id": 1,
+            "timestamp": now_ts,
+            "source": "system",
+            "message": format!("Session ended before recording steps ({exit_reason})."),
+        }));
+    }
+
     let totals = &outcome.usage_totals;
     let mut agent_extra = Map::new();
     agent_extra.insert("profile".into(), json!(profile));
     if let Some(dir) = cwd {
         agent_extra.insert("cwd".into(), json!(dir.to_string_lossy()));
     }
-    json!({
-        "schema_version": ATIF_SCHEMA_VERSION,
-        "session_id": session_id,
-        "agent": {
+    if let Some(eff) = opts.reasoning_effort {
+        agent_extra.insert("reasoning_effort".into(), json!(eff));
+    }
+
+    let mut final_metrics_extra = Map::new();
+    final_metrics_extra.insert(
+        "total_reasoning_tokens".into(),
+        json!(totals.thinking_tokens),
+    );
+    final_metrics_extra.insert(
+        "total_cache_creation_tokens".into(),
+        json!(totals.cache_write_tokens),
+    );
+    final_metrics_extra.insert("rounds".into(), json!(outcome.request_count));
+    final_metrics_extra.insert("exit_reason".into(), json!(exit_reason));
+    final_metrics_extra.insert("terminal_kind".into(), json!(terminal_kind_str));
+
+    let mut root_extra = Map::new();
+    root_extra.insert("exit_reason".into(), json!(exit_reason));
+    root_extra.insert(
+        "finish_reason".into(),
+        json!(outcome.finish_reason.as_deref().unwrap_or(exit_reason)),
+    );
+    root_extra.insert("terminal_kind".into(), json!(terminal_kind_str));
+    root_extra.insert("interrupted".into(), json!(interrupted));
+    if let Some(err_kind) = outcome.error_kind.as_deref() {
+        root_extra.insert("error_kind".into(), json!(err_kind));
+    }
+    if let Some(err_detail) = outcome.error_detail.as_deref() {
+        root_extra.insert("error_detail".into(), json!(err_detail));
+    }
+
+    let trajectory_id = opts
+        .trajectory_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id);
+
+    let mut root = Map::new();
+    root.insert("schema_version".into(), json!(ATIF_SCHEMA_VERSION));
+    root.insert("session_id".into(), json!(session_id));
+    root.insert("trajectory_id".into(), json!(trajectory_id));
+    root.insert(
+        "agent".into(),
+        json!({
             "name": "tofu",
             "version": env!("CARGO_PKG_VERSION"),
             "model_name": model_name,
             "extra": Value::Object(agent_extra),
-        },
-        "steps": steps,
-        "final_metrics": {
+        }),
+    );
+    root.insert("steps".into(), Value::Array(steps.clone()));
+    if let Some(notes) = opts.notes.filter(|s| !s.is_empty()) {
+        root.insert("notes".into(), json!(notes));
+    } else if interrupted {
+        root.insert(
+            "notes".into(),
+            json!(format!(
+                "Interrupted ({exit_reason}); atomically flushed {} step(s).",
+                steps.len()
+            )),
+        );
+    }
+    root.insert(
+        "final_metrics".into(),
+        json!({
             "total_prompt_tokens": totals.input_tokens,
             "total_completion_tokens": totals.output_tokens,
             "total_cached_tokens": totals.cache_read_tokens,
             "total_cost_usd": totals.estimated_cost_usd,
             "total_steps": steps.len(),
-        }
-    })
+            "extra": Value::Object(final_metrics_extra),
+        }),
+    );
+    root.insert("extra".into(), Value::Object(root_extra));
+    Value::Object(root)
+}
+
+/// Atomically persist an ATIF-v1.7 trajectory JSON document to `path` via
+/// sibling temporary file + `sync_all()` + POSIX `rename` so external Harbor /
+/// benchmark harnesses never observe a truncated JSON file even under `SIGTERM`.
+pub fn write_atif_atomic(path: &Path, atif: &Value) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let serialized = serde_json::to_string_pretty(atif)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("trajectory.atif.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        f.write_all(serialized.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Build the trajectory field for `/api/v4/agent/run` (`"none"`, `"summary"`,

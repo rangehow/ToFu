@@ -106,13 +106,14 @@ use bootstrap_turn::{
     recover_crashed_running_attempt, settle_pending_interruption, str_field, ServeContext,
 };
 use execute_job::{execute_claimed_job, interruptible_sleep, propagate_cancel_hints};
+pub(crate) use signals_and_leases::signals;
 pub use signals_and_leases::write_control_file_atomic;
 #[cfg(windows)]
 use signals_and_leases::ManagerStdinWatcher;
 use signals_and_leases::{
     compute_self_binary_fingerprint, current_hostname, current_worker_process, install_redactor,
-    load_storage_config, manager_process_alive, read_prepublished_state_record, signals,
-    ControlFileGuard, WatchWake,
+    load_storage_config, manager_process_alive, read_prepublished_state_record, ControlFileGuard,
+    WatchWake,
 };
 #[cfg(unix)]
 use signals_and_leases::{LeaseFdGuard, ManagerFdWatcher};

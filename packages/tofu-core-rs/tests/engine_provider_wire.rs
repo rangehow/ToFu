@@ -1566,7 +1566,7 @@ fn anthropic_compiler_breakpoints_preserve_tools_under_cap_and_honor_extended_tt
 }
 
 #[test]
-fn openai_compat_cache_honoring_routes_preserve_breakpoints_and_replay_reasoning_content() {
+fn openai_compat_omits_anthropic_cache_control_and_replays_reasoning_content() {
     use tofu_core_rs::engine::types::ReasoningBlock;
     let mut system = Message::text(Role::System, "SYS");
     system.cache_breakpoint = true;
@@ -1593,22 +1593,16 @@ fn openai_compat_cache_honoring_routes_preserve_breakpoints_and_replay_reasoning
     let prepared = prepare(&request, &options(Protocol::OpenAi))
         .expect("OpenAI/DeepSeek reasoning_content replay must succeed");
     let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
-    let messages = payload["messages"].as_array().unwrap();
-    assert_eq!(
-        messages[0]["content"][0]["cache_control"],
-        json!({"type": "ephemeral"}),
-        "OpenAI-compat cache-honoring routes preserve system breakpoint"
-    );
-    assert_eq!(messages[2]["reasoning_content"], "chain of thought");
-    assert_eq!(
-        messages[2]["content"][0]["cache_control"],
-        json!({"type": "ephemeral"}),
-        "role:tool breakpoint is hoisted to the preceding non-tool message on OpenAI"
-    );
+    let raw = serde_json::to_string(&payload).unwrap();
     assert!(
-        messages[3].get("cache_control").is_none(),
-        "role:tool never carries cache_control on OpenAI"
+        !raw.contains("cache_control"),
+        "OpenAI/DeepSeek wire must never inject Anthropic cache_control breakpoints: {raw}"
     );
+    let messages = payload["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["content"], "SYS");
+    assert_eq!(messages[2]["reasoning_content"], "chain of thought");
+    assert_eq!(messages[2]["content"], "working");
+    assert_eq!(messages[3]["content"], "body");
 }
 
 #[test]
@@ -2801,4 +2795,193 @@ fn gemini_explicit_cached_contents_creates_reuses_and_falls_back_on_404() {
     assert!(fallback_json.get("systemInstruction").is_some());
     assert!(fallback_json.get("tools").is_some());
     assert_eq!(fallback_json["contents"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn openai_and_responses_multiturn_wire_prefix_is_100_percent_byte_identical_without_cache_control()
+{
+    fn contains_cache_control(v: &Value) -> bool {
+        match v {
+            Value::Object(map) => {
+                map.contains_key("cache_control") || map.values().any(contains_cache_control)
+            }
+            Value::Array(items) => items.iter().any(contains_cache_control),
+            _ => false,
+        }
+    }
+
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a workspace file.",
+            "parameters": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    })];
+
+    for with_compiler_breakpoints in [false, true] {
+        for model in ["deepseek-v4.1-flash", "glm-5.3", "qwen3.5-plus", "gpt-5.6"] {
+            let mut sys = Message::text(Role::System, "You are a concise coding agent.");
+            let mut u1 = Message::text(Role::User, "Inspect src/lib.rs and fix the bug.");
+            let mut a1 = Message::text(Role::Assistant, "");
+            a1.tool_calls = vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"src/lib.rs"}"#.into(),
+            }];
+            let mut t1 = Message::tool_result("call_1", "fn add(a: i32, b: i32) -> i32 { a - b }");
+            let mut a2 = Message::text(Role::Assistant, "Found subtraction bug.");
+            a2.tool_calls = vec![ToolCall {
+                id: "call_2".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"tests/basic.rs"}"#.into(),
+            }];
+            let mut t2 = Message::tool_result("call_2", "assert_eq!(add(2, 2), 4);");
+
+            if with_compiler_breakpoints {
+                sys.cache_breakpoint = true;
+                u1.cache_breakpoint = true;
+                t1.cache_breakpoint = true;
+                t2.cache_breakpoint = true;
+            }
+
+            let turns = [
+                vec![sys.clone(), u1.clone()],
+                vec![sys.clone(), u1.clone(), a1.clone(), t1.clone()],
+                vec![
+                    sys.clone(),
+                    u1.clone(),
+                    a1.clone(),
+                    t1.clone(),
+                    a2.clone(),
+                    t2.clone(),
+                ],
+            ];
+
+            let opts = RequestOptions {
+                protocol: Protocol::OpenAi,
+                route: RouteSpec::plain("http://127.0.0.1:1/v1", "sk-test"),
+                max_tokens: 16_384,
+                temperature: None,
+                tools: Some(&tools),
+                reasoning: None,
+            };
+
+            let mut prev_msgs: Option<Vec<Vec<u8>>> = None;
+            let mut prev_tools_bytes: Option<Vec<u8>> = None;
+            for (turn_idx, msgs) in turns.iter().enumerate() {
+                let req =
+                    ProviderRequest::new(model.into(), msgs.clone(), (turn_idx + 1) as u32, true);
+                let prepared = prepare(&req, &opts).expect("prepare OpenAI turn");
+                let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+                assert!(
+                    !contains_cache_control(&payload),
+                    "OpenAI wire payload for {model} (compiler_bp={with_compiler_breakpoints}, turn={turn_idx}) must NEVER contain cache_control: {payload}"
+                );
+                let cur_tools = serde_json::to_vec(&payload["tools"]).unwrap();
+                if let Some(ref pt) = prev_tools_bytes {
+                    assert_eq!(*pt, cur_tools, "tools bytes mutated on {model}");
+                }
+                prev_tools_bytes = Some(cur_tools);
+
+                let cur_msgs: Vec<Vec<u8>> = payload["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| serde_json::to_vec(m).unwrap())
+                    .collect();
+                if let Some(ref pm) = prev_msgs {
+                    for (idx, prev_bytes) in pm.iter().enumerate() {
+                        assert_eq!(
+                            prev_bytes,
+                            &cur_msgs[idx],
+                            "OpenAI prefix message[{idx}] mutated between turn {} and {} for {model} (compiler_bp={with_compiler_breakpoints}):\nprev={}\ncur={}",
+                            turn_idx,
+                            turn_idx + 1,
+                            String::from_utf8_lossy(prev_bytes),
+                            String::from_utf8_lossy(&cur_msgs[idx]),
+                        );
+                    }
+                }
+                prev_msgs = Some(cur_msgs);
+            }
+        }
+    }
+
+    // OpenAI Responses protocol must also emit zero `cache_control` and preserve 100% byte-identical prefix.
+    let mut sys = Message::text(Role::System, "Concise responses agent.");
+    sys.cache_breakpoint = true;
+    let mut u1 = Message::text(Role::User, "Hello");
+    u1.cache_breakpoint = true;
+    let mut a1 = Message::text(Role::Assistant, "Hi");
+    a1.cache_breakpoint = true;
+    let u2 = Message::text(Role::User, "Next step");
+    let resp_opts = RequestOptions {
+        protocol: Protocol::Responses,
+        route: RouteSpec::plain("http://127.0.0.1:1/v1", "sk-test"),
+        max_tokens: 16_384,
+        temperature: None,
+        tools: Some(&tools),
+        reasoning: None,
+    };
+    let r1: Value = serde_json::from_slice(
+        &prepare(
+            &ProviderRequest::new("gpt-4o".into(), vec![sys.clone(), u1.clone()], 1, true),
+            &resp_opts,
+        )
+        .unwrap()
+        .sealed
+        .payload,
+    )
+    .unwrap();
+    let r2: Value = serde_json::from_slice(
+        &prepare(
+            &ProviderRequest::new("gpt-4o".into(), vec![sys, u1, a1, u2], 2, true),
+            &resp_opts,
+        )
+        .unwrap()
+        .sealed
+        .payload,
+    )
+    .unwrap();
+    assert!(!contains_cache_control(&r1));
+    assert!(!contains_cache_control(&r2));
+    assert_eq!(r1["instructions"], r2["instructions"]);
+    assert_eq!(
+        serde_json::to_vec(&r1["input"][0]).unwrap(),
+        serde_json::to_vec(&r2["input"][0]).unwrap(),
+        "Responses input prefix must be 100% byte-identical across turns"
+    );
+
+    // Anthropic MUST still retain its native `cache_control` breakpoints.
+    let mut a_sys = Message::text(Role::System, "Anthropic agent.");
+    a_sys.cache_breakpoint = true;
+    let mut a_u1 = Message::text(Role::User, "Check");
+    a_u1.cache_breakpoint = true;
+    let ant_opts = RequestOptions {
+        protocol: Protocol::Anthropic,
+        route: RouteSpec::plain("http://127.0.0.1:1/v1", "sk-test"),
+        max_tokens: 4096,
+        temperature: None,
+        tools: Some(&tools),
+        reasoning: None,
+    };
+    let ant: Value = serde_json::from_slice(
+        &prepare(
+            &ProviderRequest::new("claude-sonnet-4".into(), vec![a_sys, a_u1], 1, true),
+            &ant_opts,
+        )
+        .unwrap()
+        .sealed
+        .payload,
+    )
+    .unwrap();
+    assert!(
+        contains_cache_control(&ant),
+        "Protocol::Anthropic MUST preserve cache_control breakpoints: {ant}"
+    );
 }

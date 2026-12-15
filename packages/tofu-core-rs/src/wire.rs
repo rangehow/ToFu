@@ -1338,7 +1338,7 @@ fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
             "none" | "off" => Some(0),
             "minimal" | "low" => Some(1024),
             "medium" => Some(8192),
-            "high" | "max" => Some(24576),
+            "high" | "xhigh" | "max" => Some(24576),
             _ => None,
         };
         if let Some(budget) = budget {

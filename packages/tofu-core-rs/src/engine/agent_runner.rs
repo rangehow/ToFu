@@ -20,7 +20,7 @@ use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
 use super::context::{ArtifactOffloadPort, ContextBudgetConfig, ScratchArtifactOffloader};
-use super::jsonl_session::export_atif_trajectory;
+use super::jsonl_session::{export_atif_trajectory_with_options, AtifExportOptions};
 use super::memory_index::{
     build_stable_turn1_context, build_static_layer1_context,
     build_turn_tail_injection_with_memories, PASSIVE_BACKGROUND_NOTICE,
@@ -53,6 +53,77 @@ use crate::wire::Protocol;
 /// Turn 2..N stay byte-identical even when `.tofu/memory/INDEX.md` or paired
 /// devices mutate mid-session.
 pub const LAYER1_PREFIX_SNAPSHOT_NAMESPACE: &str = "session_layer1_prefix_v1";
+
+/// Unified default `max_tokens` ceiling shared by `AgentRunner` (`tofu run`),
+/// `/api/v4/agent/run`, and headless `/api/v4/conversations` turns.
+pub use tofu_contracts::conversation_supervision::DEFAULT_HEADLESS_MAX_TOKENS;
+
+/// Default per-round `max_tokens` ceiling when omitted from a Turn's config.
+///
+/// Headless turns (`presentationSurface == "headless"`) and lean coding
+/// profiles (`minimal` / `coding`) default to [`DEFAULT_HEADLESS_MAX_TOKENS`]
+/// (`16_384`), while legacy/full interactive turns without an explicit ceiling
+/// retain `4096` so compact-context fixtures stay admitted.
+pub fn default_turn_max_tokens(config: &Map<String, Value>) -> u64 {
+    let is_headless = config
+        .get("presentationSurface")
+        .or_else(|| config.get("presentation_surface"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("headless"));
+    if is_headless || ToolProfile::from_config(config).is_lean_coding() {
+        DEFAULT_HEADLESS_MAX_TOKENS
+    } else {
+        4096
+    }
+}
+
+/// Canonical reasoning effort levels accepted by `tofu run --reasoning-effort`,
+/// `tofu chat --reasoning-effort`, and headless `/api/v4/agent/run` (aligned
+/// with `pi --thinking` and Harbor `reasoning_effort`).
+pub const VALID_REASONING_EFFORTS: &[&str] = &[
+    "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+/// Validate and normalize a `--reasoning-effort` CLI / API value.
+pub fn parse_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some("off"),
+        "none" => Some("none"),
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Build the `(provider_reasoning_arg, target_inference_profile)` pair used by
+/// standalone/direct-URL `AgentRunner` and `bootstrap_turn` routes so explicit
+/// `--reasoning-effort` compiles cleanly through `crate::reasoning::compile`
+/// and `crate::wire` across OpenAI Chat, OpenAI Responses, Anthropic Messages,
+/// and Gemini without guessing per-model defaults.
+pub fn build_standalone_reasoning_payload(effort: &str) -> (Value, Value) {
+    let normalized = effort.trim().to_ascii_lowercase();
+    let wire_effort = match normalized.as_str() {
+        "off" => "none",
+        other => other,
+    };
+    let reasoning_arg = json!({
+        "effort": wire_effort,
+    });
+    let inference_profile = json!({
+        "reasoning": {
+            "support": "supported",
+            "wire_format": "reasoning_effort",
+            "can_disable": true,
+            "disabled_effort": "none",
+            "supported_efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        }
+    });
+    (reasoning_arg, inference_profile)
+}
 
 /// Single authority rule for whether `read_before_edit` is enforced on a Turn
 /// (shared across `execute_job.rs`, `execution_host/storage.rs`, and `AgentRunner`).
@@ -325,7 +396,7 @@ pub fn insert_layer4_turn_context(messages: &mut Vec<Message>, note_msg: Message
 /// and prefix-preserving `tool_lifecycle` reconciliation).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_turn_tool_surface(
-    mut initial_specs: Vec<Value>,
+    initial_specs: Vec<Value>,
     opts: &ToolSurfaceOptions<'_>,
     profile: ToolProfile,
     surface_profile: SurfaceProfile,
@@ -336,8 +407,48 @@ pub fn resolve_turn_tool_surface(
     previous_baseline: Option<&Value>,
     disclosed_names: &[String],
 ) -> LifecycleSurfaceProjection {
+    resolve_turn_tool_surface_filtered(
+        initial_specs,
+        opts,
+        profile,
+        surface_profile,
+        has_publication_root,
+        owner_user_id,
+        conversation_id,
+        compaction_epoch,
+        previous_baseline,
+        disclosed_names,
+        &[],
+    )
+}
+
+/// Variant of [`resolve_turn_tool_surface`] allowing the caller (e.g.,
+/// `execute_job.rs`) to exclude role-conditional tools such as
+/// `report_to_user` / `update_task_progress` when no board/report binding is
+/// granted on the attempt, while keeping a single tool-surface authority.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_turn_tool_surface_filtered(
+    mut initial_specs: Vec<Value>,
+    opts: &ToolSurfaceOptions<'_>,
+    profile: ToolProfile,
+    surface_profile: SurfaceProfile,
+    has_publication_root: bool,
+    owner_user_id: u64,
+    conversation_id: &str,
+    compaction_epoch: i64,
+    previous_baseline: Option<&Value>,
+    disclosed_names: &[String],
+    exclude_names: &[&str],
+) -> LifecycleSurfaceProjection {
     let has_multi_node = has_multi_node_resources_in_config(opts.config);
     advertise_role_tools_with_profile(&mut initial_specs, opts, profile, has_multi_node);
+    if !exclude_names.is_empty() {
+        initial_specs.retain(|spec| {
+            spec["function"]["name"]
+                .as_str()
+                .is_none_or(|name| !exclude_names.contains(&name))
+        });
+    }
 
     let mut deferred_searchable =
         if profile.is_lean_coding() && opts.role == SessionRole::Unspecified {
@@ -417,6 +528,7 @@ pub struct StandaloneRunConfig {
     pub profile: ToolProfile,
     pub system_prompt: Option<String>,
     pub temperature: Option<f64>,
+    pub reasoning_effort: Option<String>,
     pub max_tokens: u64,
     pub context_window: Option<u64>,
     pub owner_user_id: u64,
@@ -451,7 +563,8 @@ impl StandaloneRunConfig {
             profile: ToolProfile::MinimalCoding,
             system_prompt: None,
             temperature: None,
-            max_tokens: 16_384,
+            reasoning_effort: None,
+            max_tokens: DEFAULT_HEADLESS_MAX_TOKENS,
             context_window: None,
             owner_user_id: 1,
             conversation_id: format!("headless-{now_ms}"),
@@ -635,12 +748,25 @@ impl AgentRunner {
             .wire_model
             .clone()
             .unwrap_or_else(|| self.config.model.clone());
+        let normalized_effort = self
+            .config
+            .reasoning_effort
+            .as_deref()
+            .and_then(parse_reasoning_effort);
+        let (provider_reasoning, target_profile) = match normalized_effort {
+            Some(eff) => {
+                let (reasoning_arg, profile) = build_standalone_reasoning_payload(eff);
+                (Some(reasoning_arg), Some(profile))
+            }
+            None => (None, None),
+        };
         let target = WireEndpointTarget {
             wire_model_id,
             base_url: self.config.provider_url.clone(),
             api_key: self.config.api_key.clone(),
             protocol: self.config.protocol,
             extra_headers: self.config.extra_headers.clone(),
+            inference_profile: target_profile,
             max_tokens: self.config.max_tokens,
             provider_id: self.config.provider_id.clone(),
             ..WireEndpointTarget::default()
@@ -654,7 +780,7 @@ impl AgentRunner {
             retry: RetryBackoffConfig::default(),
             temperature: self.config.temperature,
             tools: (!wire_tools.is_empty()).then_some(wire_tools.clone()),
-            reasoning: None,
+            reasoning: provider_reasoning,
             lineage: self.config.task_id.clone(),
             working_dir: self.config.workspace.to_string_lossy().into_owned(),
             trace_id: self.config.task_id.clone(),
@@ -744,9 +870,25 @@ impl AgentRunner {
             ..RuntimeOptions::default()
         };
         let pause = |seconds: f64| {
-            if seconds > 0.0 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(seconds.min(30.0)));
+            if seconds <= 0.0 || cancel.is_cancelled() {
+                return;
             }
+            let dur = std::time::Duration::from_secs_f64(seconds.min(30.0));
+            let pair = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let pair_wake = Arc::clone(&pair);
+            let _guard = cancel.on_cancel(move || {
+                let (lock, cv) = &*pair_wake;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cv.notify_all();
+                }
+            });
+            let (lock, cv) = &*pair;
+            if let Ok(guard) = lock.lock() {
+                if !*guard && !cancel.is_cancelled() {
+                    let _ = cv.wait_timeout(guard, dur);
+                }
+            };
         };
         let ports = Ports {
             provider: &provider,
@@ -765,12 +907,21 @@ impl AgentRunner {
             &runtime,
             cancel,
         );
-        let atif_trajectory = export_atif_trajectory(
+        let cancel_reason = cancel.reason();
+        let atif_opts = AtifExportOptions {
+            reasoning_effort: normalized_effort,
+            exit_reason: cancel_reason.as_deref(),
+            interrupted: cancel.is_cancelled(),
+            trajectory_id: Some(&self.config.task_id),
+            notes: None,
+        };
+        let atif_trajectory = export_atif_trajectory_with_options(
             &self.config.conversation_id,
             &self.config.model,
             self.config.profile.as_str(),
             Some(&self.config.workspace),
             &outcome,
+            &atif_opts,
         );
         let output = outcome.content.clone();
         Ok(AgentRunResult {

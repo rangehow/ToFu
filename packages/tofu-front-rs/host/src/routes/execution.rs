@@ -284,6 +284,7 @@ pub struct HeadlessAgentRunRequest {
     pub extra_headers: Vec<(String, String)>,
     pub messages: Vec<Value>,
     pub system_prompt: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u64>,
     pub allowed_tool_names: Option<Vec<String>>,

@@ -2705,13 +2705,9 @@ done
                     );
                     for idx in 0..3 {
                         assert_eq!(
-                            serde_json::to_vec(&strip_sliding_cache_control(
-                                &p2_no_tail["messages"][idx]
-                            ))
-                            .unwrap(),
-                            serde_json::to_vec(&strip_sliding_cache_control(&p2["messages"][idx]))
-                                .unwrap(),
-                            "OpenAI prefix[{idx}] must stay 100% byte-identical"
+                            serde_json::to_vec(&p2_no_tail["messages"][idx]).unwrap(),
+                            serde_json::to_vec(&p2["messages"][idx]).unwrap(),
+                            "OpenAI prefix[{idx}] must stay 100% raw byte-identical without sliding cache_control"
                         );
                     }
                 }

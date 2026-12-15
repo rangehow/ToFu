@@ -826,7 +826,7 @@ normal request or task error path.
 Blocking success carries `task_id`, `status`, `content`, `output`, `model`,
 `provider_id`, `finish_reason`, and `usage`. Use `none`, `summary`, `full`, or
 `atif` for `trajectory`. When requested, the blocking response includes a
-`trajectory` object (`ATIF-v1.2` for `"atif"`, or `mode` + `steps` for
+`trajectory` object (`ATIF-v1.7` for `"atif"`, or `mode` + `steps` for
 `"summary"` / `"full"`). Provider credentials come from the configured owner
 catalog.
 
@@ -839,12 +839,20 @@ authoritative `tofu-core-rs::engine::agent_runner::AgentRunner`
 (`TaskExecutionPort::run_headless_agent`) instead of degrading to a single bare
 HTTP completion with a synthetic 1-step trajectory. Built-in tools execute in
 real multi-round loops inside `workspace` with session-scoped
-`read_before_edit`, scratch-file output offloading, and real multi-step
-`trajectory: "atif"` (`ATIF-v1.2`) export. Missing or non-directory
-`workspace` paths fail closed with HTTP `400` (`invalid_workspace`). Responses
-also include Turn-1 cleanliness telemetry (`wire_tools`,
-`system_prompt_bytes`, `tool_schema_bytes`). Requests with `custom__` client
-tools continue using `ClientOnlyToolPort` and `POST /api/v4/tasks/{id}/tool_result`.
+`read_before_edit`, scratch-file output offloading, optional
+`reasoning_effort` (`off|none|minimal|low|medium|high|xhigh|max`), and real
+multi-step `trajectory: "atif"` (`ATIF-v1.7`, Harbor `0.28.0+` strict schema)
+export. Missing or non-directory `workspace` paths fail closed with HTTP `400`
+(`invalid_workspace`). Responses also include Turn-1 cleanliness telemetry
+(`wire_tools`, `system_prompt_bytes`, `tool_schema_bytes`). Headless
+conversations created through `POST /api/v4/conversations` (and `conversation_create`)
+converge on the same `ToolProfile` / `DEFAULT_HEADLESS_MAX_TOKENS` (`16384`)
+defaults (`presentationSurface: "headless"`, `toolProfile: "minimal"` unless
+overridden) and preserve all persisted settings (`workspace`, `toolProfile`,
+`systemPrompt`, `disabledTools`, `reasoningEffort`, `maxTokens`) across
+`POST /api/v4/conversations/{id}/intervene` follow-up turns. Requests with
+`custom__` client tools continue using `ClientOnlyToolPort` and
+`POST /api/v4/tasks/{id}/tool_result`.
 
 Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202
 with `task_id`, `status` and `location`. The response also sets `Location`
@@ -1178,6 +1186,15 @@ print(resp.choices[0].message.content)
 * `model` remains the upstream-compatible string. Native
   `/api/v4/chat/completions` instead requires the structured creator/model
   identity shown in §3.1.
+* **Strict explicit-model pinning on `/v1/*`**: When `/v1/chat/completions`,
+  `/v1/responses`, or `/v1/messages` specifies a concrete model ID (e.g.
+  `deepseek-v4.1-flash-1017`), the gateway performs **same-model** multi-channel,
+  multi-account, and multi-credential failover only—it never silently switches
+  to a different model family on HTTP 429/5xx. Cross-model fallback is compiled
+  only when the caller explicitly opts in (`X-Tofu-Allow-Model-Fallback: true`,
+  `X-Tofu-Allow-Cross-Model-Fallback: true`, or
+  `tofu.allow_cross_model_fallback: true`) or requests an abstract alias
+  (`auto` / `default`) or omits `model`.
 * Blocking `/v1/chat/completions` and `/v1/messages` require a complete
   upstream response. An invalid JSON body, an upstream error object, or a
   missing completion reason returns HTTP 502 in the endpoint's native error
@@ -1287,6 +1304,7 @@ server when `--server URL` is passed:
     --provider-url https://api.anthropic.com/v1 \
     --api-key-env ANTHROPIC_API_KEY \
     --profile minimal \
+    --reasoning-effort low \
     --mode json \
     --session .tofu-session.jsonl \
     --export-atif trajectory.atif.json
@@ -1294,24 +1312,37 @@ server when `--server URL` is passed:
   * Accepts prompt via `-p/--prompt`, positional argument, or `stdin` pipe.
   * `--profile minimal|coding|full`: `minimal` (default) exposes strictly the 4
     core primitives (`read_file`, `write_file`, `edit_file`, `run_command`;
-    `1,689 B` wire tools + `659 B` system prompt = `2,348 B` / `~587 tokens`
-    cold Turn-1 overhead); `coding` adds `glob` and `grep_search` (6 tools,
-    `3,225 B` / `~806 tokens`); `full` mounts the full workspace tool surface.
+    `1,915 B` wire tools + `838 B` system prompt = `2,753 B` / `~688 tokens`
+    cold Turn-1 overhead); `coding` adds `glob` and `grep_search` (6 tools);
+    `full` mounts the full workspace tool surface. On OpenAI Chat, OpenAI
+    Responses, Gemini, and OpenCode Go routes, Anthropic sliding `cache_control`
+    breakpoints are never injected, keeping multi-turn wire prefixes 100%
+    byte-immutable.
+  * `--reasoning-effort off|none|minimal|low|medium|high|xhigh|max`: forwards
+    reasoning control onto OpenAI Chat (`reasoning_effort`), OpenAI Responses
+    (`reasoning.effort`), Anthropic Messages (`output_config.effort`), Gemini
+    (`thinkingConfig`), and `--server` (`/api/v4/agent/run`); invalid values
+    exit `2`.
   * `--mode text|json`: `json` streams real-time NDJSON structured events
     (`session_start`, `turn_start`, `tool_start`, `tool_end`, `delta`,
     `thinking_delta`, `usage`, `turn_end`, `done`, `error`).
   * `--session FILE.jsonl`: append-only JSONL tree session store
     (`packages/tofu-core-rs/src/engine/jsonl_session.rs`) supporting branching
     and `--resume <entry-id>`.
-  * `--export-atif FILE.json`: writes an `ATIF-v1.2` trajectory ready for
-    Harbor / Terminal-Bench 4.1 evaluation harnesses.
+  * `--export-atif FILE.json`: atomically writes (sibling temp file +
+    `sync_all` + `rename`) a strict Harbor `0.28.0+` `ATIF-v1.7` trajectory
+    (with `trajectory_id`, `llm_call_count`, `reasoning_effort`, cached &
+    reasoning token counts, and `extra.exit_reason`). On `SIGTERM` or `SIGINT`,
+    `tofu run` cancels in-flight provider/tool I/O immediately, flushes all
+    completed steps and token metrics to `--export-atif` with
+    `exit_reason: "sigterm"|"sigint"`, and exits `143`/`130`.
 * **`tofu chat`** (minimal streaming terminal coding REPL):
   ```bash
-  tofu chat --cwd . --model claude-sonnet-4-6 --profile minimal [--approve] [--resume ID]
+  tofu chat --cwd . --model claude-sonnet-4-6 --profile minimal [--reasoning-effort low] [--approve] [--resume ID]
   ```
-  * Interactive commands: `/model`, `/profile`, `/session`, `/clear`, `/tree`,
-    `/compact`, `/help`, `/exit`; `--approve` prompts interactively before
-    mutating file writes or shell commands.
+  * Interactive commands: `/model`, `/profile`, `/reasoning [LEVEL|clear]`,
+    `/session`, `/clear`, `/tree`, `/compact`, `/help`, `/exit`; `--approve`
+    prompts interactively before mutating file writes or shell commands.
 
 > Note: the legacy Python SDK and in-process `import tofu` façade were retired with the Rust cutover (`docs/RUST_REWRITE_EVIDENCE.md`). External callers integrate via `/api/v4/*`, `/v1/*`, `/mcp`, `@rangehow/tofu-sdk`, or the `tofu` CLI.
 

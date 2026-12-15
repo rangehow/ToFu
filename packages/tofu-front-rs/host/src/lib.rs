@@ -1208,6 +1208,13 @@ pub async fn serve_with_timeouts(
     timeouts: ServeTimeouts,
 ) -> Result<(), BoxError> {
     let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    if let Some(routes) = &host.native_routes {
+        if let Some(hub) = host.push_hub() {
+            routes.ensure_webhook_dispatcher_with(&hub);
+        } else {
+            routes.ensure_webhook_dispatcher();
+        }
+    }
     crate::spawn_blocking(crate::routes::non_v4::warm_executable_digest);
     builder
         .http1()

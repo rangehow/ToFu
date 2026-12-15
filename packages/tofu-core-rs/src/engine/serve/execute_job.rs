@@ -2199,7 +2199,7 @@ fn execute_conversation_attempt(
                 .map(|client| client.openai_tool_defs(ctx.owner_user_id))
                 .unwrap_or_default()
         };
-        let mut specs = attempt_config
+        let specs = attempt_config
             .remove("tools")
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
@@ -2213,21 +2213,6 @@ fn execute_conversation_attempt(
             has_project_workspace,
             mcp_tools: &owner_mcp_tools,
         };
-        super::super::tools::surface::advertise_role_tools(&mut specs, &surface_opts);
-        // Never advertise coordinator reporting/board tools on attempts where
-        // the Coordinator report binding was refused (e.g., attended Continue /
-        // checkpoint_resume recovery turns, which never own the board).
-        if coordinator_report.is_none() {
-            specs.retain(|spec| {
-                !matches!(
-                    spec["function"]["name"].as_str(),
-                    Some(
-                        super::super::tools::coordinator_report::NAME
-                            | super::super::tools::coordinator_board::NAME
-                    )
-                )
-            });
-        }
         let (stored_baseline_row, stored_disclosure_row) = if prefetch_surface_state {
             (prefetched_baseline_row, prefetched_disclosure_row)
         } else if !conversation_id.is_empty() {
@@ -2276,39 +2261,29 @@ fn execute_conversation_attempt(
         let surface_profile =
             super::super::tools::SurfaceProfile::resolve(session_role, &attempt_config);
         let tool_profile = super::super::tools::surface::ToolProfile::from_config(&attempt_config);
-        let mut deferred_searchable =
-            super::super::tools::surface::deferred_role_tool_specs(&surface_opts);
-        if super::super::tools::surface::should_enable_deliverables(
-            session_role,
-            &attempt_config,
-            surface_profile,
-            has_project_workspace,
-            tool_profile,
-        ) {
-            deferred_searchable.extend(
-                super::super::tools::surface::deferred_deliverable_tool_specs_for(
-                    session_role,
-                    !worker_read_only,
-                ),
-            );
-        }
-        if !tool_profile.is_lean_coding() {
-            deferred_searchable.extend(
-                super::super::tools::surface::deferred_rich_response_tool_specs(
-                    surface_profile,
-                    response_publication.is_some(),
-                ),
-            );
-        }
-        let projection = super::super::tools::surface::reconcile_turn_tool_surface_with_deferred(
+        // Never advertise coordinator reporting/board tools on attempts where
+        // the Coordinator report binding was refused (e.g., attended Continue /
+        // checkpoint_resume recovery turns, which never own the board).
+        let excluded_tools: &[&str] = if coordinator_report.is_none() {
+            &[
+                super::super::tools::coordinator_report::NAME,
+                super::super::tools::coordinator_board::NAME,
+            ]
+        } else {
+            &[]
+        };
+        let projection = super::super::agent_runner::resolve_turn_tool_surface_filtered(
             specs,
-            &deferred_searchable,
-            &attempt_config,
+            &surface_opts,
+            tool_profile,
+            surface_profile,
+            response_publication.is_some(),
             ctx.owner_user_id,
             conversation_id,
             compaction_epoch,
             prev_baseline,
             &initial_disclosed_tools,
+            excluded_tools,
         );
         // Only commit a durable `record.put` when the tool-wire baseline
         // actually changed (Turn 1, compaction epoch change, or tool surface
@@ -2796,7 +2771,7 @@ fn execute_conversation_attempt(
         .flatten()
         .map(|target| target.max_tokens)
         .max()
-        .unwrap_or(4096);
+        .unwrap_or_else(|| super::super::agent_runner::default_turn_max_tokens(&attempt_config));
     let max_inline_tool_chars = attempt_config
         .get("maxInlineToolChars")
         .or_else(|| attempt_config.get("max_inline_tool_chars"))

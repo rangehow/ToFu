@@ -538,7 +538,7 @@ pub(super) fn current_worker_process() -> Option<Value> {
 }
 
 #[cfg(unix)]
-pub(super) mod signals {
+pub(crate) mod signals {
     use super::*;
 
     static SHUTDOWN_SIGNALED: AtomicBool = AtomicBool::new(false);
@@ -684,7 +684,7 @@ pub(super) mod signals {
 }
 
 #[cfg(windows)]
-pub(super) mod signals {
+pub(crate) mod signals {
     use super::*;
     use crate::engine::win32;
 

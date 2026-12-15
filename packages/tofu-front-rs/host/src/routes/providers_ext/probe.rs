@@ -1176,7 +1176,7 @@ pub(super) async fn probe_provider_bundle(
         .cloned()
         .or_else(|| payload.as_array().cloned())
         .unwrap_or_default();
-    let mut model_ids: Vec<String> = Vec::new();
+    let mut listed_rows: Vec<(String, Value)> = Vec::new();
     for row in &listed {
         let raw = row
             .get("id")
@@ -1187,11 +1187,11 @@ pub(super) async fn probe_provider_bundle(
         let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
             continue;
         };
-        if !model_ids.iter().any(|existing| existing == raw) {
-            model_ids.push(raw.to_owned());
+        if !listed_rows.iter().any(|(existing, _)| existing == raw) {
+            listed_rows.push((raw.to_owned(), row.clone()));
         }
     }
-    if model_ids.is_empty() {
+    if listed_rows.is_empty() {
         return Err(v4_bad_request(
             method,
             "provider probe returned no models",
@@ -1201,13 +1201,19 @@ pub(super) async fn probe_provider_bundle(
     }
     let mut known: std::collections::HashMap<&str, &Map<String, Value>> =
         std::collections::HashMap::new();
+    let mut known_lower: std::collections::HashMap<String, &Map<String, Value>> =
+        std::collections::HashMap::new();
     if let Some(models) = current_document.get("models").and_then(Value::as_array) {
         for model in models.iter().filter_map(Value::as_object) {
             if let Some(model_id) = model.get("model_id").and_then(Value::as_str) {
                 known.insert(model_id, model);
+                known_lower
+                    .entry(model_id.to_ascii_lowercase())
+                    .or_insert(model);
             }
         }
     }
+    let active_overlay = tofu_model_routing::catalog_overlay::active_catalog_overlay();
     let provider_id = format!(
         "custom_{}",
         random_hex(6).unwrap_or_else(|_| "probe".to_owned())
@@ -1243,46 +1249,137 @@ pub(super) async fn probe_provider_bundle(
     let mut deployments = Vec::new();
     let mut authorized_models = Vec::new();
     let mut seen_authorized = std::collections::HashSet::new();
-    for raw_model_id in &model_ids {
+    for (raw_model_id, raw_row) in &listed_rows {
+        let upstream =
+            tofu_model_routing::upstream_metadata::extract_upstream_model_metadata(raw_row);
+        let upstream_prov = upstream.as_ref().map_or("unverified", |u| u.provenance());
         let (creator_id, model_id) = probe_creator_and_model(raw_model_id);
+        let stripped = tofu_model_routing::creator_identity::strip_routing_decoration(raw_model_id);
+        let stripped_tier =
+            tofu_model_routing::creator_identity::strip_channel_tier_suffix(&stripped);
         let existing = known
             .get(model_id.as_str())
             .or_else(|| known.get(raw_model_id.as_str()))
-            .copied();
-        let (creator_id, model_id, capabilities, context_window) = existing
-            .map(|row| {
-                (
-                    row.get("creator_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&creator_id)
-                        .to_owned(),
-                    row.get("model_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&model_id)
-                        .to_owned(),
-                    row.get("capabilities")
-                        .cloned()
-                        .unwrap_or_else(|| json!(["text"])),
-                    row.get("context_window")
-                        .and_then(Value::as_i64)
-                        .filter(|value| *value > 0)
-                        .unwrap_or(128_000),
-                )
+            .copied()
+            .or_else(|| known_lower.get(&model_id.to_ascii_lowercase()).copied())
+            .or_else(|| known_lower.get(&stripped.to_ascii_lowercase()).copied())
+            .or_else(|| {
+                known_lower
+                    .get(&stripped_tier.to_ascii_lowercase())
+                    .copied()
+            });
+        let overlay_match = if existing.is_none() {
+            active_overlay.as_ref().and_then(|ov| {
+                ov.resolve_mapped_identity(raw_model_id, None)
+                    .and_then(|(c, m)| ov.models.get(&(c, m)))
+                    .or_else(|| ov.lookup_model(&creator_id, &model_id))
+                    .or_else(|| ov.lookup_model(&creator_id, stripped_tier))
             })
-            .unwrap_or_else(|| (creator_id, model_id, json!(["text"]), 128_000));
-        if existing.is_none() {
+        } else {
+            None
+        };
+        let (creator_id, model_id, capabilities, context_window, provenance) = if let Some(row) =
+            existing
+        {
+            let prov = if row.get("registration_state").and_then(Value::as_str) == Some("ready") {
+                "official_catalog"
+            } else {
+                upstream_prov
+            };
+            (
+                row.get("creator_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&creator_id)
+                    .to_owned(),
+                row.get("model_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&model_id)
+                    .to_owned(),
+                row.get("capabilities")
+                    .cloned()
+                    .unwrap_or_else(|| json!(["text"])),
+                row.get("context_window")
+                    .and_then(Value::as_i64)
+                    .filter(|value| *value > 0)
+                    .unwrap_or_else(|| {
+                        upstream
+                            .as_ref()
+                            .and_then(|u| u.context_window)
+                            .unwrap_or(128_000)
+                    }),
+                prov,
+            )
+        } else if let Some(ov_model) = overlay_match.and_then(Value::as_object) {
+            let cid = ov_model
+                .get("creator_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&creator_id)
+                .to_owned();
+            let mid = ov_model
+                .get("model_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&model_id)
+                .to_owned();
+            let caps_val = ov_model
+                .get("capabilities")
+                .cloned()
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                .unwrap_or_else(|| json!(["text"]));
+            let ctx = ov_model
+                .get("context_window")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+                .unwrap_or(128_000);
+            if seen_creators.insert(cid.clone()) {
+                creators.push(json!({
+                    "creator_id": cid,
+                    "name": cid,
+                }));
+            }
+            models.push(Value::Object(ov_model.clone()));
+            (cid, mid, caps_val, ctx, "official_catalog")
+        } else {
+            let caps_val = upstream
+                .as_ref()
+                .filter(|u| !u.capabilities.is_empty())
+                .map(|u| {
+                    Value::Array(
+                        u.capabilities
+                            .iter()
+                            .map(|c| Value::String(c.clone()))
+                            .collect(),
+                    )
+                })
+                .unwrap_or_else(|| json!(["text"]));
+            let ctx = upstream
+                .as_ref()
+                .and_then(|u| u.context_window)
+                .unwrap_or(128_000);
             if seen_creators.insert(creator_id.clone()) {
                 creators.push(json!({"creator_id": creator_id, "name": creator_id}));
             }
-            models.push(json!({
+            let display_name = upstream
+                .as_ref()
+                .and_then(|u| u.display_name.clone())
+                .unwrap_or_else(|| model_id.clone());
+            let mut mobj = json!({
                 "creator_id": creator_id,
                 "model_id": model_id,
-                "display_name": model_id,
-                "capabilities": capabilities,
-                "context_window": context_window,
+                "display_name": display_name,
+                "capabilities": caps_val.clone(),
+                "context_window": ctx,
                 "quality_rank": 0.5,
-            }));
-        }
+                "metadata_provenance": upstream_prov,
+            });
+            if let Some(max_out) = upstream.as_ref().and_then(|u| u.max_output_tokens) {
+                mobj["max_output_tokens"] = json!(max_out);
+            }
+            if let Some(prof) = upstream.as_ref().and_then(|u| u.inference_profile.as_ref()) {
+                mobj["inference_profile"] = prof.clone();
+            }
+            models.push(mobj);
+            (creator_id, model_id, caps_val, ctx, upstream_prov)
+        };
         if seen_authorized.insert((creator_id.clone(), model_id.clone())) {
             authorized_models.push(json!({
                 "creator_id": creator_id,
@@ -1293,15 +1390,33 @@ pub(super) async fn probe_provider_bundle(
             "off_{}",
             random_hex(8).unwrap_or_else(|_| "probe".to_owned())
         );
-        offerings.push(json!({
+        let mut offering = json!({
             "offering_id": offering_id,
             "provider_access_id": provider_access_id,
             "model": {"creator_id": creator_id, "model_id": model_id},
             "capabilities": capabilities,
             "context_window": context_window,
             "identity_state": "confirmed",
+            "metadata_provenance": provenance,
             "enabled": true,
-        }));
+        });
+        if let Some(ref u) = upstream {
+            if let Some(max_out) = u.max_output_tokens {
+                offering["max_output_tokens"] = json!(max_out);
+            }
+            if let Some(ref ap) = u.actual_pricing {
+                offering["actual_pricing"] = ap.clone();
+            }
+            if let Some(ref dname) = u.display_name {
+                offering["upstream_display_name"] = json!(dname);
+            }
+            if let Some(ref prof) = u.inference_profile {
+                if provenance != "official_catalog" {
+                    offering["inference_profile"] = prof.clone();
+                }
+            }
+        }
+        offerings.push(offering);
         deployments.push(json!({
             "deployment_id": format!("dep_{}", random_hex(8).unwrap_or_else(|_| "probe".to_owned())),
             "offering_id": offering_id,
@@ -1351,7 +1466,7 @@ pub(super) async fn probe_provider_bundle(
             "creators": creators,
             "models": models,
         },
-        "listed_model_count": model_ids.len(),
+        "listed_model_count": listed_rows.len(),
         "model_count": objects,
     }))
 }

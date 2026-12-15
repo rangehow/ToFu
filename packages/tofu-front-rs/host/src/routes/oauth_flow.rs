@@ -1420,7 +1420,9 @@ pub(crate) async fn sync_oauth_provider_with_store(
                         display_name,
                         capabilities: caps,
                         context_window,
+                        max_output_tokens: m.get("max_output_tokens").and_then(Value::as_u64),
                         inference_profile: None,
+                        metadata_provenance: None,
                     })
                 })
                 .collect()
@@ -1443,6 +1445,12 @@ pub(crate) async fn sync_oauth_provider_with_store(
                         "quality_rank": 1.0,
                         "registration_state": "ready",
                     });
+                    if let Some(max_out) = item.max_output_tokens {
+                        model_row["max_output_tokens"] = json!(max_out);
+                    }
+                    if let Some(prov) = item.metadata_provenance {
+                        model_row["metadata_provenance"] = json!(prov);
+                    }
                     if let Some(ref profile) = item.inference_profile {
                         model_row["inference_profile"] = profile.clone();
                     }
@@ -1462,6 +1470,12 @@ pub(crate) async fn sync_oauth_provider_with_store(
                 "context_window": ctx_window,
                 "priority": 100,
             });
+            if let Some(max_out) = item.max_output_tokens {
+                offering["max_output_tokens"] = json!(max_out);
+            }
+            if let Some(prov) = item.metadata_provenance {
+                offering["metadata_provenance"] = json!(prov);
+            }
             if let Some(ref profile) = item.inference_profile {
                 offering["inference_profile"] = profile.clone();
             }
@@ -1755,7 +1769,9 @@ struct ProvisionedModelSpec {
     display_name: String,
     capabilities: Vec<String>,
     context_window: u64,
+    max_output_tokens: Option<u64>,
     inference_profile: Option<Value>,
+    metadata_provenance: Option<&'static str>,
 }
 
 fn is_valid_oauth_account_secret_ref(s: &str) -> bool {
@@ -1853,16 +1869,29 @@ fn load_codex_provision_models(config_dir: &Path, plan: &str) -> Vec<Provisioned
                         .map(str::to_owned)
                         .or_else(|| efforts.first().cloned());
                     let mut capabilities = vec!["text".to_owned()];
-                    let has_image = entry
-                        .get("input_modalities")
-                        .and_then(Value::as_array)
-                        .is_some_and(|mods| mods.iter().any(|m| m.as_str() == Some("image")));
-                    if has_image {
-                        capabilities.push("vision".to_owned());
+                    if let Some(mods) = entry.get("input_modalities").and_then(Value::as_array) {
+                        for m in mods.iter().filter_map(Value::as_str) {
+                            match m.to_ascii_lowercase().as_str() {
+                                "image" if !capabilities.iter().any(|c| c == "vision") => {
+                                    capabilities.push("vision".to_owned());
+                                }
+                                "audio" if !capabilities.iter().any(|c| c == "audio_chat") => {
+                                    capabilities.push("audio_chat".to_owned());
+                                }
+                                "video" if !capabilities.iter().any(|c| c == "video") => {
+                                    capabilities.push("video".to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     if !efforts.is_empty() {
                         capabilities.push("thinking".to_owned());
                     }
+                    let max_output_tokens = entry
+                        .get("max_output_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|&w| w > 0);
                     let inference_profile = if !efforts.is_empty() {
                         let can_disable = efforts.iter().any(|e| e == "none");
                         let mut reasoning = json!({
@@ -1896,7 +1925,9 @@ fn load_codex_provision_models(config_dir: &Path, plan: &str) -> Vec<Provisioned
                             display_name,
                             capabilities,
                             context_window,
+                            max_output_tokens,
                             inference_profile,
+                            metadata_provenance: Some("upstream_reported"),
                         },
                     ));
                 }
@@ -1918,10 +1949,12 @@ fn load_codex_provision_models(config_dir: &Path, plan: &str) -> Vec<Provisioned
                 "thinking".to_owned(),
             ],
             context_window: 272_000,
+            max_output_tokens: None,
             inference_profile: Some(json!({
                 "responses": {"feature_profile": "codex"},
                 "source": "configured",
             })),
+            metadata_provenance: Some("upstream_reported"),
         })
         .collect()
 }

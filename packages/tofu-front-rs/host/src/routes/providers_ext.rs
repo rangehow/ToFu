@@ -80,6 +80,7 @@ enum ProvidersExtRoute {
     TemplatesList,
     TemplatesCompile,
     ModelRoutingPut,
+    CatalogSync,
     MigrationPlan,
     MigrationCommit,
     ProvidersCreate,
@@ -101,6 +102,9 @@ fn match_route(method: &Method, path: &str) -> Option<ProvidersExtRoute> {
             Some(ProvidersExtRoute::TemplatesCompile)
         }
         (&Method::PUT, "/api/v4/model-routing") => Some(ProvidersExtRoute::ModelRoutingPut),
+        (&Method::POST, "/api/v4/model-routing/catalog/sync") => {
+            Some(ProvidersExtRoute::CatalogSync)
+        }
         (&Method::POST, "/api/v4/model-routing/migration/plan") => {
             Some(ProvidersExtRoute::MigrationPlan)
         }
@@ -673,6 +677,12 @@ pub(crate) async fn handle(
         }
         ProvidersExtRoute::ModelRoutingPut => Some(
             commit_model_routing_authority(
+                routes, method, path, headers, body, request_id, owner, &tenant_id,
+            )
+            .await,
+        ),
+        ProvidersExtRoute::CatalogSync => Some(
+            crate::routes::model_catalog_sync::handle_post_catalog_sync(
                 routes, method, path, headers, body, request_id, owner, &tenant_id,
             )
             .await,

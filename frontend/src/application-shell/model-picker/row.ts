@@ -37,6 +37,7 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     return value && value !== key ? value : fallback;
   };
   const freeLabel = badgeText('modelPicker.freeBadge', 'Free');
+  const upstreamLabel = badgeText('modelPicker.upstreamBadge', 'Upstream');
   const unregLabel = badgeText('modelPicker.unregisteredBadge', 'Unregistered');
   const addBadge = (cls: string, text: string) => {
     const el = document.createElement('span');
@@ -45,7 +46,13 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     choose.append(el);
   };
   if (model.free_tier) addBadge('ps-dd-model-badge--free', freeLabel);
-  if (model.unregistered || model.pending_identity) addBadge('ps-dd-model-badge--unreg', unregLabel);
+  if (model.unregistered || model.pending_identity) {
+    if (model.metadata_provenance === 'upstream_reported') {
+      addBadge('ps-dd-model-badge--upstream', upstreamLabel);
+    } else {
+      addBadge('ps-dd-model-badge--unreg', unregLabel);
+    }
+  }
   if (model.availability === 'no_route') {
     const notice = document.createElement('span'); notice.className = 'ps-dd-provider-tag';
     // External runtimes report no_route when the resident engine predates
@@ -68,7 +75,9 @@ export function renderModelRow(model: PickerModel, section: string, options: { s
     model.provider_name || '', model.external_runtime?.subscription || '',
     (model.free_tier || opts.some(o => o.free_tier)) ? `free 免费 ${freeLabel}` : '',
     (model.is_local_cli || model.external_runtime || opts.some(o => o.is_local_cli)) ? 'cli' : '',
-    (model.unregistered || model.pending_identity) ? `unregistered 未注册 ${unregLabel}` : '',
+    (model.unregistered || model.pending_identity)
+      ? `unregistered 未注册 pending 待补全 upstream 上游元数据 ${upstreamLabel} ${unregLabel}`
+      : '',
     ...opts.map(option => option.provider_name), options.extraSearch || ''].join(' ').toLowerCase();
   row.dataset.search = haystack;
   const view: ModelRowView = { model, element: row, refresh(selection = ports.selection()) {

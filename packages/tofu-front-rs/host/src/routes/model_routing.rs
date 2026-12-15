@@ -47,6 +47,7 @@ const DIAGNOSTIC_CHUNK_BYTES: i64 = 65_536;
 
 enum ModelRoutingRoute {
     ModelRoutingGet,
+    CatalogStatus,
     ProvidersList,
     ProviderGet(String),
     ConversationDiagnostic(String),
@@ -55,6 +56,9 @@ enum ModelRoutingRoute {
 fn match_route(path: &str) -> Option<ModelRoutingRoute> {
     if path == "/api/v4/model-routing" {
         return Some(ModelRoutingRoute::ModelRoutingGet);
+    }
+    if path == "/api/v4/model-routing/catalog/status" {
+        return Some(ModelRoutingRoute::CatalogStatus);
     }
     if path == "/api/v4/providers" {
         return Some(ModelRoutingRoute::ProvidersList);
@@ -102,6 +106,12 @@ pub(crate) async fn handle(
         ModelRoutingRoute::ModelRoutingGet => {
             handle_get_model_routing(routes, method, headers, principal, request_id).await
         }
+        ModelRoutingRoute::CatalogStatus => Some(
+            crate::routes::model_catalog_sync::handle_get_catalog_status(
+                routes, method, path, headers, principal, request_id,
+            )
+            .await,
+        ),
         ModelRoutingRoute::ProvidersList => {
             handle_list_providers(routes, method, headers, principal, request_id).await
         }
@@ -149,7 +159,7 @@ pub(crate) struct ProjectionInputs {
 }
 
 pub(crate) fn projection_inputs(routes: &NativeRoutes) -> ProjectionInputs {
-    let defaults = std::fs::read_to_string(
+    let mut defaults = std::fs::read_to_string(
         routes
             .project_root()
             .join("lib/model_info/model_inference_defaults.json"),
@@ -158,7 +168,7 @@ pub(crate) fn projection_inputs(routes: &NativeRoutes) -> ProjectionInputs {
     .and_then(|text| tofu_model_routing::model_defaults::ModelDefaultsTable::parse(&text).ok())
     .unwrap_or_default();
 
-    let official_pricing_rows = crate::routes::pricing::pricing_tables()
+    let official_pricing_rows = tofu_core_utils::pricing::effective_pricing_tables()
         .get("model_pricing")
         .and_then(Value::as_object)
         .cloned()
@@ -200,6 +210,12 @@ pub(crate) fn projection_inputs(routes: &NativeRoutes) -> ProjectionInputs {
         }
     }
 
+    // Merge active signed cloud catalog overlay (zero-restart hot-update layer).
+    if let Some(overlay) = tofu_model_routing::catalog_overlay::active_catalog_overlay() {
+        defaults = overlay.merged_defaults(&defaults);
+        media_facts = overlay.merged_media_facts(&media_facts);
+    }
+
     ProjectionInputs {
         defaults,
         official_pricing_rows,
@@ -207,10 +223,11 @@ pub(crate) fn projection_inputs(routes: &NativeRoutes) -> ProjectionInputs {
     }
 }
 
-/// Pricing rows for every model in the document. The embedded table is keyed
-/// by canonical model ids; a document may carry a dated pin (`-0902`) or the
-/// legacy `deepseek-v4-1-flash` spelling, so resolve each model through the
-/// shared `tofu-core-utils` lookup keys before projecting.
+/// Pricing rows for every model in the document. The embedded + cloud overlay
+/// table is keyed by canonical model ids; a document may carry mixed case
+/// (`minimax-m4` vs `MiniMax-M4`), a dated pin (`-0902` / `-2026-03-05`), or
+/// the legacy `deepseek-v4-1-flash` spelling, so resolve each model through
+/// the shared `tofu-core-utils` lookup keys before projecting.
 pub(crate) fn pricing_rows_for(
     document: &Map<String, Value>,
     base: &Map<String, Value>,
@@ -219,6 +236,11 @@ pub(crate) fn pricing_rows_for(
     let Some(models) = document.get("models").and_then(Value::as_array) else {
         return rows;
     };
+    let mut base_lower: std::collections::HashMap<String, &Value> =
+        std::collections::HashMap::with_capacity(base.len());
+    for (k, v) in base {
+        base_lower.entry(k.to_ascii_lowercase()).or_insert(v);
+    }
     for model in models.iter().filter_map(Value::as_object) {
         let Some(model_id) = model.get("model_id").and_then(Value::as_str) else {
             continue;
@@ -227,7 +249,10 @@ pub(crate) fn pricing_rows_for(
             continue;
         }
         for key in tofu_core_utils::pricing::model_lookup_keys(model_id) {
-            if let Some(row) = base.get(&key) {
+            if let Some(row) = base
+                .get(&key)
+                .or_else(|| base_lower.get(&key.to_ascii_lowercase()).copied())
+            {
                 rows.insert(model_id.to_owned(), row.clone());
                 break;
             }

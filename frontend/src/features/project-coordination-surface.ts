@@ -82,6 +82,7 @@ export function createProjectCoordinationSurface(ports: {
   let signature = '', projectSignature = '', boardOpen = false, finishedOpen = false;
 
   let rendered = '';
+  let renderedBoard = '';
   let creating = false;
   /* Folder selection is local state outside the read key and the painted facts:
    * selecting the folder of a project the open conversation already showed
@@ -107,7 +108,7 @@ export function createProjectCoordinationSurface(ports: {
   const subscribeBoard = (changed: () => void) => { boardListeners.add(changed); return () => { boardListeners.delete(changed); }; };
   function dropBoardCard() {
     boardCard?.workerModel?.destroy(); boardCard?.resourceCharter?.destroy(); boardCard?.deliverables?.destroy(); boardCard?.card.el.remove();
-    boardCard = undefined; shownBoardRevision = 0;
+    boardCard = undefined; shownBoardRevision = 0; renderedBoard = '';
   }
   /* Each task of the board expands to its reports and files. The helper loads on
    * the board's first paint, off the startup path, and lives as long as the card. */
@@ -244,7 +245,7 @@ export function createProjectCoordinationSurface(ports: {
   window.addEventListener('online', recoverBinding);
   document.addEventListener('visibilitychange', recoverBinding);
   // Painted facts carry no language, so a switch repaints the row and the board in the new one.
-  const repaintLanguage = () => { rendered = ''; void refresh(true); };
+  const repaintLanguage = () => { rendered = ''; renderedBoard = ''; void refresh(true); };
   window.addEventListener('tofu:language-change', repaintLanguage);
   async function refresh(force = false) {
     if (!alive) return;
@@ -273,7 +274,7 @@ export function createProjectCoordinationSurface(ports: {
         if (ports.mode !== 'canvas' && scope && norm(ports.sidebarPath()) === norm(scope.path)) paintSidebarPending(scope.path);
         else if (setup) paintSidebarSetup();
         else ports.sidebar.replaceChildren();
-        ports.canvas.replaceChildren(); finishedOpen = false; rendered = '';
+        ports.canvas.replaceChildren(); finishedOpen = false; rendered = ''; renderedBoard = '';
         lastReport = undefined; acknowledgedTurnId = ''; settled = undefined; confirmedCoordinator = '';
       } else {
         // The previous conversation's canvas must not remain while the new
@@ -292,7 +293,7 @@ export function createProjectCoordinationSurface(ports: {
     if (flight) { pending = true; return; }
     const controller = new AbortController();
     flight = controller; pending = false;
-    if (boardCard?.card.invalidateEvidence()) rendered = '';
+    if (boardCard?.card.invalidateEvidence()) { rendered = ''; renderedBoard = ''; }
     const own = generation;
     const valid = () => alive && own === generation && norm(scope.currentPath()) === norm(scope.path)
       && (ports.mode === 'sidebar' || !scope.currentConversation || scope.currentConversation() === scope.currentConversationId);
@@ -317,6 +318,7 @@ export function createProjectCoordinationSurface(ports: {
          * against the binding this mount already painted from a successful read:
          * keep it usable and unflagged until a recovery or project signal re-reads. */
         if (bindingConfirmed && !bindingFailed && isTransientApiFailure(bindingRead.reason)) {
+          if (boardCard?.card.invalidateEvidence()) { rendered = ''; renderedBoard = ''; }
           bindingStale = true; return;
         }
         bindingFailed = true;
@@ -537,10 +539,14 @@ export function createProjectCoordinationSurface(ports: {
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
         if (boardCard) {
-          const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
-            : progressBoard ? { kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys, workEvidence, progressEvidence }
-              : { kind: 'empty' };
-          boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate });
+          const boardSig = JSON.stringify([boardCard.key, progressUnavailable, progressBoard, translation, progress?.taskKeys, workEvidence, progressEvidence]);
+          if (boardSig !== renderedBoard) {
+            renderedBoard = boardSig;
+            const view: CoordinatorProgressView = progressUnavailable ? { kind: 'unavailable' }
+              : progressBoard ? { kind: 'board', board: progressBoard, translation, taskKeys: progress?.taskKeys, workEvidence, progressEvidence }
+                : { kind: 'empty' };
+            boardCard.card.render(view, { history, retry: invalidate, openWorker: navigate });
+          }
           if (progressBoard && progressBoard.revision !== shownBoardRevision) {
             const first = shownBoardRevision === 0;
             shownBoardRevision = progressBoard.revision;

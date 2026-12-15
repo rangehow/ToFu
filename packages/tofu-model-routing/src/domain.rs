@@ -880,6 +880,20 @@ pub fn normalize_document(
             model.insert("media_profile".into(), validated);
         }
         validate_registration_metadata(&Value::Object(model.clone()))?;
+        if let Some(mot) = model.get("max_output_tokens") {
+            let validated =
+                validate_positive_int(Some(mot), &format!("models[{index}].max_output_tokens"))?;
+            model.insert("max_output_tokens".into(), Value::Number(validated.into()));
+        }
+        if let Some(prov) = model.get("metadata_provenance") {
+            if !matches!(
+                prov.as_str(),
+                Some("official_catalog" | "upstream_reported" | "owner_override" | "unverified")
+            ) {
+                return Err(RoutingError::routing("invalid metadata_provenance")
+                    .with_field(format!("models[{index}].metadata_provenance")));
+            }
+        }
         if let Some(rs) = model.get("registration_state") {
             if !matches!(
                 rs.as_str(),
@@ -1590,6 +1604,33 @@ pub fn normalize_document(
                 .with_field(format!("offerings[{index}].free_tier")));
             };
             offering.insert("free_tier".into(), Value::Bool(ft_bool));
+        }
+        if let Some(mot) = offering.get("max_output_tokens") {
+            let validated =
+                validate_positive_int(Some(mot), &format!("offerings[{index}].max_output_tokens"))?;
+            offering.insert("max_output_tokens".into(), Value::Number(validated.into()));
+        }
+        if let Some(prov) = offering.get("metadata_provenance") {
+            if !matches!(
+                prov.as_str(),
+                Some("official_catalog" | "upstream_reported" | "owner_override" | "unverified")
+            ) {
+                return Err(RoutingError::routing("invalid metadata_provenance")
+                    .with_field(format!("offerings[{index}].metadata_provenance")));
+            }
+        }
+        if let Some(udn) = offering.get("upstream_display_name") {
+            let Some(s) = udn
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 256)
+            else {
+                return Err(RoutingError::routing(format!(
+                    "offerings[{index}].upstream_display_name must be a non-empty string <= 256 chars"
+                ))
+                .with_field(format!("offerings[{index}].upstream_display_name")));
+            };
+            offering.insert("upstream_display_name".into(), Value::String(s.to_owned()));
         }
         let priority = match offering.get("priority") {
             None => 100,

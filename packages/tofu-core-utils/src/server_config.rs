@@ -51,6 +51,25 @@ pub fn default_conversation_provider(saved: &Map<String, Value>) -> String {
         .to_owned()
 }
 
+pub fn default_fallback_model(saved: &Map<String, Value>) -> String {
+    [
+        saved
+            .get("model_defaults")
+            .and_then(|defaults| defaults.get("fallback_model")),
+        saved
+            .get("models")
+            .and_then(|models| models.get("FALLBACK_MODEL")),
+        static_document().pointer("/default_model_defaults/fallback_model"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|model| !model.is_empty())
+    .unwrap_or_default()
+    .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

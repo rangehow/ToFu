@@ -24,6 +24,7 @@ pub mod bootstrap_install;
 pub mod bootstrap_providers;
 pub mod bootstrap_status;
 pub mod bounded_exec;
+pub mod catalog_bundle;
 pub mod conv;
 pub mod ctl;
 pub mod desktop_launcher;
@@ -235,6 +236,7 @@ Core commands:
   bootstrap            Foreground native server launcher with SIGKILL watchdog & status page
   install <ACTION>     Native source installer & bounded execution tooling (source|exec)
   update [ACTION]      Signed remote release updater, background staging, rollback & key tools (check|apply|stage|rollback|status|keygen|sign|verify)
+  catalog-bundle       Build, Ed25519-sign, and verify cloud model catalog hot-update bundles (build|sign|verify|keygen)
   project-memory       Manage portable repo-native .tofu/memory/ (status|list|check|export|import|init-agents-link|mcp)
   status-page          Loopback-only bootstrap SSE status page and API configuration form
   version              Print Tofu version and compiled Rust binary inventory
@@ -314,6 +316,7 @@ pub fn run(args: &[String]) -> i32 {
         "bootstrap" => bootstrap::run(rest),
         "install" => bootstrap_install::run_cli(rest),
         "update" => update::run_cli(rest),
+        "catalog-bundle" => catalog_bundle::run_cli(rest),
         "project-memory" => project_memory::run(rest),
         "repair" => runtime_repair::run_cli(rest),
         "status-page" => bootstrap_status::run_cli(rest),

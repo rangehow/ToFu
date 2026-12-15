@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod artifacts;
+pub mod catalog_bundle;
 pub mod cost_engine;
 pub mod cost_experiments;
 pub mod design_sys;

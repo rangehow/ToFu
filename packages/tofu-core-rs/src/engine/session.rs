@@ -138,6 +138,10 @@ pub struct RuntimeOptions<'a> {
     /// `ProviderRequest`, emitted `Value` event, and raw usage round in
     /// `SessionOutcome` to avoid quadratic heap retention across long Turns.
     pub omit_trace_history: bool,
+    /// Ordered healthy fallback model chain compiled by runtime routing
+    /// (explicit `fallback_model` first, followed by cost-optimal healthy
+    /// owner-authorized alternatives for automatic quota failover).
+    pub fallback_models: Vec<String>,
     /// Composable lifecycle hooks executed around tool calls and round boundaries.
     pub hooks: Vec<Arc<dyn HarnessHook>>,
 }
@@ -352,14 +356,17 @@ pub fn run_with_runtime(
     runtime: &RuntimeOptions,
     cancel: &CancelToken,
 ) -> SessionOutcome {
-    let fallback = FallbackState::new(
-        config
-            .resumed_accepted_model
-            .as_ref()
-            .unwrap_or(&config.primary_model)
-            .clone(),
-        config.fallback_model.clone().unwrap_or_default(),
-    );
+    let primary = config
+        .resumed_accepted_model
+        .as_ref()
+        .unwrap_or(&config.primary_model)
+        .clone();
+    let mut fallback_chain = Vec::new();
+    if let Some(fb) = config.fallback_model.as_deref().filter(|s| !s.is_empty()) {
+        fallback_chain.push(fb.to_owned());
+    }
+    fallback_chain.extend(runtime.fallback_models.iter().cloned());
+    let fallback = FallbackState::with_fallback_chain(primary, &fallback_chain, false, None);
     let mut state = Loop {
         config,
         ports,

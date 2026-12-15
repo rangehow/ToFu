@@ -802,7 +802,7 @@ pub(super) async fn handle_listed_models_import(
         .cloned()
         .or_else(|| payload.as_array().cloned())
         .unwrap_or_default();
-    let mut model_ids: Vec<String> = Vec::new();
+    let mut listed_rows: Vec<(String, Value)> = Vec::new();
     for row in &listed {
         let raw = row
             .get("id")
@@ -816,11 +816,11 @@ pub(super) async fn handle_listed_models_import(
         else {
             continue;
         };
-        if !model_ids.iter().any(|existing| existing == raw) {
-            model_ids.push(raw.to_owned());
+        if !listed_rows.iter().any(|(existing, _)| existing == raw) {
+            listed_rows.push((raw.to_owned(), row.clone()));
         }
     }
-    let listed_model_count = model_ids.len();
+    let listed_model_count = listed_rows.len();
 
     let access_offering_ids: HashSet<&str> = doc_obj
         .get("offerings")
@@ -873,6 +873,7 @@ pub(super) async fn handle_listed_models_import(
 
     let mut known_by_pair: HashMap<(String, String), &Map<String, Value>> = HashMap::new();
     let mut known_by_model: HashMap<&str, &Map<String, Value>> = HashMap::new();
+    let mut known_by_model_lower: HashMap<String, &Map<String, Value>> = HashMap::new();
     if let Some(models) = doc_obj.get("models").and_then(Value::as_array) {
         for model in models.iter().filter_map(Value::as_object) {
             if let (Some(cid), Some(mid)) = (
@@ -881,9 +882,13 @@ pub(super) async fn handle_listed_models_import(
             ) {
                 known_by_pair.insert((cid.to_owned(), mid.to_owned()), model);
                 known_by_model.entry(mid).or_insert(model);
+                known_by_model_lower
+                    .entry(mid.to_ascii_lowercase())
+                    .or_insert(model);
             }
         }
     }
+    let active_overlay = tofu_model_routing::catalog_overlay::active_catalog_overlay();
 
     // A listed wire id that matches a maintained media fact registers with
     // that fact's kind and canonical Creator/Model identity instead of the
@@ -916,22 +921,54 @@ pub(super) async fn handle_listed_models_import(
     let mut new_deployments: Vec<Value> = Vec::new();
     let mut imported_model_refs: Vec<(String, String)> = Vec::new();
 
-    for raw_model_id in &model_ids {
+    for (raw_model_id, raw_row) in &listed_rows {
         if existing_wires.contains(raw_model_id.as_str()) {
             continue;
         }
+        let upstream =
+            tofu_model_routing::upstream_metadata::extract_upstream_model_metadata(raw_row);
+        let upstream_prov = upstream.as_ref().map_or("unverified", |u| u.provenance());
         let (inferred_creator, inferred_model) = probe_creator_and_model(raw_model_id);
         if !is_valid_routing_identifier(&inferred_creator)
             || !is_valid_routing_identifier(&inferred_model)
         {
             continue;
         }
+        let stripped = tofu_model_routing::creator_identity::strip_routing_decoration(raw_model_id);
+        let stripped_tier =
+            tofu_model_routing::creator_identity::strip_channel_tier_suffix(&stripped);
         let existing_model = known_by_pair
             .get(&(inferred_creator.clone(), inferred_model.clone()))
             .copied()
             .or_else(|| known_by_model.get(inferred_model.as_str()).copied())
-            .or_else(|| known_by_model.get(raw_model_id.as_str()).copied());
-        let (creator_id, model_id, capabilities, context_window) = match existing_model {
+            .or_else(|| known_by_model.get(raw_model_id.as_str()).copied())
+            .or_else(|| {
+                known_by_model_lower
+                    .get(&inferred_model.to_ascii_lowercase())
+                    .copied()
+            })
+            .or_else(|| {
+                known_by_model_lower
+                    .get(&stripped.to_ascii_lowercase())
+                    .copied()
+            })
+            .or_else(|| {
+                known_by_model_lower
+                    .get(&stripped_tier.to_ascii_lowercase())
+                    .copied()
+            });
+        let overlay_match = if existing_model.is_none() {
+            active_overlay.as_ref().and_then(|ov| {
+                ov.resolve_mapped_identity(raw_model_id, Some(provider_id))
+                    .and_then(|(c, m)| ov.models.get(&(c, m)))
+                    .or_else(|| ov.lookup_model(&inferred_creator, &inferred_model))
+                    .or_else(|| ov.lookup_model(&inferred_creator, stripped_tier))
+            })
+        } else {
+            None
+        };
+        let (creator_id, model_id, capabilities, context_window, provenance) = match existing_model
+        {
             Some(row) => {
                 let cid = row
                     .get("creator_id")
@@ -952,38 +989,102 @@ pub(super) async fn handle_listed_models_import(
                     .get("context_window")
                     .and_then(Value::as_i64)
                     .filter(|v| *v > 0)
-                    .unwrap_or(128_000);
-                (cid, mid, caps, ctx)
+                    .unwrap_or_else(|| {
+                        upstream
+                            .as_ref()
+                            .and_then(|u| u.context_window)
+                            .unwrap_or(128_000)
+                    });
+                let prov = if row.get("registration_state").and_then(Value::as_str) == Some("ready")
+                {
+                    "official_catalog"
+                } else {
+                    upstream_prov
+                };
+                (cid, mid, caps, ctx, prov)
             }
             None => {
-                let (creator_id, model_id, caps) = match media_fact_for(
-                    &media_facts_by_key,
-                    raw_model_id,
-                    &inferred_creator,
-                    &inferred_model,
-                ) {
-                    Some((creator, model, caps)) => (creator, model, caps),
-                    None => (
-                        inferred_creator.clone(),
-                        inferred_model.clone(),
-                        vec!["text".to_owned()],
-                    ),
-                };
-                let caps_value =
-                    Value::Array(caps.iter().map(|cap| Value::String(cap.clone())).collect());
-                incoming_creators.push(json!({
-                    "creator_id": creator_id,
-                    "name": creator_id,
-                }));
-                incoming_models.push(json!({
-                    "creator_id": creator_id,
-                    "model_id": model_id,
-                    "display_name": model_id,
-                    "capabilities": caps_value.clone(),
-                    "context_window": 128_000,
-                    "quality_rank": 0.5,
-                }));
-                (creator_id, model_id, caps_value, 128_000)
+                if let Some(ov_model) = overlay_match.and_then(Value::as_object) {
+                    let cid = ov_model
+                        .get("creator_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&inferred_creator)
+                        .to_owned();
+                    let mid = ov_model
+                        .get("model_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&inferred_model)
+                        .to_owned();
+                    let caps_value = ov_model
+                        .get("capabilities")
+                        .cloned()
+                        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                        .unwrap_or_else(|| json!(["text"]));
+                    let ctx = ov_model
+                        .get("context_window")
+                        .and_then(Value::as_i64)
+                        .filter(|&v| v > 0)
+                        .unwrap_or(128_000);
+                    incoming_creators.push(json!({
+                        "creator_id": cid,
+                        "name": cid,
+                    }));
+                    incoming_models.push(Value::Object(ov_model.clone()));
+                    (cid, mid, caps_value, ctx, "official_catalog")
+                } else {
+                    let (creator_id, model_id, media_caps) = match media_fact_for(
+                        &media_facts_by_key,
+                        raw_model_id,
+                        &inferred_creator,
+                        &inferred_model,
+                    ) {
+                        Some((creator, model, caps)) => (creator, model, Some(caps)),
+                        None => (inferred_creator.clone(), inferred_model.clone(), None),
+                    };
+                    let caps_vec = media_caps.unwrap_or_else(|| {
+                        upstream
+                            .as_ref()
+                            .filter(|u| !u.capabilities.is_empty())
+                            .map(|u| u.capabilities.clone())
+                            .unwrap_or_else(|| vec!["text".to_owned()])
+                    });
+                    let caps_value = Value::Array(
+                        caps_vec
+                            .iter()
+                            .map(|cap| Value::String(cap.clone()))
+                            .collect(),
+                    );
+                    let ctx = upstream
+                        .as_ref()
+                        .and_then(|u| u.context_window)
+                        .unwrap_or(128_000);
+                    let display_name = upstream
+                        .as_ref()
+                        .and_then(|u| u.display_name.clone())
+                        .unwrap_or_else(|| model_id.clone());
+                    let mut mobj = json!({
+                        "creator_id": creator_id,
+                        "model_id": model_id,
+                        "display_name": display_name,
+                        "capabilities": caps_value.clone(),
+                        "context_window": ctx,
+                        "quality_rank": 0.5,
+                        "metadata_provenance": upstream_prov,
+                    });
+                    if let Some(max_out) = upstream.as_ref().and_then(|u| u.max_output_tokens) {
+                        mobj["max_output_tokens"] = json!(max_out);
+                    }
+                    if let Some(prof) = upstream.as_ref().and_then(|u| u.inference_profile.as_ref())
+                    {
+                        mobj["inference_profile"] = prof.clone();
+                    }
+                    incoming_creators.push(json!({
+                        "creator_id": creator_id,
+                        "name": creator_id,
+                    }));
+                    incoming_models.push(mobj);
+                    (creator_id, model_id, caps_value, ctx, upstream_prov)
+                }
             }
         };
 
@@ -995,15 +1096,33 @@ pub(super) async fn handle_listed_models_import(
             "dep_{}",
             random_hex(8).unwrap_or_else(|_| "import".to_owned())
         );
-        new_offerings.push(json!({
+        let mut offering = json!({
             "offering_id": offering_id,
             "provider_access_id": access_id,
             "model": { "creator_id": creator_id, "model_id": model_id },
             "capabilities": capabilities,
             "context_window": context_window,
             "identity_state": "confirmed",
+            "metadata_provenance": provenance,
             "enabled": true,
-        }));
+        });
+        if let Some(ref u) = upstream {
+            if let Some(max_out) = u.max_output_tokens {
+                offering["max_output_tokens"] = json!(max_out);
+            }
+            if let Some(ref ap) = u.actual_pricing {
+                offering["actual_pricing"] = ap.clone();
+            }
+            if let Some(ref dname) = u.display_name {
+                offering["upstream_display_name"] = json!(dname);
+            }
+            if let Some(ref prof) = u.inference_profile {
+                if provenance != "official_catalog" {
+                    offering["inference_profile"] = prof.clone();
+                }
+            }
+        }
+        new_offerings.push(offering);
         new_deployments.push(json!({
             "deployment_id": deployment_id,
             "offering_id": offering_id,

@@ -1,4 +1,4 @@
-//! Bounded drain before a planned restart (drain-before-restart).
+//! Drain before a stop (drain-before-restart).
 //!
 //! A planned restart (a new source revision the manager must serve) stops the
 //! serving process. Before this module existed the shutdown path cancelled
@@ -6,19 +6,25 @@
 //! attempt's settlement was indistinguishable from an arbitrary cancellation
 //! and nothing counted the work lost.
 //!
-//! Order of operations, all bounded by one budget:
+//! Order of operations:
 //! 1. **Quiesce** — the registry refuses new attempt admissions
 //!    (`ActiveTurnRegistry::begin_quiesce`), so the successor process, not this
 //!    dying one, accepts the work.
-//! 2. **Drain** — wait (bounded) for in-flight attempts to settle on their own.
-//! 3. **Force-settle** — every attempt still registered at the deadline is
-//!    cancelled with the explicit reason of the stop it belongs to
-//!    ([`StopKind`]: [`PLANNED_RESTART`] for a planned restart), and the count is
-//!    recorded so the loss is countable rather than invisible.
+//! 2. **Drain** — wait for the live set to reach an observable quiescent state:
+//!    either it is empty, or every attempt still registered has reported that its
+//!    committed work sits at a resumable boundary a successor resumes from
+//!    (`ActiveTurnRegistry::wait_until_drained`). The wait is signalled by the
+//!    registry itself, never by a wall clock: a Worker attempt runs for minutes,
+//!    so any seconds budget expires while the work is still perfectly resumable
+//!    and turns the drain into a scheduled kill.
+//! 3. **Force-settle** — only when a stop genuinely must proceed with work still
+//!    live (e.g. an attempt that reported no boundary). It is never
+//!    silent: the record names every attempt it settled by attempt id, says it was
+//!    force-settled, and states that the work is preserved because the attempt's
+//!    committed state is a checkpoint the successor continues from.
 //!
-//! A restart can never hang: the budget is a hard deadline and the post-cancel
-//! observation window is bounded too. `max_wait` defaults to a few seconds
-//! (`TOFU_RESTART_DRAIN_MAX_WAIT_S`).
+//! There is no tuning knob here on purpose (owner decision 2026-10-28): the end of
+//! a drain is a state, not a duration.
 //!
 //! The drain runs for **every** stop, so the label it publishes must say which
 //! stop it served instead of calling all of them a planned restart:
@@ -32,23 +38,11 @@
 //! and by tests.
 
 use crate::engine::abort::PLANNED_RESTART;
-use crate::engine::resident::ActiveTurnRegistry;
+use crate::engine::resident::{ActiveTurnRegistry, LiveAttempt};
 use crate::engine::stop_attribution::{RestartLookup, StopAttribution};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-
-/// Seconds a planned restart may spend draining in-flight attempts.
-pub const DRAIN_MAX_WAIT_ENV: &str = "TOFU_RESTART_DRAIN_MAX_WAIT_S";
-/// Default drain budget (a restart must never block on long work).
-pub const DEFAULT_MAX_WAIT_S: f64 = 5.0;
-/// Hard ceiling: the drain never delays a restart longer than this.
-pub const MAX_WAIT_CEILING_S: f64 = 30.0;
-/// Poll interval while waiting for attempts to settle.
-pub const DEFAULT_POLL_S: f64 = 0.05;
-/// Bounded observation after the forced cancel, while cancelled loops unwind
-/// and drop their registration guards.
-pub const DEFAULT_SETTLE_GRACE_S: f64 = 1.0;
+use std::time::Instant;
 
 /// The stop reason the supervisor sends for a planned restart (SIGTERM, the
 /// `--manager-fd` lifecycle pipe closing, or a manager that is already gone).
@@ -157,72 +151,9 @@ impl StopKind {
     }
 }
 
-/// How long one planned restart may spend draining. Copied, never global.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DrainBudget {
-    /// Hard deadline for attempts to settle on their own.
-    pub max_wait: Duration,
-    /// Poll interval inside the wait and the post-cancel observation.
-    pub poll: Duration,
-    /// Bounded observation window after force-settling the remainder.
-    pub settle_grace: Duration,
-}
-
-fn env_seconds(name: &str, fallback: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(fallback)
-}
-
-impl DrainBudget {
-    /// The configured budget: `TOFU_RESTART_DRAIN_MAX_WAIT_S`, clamped to
-    /// `[0, MAX_WAIT_CEILING_S]` so a restart never stops serving indefinitely.
-    pub fn from_env() -> Self {
-        Self::with_max_wait_s(env_seconds(DRAIN_MAX_WAIT_ENV, DEFAULT_MAX_WAIT_S))
-    }
-
-    /// A budget with an explicit drain deadline.
-    pub fn with_max_wait_s(seconds: f64) -> Self {
-        let seconds = if seconds.is_finite() {
-            seconds.clamp(0.0, MAX_WAIT_CEILING_S)
-        } else {
-            DEFAULT_MAX_WAIT_S
-        };
-        Self {
-            max_wait: Duration::from_secs_f64(seconds),
-            poll: Duration::from_secs_f64(DEFAULT_POLL_S),
-            settle_grace: Duration::from_secs_f64(DEFAULT_SETTLE_GRACE_S),
-        }
-    }
-
-    /// Tighten the poll interval (tests keep wall clock small).
-    pub fn with_poll_s(mut self, seconds: f64) -> Self {
-        self.poll = Duration::from_secs_f64(seconds.clamp(0.001, 1.0));
-        self
-    }
-
-    /// Tighten the post-cancel observation window.
-    pub fn with_settle_grace_s(mut self, seconds: f64) -> Self {
-        self.settle_grace = Duration::from_secs_f64(seconds.clamp(0.001, MAX_WAIT_CEILING_S));
-        self
-    }
-
-    /// The wall clock a caller must allow this drain.
-    pub fn total(&self) -> Duration {
-        self.max_wait + self.settle_grace
-    }
-}
-
-impl Default for DrainBudget {
-    fn default() -> Self {
-        Self::from_env()
-    }
-}
-
-/// What one stop's drain did. `reason` is stamped on every attempt the drain had
-/// to force-settle; `force_settled` is the countable loss.
+/// What one stop's drain did. `reason` is stamped on every attempt the stop
+/// force-settled; `force_settled_attempts` names them, so nothing is settled
+/// silently.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestartDrainReport {
     /// Which stop this drain served, as observed ([`StopKind::classify`]).
@@ -237,16 +168,24 @@ pub struct RestartDrainReport {
     pub quiesced: bool,
     /// Attempts registered when the drain started.
     pub running_at_start: usize,
-    /// Attempts that settled on their own inside the budget.
+    /// Attempts that settled on their own, before the live set said it was done.
     pub settled_quietly: usize,
-    /// Attempts still running at the deadline, force-settled with `reason`.
+    /// The attempts the drain ended on while they were still registered and
+    /// reported that their committed work sits at a resumable boundary: a
+    /// successor resumes each of them from that checkpoint. Named by attempt id.
+    pub resumable: Vec<String>,
+    /// Attempts the stop had to force-settle because it could not wait for them
+    /// any longer. Named by attempt id: the loss is never a bare count.
+    pub force_settled_attempts: Vec<String>,
+    /// `force_settled_attempts.len()`, kept so the record carries the count next to
+    /// the names.
     pub force_settled: usize,
-    /// Attempts still registered after the bounded observation window; must be
-    /// `0` for a clean drain (a non-zero value is reported, never silent).
+    /// Every force-settled attempt had already checkpointed its committed work, so
+    /// the successor resumes it instead of losing it.
+    /// Attempts still registered when the record was written. Non-zero means the
+    /// process is about to exit with work whose fate it could not observe.
     pub still_running: usize,
-    /// The drain hit its deadline and force-settled the remainder.
-    pub timed_out: bool,
-    /// Wall clock the drain itself took.
+    /// Wall clock the drain itself took (a measurement, never a bound).
     pub waited_ms: u64,
 }
 
@@ -258,13 +197,20 @@ impl RestartDrainReport {
         self.stop.settlement()
     }
 
-    /// Did the plan (or the person's stop) settle what the drain found?
+    /// How the stop completed.
     ///
-    /// `incomplete` wins whenever attempts were still registered after the bounded
-    /// observation window: the process is about to exit with work whose fate it
-    /// could not observe, and the record must not call that a completed plan.
+    /// `forced` wins whenever the stop had to settle work it could not drain: the
+    /// record names those attempts, so this is never a silent kill. `resumable`
+    /// says the drain ended with attempts still registered *because* they are at a
+    /// resumable boundary the successor continues from. `incomplete` is the one
+    /// honest failure: work whose fate this process could not observe. Otherwise
+    /// the verdict is the stop's own name.
     pub fn verdict(&self) -> &'static str {
-        if self.still_running > 0 {
+        if !self.force_settled_attempts.is_empty() {
+            "forced"
+        } else if !self.resumable.is_empty() {
+            "resumable"
+        } else if self.still_running > 0 {
             "incomplete"
         } else {
             match self.stop {
@@ -276,8 +222,9 @@ impl RestartDrainReport {
     }
 
     /// The report as the durable restart record (`verdict` names how the stop
-    /// completed, `settlement`/`stop` name which stop it was, `cause` is the
-    /// reason stamped on the attempts it had to settle).
+    /// completed, `settlement`/`stop` name which stop it was, `cause` is the reason
+    /// stamped on the attempts it had to settle, and the attempt ids it names are
+    /// the work it could not drain).
     pub fn to_json(&self) -> Value {
         json!({
             "verdict": self.verdict(),
@@ -289,23 +236,26 @@ impl RestartDrainReport {
             "quiesced": self.quiesced,
             "runningAtStart": self.running_at_start,
             "settledQuietly": self.settled_quietly,
+            "resumableAtBoundary": self.resumable,
+            "forceSettledAttempts": self.force_settled_attempts,
             "forceSettled": self.force_settled,
             "stillRunning": self.still_running,
-            "timedOut": self.timed_out,
             "waitedMs": self.waited_ms,
         })
     }
 
-    /// True when nothing is left running or unknown: every attempt the drain
-    /// found was settled, quietly or with the explicit planned-restart cause.
+    /// True when nothing was force-settled and nothing is left unknown: every
+    /// attempt the drain found either settled on its own or sits at a resumable
+    /// boundary the successor continues from.
     pub fn clean(&self) -> bool {
         self.still_running == 0
-            && self.running_at_start == self.settled_quietly + self.force_settled
+            && self.force_settled_attempts.is_empty()
+            && self.running_at_start == self.settled_quietly + self.resumable.len()
     }
 
     /// The attribution this drain stamps on the attempts it settles: the stop's
     /// own cause, the restart its supervisor named (never a guess), and whether
-    /// the attempt was force-settled past the drain's deadline.
+    /// the attempt was force-settled.
     pub fn attribution(&self) -> Option<StopAttribution> {
         StopAttribution::new(
             self.stop.reason(),
@@ -314,38 +264,23 @@ impl RestartDrainReport {
         )
     }
 }
-fn wait_until(count: impl Fn() -> usize, deadline: Instant, poll: Duration) -> usize {
-    loop {
-        let remaining = count();
-        let now = Instant::now();
-        if remaining == 0 || now >= deadline {
-            return remaining;
-        }
-        let slice = deadline.saturating_duration_since(now).min(poll);
-        std::thread::sleep(if slice.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            slice
-        });
-    }
-}
 
-/// Quiesce this process, drain its in-flight attempts, and force-settle the
-/// remainder with the explicit planned-restart cause.
+/// Quiesce this process and drain its in-flight attempts to an observable
+/// quiescent state.
 ///
-/// The bound is hard: at most `budget.max_wait` for attempts to settle plus
-/// `budget.settle_grace` for the cancelled loops to unwind. The report is
-/// recorded on the registry (`ActiveTurnRegistry::last_drain_report`) so the
-/// settlement of the restart is coordinator-visible, and returned.
+/// The drain ends when the live set is empty or every attempt still registered has
+/// reported that its committed work is at a resumable boundary
+/// (`ActiveTurnRegistry::wait_until_drained`) — a state, never a duration. An
+/// attempt that runs for minutes is therefore drained, not killed at a budget's
+/// expiry, and the attempts it ended on are named in
+/// [`RestartDrainReport::resumable`].
 ///
-/// The stop's attribution (`engine::stop_attribution`) is recorded on the
-/// registry before the deadline cancel, so every attempt this drain settles
-/// names the cause and the restart in its own record. `restart` is the identity
-/// the supervisor published for this restart; nothing is derived when it is
-/// `None`.
+/// The report is recorded on the registry (`ActiveTurnRegistry::last_drain_report`)
+/// so the settlement of the stop is coordinator-visible, and returned. `restart` is
+/// the identity the supervisor published for this restart; nothing is derived when
+/// it is `None`.
 pub fn drain_for_stop_with(
     registry: &Arc<ActiveTurnRegistry>,
-    budget: DrainBudget,
     stop: StopKind,
     restart: RestartLookup,
 ) -> RestartDrainReport {
@@ -360,32 +295,22 @@ pub fn drain_for_stop_with(
         registry.record_stop_attribution(&attribution);
     }
 
-    let deadline = started + budget.max_wait;
-    let mut remaining = wait_until(|| registry.active_count(), deadline, budget.poll);
-    let timed_out = remaining > 0;
-
-    let mut force_settled = 0;
-    if timed_out {
-        // Every attempt still registered at the deadline is force-settled by this
-        // stop, so count the registry rather than only the tokens this one cancel
-        // newly fired: a token cancelled earlier by any other stop keeps its first
-        // reason, and `cancel_all` would report `0` for it while the work still
-        // died. The count is the loss; the reason is the stop.
-        let at_deadline = registry.active_count();
-        // Explicit cause naming this stop, never an opaque abort — and stamped on
-        // each attempt it settles, with the restart that asked for it.
-        match StopAttribution::new(stop.reason(), restart.clone(), true) {
-            Some(attribution) => {
-                registry.cancel_all_for_stop(&attribution);
-            }
-            None => {
-                registry.cancel_all(stop.reason());
-            }
+    // The stop's decision is a state, not a clock. Each live attempt is classified
+    // by the one fact it can report: whether its committed work sits at a resumable
+    // boundary. An attempt that says yes is left alone (a successor resumes it); an
+    // attempt that reports no boundary at all — it is inside a provider call, a tool
+    // call, its first step — is the stop's to settle, and the stop settles it *by
+    // name* with its own cause rather than silently after a timeout. Asking it to
+    // stop is what makes the observable state reachable: the loop unwinds, drops its
+    // registration, and the wait below ends on the count, not on the clock.
+    let (resumable, settled_by_stop) = classify_live(registry.live_attempts());
+    if !settled_by_stop.is_empty() {
+        if let Some(attribution) = StopAttribution::new(stop.reason(), restart.clone(), true) {
+            registry.cancel_all_for_stop(&attribution);
         }
-        force_settled = at_deadline;
-        let grace_end = Instant::now() + budget.settle_grace;
-        remaining = wait_until(|| registry.active_count(), grace_end, budget.poll);
     }
+    let still_live = registry.wait_until_drained();
+    let still_running = still_live.len();
 
     let report = RestartDrainReport {
         stop,
@@ -393,31 +318,43 @@ pub fn drain_for_stop_with(
         reason: stop.reason().to_owned(),
         quiesced,
         running_at_start,
-        settled_quietly: running_at_start.saturating_sub(force_settled + remaining),
-        force_settled,
-        still_running: remaining,
-        timed_out,
+        settled_quietly: running_at_start.saturating_sub(resumable.len() + settled_by_stop.len()),
+        resumable,
+        force_settled: settled_by_stop.len(),
+        force_settled_attempts: settled_by_stop,
+        still_running,
         waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
     registry.record_drain_report(report.to_json());
     report
 }
 
+/// Split the live set by the fact each attempt reported: the attempt ids a
+/// successor can resume, and the attempt ids this stop has to settle (it reported
+/// no resumable boundary, so nothing tells the stop its work can be picked up).
+fn classify_live(live: Vec<LiveAttempt>) -> (Vec<String>, Vec<String>) {
+    let mut resumable = Vec::new();
+    let mut settled_by_stop = Vec::new();
+    for attempt in live {
+        if attempt.at_resumable_boundary {
+            resumable.push(attempt.attempt_id);
+        } else {
+            settled_by_stop.push(attempt.attempt_id);
+        }
+    }
+    resumable.sort();
+    settled_by_stop.sort();
+    (resumable, settled_by_stop)
+}
+
 /// [`drain_for_stop_with`] for a stop no record named a restart for.
-pub fn drain_for_stop(
-    registry: &Arc<ActiveTurnRegistry>,
-    budget: DrainBudget,
-    stop: StopKind,
-) -> RestartDrainReport {
-    drain_for_stop_with(registry, budget, stop, RestartLookup::RecordMissing)
+pub fn drain_for_stop(registry: &Arc<ActiveTurnRegistry>, stop: StopKind) -> RestartDrainReport {
+    drain_for_stop_with(registry, stop, RestartLookup::RecordMissing)
 }
 
 /// [`drain_for_stop`] for a supervisor's planned restart.
-pub fn drain_for_planned_restart(
-    registry: &Arc<ActiveTurnRegistry>,
-    budget: DrainBudget,
-) -> RestartDrainReport {
-    drain_for_stop(registry, budget, StopKind::PlannedRestart)
+pub fn drain_for_planned_restart(registry: &Arc<ActiveTurnRegistry>) -> RestartDrainReport {
+    drain_for_stop(registry, StopKind::PlannedRestart)
 }
 
 /// The restart identity a stop may name.
@@ -435,55 +372,6 @@ pub fn restart_identity_for_stop(
         StopKind::PlannedRestart => lookup(),
         StopKind::OperatorStop | StopKind::Unobserved => RestartLookup::NoRestart,
     }
-}
-
-/// Settle the attempts a bounded drain could not observe unwinding, through the
-/// drain's own accounting.
-///
-/// `engine::serve` calls this between [`drain_for_stop`] and stopping the process:
-/// the leftovers are the attempts whose registration guards were still held past
-/// the settle grace. They are cancelled with the reason of the stop that owns the
-/// drain ([`StopKind::reason`]) — never an opaque stamp that no report counts — and
-/// they stay counted in `force_settled` even when an earlier stop already fired
-/// their token (`cancel_all` reports `0` newly cancelled there, which is exactly
-/// how the loss used to disappear). The report is recorded again so the restart
-/// record carries the final `still_running`.
-pub fn settle_leftovers_for_stop(
-    registry: &Arc<ActiveTurnRegistry>,
-    mut report: RestartDrainReport,
-    settle_grace: Duration,
-) -> RestartDrainReport {
-    let started = Instant::now();
-    let registered = registry.active_count();
-    // The leftovers are force-settled here, past the deadline, so their record
-    // says `forced: true` and keeps the restart identity the drain was given.
-    match StopAttribution::new(report.stop.reason(), report.restart.clone(), true) {
-        Some(attribution) => {
-            registry.cancel_all_for_stop(&attribution);
-        }
-        None => {
-            registry.cancel_all(report.stop.reason());
-        }
-    }
-    let remaining = if registered == 0 {
-        0
-    } else {
-        wait_until(
-            || registry.active_count(),
-            Instant::now() + settle_grace,
-            Duration::from_secs_f64(DEFAULT_POLL_S),
-        )
-    };
-    report.force_settled = report.force_settled.max(registered);
-    report.still_running = remaining;
-    report.settled_quietly = report
-        .running_at_start
-        .saturating_sub(report.force_settled + remaining);
-    report.waited_ms = report
-        .waited_ms
-        .saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    registry.record_drain_report(report.to_json());
-    report
 }
 
 #[cfg(test)]

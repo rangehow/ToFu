@@ -177,6 +177,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   let conversationsLoaded = false;
   let conversationsInFlight = false;
   let conversationsAgain = false;
+  let conversationsHintQueued = false;
+  function scheduleConversationsHint() {
+    if (conversationsHintQueued || lifetime.signal.aborted) return;
+    conversationsHintQueued = true;
+    queueMicrotask(() => {
+      conversationsHintQueued = false;
+      if (!lifetime.signal.aborted && conversationsLoaded && !document.hidden) readConversations();
+    });
+  }
   // Owner questions come from the office facts' complete decision index, so the first screen does not read
   // one full conversation snapshot per lead just to find them. Only a server without that coverage falls
   // back to the tail reads; each question's own card reads its Turn when the owner opens it.
@@ -581,7 +590,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
           route(frame.convId);
           schedulePayrollHint();
           scheduleActivityHint();
-          if (conversationsLoaded && !document.hidden) readConversations();
+          if (conversationsLoaded && !document.hidden) scheduleConversationsHint();
         }
       }));
       releases.push(push.subscribe('project', frame => {

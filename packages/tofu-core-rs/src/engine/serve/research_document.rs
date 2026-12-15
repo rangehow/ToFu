@@ -539,9 +539,15 @@ fn run(
                         .as_str()
                         .unwrap_or("")
                         .to_string();
+                    let resolved_family = edition
+                        .get("family")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| edition["venue"].as_str())
+                        .unwrap_or("");
                     let mut venue_record = json!({
                         "edition": edition["id"],
-                        "family": edition["venue"],
+                        "family": resolved_family,
                         "year": edition["year"],
                         "stage": "submission",
                         "track_option": track_option,
@@ -834,7 +840,7 @@ fn run(
                 let facts_text = extract_facts_text(&record);
                 let mut corpus = facts_text.clone();
                 corpus.push(sources_text.clone());
-                corpus.push(references_bib.clone());
+                corpus.push(gates::extract_bib_years_corpus(&references_bib));
                 let palette = PalettePreset::from_name(brief["palette"].as_str());
                 let visuals = plan_and_verify_visuals(
                     &session,
@@ -856,7 +862,7 @@ fn run(
                 let facts_text = extract_facts_text(&record);
                 let mut corpus = facts_text.clone();
                 corpus.push(sources_text.clone());
-                corpus.push(references_bib.clone());
+                corpus.push(gates::extract_bib_years_corpus(&references_bib));
                 let bib_summary = format_bib_summary(&references_bib);
                 let available_labels =
                     collect_planned_labels(&brief, &outline, &record["artifacts"]["visuals"]);
@@ -1081,12 +1087,39 @@ fn run(
                                 let mut embedded_fonts_ok = None;
                                 let mut preview_pngs = Vec::new();
                                 let mut contact_sheet = None;
+                                let mut visual_geometry_audit = Value::Null;
+                                let venue_label_cur = brief["venue_label"].as_str().unwrap_or("");
+                                let two_col = venue::venue_is_two_column(venue_label_cur);
+                                let is_acl_rev = venue::venue_is_acl_family(venue_label_cur);
+                                let margin_pt = if is_acl_rev { 65.0 } else { 50.0 };
                                 if let Some((_, bytes)) = pdf {
                                     let delivered = workdir.join("delivered");
                                     let _ = std::fs::create_dir_all(&delivered);
                                     let pdf_path = delivered.join(&pdf_name);
                                     let _ = std::fs::write(&pdf_path, bytes);
                                     embedded_fonts_ok = check_embedded_fonts(&pdf_path);
+                                    if let Ok(out) = std::process::Command::new("pdftotext")
+                                        .args(["-bbox-layout"])
+                                        .arg(&pdf_path)
+                                        .arg("-")
+                                        .output()
+                                    {
+                                        if out.status.success() {
+                                            let xml = String::from_utf8_lossy(&out.stdout);
+                                            if !xml.trim().is_empty() {
+                                                visual_geometry_audit =
+                                                    document_engine::audit_pdf_visual_geometry(
+                                                        &xml,
+                                                        document_engine::PdfVisualMode::ManuscriptPage {
+                                                            two_column: two_col,
+                                                            margin_left_pt: margin_pt,
+                                                            margin_right_pt: margin_pt,
+                                                            is_acl_review: is_acl_rev,
+                                                        },
+                                                    );
+                                            }
+                                        }
+                                    }
                                     preview_pngs =
                                         render_pdf_previews(&pdf_path, &workdir.join("previews"));
                                     contact_sheet = build_pdf_contact_sheet(
@@ -1094,6 +1127,32 @@ fn run(
                                         &workdir.join("previews").join("pages_sheet.jpg"),
                                     );
                                 }
+                                let main_tex_written =
+                                    std::fs::read_to_string(src_dir.join("main.tex"))
+                                        .unwrap_or_default();
+                                let sec_pairs: Vec<(String, String)> = sections
+                                    .iter()
+                                    .map(|s| {
+                                        (
+                                            s["id"].as_str().unwrap_or("").to_string(),
+                                            s["latex"].as_str().unwrap_or("").to_string(),
+                                        )
+                                    })
+                                    .collect();
+                                let pdf_plain = pdf.map(|(_, bytes)| {
+                                    tofu_paper::pdf_text::extract_pdf_text(bytes).1
+                                });
+                                let catalogue = venue::shipped_catalogue();
+                                let venue_conformance = venue::audit_venue_conformance(
+                                    venue_label_cur,
+                                    "submission",
+                                    brief["paper_type"].as_str(),
+                                    &main_tex_written,
+                                    &sec_pairs,
+                                    Some(&compile_qa),
+                                    pdf_plain.as_deref(),
+                                    &catalogue,
+                                );
                                 final_render = Some(json!({
                                     "ok": true,
                                     "attempts": attempt + 1,
@@ -1104,7 +1163,10 @@ fn run(
                                     "official_venue_kit_used": written["official_venue_kit_used"],
                                     "generated_figures": written["generated_figures"],
                                     "figure_audit": written["figure_audit"],
+                                    "table_audit": written["table_audit"],
                                     "compile_qa": compile_qa,
+                                    "visual_geometry_audit": visual_geometry_audit,
+                                    "venue_conformance": venue_conformance,
                                     "embedded_fonts_ok": embedded_fonts_ok,
                                     "preview_pngs": preview_pngs,
                                     "contact_sheet": contact_sheet,
@@ -1273,8 +1335,28 @@ fn run(
                          Score strictly on 1-10 (7 = clear accept, 8+ = spotlight/oral; do not inflate). \
                          Return JSON only: {{\"overall\":int 1-10,\"scores\":{{\"novelty\":int,\"soundness\":int,\"clarity\":int,\"evidence\":int}},\"recommendation\":\"accept|borderline_accept|borderline_reject|reject\",\"strengths\":[string],\"weaknesses\":[string],\"findings\":[string]}}."
                     );
+                    let render_diag = if role == "clarity_presentation" {
+                        let r = &record["artifacts"]["render"];
+                        if r.is_object() {
+                            format!(
+                                "\n--- RENDER & VISUAL QA TELEMETRY ---\nbody_pages={}/{}, overfull_boxes={}, pdf_text_overlaps={}, venue_conformance_passed={}, venue_errors={}, figure_audit_passed={}, table_audit_passed={}\n",
+                                r["body_pages"],
+                                r["page_limit"],
+                                r["compile_qa"]["overfull_count"],
+                                r["visual_geometry_audit"]["total_text_overlaps"],
+                                r["venue_conformance"]["passed"],
+                                r["venue_conformance"]["errors"],
+                                r["figure_audit"]["passed"],
+                                r["table_audit"]["passed"],
+                            )
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
                     let rev_user = format!(
-                        "Venue: {venue_label}\nTitle: {}\n--- DRAFT ---\n{text}",
+                        "Venue: {venue_label}\nTitle: {}{render_diag}\n--- DRAFT ---\n{text}",
                         brief["title"].as_str().unwrap_or("")
                     );
                     let mut parsed = session.call_json_judge(
@@ -2295,7 +2377,7 @@ fn revise_sections(
     let facts_text = extract_facts_text(record);
     let mut corpus = facts_text.clone();
     corpus.push(sources_text.to_string());
-    corpus.push(references_bib.to_string());
+    corpus.push(gates::extract_bib_years_corpus(references_bib));
     let venue_label = brief["venue_label"].as_str().unwrap_or("");
     let notation = record["artifacts"]["outline"]
         .get("notation")
@@ -2709,6 +2791,7 @@ fn write_sources(
     if let Some(tables) = visuals["tables"].as_array() {
         all_tabs.extend(tables.iter().cloned());
     }
+    let mut generated_tables: Vec<(String, String)> = Vec::new();
     for item in &all_tabs {
         if let Ok(spec) = serde_json::from_value::<figures::TableSpec>(item.clone()) {
             if !emitted_labels.insert(spec.label.trim().to_string()) {
@@ -2720,6 +2803,7 @@ fn write_sources(
                 .to_string();
             let tex = figures::render_booktabs_table_tex(&spec);
             if !tex.trim().is_empty() {
+                generated_tables.push((spec.label.clone(), tex.clone()));
                 section_floats.entry(target_sec).or_default().push(tex);
             }
         }
@@ -2742,16 +2826,40 @@ fn write_sources(
     }
 
     let figure_audit = document_engine::pgfplots_figure_quality_audit(&generated_figures);
+    let table_audit = document_engine::booktabs_table_quality_audit(&generated_tables);
 
     // Assemble abstract & section body cleanly.
+    // For ACL/ARR venues, place exempt unnumbered sections (`Limitations`, `Ethics Statement`,
+    // `Acknowledgments`) strictly AFTER all numbered body sections (including `Conclusion`)
+    // so `venue::inject_body_end_marker` excludes them from `body_pages`.
+    let is_acl_venue = venue::venue_is_acl_family(
+        brief["venue_label"]
+            .as_str()
+            .or_else(|| intake_venue["family"].as_str())
+            .unwrap_or(""),
+    );
     let mut abstract_text = String::new();
     let mut body = String::new();
+    let mut acl_exempt_tail = String::new();
     for section in sections {
         let sid = section["id"].as_str().unwrap_or("");
         let sec_title = section["title"].as_str().unwrap_or(sid);
         let latex = section["latex"].as_str().unwrap_or("");
         if sid == "abstract" {
             abstract_text = latex.to_string();
+        } else if is_acl_venue
+            && matches!(
+                sid,
+                "limitations"
+                    | "ethics"
+                    | "ethics_statement"
+                    | "acknowledgments"
+                    | "acknowledgements"
+            )
+        {
+            acl_exempt_tail.push_str(&format!(
+                "\\section*{{{sec_title}}}\n\\label{{sec:{sid}}}\n{latex}\n\n"
+            ));
         } else {
             body.push_str(&format!(
                 "\\section{{{sec_title}}}\n\\label{{sec:{sid}}}\n{latex}\n\n"
@@ -2763,6 +2871,9 @@ fn write_sources(
                 }
             }
         }
+    }
+    if !acl_exempt_tail.is_empty() {
+        body.push_str(&acl_exempt_tail);
     }
 
     let title = brief["title"]
@@ -2835,7 +2946,8 @@ fn write_sources(
     Ok(json!({
         "official_venue_kit_used": official_venue_kit_used,
         "generated_figures": generated_figures.iter().map(|(n, _)| n).collect::<Vec<_>>(),
-        "figure_audit": figure_audit
+        "figure_audit": figure_audit,
+        "table_audit": table_audit
     }))
 }
 
@@ -3251,10 +3363,10 @@ fn check_deliverable(
         }
     }
 
-    // LaTeX-aware numeric provenance check across the full manuscript (including bibliography years).
+    // LaTeX-aware numeric provenance check across the full manuscript (cited publication years only, never .bib volume/pages).
     let mut corpus = extract_facts_text(record);
     corpus.push(sources_text.to_string());
-    corpus.push(references_bib.to_string());
+    corpus.push(gates::extract_bib_years_corpus(references_bib));
     let unsourced = gates::unsourced_numbers(&full_text, &corpus);
     if !unsourced.is_empty() {
         errors.push(format!(

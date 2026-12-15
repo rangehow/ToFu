@@ -106,6 +106,22 @@ function compareRegistrations(left: ModelCatalogRow, right: ModelCatalogRow): nu
   return 0;
 }
 
+const PROVENANCE_RANK: Record<string, number> = {
+  official_catalog: 4,
+  owner_override: 3,
+  upstream_reported: 2,
+  unverified: 1,
+};
+
+function strongerProvenance(
+  left: ModelCatalogRow['metadataProvenance'],
+  right: ModelCatalogRow['metadataProvenance'],
+): ModelCatalogRow['metadataProvenance'] {
+  if (!left) return right;
+  if (!right) return left;
+  return (PROVENANCE_RANK[right] ?? 0) > (PROVENANCE_RANK[left] ?? 0) ? right : left;
+}
+
 /**
  * Collapse duplicate registrations of one semantic model into the canonical
  * row (bare id > clean id > priced > scored > shorter), filling facts the
@@ -122,6 +138,8 @@ function collapseRegistrations(rows: ModelCatalogRow[], kindOf: ModelKindResolve
     survivor.aa ??= twin.aa;
     survivor.speed ??= twin.speed;
     if (!survivor.contextWindow) survivor.contextWindow = twin.contextWindow;
+    if (!survivor.maxOutputTokens && twin.maxOutputTokens) survivor.maxOutputTokens = twin.maxOutputTokens;
+    survivor.metadataProvenance = strongerProvenance(survivor.metadataProvenance, twin.metadataProvenance);
     survivor.lifecycle ??= twin.lifecycle;
     survivor.capabilities = unique([...survivor.capabilities, ...twin.capabilities]);
   }
@@ -168,10 +186,13 @@ export function buildVendorGroups(
       capabilities,
       kind: kindOf(capabilities),
       contextWindow: Number(model.context_window) || 0,
+      maxOutputTokens: Number(model.max_output_tokens) > 0 ? Number(model.max_output_tokens) : null,
       inferenceProfile: model.inference_profile,
       registeredQualityRank: Number.isFinite(score) && score > 0 ? score : null,
       releaseDate: model.release_date ?? null,
       registrationState: model.registration_state, registrationIssues: model.registration_issues,
+      metadataProvenance: model.metadata_provenance
+        ?? (model.registration_state === 'ready' ? 'official_catalog' : undefined),
       aa: aaScores[`${model.creator_id}::${model.model_id}`] ?? null,
       speed: aaSpeeds[`${model.creator_id}::${model.model_id}`] ?? null,
       pricing: model.list_pricing ?? model.official_pricing ?? null,
